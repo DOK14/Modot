@@ -98,6 +98,10 @@ class BuiltinBrowserCdpBackend(IsolatedDesktopBackend):
         if not meta:
             return dict(ok=False, errorCode="browser_bridge_unavailable", error="Modot 内置浏览器未运行或桥接未就绪。")
         url = f"http://127.0.0.1:{int(meta['port'])}{route}"
+        if route in ("/cdp/act", "/cdp/focus"):
+            # 用户关闭监看后，同一轮切换网页也不再弹窗。运行编号来自主循环，不由模型填写。
+            from .tools import current_call
+            body = dict(body, monitorRun=(current_call() or {}).get("runId"))
         req = urllib.request.Request(
             url,
             data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
@@ -117,6 +121,9 @@ class BuiltinBrowserCdpBackend(IsolatedDesktopBackend):
                 detail = {"error": str(err)}
             return dict(ok=False, errorCode="browser_cdp_error", error=detail.get("error") or str(err))
         except Exception as exc:
+            if route == "/cdp/observe" and isinstance(getattr(exc, "reason", exc), TimeoutError):
+                return dict(ok=False, errorCode="browser_observe_timeout",
+                            error=f"内置浏览器在 {timeout:g} 秒内没有返回页面观察结果。可重新观察当前标签页，无需重复点击。")
             return dict(ok=False, errorCode="browser_bridge_unreachable", error=f"连接内置浏览器失败：{exc}")
 
     def list_targets_with_status(self, query: str = "", include_minimized: bool = True) -> tuple[list[dict], dict]:
@@ -172,9 +179,8 @@ class BuiltinBrowserCdpBackend(IsolatedDesktopBackend):
         if is_clear and (not payload.get("reveal")) and not getattr(self, "_focus_active", False):
             return dict(ok=True, cleared=True)
         tab_id = target_id.split("tab:", 1)[1] if target_id.startswith("tab:") else target_id
-        res = self._call("/cdp/focus", {"id": tab_id, **payload}, timeout=3.0)
-        self._focus_active = not is_clear and bool(res.get("ok"))
-        return res
+        self._focus_active = not is_clear
+        return self._call("/cdp/focus", {"id": tab_id, **payload}, timeout=3.0)
 
     def observe(self, target_id: str, **kwargs) -> dict:
         tab_id = target_id.split("tab:", 1)[1]
@@ -200,9 +206,10 @@ class BuiltinBrowserCdpBackend(IsolatedDesktopBackend):
             return dict(ok=False, errorCode="cancelled", status="stopped", inputOccupied=False,
                         error="操作已停止，未向内置浏览器发送动作。")
         tab_id = target_id.split("tab:", 1)[1]
+        # 操作开始时就能看到监看窗，即使之后页面超时，收尾也要通知宿主关闭。
+        self._focus_active = True
         res = self._call("/cdp/act", {"id": tab_id, **kwargs})
         if res.get("ok"):
-            self._focus_active = True
             res.setdefault("targetId", target_id)
             res["executionBackend"] = self.name
             res["inputOccupied"] = False

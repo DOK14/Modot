@@ -1,5 +1,5 @@
-// Each tab owns an unprivileged view. GitHub sign-in is shared only within
-// this Electron profile; other browser tabs and previews have isolated storage.
+// Each tab owns an unprivileged view. Popups inherit the opener's browsing session.
+// Independent pages and previews have isolated storage. GitHub uses its own profile.
 // 主要引用方包括 `bridge-v2.cjs`。
 const {WebContentsView,session:electronSession}=require('electron');
 const crypto=require('node:crypto');
@@ -25,10 +25,11 @@ function githubPage(value) {
   return {repository,number:Number(number),section:section||'conversation',checkId,url:safeUrl};
 }
 const signInPage=value=>/^\/(login|logout|session|sessions|settings|account|accounts|signup|two-factor|orgs\/[^/]+\/sso)(?:\/|$)/i.test(githubUrl(value)?.pathname||'');
-module.exports=function browserController({getWindow,record,publishGitHub=()=>{},onAgentTabOpened=()=>{}}){
+module.exports=function browserController({getWindow,record,displayLanguage,publishGitHub=()=>{},onAgentTabOpened=()=>{}}){
   const tabs=new Map();
   let clearingGitHub=false;
   let host=null,visible=null;
+  const monitor=require('./browser-monitor.cjs')({displayLanguage,isOnScreen:tab=>visible===tab});
   const log=(tab,value)=>{
     if(tab.github)value={operation:value.operation,id:tab.id,url:githubPage(value.url)?.url||'https://github.com/'};
     try{record(value);}catch{tab.notice='浏览操作记录未保存，请核对磁盘空间；未报告引用已留痕';}
@@ -68,14 +69,17 @@ module.exports=function browserController({getWindow,record,publishGitHub=()=>{}
   function close(id){
     const old=tabs.get(id);
     if(!old)return {open:false};
+    monitor.stop(old);
     tabs.delete(id);
     if(visible===old)visible=null;
     clearInterval(old.timer);
     if(old.github)publishGitHub(id,null);
-    try{if(!old.view.webContents.isDestroyed()&&old.view.webContents.debugger.isAttached())old.view.webContents.debugger.detach();}catch{}
+    // 网页自己调用 window.close() 时 WebContents 已被释放，只需回收标签和视图。
+    const wc=old.view.webContents;
+    if(wc&&!wc.isDestroyed()&&wc.debugger.isAttached())wc.debugger.detach();
     if(host&&!host.isDestroyed())host.contentView.removeChildView(old.view);
-    if(!old.view.webContents.isDestroyed())old.view.webContents.close({waitForBeforeUnload:false});
-    if(!old.github)old.session.clearStorageData().catch(()=>{});
+    if(wc&&!wc.isDestroyed())wc.close({waitForBeforeUnload:false});
+    if(!old.github&&![...tabs.values()].some(tab=>tab.session===old.session))old.session.clearStorageData().catch(()=>{});
     if(!tabs.size)detach();
     return {open:false};
   }
@@ -91,13 +95,132 @@ module.exports=function browserController({getWindow,record,publishGitHub=()=>{}
     tab.failedUrl=undefined;
     tab.notice='';
     tab.pendingNavActor=actor||'human';
-    return wc.loadURL(url).catch(error=>{
+    const complete=wc.loadURL(url).catch(error=>{
       if(wc.isDestroyed()||error.code==='ERR_ABORTED'||error.errno===-3)return;
       tab.failedUrl=url;
       tab.notice=tab.github?'GitHub 页面未能加载，请重试。':'页面加载失败：'+error.message;
       tab.navigating=false;
       publish(tab);
     });
+    if(actor!=='agent')return complete;
+    // 只等待主文档可用。资源下载可以继续，页面导航失败仍由原加载回执报告。
+    let ready;
+    const documentReady=new Promise(resolve=>{ready=resolve;wc.once('dom-ready',ready);});
+    return Promise.race([documentReady,complete]).finally(()=>wc.removeListener('dom-ready',ready));
+  }
+  function tabInfo(tab) {
+    const wc=tab.view.webContents;
+    const url=tab.failedUrl||wc.getURL()||tab.initialUrl;
+    return {conversationId:tab.ownerConversationId,tabId:tab.id,targetId:'tab:'+tab.id,
+      url,title:wc.getTitle()||url,loading:wc.isLoading(),loadFailed:!!tab.failedUrl};
+  }
+  function openPopup(parent,details) {
+    const {url}=details;
+    if(parent.github||parent.preview||parent.blocked||!(url==='about:blank'||allowed(url))){
+      parent.notice='新窗口的目标地址超出当前浏览范围，未打开。';
+      return {action:'deny'};
+    }
+    const action=parent.action;
+    return {action:'allow',outlivesOpener:true,createWindow:options=>{
+      // 采用 Electron 交给我们的原生子页，避免重发一次请求或把表单提交变成 GET。
+      const view=new WebContentsView(options);
+      const tab=attachTab(host,view,{conversationId:parent.ownerConversationId});
+      const wc=view.webContents;
+      tab.initialUrl=url;
+      tab.pendingNavActor=action?'agent':'human';
+      action?.push(tab);
+      log(tab,{operation:'open',id:tab.id,openerId:parent.id,url,actor:tab.pendingNavActor});
+      onAgentTabOpened(tabInfo(tab));
+      wc.once('dom-ready',()=>onAgentTabOpened({...tabInfo(tab),updateOnly:true}));
+      wc.once('destroyed',()=>{
+        if(!tabs.has(tab.id))return;
+        close(tab.id);
+        onAgentTabOpened({conversationId:tab.ownerConversationId,tabId:tab.id,closed:true});
+      });
+      return wc;
+    }};
+  }
+  // 独立打开的网页各用一份存储。网页自己创建的子页沿用 Chromium 的原始请求和会话。
+  function attachTab(win,view,{preview,lookupPreview,github,conversationId}) {
+      const permits=(url,resource=false)=>allowed(url,preview,resource,github);
+      const wc=view.webContents,session=wc.session;
+      const value={id:crypto.randomUUID(),view,session,preview,lookupPreview,github,notice:'',timer:null,blocked:false,
+        ownerConversationId:conversationId||null,active:false,version:0,navigating:!!github,httpStatus:0};
+      // 尚未在侧栏露面的后台页也要有可绘制的视口。之后由面板接管尺寸。
+      view.setBounds({x:0,y:0,width:960,height:600});
+      tabs.set(value.id,value);
+      view.setVisible(false);win.contentView.addChildView(view);
+      wc.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
+      session.setPermissionRequestHandler((_wc,_permission,callback)=>callback(false));
+      session.setPermissionCheckHandler(()=>false);
+      const blockDownload=(event,_item,source)=>{
+        if(source!==wc)return;
+        event.preventDefault();value.notice='此网页下载未保存。已核验本地应用请使用“打开隔离预览”另存下载。';
+        log(value,{operation:'download-blocked',id:value.id,url:wc.getURL()});
+      };
+      session.on('will-download',blockDownload);
+      wc.once('destroyed',()=>session.removeListener('will-download',blockDownload));
+      session.webRequest.onBeforeRequest((details,callback)=>{
+        const resource=details.resourceType!=='mainFrame';
+        if(resource&&(details.url.startsWith('data:')||details.url.startsWith('blob:')))return callback({cancel:false});
+        if(!permits(details.url,resource))return callback({cancel:true});
+        if(!lookupPreview)return callback({cancel:false});
+        lookupPreview(true).then(app=>callback({cancel:app.state!=='ready'||new URL(app.url).origin!==new URL(preview.url).origin}),()=>callback({cancel:true}));
+      });
+      wc.setWindowOpenHandler(details=>openPopup(value,details));
+      for(const event of ['will-navigate','will-redirect'])wc.on(event,(event,url)=>{
+        if(!permits(url)){
+          event.preventDefault();value.notice=github?'此跳转需要在系统浏览器中完成。':'目标地址超出当前浏览范围，未导航';
+          if(github){value.needsUser=true;publish(value);}
+        }
+      });
+      wc.on('will-attach-webview',event=>event.preventDefault());
+      wc.on('did-start-navigation',(_event,_url,inPage,main)=>{
+        if(github&&main&&!inPage){
+          value.version++;value.navigating=true;value.receipt=null;value.needsUser=false;publish(value);
+        }
+      });
+      wc.on('did-navigate',(_event,url,status)=>{
+        value.pointerReady=false;
+        if(value.failedUrl)value.notice='';
+        value.failedUrl=undefined;
+        value.httpStatus=status;value.navigating=false;publish(value);
+        value.location=github?JSON.stringify([githubPage(url),signInPage(url)]):undefined;
+        const navActor=value.pendingNavActor||'human';
+        value.pendingNavActor=null;
+        log(value,{operation:'navigate',id:value.id,url,actor:navActor});
+      });
+      wc.on('did-navigate-in-page',(_event,url,main)=>{
+        if(!github||!main)return;
+        const location=JSON.stringify([githubPage(url),signInPage(url)]);
+        if(location!==value.location){
+          value.location=location;value.version++;value.receipt=null;publish(value);
+        }
+      });
+      wc.on('did-fail-load',(_event,code,description,url,isMain)=>{
+        if(isMain&&code!==-3&&permits(url)){
+          value.failedUrl=url;
+          value.notice=github?'GitHub 页面未能加载，请重试。':'页面加载失败：'+description;
+          value.navigating=false;publish(value);
+        }
+      });
+      wc.on('render-process-gone',()=>{monitor.stop(value);value.notice='网页进程已退出；可显式重新打开';value.blocked=true;view.setVisible(false);publish(value);});
+      if(lookupPreview){
+        const blockPreview=notice=>{
+          if(!tabs.has(value.id))return;
+          monitor.stop(value);
+          value.blocked=true;
+          value.notice=notice;
+          view.setVisible(false);
+          wc.stop();
+        };
+        value.timer=setInterval(async()=>{
+          try{if((await lookupPreview(true)).state!=='ready')blockPreview('本地预览已失效，页面已停止');}
+          catch{blockPreview('预览授权已变化，页面已停止');}
+        },2000);
+        value.timer.unref();
+      }
+      return value;
   }
   async function command(body,{lookupPreview}={}){
     if(!body||typeof body.operation!=='string')throw Error('浏览器操作无效');
@@ -154,66 +277,7 @@ module.exports=function browserController({getWindow,record,publishGitHub=()=>{}
         contextIsolation:true,nodeIntegration:false,nodeIntegrationInSubFrames:false,nodeIntegrationInWorker:false,
         webSecurity:true,webviewTag:false,allowRunningInsecureContent:false,safeDialogs:true,
         safeDialogsMessage:'阻止此页面继续弹出确认框',disableDialogs:false,backgroundThrottling:false}});
-      const wc=view.webContents,session=wc.session;
-      const value={id:crypto.randomUUID(),view,session,preview,lookupPreview,github,notice:'',timer:null,blocked:false,
-        active:false,version:0,navigating:!!github,httpStatus:0};
-      tabs.set(value.id,value);
-      view.setVisible(false);win.contentView.addChildView(view);
-      wc.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
-      session.setPermissionRequestHandler((_wc,_permission,callback)=>callback(false));
-      session.setPermissionCheckHandler(()=>false);
-      const blockDownload=(event,_item,source)=>{
-        if(source!==wc)return;
-        event.preventDefault();value.notice='此网页下载未保存。已核验本地应用请使用“打开隔离预览”另存下载。';
-        log(value,{operation:'download-blocked',id:value.id,url:wc.getURL()});
-      };
-      session.on('will-download',blockDownload);
-      wc.once('destroyed',()=>session.removeListener('will-download',blockDownload));
-      session.webRequest.onBeforeRequest((details,callback)=>{
-        const resource=details.resourceType!=='mainFrame';
-        if(resource&&(details.url.startsWith('data:')||details.url.startsWith('blob:')))return callback({cancel:false});
-        if(!permits(details.url,resource))return callback({cancel:true});
-        if(!lookupPreview)return callback({cancel:false});
-        lookupPreview(true).then(app=>callback({cancel:app.state!=='ready'||new URL(app.url).origin!==new URL(preview.url).origin}),()=>callback({cancel:true}));
-      });
-      wc.setWindowOpenHandler(()=>{value.notice='页面请求打开新窗口，已保留在当前浏览器中；可手动输入目标地址。';return {action:'deny'};});
-      for(const event of ['will-navigate','will-redirect'])wc.on(event,(event,url)=>{
-        if(!permits(url)){
-          event.preventDefault();value.notice=github?'此跳转需要在系统浏览器中完成。':'目标地址超出当前浏览范围，未导航';
-          if(github){value.needsUser=true;publish(value);}
-        }
-      });
-      wc.on('will-attach-webview',event=>event.preventDefault());
-      wc.on('did-start-navigation',(_event,_url,inPage,main)=>{
-        if(github&&main&&!inPage){
-          value.version++;value.navigating=true;value.receipt=null;value.needsUser=false;publish(value);
-        }
-      });
-      wc.on('did-navigate',(_event,url,status)=>{
-        if(value.failedUrl)value.notice='';
-        value.failedUrl=undefined;
-        value.httpStatus=status;value.navigating=false;publish(value);
-        value.location=github?JSON.stringify([githubPage(url),signInPage(url)]):undefined;
-        const navActor=value.pendingNavActor||'human';
-        value.pendingNavActor=null;
-        log(value,{operation:'navigate',id:value.id,url,actor:navActor});
-      });
-      wc.on('did-navigate-in-page',(_event,url,main)=>{
-        if(!github||!main)return;
-        const location=JSON.stringify([githubPage(url),signInPage(url)]);
-        if(location!==value.location){
-          value.location=location;value.version++;value.receipt=null;publish(value);
-        }
-      });
-      wc.on('did-fail-load',(_event,code,description,url,isMain)=>{
-        if(isMain&&code!==-3&&permits(url)){
-          value.failedUrl=url;
-          value.notice=github?'GitHub 页面未能加载，请重试。':'页面加载失败：'+description;
-          value.navigating=false;publish(value);
-        }
-      });
-      wc.on('render-process-gone',()=>{value.notice='网页进程已退出；可显式重新打开';value.blocked=true;view.setVisible(false);publish(value);});
-      if(lookupPreview){value.timer=setInterval(async()=>{try{const app=await lookupPreview(true);if(tabs.has(value.id)&&app.state!=='ready'){value.blocked=true;value.notice='本地预览已失效，页面已停止';view.setVisible(false);wc.stop();}}catch{if(tabs.has(value.id)){value.blocked=true;value.notice='预览授权已变化，页面已停止';view.setVisible(false);wc.stop();}}},2000);value.timer.unref();}
+      const value=attachTab(win,view,{preview,lookupPreview,github,conversationId:body.conversationId});
       // Navigation errors are visible state, not an exception which discards
       // the page's address and user's draft.
       if(!body.deferLoad)void load(value,target,body.actor||'human');
@@ -222,6 +286,8 @@ module.exports=function browserController({getWindow,record,publishGitHub=()=>{}
     }
     if(body.operation==='close')return close(body.id);
     const value=tabs.get(body.id);
+    // 子页可以自行关闭，侧栏已发出的布局通知仍可能在路上。此时视图已不存在。
+    if(!value&&body.operation==='bounds')return {open:false};
     if(!value||host!==win)throw Error('浏览器实例已变化，请重新打开');
     const wc=value.view.webContents;
     if(body.operation==='github-capture'){
@@ -269,14 +335,17 @@ module.exports=function browserController({getWindow,record,publishGitHub=()=>{}
       const zoom=win.webContents.getZoomFactor(),size=win.getContentBounds();
       const left=Math.min(size.width,Math.round(x*zoom)),top=Math.min(size.height,Math.round(y*zoom));
       const right=Math.min(size.width,Math.round((x+width)*zoom)),bottom=Math.min(size.height,Math.round((y+height)*zoom));
-      value.view.setBounds({x:left,y:top,width:right-left,height:bottom-top});
+      // 收起侧栏会传 0×0。隐藏即可，保留原视口和指针坐标，避免后台页重排。
+      if(right>left&&bottom>top)value.view.setBounds({x:left,y:top,width:right-left,height:bottom-top});
       const show=!!body.visible&&right>left&&bottom>top&&!value.blocked;
+      // 独立绘制期间仍记录侧栏最终选中的标签，交还主窗时再应用它的显隐状态。
       if(show){
-        if(visible&&visible!==value)visible.view.setVisible(false);
+        if(visible&&visible!==value&&!monitor.renders(visible))visible.view.setVisible(false);
         visible=value;
       }else if(visible===value)visible=null;
-      value.view.setVisible(show);
+      if(!monitor.renders(value))value.view.setVisible(show);
       value.active=body.active===true;
+      monitor.sync();
       publish(value);
       return snapshot(value);
     }
@@ -343,7 +412,7 @@ module.exports=function browserController({getWindow,record,publishGitHub=()=>{}
     if(!tab||tab.view.webContents.isDestroyed())return {ok:false,errorCode:'window_closed'};
     const wc=tab.view.webContents;
     if(spec.clear){
-      await wc.executeJavaScript(`(()=>{const r=document.getElementById('__modot_sim_focus_root');if(r)r.remove();if(window.__modotFocusCleanup){try{window.__modotFocusCleanup();}catch{}window.__modotFocusCleanup=null;}return true;})()`).catch(()=>{});
+      await wc.mainFrame.executeJavaScript(`(()=>{const r=document.getElementById('__modot_sim_focus_root');if(r)r.remove();if(window.__modotFocusCleanup){try{window.__modotFocusCleanup();}catch{}window.__modotFocusCleanup=null;}return true;})()`).catch(()=>{});
       return {ok:true,cleared:true,overlayVisibility:'cleared'};
     }
     const payload={
@@ -355,7 +424,7 @@ module.exports=function browserController({getWindow,record,publishGitHub=()=>{}
       pointerXY:Array.isArray(spec.pointerXY)&&spec.pointerXY.length===2?spec.pointerXY:null,
       pulse:!!spec.pulse,
     };
-    const res=await wc.executeJavaScript(`((p)=>{
+    const res=await wc.mainFrame.executeJavaScript(`((p)=>{
       if(window.__modotFocusCleanup){try{window.__modotFocusCleanup();}catch{}window.__modotFocusCleanup=null;}
       let host=document.getElementById('__modot_sim_focus_root');
       if(!host){
@@ -450,11 +519,14 @@ module.exports=function browserController({getWindow,record,publishGitHub=()=>{}
   }
   async function cdpFocus(id,spec={}){
     if(spec.clear&&!id){
+      monitor.stop(null,spec.monitorRun);
       for(const t of tabs.values())await setTabFocusOverlay(t,{clear:true});
       return {ok:true,cleared:true};
     }
     const tab=tabs.get(id);
     if(!tab||tab.view.webContents.isDestroyed())return {ok:false,errorCode:'window_closed'};
+    if(spec.clear)monitor.stop(tab,spec.monitorRun);
+    else monitor.follow(host,tab,spec);
     if(spec.reveal){
       const wc=tab.view.webContents;
       try{
@@ -474,11 +546,28 @@ module.exports=function browserController({getWindow,record,publishGitHub=()=>{}
     }
     return setTabFocusOverlay(tab,spec);
   }
+  async function ensurePointerFrame(tab,dbg){
+    if(tab.pointerReady)return;
+    const frame=tab.view.webContents.mainFrame;
+    if(!await frame.executeJavaScript("performance.getEntriesByType('paint').length > 0")){
+      // 隐藏的新页已有 DOM，但没有绘制时，按下和抬起可能被静默丢弃。
+      // 按原视口唤起绘制，裁剪会让监看小窗也短暂拿到裁过的画面。
+      // 下一帧开始就可以操作，不必等编码完成。本机取图不进入模型回执。
+      await Promise.race([
+        dbg.sendCommand('Page.captureScreenshot',{format:'jpeg',quality:1}),
+        frame.executeJavaScript('new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done(true))))'),
+      ]);
+    }
+    tab.pointerReady=true;
+  }
   async function cdpDispatchInputSteps(dbg,steps,tab=null,locale=''){
     let completed=0;
     const isEn=String(locale||process.env.MODOT_UI_LOCALE||'').toLowerCase().startsWith('en');
     for(const step of (Array.isArray(steps)?steps:[])){
       const kind=String(step?.action||step?.type||'').toLowerCase();
+      if(tab&&['move','click','click_at','double_click','right_click','drag','scroll_at'].includes(kind)){
+        await ensurePointerFrame(tab,dbg);
+      }
       if(kind==='move'){
         if(tab)await setTabFocusOverlay(tab,{stage:'preparing',pointerXY:[Number(step.x||0),Number(step.y||0)],label:isEn?'Moving pointer':'移动指针',locale});
         await dbg.sendCommand('Input.dispatchMouseEvent',{type:'mouseMoved',x:Number(step.x||0),y:Number(step.y||0)});
@@ -564,7 +653,7 @@ module.exports=function browserController({getWindow,record,publishGitHub=()=>{}
     }
     let created;
     try{
-      created=await command({operation:'open',url:target,deferLoad:true,actor:'agent'});
+      created=await command({operation:'open',url:target,conversationId,deferLoad:true,actor:'agent'});
     }catch(err){
       return {ok:false,errorCode:'open_failed',error:err?.message||String(err),
         isolatedInput:true,inputOccupied:false,focusStolenByApp:false};
@@ -574,7 +663,6 @@ module.exports=function browserController({getWindow,record,publishGitHub=()=>{}
       return {ok:false,errorCode:'window_closed',error:'新建内置浏览器标签页未能保持打开',
         isolatedInput:true,inputOccupied:false,focusStolenByApp:false};
     }
-    tab.ownerConversationId=conversationId?String(conversationId):null;
     const wc=tab.view.webContents;
     await load(tab,target,'agent');
     if(tab.failedUrl){
@@ -595,7 +683,7 @@ module.exports=function browserController({getWindow,record,publishGitHub=()=>{}
     }catch{}
     return {ok:true,status:'opened',targetId:'tab:'+tab.id,tabId:tab.id,
       url:wc.getURL()||target,title:wc.getTitle()||wc.getURL()||target,
-      httpStatus:tab.httpStatus||200,loadFailed:false,
+      httpStatus:tab.httpStatus||200,loadFailed:false,loading:wc.isLoading(),
       isolatedInput:true,inputOccupied:false,focusStolenByApp:false};
   }
   async function cdpObserve(id,{capture='none',crop_bounds=null,element_id=null,max_nodes=160,text_offset=0,max_text_chars=6000}={}){
@@ -615,7 +703,9 @@ module.exports=function browserController({getWindow,record,publishGitHub=()=>{}
     const limit=Math.max(10,Math.min(Number(max_nodes)||160,400));
     const textOff=Math.max(0,Math.floor(Number(text_offset)||0));
     const textLim=Math.max(200,Math.min(Math.floor(Number(max_text_chars)||6000),20000));
-    const domResult=await wc.executeJavaScript(`((limit,textOff,textLim)=>{
+    // WebContents.executeJavaScript 等到所有资源加载完才执行。直接操作当前主文档，
+    // 让已可用的按钮、截图和模拟指针不受图片、广告或子页面拖累。
+    const domResult=await wc.mainFrame.executeJavaScript(`((limit,textOff,textLim)=>{
       const els=[...document.querySelectorAll('button,a[href],input,textarea,select,canvas,[role],[contenteditable="true"],h1,h2,h3')];
       const out=[];
       for(let i=0;i<els.length&&out.length<limit;i++){
@@ -665,7 +755,7 @@ module.exports=function browserController({getWindow,record,publishGitHub=()=>{}
     let image=null,captureError=null;
     if(capture==='window'||capture==='region'){
       // 截屏前临时隐藏页内模拟焦点层，避免把 Modot 指针或边框反复截进模型画面
-      await wc.executeJavaScript(`(()=>{const r=document.getElementById('__modot_sim_focus_root');if(r){r.dataset.prevDisplay=r.style.display;r.style.display='none';}})()`).catch(()=>{});
+      await wc.mainFrame.executeJavaScript(`(()=>{const r=document.getElementById('__modot_sim_focus_root');if(r){r.dataset.prevDisplay=r.style.display;r.style.display='none';}})()`).catch(()=>{});
       try{
         let clip=null;
         if(capture==='region'){
@@ -699,12 +789,12 @@ module.exports=function browserController({getWindow,record,publishGitHub=()=>{}
         }
       }catch(e){captureError=e.message||String(e);}
       finally{
-        await wc.executeJavaScript(`(()=>{const r=document.getElementById('__modot_sim_focus_root');if(r){r.style.display=r.dataset.prevDisplay||'';delete r.dataset.prevDisplay;}})()`).catch(()=>{});
+        await wc.mainFrame.executeJavaScript(`(()=>{const r=document.getElementById('__modot_sim_focus_root');if(r){r.style.display=r.dataset.prevDisplay||'';delete r.dataset.prevDisplay;}})()`).catch(()=>{});
       }
     }
     return {ok:true,targetId:'tab:'+id,snapshotVersion:snapVer,title:domResult.title,url:domResult.url,
       canObserve:true,canDomControl:true,isolatedInput:true,
-      loadFailed:!!tab.failedUrl,...(tab.notice?{notice:tab.notice}:{}),
+      loadFailed:!!tab.failedUrl,loading:wc.isLoading(),...(tab.notice?{notice:tab.notice}:{}),
       viewport:{width:domResult.viewport[0],height:domResult.viewport[1],w:domResult.viewport[0],h:domResult.viewport[1]},
       scroll:{x:domResult.scroll[0],y:domResult.scroll[1]},
       axNodeCount:axCount,
@@ -721,6 +811,21 @@ module.exports=function browserController({getWindow,record,publishGitHub=()=>{}
     const wc=tab.view.webContents;
     if(tab.blocked)return {ok:false,errorCode:'tab_blocked',error:'目标标签页已停止或不可用'};
     if(tab.github&&signInPage(wc.getURL()))return {ok:false,errorCode:'signin_protected',error:'GitHub 登录与账号页受保护，不执行自动操作'};
+    monitor.follow(host,tab,spec);
+    const opened=[];
+    tab.action=opened;
+    try{
+      const result=await actOnPage(tab,spec);
+      const children=opened.filter(t=>tabs.has(t.id)).map(tabInfo);
+      if(children.length)result.openedTab=children[0];
+      if(children.length>1)result.openedTabs=children;
+      return result;
+    }finally{
+      if(tab.action===opened)delete tab.action;
+    }
+  }
+  async function actOnPage(tab,spec){
+    const {id}=tab,wc=tab.view.webContents;
     // 切换操作目标前先清理其他标签页上的旧模拟焦点
     for(const other of tabs.values()){
       if(other.id!==id)await setTabFocusOverlay(other,{clear:true});
@@ -752,13 +857,13 @@ module.exports=function browserController({getWindow,record,publishGitHub=()=>{}
           error:tab.notice||'网页加载失败',inputOccupied:false,focusStolenByApp:false};
       }
       return {ok:true,status:'navigated',url:wc.getURL(),title:wc.getTitle()||wc.getURL(),
-        httpStatus:tab.httpStatus||200,loadFailed:false,inputOccupied:false,focusStolenByApp:false};
+        httpStatus:tab.httpStatus||200,loadFailed:false,loading:wc.isLoading(),inputOccupied:false,focusStolenByApp:false};
     }
     const elId=String(spec.element_id||'');
     const value=spec.value??'';
     const focusLabel=String(spec.highlight_label||spec.label||action||'操作控件');
     // 语义控件操作前先读取控件矩形并渲染「准备操作」轮廓框与 Modot 指针
-    const preProbe=elId?await wc.executeJavaScript(`((elId)=>{
+    const preProbe=elId?await wc.mainFrame.executeJavaScript(`((elId)=>{
       const el=document.querySelector('[data-modot-el="'+CSS.escape(elId)+'"]');
       if(!el)return null;
       const r=el.getBoundingClientRect();
@@ -768,7 +873,7 @@ module.exports=function browserController({getWindow,record,publishGitHub=()=>{}
     if(preProbe){
       await setTabFocusOverlay(tab,{stage:'preparing',label:focusLabel,elementId:elId,bounds:preProbe.bounds,pointerXY:preProbe.center,locale});
     }
-    const outcome=await wc.executeJavaScript(`((elId,action,value)=>{
+    const outcome=await wc.mainFrame.executeJavaScript(`((elId,action,value)=>{
       const el=elId?document.querySelector('[data-modot-el="'+CSS.escape(elId)+'"]'):null;
       if(!el)return {ok:false,errorCode:'element_not_found',error:'未在当前页面找到目标元素，请先重新观测'};
       const r=el.getBoundingClientRect();

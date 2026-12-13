@@ -55,7 +55,7 @@ export function BrowserPane({conversationId,visible,initialUrl,attachedTabId,onM
       openingRef.current=true;setOpening(true);
     }
     try {
-      const result=await window.workbench.browser({operation,id:instance,...(operation==='open'&&github?{github}:{}),...extra});
+      const result=await window.workbench.browser({operation,id:instance,...(operation==='open'?{conversationId,github}:{}),...extra});
       if(owner!==generation.current){if(operation==='open'&&result.id)await window.workbench.browser({operation:'close',id:result.id});return;}
       if(operation!=='open'&&instance!==id.current)return;
       setError('');if(operation==='quote') {
@@ -83,6 +83,10 @@ export function BrowserPane({conversationId,visible,initialUrl,attachedTabId,onM
     }else if(initialUrl){
       managedByAgent.current=false;
       void act('open',{url:initialUrl});
+    }else if(managedByAgent.current){
+      // 网页自行关掉最后一个子标签后，不再向已释放的视图轮询状态。
+      managedByAgent.current=false;
+      setState({});setAddress('');setError('');
     }
     return()=>{
       generation.current++;
@@ -124,7 +128,8 @@ export function BrowserPane({conversationId,visible,initialUrl,attachedTabId,onM
   useEffect(()=>{if(visible&&!initialUrl&&!attachedTabId)addressInput.current?.focus();},[visible,initialUrl,attachedTabId]);
   useLayoutEffect(()=>{
     const instance=state.id;
-    if(!instance||!region.current)return;
+    // 切换标签后，旧页状态会比新的 attachedTabId 晚一个请求更新。
+    if(!instance||!region.current||(attachedTabId&&attachedTabId!==instance))return;
     const hide=()=>{window.workbench.browser({operation:'bounds',id:instance,x:0,y:0,width:0,height:0,visible:false,active:false}).catch(()=>{});};
     if(!visible){hide();return;}
     let alive=true;
@@ -137,7 +142,7 @@ export function BrowserPane({conversationId,visible,initialUrl,attachedTabId,onM
     const timer=setInterval(()=>{update();window.workbench.browser({operation:'state',id:instance}).then(r=>{if(alive&&id.current===instance)setState(r);}).catch(e=>{if(alive&&id.current===instance)setError(e.message);});},1000);
     window.addEventListener('resize',update);document.addEventListener('scroll',update,true);update();
     return()=>{alive=false;observer.disconnect();modals.disconnect();clearInterval(timer);window.removeEventListener('resize',update);document.removeEventListener('scroll',update,true);hide();};
-  },[state.id,visible]);
+  },[state.id,visible,attachedTabId]);
   const readyPreviews=previews.data?.previews.filter(preview=>preview.state==='ready')??[];
   return <aside className="browser-pane" aria-label="浏览器" onKeyDown={e=>{if(e.key==='Escape'){e.stopPropagation();onClose();}}}>
     <header>

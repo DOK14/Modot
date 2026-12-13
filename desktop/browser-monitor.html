@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src blob:">
+<title>Modot · 浏览器监看</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; background: #191817; color: #faf8f5; font: 13px "Segoe UI", "Microsoft YaHei UI", sans-serif; overflow: hidden }
+  header { height: 42px; display: flex; align-items: center; padding: 0 6px 0 12px; gap: 6px; -webkit-app-region: drag; user-select: none }
+  .brand { background: #ff7a1a; border-radius: 6px; width: 21px; height: 21px; display: grid; place-items: center; flex: none }
+  .brand::before { content: ""; width: 8px; height: 8px; border: 4px solid #100f0e; background: white; border-radius: 50% }
+  #activity { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin: 0 4px; font-weight: 600 }
+  button { -webkit-app-region: no-drag; display: grid; place-items: center; border: none; border-radius: 6px; width: 29px; height: 29px; color: #d3cec8; background: transparent; cursor: pointer }
+  button:hover { background: #373330; color: white }
+  #close:hover { background: #b93630 }
+  button svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round }
+  #fold[aria-expanded="false"] svg { transform: rotate(180deg) }
+  main { height: calc(100vh - 70px); background: #0d0c0b; display: grid; place-items: center; overflow: hidden; position: relative }
+  #picture { width: 100%; height: 100%; position: absolute; object-fit: contain }
+  #picture:not([src]) { display: none }
+  #waiting { color: #bbb4ab }
+  footer { height: 28px; padding: 0 12px; font-size: 12px; display: flex; gap: 7px; align-items: center; color: #c5bfb9 }
+  #site { white-space: nowrap; text-overflow: ellipsis; overflow: hidden }
+  footer::before { content: ""; width: 6px; height: 6px; background: #ff9448; border-radius: 50%; flex: none }
+  #caption { margin-left: auto; flex: none; color: #aba6a1 }
+</style>
+<header>
+  <span class="brand"></span><span id="activity"></span>
+  <button id="fold"><svg viewBox="0 0 16 16"><path d="M3 10l5-5 5 5"/></svg></button>
+  <button id="close"><svg viewBox="0 0 16 16"><path d="M3 3l10 10M13 3L3 13"/></svg></button>
+</header>
+<main><span id="waiting"></span><img id="picture" alt=""></main>
+<footer><span id="site"></span><span id="caption"></span></footer>
+</html>

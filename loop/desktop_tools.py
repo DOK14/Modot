@@ -816,6 +816,9 @@ def event_meta(tool_name: str, args: dict | None, result: dict | None) -> dict |
         if a.get("url") and not meta.get("url"):
             meta["url"] = str(a["url"])[:300]
     elif tool_name == "desktop_act":
+        # 回读结论与模型给出的动作说明分开，聊天卡不需要拿到输入框原文。
+        if isinstance(r.get("valueMatched"), bool):
+            meta["valueMatched"] = r["valueMatched"]
         if a.get("action"):
             meta["action"] = str(a["action"])
         elif isinstance(a.get("input_steps"), list) and a["input_steps"]:

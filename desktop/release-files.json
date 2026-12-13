@@ -321,6 +321,9 @@
   ],
   "desktop": [
     "bridge-v2.cjs",
+    "browser-monitor.cjs",
+    "browser-monitor.html",
+    "browser-monitor-preload.cjs",
     "browser-view.cjs",
     "bundled-github.cjs",
     "external-editor.cjs",

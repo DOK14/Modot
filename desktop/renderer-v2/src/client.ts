@@ -21,7 +21,7 @@ declare global {
       chooseEditor: () => Promise<{cancelled?:boolean;name?:string}>;
       openOAuth: (url:string) => Promise<void>;
       browser: (command: Record<string, unknown>) => Promise<any>;
-      onBrowserAgentOpened?: (callback: (info: { conversationId?: string | null; tabId: string; url?: string; title?: string; loadFailed?: boolean }) => void) => () => void;
+      onBrowserAgentOpened?: (callback: (info: { conversationId?: string | null; tabId: string; url?: string; title?: string; loadFailed?: boolean; updateOnly?: boolean; closed?: boolean }) => void) => () => void;
       openProjectOutput: (selection: {conversationId: string; id: string}) => Promise<void>;
       linkedFileAction: (selection: Pick<LinkedWorkroomFile, "conversationId" | "resourceId" | "scopeRevision" | "path" | "absolutePath"> & {
         action:"open" | "choose" | "reveal" | "save"; line?:number;

@@ -95,12 +95,35 @@ export function readableProcess(items: ConversationItem[]) {
   return rows;
 }
 
+export function isDesktopActivity(item: ConversationItem): boolean {
+  return item.kind === "activity" && !item.thoughtOnly &&
+    typeof item.event.tool === "string" && item.event.tool.startsWith("desktop_");
+}
+
+// 同一用户请求可以包含多轮模型调用。窗口用实际回执的目标标识，不能用会变化、会重名的标题。
+function desktopBatchKey(item: ConversationItem) {
+  const e = item.event;
+  // 自动同意的操作也带 approvalRefs。只有实际等用户批准时才在这里分卡。
+  if (!isDesktopActivity(item) || !e.run_id || e.tool === "desktop_list_targets" ||
+      e.tool === "desktop_request_input" || e.state === "waiting_approval") return;
+  const meta = e.desktopMeta as {
+    targetId?: string; ambiguousTargets?: unknown[]; until?: string; mode?: string;
+  } | undefined;
+  const args = e.args as {target_id?: string; until?: string; mode?: string} | undefined;
+  if (meta?.ambiguousTargets?.length || (meta?.until || args?.until) === "user_resumed" ||
+      (meta?.mode || args?.mode) === "human_step") return;
+  const target = meta?.targetId || args?.target_id;
+  if (target) return JSON.stringify([stepScope(item), target]);
+}
+
 export function groupConversationSteps(items: ConversationItem[], foldGeneratedNote?: (item: ConversationItem)=>boolean) {
   const groups: {id: string; items: ConversationItem[]; batch: boolean}[] = [];
   let batchTurn: unknown;
   for (const item of items) {
     const e = item.event;
-    const batch = item.kind === "activity" && !item.thoughtOnly && !e.eventCard && e.tool !== "run_project_shell" &&
+    // 带截图的桌面观测也有 imageView 标记，截图仍归原操作卡，独立图片卡不合并。
+    const desktopCapture = e.tool === "desktop_observe" && e.eventCard === "imageView";
+    const batch = item.kind === "activity" && !item.thoughtOnly && (!e.eventCard || desktopCapture) && e.tool !== "run_project_shell" &&
       (typeof e.tool === "string" || typeof e.action_id === "string");
     const previous = groups.at(-1);
     const previousItem = previous?.items.at(-1);
@@ -115,13 +138,30 @@ export function groupConversationSteps(items: ConversationItem[], foldGeneratedN
     } else if (note) {
       groups.push({id:`${item.id}:tools`,items:[item],batch:true});
       batchTurn=e.turn;
-    } else if (batch && previous?.batch && sameScope && sameTurn) {
+    } else if (batch && previous?.batch && sameScope && sameTurn &&
+        (previousItem.event.toolPrelude === true || (!isDesktopActivity(previousItem) && !isDesktopActivity(item)))) {
       previous.items.push(item);
       if (batchTurn === undefined) batchTurn = e.turn;
     } else {
       const prelude = batch && sameScope && sameTurn && !previous?.batch && previousItem?.event.toolPrelude === true ? previousItem : undefined;
       groups.push({id: prelude ? `${prelude.id}:tools` : item.id, items: [item], batch});
       batchTurn = e.turn;
+    }
+    // 折叠的思考详情跟随原步骤。正文、正在生成的内容和用户选择展开的思考留在时间线上。
+    if (batch && isDesktopActivity(item)) {
+      const key = desktopBatchKey(item);
+      if (!key) continue;
+      let index = groups.length - 2;
+      while (index >= 0) {
+        const detail = groups[index].items[0];
+        if (!detail.thoughtOnly || detail.pendingExplanation || stepScope(detail) !== stepScope(item) ||
+            !foldGeneratedNote?.(detail)) break;
+        index--;
+      }
+      const prior = groups[index];
+      if (prior?.batch && desktopBatchKey(prior.items.at(-1)!) === key) {
+        for (const tail of groups.splice(index + 1)) prior.items.push(...tail.items);
+      }
     }
   }
   return groups;
