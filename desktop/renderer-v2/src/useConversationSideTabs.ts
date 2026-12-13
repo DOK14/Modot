@@ -1,5 +1,5 @@
 // 按会话管理右侧页签，临时链接页只在当前窗口生命周期内保留。
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { loadJSON, saveJSON } from "./client";
 import { emptySideState, type SideState, type SideTab } from "./ConversationSideTabs";
 import type { ResourceSidePage } from "./ResourceLinks";
@@ -44,11 +44,17 @@ export function useConversationSideTabs(
     setSideStates(old => ({ ...old, [selected]: update(old[selected] ?? emptySideState) }));
   }
 
-  function showTab(tab: SideTab) {
-    updateSide(state => {
+  const showTabFor = useCallback((owner: string, tab: SideTab) => {
+    if (!owner) return;
+    setSideStates(old => {
+      const state = old[owner] ?? emptySideState;
       const tabs = tab === "start" ? state.tabs : state.tabs.filter(item => item !== "start");
-      return { tabs: tabs.includes(tab) ? tabs : [...tabs, tab], active: tab, collapsed: false };
+      return { ...old, [owner]: { tabs: tabs.includes(tab) ? tabs : [...tabs, tab], active: tab, collapsed: false } };
     });
+  }, []);
+
+  function showTab(tab: SideTab) {
+    showTabFor(selected, tab);
   }
 
   function closeSideTab(tab: SideTab) {
@@ -64,5 +70,5 @@ export function useConversationSideTabs(
     updateSide(state => ({ ...state, collapsed: !state.collapsed }));
   }
 
-  return { sideStates, side, visibleTab, updateSide, showTab, closeSideTab, toggleCollapsed };
+  return { sideStates, side, visibleTab, updateSide, showTab, showTabFor, closeSideTab, toggleCollapsed };
 }

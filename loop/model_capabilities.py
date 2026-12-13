@@ -209,6 +209,11 @@ def selection(record):
     caps = public(record.get("capabilities"))
     value = record.get("reasoningEffort")
     result = {"capabilities": caps} if caps else {}
-    if isinstance(value, str) and (not value or value in caps.get("reasoningEfforts", ())):
+    efforts = caps.get("reasoningEfforts", ())
+    # Adaptive is a Modot preference. Keep the endpoint's advertised levels intact.
+    if len(efforts) >= 2 and family(record.get("base_url", "")) == "grok":
+        result["adaptiveReasoning"] = True
+    if isinstance(value, str) and (not value or value in efforts
+                                   or (value == "adaptive" and result.get("adaptiveReasoning"))):
         result["reasoningEffort"] = value
     return result

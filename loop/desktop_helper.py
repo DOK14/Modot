@@ -41,8 +41,19 @@ GW_OWNER = 4
 GWL_STYLE = -16
 ES_READONLY = 0x0800
 WM_SETTEXT = 0x000C
+WM_GETOBJECT = 0x003D
+OBJID_CLIENT = -4
+SMTO_ABORTIFHUNG = 0x0002
+GA_ROOT = 2
 GWL_EXSTYLE = -20
 WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_TOPMOST = 0x00000008
+WS_EX_TRANSPARENT = 0x00000020
+WS_EX_LAYERED = 0x00080000
+WS_EX_NOACTIVATE = 0x08000000
+WDA_EXCLUDEFROMCAPTURE = 0x00000011
+LWA_COLORKEY = 0x00000001
+LWA_ALPHA = 0x00000002
 PW_RENDERFULLCONTENT = 2
 DWMWA_CLOAKED = 14
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -244,6 +255,16 @@ if IS_WINDOWS:
     _oleaut32.SafeArrayGetUBound.argtypes = [ctypes.c_void_p, wt.UINT, ctypes.POINTER(wt.LONG)]
     _oleaut32.SafeArrayGetElement.argtypes = [ctypes.c_void_p, ctypes.POINTER(wt.LONG), ctypes.c_void_p]
     _oleaut32.SafeArrayDestroy.argtypes = [ctypes.c_void_p]
+    _user32.SendMessageTimeoutW.argtypes = [
+        wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM, wt.UINT, wt.UINT, ctypes.POINTER(ctypes.c_size_t),
+    ]
+    _user32.SendMessageTimeoutW.restype = wt.LPARAM
+    _user32.WindowFromPoint.argtypes = [wt.POINT]
+    _user32.WindowFromPoint.restype = wt.HWND
+    _user32.GetAncestor.argtypes = [wt.HWND, wt.UINT]
+    _user32.GetAncestor.restype = wt.HWND
+    _user32.SetWindowDisplayAffinity.argtypes = [wt.HWND, wt.DWORD]
+    _user32.SetWindowDisplayAffinity.restype = wt.BOOL
 
 
 # ─────────────────────────── COM 虚表调用辅助 ───────────────────────────
@@ -413,6 +434,495 @@ def _has_unsaved_hint(title: str) -> bool:
     return ("*" in t) or ("●" in t) or ("未保存" in t) or ("unsaved" in t.lower())
 
 
+_EXTERNAL_BROWSER_EXES = {"chrome.exe", "msedge.exe", "brave.exe", "opera.exe", "vivaldi.exe", "firefox.exe", "arc.exe"}
+_CHROMIUM_CLASSES = {"Chrome_WidgetWin_1", "Chrome_WidgetWin_0"}
+
+
+def _is_external_browser(class_name: str, app_name: str) -> bool:
+    app_l = (app_name or "").lower()
+    if app_l in _EXTERNAL_BROWSER_EXES:
+        return True
+    return False
+
+
+def _is_chromium_window(class_name: str, app_name: str) -> bool:
+    if class_name in _CHROMIUM_CLASSES:
+        return True
+    return (app_name or "").lower() in {"chrome.exe", "msedge.exe", "brave.exe", "opera.exe", "vivaldi.exe", "arc.exe"}
+
+
+def _find_chromium_render_hwnd(parent_hwnd: int) -> int:
+    """查找 Chromium/Edge 窗口内的 `Chrome_RenderWidgetHostHWND` 渲染子窗，便于直达网页 Document 子树。"""
+    if not IS_WINDOWS or not parent_hwnd:
+        return 0
+    found = [0]
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+    def _cb(child, _lp):
+        cls = _window_class(int(child))
+        if cls == "Chrome_RenderWidgetHostHWND":
+            found[0] = int(child)
+            return False
+        return True
+
+    try:
+        _user32.EnumChildWindows(parent_hwnd, WNDENUMPROC(_cb), 0)
+    except Exception:
+        pass
+    return found[0]
+
+
+def _wake_chromium_uia(hwnd: int, render_hwnd: int = 0) -> None:
+    """向 Chromium 渲染窗轻触发一次 WM_GETOBJECT(OBJID_CLIENT)，唤醒延迟构建的网页 UIA 树（不切焦点）。"""
+    if not IS_WINDOWS:
+        return
+    res = ctypes.c_size_t(0)
+    for target in (render_hwnd, hwnd):
+        if target:
+            try:
+                _user32.SendMessageTimeoutW(
+                    target, WM_GETOBJECT, 0, OBJID_CLIENT, SMTO_ABORTIFHUNG, 250, ctypes.byref(res),
+                )
+            except Exception:
+                pass
+
+
+def _point_belongs_to_hwnd(hwnd: int, px: int, py: int) -> bool:
+    h_at = int(_user32.WindowFromPoint(wt.POINT(int(px), int(py))) or 0)
+    if not h_at:
+        return False
+    root_at = int(_user32.GetAncestor(h_at, GA_ROOT) or h_at)
+    return h_at == hwnd or root_at == hwnd
+
+
+def _is_rect_visible_for_hwnd(
+    hwnd: int,
+    rect: tuple[int, int, int, int],
+    *,
+    pointer_pt: tuple[int, int] | None = None,
+) -> bool:
+    """严格采样落点中心与矩形四个内缩角：只要指针落点或控件关键区域被其他前台窗盖住即判遮挡，绝不画到前台应用上。"""
+    if not IS_WINDOWS or not hwnd or not _user32.IsWindow(hwnd) or _user32.IsIconic(hwnd):
+        return False
+    x, y, w, h = rect
+    if w <= 2 or h <= 2:
+        return False
+    if pointer_pt is not None and not _point_belongs_to_hwnd(hwnd, int(pointer_pt[0]), int(pointer_pt[1])):
+        return False
+    cx, cy = x + w // 2, y + h // 2
+    if not _point_belongs_to_hwnd(hwnd, cx, cy):
+        return False
+    dx = min(10, max(2, w // 6))
+    dy = min(10, max(2, h // 6))
+    corners = (
+        (x + dx, y + dy),
+        (x + w - dx, y + dy),
+        (x + dx, y + h - dy),
+        (x + w - dx, y + h - dy),
+    )
+    return all(_point_belongs_to_hwnd(hwnd, px, py) for px, py in corners)
+
+
+class _Win32FocusOverlay:
+    """外部 Windows 窗口上的原生透明点击穿透模拟焦点层。
+
+    安全与零干扰保证：
+    - WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST：绝不抢焦点、不吃点击、不进 Alt-Tab；
+    - WDA_EXCLUDEFROMCAPTURE：被 Windows DWM 从截屏与 PrintWindow 中排除，绝不污染模型画面；
+    - 120ms 实时核对 IsIconic + WindowFromPoint 遮挡与窗口移动：目标被其他前台应用挡住或最小化立即 SW_HIDE，绝不把指针画到前台应用上；
+    - 12 秒无刷新自动 TTL 清除，进程退出/停机/用户接管立即销毁。
+    """
+
+    COLORKEY = 0x00FF00FF  # RGB(255, 0, 255) 透明键色
+    MSG_UPDATE = 0x8001
+    TIMER_ID = 1
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._state: dict | None = None
+        self._hwnd = 0
+        self._tid = 0
+        self._thread: threading.Thread | None = None
+        self._ready = threading.Event()
+        self._visible = False
+        self._visibility = "cleared"
+
+    def _ensure_started(self) -> bool:
+        if not IS_WINDOWS:
+            return False
+        if self._thread and self._thread.is_alive() and self._hwnd:
+            return True
+        self._ready.clear()
+        self._thread = threading.Thread(target=self._run_loop, daemon=True)
+        self._thread.start()
+        self._ready.wait(timeout=1.5)
+        return bool(self._hwnd)
+
+    def _run_loop(self) -> None:
+        class _WNDCLASSW(ctypes.Structure):
+            _fields_ = [
+                ("style", wt.UINT),
+                ("lpfnWndProc", ctypes.c_void_p),
+                ("cbClsExtra", ctypes.c_int),
+                ("cbWndExtra", ctypes.c_int),
+                ("hInstance", wt.HINSTANCE),
+                ("hIcon", wt.HICON),
+                ("hCursor", wt.HANDLE),
+                ("hbrBackground", wt.HBRUSH),
+                ("lpszMenuName", wt.LPCWSTR),
+                ("lpszClassName", wt.LPCWSTR),
+            ]
+
+        class _PAINTSTRUCT(ctypes.Structure):
+            _fields_ = [
+                ("hdc", wt.HDC),
+                ("fErase", wt.BOOL),
+                ("rcPaint", wt.RECT),
+                ("fRestore", wt.BOOL),
+                ("fIncUpdate", wt.BOOL),
+                ("rgbReserved", ctypes.c_byte * 32),
+            ]
+
+        WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+        _user32.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+        _user32.DefWindowProcW.restype = ctypes.c_ssize_t
+        _user32.RegisterClassW.argtypes = [ctypes.c_void_p]
+        _user32.CreateWindowExW.argtypes = [
+            wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            wt.HWND, wt.HMENU, wt.HINSTANCE, wt.LPVOID,
+        ]
+        _user32.CreateWindowExW.restype = wt.HWND
+        _user32.SetLayeredWindowAttributes.argtypes = [wt.HWND, wt.COLORREF, ctypes.c_ubyte, wt.DWORD]
+        _user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT]
+        _user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+        _user32.InvalidateRect.argtypes = [wt.HWND, ctypes.c_void_p, wt.BOOL]
+        _user32.GetClientRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+        _user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+        _user32.PostThreadMessageW.argtypes = [wt.DWORD, wt.UINT, wt.WPARAM, wt.LPARAM]
+        _user32.BeginPaint.argtypes = [wt.HWND, ctypes.POINTER(_PAINTSTRUCT)]
+        _user32.BeginPaint.restype = wt.HDC
+        _user32.EndPaint.argtypes = [wt.HWND, ctypes.POINTER(_PAINTSTRUCT)]
+        _user32.FillRect.argtypes = [wt.HDC, ctypes.POINTER(wt.RECT), wt.HBRUSH]
+        _user32.DrawTextW.argtypes = [wt.HDC, wt.LPCWSTR, ctypes.c_int, ctypes.POINTER(wt.RECT), wt.UINT]
+        _user32.SetTimer.argtypes = [wt.HWND, ctypes.c_size_t, wt.UINT, ctypes.c_void_p]
+        _user32.KillTimer.argtypes = [wt.HWND, ctypes.c_size_t]
+        _user32.DestroyWindow.argtypes = [wt.HWND]
+        _gdi32.CreateSolidBrush.argtypes = [wt.COLORREF]
+        _gdi32.CreateSolidBrush.restype = wt.HBRUSH
+        _gdi32.CreatePen.argtypes = [ctypes.c_int, ctypes.c_int, wt.COLORREF]
+        _gdi32.CreatePen.restype = wt.HPEN
+        _gdi32.GetStockObject.argtypes = [ctypes.c_int]
+        _gdi32.GetStockObject.restype = wt.HGDIOBJ
+        _gdi32.Rectangle.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        _gdi32.RoundRect.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        _gdi32.Ellipse.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        _gdi32.Polygon.argtypes = [wt.HDC, ctypes.POINTER(wt.POINT), ctypes.c_int]
+        _gdi32.SetBkMode.argtypes = [wt.HDC, ctypes.c_int]
+        _gdi32.SetTextColor.argtypes = [wt.HDC, wt.COLORREF]
+        _gdi32.CreateFontW.argtypes = [
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, wt.LPCWSTR,
+        ]
+        _gdi32.CreateFontW.restype = wt.HFONT
+        _kernel32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
+        _kernel32.GetModuleHandleW.restype = wt.HMODULE
+
+        def _sync_window(ohwnd: int) -> None:
+            with self._lock:
+                st = dict(self._state) if self._state else None
+            if not st or time.monotonic() > st.get("expiresAt", 0):
+                with self._lock:
+                    self._state = None
+                    self._visible = False
+                    self._visibility = "cleared"
+                _user32.ShowWindow(ohwnd, 0)  # SW_HIDE
+                return
+            thwnd = int(st.get("hwnd") or 0)
+            if not thwnd or not _user32.IsWindow(thwnd):
+                with self._lock:
+                    self._state = None
+                    self._visible = False
+                    self._visibility = "cleared"
+                _user32.ShowWindow(ohwnd, 0)
+                return
+            if _user32.IsIconic(thwnd):
+                with self._lock:
+                    self._visible = False
+                    self._visibility = "minimized"
+                _user32.ShowWindow(ohwnd, 0)
+                return
+            wx, wy, ww, wh = _window_rect(thwnd)
+            if ww <= 4 or wh <= 4:
+                with self._lock:
+                    self._visible = False
+                    self._visibility = "occluded"
+                _user32.ShowWindow(ohwnd, 0)
+                return
+            rel_box = st.get("relBox")
+            rel_pt = st.get("relPt")
+            if rel_box:
+                check_rect = (wx + rel_box[0], wy + rel_box[1], max(6, rel_box[2]), max(6, rel_box[3]))
+            else:
+                check_rect = (wx, wy, ww, wh)
+            abs_pt = (wx + rel_pt[0], wy + rel_pt[1]) if rel_pt else None
+            if not _is_rect_visible_for_hwnd(thwnd, check_rect, pointer_pt=abs_pt):
+                with self._lock:
+                    self._visible = False
+                    self._visibility = "occluded"
+                _user32.ShowWindow(ohwnd, 0)
+                return
+            with self._lock:
+                self._visible = True
+                self._visibility = "visible"
+            # HWND_TOPMOST = -1, SWP_NOACTIVATE(0x0010) | SWP_SHOWWINDOW(0x0040)
+            _user32.SetWindowPos(ohwnd, wt.HWND(-1), wx, wy, ww, wh, 0x0010 | 0x0040)
+            _user32.InvalidateRect(ohwnd, None, True)
+
+        def _paint(ohwnd: int) -> None:
+            ps = _PAINTSTRUCT()
+            hdc = _user32.BeginPaint(ohwnd, ctypes.byref(ps))
+            if not hdc:
+                return
+            try:
+                rc = wt.RECT()
+                _user32.GetClientRect(ohwnd, ctypes.byref(rc))
+                cw, ch = max(1, rc.right - rc.left), max(1, rc.bottom - rc.top)
+                bg = _gdi32.CreateSolidBrush(self.COLORKEY)
+                _user32.FillRect(hdc, ctypes.byref(rc), bg)
+                _gdi32.DeleteObject(bg)
+
+                with self._lock:
+                    st = dict(self._state) if self._state else None
+                if not st:
+                    return
+                stage = str(st.get("stage") or "observing")
+                if stage == "executed":
+                    stage = "acted"
+                is_en = str(st.get("locale") or os.environ.get("MODOT_UI_LOCALE") or "").lower().startswith("en")
+                # Windows COLORREF 是 0x00BBGGRR：#FF7A1A -> 0x001A7AFF, #14A37F -> 0x007FA314
+                accent = 0x007FA314 if stage == "verified" else 0x001A7AFF
+                if is_en:
+                    stage_txt = {"preparing": "Preparing", "acted": "Executed", "verified": "Verified"}.get(stage, "Inspecting")
+                else:
+                    stage_txt = {"preparing": "准备操作", "acted": "已执行", "verified": "已确认结果"}.get(stage, "正在查看")
+                lbl = str(st.get("label") or "").strip()
+                badge = f"Modot · {stage_txt}" + (f" · {lbl[:24]}" if lbl else "")
+
+                pen = _gdi32.CreatePen(0, 3, accent)
+                null_brush = _gdi32.GetStockObject(5)  # NULL_BRUSH
+                old_pen = _gdi32.SelectObject(hdc, pen)
+                old_br = _gdi32.SelectObject(hdc, null_brush)
+
+                rel_box = st.get("relBox")
+                rel_pt = st.get("relPt")
+
+                if not rel_box and not rel_pt:
+                    _gdi32.Rectangle(hdc, 2, 2, cw - 2, ch - 2)
+                else:
+                    if rel_box:
+                        bx = max(1, min(cw - 4, int(rel_box[0])))
+                        by = max(1, min(ch - 4, int(rel_box[1])))
+                        bw = max(6, min(cw - bx - 1, int(rel_box[2])))
+                        bh = max(6, min(ch - by - 1, int(rel_box[3])))
+                        _gdi32.RoundRect(hdc, bx, by, bx + bw, by + bh, 8, 8)
+                    if rel_pt:
+                        px = max(4, min(cw - 24, int(rel_pt[0])))
+                        py = max(4, min(ch - 24, int(rel_pt[1])))
+                        if stage == "acted":
+                            _gdi32.Ellipse(hdc, px - 12, py - 12, px + 12, py + 12)
+                        # 自定义 Modot 指针（白边黑芯 + 橙色同心圆标）
+                        pts = (wt.POINT * 4)(
+                            wt.POINT(px, py),
+                            wt.POINT(px + 16, py + 9),
+                            wt.POINT(px + 9, py + 11),
+                            wt.POINT(px + 6, py + 18),
+                        )
+                        w_pen = _gdi32.CreatePen(0, 2, 0x00FFFFFF)
+                        d_br = _gdi32.CreateSolidBrush(0x00221A1C)
+                        _gdi32.SelectObject(hdc, w_pen)
+                        _gdi32.SelectObject(hdc, d_br)
+                        _gdi32.Polygon(hdc, pts, 4)
+                        a_br = _gdi32.CreateSolidBrush(accent)
+                        _gdi32.SelectObject(hdc, a_br)
+                        _gdi32.Ellipse(hdc, px + 11, py + 11, px + 21, py + 21)
+                        w_br = _gdi32.CreateSolidBrush(0x00FFFFFF)
+                        _gdi32.SelectObject(hdc, w_br)
+                        _gdi32.Ellipse(hdc, px + 14, py + 14, px + 18, py + 18)
+                        _gdi32.SelectObject(hdc, pen)
+                        _gdi32.SelectObject(hdc, null_brush)
+                        for obj in (w_pen, d_br, a_br, w_br):
+                            _gdi32.DeleteObject(obj)
+
+                # 阶段状态胶囊标签（右上角或指针旁）
+                pill_w = min(cw - 20, max(120, len(badge) * 11 + 22))
+                pill_h = 26
+                if rel_pt:
+                    tx = max(8, min(cw - pill_w - 8, int(rel_pt[0]) + 22))
+                    ty = max(8, min(ch - pill_h - 8, int(rel_pt[1]) + 14))
+                else:
+                    tx = max(8, cw - pill_w - 14)
+                    ty = 12
+                pill_br = _gdi32.CreateSolidBrush(0x00221A1C)
+                pill_pen = _gdi32.CreatePen(0, 1, accent)
+                _gdi32.SelectObject(hdc, pill_pen)
+                _gdi32.SelectObject(hdc, pill_br)
+                _gdi32.RoundRect(hdc, tx, ty, tx + pill_w, ty + pill_h, 12, 12)
+                font = _gdi32.CreateFontW(-13, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, "Microsoft YaHei UI")
+                old_font = _gdi32.SelectObject(hdc, font)
+                _gdi32.SetBkMode(hdc, 1)  # TRANSPARENT
+                _gdi32.SetTextColor(hdc, 0x00FFFFFF)
+                trc = wt.RECT(tx + 8, ty + 3, tx + pill_w - 6, ty + pill_h - 2)
+                _user32.DrawTextW(hdc, badge, -1, ctypes.byref(trc), 0x00000024 | 0x00008000)
+                _gdi32.SelectObject(hdc, old_font)
+                _gdi32.SelectObject(hdc, old_pen)
+                _gdi32.SelectObject(hdc, old_br)
+                for obj in (font, pill_br, pill_pen, pen):
+                    _gdi32.DeleteObject(obj)
+            finally:
+                _user32.EndPaint(ohwnd, ctypes.byref(ps))
+
+        def wndproc(ohwnd, msg, wp, lp):
+            if msg == 0x0084:  # WM_NCHITTEST -> HTTRANSPARENT
+                return -1
+            if msg == 0x0021:  # WM_MOUSEACTIVATE -> MA_NOACTIVATE
+                return 3
+            if msg == 0x000F:  # WM_PAINT
+                _paint(ohwnd)
+                return 0
+            if msg == 0x0113 or msg == self.MSG_UPDATE:  # WM_TIMER / MSG_UPDATE
+                _sync_window(ohwnd)
+                return 0
+            if msg == 0x0002:  # WM_DESTROY
+                _user32.PostQuitMessage(0)
+                return 0
+            return _user32.DefWindowProcW(ohwnd, msg, wp, lp)
+
+        cb = WNDPROC(wndproc)
+        hinst = _kernel32.GetModuleHandleW(None)
+        cls = f"ModotSimFocusOverlay_{os.getpid()}"
+        wc = _WNDCLASSW(0, ctypes.cast(cb, ctypes.c_void_p), 0, 0, hinst, None, None, None, None, cls)
+        _user32.RegisterClassW(ctypes.byref(wc))
+        ex_style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST
+        ohwnd = _user32.CreateWindowExW(ex_style, cls, "", 0x80000000, 0, 0, 1, 1, None, None, hinst, None)
+        if not ohwnd:
+            self._ready.set()
+            return
+        _user32.SetLayeredWindowAttributes(ohwnd, self.COLORKEY, 255, LWA_COLORKEY)
+        try:
+            _user32.SetWindowDisplayAffinity(ohwnd, WDA_EXCLUDEFROMCAPTURE)
+        except Exception:
+            pass
+        _user32.SetTimer(ohwnd, self.TIMER_ID, 120, None)
+        self._hwnd = int(ohwnd)
+        self._tid = int(_kernel32.GetCurrentThreadId())
+        self._ready.set()
+        msg = wt.MSG()
+        while _user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            _user32.TranslateMessage(ctypes.byref(msg))
+            _user32.DispatchMessageW(ctypes.byref(msg))
+        self._hwnd = 0
+
+    def set_focus(self, *, hwnd: int, stage: str = "observing", label: str = "",
+                  element_bounds: list[int] | None = None, pointer_xy: list[int] | None = None,
+                  relative_to_window: bool = False, locale: str = "",
+                  ttl_sec: float = 12.0) -> dict:
+        if not IS_WINDOWS or not hwnd or not _user32.IsWindow(hwnd):
+            self.clear()
+            return dict(ok=False, overlayVisibility="cleared", errorCode="window_closed")
+        if _user32.IsIconic(hwnd):
+            self.clear()
+            return dict(ok=True, overlayVisibility="minimized", stage=stage)
+        stage_norm = "acted" if stage == "executed" else str(stage or "observing")
+        wx, wy, ww, wh = _window_rect(hwnd)
+        rel_box = None
+        if isinstance(element_bounds, (list, tuple)) and len(element_bounds) == 4:
+            bx, by, bw, bh = [int(v) for v in element_bounds]
+            if bw > 0 and bh > 0:
+                if relative_to_window:
+                    rel_box = (bx, by, bw, bh)
+                else:
+                    rel_box = (bx - wx, by - wy, bw, bh)
+        rel_pt = None
+        if isinstance(pointer_xy, (list, tuple)) and len(pointer_xy) == 2:
+            if relative_to_window:
+                rel_pt = (int(pointer_xy[0]), int(pointer_xy[1]))
+            else:
+                rel_pt = (int(pointer_xy[0]) - wx, int(pointer_xy[1]) - wy)
+        elif rel_box:
+            rel_pt = (rel_box[0] + rel_box[2] // 2, rel_box[1] + rel_box[3] // 2)
+
+        check_rect = (wx + rel_box[0], wy + rel_box[1], max(6, rel_box[2]), max(6, rel_box[3])) if rel_box else (wx, wy, ww, wh)
+        abs_pt = (wx + rel_pt[0], wy + rel_pt[1]) if rel_pt else None
+        visible_now = _is_rect_visible_for_hwnd(hwnd, check_rect, pointer_pt=abs_pt)
+        with self._lock:
+            self._state = dict(
+                hwnd=hwnd,
+                stage=stage_norm,
+                label=str(label or "")[:80],
+                locale=str(locale or os.environ.get("MODOT_UI_LOCALE") or ""),
+                relBox=rel_box,
+                relPt=rel_pt,
+                expiresAt=time.monotonic() + max(2.0, min(ttl_sec, 30.0)),
+            )
+            self._visibility = "visible" if visible_now else "occluded"
+        if self._ensure_started():
+            _user32.PostMessageW(self._hwnd, self.MSG_UPDATE, 0, 0)
+        return dict(
+            ok=True,
+            overlayVisibility="visible" if visible_now else "occluded",
+            stage=stage_norm,
+            windowBounds=dict(x=wx, y=wy, w=ww, h=wh),
+            elementBounds=[wx + rel_box[0], wy + rel_box[1], rel_box[2], rel_box[3]] if rel_box else None,
+            pointerXY=[wx + rel_pt[0], wy + rel_pt[1]] if rel_pt else None,
+        )
+
+    def state(self) -> dict:
+        with self._lock:
+            st = dict(self._state) if self._state else None
+            vis = self._visibility
+            flag = self._visible
+        ohwnd = int(self._hwnd or 0)
+        win_vis = bool(IS_WINDOWS and ohwnd and _user32.IsWindow(ohwnd) and _user32.IsWindowVisible(ohwnd))
+        return dict(
+            ok=True,
+            overlayHwnd=ohwnd,
+            overlayVisibility=vis,
+            visibleFlag=flag,
+            isWindowVisible=win_vis,
+            stage=(st or {}).get("stage") or "cleared",
+        )
+
+    def clear(self) -> dict:
+        with self._lock:
+            self._state = None
+            self._visible = False
+            self._visibility = "cleared"
+        if self._hwnd:
+            try:
+                _user32.PostMessageW(self._hwnd, self.MSG_UPDATE, 0, 0)
+            except Exception:
+                pass
+        return dict(ok=True, cleared=True, overlayVisibility="cleared")
+
+    def close(self) -> None:
+        self.clear()
+        if self._hwnd:
+            try:
+                _user32.PostMessageW(self._hwnd, 0x0010, 0, 0)  # WM_CLOSE
+            except Exception:
+                pass
+        if self._tid:
+            try:
+                _user32.PostThreadMessageW(self._tid, WM_QUIT, 0, 0)
+            except Exception:
+                pass
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=0.6)
+        self._hwnd = 0
+        self._tid = 0
+
+
 # ─────────────────────────── 核心执行器 ───────────────────────────
 
 class DesktopHelperEngine:
@@ -423,6 +933,7 @@ class DesktopHelperEngine:
         self._walker_ptr = 0
         self._snapshots: dict[str, dict] = {}
         self._snap_seq = 0
+        self._overlay = _Win32FocusOverlay()
         self._self_elevated = bool(_is_process_elevated(None))
         if IS_WINDOWS:
             try:
@@ -443,6 +954,10 @@ class DesktopHelperEngine:
                     self._walker_ptr = walker.value
 
     def close(self) -> None:
+        try:
+            self._overlay.close()
+        except Exception:
+            pass
         _com_release(self._walker_ptr)
         _com_release(self._uia_ptr)
         self._walker_ptr = 0
@@ -488,6 +1003,8 @@ class DesktopHelperEngine:
                 return True
             bounds = _window_rect(h)
             elev = _is_process_elevated(int(pid.value))
+            cls_name = _window_class(h)
+            ext_browser = _is_external_browser(cls_name, app_name)
             found.append(dict(
                 targetId=f"win:{h:x}",
                 hwnd=h,
@@ -495,13 +1012,18 @@ class DesktopHelperEngine:
                 backend="host_desktop",
                 title=title,
                 appName=app_name,
-                className=_window_class(h),
+                className=cls_name,
                 pid=int(pid.value),
                 processExe=exe,
                 bounds=dict(x=bounds[0], y=bounds[1], w=bounds[2], h=bounds[3]),
                 state="minimized" if minimized else ("visible" if h == fg else "visible_background"),
                 elevated=bool(elev),
                 hasUnsavedHint=_has_unsaved_hint(title),
+                canObserve=not minimized,
+                canUiaControl=not minimized,
+                isolatedInput=False,
+                isExternalBrowser=ext_browser,
+                **({"unavailableReason": "window_minimized"} if minimized else {}),
             ))
             return True
 
@@ -539,14 +1061,14 @@ class DesktopHelperEngine:
         finally:
             _oleaut32.SafeArrayDestroy(sa)
 
-    def _element_info(self, el_ptr: int, eid: str) -> dict | None:
+    def _element_info(self, el_ptr: int, eid: str, *, include_full_text: bool = False) -> dict | None:
         ct = ctypes.c_int(0)
         _vtbl_call(el_ptr, 21, ctypes.c_long, [ctypes.POINTER(ctypes.c_int)], ctypes.byref(ct))
         role = UIA_CONTROL_TYPES.get(ct.value, f"Type_{ct.value}")
 
         name_b = ctypes.c_void_p()
         _vtbl_call(el_ptr, 23, ctypes.c_long, [ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(name_b))
-        name = _bstr_to_str(name_b.value)
+        raw_name = _bstr_to_str(name_b.value)
 
         aid_b = ctypes.c_void_p()
         _vtbl_call(el_ptr, 29, ctypes.c_long, [ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(aid_b))
@@ -563,7 +1085,7 @@ class DesktopHelperEngine:
         bounds = [int(rc.left), int(rc.top), max(0, int(rc.right - rc.left)), max(0, int(rc.bottom - rc.top))]
 
         patterns = []
-        value_preview = None
+        raw_value = None
         for pname, pid, piid in (
             ("Invoke", UIA_INVOKE_PATTERN_ID, IID_INVOKE),
             ("SelectionItem", UIA_SELECTION_ITEM_PATTERN_ID, IID_SELECTION_ITEM),
@@ -585,17 +1107,17 @@ class DesktopHelperEngine:
                     if _vtbl_call(p_ptr.value, 4, ctypes.c_long, [ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(vb)) == 0:
                         raw_v = _bstr_to_str(vb.value)
                         if raw_v:
-                            value_preview = raw_v[:240]
+                            raw_value = raw_v
                 _com_release(p_ptr)
 
-        if not (patterns or name or aid or role in {"Custom", "DataItem", "Edit", "Document"}):
+        if not (patterns or raw_name or aid or role in {"Custom", "DataItem", "Edit", "Document"}):
             return None
 
         rid = self._element_runtime_id(el_ptr)
         item = dict(
             elementId=eid,
             role=role,
-            name=name[:200],
+            name=raw_name[:200],
             aid=aid[:120],
             enabled=bool(enabled.value),
             offscreen=bool(offscreen.value),
@@ -603,53 +1125,108 @@ class DesktopHelperEngine:
             bounds=bounds,
             runtimeId=rid,
         )
-        if value_preview is not None:
-            item["value"] = value_preview
+        if raw_value is not None:
+            item["value"] = raw_value[:240]
+        if include_full_text:
+            # 控件摘要照旧压缩，但正文收集使用未经 200 字截断的原始文本，避免较长段落被静默裁断
+            if raw_name:
+                item["_fullName"] = raw_name
+            if raw_value:
+                item["_fullValue"] = raw_value
         return item
 
-    def _walk_uia(self, root_ptr: int, max_nodes: int = 160) -> list[dict]:
-        """广度优先遍历原生 COM ControlViewWalker，提取精简控件清单。"""
+    def _walk_uia(
+        self,
+        root_ptr: int,
+        max_nodes: int = 160,
+        *,
+        start_index: int = 0,
+        source_hwnd: int = 0,
+        skip_empty_containers: bool = False,
+        visited_multiplier: int = 4,
+        text_collector: list[str] | None = None,
+        text_meta: dict | None = None,
+        stop_at_document: bool = False,
+        found_documents: list[int] | None = None,
+    ) -> list[dict]:
+        """广度优先遍历原生 COM ControlViewWalker，提取精简控件清单（支持网页 Document 子树独立预算与完整正文提取）。"""
         if not self._walker_ptr or not root_ptr:
             return []
         out: list[dict] = []
-        # 队列里持有需释放的 COM 指针（root_ptr 由外层释放，不加入 owned）
         queue: list[tuple[int, bool]] = [(root_ptr, False)]
         visited = 0
+        max_visited = max(max_nodes * visited_multiplier, 240)
+        seen_texts: set[str] = set()
+        _CONTAINER_ROLES = {"Pane", "Group", "Custom", "Table", "List", "DataGrid", "Header"}
+        _TEXT_ROLES = {"Text", "Hyperlink", "ListItem", "DataItem", "Document", "Button", "TabItem", "TreeItem", "Edit"}
+        _SINGLE_NODE_TEXT_LIMIT = 12000
         try:
-            while queue and len(out) < max_nodes and visited < max_nodes * 4:
+            while queue and len(out) < max_nodes and visited < max_visited:
                 cur_ptr, owned = queue.pop(0)
                 visited += 1
+                descend = True
                 try:
-                    info = self._element_info(cur_ptr, f"el_{len(out)}")
+                    info = self._element_info(cur_ptr, f"el_{start_index + len(out)}", include_full_text=(text_collector is not None))
                     if info is not None:
-                        out.append(info)
-                    child = ctypes.c_void_p()
-                    hr_c = _vtbl_call(
-                        self._walker_ptr, 4, ctypes.c_long,
-                        [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)],
-                        cur_ptr, ctypes.byref(child),
-                    )
-                    if hr_c == 0 and child.value:
-                        c_ptr = child.value
-                        while c_ptr and len(queue) < max_nodes * 3:
-                            queue.append((c_ptr, True))
-                            nxt = ctypes.c_void_p()
-                            hr_n = _vtbl_call(
-                                self._walker_ptr, 6, ctypes.c_long,
-                                [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)],
-                                c_ptr, ctypes.byref(nxt),
-                            )
-                            c_ptr = nxt.value if (hr_n == 0 and nxt.value) else 0
+                        full_name = str(info.pop("_fullName", "") or "")
+                        full_val = str(info.pop("_fullValue", "") or "")
+                        if source_hwnd:
+                            info["sourceHwnd"] = source_hwnd
+                        if info["role"] == "Document" and stop_at_document and found_documents is not None and visited > 1:
+                            # 外层遍历遇到 Document 节点时先记下并留给专门的网页子树遍历（AddRef 保持存活）
+                            _vtbl_call(cur_ptr, 1, wt.ULONG, [])
+                            found_documents.append(cur_ptr)
+                            descend = False
+                        if text_collector is not None and info["role"] in _TEXT_ROLES:
+                            if info.get("offscreen"):
+                                if (full_name.strip() or full_val.strip()) and text_meta is not None:
+                                    text_meta["offscreenTextSkipped"] = True
+                            else:
+                                for raw_piece in (full_name.strip(), full_val.strip()):
+                                    if not raw_piece or len(raw_piece) < 2:
+                                        continue
+                                    if len(raw_piece) > _SINGLE_NODE_TEXT_LIMIT:
+                                        raw_piece = raw_piece[:_SINGLE_NODE_TEXT_LIMIT]
+                                        if text_meta is not None:
+                                            text_meta["singleNodeTruncated"] = True
+                                    if raw_piece not in seen_texts:
+                                        seen_texts.add(raw_piece)
+                                        text_collector.append(raw_piece)
+                        keep = True
+                        if skip_empty_containers and info["role"] in _CONTAINER_ROLES and not info.get("patterns") and not info.get("name"):
+                            keep = False
+                        if keep:
+                            out.append(info)
+                    if descend:
+                        child = ctypes.c_void_p()
+                        hr_c = _vtbl_call(
+                            self._walker_ptr, 4, ctypes.c_long,
+                            [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)],
+                            cur_ptr, ctypes.byref(child),
+                        )
+                        if hr_c == 0 and child.value:
+                            c_ptr = child.value
+                            while c_ptr and len(queue) < max_visited:
+                                queue.append((c_ptr, True))
+                                nxt = ctypes.c_void_p()
+                                hr_n = _vtbl_call(
+                                    self._walker_ptr, 6, ctypes.c_long,
+                                    [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)],
+                                    c_ptr, ctypes.byref(nxt),
+                                )
+                                c_ptr = nxt.value if (hr_n == 0 and nxt.value) else 0
                 finally:
                     if owned:
                         _com_release(cur_ptr)
+            if queue and text_meta is not None:
+                text_meta["treeBudgetTruncated"] = True
         finally:
             for ptr, owned in queue:
                 if owned:
                     _com_release(ptr)
         return out
 
-    def _find_element_by_ref(self, root_ptr: int, *, runtime_id=None, aid="", name="", role="") -> int:
+    def _find_element_by_ref(self, root_ptr: int, *, runtime_id=None, aid="", name="", role="", max_visited: int = 3200) -> int:
         """在目标窗口子树内重新定位控件（优先按精确 runtimeId，次按 aid/name/role），返回 AddRef 后的 COM 指针。"""
         if not self._walker_ptr or not root_ptr:
             return 0
@@ -658,7 +1235,7 @@ class DesktopHelperEngine:
         fallback = 0
         visited = 0
         try:
-            while queue and visited < 800:
+            while queue and visited < max_visited:
                 cur_ptr, owned = queue.pop(0)
                 visited += 1
                 matched = False
@@ -783,7 +1360,8 @@ class DesktopHelperEngine:
 
     # -------- 4. 观测窗口 --------
     def observe_window(self, *, hwnd: int, capture: str = "none", crop_bounds=None,
-                       element_id: str | None = None, max_nodes: int = 160) -> dict:
+                       element_id: str | None = None, max_nodes: int = 160,
+                       text_offset: int = 0, max_text_chars: int = 6000) -> dict:
         if not IS_WINDOWS:
             return dict(ok=False, errorCode="unsupported_os", error="桌面助手仅支持 Windows")
         t0 = time.monotonic()
@@ -796,6 +1374,11 @@ class DesktopHelperEngine:
         elevated = bool(_is_process_elevated(int(pid.value)))
         title = _window_title(hwnd)
         w_rect = _window_rect(hwnd)
+        cls_name = _window_class(hwnd)
+        exe = _process_image_path(int(pid.value))
+        app_name = Path(exe).name if exe else cls_name
+        is_chromium = _is_chromium_window(cls_name, app_name)
+        ext_browser = _is_external_browser(cls_name, app_name)
 
         if state == "minimized":
             return dict(
@@ -804,19 +1387,127 @@ class DesktopHelperEngine:
                 windowState="minimized",
                 targetId=f"win:{hwnd:x}",
                 title=title,
+                appName=app_name,
                 elevated=elevated,
                 error="目标窗口处于最小化状态，无法读取完整控件或实时画面。",
             )
 
-        controls = []
+        controls: list[dict] = []
+        doc_texts: list[str] = []
+        text_meta: dict = dict(treeBudgetTruncated=False, singleNodeTruncated=False, offscreenTextSkipped=False)
+        document_found = False
+        web_content_count = 0
+        node_limit = max(10, min(int(max_nodes), 400))
+
         if self._uia_ptr:
+            render_hwnd = _find_chromium_render_hwnd(hwnd) if is_chromium else 0
+            if is_chromium:
+                _wake_chromium_uia(hwnd, render_hwnd)
+
+            doc_controls: list[dict] = []
+            # 1. 对 Chromium/Edge 优先直挂 Chrome_RenderWidgetHostHWND 网页文档子树（不被外层工具栏控件挤占）
+            if render_hwnd:
+                doc_budget = max(node_limit - 36, node_limit // 2)
+                for attempt in range(2):
+                    doc_ptr = ctypes.c_void_p()
+                    hr_d = _vtbl_call(self._uia_ptr, 6, ctypes.c_long, [wt.HWND, ctypes.POINTER(ctypes.c_void_p)], render_hwnd, ctypes.byref(doc_ptr))
+                    if hr_d == 0 and doc_ptr.value:
+                        try:
+                            doc_texts.clear()
+                            text_meta.update(treeBudgetTruncated=False, singleNodeTruncated=False, offscreenTextSkipped=False)
+                            doc_controls = self._walk_uia(
+                                doc_ptr.value,
+                                max_nodes=doc_budget,
+                                source_hwnd=render_hwnd,
+                                skip_empty_containers=True,
+                                visited_multiplier=24,
+                                text_collector=doc_texts,
+                                text_meta=text_meta,
+                            )
+                        finally:
+                            _com_release(doc_ptr)
+                    if len(doc_controls) > 1:
+                        document_found = True
+                        break
+                    if attempt == 0:
+                        time.sleep(0.18)
+
+            # 2. 遍历顶层窗口（外部浏览器若未拿到 Document 子树，绝不把外层浏览器工具栏文字误标为网页正文）
             el_ptr = ctypes.c_void_p()
             hr = _vtbl_call(self._uia_ptr, 6, ctypes.c_long, [wt.HWND, ctypes.POINTER(ctypes.c_void_p)], hwnd, ctypes.byref(el_ptr))
             if hr == 0 and el_ptr.value:
+                found_docs: list[int] = []
                 try:
-                    controls = self._walk_uia(el_ptr.value, max_nodes=max(10, min(int(max_nodes), 400)))
+                    outer_budget = min(36, max(12, node_limit - len(doc_controls))) if doc_controls else node_limit
+                    collect_outer_text = (not doc_controls) and (not ext_browser)
+                    outer_controls = self._walk_uia(
+                        el_ptr.value,
+                        max_nodes=outer_budget,
+                        source_hwnd=hwnd,
+                        skip_empty_containers=is_chromium,
+                        visited_multiplier=12 if is_chromium else 4,
+                        text_collector=doc_texts if collect_outer_text else None,
+                        text_meta=text_meta if collect_outer_text else None,
+                        stop_at_document=is_chromium and not doc_controls,
+                        found_documents=found_docs if (is_chromium and not doc_controls) else None,
+                    )
+                    controls.extend(outer_controls)
+                    # 若 Chromium 未暴露独立 Chrome_RenderWidgetHostHWND，但在外层树里遇到了 Document 节点，给它单独预算深挖
+                    if not doc_controls and found_docs:
+                        document_found = True
+                        doc_budget = max(node_limit - min(len(outer_controls), 40), node_limit // 2)
+                        if len(controls) > 40:
+                            controls = controls[:40]
+                        doc_texts.clear()
+                        text_meta.update(treeBudgetTruncated=False, singleNodeTruncated=False, offscreenTextSkipped=False)
+                        for d_ptr in found_docs:
+                            sub = self._walk_uia(
+                                d_ptr,
+                                max_nodes=max(10, doc_budget - len(doc_controls)),
+                                start_index=len(controls) + len(doc_controls),
+                                source_hwnd=hwnd,
+                                skip_empty_containers=True,
+                                visited_multiplier=24,
+                                text_collector=doc_texts,
+                                text_meta=text_meta,
+                            )
+                            doc_controls.extend(sub)
+                            if len(doc_controls) >= doc_budget:
+                                text_meta["treeBudgetTruncated"] = True
+                                break
                 finally:
+                    for d_ptr in found_docs:
+                        _com_release(d_ptr)
                     _com_release(el_ptr)
+
+            if doc_controls:
+                document_found = True
+                web_content_count = len(doc_controls)
+                base_idx = len(controls)
+                for offset, item in enumerate(doc_controls):
+                    item["elementId"] = f"el_{base_idx + offset}"
+                    controls.append(item)
+            else:
+                document_found = any(c.get("role") == "Document" for c in controls)
+                if ext_browser and not document_found:
+                    doc_texts.clear()
+
+        text_off = max(0, int(text_offset or 0))
+        text_lim = max(200, min(int(max_text_chars or 6000), 20000))
+        content_text_full = "\n".join(doc_texts).strip()
+        content_text = content_text_full[text_off:text_off + text_lim] if content_text_full else ""
+        content_text_has_more = (text_off + len(content_text)) < len(content_text_full)
+        trunc_reasons: list[str] = []
+        if content_text_has_more:
+            trunc_reasons.append("slice_limit")
+        if text_meta.get("treeBudgetTruncated"):
+            trunc_reasons.append("tree_budget_limit")
+        if text_meta.get("singleNodeTruncated"):
+            trunc_reasons.append("single_node_limit")
+        if text_meta.get("offscreenTextSkipped"):
+            trunc_reasons.append("offscreen_nodes_present")
+        content_text_complete = bool(content_text_full) and (not trunc_reasons)
+        content_text_source = "uia_document_tree" if document_found else "uia_window_controls"
 
         self._snap_seq += 1
         snap_ver = f"sv_{self._snap_seq:04d}"
@@ -856,7 +1547,14 @@ class DesktopHelperEngine:
             snapshotVersion=snap_ver,
             executionBackend="host_desktop_elevated" if self._self_elevated else "host_desktop",
             inputIsolation="non_intrusive_uia",
+            canObserve=True,
+            canUiaControl=True,
+            isolatedInput=False,
+            isExternalBrowser=ext_browser,
+            documentFound=document_found,
+            webContentControlCount=web_content_count,
             title=title,
+            appName=app_name,
             pid=int(pid.value),
             elevated=elevated,
             selfElevated=self._self_elevated,
@@ -864,7 +1562,17 @@ class DesktopHelperEngine:
             bounds=dict(x=w_rect[0], y=w_rect[1], w=w_rect[2], h=w_rect[3]),
             elapsedMs=int((time.monotonic() - t0) * 1000),
             controlCount=len(controls),
-            controls=[{k: v for k, v in c.items() if k != "runtimeId"} for c in controls],
+            controls=[{k: v for k, v in c.items() if k not in {"runtimeId", "sourceHwnd"}} for c in controls],
+            **({
+                "contentText": content_text,
+                "contentTextOffset": text_off,
+                "contentTextLength": len(content_text_full),
+                "contentTextHasMore": content_text_has_more,
+                **({"contentTextNextOffset": text_off + len(content_text)} if content_text_has_more else {}),
+                "contentTextComplete": content_text_complete,
+                "contentTextSource": content_text_source,
+                **({"contentTextTruncatedReasons": trunc_reasons} if trunc_reasons else {}),
+            } if content_text_full else {}),
             **({"image": image} if image else {}),
             **({"captureError": capture_error} if capture_error else {}),
         )
@@ -901,22 +1609,42 @@ class DesktopHelperEngine:
                     snap_el = snap["controls"][element_id]
                     break
 
-        root_ptr = ctypes.c_void_p()
-        hr = _vtbl_call(self._uia_ptr, 6, ctypes.c_long, [wt.HWND, ctypes.POINTER(ctypes.c_void_p)], hwnd, ctypes.byref(root_ptr))
-        if hr != 0 or not root_ptr.value:
-            return dict(ok=False, errorCode="uia_attach_failed", inputOccupied=False, error="无法挂载目标窗口 UIA 树")
+        search_hwnds: list[int] = []
+        snap_src = int((snap_el or {}).get("sourceHwnd") or 0)
+        if snap_src and _user32.IsWindow(snap_src):
+            search_hwnds.append(snap_src)
+        if hwnd not in search_hwnds:
+            search_hwnds.append(hwnd)
 
+        root_ptr = ctypes.c_void_p()
         target_ptr = 0
-        try:
-            target_ptr = self._find_element_by_ref(
-                root_ptr.value,
+        for candidate_hwnd in search_hwnds:
+            cand_root = ctypes.c_void_p()
+            hr = _vtbl_call(self._uia_ptr, 6, ctypes.c_long, [wt.HWND, ctypes.POINTER(ctypes.c_void_p)], candidate_hwnd, ctypes.byref(cand_root))
+            if hr != 0 or not cand_root.value:
+                continue
+            found_ptr = self._find_element_by_ref(
+                cand_root.value,
                 runtime_id=(snap_el or {}).get("runtimeId"),
                 aid=aid or (snap_el or {}).get("aid", ""),
                 name=name or (snap_el or {}).get("name", ""),
                 role=(snap_el or {}).get("role", ""),
             )
-            if not target_ptr:
-                return dict(ok=False, errorCode="element_not_found", inputOccupied=False, error="未在当前窗口找到目标控件，请先重新观测")
+            if found_ptr:
+                root_ptr = cand_root
+                target_ptr = found_ptr
+                break
+            _com_release(cand_root)
+
+        if not target_ptr:
+            return dict(ok=False, errorCode="element_not_found", inputOccupied=False, error="未在当前窗口找到目标控件，请先重新观测")
+
+        w_rect = _window_rect(hwnd)
+        el_rc = wt.RECT()
+        _vtbl_call(target_ptr, 43, ctypes.c_long, [ctypes.POINTER(wt.RECT)], ctypes.byref(el_rc))
+        el_bounds = [int(el_rc.left), int(el_rc.top), max(0, int(el_rc.right - el_rc.left)), max(0, int(el_rc.bottom - el_rc.top))]
+
+        try:
 
             fg_before = int(_user32.GetForegroundWindow() or 0)
             action_l = (action or "").lower()
@@ -1008,6 +1736,8 @@ class DesktopHelperEngine:
                 action=action_l,
                 inputOccupied=False,
                 focusStolenByApp=focus_stolen,
+                elementBounds=el_bounds,
+                windowBounds=dict(x=w_rect[0], y=w_rect[1], w=w_rect[2], h=w_rect[3]),
             )
             if verified_value is not None:
                 res["verifiedValue"] = verified_value
@@ -1231,6 +1961,9 @@ class DesktopHelperEngine:
                 hook_thread.join(timeout=0.5)
 
         if abort_reason in {"target_focus_lost", "input_failed"}:
+            ov = getattr(self, "_overlay", None)
+            if ov is not None:
+                ov.clear()
             return dict(
                 ok=False, status=abort_reason, errorCode=abort_reason,
                 inputOccupied=False, completedStepIndex=completed, totalSteps=len(steps),
@@ -1239,6 +1972,9 @@ class DesktopHelperEngine:
                        else "Windows 未接受输入，已停止后续操作。请核对已完成的部分。"),
             )
         if abort_ev.is_set():
+            ov = getattr(self, "_overlay", None)
+            if ov is not None:
+                ov.clear()
             return dict(
                 ok=False,
                 status="reclaimed_by_user",
@@ -1275,6 +2011,8 @@ class DesktopHelperEngine:
                 crop_bounds=params.get("crop_bounds"),
                 element_id=params.get("element_id"),
                 max_nodes=int(params.get("max_nodes") or 160),
+                text_offset=int(params.get("text_offset") or 0),
+                max_text_chars=int(params.get("max_text_chars") or 6000),
             )
         if method == "act_uia":
             return self.act_uia(
@@ -1294,6 +2032,21 @@ class DesktopHelperEngine:
                 check_active_user_input=bool(params.get("check_active_user_input", True)),
                 enable_physical_brake=bool(params.get("enable_physical_brake", True)),
             )
+        if method == "set_focus_overlay":
+            return self._overlay.set_focus(
+                hwnd=int(params.get("hwnd") or 0),
+                stage=str(params.get("stage") or "observing"),
+                label=str(params.get("label") or ""),
+                element_bounds=params.get("elementBounds") or params.get("bounds"),
+                pointer_xy=params.get("pointerXY"),
+                relative_to_window=bool(params.get("relativeToWindow", False)),
+                locale=str(params.get("locale") or ""),
+                ttl_sec=float(params.get("ttlSec") or 12.0),
+            )
+        if method == "clear_focus_overlay":
+            return self._overlay.clear()
+        if method == "get_focus_overlay_state":
+            return self._overlay.state()
         return dict(ok=False, errorCode="unknown_method", error=f"未知助手指令：{method}")
 
 

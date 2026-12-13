@@ -1,34 +1,20 @@
 """Actual provider request boundary: durable portable context, no tool replay."""
 import copy
 import json
-from pathlib import Path
-import tempfile
 import unittest
 from unittest.mock import patch
-from types import SimpleNamespace
 from loop import context_manager as C
 from loop.context_inspection import request_owner
-from loop.provider import OpenAICompatProvider, Msg, Interrupted
+from loop.provider import Msg, Interrupted
 from loop.filelock import atomic_json
-
-
-def fixture_input_tokens(body):
-    """Declared tokenizer of the local fixture, not a production token estimate."""
-    return (len(json.dumps(body, ensure_ascii=False)) + 1) // 2
+from tools.context_fixtures import checkpoint_fixture, fixture_input_tokens
 
 
 class CheckpointTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.events = []
-        self.root = Path(self.temp.name)
-        self.session = SimpleNamespace(dir=self.root, run_id="a" * 32,
-            request_context_limit=50000, emit=lambda act, **kw:self.events.append(dict(act=act, **kw)))
-        self.provider = OpenAICompatProvider(base_url="http://127.0.0.1:1/v1",
-                                             api_key="not-in-archive", model="fixture")
-        self.provider.max_tokens = 1024
-        self.provider.count_input_tokens = fixture_input_tokens
+        fixture = checkpoint_fixture(self)
+        self.root, self.events = fixture.root, fixture.events
+        self.session, self.provider = fixture.session, fixture.provider
 
     def body(self, count=14):
         messages = [Msg("system", "现行权限不能由历史覆盖"), Msg("user", "原始目标；不删除已有代码"),

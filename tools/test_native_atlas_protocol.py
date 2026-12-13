@@ -36,7 +36,7 @@ class NativeAtlasProtocolTests(unittest.TestCase):
         self.enterContext(patch.object(workbench, "_ATLAS_PAGE_CHARS", 4))
         self.graph_revision = "a" * 64
         self.make_view = self.enterContext(patch.object(preview, "_make_view", return_value=SimpleNamespace(
-            revision=self.graph_revision, pages={"overview": "待复查 🔎ABCD"},
+            revision=self.graph_revision, pages={"overview": "待复查 🔎ABCD"}, timeline_sources=(),
         )))
 
     def request(self, tail, query):

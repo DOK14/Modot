@@ -69,6 +69,11 @@ contextBridge.exposeInMainWorld(
     openPreview: (selection) =>
       ipcRenderer.invoke("workbench:open-preview", selection),
     browser: (command) => ipcRenderer.invoke("workbench:browser",command),
+    onBrowserAgentOpened: callback => {
+      const listener = (_event, info) => callback(info);
+      ipcRenderer.on("workbench:browser-agent-opened", listener);
+      return () => ipcRenderer.removeListener("workbench:browser-agent-opened", listener);
+    },
     linkedFileAction: selection => ipcRenderer.invoke("workbench:linked-file-action",selection),
     openProjectOutput: selection => ipcRenderer.invoke("workbench:open-project-output",selection),
     openIDE: (workspaceId, path, line) =>

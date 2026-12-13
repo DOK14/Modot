@@ -282,7 +282,10 @@ module.exports = function install({
     fs.mkdirSync(directory,{recursive:true});
     const file=path.join(directory,'browser-history.jsonl');
     if(fs.existsSync(file)&&fs.statSync(file).size>10*1024*1024)throw Error('浏览记录保留区已满');
-    fs.appendFileSync(file,JSON.stringify({...value,at:value.at||new Date().toISOString(),actor:'human'})+'\n','utf8');
+    fs.appendFileSync(file,JSON.stringify({...value,at:value.at||new Date().toISOString(),actor:value?.actor||'human'})+'\n','utf8');
+  },onAgentTabOpened:info=>{
+    const win=getWindow();
+    if(win&&!win.isDestroyed())win.webContents.send('workbench:browser-agent-opened',info);
   }});
   ipcMain.handle('workbench:browser',async(event,body)=>{
     origin(event);
@@ -328,8 +331,10 @@ module.exports = function install({
       const body=chunks.length?JSON.parse(Buffer.concat(chunks).toString('utf8')):{};
       let out;
       if(req.url==='/cdp/list')out=browser.cdpList(body.query||'');
+      else if(req.url==='/cdp/open')out=await browser.cdpOpen(body);
       else if(req.url==='/cdp/observe')out=await browser.cdpObserve(body.id,body);
       else if(req.url==='/cdp/act')out=await browser.cdpAct(body.id,body);
+      else if(req.url==='/cdp/focus'&&typeof browser.cdpFocus==='function')out=await browser.cdpFocus(body.id,body);
       else{res.writeHead(404,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:false,error:'not_found'}));return;}
       res.writeHead(200,{'Content-Type':'application/json; charset=utf-8'});
       res.end(JSON.stringify(out));

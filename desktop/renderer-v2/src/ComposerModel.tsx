@@ -29,6 +29,7 @@ type EffectiveModel = {
   profileId?: string;
   capabilities?: ModelCapabilities;
   capabilityDiscovery?: boolean;
+  adaptiveReasoning?: boolean;
   reasoningEffort?: string;
   reasoningSource?: "env" | "profile" | "credentials";
 };
@@ -164,6 +165,7 @@ export function ComposerModel({ control, sessionBudget, budgetDisabled, onResetS
   const defaultEffort = capabilities?.defaultReasoningEffort;
   const profileId = effective?.profileId ?? "";
   const environmentEffort = effective?.reasoningSource === "env";
+  const adaptiveHint = t("首轮使用端点默认档，之后由模型根据下一步任务选择思考档。");
   const formatLimit = (value?: number) => typeof value === "number" && value > 0
     ? value.toLocaleString(locale) : t("未知");
 
@@ -320,6 +322,18 @@ export function ComposerModel({ control, sessionBudget, budgetDisabled, onResetS
               >
                 {defaultEffort ? t("默认·{effort}", { effort: defaultEffort }) : t("默认")}
               </button>
+              {effective?.adaptiveReasoning && (
+                <button
+                  type="button"
+                  data-model-reasoning-option="adaptive"
+                  aria-pressed={effort === "adaptive"}
+                  disabled={!canSelect || environmentEffort}
+                  title={adaptiveHint}
+                  onClick={() => void chooseReasoning(profileId, "adaptive")}
+                >
+                  {t("自动")}
+                </button>
+              )}
               {efforts.map(value => (
                 <button
                   key={value}
@@ -335,6 +349,8 @@ export function ComposerModel({ control, sessionBudget, budgetDisabled, onResetS
             </div>
           </div>
         )}
+
+        {effort === "adaptive" && !environmentEffort && <small role="status">{adaptiveHint}</small>}
 
         {currentModel && (
           <details className="composer-model-details">

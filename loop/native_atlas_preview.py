@@ -20,7 +20,9 @@ from atlas_core.git_compare import local_master_revision, symbol_unified_diff, u
 from atlas_core.graph import build_graph
 from atlas_core.shared_projects import SharedProjects, shared_cache_root
 from atlas_core.ts_extractor import TypeScriptExtractionError, TypeScriptExtractor
-from atlas_core.turns import baseline_is_current, merge_turn_bundle
+from atlas_core.turns import (
+    baseline_is_current, merge_turn_bundle, repository_turns, resolve_repository_turn, same_repository,
+)
 
 
 class _InMemoryEngine(AtlasEngine):
@@ -59,6 +61,8 @@ class _View:
     symbols: dict
     live: bool
     working_changed_count: int | None
+    source_auth: dict | None = None
+    timeline_sources: tuple = ()
 
 
 # snapshot 保存提取结果，sources 是这次进入提取器的原始字节，键为检出目录内的相对路径。
@@ -98,7 +102,7 @@ _PUBLICATION_LOCK = Lock()
 _PUBLICATIONS = {}
 _LOG = logging.getLogger(__name__)
 _SCOPES = {"working", "master", "task", "baseline", "unrecorded"}
-_RETAINED_SCOPE = re.compile(r"(?:run|turn|topic):[A-Za-z0-9_.-]{1,128}\Z")
+_RETAINED_SCOPE = re.compile(r"(?:run|turn|topic|repo:[0-9a-f]{64}):[A-Za-z0-9_.-]{1,128}\Z")
 
 
 # 与 loop/leaks.py 全部模式严格保持“零漏报超集”关系的字面锚点快筛：
@@ -365,7 +369,77 @@ def _retained_scopes(auth):
     return result + [{"id": f"run:{run}", "label": f"运行 {run}", "runId": run} for run in reversed(runs)]
 
 
-def _timeline(auth, workspace, scope, can_compare_master, changed_count, ledger):
+def _listed(thread):
+    return thread.get("projectless") and not thread.get("archived") and not thread.get("deletionPending")
+
+
+def _indexed_sessions(auth):
+    """Use registered paths only to skip absent indexes, never to grant access."""
+    from .atlas_annotations import turn_owner
+    from .windows_paths import io_path
+
+    root = Path(auth["path"])
+    if not W.checkout_marker(root):
+        return
+    directory = io_path(index.atlas_graph_path(root).parent / "atlas-turns", tree=True)
+    data = W.registry()
+    for thread in data["threads"].values():
+        if not _listed(thread):
+            continue
+        cid = thread["id"]
+        project = data.get("projects", {}).get(thread.get("projectId"), {})
+        candidates = list(thread.get("codeWorktrees", {}).values())
+        candidates.append(thread.get("workResource"))
+        candidates.extend(project.get("resources", {}).get(rid) for rid in thread.get("resourceIds", ()))
+        for item in candidates:
+            if not item or not item.get("path") or (cid, item["id"]) == (auth["conversationId"], auth["resourceId"]):
+                continue
+            owner = turn_owner(cid, item["id"], Path(item["path"]))
+            if (directory / owner).is_dir():
+                yield thread
+                break
+
+
+def _repository_sources(auth):
+    """Resolve the same code roots as the Workroom, including active linked worktrees."""
+    from . import project_workroom
+    from .atlas_annotations import turn_ledger
+
+    sources, bindings = [], {}
+    for thread in _indexed_sessions(auth):
+        cid = thread["id"]
+        try:
+            context = project_workroom.context(cid)
+        except W.Problem:
+            continue  # An unavailable conversation cannot supply a history entry.
+        if context["status"] != "ready":
+            continue
+        for item in context["roots"]:
+            rid = item["resourceId"]
+            if (cid, rid) == (auth["conversationId"], auth["resourceId"]):
+                continue
+            try:
+                source = native_atlas.authority(cid, rid, context["scopeRevision"])
+                if not same_repository(auth["path"], source["path"]):
+                    continue
+                ledger = turn_ledger(source, existing_only=True)
+            except (W.Problem, BoundaryError):
+                continue
+            if ledger is not None:
+                key = json.dumps([cid, rid], ensure_ascii=False)
+                bindings[key] = source
+                sources.append((key, ledger, thread.get("title") or item["name"]))
+    return sources, bindings
+
+
+def _recheck_source(auth, source):
+    thread = W.registry()["threads"].get(source["conversationId"], {})
+    if not _listed(thread) or not same_repository(auth["path"], source["path"]):
+        raise W.Problem("resource_denied", "原会话或工作树已不可访问，请刷新图谱", 403)
+    native_atlas._recheck(source)
+
+
+def _timeline(auth, workspace, scope, can_compare_master, changed_count, ledger, sources):
     if scope == "working":
         working_count = changed_count
     else:
@@ -378,6 +452,7 @@ def _timeline(auth, workspace, scope, can_compare_master, changed_count, ledger)
         can_compare_master=can_compare_master, active_scope=scope,
     )
     timeline.update(retainedScopes=_retained_scopes(auth))
+    timeline["repositoryTurns"] = repository_turns(ledger, sources, timeline=timeline)
     if working_count is None:
         timeline.pop("workingChangedCount", None)
     return timeline
@@ -466,6 +541,7 @@ def _annotated_graph(auth, workspace, store, notes, *, scope="working", run_id=N
     observed = {}
     graph = build_graph(before, after, annotations=notes, turn_bundle=workspace.turn_bundle,
                         run_id=run_id, legacy_before=history,
+                        comparison_available=before is not after,
                         legacy_relation_baselines=pinned, verified_legacy_keys=verified,
                         observed_legacy_baselines=observed)
     if observed and anchor is not None:
@@ -497,19 +573,33 @@ def _make_view(auth, scope="working"):
     from .atlas_annotations import turn_ledger
 
     ledger = turn_ledger(auth)
-    workspace = _scope_workspace(auth, scope, ledger)
-    root = Path(auth["path"])
+    sources, bindings = _repository_sources(auth)
+    # The tab and its menu still belong to the entry session. Only the selected
+    # historical turn, annotations and source versions come from its original owner.
+    source = auth
+    if scope.startswith("repo:"):
+        selected = resolve_repository_turn(ledger, sources, scope)
+        if selected is None:
+            raise W.Problem("atlas_turn_missing", "当前仓库没有这条可读取的历史轮次，请刷新图谱", 404)
+        key, origin, turn_id = selected
+        source = bindings[key]
+        workspace = _scope_workspace(source, f"turn:{turn_id}", origin)
+        workspace = replace(workspace, turn_bundle=dict(workspace.turn_bundle, scopeId=scope),
+                            notice="显示所选会话当时封存的源码。")
+    else:
+        workspace = _scope_workspace(auth, scope, ledger)
+    root = Path(source["path"])
     cache = shared_cache_root()
     annotations = AnnotationStore(root, cache)
     shared = SharedProjects(cache) if scope == "working" else None
     revision = token_hex(32)
-    can_compare_master = scope == "master" or bool(workspace.has_git and _master_revision(root))
+    can_compare_master = scope == "master" or bool(workspace.has_git and _master_revision(Path(auth["path"])))
     branch = (native_atlas._git(root, ["symbolic-ref", "--quiet", "--short", "HEAD"], accepted=(0, 1),
                                 local_only=True).decode("utf-8").strip()
               if shared and workspace.baseline_revision else "")
     for _ in range(2):
         notes, signature = annotations.snapshot()
-        graph = _annotated_graph(auth, workspace, annotations, notes,
+        graph = _annotated_graph(source, workspace, annotations, notes,
                                  scope=scope, run_id=auth["conversationId"])
         graph["scope"]["projectRoot"] = str(root)
         changed = graph["overview"]["impact"]["changedFileCount"]
@@ -517,10 +607,12 @@ def _make_view(auth, scope="working"):
             runId=auth["conversationId"], revision=revision, activeScope=scope,
             projectName=root.name, hasGit=workspace.has_git,
             canCompareMaster=can_compare_master, notice=workspace.notice,
-            timeline=_timeline(auth, workspace, scope, can_compare_master, changed, ledger),
+            timeline=_timeline(auth, workspace, scope, can_compare_master, changed, ledger, sources),
         )
         sanitized = _redact_graph(graph)
         native_atlas._recheck(auth)
+        for binding in bindings.values():
+            _recheck_source(auth, binding)
         if shared is None or shared.publish(
             root, sanitized, host="Modot", branch=branch, annotation_signature=signature,
         ) is not None:
@@ -533,7 +625,9 @@ def _make_view(auth, scope="working"):
                  {node["id"]: (node["startLine"], node["endLine"]) for node in workspace.before.snapshot.nodes},
                  frozenset(node["id"] for node in workspace.after.snapshot.nodes),
                  sanitized["overview"], symbols, workspace.after.kind == "live",
-                 working_changed_count=changed if scope == "working" else None)
+                 working_changed_count=changed if scope == "working" else None,
+                 source_auth=source if source is not auth else None,
+                 timeline_sources=tuple(bindings.values()))
 
 
 def _encode(data):
@@ -854,11 +948,19 @@ def get(conversation_id, query, *, page_chars):
                 view = _cached_view(key)
             if args.get("revision", view.revision) != view.revision:
                 raise W.Problem("atlas_changed", "图谱版本已变化，请刷新图谱", 409)
+            source = auth
+            if section == "overview" and offset:
+                for binding in view.timeline_sources:
+                    _recheck_source(auth, binding)
+            if scope.startswith("repo:"):
+                source = view.source_auth
+                if section != "overview":
+                    _recheck_source(auth, source)
             if section == "source":
-                return _source(auth, view, args["symbolId"])
+                return _source(source, view, args["symbolId"])
             if section == "receipts":
                 run = args["runId"]
-                receipts = atlas_observations.retained_receipts(auth, run)
+                receipts = atlas_observations.retained_receipts(source, run)
                 native_atlas._recheck(auth)
                 return {"runId": run, "receipts": _redact_graph(receipts)}
             if section == "search":
@@ -866,9 +968,9 @@ def get(conversation_id, query, *, page_chars):
                 native_atlas._recheck(auth)
                 return results
             if section == "fileSymbols":
-                content = _encode(_file_symbols(auth, view, args["path"]))
+                content = _encode(_file_symbols(source, view, args["path"]))
             elif section in {"diff", "symbolDiff"}:
-                content = _encode(_diff(auth, view, args.get("path"), symbol=args.get("symbolId")))
+                content = _encode(_diff(source, view, args.get("path"), symbol=args.get("symbolId")))
             else:
                 content = view.pages[section]
             native_atlas._recheck(auth)

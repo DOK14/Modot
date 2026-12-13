@@ -103,8 +103,13 @@ def _cut_list_item(prefix: str) -> re.Match[str] | None:
     return item if fence is None else None
 
 
-def _continuation_prompt(prefix: str) -> str:
-    prompt = '上一段回复因达到单次输出长度上限而截断。请紧接刚才未完之处继续输出剩余内容，不要重复前文。'
+def _continuation_prompt(prefix: str, *, confirmation='') -> str:
+    if confirmation:
+        prompt = ('上次传输中断，上一段是已经收到的正文。请按原任务核对。'
+                  f'如果已经完整回答，只输出本次确认码 {confirmation}，不要解释或重复正文。'
+                  '如果尚未完成，只从断点续写缺失内容，不要输出确认码。保留换行和代码缩进。')
+    else:
+        prompt = '上一段回复因达到单次输出长度上限而截断。请紧接刚才未完之处继续输出剩余内容，不要重复前文。'
     item = _cut_list_item(prefix)
     if item:
         prompt += f'末行从编号 {item[1]} 开始。请直接从这个编号开始完整重写末行，保留已有文字，再继续后面的内容。编号前不要加说明或过渡句。'
@@ -151,6 +156,14 @@ def tool_waits(result):
         result.get("needs_human") or (isinstance(result.get("code"), str)
                                       and result["code"] in APPROVAL_STOPS)
     )
+
+
+def handoff_operation(name, result):
+    """A user handoff suspends this step. A background job can run alongside it."""
+    if (name in {"desktop_request_input", "desktop_wait"} and isinstance(result, dict)
+            and result.get("background") and result.get("until") == "user_resumed"):
+        return result.get("operationId")
+    return None
 
 
 def emit_tool_wait(emit, result, *, role, action_id, tool, **fields):
@@ -288,6 +301,14 @@ def _prepare_model_messages(session, messages, *,
     from .video_inputs import for_run
     from .desktop_tools import prune_request_messages
 
+    if previous := getattr(session, "handoff_history", None):
+        # Restore the interrupted tool exchanges without copying them into the
+        # new checkpoint or adding the intervening task's private messages.
+        from .image_evidence import drop_revoked_images
+
+        drop_revoked_images(Path(session.dir).name, previous)
+        boundary = int(bool(messages and messages[0].role == "system"))
+        messages = messages[:boundary] + [m for m in previous if m.role != "system"] + messages[boundary:]
     request_messages = result_messages_for_request(session, messages)
     if session is not None:
         request_messages = for_run(request_messages, session.run_id, origins=origins)
@@ -766,12 +787,19 @@ def run(task: str, provider, registry, verify, *,
     length_continued = False
     continuation: tuple[Msg, Msg] | None = None
     continuation_tools: list[Msg] = []
+    confirmation = ''
+    confirmation_prefix = ''
 
-    def _join_continuation(tail):
+    def _join_continuation(tail, *, truncated=False):
         """只撤掉本轮临时放入的首段和续写提示，保留夹在中间的工具调用和回执。"""
-        nonlocal continuation
+        nonlocal continuation, confirmation
         if continuation is None:
             return tail
+        if confirmation and (candidate := tail.strip()):
+            # 确认码本身也可能传到一半中断。此时仍按未完成处理，不把控制字符写进正文。
+            if candidate == confirmation or (truncated and confirmation.startswith(candidate)):
+                tail = ''
+        confirmation = ''
         first, prompt = continuation
         continuation = None
         msgs[:] = [m for m in msgs if m is not first and m is not prompt]
@@ -806,6 +834,10 @@ def run(task: str, provider, registry, verify, *,
             return _finish(saved['status'], saved.get('turns', 0), actions, saved.get('final', ''),
                            saved.get('verify'), trace_path, trace, why=saved.get('why') or '')
     selection = getattr(session, 'task_selection', None)
+    from .adaptive_reasoning import NextEffort
+    effort = NextEffort(provider) if executor_only and execution_core else None
+    # A tool call can settle the task before the model sends its public answer.
+    routed_turn = selection is not None
 
     def resume_drafts():
         if not project_owner:
@@ -992,6 +1024,11 @@ def run(task: str, provider, registry, verify, *,
         存档放在这里而不是散在各处调用的地方 —— 五个出口漏一个，
         那次中断就会「看起来跑完了，其实没存」，那是最难查的一类。
         """
+        nonlocal final, buffered_final
+        if continuation and confirmation:
+            # 确认请求被停止或失败时，保留断点正文，撤掉临时确认提示。
+            final = _join_continuation('')
+            buffered_final = True
         st, why, settlement = _prepare_run_end(st, turns, why)
         st, why = _summarize_final_verification(st, why)
         st, turns, why = _settle_and_publish_reply(st, turns, why, settlement)
@@ -1025,8 +1062,11 @@ def run(task: str, provider, registry, verify, *,
             try:
                 saved = session.load()
                 accepted = set(saved.get("nativeSubtaskDeliveries", ()))
-                accepted.update(item["deliveryId"] for item in items)
-                session.save(run_id=_run_id, nativeSubtaskDeliveries=sorted(accepted),
+                # The parent can pause between saving a child and sending it to the model.
+                received = {item["deliveryId"] for item in items}
+                pending = set(saved.get("nativeSubtaskPending", ()))
+                session.save(run_id=_run_id, nativeSubtaskDeliveries=sorted(accepted | received),
+                             nativeSubtaskPending=sorted(pending | received),
                              msgs=[m.dump() for m in [*msgs, *new_messages]])
             except (OSError, ValueError, RuntimeError) as error:
                 rec("session_save_failed", error=str(error)[:240])
@@ -1043,13 +1083,17 @@ def run(task: str, provider, registry, verify, *,
             rec('action', action_id=action, tool='harness_join_subtasks', actor='harness', role='executor', state='unknown' if result['unknown'] else 'completed', finishedAt=time.time(), outputEvidence=observed)
         return result
 
-    def _checkpoint(turn: int) -> bool:
+    def _checkpoint(turn: int, *, handoff_id=None) -> bool:
         """每轮开头存一次 msgs。崩在任意一步，最多丢一轮。"""
         if session is None:
             return False
         try:
-            session.save(run_id=_run_id,status="running", turns=turn, task=task,
+            state = dict(run_id=_run_id, status="running", turns=turn, task=task,
                          msgs=[m.dump() for m in msgs])
+            if handoff_id:
+                # 等待时应用可能直接退出。交接编号与这一步工具历史要落在同一份检查点。
+                state['taskInput'] = dict(session.task_input, suspendedOperation=handoff_id)
+            session.save(**state)
             return True
         except Exception as e:
             rec("session_save_failed", error="%s: %s" % (type(e).__name__, e))
@@ -1095,30 +1139,44 @@ def run(task: str, provider, registry, verify, *,
     def stop_model():
         return bool((_stop_model and _stop_model()) or review and review.timed_out())
 
-    def wait_for_background(turn):
+    def wait_for_background(turn, *, handoff_id=None):
         from . import corrections
 
+        if handoff_id:
+            _checkpoint(turn, handoff_id=handoff_id)
         waiting = False
         while True:
             if stop_model() or (should_stop and should_stop()):
                 if waiting:
                     rec('background_wait', role='executor', state='interrupted', turn=turn)
                 return 'stopped'
-            pending, delivered = execution_core.awaited_background(msgs)
-            if delivered:
-                from . import desktop_tools as _DESKTOP_TOOLS
+            if handoff_id:
+                # Only this handoff can release its step. Collect its receipt and
+                # any unrelated results together in _prepare_turn_request.
+                from . import desktop_tools
 
-                _DESKTOP_TOOLS.reconcile_completed_waits(session.dir, rec, turn)
-                rec('background_wait', role='executor', state='ready', turn=turn)
-                return 'continue'
-            if not pending:
-                return None
+                state = desktop_tools.handoff_state(session.dir, handoff_id)
+                if state != 'waiting':
+                    rec('background_wait', role='executor', state=state, turn=turn, operationIds=[handoff_id])
+                    return 'stopped' if state == 'interrupted' else 'continue'
+                pending = [handoff_id]
+            else:
+                pending, delivered = execution_core.awaited_background(msgs)
+                if delivered:
+                    from . import desktop_tools
+
+                    desktop_tools.reconcile_completed_waits(session.dir, rec, turn, owner=session)
+                    rec('background_wait', role='executor', state='ready', turn=turn)
+                    return 'continue'
+                if not pending:
+                    return None
             if corrections.deliver(session, msgs, _run_id, turn):
                 if waiting:
                     rec('background_wait', role='executor', state='interrupted', turn=turn)
                 return 'continue'
             if not waiting:
-                _checkpoint(turn)
+                if not handoff_id:
+                    _checkpoint(turn)
                 rec('background_wait', role='executor', state='waiting', turn=turn, operationIds=pending)
                 waiting = True
             # Workers and the model runner are separate processes. The original
@@ -1261,6 +1319,15 @@ def run(task: str, provider, registry, verify, *,
                          % str(verification.get("reason") or "")[:120])
 
     def forward_delta(kind, value):
+        nonlocal confirmation_prefix
+        if confirmation and kind == 'interrupted':
+            confirmation_prefix = ''
+        if confirmation and kind == 'text' and confirmation_prefix is not None:
+            # 只暂存可能是本次确认码的开头。普通续文仍逐字显示，保留原有空白。
+            confirmation_prefix += value
+            if confirmation.startswith(confirmation_prefix.strip()):
+                return
+            value, confirmation_prefix = confirmation_prefix, None
         if kind != 'text' or (review is None and not hold_text):
             on_delta(kind, value)
 
@@ -1413,7 +1480,7 @@ def run(task: str, provider, registry, verify, *,
             if _delivered:
                 from . import desktop_tools as _DESKTOP_TOOLS
 
-                _DESKTOP_TOOLS.reconcile_completed_waits(session.dir, rec, turn)
+                _DESKTOP_TOOLS.reconcile_completed_waits(session.dir, rec, turn, owner=session)
             from .runtime_facts import refresh
             refresh(execution_core,msgs)
             from .workspace_instructions import refresh as refresh_instructions
@@ -1492,6 +1559,8 @@ def run(task: str, provider, registry, verify, *,
             _schemas = review.schemas(_schemas)
         if selection:
             _schemas = selection.tool_schemas(_schemas)
+        if effort and effort.choices:
+            _schemas = effort.schemas(_schemas)
         try:
             # Context size follows the actual dialogue and tool schemas.
             CTX.write(getattr(session, "dir", None), _call_msgs if attached_images or selection else msgs, _schemas,
@@ -1511,20 +1580,30 @@ def run(task: str, provider, registry, verify, *,
         # ★ 流式只在「调用方给了 on_delta」且「provider 声明支持」时才走。
         #   两个条件缺一个就退回整轮 —— 不能因为加了新能力就把原路改掉，
         #   原路是 505 条验收踩着的那条。
-        with review.model_call() if review and review.active else nullcontext():
+        with (review.model_call() if review and review.active else nullcontext(),
+              effort.request() if effort and effort.choices else nullcontext()):
             if on_delta is not None and getattr(provider, "supports_stream", False):
                 forward = public_stream.add if public_stream else forward_delta
-                if selection:
+                if routed_turn:
                     from .task_selection import HeaderStream
                     stream = HeaderStream(forward)
                     forward = stream.add
+                options = {}
+                if (executor_only and not selection and not (review and review.active)
+                        and getattr(provider, 'supports_stream_resume', False)):
+                    options['accept_partial'] = True
                 reply = provider.chat_stream(
-                    _call_msgs, _schemas, should_stop=stop_model, on_delta=forward,
+                    _call_msgs, _schemas, should_stop=stop_model, on_delta=forward, **options,
                 )
-                if selection:
+                if routed_turn:
                     stream.flush()
             else:
                 reply = provider.chat(_call_msgs, _schemas, should_stop=stop_model)
+        if effort and effort.choices:
+            effort.accept(reply)
+        if routed_turn and not selection:
+            from .task_selection import HeaderStream
+            reply.text = HeaderStream.body(reply.text)
         return reply
 
     def _record_model_reply(reply, _call_msgs, public_stream, turn, origins):
@@ -1533,6 +1612,9 @@ def run(task: str, provider, registry, verify, *,
         if public_stream:
             public_stream.flush()
         recovered_transport = getattr(reply, 'recovered_transport', None)
+        if delivered := getattr(reply, "input_subtask_deliveries", None):
+            from .subtasks import confirm_deliveries
+            confirm_deliveries(session, delivered)
         if attached_images or any(getattr(message, "image_action", None) for message in _call_msgs):
             from .image_evidence import confirm_model_images
 
@@ -1633,6 +1715,8 @@ def run(task: str, provider, registry, verify, *,
         identity = dict(runId=_run_id, actionId=_j["action_id"],
                         sessionId=Path(session.dir).name if getattr(session, "dir", None) else None,
                         tool=_j["name"], role="executor")
+        if 'evidenceInputTokens' in _j:
+            identity.update(toolCallId=_j['cid'], evidenceInputTokens=_j['evidenceInputTokens'])
         if task_input := getattr(session, "task_input", None):
             identity.update(logicalTaskId=task_input["id"], demandRevision=task_input["revision"])
         if execution_core:
@@ -1660,7 +1744,7 @@ def run(task: str, provider, registry, verify, *,
                 result = dict(result)
                 _j["codePageSource"] = result.pop("_harnessCodePage")
                 value = result, value[1]
-            if tool_waits(result):
+            if tool_waits(result) or handoff_operation(_j["name"], result):
                 batch_wait.set()
             reused_check = check_reused(result)
             background_desktop = (
@@ -1689,6 +1773,10 @@ def run(task: str, provider, registry, verify, *,
             impact = (dict(reused=True, operationId=result['operationId'],
                            evidenceActionId=result.get('evidenceActionId')) if reused_check
                       else _EVIDENCE.impact(result))
+            if _j.get('codePageSource'):
+                # The executor may resolve a relative path even when the model
+                # supplied no directory ID. Keep the actual grant off the raw args.
+                impact['resourceId'] = _j['codePageSource']['resourceId']
             desktop_action_extra = {}
             if isinstance(_j["name"], str) and _j["name"].startswith("desktop_") and isinstance(result, dict):
                 from . import desktop_tools as _DESKTOP_TOOLS
@@ -1739,6 +1827,7 @@ def run(task: str, provider, registry, verify, *,
             if execution_core is not None and _j["name"] in {
                 "open_workroom_file",
                 "desktop_list_targets",
+                "desktop_open_page",
                 "desktop_observe",
                 "desktop_act",
                 "desktop_wait",
@@ -1914,6 +2003,14 @@ def run(task: str, provider, registry, verify, *,
                                  action_id=waiting_job["action_id"], tool=waiting_job["name"],
                                  args=waiting_job["args"], zone=getattr(waiting_job["tool"], "zone", None))
             return True, _done("needs_human", turn, why=why)
+        if execution_core:
+            for job in jobs:
+                handoff_id = handoff_operation(job['name'], results.get(job['i'], (None, 0))[0])
+                if handoff_id:
+                    if wait_for_background(turn, handoff_id=handoff_id) == 'stopped':
+                        return True, _done("paused", turn, why="用户接手期间暂停，已保留当前操作进度")
+                    session.save(taskInput=session.task_input)
+                    return True, None
         if project_owner and any(
             job['name'] in {'project_process', 'read_check_output'}
             and isinstance(value := results.get(job['i'], (None, 0))[0], dict)
@@ -2027,27 +2124,40 @@ def run(task: str, provider, registry, verify, *,
                     from .working_context import append_update
                     resume_requirements(session, session.task_input, '', None, msgs)
                     append_update(msgs, 'selected-task', task, prefix='本轮已选任务的用户要求。')
+                    from .subtasks import pending_messages
+                    if reports := pending_messages(session):
+                        # Project only the selected task's pending results. Keep the
+                        # original receipt in the old history segment exactly once.
+                        session.handoff_history = [*getattr(session, 'handoff_history', ()), *reports]
+                        if not reply.wants_tool:
+                            continue
 
-            if executor_only and getattr(reply, 'finish_reason', '') in {'length', 'max_tokens'}:
+            interrupted = getattr(reply, 'stream_interrupted', False)
+            if executor_only and (interrupted or getattr(reply, 'finish_reason', '') in {'length', 'max_tokens'}):
                 if review and review.active:
                     return finish_review(turn, 'model_output_limit')
-                # B13/G1：较长纯文本回答（无论是否有暂存改动 hold_text）触及单次输出上限且无残缺工具调用时，
-                # 均允许自动续写 1 次，并累计前段文本，避免续写后丢前段或暂存态直接丢正文。
+                # 断流和单次长度上限共用已有的一次续写机会。断流时短答也需要确认。
                 if (not reply.wants_tool and not (reply.tool_calls or [])
-                        and len((reply.text or '').strip()) >= 120
+                        and len((reply.text or '').strip()) >= (1 if interrupted else 120)
                         and not length_continued and turn < _limit):
                     length_continued = True
-                    continuation = (Msg('assistant', content=reply.text), Msg('user', _continuation_prompt(reply.text)))
+                    if interrupted:
+                        confirmation = f'[[complete-{uuid.uuid4().hex}]]'
+                    prompt = _continuation_prompt(reply.text, confirmation=confirmation)
+                    continuation = (Msg('assistant', content=reply.text), Msg('user', prompt))
                     msgs.extend(continuation)
-                    rec('model_output_continued', role='executor', turn=turn, chars=len(reply.text))
+                    rec('model_output_continued', role='executor', turn=turn, chars=len(reply.text),
+                        reason='incomplete_stream' if interrupted else 'length')
                     continue
-                final = _join_continuation(reply.text or '')
+                final = _join_continuation(reply.text or '', truncated=True)
                 if hold_text:
                     buffered_final = True
                 else:
                     msgs.append(Msg('assistant', content=final))
                 rec('model_output_truncated', role='executor', text=final[:20000],
                     discardedToolCalls=len(reply.tool_calls or []))
+                if interrupted:
+                    return _done('budget', turn, why='模型传输中断，未能确认回复完整，已保留收到的正文')
                 return _done('budget', turn, why='模型输出被截断，未执行本次工具请求；保留已有内容')
 
             # ── 要调工具 ──────────────────────────────
@@ -2079,6 +2189,18 @@ def run(task: str, provider, registry, verify, *,
                     status = "stuck"
                     _record_unstarted_tools()
                     return _done(status, turn, why="同工具同参数连续 %d 次" % same)
+
+                lookups = [job for job in _jobs if job['name'] == 'read_action_evidence']
+                remaining = getattr(session, '_evidence_input_headroom', None)
+                usage = getattr(reply, 'usage', None) or {}
+                if lookups and remaining is not None and (usage.get('prompt_tokens') or usage.get('input_tokens')):
+                    # Reserve room for the assistant's tool requests and share
+                    # the rest across the whole batch, including ordinary reads.
+                    from .history_compaction import COLD_INPUT_OVERHEAD, _cold_token_bound
+                    # measured() counts the framing once and requires a strict fit.
+                    available = remaining - _cold_token_bound([tool_message.to_dict()], []) - COLD_INPUT_OVERHEAD - 1
+                    for lookup in lookups:
+                        lookup['evidenceInputTokens'] = max(0, available) // len(reply.tool_calls)
 
                 # ★★ 它要问人 ⇒ **立刻停**，一个都不执行。
                 #   这是"不限轮数"的必要配套：轮数放开之后，如果它缺信息还继续猜，
@@ -2179,8 +2301,12 @@ def run(task: str, provider, registry, verify, *,
         # 有些异常发生在进入轮次前，按原路径决定是否读取 turn。
         return _done(failure_status, turn if use_current_turn else 0, why=str(error))
     finally:
-        # ★ 这里**没有**要还原的全局了（2026-10-27）：钩子挂在"执行工具的那个线程"
-        #   上，由 _exec 的 finally 摘掉。留着这段空壳只会让人以为还有一份全局状态。
+        # 无论本轮正常结束、暂停、报错还是被停止，都立即清除残留的 Modot 模拟焦点标记。
+        try:
+            from . import desktop_tools as _DT_CLEAN
+            _DT_CLEAN.clear_focus(getattr(session, "dir", None))
+        except Exception:
+            pass
         if _run_permission_token is not None:
             _TOOLS.reset_call(_run_permission_token)
 

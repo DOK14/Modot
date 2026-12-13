@@ -351,11 +351,11 @@ class ExecutorCore:
             application_hint = ('applications=完全访问下启动本地预览，查看或停止已有实例；'
                                 if 'start_application' in applications else
                                 'applications=查看或停止已有本地预览，受限档无法启动；')
-        desktop = advertised & {'desktop_list_targets', 'desktop_observe', 'desktop_act', 'desktop_wait', 'desktop_request_input'}
+        desktop = advertised & {'desktop_list_targets', 'desktop_open_page', 'desktop_observe', 'desktop_act', 'desktop_wait', 'desktop_request_input'}
         desktop_hint = ''
         if desktop:
             groups['desktop'] = desktop
-            desktop_hint = 'desktop=桌面应用与内置浏览器观测/操控（UIA/CDP/单窗抓图/真键鼠接管与等待）；'
+            desktop_hint = 'desktop=桌面应用与内置浏览器观测/开页/操控（UIA/CDP/单窗抓图/正文读取/真键鼠接管与等待）；'
         core = advertised & {
             'ask_human','read_project_resource','read_image','transcribe_image','inspect_code','search_project_code',
             'read_check_output','edit_project_file','write_project_file','run_project_check','stop_project_check',
@@ -537,12 +537,14 @@ class ExecutorCore:
             )
         if 'desktop_list_targets' in getattr(self, 'budget_groups', {}).get('desktop', ()):
             text += (
-                '\n需要查看、点击、测试或操作 Windows 桌面应用、自建程序、游戏画面或 Modot 内置浏览器网页时，'
-                '先调 use_tool_group(group="desktop") 加载桌面操控工具（不要声称无法操作桌面）：'
-                '先用 desktop_list_targets 定位目标（同名多窗先确认），标准界面优先 desktop_observe(capture="none") 读控件树，'
-                '自绘画布/图标/纯视觉任务按需传 capture="region" 或 "window"；内置浏览器自带独立键鼠直接后台执行，'
-                '主桌面真实键鼠通过 desktop_act 坐标/键鼠原语走权限申请；管理员窗口用 desktop_request_input(mode="elevated_uac") 经用户确认临时提权；'
-                '外部应用写盘须传 may_write_disk=true 与 save_destination 且不得宣称可由 Modot 回滚；耗时导出或需用户手动步骤使用 desktop_wait(await_result=true) 或 desktop_request_input(mode="human_step")。'
+                '\n需要查看、点击、测试或操作 Windows 桌面应用、外部浏览器窗口、自建程序、游戏画面或 Modot 内置浏览器网页时，'
+                '先调 use_tool_group(group="desktop") 加载桌面操控工具（不要声称无法操作桌面，也不要用终端搜 Modot 安装目录来代替实际观测）：'
+                '先用 desktop_list_targets 定位目标并区分三种能力：canObserve（能否观测）、canUiaControl（能否后台调用 Windows 控件）、isolatedInput（是否独立键鼠）。'
+                'isolatedInput=false 只说明没有独立键鼠，普通 Windows 控件仍可直接通过 desktop_act 的 invoke/select/set_value 后台操作，无需借用真实鼠标。'
+                '用户指明现有外部窗口且要求不借鼠标时，直接瞄准该目标窗口操作（切勿转去观测最小化的 Modot 自身或悄悄改用真键鼠坐标）；若外部浏览器只暴露外层工具栏而读不到网页行（documentFound=false 或无对应行），请如实说明已看到该窗口但暂未拿到可直接点击的网页行。'
+                '若要在 Modot 内置浏览器打开网页（即便当前 0 个标签），直接调 desktop_open_page(url) 创建独立隔离页（不继承外部 Chrome 登录；需登录时用 desktop_request_input(mode="human_step") 请用户在该标签登录后继续），已有标签用 desktop_act(action="navigate")。'
+                '点开邮件或详情页后，必须再次 desktop_observe 并核对 pageText/contentText 真实正文，不得只凭列表标题或一次点击回执声称已读完；'
+                '标准界面优先 capture="none"，自绘画布/纯视觉按需 capture="region"/"window"；管理员窗口用 elevated_uac 提权，外部写盘须传 may_write_disk=true 与 save_destination 且不得声称可回滚。'
             )
         if self.worker_options:
             text += ('\n任务核心用用户选定的另一模型补足父核心不擅长的专项能力。'
@@ -859,7 +861,7 @@ class ExecutorCore:
 
         ident, task = self.session.dir.name, self.task.get('id')
         operations = check_sessions.awaited(ident, task) if task else []
-        desktop_pending, desktop_facts = desktop_tools.awaited_desktop_operations(self.session.dir, task, messages)
+        desktop_pending, desktop_facts = desktop_tools.awaited_desktop_operations(self.session.dir, task, messages, owner=self.session)
         if not operations and not desktop_pending and not desktop_facts:
             return [], False
         scope = projects.scope(ident) if operations else {'resources': []}

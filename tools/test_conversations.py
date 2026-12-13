@@ -142,7 +142,7 @@ class ConversationTests(ConversationFixture, unittest.TestCase):
             ident = created["id"]
             target = permissions._session_path(ident)
             self.assertGreater(len(str(target)), 260)
-            expected = {"mode": "ask", "sandboxMode": "workspace-write", "revision": 1}
+            expected = {"mode": "ask", "sandboxMode": "workspace-write", "sandboxDraft": False, "revision": 1}
             self.assertEqual(json.loads(io_path(target).read_text(encoding="utf-8")), expected)
             # Use a different default to detect any fallback to the default profile.
             permissions.atomic_json(permissions.directory() / "default.json", dict(expected, mode="auto"))
@@ -251,7 +251,7 @@ class ConversationTests(ConversationFixture, unittest.TestCase):
         directory = self.sv._resolve_sid(thread["id"])
         queued = []
         with patch.object(W.RT, "status", return_value={"active": True, "state": "running"}), \
-             patch.object(self.sv, "_active_proc", return_value=object(), create=True), \
+             patch.object(self.sv, "_active_proc", return_value=SimpleNamespace(pid=1234), create=True), \
              patch.object(self.sv, "_queue_pending", side_effect=lambda *args: queued.append(args) or True, create=True), \
              patch.object(control, "request_stop") as stop:
             code, result = self.call("POST", "/" + thread["id"] + "/send",
@@ -262,7 +262,10 @@ class ConversationTests(ConversationFixture, unittest.TestCase):
         self.assertEqual(queued[0][2], "interrupt")
         self.assertEqual(queued[0][3]["policy"], "readonly")
         self.assertEqual(queued[0][3]["execution_config"]["crew"], "l0")
-        stop.assert_called_once_with(directory, why="工作台用户调整要求", after_turn=True)
+        stop.assert_called_once_with(
+            directory, why="工作台用户调整要求", after_turn=True,
+            interrupt_model=False, target_pid=1234, target_run_id=None,
+        )
 
     def test_running_l4_draft_uses_the_same_send_route(self):
         from loop import control, execution_policy
@@ -272,7 +275,7 @@ class ConversationTests(ConversationFixture, unittest.TestCase):
             execution=dict(execution_policy.defaults(), crew="l4")))
         queued = []
         with patch.object(W.RT, "status", return_value={"active": True, "state": "running"}), \
-             patch.object(self.sv, "_active_proc", return_value=object(), create=True), \
+             patch.object(self.sv, "_active_proc", return_value=SimpleNamespace(pid=1234), create=True), \
              patch.object(self.sv, "_queue_pending", side_effect=lambda *args: queued.append(args) or True, create=True), \
              patch.object(control, "request_stop"):
             code, result = self.call("POST", "/" + thread["id"] + "/send",

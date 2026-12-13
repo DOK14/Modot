@@ -11,7 +11,7 @@ from .context_surface import ContextSurface
 from .context_manager import HistoryCapacityBlocked, RequestBody, fingerprint, runtime_update_name, validate_pairs
 from .filelock import atomic_json, read_text
 from . import history_compaction as H
-from . import input_budget
+from . import evidence_ranges, input_budget
 
 LEGACY_SUMMARY_INSTRUCTION = '''Extract an effective engineering checkpoint from the accepted conversation above.
 Use these headings, concise bullets, and (none) for empty sections:
@@ -483,14 +483,17 @@ def project(session, role, body, *, work_summary=None):
         return (('contextView',fragment.name),('runtimeUpdate',message['content'].split('\n',2)[2]))
     surface.insert(insert, [(fragment.name, message, annotations(fragment,message))
         for fragment,message in zip(stable,rendered)])
-    if dialogue := getattr(session, 'recent_public_dialogue', None):
+    dialogue = getattr(session, 'recent_public_dialogue', None)
+    handoff = getattr(session, 'task_handoff', None) if role == 'executor' else None
+    if dialogue or handoff:
         from . import projects, task_input, workbench
         try:
             live = projects.history_read_resources(session.dir.name)
             live_bindings = projects.read_bindings(live.values())
-            rendered_dialogue = task_input.render_recent_dialogue(dialogue, live_bindings)
         except (OSError, ValueError, workbench.Problem):
-            rendered_dialogue = None
+            live_bindings = None
+    if dialogue:
+        rendered_dialogue = task_input.render_recent_dialogue(dialogue, live_bindings) if live_bindings is not None else None
         if rendered_dialogue:
             name = 'recent-public-dialogue'
             text = ('[model-context:' + name + ']\n'
@@ -519,6 +522,14 @@ def project(session, role, body, *, work_summary=None):
                                len(surface.rows))
             surface.insert(before_user, [(name, dict(role='user', content=text),
                                           (('contextView', name), ('dialogue', text)))])
+    if handoff and live_bindings is not None and (text := handoff.render(session, live_bindings)):
+        name = 'task-handoff'
+        # Recent dialogue can contain an earlier, incomplete account of how far
+        # the task got. Put the selected record after it, before the actual user.
+        before_user = next((i for i, (message, _, position, _) in enumerate(surface.rows)
+                            if message.get('role') == 'user' and position is not None), len(surface.rows))
+        surface.insert(before_user, [(name, dict(role='user', content=text),
+                                      (('contextView', name), ('dialogue', text)))])
     surface.restore_runtime(session)
     result = surface.build()
     from .workspace_instructions import filter_authorized
@@ -559,7 +570,95 @@ def _receipt_free_state(content):
         return content
 
 
-def prune_long_results(body, *, registry=None):
+def _byte_receipt(value, policy):
+    # Single ranges page over the selected text; a batch's cursor counts items.
+    return (policy == 'formatted' and value.get('historicalEvidence')
+            and value.get('format') in (None, evidence_ranges.FORMAT) and 'items' not in value
+            and type(value.get('next')) is int and type(value.get('bytes')) is int)
+
+
+def _resume_page(value, policy, *, delivered=False, head_size=H.PRUNE_HEAD, receipt_only=False):
+    """只缩短能回查的正文，保留已执行的读取、原页范围及结果。"""
+    if policy not in ('code', 'formatted') or value.get('ok') is not True:
+        return
+    text = value.get('text')
+    if not isinstance(text, str):
+        return
+    if policy == 'formatted' and value.get('format') == evidence_ranges.FORMAT and 'items' in value:
+        # A range cursor measures the selected text, not the underlying file.
+        # Only retire bytes that actually reached the model. The paired call
+        # still has the exact selection and the order of every source.
+        if not delivered or value.get('modelExcerpt'):
+            return
+        for i, item in enumerate(value['items']):
+            if item.get('ok') and item.get('hasMore'):
+                value['items'][i] = {k: v for k, v in item.items() if k != 'text'}
+            elif item.get('ok'):
+                located = {k: item[k] for k in ('path', 'lineRanges') if k in item}
+                value['items'][i] = dict(located, ok=True, actionId=item['source']['actionId'])
+        value.update(text='', modelExcerpt=True, truncated=True,
+                     excerptNotice='先前请求已收到这些指定片段。沿用核对进度，按原调用和各项游标补取未读部分。')
+        return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+    if policy == 'code':
+        ref = value.get('_harnessEvidence')
+    else:
+        # 查历史得到的内容应指向原操作，不能对“查历史”本身再次取证。
+        ref = value.get('source')
+    if not isinstance(ref, dict) or not ref.get('actionId') or not ref.get('runId'):
+        return
+    byte_page = _byte_receipt(value, policy)
+    if byte_page and delivered and text:
+        # Keep the actual delivered cursor, even for a page shortened on its first trip.
+        start = value['next'] - len(text.encode('utf8'))
+        value.update(text='', modelExcerpt=True, truncated=True,
+                     excerptNotice=f"先前请求已收到这页内容（字节 {start} 至 {value['next']} 前）。沿用已有进度。")
+        return json.dumps(value, ensure_ascii=False)
+    if value.get('modelExcerpt') and not receipt_only:
+        return
+    if byte_page:
+        # A first delivery must be contiguous. 'complete' describes the source
+        # operation, while 'hasMore' and 'next' describe the portion shown.
+        if len(text) <= head_size:
+            return
+        head = text[:head_size]
+        if value.get('format') == evidence_ranges.FORMAT:
+            value.update(excerpt=True, complete=False)
+        value.update(text=head, next=value['next'] - len(text[len(head):].encode('utf8')),
+                     hasMore=True, modelExcerpt=True, truncated=True,
+                     excerptNotice='本页按可用空间缩短。保持原选择，按 next 和 evidenceRevision 续读后文。')
+        return json.dumps(value, ensure_ascii=False)
+    excerpt = '' if receipt_only else H.prune_text(text)
+    if excerpt == text:
+        return
+    if receipt_only:
+        # A first delivery may itself have been an excerpt. Keep its lookup
+        # instructions and never promote a pair of lines to a complete read.
+        notice = ('先前请求只收到首尾，需要全文时按 readOriginal 调用 read_action_evidence。'
+                  if value.get('readOriginal') else '先前请求已收到此页原文，这里仅留范围，无需因折叠再读。需要时可按 _harnessEvidence 回查。')
+    elif delivered:
+        # Retain a recognizable source range without recycling a full page.
+        head, _, tail = excerpt.partition(H.PRUNE_MARKER)
+        excerpt = head.partition('\n')[0] + H.PRUNE_MARKER + tail.rstrip('\n').rpartition('\n')[-1]
+        notice = '先前请求已收到这页内容，本条是首尾节选。沿用已有进度，无需因节选再读一遍。'
+    elif policy == 'code':
+        # The file revision and line numbers are not evidence page cursors.
+        # Give the model the exact first request, even after a restart.
+        value['readOriginal'] = dict(action_id=ref['actionId'], run_id=ref['runId'], view='raw')
+        notice = ('工具已读取原页，本条只展示首尾。若任务要求看全文且还未补齐，'
+                  '用 use_tool_group(group="history")，再按 readOriginal 调用一次 read_action_evidence，'
+                  '不要重新打开文件。首次不传 after 或 evidence_revision，不要猜偏移或并发取同一份的后续页。')
+    else:
+        notice = ('这次回查只展示首尾。行号和游标仍属原页。若需要原文，按本条调用原有的 run_id、'
+                  'action_id 和 view 回查原记录，别重新执行原操作。')
+    value.update(text=excerpt, modelExcerpt=True, truncated=True, excerptNotice=notice)
+    if 'complete' in value:
+        value['complete'] = False
+    if isinstance(value.get('definition'), dict):
+        value['definition']['complete'] = False
+    return json.dumps(value, ensure_ascii=False)
+
+
+def prune_long_results(body, *, registry=None, page_excerpts=None, delivered_pages=()):
     """Pressure pass: current tools remain paired and truthfully marked as excerpts."""
     from .tool_results import FACT_FIELDS, NATIVE_PAGE_POLICIES
     from .tool_spill import _bounded_page
@@ -567,22 +666,30 @@ def prune_long_results(body, *, registry=None):
     result.source_positions = getattr(body,'source_positions',{})
     result.budget_deferred = getattr(body, 'budget_deferred', ())
     calls = {}
-    for message in result['messages']:
+    for index, message in enumerate(result['messages']):
         for call in message.get('tool_calls') or []:
             calls[call['id']] = call.get('function',{}).get('name')
         text = message.get('content')
-        if message.get('role')=='tool' and isinstance(text,str) and len(text)>8192:
+        delivered = index in delivered_pages
+        name = calls.get(message.get('tool_call_id'))
+        if message.get('role')=='tool' and isinstance(text,str) and (
+                len(text)>8192 or (page_excerpts is not None and (
+                    name == 'read_action_evidence' or delivered and NATIVE_PAGE_POLICIES.get(name) == 'code'))):
             try:
                 value = json.loads(text)
             except ValueError:
                 value = None
             if isinstance(value,dict):
-                name = calls.get(message.get('tool_call_id'))
                 tool = registry.get(name) if registry is not None and name else None
                 policy = getattr(tool,'result_page',None) or NATIVE_PAGE_POLICIES.get(name)
-                # A source/search/requirements/retrieval page already has an
-                # exact boundary and cursor. Reuse the original Tool contract.
-                if _bounded_page(value,policy):continue
+                # Collect options in source order. Don't touch a full page
+                # until the cheaper, ordinary pruning has proved insufficient.
+                if _bounded_page(value,policy):
+                    if page_excerpts is not None:
+                        page_excerpts.append((message, value, policy, delivered))
+                    continue
+                if len(text) <= 8192:
+                    continue
                 protected = {*FACT_FIELDS,'process','readOutput','spill','purpose',
                     'path','startLine','endLine','totalChars','hasMore','nextLine',
                     'nextOffset','next','nextCursor','evidenceRevision'}
@@ -608,11 +715,69 @@ def prune_long_results(body, *, registry=None):
     return result
 
 
+def _fit_pages(pages, fits):
+    """Size history against the actual batch before excerpting a fresh file."""
+    history, fresh = [], []
+    for message, value, policy, delivered in pages:
+        if not delivered:
+            if _byte_receipt(value, policy) and not value.get('modelExcerpt'):
+                history.append((message, value, message['content']))
+            else:
+                fresh.append((message, value, policy))
+            continue
+        excerpt = _resume_page(value, policy, delivered=True)
+        if excerpt and len(excerpt.encode('utf8')) < len(message['content'].encode('utf8')):
+            message['content'] = excerpt
+            if fits():
+                return True
+
+    # Prefer to retain the first and last lines of prior reads. Only
+    # release them if they would displace a new, full file page.
+    if any(policy == 'code' and not value.get('modelExcerpt') for _, value, policy in fresh):
+        for message, value, policy, delivered in pages:
+            if not delivered or policy != 'code':
+                continue
+            receipt = _resume_page(value, policy, delivered=True, receipt_only=True)
+            if receipt and len(receipt.encode('utf8')) < len(message['content'].encode('utf8')):
+                message['content'] = receipt
+                if fits():
+                    return True
+
+    if history:
+        # File sizes are unknown at dispatch. Share the remaining room among
+        # raw pages, accounting for the actual wire encoding and byte cursors.
+        def set_heads(size):
+            for message, value, original in history:
+                head = _resume_page(value.copy(), 'formatted', head_size=size)
+                message['content'] = head if head and len(head) < len(original) else original
+
+        low, high = 0, max(len(value['text']) for _, value, _ in history)
+        while low < high:
+            size = (low + high + 1) // 2
+            set_heads(size)
+            if fits():
+                low = size
+            else:
+                high = size - 1
+        if low:
+            set_heads(low)
+            return True
+        set_heads(H.PRUNE_HEAD)
+
+    for message, value, policy in fresh:
+        excerpt = _resume_page(value, policy)
+        if excerpt and len(excerpt.encode('utf8')) < len(message['content'].encode('utf8')):
+            message['content'] = excerpt
+            if fits():
+                return True
+    return False
+
+
 def _projection_state(session, body, candidate):
     """Prepare durable tool replacements; commit belongs to the checkpoint seam."""
     from .context_manager import ContextBlocked
     source = session._context_view_source
-    row = deepcopy(checkpoint(session,source) or _state(session))
+    row = deepcopy(getattr(body, 'work_summary', None) or checkpoint(session,source) or _state(session))
     from .history_groups import index
     if retired_groups := index(session):
         row['retiredGroups'] = retired_groups
@@ -699,6 +864,12 @@ def summarize(provider, session, role, body, should_stop, capacity=0, *, retain_
     if not positions:
         positions = getattr(session,'_context_view_positions',(None,{}))[1]
     boundaries = _summary_boundaries(code_receipts(session,body),capacity,positions,retain_tokens=retain_tokens)
+    # project() already inserted the verified checkpoint. On a second pass
+    # use this pass's candidate, not the older pointer still on disk.
+    base = getattr(body, 'work_summary', None) or checkpoint(session, source)
+    start = base['sourceCount'] if base and base.get('summaryFormat') == H.FORMAT else 0
+    if start:
+        boundaries = [end for end in boundaries if positions[end - 1] >= start]
     if not boundaries:
         raise HistoryCapacityBlocked('context_blocked: 没有可提炼的旧工作结论，当前输入不能安全缩减')
     recoveries = 0
@@ -708,7 +879,11 @@ def summarize(provider, session, role, body, should_stop, capacity=0, *, retain_
         # retain recent messages unchanged. Do not infer facts from progress text.
         from . import working_corrections
         submission = input_budget.submission_index(body)
-        historical = [message for i, message in enumerate(body['messages'][:end]) if i != submission]
+        # Reuse one digest plus the new source span. A previous exchange
+        # reinserted by the host for the live dialogue isn't new work.
+        historical = [message for i, message in enumerate(body['messages'][:end])
+                      if i != submission and (not start or message['role'] in ('system', 'developer')
+                      or positions.get(i, -1) >= start or ('contextView', 'work-checkpoint') in body.parts.get(i, ()))]
         selected = working_corrections.for_summary(session,role,historical)
         validate_pairs(selected)
         if should_stop and should_stop():
@@ -762,7 +937,7 @@ def summarize(provider, session, role, body, should_stop, capacity=0, *, retain_
         break
     cutoff = positions[end-1]+1
     usage = getattr(reply,'usage',None) or {}
-    session.emit('context_summary_usage',role=role,usage=usage)
+    session.emit('context_summary_usage',role=role,usage=usage,sourceStart=start,sourceEnd=cutoff)
     if usage:
         session.emit('llm',role=role,purpose='context-summary',model=getattr(provider,'model',''),
             **{k:usage.get(k) for k in ('prompt_tokens','completion_tokens','total_tokens',
@@ -810,13 +985,32 @@ def compact(provider, session, role, body, should_stop, capacity, *, policy=None
     from .context_manager import native_receipts
     if not getattr(body,'source_positions',None):
         body.source_positions = getattr(session,'_context_view_positions',(None,{}))[1]
-    trimmed = prune_long_results(body,registry=getattr(getattr(session,'executor_core',None),'registry',None))
+    from .context_manager import dialogue_meter_for
+    # Match the wire version (without private page metadata), not merely a
+    # repeated call id. Newly returned pages have no prior delivery record.
+    meter = dialogue_meter_for(provider)
+    seen = set(meter.get('deliveredPages', meter.get('messages', ())))
+    delivered = {i for i, message in enumerate(native_receipts(session, body)['messages'])
+                 if message['role'] == 'tool' and fingerprint(message) in seen} if seen else set()
+    pages = []
+    trimmed = prune_long_results(body,registry=getattr(getattr(session,'executor_core',None),'registry',None),
+                                 page_excerpts=pages, delivered_pages=delivered)
     changed = fingerprint(trimmed) != fingerprint(body)
     policy = policy or H.policy(session,provider,body,capacity)
     measurement = H.measured(provider,native_receipts(session,trimmed),capacity)
     previous = getattr(session,'_context_prune_version',None)
+    strategy = None
     if changed and previous != fingerprint(body) and measurement['tokens'] < (policy['threshold'] or capacity):
-        result, strategy = trimmed, 'tool-result-prune'
+        strategy = 'tool-result-prune'
+    elif pages and (overflow or measurement['tokens'] >= (policy['threshold'] or capacity)):
+        def fits():
+            wire = native_receipts(session, trimmed)
+            tokens = H.measured(provider, wire, capacity)['tokens']
+            return input_budget.fits_after_compaction(wire, tokens, policy, capacity)
+        if _fit_pages(pages, fits):
+            strategy = 'resume-from-receipts'
+    if strategy:
+        result = trimmed
         result.work_summary = _projection_state(session,body,trimmed)
         session.context_view_info = dict(getattr(session,'context_view_info',{}),
             modelMessages=len(result['messages']),
@@ -840,6 +1034,10 @@ def compact(provider, session, role, body, should_stop, capacity, *, policy=None
                 raise HistoryCapacityBlocked('context_blocked: 历史切口没有前移，原始记录保留')
             retries += 1
             measured = H.measured(provider,native_receipts(session,result),capacity)
+    return _handoff(session, role, body, result, policy, strategy, checkpoint_id)
+
+
+def _handoff(session, role, body, result, policy, strategy, checkpoint_id):
     cutoff = getattr(result,'work_summary',{}).get('sourceCount',0) if strategy=='effective-work-checkpoint' else 0
     positions=getattr(body,'source_positions',{})
     retired=max((i+1 for i,origin in positions.items() if origin<cutoff),default=0)
@@ -859,4 +1057,6 @@ def compact(provider, session, role, body, should_stop, capacity, *, policy=None
         runtimeStateIndices=[i for i,m in enumerate(body['messages']) if runtime_update_name(m,body.parts.get(i,())) is not None],historicalActions=[],
         userMessages=[dict(index=i,hash=fingerprint(m)) for i,m in enumerate(body['messages']) if m['role']=='user'],
         instructionHashes=[fingerprint(m) for m in body['messages'] if m['role'] in {'system','developer'}],
-        preserved='原始需求与动作存档不变，可按检查点原文回取；模型视图为历史检查点、当前上下文与原样最近历史。')
+        preserved=('原始需求与动作存档不变。按检查点可回取原文，模型视图标明节选。'
+                   if strategy == 'resume-from-receipts' else
+                   '原始需求与动作存档不变，可按检查点原文回取；模型视图为历史检查点、当前上下文与原样最近历史。'))

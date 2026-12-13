@@ -1,7 +1,7 @@
 // 挂起在输入框正上方的紧凑后台任务小窗：集中展示进行中的子 Agent、后台命令、联网下载、桌面操作与等待状态。
 // 主要引用方包括 `AgentHome.tsx`。
-import { useEffect, useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, queryString } from "./client";
 import { parentEvent } from "./conversationProjection";
 import type { EventRow, SubtaskOverviewItem } from "./generated";
@@ -22,6 +22,23 @@ type DesktopWaitRecord = {
   state?: string;
   createdAt?: number;
   source?: { actionId?: string; runId?: string };
+};
+
+type DesktopFocusState = {
+  active?: boolean;
+  targetId?: string;
+  title?: string;
+  stage?: string;
+  label?: string;
+  overlayVisibility?: string;
+  windowState?: string;
+  targetBounds?: number[] | { x?: number; y?: number; w?: number; h?: number } | null;
+  elementBounds?: number[] | null;
+  pointerXY?: number[] | null;
+  viewport?: { width?: number; height?: number; w?: number; h?: number; scrollX?: number; scrollY?: number; zoomFactor?: number } | null;
+  hasPreview?: boolean;
+  previewVersion?: string;
+  updatedAt?: number;
 };
 
 type DesktopMetaLike = {
@@ -107,6 +124,99 @@ function desktopInputBadge(meta: DesktopMetaLike | undefined, targetId?: string)
     return { label: "独立键鼠 · 0干扰", tone: "success" };
   }
   return { label: "未占用键鼠", tone: "neutral" };
+}
+
+function desktopFocusStageMeta(stage: string | undefined): { label: UiMessage; tone: SemanticTone } {
+  switch (stage) {
+    case "observing":
+      return { label: "正在查看", tone: "neutral" };
+    case "preparing":
+      return { label: "准备操作", tone: "accent" };
+    case "acted":
+    case "executed":
+      return { label: "已执行", tone: "accent" };
+    case "verified":
+      return { label: "已确认结果", tone: "success" };
+    default:
+      return { label: "模拟焦点", tone: "neutral" };
+  }
+}
+
+function desktopFocusVisibilityMeta(vis: string | undefined): { label: UiMessage; tone: SemanticTone } | undefined {
+  switch (vis) {
+    case "minimized":
+      return { label: "窗口已最小化", tone: "warning" };
+    case "occluded":
+      return { label: "窗口在后台 · 上次画面", tone: "warning" };
+    case "background_tab":
+      return { label: "后台标签页 · 上次画面", tone: "warning" };
+    case "visible":
+      return { label: "模拟焦点已标注", tone: "success" };
+    default:
+      return undefined;
+  }
+}
+
+function clampPct(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(100, value));
+}
+
+function computePreviewOverlay(focus: DesktopFocusState): {
+  box?: { left: string; top: string; width: string; height: string };
+  pointer?: { left: string; top: string };
+} {
+  // 没有真实坐标时绝不捏造假落点（特别是 window 级 observing）
+  const isTab = typeof focus.targetId === "string" && focus.targetId.startsWith("tab:");
+  let originX = 0;
+  let originY = 0;
+  let refW = 0;
+  let refH = 0;
+  const vpW = Number(focus.viewport?.width ?? focus.viewport?.w ?? 0);
+  const vpH = Number(focus.viewport?.height ?? focus.viewport?.h ?? 0);
+  if (isTab && vpW > 0 && vpH > 0) {
+    refW = vpW;
+    refH = vpH;
+  } else if (Array.isArray(focus.targetBounds) && focus.targetBounds.length === 4) {
+    originX = Number(focus.targetBounds[0]) || 0;
+    originY = Number(focus.targetBounds[1]) || 0;
+    refW = Number(focus.targetBounds[2]) || 0;
+    refH = Number(focus.targetBounds[3]) || 0;
+  } else if (focus.targetBounds && typeof focus.targetBounds === "object" && !Array.isArray(focus.targetBounds)) {
+    originX = Number(focus.targetBounds.x) || 0;
+    originY = Number(focus.targetBounds.y) || 0;
+    refW = Number(focus.targetBounds.w) || 0;
+    refH = Number(focus.targetBounds.h) || 0;
+  }
+  if (refW <= 0 || refH <= 0) return {};
+
+  let box: { left: string; top: string; width: string; height: string } | undefined;
+  if (Array.isArray(focus.elementBounds) && focus.elementBounds.length === 4) {
+    const [rawX, rawY, rawW, rawH] = focus.elementBounds.map(Number);
+    if (rawW > 0 && rawH > 0) {
+      const relX = isTab ? rawX : rawX >= originX && rawX <= originX + refW ? rawX - originX : rawX;
+      const relY = isTab ? rawY : rawY >= originY && rawY <= originY + refH ? rawY - originY : rawY;
+      const leftPct = clampPct((relX / refW) * 100);
+      const topPct = clampPct((relY / refH) * 100);
+      const wPct = Math.max(1.5, Math.min(100 - leftPct, (rawW / refW) * 100));
+      const hPct = Math.max(2, Math.min(100 - topPct, (rawH / refH) * 100));
+      box = { left: `${leftPct}%`, top: `${topPct}%`, width: `${wPct}%`, height: `${hPct}%` };
+    }
+  }
+
+  let pointer: { left: string; top: string } | undefined;
+  if (Array.isArray(focus.pointerXY) && focus.pointerXY.length === 2) {
+    const [rawX, rawY] = focus.pointerXY.map(Number);
+    const relX = isTab ? rawX : rawX >= originX && rawX <= originX + refW ? rawX - originX : rawX;
+    const relY = isTab ? rawY : rawY >= originY && rawY <= originY + refH ? rawY - originY : rawY;
+    pointer = { left: `${clampPct((relX / refW) * 100)}%`, top: `${clampPct((relY / refH) * 100)}%` };
+  } else if (box && focus.stage !== "observing") {
+    const cx = parseFloat(box.left) + parseFloat(box.width) / 2;
+    const cy = parseFloat(box.top) + parseFloat(box.height) / 2;
+    pointer = { left: `${clampPct(cx)}%`, top: `${clampPct(cy)}%` };
+  }
+
+  return { box, pointer };
 }
 
 function summarizeDesktopWaitDetail(wait: DesktopWaitRecord): string | undefined {
@@ -322,6 +432,8 @@ export function BackgroundTasksDock({
 }) {
   const { t } = useUiLanguage();
   const { toast } = useToast();
+  const queryClient = useQueryClient();
+  const syncedWaitIds = useRef(new Set<string>());
   const [expanded, setExpanded] = useState(true);
   const [stoppingOps, setStoppingOps] = useState<Record<string, boolean>>({});
   const [resumingOps, setResumingOps] = useState<Record<string, boolean>>({});
@@ -331,7 +443,7 @@ export function BackgroundTasksDock({
     () => events.some(e => typeof e.tool === "string" && e.tool.startsWith("desktop_")),
     [events],
   );
-  const desktopWaitsQuery = useQuery<{ ok: boolean; waits: DesktopWaitRecord[] }>({
+  const desktopWaitsQuery = useQuery<{ ok: boolean; waits: DesktopWaitRecord[]; focus?: DesktopFocusState | null }>({
     queryKey: ["desktop-waits", conversationId],
     queryFn: () => api(`/api/v2/desktop/waits?conversationId=${queryString(conversationId)}`),
     enabled: !!conversationId && (active || hasDesktopActivity),
@@ -343,14 +455,57 @@ export function BackgroundTasksDock({
     [events, subtasks, desktopWaitsQuery.data?.waits, runId, active],
   );
 
+  const rawFocus = desktopWaitsQuery.data?.focus;
+  const runningDesktopWaits = (desktopWaitsQuery.data?.waits ?? []).filter(w => w.state === "running" && !!w.id);
+  const hasRunningDesktopWait = runningDesktopWaits.length > 0;
+
+  // 消除悬浮卡与聊天时间线之间的接手提示时序差（尤其在窗口后台/最小化 document.hidden 时）：
+  // 一旦 /desktop/waits 发现新的运行中等待而时间线 events 尚未追到该 operationId，立刻刷新 history 追齐！
   useEffect(() => {
-    if (!tasks.length) return;
+    if (!conversationId || !runningDesktopWaits.length) return;
+    const knownInTimeline = new Set<string>();
+    for (const ev of events) {
+      if (typeof ev.operationId === "string" && ev.operationId) knownInTimeline.add(ev.operationId);
+      const dm = ev.desktopMeta as DesktopMetaLike | undefined;
+      if (dm?.operationId) knownInTimeline.add(dm.operationId);
+    }
+    const missing = runningDesktopWaits.filter(
+      w => !knownInTimeline.has(w.id) && !syncedWaitIds.current.has(w.id),
+    );
+    if (!missing.length) return;
+    for (const w of missing) syncedWaitIds.current.add(w.id);
+    void queryClient.invalidateQueries({ queryKey: ["history", "/api/v2/conversations", conversationId] });
+  }, [conversationId, events, queryClient, runningDesktopWaits]);
+  const liveFocus =
+    rawFocus && rawFocus.active && rawFocus.stage !== "cleared" && (active || hasRunningDesktopWait)
+      ? rawFocus
+      : null;
+
+  // 仅当目标被遮挡、在后台标签页或最小化且后端存有上次画面时，拉取局部预览图把标记画在预览内部
+  const wantsFocusPreview =
+    !!liveFocus &&
+    !!liveFocus.hasPreview &&
+    liveFocus.overlayVisibility !== "visible";
+
+  const focusPreviewQuery = useQuery<{ ok: boolean; dataUrl?: string; version?: string }>({
+    queryKey: ["desktop-focus-preview", conversationId, liveFocus?.previewVersion || ""],
+    queryFn: () =>
+      api(
+        `/api/v2/desktop/preview?conversationId=${queryString(conversationId)}&v=${queryString(liveFocus?.previewVersion || "")}`,
+      ),
+    enabled: !!conversationId && wantsFocusPreview,
+    staleTime: 10000,
+    retry: false,
+  });
+
+  useEffect(() => {
+    if (!tasks.length && !liveFocus) return;
     setNowSec(Date.now() / 1000);
     const id = window.setInterval(() => setNowSec(Date.now() / 1000), 1000);
     return () => window.clearInterval(id);
-  }, [tasks.length]);
+  }, [tasks.length, liveFocus]);
 
-  if (!tasks.length) return null;
+  if (!tasks.length && !liveFocus) return null;
 
   async function resumeDesktopWait(opId: string) {
     if (resumingOps[opId]) return;
@@ -415,6 +570,10 @@ export function BackgroundTasksDock({
   }
 
   const primary = tasks[0];
+  const focusStage = liveFocus ? desktopFocusStageMeta(liveFocus.stage) : undefined;
+  const focusVis = liveFocus ? desktopFocusVisibilityMeta(liveFocus.overlayVisibility) : undefined;
+  const focusOverlay = liveFocus ? computePreviewOverlay(liveFocus) : {};
+  const previewTitle = primary?.title || liveFocus?.title || liveFocus?.targetId || t("模拟焦点");
 
   return (
     <section
@@ -430,18 +589,81 @@ export function BackgroundTasksDock({
       >
         <span className="bg-tasks-dock-pulse" aria-hidden="true" />
         <strong className="bg-tasks-dock-title">{t("后台任务")}</strong>
-        <Badge tone="accent">{t("{n} 项运行中", { n: tasks.length })}</Badge>
+        <Badge tone="accent">
+          {tasks.length > 0 ? t("{n} 项运行中", { n: tasks.length }) : t("模拟焦点")}
+        </Badge>
         {!expanded && (
-          <span className="bg-tasks-dock-preview" title={primary.title}>
-            {primary.title}
-            {primary.startedAt ? ` · ${formatElapsed(nowSec - primary.startedAt)}` : ""}
+          <span className="bg-tasks-dock-preview" title={previewTitle}>
+            {previewTitle}
+            {primary?.startedAt ? ` · ${formatElapsed(nowSec - primary.startedAt)}` : ""}
           </span>
         )}
         <span className="bg-tasks-dock-toggle" aria-hidden="true">
           <UiIcon name={expanded ? "chevron-down" : "chevron-up"} size="sm" />
         </span>
       </button>
-      {expanded && (
+      {expanded && liveFocus && (
+        <div
+          className="bg-tasks-focus-card"
+          data-visibility={liveFocus.overlayVisibility || "visible"}
+          aria-label={t("模拟焦点")}
+        >
+          <div className="bg-tasks-focus-head">
+            <span className="bg-tasks-dock-icon" aria-hidden="true">
+              <UiIcon name={liveFocus.targetId?.startsWith("tab:") ? "browser" : "activity"} size="sm" />
+            </span>
+            <span className="bg-tasks-focus-target" title={liveFocus.title || liveFocus.targetId}>
+              {liveFocus.title || liveFocus.targetId || t("桌面目标")}
+            </span>
+            {focusStage && <Badge tone={focusStage.tone}>{t(focusStage.label)}</Badge>}
+            {focusVis && <Badge tone={focusVis.tone}>{t(focusVis.label)}</Badge>}
+          </div>
+          {liveFocus.label && (
+            <div className="bg-tasks-focus-label" title={liveFocus.label}>
+              {liveFocus.label}
+            </div>
+          )}
+          {wantsFocusPreview && focusPreviewQuery.data?.ok && focusPreviewQuery.data.dataUrl && (
+            <div className="bg-tasks-focus-preview">
+              <div className="bg-tasks-focus-stage">
+                <img
+                  className="bg-tasks-focus-img"
+                  src={focusPreviewQuery.data.dataUrl}
+                  alt={liveFocus.title || t("模拟焦点")}
+                />
+                {(focusOverlay.box || focusOverlay.pointer) && (
+                  <div className="bg-tasks-focus-overlay" aria-hidden="true">
+                    {focusOverlay.box && (
+                      <span
+                        className="bg-tasks-focus-box"
+                        style={{
+                          left: focusOverlay.box.left,
+                          top: focusOverlay.box.top,
+                          width: focusOverlay.box.width,
+                          height: focusOverlay.box.height,
+                        }}
+                      />
+                    )}
+                    {focusOverlay.pointer && (
+                      <span
+                        className="bg-tasks-focus-pointer"
+                        style={{
+                          left: focusOverlay.pointer.left,
+                          top: focusOverlay.pointer.top,
+                        }}
+                      />
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+          {liveFocus.overlayVisibility === "minimized" && !focusPreviewQuery.data?.dataUrl && (
+            <div className="bg-tasks-focus-stale-note">{t("窗口已最小化 · 暂无实时画面")}</div>
+          )}
+        </div>
+      )}
+      {expanded && tasks.length > 0 && (
         <ul className="bg-tasks-dock-list">
           {tasks.map(item => (
             <li key={item.id} className="bg-tasks-dock-row" data-kind={item.kind}>

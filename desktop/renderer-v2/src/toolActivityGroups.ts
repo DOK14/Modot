@@ -226,6 +226,7 @@ const actionLabels: Record<string,string> = {
   edit_project_file: "局部编辑项目文件",
   undo_own_project_write: "撤销本轮自己的写入",
   desktop_list_targets: "列举桌面与浏览器目标",
+  desktop_open_page: "在内置浏览器打开网页",
   desktop_observe: "观测窗口或页面状态",
   desktop_act: "执行桌面或页面操作",
   desktop_wait: "等待桌面操作完成",

@@ -20,7 +20,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 TEMP = ROOT / 'runs' / '_architecture-tests'
 TEMP.mkdir(parents=True, exist_ok=True)
-tempfile.tempdir = str(TEMP)
 from loop import snapshot, operations, runtime, event_index
 from loop.lease import Lease
 from loop.session import Session

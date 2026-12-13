@@ -2,6 +2,7 @@
 
 import json
 import os
+import subprocess
 import sys
 import unittest
 from types import SimpleNamespace
@@ -9,7 +10,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from loop import check_sessions, code_service, project_processes, project_task_view
-from loop import project_transaction, workbench
+from loop import permissions, projects, project_transaction, workbench
 from loop.executor_core import ExecutorCore
 from loop.tools import reset_call, set_call
 from tools.test_conversations import ConversationFixture
@@ -17,6 +18,65 @@ from tools.test_conversations import ConversationFixture
 
 @unittest.skipUnless(os.name == "nt", "Windows host process")
 class HostCommandReceiptTests(ConversationFixture, unittest.TestCase):
+    @patch.dict(os.environ)
+    def test_owner_can_resume_during_host_command_but_writers_stay_exclusive(self):
+        os.environ["HARNESS_DATA"] = str(self.root)
+        folder = self.root / "project"
+        folder.mkdir()
+        status, project = workbench.handle(
+            "POST", "/api/v2/projects", {}, {"path": str(folder), "confirm": True}, self.sv)
+        self.assertEqual(status, 200, project)
+        rid = project["folderResourceId"]
+        options = dict(projectId=project["id"], permissionMode="full", confirmFullAccess=True,
+                       sandboxDraft=False)
+        status, thread = self.call("POST", body=options)
+        self.assertEqual(status, 200, thread)
+        ident = thread["id"]
+        status, other = self.call("POST", body=options)
+        self.assertEqual(status, 200, other)
+        directory = self.root / ident
+        # 模拟发起命令的上一轮已退出，只有宿主托管的后台命令仍在运行。
+        with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                              stdin=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW) as previous:
+            runtime = workbench.RT.register(directory, previous.pid)
+            previous.communicate(timeout=5)
+        projects.snapshot(ident)
+        permissions.freeze(runtime["run_id"], ident)
+        root = workbench.workspace(projects.conversation(ident)["workspaceId"])["path"]
+        source = dict(sessionId=ident, runId=runtime["run_id"], actionId=uuid4().hex, tool="run_project_shell",
+                      nativeExecutor=True, role="executor", logicalTaskId=uuid4().hex)
+        script = (
+            "from pathlib import Path\nimport time\nPath('ready').touch()\n"
+            "while not Path('finish').exists(): time.sleep(0.02)\n"
+        )
+        token = set_call(source)
+        self.addCleanup(reset_call, token)
+        receipt = project_processes.start(root, source, dict(
+            argv=[sys.executable, "-c", script], cwd=str(folder), timeout=10, outside_reason=None,
+            yield_time_ms=0, await_result=True, resource_id=rid, draft_id=None,
+        ), directory, lambda: None)
+        self.assertTrue(receipt.get("background"), receipt)
+        job = next(job for job in project_processes.owned_jobs() if job.id == receipt["operationId"])
+        try:
+            while not (folder / "ready").exists():
+                self.assertFalse(job.done.wait(.02), job.result)
+            self.assertEqual(workbench.guard_continuation(directory, "workspace", self.sv), "workspace")
+            with self.assertRaises(workbench.Problem) as busy:
+                workbench.guard_continuation(self.root / other["id"], "workspace", self.sv)
+            self.assertEqual(busy.exception.code, "writer_busy")
+            write = set_call(dict(source, actionId=uuid4().hex, tool="write_project_file"))
+            try:
+                blocked = code_service.invoke(root, "write", rid, relative_path="new.txt", create=True, text="new")
+            finally:
+                reset_call(write)
+            self.assertEqual(blocked.get("code"), "writer_busy", blocked)
+            self.assertFalse((folder / "new.txt").exists())
+        finally:
+            (folder / "finish").touch()
+            self.assertTrue(job.done.wait(12))
+        self.assertTrue(job.result["ok"], job.result)
+        self.assertEqual(workbench.guard_continuation(self.root / other["id"], "workspace", self.sv), "workspace")
+
     def test_host_command_yields_and_keeps_its_result_without_a_draft(self):
         environment = patch.dict(os.environ, HARNESS_DATA=str(self.root))
         environment.start()

@@ -204,7 +204,8 @@ _READ_PAGE_TOOL = (
     ),
 )
 _SELECT_SCOPE_TOOL = (
-    "Switch the active timeline scope (working, baseline, unrecorded, master, turn:<id>, topic:<id>, range:<a..b>).",
+    "Switch timeline scope: working, baseline, unrecorded, master, turn:<id>, topic:<id>, range:<a..b>, "
+    "or a read-only repo: scopeId from timeline.repositoryTurns.",
     _object({"runId": _TEXT, "scope": _TEXT}),
 )
 _REFRESH_TOOL = ("Refresh the open Atlas graph and Git status from the working copy.", _object({"runId": _TEXT}, {"asyncMode": {"type": "boolean"}}))

@@ -23,7 +23,7 @@ def status(log):
         return dict(truncated=True, notice="诊断日志容量回执不可读，完整性未知")
 
 
-def spawn(argv, *, cwd, log, env=None):
+def spawn(argv, *, cwd, log, env=None, stdin=None):
     path = Path(log)
     # Open before spawning: failure must not create an unrecorded process.
     stream = path.open("ab")
@@ -32,6 +32,7 @@ def spawn(argv, *, cwd, log, env=None):
             argv,
             cwd=cwd,
             env=env,
+            stdin=stdin,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             creationflags=0x08000000 if os.name == "nt" else 0,

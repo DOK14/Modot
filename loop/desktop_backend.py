@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import atexit
 import ctypes
 import json
 import os
@@ -46,6 +47,9 @@ class DesktopBackend:
 
     def owns_target(self, target_id: str) -> bool:
         return False
+
+    def focus(self, target_id: str, payload: dict) -> dict:
+        return dict(ok=True, skipped=True)
 
     def observe(self, target_id: str, **kwargs) -> dict:
         raise NotImplementedError
@@ -115,26 +119,62 @@ class BuiltinBrowserCdpBackend(IsolatedDesktopBackend):
         except Exception as exc:
             return dict(ok=False, errorCode="browser_bridge_unreachable", error=f"连接内置浏览器失败：{exc}")
 
-    def list_targets(self, query: str = "", include_minimized: bool = True) -> list[dict]:
+    def list_targets_with_status(self, query: str = "", include_minimized: bool = True) -> tuple[list[dict], dict]:
+        """枚举内置浏览器标签，并显式区分「0 个已开标签」与「桥接未就绪/查询失败」。"""
         res = self._call("/cdp/list", {"query": query or ""}, timeout=4.0)
         if not res.get("ok"):
-            return []
+            return [], dict(
+                status="bridge_unavailable" if res.get("errorCode") in {"browser_bridge_unavailable", "browser_bridge_unreachable"} else "error",
+                errorCode=res.get("errorCode") or "browser_list_failed",
+                error=res.get("error") or "无法查询 Modot 内置浏览器标签列表",
+            )
         targets = []
         for tab in res.get("tabs") or []:
             targets.append(dict(
                 targetId=f"tab:{tab['id']}",
                 kind="builtin_tab",
                 backend=self.name,
+                canObserve=True,
+                canDomControl=True,
+                canUiaControl=False,
                 isolatedInput=True,
+                isExternalBrowser=False,
                 title=tab.get("title") or tab.get("url") or "",
                 url=tab.get("url") or "",
                 appName="Modot 内置浏览器",
                 state="blocked" if tab.get("blocked") else ("visible" if tab.get("active") else "visible_background"),
                 elevated=False,
+                loadFailed=bool(tab.get("loadFailed")),
                 previewId=tab.get("previewId"),
                 isGithub=bool(tab.get("isGithub")),
             ))
+        return targets, dict(status="ready" if targets else "empty", tabCount=len(targets))
+
+    def list_targets(self, query: str = "", include_minimized: bool = True) -> list[dict]:
+        targets, _ = self.list_targets_with_status(query=query, include_minimized=include_minimized)
         return targets
+
+    def open_page(self, url: str, *, conversation_id: str | None = None, should_stop=None) -> dict:
+        """从 0 标签起步：在 Modot 内置浏览器新建独立隔离标签并等待首跳加载完成。"""
+        if should_stop and should_stop():
+            return dict(ok=False, errorCode="cancelled", status="stopped", inputOccupied=False,
+                        error="操作已停止，未打开内置浏览器页面。")
+        res = self._call("/cdp/open", {"url": str(url or "").strip(), "conversationId": conversation_id or ""}, timeout=25.0)
+        res.setdefault("executionBackend", self.name)
+        res.setdefault("isolatedInput", True)
+        res.setdefault("inputOccupied", False)
+        res.setdefault("inputIsolation", "isolated_session")
+        return res
+
+    def focus(self, target_id: str, payload: dict) -> dict:
+        """更新或清除内置浏览器页内 Modot 独立模拟焦点标记（不抢焦点、不吃点击；支持 reveal 切回原标签）。"""
+        is_clear = bool(payload.get("clear")) or not target_id
+        if is_clear and (not payload.get("reveal")) and not getattr(self, "_focus_active", False):
+            return dict(ok=True, cleared=True)
+        tab_id = target_id.split("tab:", 1)[1] if target_id.startswith("tab:") else target_id
+        res = self._call("/cdp/focus", {"id": tab_id, **payload}, timeout=3.0)
+        self._focus_active = not is_clear and bool(res.get("ok"))
+        return res
 
     def observe(self, target_id: str, **kwargs) -> dict:
         tab_id = target_id.split("tab:", 1)[1]
@@ -144,8 +184,11 @@ class BuiltinBrowserCdpBackend(IsolatedDesktopBackend):
             "crop_bounds": kwargs.get("crop_bounds"),
             "element_id": kwargs.get("element_id"),
             "max_nodes": int(kwargs.get("max_nodes") or 160),
+            "text_offset": int(kwargs.get("text_offset") or 0),
+            "max_text_chars": int(kwargs.get("max_text_chars") or 6000),
         })
         if res.get("ok"):
+            self._focus_active = True
             res.setdefault("targetId", target_id)
             res["executionBackend"] = self.name
             res["inputIsolation"] = "isolated_session"
@@ -159,6 +202,7 @@ class BuiltinBrowserCdpBackend(IsolatedDesktopBackend):
         tab_id = target_id.split("tab:", 1)[1]
         res = self._call("/cdp/act", {"id": tab_id, **kwargs})
         if res.get("ok"):
+            self._focus_active = True
             res.setdefault("targetId", target_id)
             res["executionBackend"] = self.name
             res["inputOccupied"] = False
@@ -385,6 +429,20 @@ class HostDesktopBackend(DesktopBackend):
             out.append(item)
         return out
 
+    def focus(self, target_id: str, payload: dict) -> dict:
+        """更新或清除外部 Windows 窗口上的原生透明穿透模拟焦点层（带遮挡检测，绝不画到前台应用上）。"""
+        if payload.get("clear") or not target_id:
+            # 若 helper 子进程根本尚未启动，不要为了清除不存在的浮层而拉起子进程
+            proc = self._helper._proc
+            if proc is None or proc.poll() is not None:
+                return dict(ok=True, cleared=True)
+            return self._dispatch("clear_focus_overlay", {}, timeout=3.0)
+        try:
+            hwnd = self._parse_hwnd(target_id)
+        except Exception:
+            return dict(ok=False, errorCode="invalid_target")
+        return self._dispatch("set_focus_overlay", {"hwnd": hwnd, **payload}, timeout=3.0)
+
     def observe(self, target_id: str, **kwargs) -> dict:
         hwnd = self._parse_hwnd(target_id)
         use_elev = bool(kwargs.get("use_elevated")) or self._elevated.active()
@@ -396,6 +454,8 @@ class HostDesktopBackend(DesktopBackend):
                 "crop_bounds": kwargs.get("crop_bounds"),
                 "element_id": kwargs.get("element_id"),
                 "max_nodes": int(kwargs.get("max_nodes") or 160),
+                "text_offset": int(kwargs.get("text_offset") or 0),
+                "max_text_chars": int(kwargs.get("max_text_chars") or 6000),
             },
             use_elevated=use_elev,
             timeout=float(kwargs.get("timeout") or 12.0),
@@ -446,6 +506,7 @@ _BACKENDS_LOCK = threading.Lock()
 _BUILTIN_BROWSER = BuiltinBrowserCdpBackend()
 _HOST_DESKTOP = HostDesktopBackend()
 _EXTRA_BACKENDS: dict[str, DesktopBackend] = {}
+atexit.register(_HOST_DESKTOP.close)
 
 
 def register_backend(name: str, backend: DesktopBackend) -> None:
@@ -478,6 +539,18 @@ def resolve_backend(target_id: str) -> DesktopBackend | None:
         if backend.owns_target(target_id):
             return backend
     return None
+
+
+def clear_all_focus(*, exclude_backend: DesktopBackend | None = None) -> None:
+    """清除各后端的模拟焦点，可保留已完成本次绘制的后端。"""
+    for backend in all_backends():
+        if backend is exclude_backend:
+            continue
+        try:
+            if backend.available():
+                backend.focus("", {"clear": True})
+        except Exception:
+            pass
 
 
 def shutdown_all() -> None:

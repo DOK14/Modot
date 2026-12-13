@@ -28,6 +28,32 @@ class TaskSelectionTests(unittest.TestCase):
             stream.flush()
             self.assertEqual(''.join(out), answer)
 
+    def test_repeated_route_after_history_lookup_is_not_part_of_the_answer(self):
+        for text, expected in (
+            ('[[task:resume:2]]\n银河露营', '银河露营'),
+            ('合计 1776 元。\n\n[[task:resume:2]]\n[[task:complete]]', '合计 1776 元。\n\n'),
+            ('说明\n[[task:new]] 是一种写法。\n    [[task:aside]]', None),
+            ('前言\n````text\n[[task:new]]\n```\n[[task:resume:1]]\n````\n正文', None),
+            ('~~~\r\n[[task:aside]]\r\n~~~\r\n[[task:amend:2]]\r\n    x', '~~~\r\n[[task:aside]]\r\n~~~\r\n    x'),
+            ('答复中的 `[[task:new]]` 和 [[action:7]]', None),
+        ):
+            expected = text if expected is None else expected
+            with self.subTest(text=text):
+                out = []
+                stream = HeaderStream(lambda k, s: out.append(s))
+                for char in text:
+                    stream.add('text', char)
+                stream.flush()
+                self.assertEqual(''.join(out), expected)
+                self.assertEqual(HeaderStream.body(text), expected)
+
+    def test_repeated_header_cannot_rebind_tool_selection(self):
+        pick = TaskSelection(paused())
+        reply = Reply('[[task:resume:1]]\n正文\n[[task:new]]')
+        self.assertEqual(pick.take_choice(reply), 'resume:1')
+        self.assertEqual(reply.text, '正文\n')
+        self.assertEqual(pick.take_choice(Reply('\r\n[[task:resume:1]]\n正文')), 'resume:1')
+
     def test_stream_retry_discards_only_the_interrupted_fragment(self):
         out = []
         stream = HeaderStream(lambda k, s: out.append((k, s)))
@@ -100,6 +126,45 @@ class TaskSelectionTests(unittest.TestCase):
         self.assertEqual(session.save.call_args.kwargs['dialogueTasks']['active'], 'code')
         self.assertEqual(reply.tool_calls[0]['args'], {})
         bind.assert_called_once_with('chat', 'code')
+
+    def test_related_question_does_not_change_goal_then_amend_survives_aside_and_switch(self):
+        checkpoint = paused()
+        choices = [('resume:1', '为什么单列运费？'), ('amend:1', '改成 320 册'),
+                   ('aside', '你还在吗？'), ('new', '给咖啡店取名'), ('resume:2', '调整后每册多少？')]
+        for n, (choice, text) in enumerate(choices):
+            pick = TaskSelection(checkpoint)
+            run = 'reply-' + str(n)
+            binding, material = pick.resolve(choice, run, text)
+            if choice == 'aside':
+                self.assertEqual(pick.directory['active'], 'code')
+            elif choice == 'new':
+                self.assertEqual(pick.directory['active'], run)
+            else:
+                self.assertEqual(binding['id'], 'code')
+                self.assertEqual(binding['revision'], 3 if n == 0 else 4)
+                self.assertEqual([e['text'] for e in material['entries']],
+                                 ['fix math'] if n == 0 else ['fix math', '改成 320 册'])
+            checkpoint = dict(run_id=run, status='success', taskInput=binding,
+                              effectiveRequirements=material, dialogueTasks=pick.directory)
+
+    def test_handoff_recovers_original_span_and_keeps_later_requirement_change(self):
+        checkpoint = paused()
+        checkpoint['taskInput'].update(messageStart=1, suspendedOperation='wait')
+        checkpoint['msgs'] = ['older', 'open original tab', 'wait for user']
+        saved = TaskSelection(checkpoint).directory
+        binding = dict(id='code', revision=4, messageStart=3, readBindings={'repo': 'one'})
+        latest = dict(checkpoint['effectiveRequirements'], revision=4)
+        newer = dict(checkpoint, run_id='later', taskInput=binding, effectiveRequirements=latest,
+                     msgs=checkpoint['msgs'] + ['follow-up'], dialogueTasks=saved)
+        for scope in ('one', 'changed'):
+            selector = TaskSelection(newer, reads={'repo': scope})
+            restored, messages = selector.resume_handoff(newer, 'wait')
+            self.assertEqual(messages, checkpoint['msgs'][1:] if scope == 'one' else [])
+            self.assertEqual(restored['taskInput']['messageStart'], 4)
+            self.assertEqual(restored['taskInput']['revision'], 4)
+            self.assertEqual(restored['effectiveRequirements'], latest)
+            self.assertEqual(bool(restored['executorWork']), scope == 'one')
+            self.assertNotIn('wait', selector.directory['handoffs'])
 
     def test_interrupted_progress_and_wait_question_are_scoped_to_their_original_run(self):
         checkpoint = dict(paused(), waitQuestion='private question')

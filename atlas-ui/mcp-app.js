@@ -201,6 +201,27 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
     }
   }
 
+  async function selectTimelineScope(scope) {
+    if (!activeMeta || activeMeta.sharedId) return;
+    stopAnnotationWatch();
+    lastUpdateDelta = null;
+    viewer.setUpdateNotice?.(null);
+    const runId = activeMeta.comparison ? activeMeta.comparison.originalRunId : activeMeta.runId;
+    const gen = ++graphRequest;
+    viewer.setBusy(true);
+    viewer.setStatus(bi("正在切换时间片…", "Switching timeline scope…"));
+    try {
+      const switched = await readTool("atlas_select_scope", { runId, scope });
+      if (!closed && gen === graphRequest) {
+        await showGraph({ structuredContent: switched }, gen, false);
+      }
+    } catch (error) {
+      if (!closed && gen === graphRequest) viewer.setStatus(error.message, true);
+    } finally {
+      if (!closed && gen === graphRequest) viewer.setBusy(false);
+    }
+  }
+
   root.classList.add("at-root");
   const viewer = createViewer({
     root,
@@ -242,26 +263,7 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
       }
       return readSection(activeMeta, "symbolDiff", { signal, symbolId });
     },
-    async onSelectScope(scope) {
-      if (!activeMeta || activeMeta.sharedId) return;
-      stopAnnotationWatch();
-      lastUpdateDelta = null;
-      viewer.setUpdateNotice?.(null);
-      const runId = activeMeta.comparison ? activeMeta.comparison.originalRunId : activeMeta.runId;
-      const gen = ++graphRequest;
-      viewer.setBusy(true);
-      viewer.setStatus(bi("正在切换时间片…", "Switching timeline scope…"));
-      try {
-        const switched = await readTool("atlas_select_scope", { runId, scope });
-        if (!closed && gen === graphRequest) {
-          await showGraph({ structuredContent: switched }, gen, false);
-        }
-      } catch (error) {
-        if (!closed && gen === graphRequest) viewer.setStatus(error.message, true);
-      } finally {
-        if (!closed && gen === graphRequest) viewer.setBusy(false);
-      }
-    },
+    onSelectScope: selectTimelineScope,
     async onPinBaseline(title) {
       if (!activeMeta || activeMeta.comparison || activeMeta.sharedId) return;
       const runId = activeMeta.runId;
@@ -297,6 +299,9 @@ export function mountAtlasMcpApp(root, { mountViewer, annotationPollMs = 4000 } 
       }
     },
     async onRefresh() {
+      if (activeMeta?.comparison?.kind === "repositoryTurn") {
+        return selectTimelineScope(activeMeta.comparison.scopeId);
+      }
       if (!activeMeta || activeMeta.comparison) return;
       if (activeMeta.sharedId) {
         if (sharedPicker) await openSharedProject(activeMeta.sharedId);

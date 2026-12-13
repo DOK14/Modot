@@ -11,6 +11,7 @@ import re
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
+from .annotations import _git_common_dir
 from .boundaries import BoundaryError, is_excluded, is_link, open_source, project_path_parts, project_root
 from .engine import _source_text, cache_directory, normalize_source_bytes, source_digest
 from .git_compare import symbol_unified_diff, unified_source_diff
@@ -100,6 +101,7 @@ def merge_turn_bundle(scope_id: str, turns: list[dict], *, topic_title: str = ""
             "summary": t.get("summary", ""),
             "beforeAfter": t.get("beforeAfter"),
             "turnCount": 1,
+            "createdAt": t.get("createdAt"),
             "headFiles": t.get("headFiles") or {},
             "flows": t.get("flows") or [],
             "risks": t.get("risks") or [],
@@ -131,10 +133,84 @@ def merge_turn_bundle(scope_id: str, turns: list[dict], *, topic_title: str = ""
         "summary": "；".join(t["title"] for t in turns[-4:]),
         "beforeAfter": merged_ba,
         "turnCount": len(turns),
+        "firstAt": turns[0].get("createdAt"),
+        "latestAt": latest.get("createdAt"),
         "headFiles": latest.get("headFiles") or {},
         "flows": flows[-6:],
         "risks": risks[-12:],
     }
+
+
+def same_repository(root, other) -> bool:
+    """Match Git checkouts by their common directory, not their name or remote."""
+    common = _git_common_dir(Path(root))
+    return common is not None and common == _git_common_dir(Path(other))
+
+
+def _other_ledgers(current, sources):
+    # The host supplies only checkouts it can currently open. A Modot checkout
+    # can have several conversation ledgers, so a path alone is not a key.
+    common = _git_common_dir(current.root)
+    if common is None:
+        return
+    seen = {current.ledger_path}
+    for key, ledger, label in sources:
+        if ledger.ledger_path in seen or _git_common_dir(ledger.root) != common:
+            continue
+        seen.add(ledger.ledger_path)
+        token = sha256((str(key) + "\0" + str(ledger.root)).encode("utf-8")).hexdigest()
+        yield token, key, ledger, label
+
+
+def repository_turns(current, sources, *, timeline=None) -> list[dict]:
+    """Merge saved turn metadata only. Load the chosen snapshot on selection."""
+    siblings = list(_other_ledgers(current, sources))
+    # Worktrees are often named .../A/my-agent and .../B/my-agent. Show only
+    # enough parent directories to distinguish them, independent of turn IDs.
+    roots = {current.root, *(ledger.root for _, _, ledger, _ in siblings)}
+    checkouts = {}
+    for root in roots:
+        for depth in range(1, len(root.parts) + 1):
+            suffix = Path(*root.parts[-depth:])
+            if all(p == root or Path(*p.parts[-depth:]) != suffix for p in roots):
+                break
+        checkouts[root] = suffix.as_posix()
+
+    rows = []
+
+    def add(ledger, label, prefix, entries):
+        for entry in entries:
+            rows.append({
+                "scopeId": prefix + entry["id"], "current": ledger is current,
+                "checkout": checkouts[ledger.root], "label": label or "",
+                "id": entry["id"], "seq": entry["seq"], "createdAt": entry["createdAt"],
+                "title": entry["title"], "kind": entry["kind"],
+                "changedCount": entry.get("changedCount", len(entry.get("changedPaths", ()))),
+            })
+
+    if timeline is None:
+        timeline = current.timeline_summary()
+    add(current, "", "turn:", (
+        turn for batch in timeline["batches"] for turn in batch["turns"]
+    ))
+    for token, _, ledger, label in siblings:
+        add(ledger, label, "repo:" + token + ":", ledger.load()["turns"])
+    # TurnLedger records UTC to the second. IDs/sequence numbers are local
+    # to one ledger; use them only as a stable tie breaker.
+    rows.sort(key=lambda row: (row["createdAt"], row["current"], row["seq"], row["scopeId"]), reverse=True)
+    return rows
+
+
+def resolve_repository_turn(current, sources, scope_id):
+    """Re-resolve against today's bindings. An old menu entry grants no access."""
+    kind, _, key_and_id = scope_id.partition(":")
+    token, _, turn_id = key_and_id.partition(":")
+    if kind != "repo" or not turn_id:
+        return None
+    for candidate, key, ledger, _ in _other_ledgers(current, sources):
+        if candidate == token:
+            return (key, ledger, turn_id) if ledger.get_turn(turn_id) else None
+    return None
 
 
 class TurnLedger:
@@ -478,6 +554,7 @@ class TurnLedger:
                 "title": meta["title"],
                 "turnCount": len(group),
                 "latestSeq": group[-1]["seq"],
+                "firstAt": group[0]["createdAt"],
                 "latestAt": group[-1]["createdAt"],
                 "latestKind": group[-1]["kind"],
                 "scale": worst,

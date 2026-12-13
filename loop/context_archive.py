@@ -182,18 +182,29 @@ def _checked_message(root, directory, thread, role, checkpoint_id, message_index
             _checked_message(root,directory,thread,role,args.get('checkpoint_id'),args.get('message_index'),
                              allowed,visited|{checkpoint_id})
         elif fn.get('name')=='read_action_evidence':
-            from . import evidence
-            if role is not None:
-                evidence.tool_read(root,args.get('action_id'),args.get('run_id'),view=args.get('view','raw'))
-            else:
+            from . import evidence, evidence_ranges
+            # A batch contains bytes from several original grants. Validate every
+            # source before returning the archived message, even on the UI path.
+            refs = args.get('items')
+            if refs is None:
+                refs = [dict(action_id=args.get('action_id'), evidence_revision=args.get('evidence_revision'))]
+            if not isinstance(refs, list) or not refs:
+                raise W.Problem('scope_unknown', '无法核实历史回执的来源', 403)
+            view = args.get('view', 'raw')
+            for item in refs:
+                aid, rid, version = evidence_ranges.reference(item, args.get('run_id'))
+                if role is not None:
+                    evidence.tool_read(root, aid, rid, evidence_revision=version,
+                                       view='raw' if view in evidence_ranges.VIEWS else view)
+                    continue
                 from .code_service import RuntimeView
-                record = evidence.detail(thread['id'], args.get('action_id'), RuntimeView())
-                if record.get('runId') != args.get('run_id'):
+                source = evidence.detail(thread['id'], aid, RuntimeView())
+                if source.get('runId') != rid:
                     raise W.Problem('wrong_run', '历史证据不属于指定轮次', 409)
-                evidence.check_output_access(thread['id'], record)
-                if args.get('view') == 'formatted':
+                evidence.check_output_access(thread['id'], source)
+                if view == 'formatted':
                     from .tool_spill import read_page
-                    read_page(directory, record, 0, ident=thread['id'], role=row.get('role'))
+                    read_page(directory, source, 0, ident=thread['id'], role=row.get('role'))
     return row,message
 
 

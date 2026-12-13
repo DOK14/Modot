@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
-from loop import model_capabilities, models, netpath
+from loop import limits, model_capabilities, models, netpath
 
 
 DEEPSEEK = "https://api.deepseek.com/v1"
@@ -47,8 +47,10 @@ class ModelCapabilitiesTests(unittest.TestCase):
         environment = {key: value for key, value in os.environ.items()
                        if not key.startswith("HARNESS_")}
         environment["HARNESS_MODELS"] = str(Path(temporary.name) / "models.json")
+        environment["HARNESS_DATA"] = temporary.name
         self.enterContext(patch.dict(os.environ, environment, clear=True))
         self.enterContext(patch.object(models, "_creds", return_value={}))
+        self.enterContext(patch("loop.provider.OpenAICompatProvider._read_creds", return_value={}))
 
     def make_profile(self, endpoint, model):
         result = models.user_action(dict(act="save", name=model, base_url=endpoint, model=model,
@@ -112,6 +114,51 @@ class ModelCapabilitiesTests(unittest.TestCase):
         self.assertEqual(caps["reasoningEfforts"], ["low", "high", "xhigh"])
         self.assertNotIn("maxInputTokens", caps)
         self.assertNotIn("maxOutputTokens", caps)
+
+    def test_grok_adaptive_is_an_explicit_modot_choice_separate_from_endpoint_levels(self):
+        ident = self.make_profile(GROK, "grok-4.7")
+        levels = ["low", "high", "adaptive"]
+        self.catalog(**{"/v1/models": {"data": [{
+            "id": "grok-4.7", "capabilities": {"reasoning_effort": levels, "default_reasoning_effort": "high"},
+        }]}})
+        self.assertTrue(self.action("capabilities", ident)["ok"])
+        self.assertNotIn("reasoningEffort", models.resolve())
+        expected = dict(source="endpoint", reasoningEfforts=["low", "high"], defaultReasoningEffort="high")
+        for choice in ("high", "adaptive", "", "low"):
+            with self.subTest(choice=choice):
+                self.assertTrue(self.action("reasoning", ident, reasoningEffort=choice)["ok"])
+                self.assertEqual(models.load()["profiles"][0]["reasoningEffort"], choice)
+                public = models.public()
+                for row in (public["profiles"][0], public["effective"]["main"], models.resolve()):
+                    self.assertTrue(row["adaptiveReasoning"])
+                    self.assertEqual(row["capabilities"], expected)
+                    self.assertEqual(row["reasoningEffort"], choice)
+
+    def test_adaptive_needs_distinct_reported_levels_and_a_direct_grok_connection(self):
+        ident = self.make_profile(DEEPSEEK, "deepseek-flash")
+        catalog = self.catalog(**{"/v1/models": {"data": [DEEPSEEK_MODEL]}})
+        self.assertTrue(self.action("capabilities", ident)["ok"])
+        self.assertNotIn("adaptiveReasoning", models.public()["effective"]["main"])
+        self.assertEqual(self.action("reasoning", ident, reasoningEffort="adaptive")["code"],
+                         "reasoning_unsupported")
+        levels = ["low", "high"]
+        catalog.responses["/v1/models"] = {"data": [{"id": "grok-4.7", "capabilities": {"reasoning_effort": levels}}]}
+        with patch.dict(os.environ, HARNESS_BASE_URL="https://us.api.x.ai/v1", HARNESS_MODEL="grok-4.7",
+                        HARNESS_API_KEY="fixture-grok-runtime"):
+            self.assertTrue(self.action("capabilities")["ok"])
+            self.assertTrue(self.action("reasoning", reasoningEffort="adaptive")["ok"])
+            self.assertEqual(models.public()["effective"]["main"]["reasoningEffort"], "adaptive")
+            with patch.dict(os.environ, HARNESS_API_KEY="another-fixture"):
+                self.assertNotIn("reasoningEffort", models.resolve())
+            levels[:] = ["low", "low", "adaptive"]
+            self.assertTrue(self.action("capabilities")["ok"])
+            self.assertNotIn("adaptiveReasoning", models.resolve())
+            self.assertNotIn("reasoningEffort", models.resolve())
+            self.assertEqual(self.action("reasoning", reasoningEffort="adaptive")["code"],
+                             "reasoning_unsupported")
+            levels.append("high")
+            self.assertTrue(self.action("capabilities")["ok"])
+            self.assertEqual(models.resolve()["reasoningEffort"], "adaptive")
 
     def test_gemini_native_supplement_probing_extracts_limits_and_thinking(self):
         gemini_base = "https://generativelanguage.googleapis.com/v1beta/openai"
@@ -351,15 +398,93 @@ class ModelCapabilitiesTests(unittest.TestCase):
         self.assertEqual(or_provider.model_output_limit, 32768)
         self.assertEqual(or_provider.max_tokens, 32768)
 
+    def test_catalogue_reuses_both_limits_only_for_the_same_connection(self):
+        cases = [
+            (GROK, "first-account", "grok-4.7"),
+            (GROK, "second-account", "grok-4.7"),
+            (GROK, "second-account", "another-model"),
+            ("https://other.example/v1", "second-account", "another-model"),
+        ]
+        catalog = Catalog({})
+        with patch("loop.limits.urllib.request.urlopen", side_effect=catalog.open):
+            for n, (endpoint, account, model) in enumerate(cases, 1):
+                catalog.responses["/v1/models"] = {"data": [{
+                    "id": "canonical", "aliases": [model], "context_length": 100000 * n,
+                    "top_provider": {"max_completion_tokens": 10000 * n},
+                }]}
+                self.assertEqual(limits.probe_limits(endpoint, account, model), (100000 * n, 10000 * n))
+                self.assertEqual(limits.probe_window(endpoint + "/", account, model), 100000 * n)
+                self.assertEqual(len(catalog.requests), n)
+            self.assertEqual(limits.probe_limits(*cases[0]), (100000, 10000))
+            self.assertEqual(len(catalog.requests), len(cases))
+
+    def test_failed_directory_is_retried_but_missing_output_is_remembered(self):
+        route = (GROK, "one-account", "grok-4.7")
+        row = {"id": route[-1], "max_input_tokens": 900000}
+        replies = [ConnectionResetError(), BytesIO(b'{"data":[]}'),
+                   BytesIO(json.dumps({"data": [row]}).encode())]
+        with patch("loop.limits.urllib.request.urlopen", side_effect=replies) as get:
+            self.assertEqual(limits.probe_limits(*route), (None, None))
+            self.assertEqual(limits.probe_limits(*route), (None, None))
+            self.assertEqual(limits.probe_limits(*route), (900000, None))
+            self.assertEqual(limits.probe_limits(*route, allow_input_hint=False), (None, None))
+            self.assertEqual(limits.probe_limits(*route), (900000, None))
+            self.assertEqual(get.call_count, 3)
+
+    def test_prefixed_directory_model_is_reused_across_calls(self):
+        route = ("https://generativelanguage.googleapis.com/v1beta/openai", "fixture", "gemini-2.5-flash")
+        catalog = Catalog({"/v1beta/openai/models": {"data": [{"id": "models/gemini-2.5-flash"}]}})
+        with patch("loop.limits.urllib.request.urlopen", side_effect=catalog.open):
+            for _ in range(2):
+                self.assertEqual(limits.probe_limits(*route), (None, None))
+            self.assertEqual(len(catalog.requests), 1)
+
+    def test_manual_refresh_replaces_automatic_limits_even_if_output_is_no_longer_reported(self):
+        ident = self.make_profile(GROK, "grok-4.7")
+        route = (GROK, "fixture-metadata-key", "grok-4.7")
+        row = {"id": route[-1], "context_length": 300000, "max_output_tokens": 24000}
+        catalog = self.catalog(**{"/v1/models": {"data": [row]}, "/v1/language-models": {"models": []}})
+        with patch("loop.limits.urllib.request.urlopen", side_effect=catalog.open) as automatic:
+            self.assertEqual(limits.probe_limits(*route), (300000, 24000))
+            row.pop("max_output_tokens")
+            row["context_length"] = 500000
+            row["top_provider"] = {"max_completion_tokens": 10000}
+            self.assertTrue(self.action("capabilities", ident)["ok"])
+            self.assertEqual(limits.probe_limits(*route), (500000, 10000))
+            row.pop("top_provider")
+            self.assertTrue(self.action("capabilities", ident)["ok"])
+            self.assertEqual(limits.probe_limits(*route), (500000, None))
+            self.assertEqual(automatic.call_count, 1)
+            self.assertEqual(catalog.requests.count(("api.x.ai", "/v1/models")), 3)
+
+    def test_same_session_switching_accounts_keeps_each_window_for_compaction(self):
+        from types import SimpleNamespace
+        from loop import context_manager, history_compaction
+
+        session = SimpleNamespace(context_model_limits={}, context_user_limit=131072)
+        for account, total in [("A", 500000), ("B", 300000), ("A", 500000)]:
+            provider = SimpleNamespace(base_url=GROK, model="grok-4.7", api_key=account,
+                                       model_capabilities={"totalContextTokens": total})
+            cap = context_manager.capacity_for(session, provider)
+            policy = history_compaction.policy(session, provider, {"max_tokens": 32000}, cap)
+            self.assertEqual((cap, policy["apiWindow"], policy["threshold"]), (131072, total, 104857))
+
     def test_run_startup_keeps_saved_total_and_separate_input_limits(self):
         from types import SimpleNamespace
-        from loop import context_manager, input_budget, limits
+        from loop import context_manager, input_budget
+        from loop.provider import OpenAICompatProvider
 
         with patch.object(sys, "path", sys.path.copy()):
             entry = runpy.run_path(str(Path(__file__).resolve().parents[1] / "bin" / "run-task.py"))
         cases = (
             ("saved-total", "grok-4.7", GROK, {"totalContextTokens": 500000},
              [], 500000, 500000, 372000),
+            ("probe-missing-output", "grok-4.7", GROK, {"totalContextTokens": 500000},
+             [{"id": "grok-4.7", "context_length": 600000, "max_output_tokens": 32768}],
+             500000, 500000, 467232),
+            ("saved-total-and-output", "grok-4.7", GROK,
+             {"totalContextTokens": 500000, "maxOutputTokens": 32768},
+             [], 500000, 500000, 467232),
             ("input-only", "gemini-test", "https://generativelanguage.googleapis.com/v1beta/openai",
              {"maxInputTokens": 900000, "maxOutputTokens": 128000},
              [{"id": "gemini-test", "inputTokenLimit": 900000, "outputTokenLimit": 128000,
@@ -372,12 +497,13 @@ class ModelCapabilitiesTests(unittest.TestCase):
         )
         for label, model, endpoint, capabilities, models_reply, window, budget, effective_input in cases:
             with self.subTest(label=label):
-                provider = SimpleNamespace(base_url=endpoint, model=model, api_key="fixture-key",
-                                           model_capabilities=capabilities)
+                profile = dict(base_url=endpoint, model=model, api_key="fixture-key", capabilities=capabilities)
+                with patch.object(models, "resolve", return_value=profile):
+                    provider = OpenAICompatProvider()
                 startup = SimpleNamespace(ctx=2000000, no_compact=True)
                 catalog = Catalog({urlsplit(endpoint).path + "/models": {"data": models_reply}})
                 with (patch.object(entry["CH"], "load_config", return_value={}),
-                      patch.dict(limits._CACHE, clear=True),
+                      patch.dict(os.environ, HARNESS_DATA=str(Path(os.environ["HARNESS_DATA"]) / label)),
                       patch("loop.limits.urllib.request.urlopen", side_effect=catalog.open)):
                     _, api_window, _, request_limit = entry["_prepare_run_context"](startup, provider)
                 session = SimpleNamespace(context_user_limit=startup.ctx, request_context_limit=request_limit)
@@ -385,9 +511,11 @@ class ModelCapabilitiesTests(unittest.TestCase):
                 actual = context_manager.capacity_for(session, provider)
                 actual_window = context_manager.model_window(session, provider)
                 self.assertEqual((actual_window, actual), (window, budget))
-                self.assertEqual(input_budget.input_limit(actual, actual_window, 128000), effective_input)
-                if label == "saved-total":
-                    self.assertEqual(catalog.requests, [])
+                self.assertEqual(input_budget.input_limit(actual, actual_window, provider.max_tokens), effective_input)
+                parsed = urlsplit(endpoint)
+                complete = "totalContextTokens" in capabilities and "maxOutputTokens" in capabilities
+                expected = [] if complete else [(parsed.hostname, parsed.path + "/models")]
+                self.assertEqual(catalog.requests, expected)
 
 
 if __name__ == "__main__":

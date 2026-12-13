@@ -178,6 +178,37 @@ def result_message(result, item):
     return Msg("user", text, context_parts=(("subtaskResult", text),))
 
 
+def request_deliveries(body):
+    """Only original, complete child messages retained in the final request count."""
+    delivered = set()
+    for i, parts in getattr(body, "parts", {}).items():
+        for kind, text in parts:
+            if kind == "subtaskResult" and body["messages"][i].get("content") == text:
+                item, = json.loads(text[len(_RESULT_MESSAGE):])["tasks"]
+                delivered.add(item["deliveryId"])
+    return delivered
+
+
+def confirm_deliveries(session, delivered):
+    pending = set(session.load().get("nativeSubtaskPending", ()))
+    if pending & delivered:
+        session.save(nativeSubtaskPending=sorted(pending - delivered))
+
+
+def pending_messages(session):
+    """A new user turn starts outside the old messages, even when it resumes their task."""
+    parent = session.dir.name
+    if session.task_input.get("kind") != "resume" or not (W.home() / "subtasks" / parent).is_dir():
+        return []
+    pending = set(session.load().get("nativeSubtaskPending", ()))
+    if not pending:
+        return []
+    ordinary = [r for r in listing(parent) if not r.get("worker") and delivery_id(r) in pending]
+    rows = _previous_results(ordinary, session.run_id, session.task_input)
+    report = _child_report(_readable_results(parent, rows), unknown=False)
+    return [result_message(report, item) for item in report["tasks"]]
+
+
 def result_messages_for_request(session, messages):
     """Apply live scope to the model view without changing the saved history."""
     if not session or not any(
@@ -1062,8 +1093,19 @@ def join(session, should_stop=None, cancel_pending=False, timeout=None, *, wait=
     rows = _readable_results(parent, unreceived)
     if not rows and not unknown:
         return None
-    result = dict(
-        unknown=bool(unknown),
+    result = _child_report(rows, unknown=bool(unknown))
+    if accept is not None and not accept(result):
+        return dict(unknown=True, tasks=[], notice="子结果未能保存到父检查点，保留原结果供恢复。")
+    session.emit(
+        "subtasks_joined", actor="harness", run_id=session.run_id, result=result
+    )
+    session._joined_subtasks = delivered.union(delivery_id(row) for row in [*rows, *unknown])
+    return result
+
+
+def _child_report(rows, *, unknown):
+    return dict(
+        unknown=unknown,
         tasks=[
             dict(
                 id=r["id"],
@@ -1084,13 +1126,6 @@ def join(session, should_stop=None, cancel_pending=False, timeout=None, *, wait=
         ],
         notice="子任务摘要是实际子会话结果；文字主张不等于检查通过，代码尚未整合。",
     )
-    if accept is not None and not accept(result):
-        return dict(unknown=True, tasks=[], notice="子结果未能保存到父检查点，保留原结果供恢复。")
-    session.emit(
-        "subtasks_joined", actor="harness", run_id=session.run_id, result=result
-    )
-    session._joined_subtasks = delivered.union(delivery_id(row) for row in [*rows, *unknown])
-    return result
 
 
 def adapt_registry(reg, child_id):

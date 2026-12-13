@@ -49,12 +49,13 @@ class SubtaskDeliveryTests(ConversationFixture, unittest.TestCase):
         subtasks.save(row)
         return row
 
-    def deliver(self, root, session, provider, *, messages=None, should_stop=None):
+    def deliver(self, root, session, provider, *, messages=None, should_stop=None, choice=None):
         requests = []
 
         def once(request, should_stop=None):
             requests.append(json.loads(request.data))
-            return dict(choices=[dict(message=dict(role="assistant", content="Final report."),
+            prefix = f"[[task:{choice}]]\n" if choice and len(requests) == 1 else ""
+            return dict(choices=[dict(message=dict(role="assistant", content=prefix+"Final report."),
                                       finish_reason="stop")])
 
         with patch.object(provider, "_once", side_effect=once):
@@ -178,6 +179,52 @@ class SubtaskDeliveryTests(ConversationFixture, unittest.TestCase):
         self.assertEqual(result["status"], "success", result)
         self.assertNotIn("DRAFT_CHECK_CONFIRMED", json.dumps(requests[0]))
         self.assertIn("DRAFT_CHECK_CONFIRMED", json.dumps(new.load()["msgs"]))
+
+    def test_switch_away_and_back_delivers_the_pending_child_only_to_its_task(self):
+        from loop.task_selection import TaskSelection
+
+        _, root, session, provider, child = self.setup_delivery()
+        session.save(effectiveRequirements=dict(taskId=session.task_input["id"], revision=1,
+                     entries=[dict(kind="goal", text="Verify a draft.")]))
+        outcome, requests = self.deliver(root, session, provider, should_stop=lambda: True)
+        self.assertEqual((outcome["status"], requests), ("paused", []))
+        pending = [subtasks.delivery_id(child)]
+        self.assertEqual(session.load()["nativeSubtaskPending"], pending)
+
+        def submit(previous, text, choice):
+            saved = previous.load()
+            current, history = self.resume(previous, kind="new")
+            current.task_history_start = len(history)
+            current.task_selection = TaskSelection(saved)
+            current.task_selection.text = text
+            current.task_selection.submission = Msg("user", text)
+            result, calls = self.deliver(root, current, provider,
+                                         messages=[current.task_selection.submission], choice=choice)
+            self.assertEqual(result["status"], "success", result)
+            return current, [json.dumps(body).count("DRAFT_CHECK_CONFIRMED") for body in calls]
+
+        other, seen = submit(session, "Name a coffee shop.", "new")
+        self.assertEqual(seen, [0])
+        self.assertEqual(other.load()["nativeSubtaskPending"], pending)
+        resumed, seen = submit(other, "Back to the draft.", "resume:2")
+        self.assertEqual(seen, [0, 1])
+        self.assertEqual(resumed.task_input["id"], session.task_input["id"])
+        self.assertEqual(resumed.load()["nativeSubtaskPending"], [])
+        self.assertEqual(json.dumps(resumed.load()["msgs"]).count("DRAFT_CHECK_CONFIRMED"), 1)
+        _, seen = submit(resumed, "Anything else?", "resume:1")
+        self.assertEqual(seen, [0])
+
+    def test_pending_child_does_not_follow_a_new_revision_or_unreadable_project(self):
+        _, root, session, provider, child = self.setup_delivery()
+        self.deliver(root, session, provider, should_stop=lambda: True)
+        amended, _ = self.resume(session, kind="amend")
+        self.assertEqual(subtasks.pending_messages(amended), [])
+        amended.task_input.update(kind="resume")
+        self.assertEqual(subtasks.pending_messages(amended), [])
+        amended.task_input.update(revision=1)
+        subtasks.save(dict(child, projectId="no-longer-selected"))
+        self.assertEqual(subtasks.pending_messages(amended), [])
+        self.assertEqual(amended.load()["nativeSubtaskPending"], [subtasks.delivery_id(child)])
 
 
     def test_child_pass_does_not_substitute_for_current_version_acceptance(self):

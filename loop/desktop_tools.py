@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import base64
 from copy import copy
 import hashlib
 import json
@@ -41,7 +42,7 @@ SEMANTIC_ACTIONS = frozenset({
     "invoke", "select", "set_value", "toggle", "expand", "collapse", "scroll", "navigate",
 })
 DESKTOP_TOOL_NAMES = frozenset({
-    "desktop_list_targets", "desktop_observe", "desktop_act",
+    "desktop_list_targets", "desktop_open_page", "desktop_observe", "desktop_act",
     "desktop_wait", "desktop_request_input",
 })
 
@@ -212,9 +213,12 @@ def prune_request_messages(messages: list, *, keep_uia: int = 1, keep_images: in
                 targetId=data.get("targetId"),
                 snapshotVersion=data.get("snapshotVersion"),
                 title=data.get("title"),
+                url=data.get("url"),
                 windowState=data.get("windowState"),
                 controlCount=data.get("controlCount", len(data.get("controls") or [])),
-                summary=f"历史窗口观测（{data.get('snapshotVersion')}，{data.get('controlCount', 0)} 个控件）已自动折叠以节省上下文；最新控件状态请看最近一次观测。",
+                **({"pageTextPruned": True, "pageTextLength": data.get("pageTextLength") or len(str(data.get("pageText") or ""))} if data.get("pageText") else {}),
+                **({"contentTextPruned": True, "contentTextLength": data.get("contentTextLength") or len(str(data.get("contentText") or ""))} if data.get("contentText") else {}),
+                summary=f"历史观测（{data.get('snapshotVersion')}，{data.get('controlCount', 0)} 个控件）及旧正文已自动折叠以节省上下文；最新状态请看最近一次观测。",
             )
             if "_harnessEvidence" in data:
                 stub["_harnessEvidence"] = data["_harnessEvidence"]
@@ -226,6 +230,168 @@ def prune_request_messages(messages: list, *, keep_uia: int = 1, keep_images: in
         else:
             projected.append(msg)
     return projected
+
+
+# ─────────────────────────── Modot 独立模拟焦点状态与预览存储 ───────────────────────────
+
+_FOCUS_TARGET_LOCK = threading.Lock()
+_LAST_FOCUS_BY_SESSION: dict[str, str] = {}
+
+
+def _focus_dir(session_dir: Path) -> Path:
+    return Path(session_dir) / "desktop-focus"
+
+
+def _load_focus(session_dir: Path) -> dict | None:
+    p = _focus_dir(session_dir) / "latest.json"
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(read_text(p))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _save_focus(session_dir: Path, state: dict, image_data_url: str | None = None) -> dict:
+    fdir = _focus_dir(session_dir)
+    fdir.mkdir(parents=True, exist_ok=True)
+    prev_path = fdir / "latest.png"
+    if image_data_url and isinstance(image_data_url, str) and image_data_url.startswith("data:image/png;base64,"):
+        try:
+            raw = base64.b64decode(image_data_url.split(",", 1)[1])
+            tmp = prev_path.with_suffix(".tmp")
+            tmp.write_bytes(raw)
+            os.replace(tmp, prev_path)
+            state["hasPreview"] = True
+            state["previewVersion"] = hashlib.sha1(raw).hexdigest()[:12]
+        except Exception:
+            pass
+    elif prev_path.is_file() and state.get("targetId"):
+        old = _load_focus(session_dir) or {}
+        if old.get("targetId") == state.get("targetId") and old.get("hasPreview"):
+            state["hasPreview"] = True
+            state["previewVersion"] = old.get("previewVersion") or ""
+        else:
+            state["hasPreview"] = False
+    else:
+        state["hasPreview"] = False
+    state["updatedAt"] = time.time()
+    atomic_json(fdir / "latest.json", state)
+    return state
+
+
+def _update_focus(
+    session_dir: Path,
+    backend,
+    target_id: str,
+    *,
+    stage: str,
+    label: str = "",
+    title: str = "",
+    element_id: str = "",
+    element_bounds=None,
+    pointer_xy=None,
+    target_bounds=None,
+    viewport=None,
+    window_state: str = "",
+    pulse: bool = False,
+    relative_to_window: bool = False,
+    overlay_visibility: str = "",
+    image_data_url: str | None = None,
+    skip_backend_call: bool = False,
+) -> dict:
+    """同步更新 Modot 独立模拟焦点（切换目标先清旧标记；不抢焦点/不吃点击；永不阻断主操作）。"""
+    sid = session_dir.name
+    with _FOCUS_TARGET_LOCK:
+        prev_target = _LAST_FOCUS_BY_SESSION.get(sid)
+        _LAST_FOCUS_BY_SESSION[sid] = target_id
+    if prev_target and prev_target != target_id:
+        try:
+            # 内置页的 cdpAct 已清掉其他标签并画好当前落点，回执阶段只需清其他后端。
+            DB.clear_all_focus(exclude_backend=backend if skip_backend_call else None)
+        except Exception:
+            pass
+
+    overlay_vis = overlay_visibility or ("occluded" if window_state == "visible_background" else ("minimized" if window_state == "minimized" else "visible"))
+    ov_res: dict = {}
+    if window_state == "minimized":
+        try:
+            DB.clear_all_focus()
+        except Exception:
+            pass
+        overlay_vis = "minimized"
+    elif (not skip_backend_call) and backend is not None and hasattr(backend, "focus"):
+        try:
+            ov_res = backend.focus(
+                target_id,
+                dict(
+                    stage=stage,
+                    label=str(label or "")[:80],
+                    elementId=element_id or "",
+                    elementBounds=element_bounds,
+                    bounds=element_bounds,
+                    pointerXY=pointer_xy,
+                    relativeToWindow=bool(relative_to_window),
+                    pulse=bool(pulse),
+                ),
+            ) or {}
+            if ov_res.get("overlayVisibility"):
+                overlay_vis = str(ov_res["overlayVisibility"])
+        except Exception:
+            pass
+
+    eff_bounds = ov_res.get("elementBounds") or element_bounds
+    eff_ptr = ov_res.get("pointerXY") or pointer_xy
+    eff_win = ov_res.get("windowBounds") or target_bounds
+    eff_vp = ov_res.get("viewport") or viewport
+
+    saved = _save_focus(
+        session_dir,
+        dict(
+            active=True,
+            targetId=target_id,
+            title=str(title or "")[:140],
+            stage=stage,
+            label=str(label or "")[:100],
+            overlayVisibility=overlay_vis,
+            windowState=window_state or ("visible" if overlay_vis == "visible" else overlay_vis),
+            targetBounds=eff_win,
+            elementBounds=eff_bounds,
+            pointerXY=eff_ptr,
+            viewport=eff_vp,
+        ),
+        image_data_url=image_data_url,
+    )
+    return dict(
+        stage=saved["stage"],
+        label=saved["label"],
+        overlayVisibility=saved["overlayVisibility"],
+        targetBounds=saved.get("targetBounds"),
+        elementBounds=saved.get("elementBounds"),
+        pointerXY=saved.get("pointerXY"),
+        viewport=saved.get("viewport"),
+        hasPreview=bool(saved.get("hasPreview")),
+        previewVersion=saved.get("previewVersion") or "",
+    )
+
+
+def clear_focus(session_dir: Path | None = None) -> None:
+    """接管、停止、切换或轮次结束时立即清除全部模拟焦点，避免屏幕上或悬浮卡里留下旧指针。"""
+    try:
+        DB.clear_all_focus()
+    except Exception:
+        pass
+    if session_dir is not None:
+        with _FOCUS_TARGET_LOCK:
+            _LAST_FOCUS_BY_SESSION.pop(Path(session_dir).name, None)
+        old = _load_focus(Path(session_dir))
+        if old and old.get("active"):
+            try:
+                old.update(active=False, stage="cleared", overlayVisibility="cleared", updatedAt=time.time())
+                atomic_json(_focus_dir(Path(session_dir)) / "latest.json", old)
+            except Exception:
+                pass
 
 
 # ─────────────────────────── 桌面后台等待与单次唤醒 ───────────────────────────
@@ -254,6 +420,21 @@ def _load_wait(session_dir: Path, op_id: str) -> dict | None:
         return json.loads(read_text(path))
     except (OSError, ValueError):
         return None
+
+
+def handoff_state(session_dir: Path, operation_id: str) -> str:
+    """交还自己的步骤就继续，用户先交还另一项时让出当前运行位置。"""
+    from . import operations
+
+    record = _load_wait(session_dir, operation_id)
+    if not record or record.get("state") != "running":
+        return "ready"
+    queue = operations.waiting_inputs(session_dir)
+    if queue:
+        head = W.read(queue[0])
+        if head.get("kind") == "desktop_resume" and head["request"]["operationId"] != operation_id:
+            return "interrupted"
+    return "waiting"
 
 
 def _check_wait_condition(record: dict) -> tuple[bool, dict]:
@@ -355,14 +536,17 @@ def _spawn_wait_monitor(session_dir: Path, record: dict) -> None:
                 )
                 _save_wait(session_dir, cur)
                 return
-            _save_wait(session_dir, cur)
+            # The user button owns this transition. Polling must never write
+            # an old "running" snapshot over the user's completed handoff.
+            if cur.get("until") != "user_resumed":
+                _save_wait(session_dir, cur)
             time.sleep(0.2)
 
     threading.Thread(target=_run, daemon=True).start()
 
 
-def resume_wait(session_id: str, operation_id: str | None = None, note: str = "") -> dict:
-    """用户点击「我操作完了，继续」后唤醒等待中的桌面操作，无需手打「继续」。"""
+def resume_wait(session_id: str, operation_id: str | None = None, note: str = "", *, server=None) -> dict:
+    """用户点击「我操作完了，继续」后仅唤醒人工交接（until=user_resumed）等待，绝不误触发文件/弹窗等待。"""
     from . import paths
     session_dir = paths.data_root() / "runs" / session_id
     wdir = _wait_dir(session_dir)
@@ -378,7 +562,7 @@ def resume_wait(session_id: str, operation_id: str | None = None, note: str = ""
     for path in targets:
         with FileLock(path.with_suffix(".lock"), timeout=2):
             rec = json.loads(read_text(path))
-            if rec.get("state") == "running":
+            if rec.get("state") == "running" and rec.get("until") == "user_resumed":
                 rec["userResumed"] = True
                 rec["resumeNote"] = str(note or "")[:400]
                 rec["state"] = "completed"
@@ -388,14 +572,46 @@ def resume_wait(session_id: str, operation_id: str | None = None, note: str = ""
                     status="satisfied",
                     operationId=rec["id"],
                     until=rec.get("until"),
+                    targetId=rec["targetId"],
                     observedFacts=dict(resumedBy="user_button", note=rec["resumeNote"]),
                 )
+                if rec["targetId"].startswith("tab:"):
+                    # 交接按钮只能证明用户已经交还。重启后即使重开同一网址，也不是原来的标签。
+                    tabs, status = DB.browser_backend().list_targets_with_status()
+                    if status["status"] in {"ready", "empty"} and not any(t["targetId"] == rec["targetId"] for t in tabs):
+                        rec["state"] = "failed"
+                        rec["result"]["observedFacts"]["windowClosed"] = True
+                        rec["result"].update(ok=False, status="window_closed", errorCode="window_closed",
+                                             error="用户已交还操作，原页面已关闭。")
                 atomic_json(path, rec)
-                return dict(ok=True, operationId=rec["id"], status="resumed")
-    raise W.Problem("desktop_wait_not_found", "未找到仍在等待中的桌面操作", 404)
+            else:
+                continue
+        # A steering message can finish the original runner before the user
+        # returns the tab. In that case wake the owner through the normal FIFO.
+        if server and rec.get("taskId") and rec.get("awaitResult"):
+            from . import operations
+            proc = server._active_proc(session_dir)
+            owner = (rec.get("source") or {}).get("runId")
+            if (proc is None or W.RT.read(session_dir).get("run_id") != owner
+                    or operations.waiting_inputs(session_dir)):
+                if not server._queue_pending(session_dir, proc, "desktop_resume", {"operationId": rec["id"]}):
+                    raise W.Problem("queue_full", "已交还操作，续跑未入队，请在原会话继续。", 409)
+        return dict(ok=True, operationId=rec["id"], status="resumed")
+    raise W.Problem("desktop_wait_not_found", "未找到正在等待用户人工交回的桌面操作", 404)
 
 
-def awaited_desktop_operations(session_dir: Path, task_id: str | None, messages: list) -> tuple[list[str], dict]:
+def _belongs_to_turn(record, task_id, owner):
+    if task_id and record.get("taskId") and record["taskId"] != task_id:
+        return False
+    if owner is None or record.get("until") != "user_resumed":
+        return True
+    # 追问与原操作属于同一任务，但只有发起交接的那轮（或按钮唤醒的那轮）等这个结果。
+    origin = (record.get("source") or {}).get("runId")
+    return (not origin or origin == owner.run_id
+            or record["id"] == getattr(owner, "handoff_id", None))
+
+
+def awaited_desktop_operations(session_dir: Path, task_id: str | None, messages: list, *, owner=None) -> tuple[list[str], dict]:
     """供 `ExecutorCore.awaited_background` 汇总进行中与已完成（未投递过）的桌面后台等待项。"""
     wdir = _wait_dir(session_dir)
     if not wdir.is_dir():
@@ -420,7 +636,7 @@ def awaited_desktop_operations(session_dir: Path, task_id: str | None, messages:
             continue
         if not rec.get("awaitResult"):
             continue
-        if task_id and rec.get("taskId") and rec.get("taskId") != task_id:
+        if not _belongs_to_turn(rec, task_id, owner):
             continue
         oid = rec.get("id")
         if not oid or oid in observed_terminal:
@@ -468,13 +684,17 @@ def stop_wait(session_id: str, operation_id: str | None = None, note: str = "") 
                     atomic_json(path, rec)
                     stopped_ids.append(rec["id"])
     try:
+        clear_focus(session_dir)
+    except Exception:
+        pass
+    try:
         DB.host_backend().shutdown()
     except Exception:
         pass
     return dict(ok=True, stoppedIds=stopped_ids, status="stopped")
 
 
-def reconcile_completed_waits(session_dir: Path, record_fn, turn: int) -> list[str]:
+def reconcile_completed_waits(session_dir: Path, record_fn, turn: int, *, owner=None) -> list[str]:
     """主循环线程调用：把已进入终态但尚未回写时间线的桌面等待记录回写为终态 action 事件（幂等、无并发锁冲突）。"""
     wdir = _wait_dir(session_dir)
     if not wdir.is_dir():
@@ -484,6 +704,8 @@ def reconcile_completed_waits(session_dir: Path, record_fn, turn: int) -> list[s
         try:
             with FileLock(path.with_suffix(".lock"), timeout=1):
                 rec = json.loads(read_text(path))
+                if not _belongs_to_turn(rec, (getattr(owner, "task_input", None) or {}).get("id"), owner):
+                    continue
                 if not rec.get("awaitResult") or rec.get("state") == "running" or rec.get("reconciledEvent"):
                     continue
                 src = rec.get("source") or {}
@@ -509,6 +731,7 @@ def reconcile_completed_waits(session_dir: Path, record_fn, turn: int) -> list[s
                 record_fn(
                     "action",
                     action_id=action_id,
+                    run_id=src.get("runId"),  # 插话后可能由另一次运行收尾，仍更新原来的操作卡。
                     tool=tool_name,
                     state=final_state,
                     ok=bool(res.get("ok")),
@@ -541,11 +764,13 @@ def event_meta(tool_name: str, args: dict | None, result: dict | None) -> dict |
     if isinstance(target_id, str) and target_id:
         meta["targetId"] = target_id
     for key in (
-        "title", "app", "windowState", "executionBackend", "isolatedInput",
+        "title", "app", "url", "windowState", "executionBackend", "isolatedInput",
         "inputOccupied", "focusStolenByApp", "reclaimedByUser", "status",
         "errorCode", "operationId", "until", "mode", "reason", "resumeHint",
         "highlightLabel", "diskBoundaryNotice", "sensitiveWindowWarning",
         "visionTranscribedBy", "snapshotVersion", "elevatedReady", "background",
+        "loadFailed", "documentFound", "builtinBrowserStatus", "builtinBrowserError",
+        "focusVisual",
     ):
         val = r.get(key)
         if val is not None and val != "":
@@ -587,6 +812,9 @@ def event_meta(tool_name: str, args: dict | None, result: dict | None) -> dict |
                 meta["imageHeight"] = int(img["height"])
         else:
             meta["imageSent"] = False
+    elif tool_name == "desktop_open_page":
+        if a.get("url") and not meta.get("url"):
+            meta["url"] = str(a["url"])[:300]
     elif tool_name == "desktop_act":
         if a.get("action"):
             meta["action"] = str(a["action"])
@@ -619,7 +847,7 @@ def event_meta(tool_name: str, args: dict | None, result: dict | None) -> dict |
     return meta
 
 
-def route(method: str, parts: list[str], query: dict | None = None, body: dict | None = None):
+def route(method: str, parts: list[str], query: dict | None = None, body: dict | None = None, *, server=None):
     """挂载到 `/api/v2/desktop/...` 的 HTTP 路由（支持前端一键交回控制权、手动停止与查询等待态）。"""
     q = query if isinstance(query, dict) else {}
     b = body if isinstance(body, dict) else {}
@@ -627,7 +855,7 @@ def route(method: str, parts: list[str], query: dict | None = None, body: dict |
         sid = b.get("conversationId")
         if not isinstance(sid, str) or not sid.strip():
             raise W.Problem("invalid_arguments", "缺少 conversationId")
-        return 200, resume_wait(sid.strip(), b.get("operationId"), str(b.get("note") or ""))
+        return 200, resume_wait(sid.strip(), b.get("operationId"), str(b.get("note") or ""), server=server)
     if parts == ["stop"] and method == "POST":
         sid = b.get("conversationId")
         if not isinstance(sid, str) or not sid.strip():
@@ -637,9 +865,10 @@ def route(method: str, parts: list[str], query: dict | None = None, body: dict |
         q_sid = (q.get("conversationId") or [""])[0] if isinstance(q.get("conversationId"), list) else q.get("conversationId")
         sid = q_sid or b.get("conversationId")
         if not isinstance(sid, str) or not sid.strip():
-            return 200, dict(ok=True, waits=[])
+            return 200, dict(ok=True, waits=[], focus=None)
         from . import paths
-        wdir = _wait_dir(paths.data_root() / "runs" / sid.strip())
+        sdir = paths.data_root() / "runs" / sid.strip()
+        wdir = _wait_dir(sdir)
         rows = []
         if wdir.is_dir():
             for p in sorted(wdir.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
@@ -647,7 +876,31 @@ def route(method: str, parts: list[str], query: dict | None = None, body: dict |
                     rows.append(json.loads(read_text(p)))
                 except (OSError, ValueError):
                     pass
-        return 200, dict(ok=True, waits=rows)
+        focus_state = _load_focus(sdir)
+        # 超过 15 秒未更新的焦点态自动视为已过期，不让前端残留旧指针
+        if focus_state and focus_state.get("active") and (time.time() - float(focus_state.get("updatedAt") or 0)) > 15.0:
+            focus_state = dict(focus_state, active=False, stage="cleared", overlayVisibility="cleared")
+        return 200, dict(ok=True, waits=rows, focus=focus_state)
+    if parts == ["preview"] and method == "GET":
+        q_sid = (q.get("conversationId") or [""])[0] if isinstance(q.get("conversationId"), list) else q.get("conversationId")
+        sid = q_sid or b.get("conversationId")
+        if not isinstance(sid, str) or not sid.strip():
+            return 404, dict(ok=False, error="缺少 conversationId")
+        from . import paths
+        sdir = paths.data_root() / "runs" / sid.strip()
+        prev_path = _focus_dir(sdir) / "latest.png"
+        if not prev_path.is_file():
+            return 404, dict(ok=False, error="当前没有可用的桌面局部预览画面")
+        try:
+            raw = prev_path.read_bytes()
+            return 200, dict(
+                ok=True,
+                mime="image/png",
+                version=hashlib.sha1(raw).hexdigest()[:12],
+                dataUrl="data:image/png;base64," + base64.b64encode(raw).decode("ascii"),
+            )
+        except OSError as exc:
+            return 500, dict(ok=False, error=str(exc))
     raise W.Problem("not_found", "没有此桌面接口", 404)
 
 
@@ -669,16 +922,31 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
         )
         targets = []
         backend_caps = []
+        builtin_status = "unavailable"
+        builtin_error = ""
         for backend in DB.all_backends():
             if not backend.available():
+                if backend.name == "builtin_browser_cdp" and include_browser_tabs:
+                    builtin_status = "bridge_unavailable"
+                    builtin_error = "Modot 内置浏览器桥接尚未就绪（桌面端可能未运行）"
                 continue
             if backend.name == "builtin_browser_cdp" and not include_browser_tabs:
                 continue
-            backend_caps.append(dict(name=backend.name, isolatedInput=backend.isolated_input))
-            try:
-                items = backend.list_targets(query=query, include_minimized=include_minimized)
-            except TypeError:
-                items = backend.list_targets(query=query)
+            cap_row = dict(name=backend.name, isolatedInput=backend.isolated_input)
+            if hasattr(backend, "list_targets_with_status"):
+                items, st = backend.list_targets_with_status(query=query, include_minimized=include_minimized)
+                cap_row["status"] = st.get("status", "ready")
+                if st.get("error"):
+                    cap_row["error"] = st["error"]
+                if backend.name == "builtin_browser_cdp":
+                    builtin_status = str(st.get("status") or "ready")
+                    builtin_error = str(st.get("error") or "")
+            else:
+                try:
+                    items = backend.list_targets(query=query, include_minimized=include_minimized)
+                except TypeError:
+                    items = backend.list_targets(query=query)
+            backend_caps.append(cap_row)
             targets.extend(items)
         # 跨后端（如两个同名内置浏览器标签或桌面窗口）统一补齐 ambiguityGroup，便于模型与前端消歧
         title_counts: dict[str, int] = {}
@@ -692,16 +960,66 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 key = str(item.get("title") or "").strip().lower()
                 if key and title_counts.get(key, 0) > 1 and not item.get("ambiguityGroup"):
                     item["ambiguityGroup"] = hashlib.sha1(key.encode("utf-8")).hexdigest()[:8]
-        return dict(
+        res = dict(
             ok=True,
             backends=backend_caps,
+            builtinBrowserStatus=builtin_status,
+            canOpenBuiltinPage=builtin_status in {"ready", "empty"},
             targetCount=len(targets),
             targets=targets,
         )
+        if builtin_error:
+            res["builtinBrowserError"] = builtin_error
+        return res
+
+    # 1b. desktop_open_page（支持内置浏览器从 0 标签直接创建首页并挂载到当前会话右侧栏）
+    def desktop_open_page(url: str, highlight_label: str = ""):
+        target_url = str(url or "").strip()
+        if not target_url:
+            return dict(ok=False, errorCode="invalid_url", error="请提供有效的 HTTP 或 HTTPS 网址。")
+        PERM.authorize(
+            dict(
+                kind="desktop-act",
+                tool="desktop_open_page",
+                target="builtin_browser",
+                action="open_page",
+                isolatedInput=True,
+                label=highlight_label or f"在内置浏览器打开 {target_url[:120]}",
+                url=target_url[:240],
+            ),
+            session_scope=dict(
+                kind="desktop-act",
+                target="builtin_browser",
+                label="本会话允许在 Modot 内置浏览器打开与导航网页（独立沙箱存储，不抢主桌面键鼠）",
+            ),
+        )
+        backend = DB.browser_backend()
+        if not backend.available():
+            return dict(
+                ok=False,
+                errorCode="browser_bridge_unavailable",
+                isolatedInput=True,
+                inputOccupied=False,
+                error="Modot 内置浏览器桥接未就绪，无法打开新标签页。",
+            )
+        res = backend.open_page(target_url, conversation_id=sid, should_stop=_call_stop)
+        if highlight_label:
+            res["highlightLabel"] = highlight_label
+        if res.get("ok") and res.get("targetId"):
+            res["focusVisual"] = _update_focus(
+                session.dir,
+                backend,
+                res["targetId"],
+                stage="observing",
+                label=highlight_label or "已打开网页",
+                title=res.get("title") or target_url,
+            )
+        return res
 
     # 2. desktop_observe
     def desktop_observe(target_id: str, capture: str = "none", crop_bounds=None,
-                        element_id: str | None = None, max_nodes: int = 160):
+                        element_id: str | None = None, max_nodes: int = 160,
+                        text_offset: int = 0, max_text_chars: int = 6000):
         backend = DB.resolve_backend(target_id)
         if backend is None:
             return dict(ok=False, errorCode="unknown_target", error=f"无法识别目标标识：{target_id}，请先调用 desktop_list_targets。")
@@ -717,6 +1035,8 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
             crop_bounds=crop_bounds,
             element_id=element_id,
             max_nodes=max_nodes,
+            text_offset=text_offset,
+            max_text_chars=max_text_chars,
             should_stop=_call_stop,
         )
         if res.get("ok"):
@@ -724,6 +1044,29 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
             if _is_sensitive_window(res.get("title", "")):
                 res["sensitiveWindowWarning"] = "检测到疑似系统安全或密码管理窗口，请注意隐私边界。"
             _maybe_transcribe_for_text_model(session, res, _call_stop)
+            img = res.get("image") if isinstance(res.get("image"), dict) else None
+            res["focusVisual"] = _update_focus(
+                session.dir,
+                backend,
+                target_id,
+                stage="observing",
+                label="正在查看",
+                title=res.get("title") or target_id,
+                target_bounds=res.get("bounds"),
+                viewport=res.get("viewport"),
+                window_state=str(res.get("windowState") or ""),
+                image_data_url=img.get("data_url") if img else None,
+            )
+        elif res.get("errorCode") == "window_minimized":
+            res["focusVisual"] = _update_focus(
+                session.dir,
+                backend,
+                target_id,
+                stage="observing",
+                label="窗口已最小化",
+                title=res.get("title") or target_id,
+                window_state="minimized",
+            )
         return res
 
     # 3. desktop_act
@@ -734,6 +1077,9 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                     input_steps=None, relative_to_window: bool = True,
                     may_write_disk: bool = False, save_destination: str = "",
                     highlight_label: str = ""):
+        # 兼容兜底：若模型误对 tab:new / builtin:new 调用 navigate，自动无缝转交 desktop_open_page
+        if str(target_id or "").strip().lower() in {"tab:new", "builtin:new", "new_tab"} and str(action or "").strip().lower() == "navigate" and value:
+            return desktop_open_page(url=value, highlight_label=highlight_label)
         backend = DB.resolve_backend(target_id)
         if backend is None:
             return dict(ok=False, errorCode="unknown_target", error=f"无法识别目标标识：{target_id}")
@@ -802,6 +1148,28 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 ),
             )
 
+        # 执行前显示「准备操作」模拟焦点（内置浏览器 cdpAct 内部会同步绘制页内焦点，免发多余往返）
+        is_builtin_cdp = backend.name == "builtin_browser_cdp"
+        prep_ptr = None
+        if steps:
+            first_step = steps[0] if isinstance(steps[0], dict) else {}
+            if isinstance(first_step.get("from"), list) and len(first_step["from"]) == 2:
+                prep_ptr = [int(first_step["from"][0]), int(first_step["from"][1])]
+            elif first_step.get("x") is not None and first_step.get("y") is not None:
+                prep_ptr = [int(first_step["x"]), int(first_step["y"])]
+        if (element_id or prep_ptr) and not is_builtin_cdp:
+            _update_focus(
+                session.dir,
+                backend,
+                target_id,
+                stage="preparing",
+                label=highlight_label or action_l or "执行操作",
+                title=target_id,
+                element_id=element_id,
+                pointer_xy=prep_ptr,
+                relative_to_window=bool(relative_to_window) if prep_ptr is not None else False,
+            )
+
         res = backend.act(
             target_id,
             action=action_l,
@@ -812,6 +1180,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
             value=value,
             input_steps=steps,
             relative_to_window=relative_to_window,
+            highlight_label=highlight_label,
             should_stop=_call_stop,
         )
         if disk_notice:
@@ -820,6 +1189,28 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
         res.setdefault("isolatedInput", bool(backend.isolated_input))
         if highlight_label:
             res["highlightLabel"] = highlight_label
+        if res.get("reclaimedByUser") or res.get("errorCode") in {"target_focus_lost", "window_closed", "window_minimized"}:
+            clear_focus(session.dir)
+        elif res.get("ok"):
+            done_stage = str(res.get("focusStage") or ("verified" if res.get("valueMatched") is True else "acted"))
+            has_abs_bounds = bool(res.get("elementBounds")) or bool(res.get("pointerXY"))
+            res["focusVisual"] = _update_focus(
+                session.dir,
+                backend,
+                target_id,
+                stage=done_stage,
+                label=highlight_label or action_l or "操作完成",
+                title=res.get("title") or target_id,
+                element_id=element_id,
+                element_bounds=res.get("elementBounds"),
+                pointer_xy=res.get("pointerXY") or prep_ptr,
+                target_bounds=res.get("windowBounds"),
+                viewport=res.get("viewport"),
+                relative_to_window=(False if has_abs_bounds else bool(relative_to_window)),
+                overlay_visibility=str(res.get("overlayVisibility") or ""),
+                pulse=True,
+                skip_backend_call=is_builtin_cdp,
+            )
         return res
 
     # 4. desktop_wait
@@ -910,6 +1301,13 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 **{k: v for k, v in res.items() if k not in {"ok"}},
             )
         if mode == "human_step":
+            # 请用户接手前立即清除旧模拟焦点；若目标为内置浏览器标签页，则把右侧浏览器面板精准切回该原标签页
+            clear_focus(session.dir)
+            if isinstance(target_id, str) and target_id.startswith("tab:"):
+                try:
+                    DB.browser_backend().focus(target_id, dict(clear=True, reveal=True, conversationId=sid))
+                except Exception:
+                    pass
             hint = str(resume_hint or "完成当前步骤后点击「我操作完了，继续」即可自动续跑。")[:300]
             wait_res = desktop_wait(
                 target_id=target_id,
@@ -949,8 +1347,27 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
             readonly=True,
         ),
         Tool(
+            "desktop_open_page",
+            "在 Modot 内置浏览器里从 0 标签直接打开一个新网页并挂载到当前会话右侧栏（独立沙箱会话，不继承外部 Chrome 登录，不抢主桌面键鼠）。"
+            "返回新建标签的 targetId（tab:...）、最终网址、标题与真实加载状态（站点不可达时返回 ok=false 与 loadFailed=true）。",
+            dict(
+                type="object",
+                properties=dict(
+                    url=dict(type="string", minLength=1, description="要打开的 HTTP 或 HTTPS 网址"),
+                    highlight_label=dict(type="string", description="可选：展示给用户的简短步骤说明"),
+                ),
+                required=["url"],
+                additionalProperties=False,
+            ),
+            desktop_open_page,
+            zone="consumed",
+            danger=False,
+            kind="write",
+            readonly=False,
+        ),
+        Tool(
             "desktop_observe",
-            "观测目标窗口或内置浏览器标签页的控件树（UIA/DOM）与状态；默认 capture=none 省上下文，遇到自绘画布、图标或纯视觉任务时可传 capture=region 或 window 获取单窗/局部画面（绝不截整屏）。",
+            "观测目标窗口或内置浏览器标签页的控件树（UIA/DOM）、可读正文（pageText/contentText）与状态；默认 capture=none 省上下文，遇到自绘画布、图标或纯视觉任务时可传 capture=region 或 window 获取单窗/局部画面（绝不截整屏）。",
             dict(
                 type="object",
                 properties=dict(
@@ -959,6 +1376,8 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                     crop_bounds=dict(type="array", items=dict(type="integer"), minItems=4, maxItems=4, description="可选：capture=region 时窗口内相对裁剪区域 [x, y, w, h]"),
                     element_id=dict(type="string", description="可选：capture=region 时自动围绕该控件裁剪"),
                     max_nodes=dict(type="integer", minimum=10, maximum=400, description="最多返回的控件节点数，默认 160"),
+                    text_offset=dict(type="integer", minimum=0, description="可选：正文分页续读起始字符偏移量（当 contentTextHasMore/pageTextHasMore 为 true 时传返回的 NextOffset 继续读后文）"),
+                    max_text_chars=dict(type="integer", minimum=200, maximum=20000, description="可选：本次最多返回的正文字符数，默认 6000"),
                 ),
                 required=["target_id"],
                 additionalProperties=False,
@@ -1027,7 +1446,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
         ),
         Tool(
             "desktop_request_input",
-            "需要请用户亲自操作当前一步（mode=human_step，挂起等待一键交回）或遇到管理员窗口需通过 Windows 原生 UAC 拉起临时高权限助手（mode=elevated_uac）时调用。",
+            "请用户亲自操作时调用一次 human_step，宿主会暂停这一步并在交还后返回结果，无需另调 desktop_wait。原目标仍在时先重新观察，若已关闭，根据原任务决定重新打开或询问用户。管理员窗口可用 elevated_uac 请求 Windows 原生提权。",
             dict(
                 type="object",
                 properties=dict(

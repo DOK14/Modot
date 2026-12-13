@@ -199,9 +199,12 @@ def _parse_cli_args(argv) -> argparse.Namespace | None:
                          "trusted 日常不问、底线仍在。"
                          "默认 workspace —— 发布版不能默认全放")
     ap.add_argument('--execution-config', default='', help='受控对话本轮设置快照；不授予权限')
-    ap.add_argument("--say", default="",
-                    help="在已有会话里接着说一句（必须配 --resume）。"
-                         "这是「同一个会话里多轮」的入口：历史原样接上，末尾追加这条")
+    followup = ap.add_mutually_exclusive_group()
+    followup.add_argument("--say", default="",
+                          help="在已有会话里接着说一句（必须配 --resume）。"
+                               "这是「同一个会话里多轮」的入口：历史原样接上，末尾追加这条")
+    followup.add_argument("--say-stdin", action="store_true",
+                          help="从标准输入读取 UTF-8 续问正文（配合 --resume）")
     # ★ 会话落盘：不指定就自动建一个。**这是地基，默认就该落** ——
     #   不落的话"跑的时候看不见""中断就没了"这两件事永远解决不了。
     ap.add_argument("--session", default="", help="会话目录（省略时在数据根的 runs/sessions 下新建）")
@@ -247,14 +250,17 @@ def _parse_cli_args(argv) -> argparse.Namespace | None:
     #   --say 是"在已有会话里接着说一句"（那些都不该变）。
     #   ★ 先判冲突再判"缺 resume"：反过来的话，`--task x --say y` 会报
     #     "say 需要 resume"，而真实问题是它俩互斥 —— 报错要指向真原因。
-    if a.say and a.task:
+    if (a.say or a.say_stdin) and a.task:
         print("✗ --say 和 --task 不能同时给 —— 一个是接着聊，一个是开新活",
               file=sys.stderr)
         return None
-    if a.say and not a.resume:
+    if (a.say or a.say_stdin) and not a.resume:
         print("✗ --say 只能配 --resume 用：它是「接着说一句」，不是「开新轮」",
               file=sys.stderr)
         return None
+    if a.say_stdin:
+        # 二进制读取保留原始换行，和宿主登记本轮输入时的内容一致。
+        a.say = sys.stdin.buffer.read().decode("utf-8")
     return a
 
 
@@ -377,25 +383,25 @@ def _resume_input_scope(prior_config, *, native_l0, scheduled_new_task, delegati
 def _prepare_run_context(a, provider):
     """Resolve the provider window and prepare per-run compaction settings."""
     from loop import execution_policy
-    from loop.context_manager import discover_model_window, provider_capability_limit
+    from loop.context_manager import provider_capability_limit
+    from loop.limits import probe_limits
 
     # a.ctx 是本轮手动选定的 token 窗口，0 表示探测；provider 提供实际端点的窗口与输入上限。
     config = CH.load_config()
-    api_window = discover_model_window(provider) or 0
-    # 若端点上报了单次输出上限，接入 probe_output_max 防止默认 128K 输出预留超出模型真实上限。
-    if (getattr(provider, "base_url", "") and getattr(provider, "model", "")
-            and not getattr(provider, "model_output_limit", None)):
-        try:
-            from loop import limits as _LIM
-            probed_output = _LIM.probe_output_max(
-                provider.base_url, getattr(provider, "api_key", ""), provider.model, timeout=3.0
-            )
-            if probed_output and probed_output > 0:
-                provider.model_output_limit = probed_output
-                if getattr(provider, "max_tokens", 0) > probed_output:
-                    provider.max_tokens = probed_output
-        except Exception:
-            pass
+    api_window = provider_capability_limit(provider, "totalContextTokens")
+    input_ceiling = provider_capability_limit(provider, "maxInputTokens")
+    output_limit = getattr(provider, "model_output_limit", None)
+    if not api_window or not output_limit:
+        window, output = probe_limits(
+            getattr(provider, "base_url", ""), getattr(provider, "api_key", ""),
+            getattr(provider, "model", ""), timeout=3.0 if api_window else 20.0,
+            allow_input_hint=not input_ceiling,
+        )
+        api_window = api_window or window or 0
+        if not output_limit and output:
+            provider.model_output_limit = output
+            if getattr(provider, "max_tokens", 0) > output:
+                provider.max_tokens = output
     if int(getattr(a, "ctx", 0) or 0) <= 0:
         try:
             configured_window = int(config.get("context_limit") or 0)
@@ -426,7 +432,6 @@ def _prepare_run_context(a, provider):
         context_limit = min(context_limit, api_window) if context_limit else api_window
     elif context_limit:
         context_limit = max(context_limit, execution_policy.MIN_CONTEXT_LIMIT)
-    input_ceiling = provider_capability_limit(provider, "maxInputTokens")
     if input_ceiling:
         context_limit = min(context_limit, input_ceiling) if context_limit else input_ceiling
     if not a.no_compact and compact_cfg["enabled"]:
@@ -693,7 +698,7 @@ def _record_cli_submission(a, _sess, task, *, _asked_before, _native_l0, _iw):
     _prepared_parts = ()
     _message_attachments = []
     _user_event = None
-    if _sess is not None:
+    if _sess is not None and not hasattr(_sess, 'handoff_history'):
         try:
             from loop.projects import display_input
             _display, _prepared_parts, _message_attachments = display_input(
@@ -735,6 +740,9 @@ def _persist_cli_task_input(
     _sess.effective_requirements = _effective
     task = task_input.effective_text(_effective)
     _checkpoint = dict(taskInput=_task_input, effectiveRequirements=_effective, status='running')
+    if hasattr(_sess, 'handoff_history'):
+        _checkpoint.update(dialogueTasks=_st['dialogueTasks'], executorWork=_st['executorWork'],
+                           final='', waitQuestion=False, waitConflictId=None)
     if selection := getattr(_sess, 'task_selection', None):
         _checkpoint['dialogueTasks'] = selection.directory
         _task_input['selection'] = 'pending'
@@ -1009,7 +1017,7 @@ def main(argv=None) -> int:
         saved_messages = state.get('msgs', [])
         start = task_input.message_start(state, input_kind, _sess.dir) if _native_l0 else 0
         if _native_l0 and input_kind != 'new':
-            history_withheld = bool(saved_messages) and start == len(saved_messages)
+            history_withheld = bool(saved_messages) and start == len(saved_messages) and not getattr(_sess, "handoff_history", None)
             if _read_bindings is not None and task_input.lost_reads(state, _read_bindings, _sess.dir, start):
                 history_withheld = True
                 start = len(saved_messages)
@@ -1064,6 +1072,15 @@ def main(argv=None) -> int:
             _input_kind = _classify_resume_input(
                 _st, _prior_config, same_delegation=_same_delegation, directory=_sess.dir,
             )
+
+        if _input_kind.startswith("handoff:"):
+            from loop.task_selection import TaskSelection
+
+            _sess.handoff_id = _input_kind.partition(":")[2]
+            _saved_tasks = TaskSelection(_st, directory=_sess.dir, reads=_read_bindings)
+            _st, _span = _saved_tasks.resume_handoff(_st, _sess.handoff_id)
+            _sess.handoff_history = LOOP.repair_msgs([Msg.load(row) for row in _span])
+            _input_kind = "resume"
 
         if _input_kind == "select":
             if _drafting and _st.get('status') == 'needs_human' and _st.get('waitQuestion'):
@@ -1242,6 +1259,7 @@ def main(argv=None) -> int:
     # 同一会话内只要存在前序归档历史，就默认附带近期干净公开对话窗口（剥离旧工具输出、逐轮校验读权限），
     # 让模型自然承接多轮上下文（包括前序未完结状态与“新任务但强相关”指代），并在无关新话题时自行忽略前文。
     if (_native_l0 and not _controller and a.resume and a.say and _read_bindings is not None
+            and not hasattr(_sess, 'handoff_history')
             and not any((_bound_thread or {}).get(key) for key in ("scheduledPlanId", "subtaskOf", "readonlyEvidence"))
             and (_input_kind == "new" or getattr(_sess, 'task_history_start', 0) > 0)):
         _exclude_runs = {_sess.run_id}
