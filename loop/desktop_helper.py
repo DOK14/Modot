@@ -41,6 +41,20 @@ GW_OWNER = 4
 GWL_STYLE = -16
 ES_READONLY = 0x0800
 WM_SETTEXT = 0x000C
+EM_GETTEXTMODE = 0x0400 + 90
+TM_RICHTEXT = 2
+BM_SETSTATE = 0x00F3
+WM_KEYUP = 0x0101
+VK_SPACE = 0x20
+BS_TYPEMASK = 0x000F
+BS_PUSHBUTTON, BS_DEFPUSHBUTTON = 0, 1
+BS_CHECKBOX, BS_AUTOCHECKBOX, BS_RADIOBUTTON = 2, 3, 4
+BS_3STATE, BS_AUTO3STATE, BS_AUTORADIOBUTTON = 5, 6, 9
+_BUTTON_STYLES = {
+    "invoke": (BS_PUSHBUTTON, BS_DEFPUSHBUTTON),
+    "toggle": (BS_CHECKBOX, BS_AUTOCHECKBOX, BS_3STATE, BS_AUTO3STATE),
+    "select": (BS_RADIOBUTTON, BS_AUTORADIOBUTTON),
+}
 WM_GETOBJECT = 0x003D
 OBJID_CLIENT = -4
 SMTO_ABORTIFHUNG = 0x0002
@@ -134,7 +148,7 @@ if IS_WINDOWS:
         return GUID.from_buffer_copy(uuid.UUID(text).bytes_le)
 
     CLSID_CUIAutomation8 = _guid("E22AD333-B25F-460C-83D0-0581107395C9")
-    IID_IUIAutomation = _guid("30CBE57D-D9D0-452A-AB13-7AC5AC4825EE")
+    IID_IUIAutomation2 = _guid("34723AFF-0C9D-49D0-9896-7AB52DF8CD8A")
     IID_INVOKE = _guid("FB377FBE-8EA6-46D5-9C73-6499642D3059")
     IID_SELECTION_ITEM = _guid("A8EFA66A-0FDA-421A-9194-38021F3578EA")
     IID_VALUE = _guid("A94CD8B1-0844-4CD6-9D2D-640537AB39E9")
@@ -393,17 +407,39 @@ def _window_class(hwnd: int) -> str:
     return buf.value
 
 
-def _native_edit_handle(window: int, element: int) -> int:
-    """从本次 UIA 定位到的控件取原生句柄。网页等虚拟输入框仍走 ValuePattern。"""
+def _native_control(window: int, element: int) -> tuple[int, str]:
+    """返回本次定位到的原生控件句柄和类名。网页等虚拟控件没有独立子窗口。"""
     handle = wt.HWND()
     # IUIAutomationElement::get_CurrentNativeWindowHandle
     hr = _vtbl_call(element, 36, ctypes.c_long, [ctypes.POINTER(wt.HWND)], ctypes.byref(handle))
     if hr != 0 or not handle.value:
-        return 0
+        return 0, ""
     child = handle.value
     if child != window and not _user32.IsChild(window, child):
-        return 0
-    return child if _window_class(child).casefold() == "edit" else 0
+        return 0, ""
+    return child, _window_class(child).casefold()
+
+
+def _verify_rich_edit(control: int, actual: str, expected: str) -> tuple[str, bool]:
+    """RichEdit 用 CR 表示换行，富文本模式还会在正文外附加一个段落结束符。"""
+    if actual.endswith("\r") and _user32.SendMessageW(control, EM_GETTEXTMODE, 0, 0) & TM_RICHTEXT:
+        actual = actual.removesuffix("\r")
+    # 先去系统标记再核对，否则单行框丢掉的末尾回车恰好会被标记补上。
+    return actual, actual == expected.replace("\r\n", "\r").replace("\n", "\r")
+
+
+def _read_back_value(pattern: int, expected: str, *, chromium: bool) -> str | None:
+    """Chromium 先接受填写，稍后才更新辅助功能树。只重读原控件，不重发填写。"""
+    deadline = time.monotonic() + (1.0 if chromium else 0)
+    while True:
+        vb = ctypes.c_void_p()
+        hr = _vtbl_call(pattern, 4, ctypes.c_long, [ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(vb))
+        if hr != 0:
+            return None
+        actual = _bstr_to_str(vb.value)
+        if actual == expected or time.monotonic() >= deadline:
+            return actual
+        time.sleep(0.02)
 
 
 def _window_rect(hwnd: int) -> list[int]:
@@ -944,10 +980,12 @@ class DesktopHelperEngine:
             uia = ctypes.c_void_p()
             hr = _ole32.CoCreateInstance(
                 ctypes.byref(CLSID_CUIAutomation8), None, 1,
-                ctypes.byref(IID_IUIAutomation), ctypes.byref(uia),
+                ctypes.byref(IID_IUIAutomation2), ctypes.byref(uia),
             )
             if hr == 0 and uia.value:
                 self._uia_ptr = uia.value
+                # IUIAutomation2::put_AutoSetFocus。只影响本助手，不改变用户的 Windows 设置。
+                _vtbl_call(self._uia_ptr, 59, ctypes.c_long, [wt.BOOL], False)
                 walker = ctypes.c_void_p()
                 hr_w = _vtbl_call(self._uia_ptr, 14, ctypes.c_long, [ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(walker))
                 if hr_w == 0 and walker.value:
@@ -1679,12 +1717,15 @@ class DesktopHelperEngine:
             value_matched = None
             try:
                 if action_l == "set_value":
-                    edit = _native_edit_handle(hwnd, target_ptr)
+                    control, control_class = _native_control(hwnd, target_ptr)
+                    edit = control if control_class == "edit" else 0
+                    rich_edit = control_class in {"richedit50w", "richedit20w"}
                     # WM_SETTEXT 能改只读框，直填前保留原来由 ValuePattern 执行的可写性检查。
                     if edit and (not _user32.IsWindowEnabled(edit) or _user32.GetWindowLongW(edit, GWL_STYLE) & ES_READONLY):
                         return dict(ok=False, errorCode="control_not_actionable", inputOccupied=False,
                                     detail="输入框已禁用或只读，未填写。")
-                    bstr = _oleaut32.SysAllocString(str(value or ""))
+                    expected = str(value or "")
+                    bstr = _oleaut32.SysAllocString(expected)
                     try:
                         if edit:
                             # 标准 Edit 的 UIA SetValue 会激活目标窗。只给输入框发文字，仍用 UIA 读回核对。
@@ -1697,10 +1738,26 @@ class DesktopHelperEngine:
                     finally:
                         _oleaut32.SysFreeString(bstr)
                     if hr_act == 0:
-                        vb = ctypes.c_void_p()
-                        if _vtbl_call(pat_ptr.value, 4, ctypes.c_long, [ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(vb)) == 0:
-                            verified_value = _bstr_to_str(vb.value)
-                            value_matched = (verified_value == str(value or ""))
+                        chromium = not edit and _is_chromium_window(_window_class(hwnd), "")
+                        verified_value = _read_back_value(pat_ptr.value, expected, chromium=chromium)
+                        if rich_edit and verified_value is not None:
+                            verified_value, value_matched = _verify_rich_edit(control, verified_value, expected)
+                        elif verified_value is not None or chromium:
+                            value_matched = verified_value == expected
+                elif action_l in _BUTTON_STYLES:
+                    button, control_class = _native_control(hwnd, target_ptr)
+                    if control_class == "button" and (_user32.GetWindowLongW(button, GWL_STYLE) & BS_TYPEMASK) in _BUTTON_STYLES[action_l]:
+                        if not _user32.IsWindowEnabled(button):
+                            return dict(ok=False, errorCode="control_not_actionable", inputOccupied=False,
+                                        detail="按钮已禁用，未点击。")
+                        # BM_CLICK 和键盘按下都会抢焦点。只给该按钮设置按下态并通知释放，
+                        # 让控件自己处理点击、三态切换和单选互斥。没有按键进入系统输入队列。
+                        _user32.SendMessageW(button, BM_SETSTATE, 1, 0)
+                        # 空格的扫描码 0x39，已按下、释放、重复次数 1。
+                        _user32.SendMessageW(button, WM_KEYUP, VK_SPACE, 0xC0390001)
+                        hr_act = 0
+                    else:
+                        hr_act = _vtbl_call(pat_ptr.value, slot, ctypes.c_long, [])
                 elif action_l == "scroll":
                     # ScrollAmount: NoAmount=2, LargeDecrement=0, SmallDecrement=1, LargeIncrement=3, SmallIncrement=4
                     direction = str(value or "down").lower()
@@ -1739,6 +1796,9 @@ class DesktopHelperEngine:
                 elementBounds=el_bounds,
                 windowBounds=dict(x=w_rect[0], y=w_rect[1], w=w_rect[2], h=w_rect[3]),
             )
+            if action_l == "set_value" and (chromium or rich_edit) and value_matched is False:
+                res.update(ok=False, status="value_unconfirmed", errorCode="value_unconfirmed",
+                           valueMatched=False, error="已执行一次填写，但未核对到目标文字。请先查看输入框当前内容。")
             if verified_value is not None:
                 res["verifiedValue"] = verified_value
                 res["valueMatched"] = value_matched
