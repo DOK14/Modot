@@ -17,7 +17,7 @@ import { TurnProgressNav } from "./TurnProgressNav";
 import { CodeReviewDrawer } from "./CodeReviewDrawer";
 import { RunningChanges, useRunChanges } from "./RunChanges";
 import { BackgroundTasksDock } from "./BackgroundTasksDock";
-import { BrowserPane } from "./BrowserPane";
+import { BrowserPane, type AgentBrowserTabSummary } from "./BrowserPane";
 import { ConversationSidebar } from "./ConversationSidebar";
 import { ContextInspection } from "./ContextInspection";
 import { ConversationWorkflowSettings, type ConversationWorkflowPane } from "./ConversationWorkflowSettings";
@@ -152,7 +152,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   const [artifactFocus, setArtifactFocus] = useState<{owner: string; id: string; version: string}>();
   const [sourceFocus, setSourceFocus] = useState<{owner: string; run: string}>();
   const [agentFocus,setAgentFocus]=useState<{owner:string;id?:string;run?:string;serial:number}>();
-  const { sideStates, side, visibleTab, updateSide, showTab, closeSideTab, toggleCollapsed } =
+  const { sideStates, side, visibleTab, updateSide, showTab, showTabFor, closeSideTab, toggleCollapsed } =
     useConversationSideTabs(selected, linkPages, onCloseLinkPage);
   const newTabButton = useRef<HTMLButtonElement>(null);
   const reviewOpen = visibleTab === "changes";
@@ -164,6 +164,39 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   const rememberDisplayedChanges=useCallback((owner:string,run:string,frames:string[])=>{
     setDisplayedChanges({owner,run,frames});
   },[]);
+  const [agentBrowserTabs, setAgentBrowserTabs] = useState<Record<string, { active?: string; tabs: AgentBrowserTabSummary[] }>>({});
+  // 手动网页可能在独立链接页签，也可能就在浏览器面板。按原生实例定位，避免接手时重新挂载或关掉原页。
+  const manualPages = useRef(new Map<string, {
+    owner: string; tab: SideTab; page: AgentBrowserTabSummary; retain: () => void;
+  }>());
+  function registerManualPage(owner: string, tab: SideTab, page: AgentBrowserTabSummary, retain: () => void) {
+    manualPages.current.set(page.tabId, { owner, tab, page, retain });
+    return () => { manualPages.current.delete(page.tabId); };
+  }
+  useEffect(() => window.workbench?.onBrowserAgentOpened?.(info => {
+    if (!info?.tabId) return;
+    const owner = info.conversationId || selected;
+    if (!owner) return;
+    const page = manualPages.current.get(info.tabId);
+    if (page?.owner === owner) {
+      showTabFor(owner, page.tab);
+      return;
+    }
+    // 浏览器面板手动打开的页面也要进标签栏，切到新页时保留登录与表单现场。
+    // 从链接单独打开的网页有各自的面板，仍沿用原来的入口。
+    const manual = [...manualPages.current.values()].find(item => item.owner === owner && item.tab === "browser");
+    manual?.retain();
+    setAgentBrowserTabs(old => {
+      const cur = old[owner] ?? { tabs: manual ? [manual.page] : [] };
+      const existingIdx = cur.tabs.findIndex(item => item.tabId === info.tabId);
+      const entry: AgentBrowserTabSummary = { tabId: info.tabId, title: info.title, url: info.url };
+      const nextTabs = existingIdx >= 0
+        ? cur.tabs.map((item, idx) => (idx === existingIdx ? { ...item, ...entry } : item))
+        : [...cur.tabs, entry];
+      return { ...old, [owner]: { active: info.tabId, tabs: nextTabs } };
+    });
+    showTabFor(owner, "browser");
+  }), [selected, showTabFor]);
   const [sideChatRead, setSideChatRead] = useState<{tab:SideTab;owner:string;cursor:number}>();
   useEffect(()=>saveJSON("side-read-content-v1",seenSide),[seenSide]);
   useEffect(() => saveJSON("conversation-web-sources", webSources), [webSources]);
@@ -1277,6 +1310,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         return <div key={page.id} className="side-tab-body" hidden={!shown}>
           {page.kind==="artifact-image" ? visible && shown && <ImageArtifactTab page={page}/> :
             page.kind==="web"?<BrowserPane conversationId={page.owner} initialUrl={page.url} visible={visible&&shown}
+              onManualPage={(view, retain) => registerManualPage(page.owner, tab, view, retain)}
             onClose={()=>closeSideTab(tab)} onQuote={(text, source)=>quoteWeb(page.owner,text,source)}/>:
             <Suspense fallback={<p role="status">正在打开文件审查…</p>}><LinkedFileReview target={page.target}
               visible={visible&&shown}/></Suspense>}
@@ -1284,8 +1318,35 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       })}
       {Object.entries(sideStates).filter(([, state]) => state.tabs.includes("browser")).map(([owner]) =>
         <div key={owner} className="side-tab-body" hidden={owner !== selected || visibleTab !== "browser"}>
-          <BrowserPane conversationId={owner} visible={visible&&owner===selected&&visibleTab==="browser"}
-            onClose={() => {closeSideTab("browser");newTabButton.current?.focus();}} onQuote={(text, source) => quoteWeb(owner,text,source)}/>
+          <BrowserPane
+            conversationId={owner}
+            onManualPage={(view, retain) => registerManualPage(owner, "browser", view, retain)}
+            attachedTabId={agentBrowserTabs[owner]?.active}
+            agentTabs={agentBrowserTabs[owner]?.tabs}
+            visible={visible&&owner===selected&&visibleTab==="browser"}
+            onSelectAgentTab={tabId => setAgentBrowserTabs(old => {
+              const cur = old[owner];
+              if (!cur) return old;
+              return { ...old, [owner]: { ...cur, active: tabId } };
+            })}
+            onCloseAgentTab={tabId => {
+              void window.workbench?.browser?.({ operation: "close", id: tabId }).catch(() => {});
+              setAgentBrowserTabs(old => {
+                const cur = old[owner];
+                if (!cur) return old;
+                const remaining = cur.tabs.filter(item => item.tabId !== tabId);
+                if (!remaining.length) {
+                  const next = { ...old };
+                  delete next[owner];
+                  return next;
+                }
+                const nextActive = cur.active === tabId ? remaining.at(-1)?.tabId : cur.active;
+                return { ...old, [owner]: { active: nextActive, tabs: remaining } };
+              });
+            }}
+            onClose={() => {
+              closeSideTab("browser");newTabButton.current?.focus();
+            }} onQuote={(text, source) => quoteWeb(owner,text,source)}/>
         </div>)}
       {side.tabs.includes("changes") && <div className="side-tab-body" hidden={!reviewOpen}>
         <CodeReviewDrawer key={`${selected}:${reviewNavigation}`} activation={reviewOpen ? reviewNavigation : undefined}

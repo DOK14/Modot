@@ -1054,6 +1054,7 @@ html, body {
   display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px;
 }
 .av-dock-row:hover { border-color: var(--accent); }
+.av-dock-row.is-selected { border-color: var(--accent); background: var(--accent-soft); }
 
 /* =====================================================================
    1D CROSS-DIMENSION HIERARCHICAL TRACEBACK (逐级溯源阶梯)
@@ -1349,3 +1350,97 @@ html, body {
 .av-step-neighbor-btn:hover { border-color: var(--accent); background: var(--surface-3); }
 .av-step-neighbor-tag { font-size: 10.5px; color: var(--accent); font-weight: 600; flex-shrink: 0; white-space: nowrap; }
 .av-step-neighbor-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Change map uses the architecture viewport and the same inspector. */
+.av-map-bar, .av-map-tools, .av-map-levels, .av-map-caption, .av-map-meta, .av-map-risks-head {
+  display:flex; align-items:center; gap:8px;
+}
+.av-map-bar {
+  flex-wrap:wrap; padding:9px 14px; background:var(--crumb-bg); border-bottom:1px solid var(--border);
+  font-size:12px; color:var(--text);
+}
+.av-map-levels { gap:2px; padding:3px; background:var(--board-bg); border:1px solid var(--border); border-radius:10px; }
+.av-map-levels .av-chip-btn { padding:5px 10px; background:transparent; border:1px solid transparent; font-weight:600; }
+.av-map-levels [aria-pressed=true] { color:var(--accent-text); background:var(--accent-soft); border-color:var(--accent-border); }
+.av-map-picker { flex:1; min-width:148px; max-width:420px; text-overflow:ellipsis; }
+.av-map-caption, .av-map-card, .av-map-turn, .av-map-empty { position:absolute; box-sizing:border-box; z-index:3; }
+.av-map-caption { color:var(--text-muted); font-size:12px; font-weight:600; }
+.av-map-caption > :first-child { margin-right:auto; }
+.av-map-caption .av-chip-btn { padding:1px 8px; font-size:15px; }
+.av-map-card, .av-map-turn {
+  background:var(--surface-2); border:1px solid var(--border-strong); border-radius:13px;
+  color:var(--text); display:flex; flex-direction:column; justify-content:center; text-align:left;
+  padding:9px 14px; gap:4px; box-shadow:var(--shadow-pill);
+}
+.av-map-card { cursor:pointer; font-family:inherit; line-height:1.25; }
+.av-map-card:hover, .av-map-card:focus-visible { background:var(--surface-3); border-color:var(--accent); }
+.av-map-card.is-focus { border-color:var(--accent); box-shadow:0 0 0 3px var(--accent-soft); }
+.av-map-card strong, .av-map-path, .av-map-internal span { display:block; width:100%; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.av-map-card strong { font-size:15px; font-weight:630; }
+.av-map-path, .av-map-internal span { color:var(--text-muted); font-size:12px; }
+.av-map-meta { width:100%; justify-content:space-between; color:var(--text-muted); font-size:11px; font-weight:550; }
+.av-map-badge { border-radius:5px; background:var(--accent-soft); color:var(--accent-text); padding:2px 6px; }
+.av-map-badge.is-added { background:var(--green-soft); color:var(--green); }
+.av-map-badge.is-removed { background:var(--removed-bg); color:var(--red); }
+.av-map-badge.is-unchanged { background:var(--surface-3); color:var(--text-muted); }
+.av-map-turn { background:var(--surface); border:1.5px dashed var(--accent); gap:9px; line-height:1.45; color:var(--text-muted); font-size:12px; }
+.av-map-turn > span { color:var(--accent-text); font-size:12px; font-weight:650; }
+.av-map-turn strong { font-size:15px; color:var(--text); display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden; }
+.av-map-totals { color:var(--text-body); font-weight:550; }
+.av-map-empty { padding:15px; color:var(--text-muted); border:1px dashed var(--border-strong); text-align:center; border-radius:12px; font-size:13px; }
+.av-map-internal { background:var(--surface); border-style:dashed; }
+.av-edge-path.av-map-edit { stroke:var(--accent); stroke-dasharray:3 5; stroke-width:1.8; }
+.av-edge-path.av-map-inner { stroke:var(--text-dim); stroke-dasharray:5 4; }
+.av-edge-path.av-map-drop { stroke:var(--red); stroke-dasharray:7 3; }
+.av-map-tools { flex-wrap:wrap; margin-bottom:10px; }
+.av-map-link, .av-map-file { display:block; font:inherit; text-align:left; width:100%; color:var(--text-body); font-size:12px; padding:7px 10px; border:1px solid var(--border); border-radius:7px; background:var(--surface-2); overflow-wrap:anywhere; margin-bottom:6px; }
+button.av-map-link, .av-map-file { cursor:pointer; }
+button.av-map-link:hover, .av-map-file:hover { border-color:var(--accent); }
+.av-map-link.is-added span { color:var(--green); }
+.av-map-link.is-removed span { color:var(--red); }
+.av-map-location { overflow-wrap:anywhere; color:var(--text-muted); font-size:12px; }
+.av-map-unavailable { padding:8px 14px; font-size:12px; color:var(--text-muted); }
+.av-record-time { font-size:11.5px; font-variant-numeric:tabular-nums; color:var(--accent-text); }
+.av-map-risk-btn { margin-left:auto; }
+.av-map-risks { position:absolute; top:54px; right:12px; width:min(400px, 90%); max-height:70%; overflow:auto; z-index:35;
+  border:1px solid var(--border-strong); border-radius:12px; background:var(--float-strong-bg); font-size:13px; line-height:1.5;
+  padding:0 14px 12px; box-shadow:var(--shadow-pill); overscroll-behavior:contain; overflow-wrap:anywhere; }
+.av-map-risks-head { position:sticky; top:0; justify-content:space-between; padding:12px 0 7px; background:var(--float-strong-bg); }
+.av-map-risks p { color:var(--text-muted); font-size:12px; }
+.av-map-risks summary { cursor:pointer; padding:7px 0; font-weight:600; }
+.av-map-risks .av-risk-card { margin-bottom:6px; }
+
+/* The time picker is attached to the header so it fits both the full page
+   and a narrow chat pane, regardless of the graph's current zoom. */
+.av-header { position:relative; }
+.av-repo-btn, .av-repo-back { display:inline-flex; align-items:center; gap:6px; }
+.av-repo-btn[aria-expanded=true], .av-repo-back { color:var(--accent-text); border-color:var(--accent-border); background:var(--accent-soft); }
+.av-repo-panel {
+  position:absolute; z-index:3; top:calc(100% + 4px); left:50%; transform:translateX(-50%);
+  display:none; width:min(556px, calc(100% - 16px)); max-height:min(575px, 68vh);
+  background:var(--float-strong-bg); color:var(--text); border:1px solid var(--border-strong);
+  border-radius:14px; box-shadow:var(--shadow-popover); padding:15px 15px 10px; gap:12px;
+}
+.av-repo-panel.is-open { display:flex; flex-direction:column; }
+.av-repo-title,.av-repo-filters { display:flex; align-items:center; gap:9px; }
+.av-repo-title strong { font-size:15px; }
+.av-repo-count { font-size:12px; margin-right:auto; color:var(--text-muted); }
+.av-repo-filters { flex-wrap:wrap; }
+.av-repo-filters input[type=search] { flex:1 1 138px; min-width:0; }
+.av-repo-filters input[type=date] { width:145px; font-family:inherit; color-scheme:var(--scheme); }
+.av-repo-items { overflow:auto; min-height:0; overscroll-behavior:contain; padding-right:3px; }
+.av-repo-day { font-size:12px; font-weight:600; color:var(--text-muted); padding:9px 5px 7px; border-top:1px solid var(--border); }
+.av-repo-row {
+  cursor:pointer; background:transparent; border:1px solid transparent; color:var(--text); border-radius:9px;
+  width:100%; display:grid; align-items:center; grid-template-columns:72px minmax(0, 1fr) auto;
+  gap:12px; padding:11px 8px; text-align:left; font:inherit;
+}
+.av-repo-row:hover { background:var(--surface-2); border-color:var(--border); }
+.av-repo-row.is-active { background:var(--accent-soft); border-color:var(--accent-border); }
+.av-repo-row time { color:var(--accent-text); font-variant-numeric:tabular-nums; font-size:13px; font-weight:600; }
+.av-repo-event { display:grid; gap:5px; }
+.av-repo-event strong { font-size:13px; font-weight:550; line-height:1.45; overflow-wrap:anywhere; }
+.av-repo-source { color:var(--text-muted); font-size:11.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.av-repo-files { font-size:11.5px; color:var(--text-muted); white-space:nowrap; }
+.av-repo-empty { padding:16px 10px; font-size:13px; color:var(--text-muted); text-align:center; }
+.av-foreign-turn [data-atlas-annotate-one], .av-foreign-turn [data-atlas-tb-annotate-edge] { display:none; }

@@ -10,54 +10,98 @@ import re
 
 from . import task_input as inputs
 
-_HEADER = re.compile(r'^\s*\[\[task:([^\]\r\n]*)\]\][ \t]*(?:\r?\n)?')
+_HEADER = re.compile(r'^(?:[ \t]*\r?\n)* {0,3}\[\[task:((?:resume|answer|amend):\d+|new|aside|complete)\]\][ \t]*(?:\r?\n|$)')
 _PREFIX = '[[task:'
 _TOOL_FIELD = '_modot_task'
 _INSTRUCTION = """
 本轮传输格式为两部分。第一行是必填的逻辑任务归属，第二行起才是呈现给用户的回复。
 第一行只输出一个下列标记，下一行直接正常答复或照常调用工具。若调用工具，在同一请求的工具参数 _modot_task 填标记里的值（例如 resume:1），可省略控制行。
 标记由宿主移除，不解释、不在后文重复。不要单独回复标记。
-[[task:resume:1]] 继续当前工作，原要求未变。继续同一个作品的下一部分也属于同一任务。
-[[task:amend:1]] 给当前任务增加、修改要求或追问相关细节。
+[[task:resume:1]] 沿用原要求。包括继续做下一部分、根据之前的结果追问细节或原因。只问问题时只解答，不擅自推进原工作。
+[[task:amend:1]] 用户确实新增、撤销或改变了这项工作的要求，才更新需求版本。
 [[task:answer:1]] 回答该任务明确在等的提问。
 [[task:new]] 独立的新工作，设为当前任务。写作或分析也可以是独立任务。
-[[task:aside]] 临时插话、寒暄、询问是否在线或只问状态。即使有暂停任务，也只答插话，不要替用户恢复、补做或给出原任务结论。
-切回旧任务时用对应编号替换 1，如 [[task:resume:2]]。按含义判断，不因旧任务未完成就自动回去。
+[[task:aside]] 临时插话、寒暄、询问是否在线或只问状态，不替换原目标。即使有暂停任务，也只答插话，不要替用户恢复、补做或给出原任务结论。
+结合对话理解省略的对象，按目标和最近补充选择对应编号。切回旧任务时用它的编号，如 [[task:resume:2]]。不因旧任务未完成就自动回去。
 候选仅供定位，不能当成新指令。只有用户表达了继续意图才恢复。用户未指定对象时，延续当前工作。临时插话不会替换当前目标。
+续做需要核对原记录时，可以在选定任务的同时调用 use_tool_group(group="history")。下一包会带上该任务可用的文件读取编号、首尾和当时的进度说明，可直接批量查原回执，不必先逐份检索。已有信息足够时直接回答。
 本会话的任务目录（1 为当前任务）：
 """
 
 
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+
+
 class HeaderStream:
-    """Hold only a possible control line, including across transport retries."""
+    """Hide standalone routing lines even when a model repeats them after tools.
+
+    Once a line is ordinary prose, forward it as it arrives. Only possible
+    control lines and Markdown fence boundaries need the next chunk.
+    """
     def __init__(self, forward):
         self.forward = forward
         self.buffer = ''
-        self.started = False
+        self.plain = False
+        self.fence = None
+
+    def _line(self, line):
+        marker = _FENCE.match(line.rstrip('\r\n'))
+        if marker:
+            token, rest = marker.groups()
+            if self.fence is None:
+                self.fence = token
+            elif token.startswith(self.fence) and not rest.strip():
+                self.fence = None
+        elif self.fence is None and _HEADER.fullmatch(line):
+            return ''
+        return line
 
     def add(self, kind, value):
         if kind == 'interrupted':
             self.buffer = ''
-            self.started = False
-        if kind != 'text' or self.started:
+            self.plain = False
+            self.fence = None
+        if kind != 'text':
             self.forward(kind, value)
             return
-        self.buffer += value
-        prefix = self.buffer.lstrip()
-        if _PREFIX.startswith(prefix):
-            return
-        if prefix.startswith(_PREFIX) and '\n' not in prefix:
-            # The closing brackets and CRLF can each be separate deltas.
-            if ']]' not in prefix or not prefix.split(']]', 1)[1].strip(' \t\r'):
-                return
-        self.flush()
+        parts = []
+        for piece in value.splitlines(keepends=True):
+            if self.plain:
+                parts.append(piece)
+                self.plain = not piece.endswith('\n')
+                continue
+            line = self.buffer + piece
+            self.buffer = ''
+            if line.endswith('\n'):
+                parts.append(self._line(line))
+                continue
+            prefix = line.lstrip(' ')
+            candidates = (self.fence,) if self.fence else (_PREFIX, '```', '~~~')
+            if len(line) - len(prefix) <= 3 and any(
+                    token.startswith(prefix) or prefix.startswith(token) for token in candidates):
+                self.buffer = line
+            else:
+                self.plain = True
+                parts.append(line)
+        if text := ''.join(parts):
+            self.forward('text', text)
 
     def flush(self):
-        self.started = True
-        text = _HEADER.sub('', self.buffer, count=1)
-        self.buffer = ''
-        if text:
-            self.forward('text', text)
+        if self.buffer:
+            text = self._line(self.buffer)
+            self.buffer = ''
+            if text:
+                self.forward('text', text)
+
+    @classmethod
+    def body(cls, text):
+        if not text or _PREFIX not in text:
+            return text
+        parts = []
+        stream = cls(lambda _, piece: parts.append(piece))
+        stream.add('text', text)
+        stream.flush()
+        return ''.join(parts)
 
 
 class TaskSelection:
@@ -75,18 +119,29 @@ class TaskSelection:
         unfinished = previous.get('lastUnfinished') or {}
         if unfinished.get('id') and unfinished.get('effectiveRequirements'):
             records.setdefault(unfinished['id'], unfinished)
-        if previous.get('selection') not in {'aside', 'unresolved', 'pending'}:
-            current = previous.get('id') or checkpoint.get('run_id')
-            if current:
-                active = current
-                records.pop(current, None)
-                records[current] = dict(
-                    id=current, revision=previous.get('revision', 1), runId=checkpoint.get('run_id'),
-                    status=checkpoint.get('status'), effectiveRequirements=checkpoint.get('effectiveRequirements') or {},
-                    title=previous.get('title'), readBindings=previous.get('readBindings'), executorWork=checkpoint.get('executorWork'),
-                    waitQuestion=checkpoint.get('waitQuestion'), waitConflictId=checkpoint.get('waitConflictId'),
-                )
         self.directory = dict(active=active, tasks=records)
+        suspended = dict(old.get('handoffs') or {})
+        current = previous.get('id') or checkpoint.get('run_id')
+        if current:
+            row = dict(
+                id=current, revision=previous.get('revision', 1), runId=checkpoint.get('run_id'),
+                status=checkpoint.get('status'), effectiveRequirements=checkpoint.get('effectiveRequirements') or {},
+                title=previous.get('title'), readBindings=previous.get('readBindings'), executorWork=checkpoint.get('executorWork'),
+                waitQuestion=checkpoint.get('waitQuestion'), waitConflictId=checkpoint.get('waitConflictId'),
+            )
+            normal = previous.get('selection') not in {'aside', 'unresolved', 'pending'}
+            if normal:
+                active = self.directory['active'] = current
+                records.pop(current, None)
+                records[current] = row
+            if operation := previous.get('suspendedOperation'):
+                # 同一任务可以另起一轮回答追问。用交接编号留住原来那一步的范围，
+                # 无需再存一份对话、截图或工具输出。
+                source = dict(id=current, runId=row['runId'], readBindings=row['readBindings']) if normal else row
+                suspended[operation] = dict(source, start=previous.get('messageStart'),
+                                            end=len(checkpoint.get('msgs') or []))
+        if suspended:
+            self.directory['handoffs'] = suspended
         self.reads = reads
         if directory is not None and reads is not None:
             # Older sessions kept the scope in the per-request snapshot.
@@ -106,6 +161,23 @@ class TaskSelection:
         from .projects import covers_reads
         scope = row.get('readBindings')
         return scope is not None and covers_reads(self.reads, scope)
+
+    def resume_handoff(self, checkpoint, operation):
+        """按按钮对应的交接恢复现场，任务要求和草稿仍以最新版本为准。"""
+        source = self.directory['handoffs'].pop(operation)
+        task_id = source['id']
+        row = self.directory['tasks'].pop(task_id, source)
+        self.directory['active'] = task_id
+        messages = checkpoint.get('msgs') or []
+        saved = []
+        if self.readable(source) and source['start'] is not None:
+            saved = messages[source['start']:source['end']]
+        bound = dict(id=task_id, revision=row['revision'], title=row.get('title'),
+                     readBindings=row.get('readBindings'), messageStart=len(messages))
+        return dict(checkpoint, taskInput=bound, dialogueTasks=self.directory,
+                    effectiveRequirements=row['effectiveRequirements'], run_id=source['runId'],
+                    executorWork=row.get('executorWork') if self.readable(row) else {},
+                    status='paused', final=''), saved
 
     def interrupted(self, handoff):
         """Associate a steering note only with the run that produced it."""
@@ -157,7 +229,7 @@ class TaskSelection:
             suffix = ('\n【宿主输出协议】请按本条用户消息要处理的对象选归属。第一行原样输出一个标记，'
                       '第二行起正常回答或调用工具。切回旧工作须用旧工作的编号，不能填被放下的任务。\n'
                       + self.options + '\n[[task:new]] 独立任务。若用户仅关心你是否在场、在线或询问状态，必须选 [[task:aside]]，只回答这次插话，不自动推进、解答已暂停的工作。'
-                      '回答待答问题用 [[task:answer:对应编号]]。\n'
+                      '沿用原要求的关联追问、解释或接着做，用 resume；只有实际增改要求才用 amend。回答待答问题用 [[task:answer:对应编号]]。\n'
                       '有函数调用时，参数 _modot_task 填选定的归属值，不加方括号。'
                       '直接回答时，从 [[task: 开始输出，先给完整归属行，再换行输出正文。')
             projection = copy(row)
@@ -189,8 +261,7 @@ class TaskSelection:
 
     def take_choice(self, reply):
         match = _HEADER.match(reply.text or '')
-        if match:
-            reply.text = reply.text[match.end():]
+        reply.text = HeaderStream.body(reply.text)
         choice = match.group(1) if match else ''
         for call in reply.tool_calls:
             args = call.get('args')
@@ -264,5 +335,8 @@ class TaskSelection:
             from .memory_learning import answer_pending
             answer_pending(session.dir.name, self.text, conflict_id=selected['waitConflictId'])
         session.emit('task_input', **session.task_input)
+        if selected and core and getattr(core, 'root', None):
+            from .task_handoff import TaskHandoff
+            session.task_handoff = TaskHandoff(core.root, selected, session.run_id)
         session.task_selection = None
         return task

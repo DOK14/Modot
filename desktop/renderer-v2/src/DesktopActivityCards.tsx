@@ -2,6 +2,7 @@
 // 把连续的桌面观测/点击/等待步骤收拢为一张可读回执，不把聊天塞满重复工具标题。
 // 主要引用方：`ConversationTimeline.tsx`。
 import { useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { api } from "./client";
 import type { ConversationItem } from "./conversationProjection";
 import { toolTitle } from "./toolActivityGroups";
@@ -24,11 +25,20 @@ export type AmbiguousDesktopTarget = {
   ambiguityGroup?: string;
 };
 
+export type DesktopFocusVisual = {
+  stage?: string;
+  label?: string;
+  overlayVisibility?: string;
+  hasPreview?: boolean;
+  previewVersion?: string;
+};
+
 export type DesktopEventMeta = {
   tool?: string;
   targetId?: string;
   title?: string;
   app?: string;
+  url?: string;
   windowState?: string;
   executionBackend?: string;
   isolatedInput?: boolean;
@@ -53,6 +63,11 @@ export type DesktopEventMeta = {
   controlCount?: number;
   targetCount?: number;
   watchPath?: string;
+  loadFailed?: boolean;
+  documentFound?: boolean;
+  builtinBrowserStatus?: string;
+  builtinBrowserError?: string;
+  focusVisual?: DesktopFocusVisual;
   ambiguousTargets?: AmbiguousDesktopTarget[];
   observedFacts?: {
     resumedBy?: string;
@@ -83,10 +98,14 @@ export function hasInteractiveDesktopCard(items: readonly ConversationItem[]): b
   return items.some(item => {
     if (!isDesktopActivity(item)) return false;
     const meta = (item.event.desktopMeta || {}) as DesktopEventMeta;
+    const args = (item.event.args || {}) as Record<string, unknown>;
     const hasPicker = Array.isArray(meta.ambiguousTargets) && meta.ambiguousTargets.length > 1;
+    // 在 desktop_request_input 刚进入 running 态时立即通过 args.mode 识别，消除与悬浮任务卡之间的时序差
     const isHumanWait =
       item.event.state === "running" &&
-      (meta.until === "user_resumed" || meta.mode === "human_step");
+      (meta.until === "user_resumed" ||
+        meta.mode === "human_step" ||
+        (item.event.tool === "desktop_request_input" && args.mode === "human_step"));
     return hasPicker || isHumanWait;
   });
 }
@@ -95,6 +114,8 @@ function errorCodeLabel(code: string | undefined): UiMessage | undefined {
   switch (code) {
     case "reclaimed_by_user":
       return "用户已收回键鼠";
+    case "target_focus_lost":
+      return "目标窗口失去焦点，已中止输入";
     case "control_not_actionable":
       return "控件不支持后台直点";
     case "elevated_target":
@@ -103,6 +124,26 @@ function errorCodeLabel(code: string | undefined): UiMessage | undefined {
       return "目标窗口已最小化";
     case "window_closed":
       return "目标窗口已关闭";
+    case "navigation_failed":
+      return "网页加载失败";
+    case "builtin_browser_unavailable":
+      return "内置浏览器通道不可用";
+    default:
+      return undefined;
+  }
+}
+
+function focusStageLabel(stage: string | undefined): UiMessage | undefined {
+  switch (stage) {
+    case "observing":
+      return "正在查看";
+    case "preparing":
+      return "准备操作";
+    case "acted":
+    case "executed":
+      return "已执行";
+    case "verified":
+      return "已确认结果";
     default:
       return undefined;
   }
@@ -210,6 +251,7 @@ export function DesktopReceiptCard({
   const { toast } = useToast();
   const [expanded, setExpanded] = useState(false);
   const [resuming, setResuming] = useState(false);
+  const queryClient = useQueryClient();
 
   const calls = items.filter(isDesktopActivity);
   if (!calls.length) return null;
@@ -220,9 +262,10 @@ export function DesktopReceiptCard({
   let screenshotsSent = 0;
   let diskNotice = "";
   let sensitiveWarning = "";
-  let activeHumanWait: { opId: string; reason?: string; hint?: string } | undefined;
+  let activeHumanWait: { opId?: string; reason?: string; hint?: string } | undefined;
   let ambiguousTargets: AmbiguousDesktopTarget[] | undefined;
   let verifiedSummary = "";
+  let latestStage: UiMessage | undefined;
   let failedItem: ConversationItem | undefined;
   let failedMeta: DesktopEventMeta | undefined;
   let anyRunning = false;
@@ -236,12 +279,19 @@ export function DesktopReceiptCard({
     else if (!targetLabel) {
       const tid = meta.targetId || (typeof args.target_id === "string" ? args.target_id : "");
       if (tid) targetLabel = targetTitles?.get(tid) || tid;
+      else if (typeof args.url === "string" && args.url) targetLabel = args.url;
     }
-    if (meta.isolatedInput || (meta.targetId && meta.targetId.startsWith("tab:"))) isolated = true;
+    if (meta.isolatedInput || (meta.targetId && meta.targetId.startsWith("tab:")) || e.tool === "desktop_open_page") {
+      isolated = true;
+    }
     if (meta.inputOccupied) hostInputUsed = true;
     if (meta.imageSent) screenshotsSent += 1;
     if (meta.diskBoundaryNotice) diskNotice = meta.diskBoundaryNotice;
     if (meta.sensitiveWindowWarning) sensitiveWarning = meta.sensitiveWindowWarning;
+    if (meta.focusVisual?.stage) {
+      const stageText = focusStageLabel(meta.focusVisual.stage);
+      if (stageText) latestStage = stageText;
+    }
     if (Array.isArray(meta.ambiguousTargets) && meta.ambiguousTargets.length > 1) {
       ambiguousTargets = meta.ambiguousTargets;
     }
@@ -255,15 +305,22 @@ export function DesktopReceiptCard({
     }
     if (e.state === "running") {
       const opId = typeof e.operationId === "string" ? e.operationId : meta.operationId;
-      const isHumanWait = !!opId && (meta.until === "user_resumed" || meta.mode === "human_step");
+      // 与悬浮任务卡对齐：desktop_request_input(mode="human_step") 进入 running 即刻展示接手提示，不等待二次回写 operationId
+      const isHumanWait =
+        (e.tool === "desktop_request_input" && (meta.mode === "human_step" || args.mode === "human_step")) ||
+        (!!opId && (meta.until === "user_resumed" || meta.mode === "human_step"));
       if (active || isHumanWait) anyRunning = true;
       if (isHumanWait) {
-        activeHumanWait = { opId, reason: meta.reason, hint: meta.resumeHint };
+        activeHumanWait = {
+          opId,
+          reason: meta.reason || (typeof args.reason === "string" ? args.reason : undefined),
+          hint: meta.resumeHint || (typeof args.resume_hint === "string" ? args.resume_hint : undefined),
+        };
       }
     }
     if (e.checkState === "cancelled" || meta.status === "stopped") {
       anyStopped = true;
-    } else if (e.state === "failed" || e.ok === false || meta.errorCode) {
+    } else if (e.state === "failed" || e.ok === false || meta.errorCode || meta.loadFailed) {
       failedItem = item;
       failedMeta = meta;
     }
@@ -301,17 +358,19 @@ export function DesktopReceiptCard({
   const lastAction = calls.at(-1)!;
   const lastActionId = typeof lastAction.event.action_id === "string" ? lastAction.event.action_id : null;
   const lastRunId = lastAction.event.run_id ?? undefined;
-  const failTitle = errorCodeLabel(failedMeta?.errorCode);
+  const failTitle = errorCodeLabel(failedMeta?.errorCode) || (failedMeta?.loadFailed ? "网页加载失败" : undefined);
 
   async function resumeHumanStep() {
-    if (!conversationId || !activeHumanWait || resuming) return;
+    if (!conversationId || !activeHumanWait?.opId || resuming) return;
     setResuming(true);
+    const toastKey = activeHumanWait.opId || conversationId;
     try {
       await api("/api/v2/desktop/resume", { conversationId, operationId: activeHumanWait.opId });
-      toast({ id: `resume-card:${activeHumanWait.opId}`, title: t("已交回控制权，Modot 正在继续任务"), tone: "success", durationMs: 2400 });
+      void queryClient.invalidateQueries({ queryKey: ["desktop-waits", conversationId] });
+      toast({ id: `resume-card:${toastKey}`, title: t("已交回控制权，Modot 正在继续任务"), tone: "success", durationMs: 2400 });
     } catch (failure) {
       toast({
-        id: `resume-card-err:${activeHumanWait.opId}`,
+        id: `resume-card-err:${toastKey}`,
         title: t("继续桌面任务失败"),
         description: failure instanceof Error ? failure.message : String(failure),
         tone: "danger",
@@ -336,6 +395,7 @@ export function DesktopReceiptCard({
           {targetLabel || t("桌面与浏览器")}
         </span>
         <div className="desktop-receipt-badges">
+          {anyRunning && latestStage && <Badge tone="neutral">{t(latestStage)}</Badge>}
           <Badge tone={channelBadge.tone}>{t(channelBadge.label)}</Badge>
           <Badge tone={statusTone}>{t(statusText)}</Badge>
         </div>
@@ -363,7 +423,7 @@ export function DesktopReceiptCard({
               <Button
                 variant="primary"
                 size="sm"
-                disabled={resuming}
+                disabled={resuming || !activeHumanWait.opId}
                 loading={resuming}
                 onClick={() => void resumeHumanStep()}
               >

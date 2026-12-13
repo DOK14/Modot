@@ -73,6 +73,12 @@ function createDom() {
         if (this.tagName === "SELECT" && n.tagName === "OPTION") this.options.push(n);
       }
     }
+    prepend(...items) {
+      const previous = this.childNodes;
+      this.childNodes = [];
+      this.append(...items);
+      this.childNodes.push(...previous);
+    }
     add(opt) { this.append(opt); }
     removeChild(child) {
       const idx = this.childNodes.indexOf(child);
@@ -268,6 +274,289 @@ function samplePayload({ scale = "local", kind = "behavior", withTurn = true } =
     },
   };
 }
+
+function sampleChangeMap() {
+  const graph = samplePayload();
+  const { overview, symbols } = graph;
+  const submit = symbols.nodes.find(n => n.name === "submit");
+  const destination = (path, name) => {
+    const file = { path, moduleId: "api", submoduleId: "api::hub", change: "unchanged" };
+    const node = { ...file, id: path + "#" + name, name, qualifiedName: name, kind: "function", startLine: 2, endLine: 3 };
+    overview.files.push(file);
+    symbols.nodes.push(node);
+    return node;
+  };
+  const log = destination("api/helper.py", "log");
+  const save = destination("api/draft.py", "save");
+  const link = (to, change) => ({
+    source: submit.id, target: to.id, sourcePath: submit.path, targetPath: to.path,
+    kind: "call", line: 3, count: 1, change,
+  });
+  const added = link(log, "added");
+  symbols.externalEdges.push(added);
+  overview.fileEdges.push({ from: submit.path, to: log.path, calls: 1, imports: 0, added: 1 });
+  overview.changeMap = {
+    available: true, nodes: [submit, log, save], removedFiles: [],
+    edges: [added, link(save, "removed")],
+    risks: [{ ...overview.risks[0], note: "本轮订单调用风险" }],
+  };
+  overview.architectureRisks = [{ ...overview.risks[0], note: "全库依赖风险" }];
+  return graph;
+}
+
+test("change canvas keeps the same edit through four levels and excludes unrelated files and functions", () => {
+  const root = createDom().doc.createElement("div");
+  const viewer = mountAtlasViewer({ root });
+  viewer.setGraph(sampleChangeMap());
+  for (const [level, id] of [
+    ["4d", "api"], ["3d", "api::orders"], ["2d", "api/orders.py"], ["1d", "api/orders.py#submit"],
+  ]) {
+    root.querySelector(`button[data-atlas-change-level="${level}"]`).click();
+    const picker = root.querySelector("select[data-atlas-change-picker]");
+    assert.equal(picker.options.find(option => option.selected)?.value, id, level + " change target");
+    assert.ok(root.querySelector("[data-atlas-change-turn]"));
+    const target = root.querySelector(`button[data-atlas-change-node="${id}"]`);
+    assert.ok(target, id);
+    target.click();
+    if (level === "2d") {
+      assert.ok(!picker.options.some(option => option.value === "ui/btn.ts"));
+      assert.ok(root.querySelector('[data-atlas-change-peer="api/helper.py"]'));
+      assert.ok(root.querySelector('[data-atlas-change-peer="api/draft.py"]'));
+    }
+  }
+  const picker = root.querySelector("select[data-atlas-change-picker]");
+  assert.ok(!picker.options.some(option => option.value === "api/orders.py#validate"));
+  assert.match(root.querySelector('[data-atlas-change-peer="api/helper.py#log"]').textContent, /未改动/);
+  assert.match(root.querySelector('[data-atlas-change-peer="api/draft.py#save"]').textContent, /未改动/);
+  const notes = root.querySelector(".av-inspector").textContent;
+  assert.match(notes, /新增 调用 · L3.*submit → log/);
+  assert.match(notes, /移除 调用 · 改前 L3.*submit → save/);
+  picker.value = "api/helper.py#log";
+  picker.dispatchEvent({ type: "change" });
+  root.querySelector('[data-atlas-change-level="4d"]').click();
+  root.querySelector('[data-atlas-change-level="1d"]').click();
+  assert.equal(root.querySelector("select[data-atlas-change-picker]").options.find(o => o.selected)?.value, picker.value);
+  viewer.destroy();
+});
+
+test("local relationships show live callers and exclude the removed call until returning to changes", async () => {
+  const root = createDom().doc.createElement("div");
+  const viewer = mountAtlasViewer({ root });
+  viewer.setGraph(sampleChangeMap());
+  root.querySelector('[data-atlas-change-level="1d"]').click();
+  root.querySelector('[data-atlas-change-node="api/orders.py#submit"]').click();
+  root.querySelector("[data-atlas-neighbors]").click();
+  await new Promise(resolve => setImmediate(resolve));
+  const peers = () => root.querySelectorAll("[data-atlas-change-peer]").map(el => el.dataset.atlasChangePeer).sort();
+  assert.deepEqual(peers(), ["api/helper.py#log", "api/orders.py#validate", "ui/btn.ts#onClick"]);
+  assert.equal(root.querySelector("[data-atlas-change-turn]"), null);
+  root.querySelector("[data-atlas-return-map]").click();
+  assert.deepEqual(peers(), ["api/draft.py#save", "api/helper.py#log"]);
+  viewer.destroy();
+});
+
+test("refreshing a local 1D view requests a fresh file slice and recovers direct links", async () => {
+  const root = createDom().doc.createElement("div");
+  const { symbols, ...payload } = sampleChangeMap();
+  const reads = [];
+  const viewer = mountAtlasViewer({
+    root, loadFileSymbols: async path => {
+      reads.push(path);
+      return { ...symbols, nodes: symbols.nodes.filter(n => n.path === path), peerNodes: symbols.nodes };
+    },
+  });
+  viewer.setGraph(payload);
+  root.querySelector('[data-atlas-change-level="1d"]').click();
+  root.querySelector('[data-atlas-change-node="api/orders.py#submit"]').click();
+  root.querySelector("[data-atlas-neighbors]").click();
+  await new Promise(resolve => setImmediate(resolve));
+  const peers = () => root.querySelectorAll("[data-atlas-change-peer]").map(el => el.dataset.atlasChangePeer).sort();
+  const before = peers();
+  assert.equal(before.length, 3);
+  viewer.setGraph({ ...payload, revision: "next" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(peers(), before);
+  assert.deepEqual(reads, ["api/orders.py", "api/orders.py"]);
+  viewer.destroy();
+});
+
+test("locating a changed peripheral module opens its architecture drawer", () => {
+  const root = createDom().doc.createElement("div");
+  const graph = sampleChangeMap();
+  graph.overview.layers.push({ id: "layer:test-map", emphasis: "peripheral", rank: 4, title: "Test" });
+  graph.overview.modules.find(m => m.id === "api").layerId = "layer:test-map";
+  const viewer = mountAtlasViewer({ root });
+  viewer.setGraph(graph);
+  root.querySelector('[data-atlas-change-node="api"]').click();
+  root.querySelector("[data-atlas-locate]").click();
+  const selected = root.querySelector('[data-atlas-module="api"]');
+  assert.ok(selected.classList.contains("av-dock-row") && selected.classList.contains("is-selected"));
+  root.querySelector("[data-atlas-return-map]").click();
+  assert.ok(root.querySelector('[data-atlas-change-node="api"]'));
+  viewer.destroy();
+});
+
+test("change canvas opens the selected function in architecture and returns to the same change", async () => {
+  const root = createDom().doc.createElement("div");
+  const source = {
+    path: "api/orders.py", startLine: 1, endLine: 4, text: "def submit():\n    log()",
+    historical: false, sha256: "a".repeat(64),
+  };
+  const opened = [];
+  const viewer = mountAtlasViewer({
+    root,
+    loadSource: async id => ({ ...source, text: source.text + " # " + id }),
+    onOpenExternalSource: (id, record) => opened.push([id, record.path, record.startLine]),
+  });
+  viewer.setGraph(sampleChangeMap());
+  root.querySelector('[data-atlas-change-level="1d"]').click();
+  const target = '[data-atlas-change-node="api/orders.py#submit"]';
+  root.querySelector(target).click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(root.querySelector(".av-inspector").textContent, /log\(\) # api\/orders\.py#submit/);
+  root.querySelector("[data-atlas-preview-open-source]").click();
+  assert.deepEqual(opened, [["api/orders.py#submit", "api/orders.py", 1]]);
+  root.querySelector("[data-atlas-locate]").click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(root.querySelector('[data-atlas-symbol="api/orders.py#submit"]'));
+  root.querySelector("[data-atlas-return-map]").click();
+  assert.ok(root.querySelector(target));
+  viewer.destroy();
+});
+
+test("the menu, scope label and turn card use local ledger times, never the refresh clock", () => {
+  const root = createDom().doc.createElement("div");
+  const viewer = mountAtlasViewer({ root });
+  const graph = sampleChangeMap();
+  const firstAt = new Date(2026, 11, 9, 23, 54, 0).toISOString();
+  const latestAt = new Date(2026, 11, 10, 0, 55, 43).toISOString();
+  const turn = { id: "fifth", title: "Viewer change", createdAt: latestAt, seq: 5, changedCount: 1 };
+  const batch = { id: "week", title: "Atlas", turnCount: 2, firstAt, latestAt, changedCount: 2,
+    turns: [{ ...turn, id: "fourth", seq: 4, createdAt: firstAt }, turn] };
+  graph.timeline = { batches: [batch] };
+  graph.overview.turn = turn;
+  graph.activeScope = "turn:fifth";
+  viewer.setGraph(graph);
+  const time = () => root.querySelector("[data-atlas-turn-time]")?.textContent;
+  assert.match(time(), /2026-12-10 00:55:43/);
+  assert.match(root.querySelector("[data-atlas-scope-btn]").textContent, /12-10 00:55/);
+  root.querySelector("[data-atlas-scope-btn]").click();
+  assert.match(root.querySelector('[data-atlas-scope-option="turn:fifth"]').textContent, /2026-12-10 00:55:43/);
+  assert.match(root.querySelector('[data-atlas-scope-option="topic:week"]').textContent, /2026-12-09 23:54:00 – 2026-12-10 00:55:43/);
+  viewer.setGraph({ ...graph, overview: { ...graph.overview, turn: { title: turn.title } } });
+  assert.match(time(), /2026-12-10 00:55:43/);
+  viewer.setGraph({ ...graph, timeline: null, overview: { ...graph.overview, turn: { title: turn.title } } });
+  assert.equal(time(), undefined);
+  viewer.destroy();
+});
+
+test("repository history filters by local date, time and title and keeps duplicate turn IDs distinct", () => {
+  const root = createDom().doc.createElement("div");
+  const calls = [];
+  const viewer = mountAtlasViewer({ root, onSelectScope: scope => calls.push(scope) });
+  const graph = sampleChangeMap();
+  const remote = "repo:" + "b".repeat(64) + ":turn-001";
+  const common = { id: "turn-001", seq: 1, changedCount: 3 };
+  const sibling = { ...common, scopeId: remote, checkout: "B/src", label: "Review", title: "跨层搜索",
+    createdAt: new Date(2026, 11, 10, 0, 55, 43).toISOString(), current: false };
+  const local = { ...common, scopeId: "turn:turn-001", checkout: "A/src", label: "", title: "本轮编辑",
+    createdAt: new Date(2026, 11, 9, 23, 30, 10).toISOString(), current: true };
+  graph.timeline.repositoryTurns = [sibling, local];
+  viewer.setGraph(graph);
+  const select = key => root.querySelector("[data-atlas-repo-" + key + "]");
+  const matches = () => root.querySelectorAll("[data-atlas-repo-turn]").map(r => r.dataset.atlasScopeOption);
+  const filter = (key, value) => {
+    select(key).value = value;
+    select(key).dispatchEvent({ type: "input" });
+  };
+  select("timeline").click();
+  assert.deepEqual(matches(), [remote, local.scopeId]);
+  filter("search", "00:55");
+  assert.deepEqual(matches(), [remote]);
+  filter("date", "2026-12-09");
+  assert.deepEqual(matches(), []);
+  select("clear").click();
+  filter("date", "2026-12-09");
+  assert.deepEqual(matches(), [local.scopeId]);
+  select("clear").click();
+  filter("search", "跨层");
+  assert.deepEqual(matches(), [remote]);
+  select("turn").click();
+  assert.deepEqual(calls, [remote]);
+  viewer.setGraph({ ...graph, activeScope: remote, overview: { ...graph.overview, turn: sibling } });
+  assert.match(root.querySelector("[data-atlas-scope-btn]").textContent, /B\/src/);
+  assert.match(root.querySelector("[data-atlas-turn-time]").textContent, /00:55:43/);
+  assert.equal(select("return").style.display, "");
+  select("return").click();
+  assert.deepEqual(calls, [remote, "working"]);
+  const clean = samplePayload({ withTurn: false });
+  clean.overview.modules.forEach(m => { m.change = "unchanged"; });
+  clean.overview.impact.changedFileCount = 0;
+  clean.overview.changeFlows = [];
+  viewer.setGraph({ ...clean, runId: graph.runId, activeScope: "working", timeline: null });
+  assert.ok(root.querySelector('[data-atlas-mode="arch"]').classList.contains("is-active"));
+  assert.equal(select("timeline").style.display, "none");
+  assert.equal(select("return").style.display, "none");
+  viewer.destroy();
+});
+
+test("a failed repository turn refresh clears its source and keeps the way back to the original workspace", async () => {
+  const root = createDom().doc.createElement("div");
+  const working = samplePayload({ withTurn: false });
+  const remote = "repo:" + "b".repeat(64) + ":turn-001";
+  working.timeline.repositoryTurns = [{ ...working.timeline.batches[0].turns[0], scopeId: remote, checkout: "B" }];
+  let scope = "working";
+  const viewer = mountAtlasViewer({
+    root,
+    onSelectScope: next => { scope = next; },
+    loadSource: async () => ({ text: scope === remote ? "B_ONLY_SOURCE" : "A_SOURCE", historical: scope === remote }),
+    onRefresh: () => {
+      viewer.setBusy(true);
+      viewer.setGraph(null, "", scope);
+      viewer.setStatus("404", "error");
+      viewer.setBusy(false);
+    },
+  });
+  viewer.setGraph(working);
+  root.querySelector("[data-atlas-repo-timeline]").click();
+  root.querySelector("[data-atlas-repo-turn]").click();
+  assert.equal(scope, remote);
+  viewer.setGraph({ ...samplePayload(), activeScope: remote });
+  await Promise.resolve();
+  assert.match(root.textContent, /B_ONLY_SOURCE/);
+  root.querySelector("[data-atlas-refresh]").click();
+  assert.doesNotMatch(root.textContent, /B_ONLY_SOURCE/);
+  assert.equal(root.querySelector(".av-status-msg").textContent, "404");
+  const back = root.querySelector("[data-atlas-repo-return]");
+  assert.equal(back.style.display, "");
+  assert.equal(back.disabled, false);
+  back.click();
+  assert.equal(scope, "working");
+  viewer.setGraph(working);
+  await Promise.resolve();
+  assert.match(root.textContent, /A_SOURCE/);
+  assert.doesNotMatch(root.textContent, /B_ONLY_SOURCE/);
+  assert.equal(back.style.display, "none");
+  viewer.destroy();
+});
+
+test("risk details open on demand and never mix this turn with repository-wide risks", () => {
+  const root = createDom().doc.createElement("div");
+  const viewer = mountAtlasViewer({ root });
+  viewer.setGraph(sampleChangeMap());
+  assert.doesNotMatch(root.textContent, /全库依赖风险|本轮订单调用风险/);
+  root.querySelector('button[data-atlas-risk-scope="change"]').click();
+  assert.match(root.textContent, /本轮订单调用风险/);
+  assert.doesNotMatch(root.textContent, /全库依赖风险/);
+  root.querySelector('[data-atlas-mode="arch"]').click();
+  assert.doesNotMatch(root.textContent, /全库依赖风险|本轮订单调用风险/);
+  root.querySelector('button[data-atlas-risk-scope="architecture"]').click();
+  assert.match(root.textContent, /全库依赖风险/);
+  assert.doesNotMatch(root.textContent, /本轮订单调用风险/);
+  root.querySelector('button[data-atlas-risk-scope="architecture"]').click();
+  assert.equal(root.querySelector(".av-map-risks"), null);
+  viewer.destroy();
+});
 
 test("refreshing a renamed flow step shows the current symbol in the inspector, diff and source", async () => {
   const { doc } = createDom();
@@ -567,6 +856,7 @@ test("native Atlas requests precise annotation targets and keeps the inspected n
 
 test("mcp-app bridge handshakes v0.3, reads overview+timeline pages, and switches scopes via atlas_select_scope", async () => {
   const { doc } = createDom();
+  const sibling = "repo:" + "a".repeat(64) + ":turn-001";
   const root = doc.createElement("div");
   const listeners = [];
   const posted = [];
@@ -590,12 +880,17 @@ test("mcp-app bridge handshakes v0.3, reads overview+timeline pages, and switche
         let sc = {};
         if (name === "atlas_read_graph") {
           sc = { runId: args.runId, revision: "r1", activeScope: "working", projectName: "demo", hasGit: true, canCompareMaster: true };
+          if (args.runId === "sealed-B") {
+            sc.activeScope = sibling;
+            sc.comparison = { kind: "repositoryTurn", originalRunId: "run-1", scopeId: sibling };
+          }
         } else if (name === "atlas_read_graph_page") {
           const sample = samplePayload({ scale: "local" });
+          sample.timeline.repositoryTurns = [{ ...sample.timeline.batches[0].turns[0], scopeId: sibling, checkout: "B", label: "dev" }];
           const payload = args.section === "overview" ? sample.overview : sample.timeline;
           sc = { runId: args.runId, revision: args.revision, section: args.section, offset: 0, nextOffset: null, chunk: JSON.stringify(payload) };
         } else if (name === "atlas_select_scope") {
-          sc = { runId: args.runId, revision: "r2", activeScope: args.scope };
+          sc = { runId: args.scope === sibling ? "sealed-B" : args.runId, revision: "r2", activeScope: args.scope };
         } else if (name === "atlas_pin_baseline") {
           sc = { runId: args.runId, revision: "r3", activeScope: "baseline", baselineId: "base-1", title: "新起点", fileCount: 2 };
         } else if (name === "atlas_refresh_graph") {
@@ -628,6 +923,18 @@ test("mcp-app bridge handshakes v0.3, reads overview+timeline pages, and switche
   const pageCalls = posted.filter(m => m.method === "tools/call" && m.params.name === "atlas_read_graph_page").map(m => m.params.arguments.section);
   assert.deepEqual(pageCalls.slice(0, 2), ["overview", "timeline"]);
   assert.ok(pageCalls.includes("diff"));
+
+  // A saved turn must refresh against the original checkout, never the temporary read-only run.
+  root.querySelector("[data-atlas-repo-timeline]").click();
+  root.querySelector("[data-atlas-repo-turn]").click();
+  await new Promise(r => setTimeout(r, 30));
+  root.querySelector("[data-atlas-refresh]").click();
+  await new Promise(r => setTimeout(r, 30));
+  root.querySelector("[data-atlas-repo-return]").click();
+  await new Promise(r => setTimeout(r, 30));
+  const switches = posted.filter(m => m.params?.name === "atlas_select_scope").map(m => m.params.arguments);
+  assert.deepEqual(switches, [sibling, sibling, "working"].map(scope => ({ runId: "run-1", scope })));
+  assert.ok(!posted.some(m => m.params?.name === "atlas_refresh_graph"));
 
   root.querySelector('[data-atlas-scope-btn="1"]').click();
   root.querySelector('[data-atlas-scope-option="master"]').click();

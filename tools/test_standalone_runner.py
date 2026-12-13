@@ -1,6 +1,7 @@
 """Exercise the standalone runner in subprocesses against a local model fixture."""
 
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -39,6 +40,7 @@ class StandaloneRunner(unittest.TestCase):
         self.task = self.root / "task.md"
         self.session = self.data / "runs" / "cli-explicit"
         self.requests = []
+        self.catalogue_requests = 0
         self.responses = deque()
 
         test = self
@@ -57,6 +59,7 @@ class StandaloneRunner(unittest.TestCase):
                 if self.path != "/v1/models":
                     self.send_error(404)
                     return
+                test.catalogue_requests += 1
                 self.send("application/json", json.dumps({"data": [
                     {"id": MODEL, "context_window": 131072, "max_output_tokens": 1024},
                 ]}))
@@ -100,7 +103,12 @@ class StandaloneRunner(unittest.TestCase):
                              prefix + "_API_KEY": "fixture-only", prefix + "_MODEL": MODEL,
                              prefix + "_MAXTOK": "1024"})
 
-    def cli(self, *args, expected=0, live=False):
+    def cli(self, *args, **kwargs):
+        result = self.run_process(*args, **kwargs)
+        self.assertFalse(self.responses, "The CLI did not consume all fixture replies")
+        return result
+
+    def run_process(self, *args, expected=0, live=False):
         result = subprocess.run([sys.executable, "-B", "-X", "importtime", str(APP / "bin" / "run-task.py"),
                                  *map(str, args)], cwd=self.root, env=self.env, capture_output=True,
                                 text=True, encoding="utf-8", errors="replace", timeout=60,
@@ -109,7 +117,6 @@ class StandaloneRunner(unittest.TestCase):
         self.assertEqual(result.returncode, expected, errors or result.stdout[-4000:])
         self.assertIsNone(LEGACY_IMPORT.search(result.stderr), "Standalone CLI loaded the historical role adapter")
         self.assertEqual(bool(LIVE_IMPORT.search(result.stderr)), live, "Unexpected live watcher import")
-        self.assertFalse(self.responses, "The CLI did not consume all fixture replies")
         return result
 
     def events(self, directory):
@@ -143,6 +150,7 @@ class StandaloneRunner(unittest.TestCase):
         self.cli("--task", self.task, "--session", self.session, "--cwd", self.work,
                  "--out", output, "--trace", self.root / "first.json", "--min-reads", 1, "--min-chars", 12)
         self.assertEqual(len(self.requests), 3)
+        self.assertEqual(self.catalogue_requests, 1)
         self.assertTrue(all(packet.get("stream") for packet in self.requests))
         self.assertIn(task, self.user_text(self.requests[0]["messages"]))
         tool_results = self.paired_results(self.requests[-1]["messages"])
@@ -160,6 +168,7 @@ class StandaloneRunner(unittest.TestCase):
         self.cli("--resume", self.session.relative_to(self.root), "--say", followup,
                  "--cwd", self.work.name, "--out", "follow-up.md", "--trace", "follow-up.json", "--no-stream")
         self.assertEqual(len(self.requests), 4)
+        self.assertEqual(self.catalogue_requests, 1, "续问在新进程中复用同一份目录结果")
         packet = self.requests[-1]
         self.assertFalse(packet.get("stream"))
         messages = packet["messages"]
@@ -176,6 +185,23 @@ class StandaloneRunner(unittest.TestCase):
         self.assertTrue((self.root / "follow-up.json").is_file())
         self.assertTrue(any(row.get("run_id") == current["run_id"] and row.get("act") == "say"
                             and row.get("text") == response for row in self.events(self.session)))
+
+    def test_two_sessions_share_one_cold_catalogue_lookup_but_send_separate_prompts(self):
+        self.task.write_text("核对连接。", encoding="utf-8")
+        self.responses.extend([{"content": "已收到。"}, {"content": "已收到。"}])
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            runs = []
+            for name in ("one", "two"):
+                work = self.root / name
+                work.mkdir()
+                runs.append(pool.submit(self.run_process, "--task", self.task, "--cwd", work,
+                                        "--session", self.data / "runs" / name, "--out", work / "reply.md"))
+            for run in runs:
+                run.result()
+        self.assertEqual((self.catalogue_requests, len(self.requests)), (1, 2))
+        self.assertFalse(self.responses)
+        for name in ("one", "two"):
+            self.assertEqual((self.root / name / "reply.md").read_text("utf-8").strip(), "已收到。")
 
     def test_omitted_session_uses_an_isolated_default_directory(self):
         self.task.write_text("CLI_DEFAULT_SESSION_FIXTURE", encoding="utf-8")

@@ -53,6 +53,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -974,6 +975,20 @@ def _dispatch_pending(d, rec):
         elif kind == "pause":
             _write_interrupt(d, str(req.get("note") or ""))
             code, out = 200, {"ok": True, "paused": True}
+        elif kind == "desktop_resume":
+            from loop import desktop_tools, execution_policy
+
+            handoff = desktop_tools._load_wait(d, req["operationId"])
+            if not handoff or not handoff.get("userResumed"):
+                code, out = 409, {"error": "没有对应的交还记录"}
+            elif handoff.get("reconciledEvent"):
+                # The original runner finished the operation while we queued.
+                code, out = 200, {"operationId": handoff["id"], "alreadyResumed": True}
+            else:
+                code, out = _continue(
+                    d, "用户已交还操作，请根据交接回执继续原任务。原目标仍在时先重新观察，若已关闭，由你结合任务决定重新打开或询问用户。",
+                    user_input=False, from_pending=True, handoff_id=handoff["id"],
+                    execution_config=execution_policy.for_send(d.name, {}))
         elif kind in ("interrupt", "say"):
             text = str(req.get("text") or "")
             if (req.get("crew", "l0") != "l0"
@@ -1040,7 +1055,7 @@ def _acknowledge_pending(d: Path, *, wait_for_launch=True) -> tuple[int, dict]:
 
 # 从持久待续接记录安排后续启动，事件流仍可独立读取。
 def _queue_pending(d: Path, proc, kind: str, request: dict) -> bool:
-    append = kind in ("say", "interrupt") and not request.get("internal_grant_resume")
+    append = kind in ("say", "interrupt", "desktop_resume") and not request.get("internal_grant_resume")
     if not _save_pending(d, kind, request, append=append):
         return False
     # Another waiter for this session will drain the same durable FIFO.
@@ -1157,7 +1172,7 @@ def _desktop_work_active() -> bool:
 
 
 # 给实际会话子进程准备运行意图和工具桥身份，再由 `process_log.py` 启动。
-def _spawn_conversation(d, args, policy, launch_intent):
+def _spawn_conversation(d, args, policy, launch_intent, *, stdin=None):
     from loop import agent_gateway
     from loop.process_log import spawn
 
@@ -1171,7 +1186,7 @@ def _spawn_conversation(d, args, policy, launch_intent):
     env.update(launch_intent or {})
     try:
         with _DESKTOP_EFFICIENCY.starting_run():
-            process = spawn(args, cwd=str(APP), log=d / "run.log", env=env)
+            process = spawn(args, cwd=str(APP), log=d / "run.log", env=env, stdin=stdin)
             PROCS[d.name] = process
     except BaseException:
         agent_gateway.retire(d.name, token=grant.get("HARNESS_AGENT_TOKEN"))
@@ -1185,7 +1200,7 @@ def _spawn_conversation(d, args, policy, launch_intent):
 def _continue(d: Path, text: str, min_reads=None, min_chars=None,
               max_turns=None, images=None, ctx=None, crew: str = "l0", policy=None, execution_config=None, *,
               user_input=True, steering=False, worker_wake=None, scheduled_start=False, wait_for_launch=True, from_pending=False,
-              attachment_ids=None, github_context=None):
+              attachment_ids=None, github_context=None, handoff_id=None):
     from contextlib import nullcontext
     from loop import execution_policy, workbench
     # The FIFO worker holds the same admission gate across claim, spawn and receipt.
@@ -1262,6 +1277,8 @@ def _continue(d: Path, text: str, min_reads=None, min_chars=None,
                     launch_intent["HARNESS_TASK_INPUT_KIND"] = kind
                 if worker_wake is not None:
                     launch_intent['HARNESS_TASK_INPUT_KIND']='resume'
+                if handoff_id:
+                    launch_intent['HARNESS_TASK_INPUT_KIND'] = 'handoff:' + handoff_id
                 answer = original
                 text = projects.prepare_turn(d, text, user_input=user_input and bool(answer)
                                              and kind in {None, 'answer', 'answer_amend'},
@@ -1375,7 +1392,7 @@ def _continue_unlocked(d: Path, text: str, min_reads=None, min_chars=None,
     if _note:
         text = text + _note
 
-    args = core_command("run-task.py", "--resume", str(d), "--say", text) + [
+    args = core_command("run-task.py", "--resume", str(d), "--say-stdin") + [
             "--out", str(d / "out.md"), "--policy", (policy or POLICY),
             # ★ 接着说也要写轨迹：不写的话这一轮的 trace 是空的，
             #   本我又会退回它自己的默认文件（别人的旧轨迹）。
@@ -1393,7 +1410,12 @@ def _continue_unlocked(d: Path, text: str, min_reads=None, min_chars=None,
     #   不传它，run-task 会去问接口拿真实窗口 —— 那条路会让拖动条变成摆设。
     if ctx:
         args += ["--ctx", str(int(ctx))]
-    process, run_id = _spawn_conversation(d, args, policy or POLICY, launch_intent)
+    # Windows 命令行长度包含引号转义。把拼好的本轮输入交给子进程读，
+    # 用临时文件作标准输入，启动线程无需等子进程读完长正文。
+    with tempfile.TemporaryFile() as followup:
+        followup.write(text.encode("utf-8"))
+        followup.seek(0)
+        process, run_id = _spawn_conversation(d, args, policy or POLICY, launch_intent, stdin=followup)
     return 200, {"session": d.name, "pid": process.pid, "continued": True, "runId": run_id}
 
 

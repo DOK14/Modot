@@ -190,12 +190,18 @@ class AtlasApp:
             if name == "atlas_list_worktrees":
                 return self.catalog.list_worktrees(arguments["threadId"])
             if name == "atlas_open_worktree":
-                root = self.catalog.resolve_worktree(arguments["threadId"], arguments["worktreeId"])
+                thread = arguments["threadId"]
+                root = self.catalog.resolve_worktree(thread, arguments["worktreeId"])
                 async_mode = bool(arguments.get("asyncMode", False))
                 options = {"async_mode": True, "preview_first": True} if async_mode else {}
                 if self.host == "antigravity":
-                    return self.sessions.open_bound_checkout(root, arguments["threadId"], **options)
-                return self.sessions.open_checkout(root, saved=True, **options)
+                    opened = self.sessions.open_bound_checkout(root, thread, **options)
+                else:
+                    opened = self.sessions.open_checkout(root, saved=True, **options)
+                self.sessions.bind_worktree_list(
+                    opened["runId"], lambda: self.catalog.list_worktrees(thread)["worktrees"],
+                )
+                return opened
             raise ServiceError("Unknown Atlas tool.")
         except LookupError as error:
             raise ServiceError(str(error)) from error

@@ -1,5 +1,6 @@
 """Unified v0.3 graph sessions with 4D->1D scopes, Agent turn ledger, and symbol-level diffs."""
 
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -18,10 +19,13 @@ from atlas_core.boundaries import BoundaryError, is_excluded, is_link, open_sour
 from atlas_core.engine import Snapshot, _source_text, cache_directory, source_digest
 from atlas_core.graph import build_annotation_plan, build_graph, module_paths_map, submodule_paths_map
 from atlas_core.ts_extractor import TypeScriptExtractionError
-from atlas_core.turns import TurnLedger, baseline_is_current, merge_turn_bundle
+from atlas_core.turns import (
+    TurnLedger, baseline_is_current, merge_turn_bundle, repository_turns, resolve_repository_turn,
+)
 
 from . import ServiceError
 from .antigravity_hook import persist_worktree_binding
+from .catalog import GitWorktrees
 from .git_cli import run_git
 from .master_compare import comparison_diff, comparison_rows, master_snapshot
 
@@ -198,6 +202,8 @@ class GraphState:
     revision: str = field(default_factory=lambda: uuid4().hex)
     sections: dict = field(default_factory=dict)
     comparison: dict | None = None
+    listed_worktrees: Callable[[], list[dict]] | None = None
+    repository_view_id: str | None = None
     annotations_sig: tuple[int, int] | None = None
     annotations_count: int = 0
     lock: RLock = field(default_factory=RLock)
@@ -400,10 +406,13 @@ class AtlasSessions:
         return base_dir
 
     def _lookup(self, run_id, *, root=None, explicit_subpath=None):
-        if explicit_subpath is None:
-            existing = self.states.get(run_id)
-            if existing is not None:
-                return existing
+        existing = self.states.get(run_id)
+        if run_id.startswith("atlas-repo-turn-"):
+            if existing is None:
+                raise ServiceError("已切换历史轮次，请重新选择。")
+            return existing
+        if existing is not None and explicit_subpath is None:
+            return existing
         if not self.worktree_mode:
             if run_id != FIXED_RUN_ID:
                 raise ServiceError("未找到对应的项目图谱。")
@@ -429,6 +438,10 @@ class AtlasSessions:
         if existing is not None and Path(existing.engine.root) == root:
             return existing
         state = self._create_state(root)
+        if self.bindings is not None and not directory.is_relative_to(root):
+            # A workspace above the repository may expose just one checkout.
+            # Only its host picker can tell us which siblings it also allows.
+            state.listed_worktrees = lambda: []
         self.states[target_run_id] = state
         if target_run_id != run_id and explicit_subpath is None:
             self.states[run_id] = state
@@ -479,7 +492,50 @@ class AtlasSessions:
                 continue
         return [row for _, row in sorted(opened, key=lambda entry: (-entry[0], entry[1]["path"]))]
 
-    def _apply_scope_locked(self, run_id, state, scope_id):
+    def bind_worktree_list(self, run_id, listed_worktrees):
+        # Async open can already be scanning under state.lock. The callback
+        # is first needed when the picker subsequently requests its timeline.
+        self.states[run_id].listed_worktrees = listed_worktrees
+
+    def _repository_sources(self, state):
+        if not self.worktree_mode or not state.has_git:
+            return
+        root = state.engine.root
+        rows = (state.listed_worktrees() if state.listed_worktrees is not None
+                else GitWorktrees(self.git).list(root, include_dates=False))
+        if not any(Path(row["path"]) == root for row in rows):
+            return
+        for row in rows:
+            path = Path(row["path"])
+            if path == root:
+                continue
+            # GitWorktrees.id is the same canonical path hash used by cache_directory.
+            # Don't create a cache just because Git listed an unused checkout.
+            cache = state.engine.cache_root
+            if not (cache / row["id"] / "turns" / "ledger.json").is_file():
+                continue
+            yield row["id"], TurnLedger(path, cache), row.get("branch") or ""
+
+    def _repository_turn(self, run_id, state, scope_id):
+        target = resolve_repository_turn(state.turns, self._repository_sources(state), scope_id)
+        if target is None:
+            raise ServiceError("所选工作树或历史轮次已不可用，请重新选择。")
+        _, ledger, turn_id = target
+        # Use the host's existing read-only comparison route. Neither checkout's
+        # live GraphState, active scope, nor worktree binding is replaced.
+        # read_graph has no revision argument. A late request for the previous
+        # selection must never resolve to the newly selected checkout.
+        view_id = "atlas-repo-turn-" + sha256(f"{run_id}\0{scope_id}".encode("utf-8")).hexdigest()
+        view = self._create_state(ledger.root)
+        view.comparison = {"kind": "repositoryTurn", "originalRunId": run_id, "scopeId": scope_id}
+        self._apply_scope_locked(view_id, view, scope_id, turn_id=turn_id)
+        if state.repository_view_id and state.repository_view_id != view_id:
+            self.states.pop(state.repository_view_id, None)
+        state.repository_view_id = view_id
+        self.states[view_id] = view
+        return view_id, view
+
+    def _apply_scope_locked(self, run_id, state, scope_id, *, turn_id=None):
         """Resolve (active_base, active_head, turn_bundle) for any scope and rebuild state.graph."""
         if scope_id == "working":
             base, head, bundle, git_rev = state.base, state.head, None, state.git_head
@@ -517,9 +573,8 @@ class AtlasSessions:
                 raise ServiceError("当前项目未启用 Git，无法与本地 master 比较。")
             master_oid, before = master_snapshot(self.git, state.engine)
             base, head, bundle, git_rev = before, state.head, None, master_oid
-        elif scope_id.startswith("turn:"):
-            tid = scope_id[5:]
-            turn = state.turns.get_turn(tid)
+        elif turn_id is not None or scope_id.startswith("turn:"):
+            turn = state.turns.get_turn(turn_id or scope_id[5:])
             if turn is None:
                 raise ServiceError("找不到对应的历史轮次记录。")
             base = state.turns.reconstruct_snapshot(state.engine, turn["baseRevision"], turn["baseFiles"])
@@ -866,11 +921,15 @@ class AtlasSessions:
         if state.head is None:
             self._refresh(run_id, state, incremental=self.worktree_mode)
         with self._scan_lock, state.lock:
-            self._apply_scope_locked(run_id, state, scope_id)
+            if scope_id.startswith("repo:"):
+                run_id, state = self._repository_turn(run_id, state, scope_id)
+            else:
+                self._apply_scope_locked(run_id, state, scope_id)
             return {
                 "runId": run_id,
                 "revision": state.revision,
                 "activeScope": state.active_scope,
+                "projectName": state.engine.root.name,
                 "impact": state.graph["overview"]["impact"],
             }
 
@@ -1133,6 +1192,7 @@ class AtlasSessions:
                 graph=comp_graph,
                 git_changes=comparison_rows(before, after),
                 comparison={"baseRef": "master", "baseRevision": master, "originalRunId": run_id},
+                listed_worktrees=state.listed_worktrees,
             )
             self.states[comparison_id] = comp_state
             return {
@@ -1161,36 +1221,54 @@ class AtlasSessions:
     def _read_source(self, state, symbol_id):
         target_head = state.active_head or state.head
         node = next((item for item in target_head.nodes if item["id"] == symbol_id), None)
+        removed = node is None
+        if removed:
+            # Use the same before-image as the symbol diff, including its line numbers.
+            base = state.active_base or state.base
+            node = next((item for item in base.nodes if item["id"] == symbol_id), None)
         if node is None:
             raise ServiceError("当前图谱中找不到这个符号。")
         path = node["path"]
-        fingerprint = target_head.files.get(path)
-        if fingerprint is None or is_excluded(path):
+        if is_excluded(path):
             raise ServiceError("当前版本无法读取该源码。")
-        text = None
-        if state.active_scope.startswith(("turn:", "topic:", "range:")):
-            text = state.turns.read_blob_text(fingerprint, path)
-        if text is None:
-            try:
-                with open_source(state.engine.root, path) as handle:
-                    data = handle.read(state.engine.limits.max_file_bytes + 1)
-            except (OSError, ValueError) as error:
-                raise ServiceError("当前文件已不可读，请刷新后重试。") from error
-            if len(data) > state.engine.limits.max_file_bytes or source_digest(data) != fingerprint:
-                raise ServiceError("工作区文件自本次扫描后已修改，请刷新图谱。")
-            text = _source_text(data, Path(path).suffix.casefold())
+        if removed:
+            text = self._snapshot_file_text(state, base, path, git_rev=state.active_base_git_rev)
+            if text is None:
+                raise ServiceError("无法读取删除前的源码。")
+        else:
+            text = self._head_source_text(state, target_head, path)
         if text is None:
             raise ServiceError("当前文件不是可读取的文本源码。")
         suffix = Path(path).suffix.casefold()
         line_breaks = r"\r\n?|\n" if suffix == ".py" else r"\r\n?|[\n\u2028\u2029]"
         lines = re.split(line_breaks, text)
         start, end = node["startLine"], node["endLine"]
-        return {"path": path, "startLine": start, "endLine": end, "text": "\n".join(lines[start - 1:end])}
+        result = {"path": path, "startLine": start, "endLine": end, "text": "\n".join(lines[start - 1:end])}
+        if removed:
+            result["historical"] = True
+        return result
+
+    def _head_source_text(self, state, head, path):
+        fingerprint = head.files.get(path)
+        if fingerprint is None:
+            raise ServiceError("当前版本无法读取该源码。")
+        if state.active_scope.startswith(("turn:", "topic:", "range:", "repo:")):
+            text = state.turns.read_blob_text(fingerprint, path)
+            if text is not None:
+                return text
+        try:
+            with open_source(state.engine.root, path) as handle:
+                data = handle.read(state.engine.limits.max_file_bytes + 1)
+        except (OSError, ValueError) as error:
+            raise ServiceError("当前文件已不可读，请刷新后重试。") from error
+        if len(data) > state.engine.limits.max_file_bytes or source_digest(data) != fingerprint:
+            raise ServiceError("工作区文件自本次扫描后已修改，请刷新图谱。")
+        return _source_text(data, Path(path).suffix.casefold())
 
     def _read_diff(self, state, path):
         if is_excluded(path):
             raise ServiceError("无法读取被排除文件的差异。")
-        if state.comparison is not None:
+        if state.comparison is not None and state.active_scope == "master":
             return comparison_diff(
                 self.git, state.engine.root, state.comparison["baseRevision"],
                 state.base, state.head, path, state.engine.limits.max_file_bytes,
@@ -1373,6 +1451,28 @@ class AtlasSessions:
 
         return {"results": results, "totalMatched": total}
 
+    def _timeline(self, state):
+        # A repository-turn view is a read-only detour from the original checkout.
+        # Its timeline must still offer the original working copy and topic batches.
+        owner = (self.states[state.comparison["originalRunId"]]
+                 if state.active_scope.startswith("repo:") else state)
+        with owner.lock:
+            working_changed = sum(
+                1 for p in (owner.base.files.keys() | owner.head.files.keys())
+                if owner.base.files.get(p) != owner.head.files.get(p)
+            ) if owner.base and owner.head else 0
+            timeline = owner.turns.timeline_summary(
+                current_revision=owner.head.revision if owner.head else None,
+                working_changed_count=working_changed,
+                has_git=owner.has_git,
+                can_compare_master=owner.has_git and owner.comparison is None,
+                active_scope=state.active_scope,
+            )
+            timeline["repositoryTurns"] = repository_turns(
+                owner.turns, self._repository_sources(owner), timeline=timeline,
+            )
+            return timeline
+
     def read_page(self, run_id, revision, section, offset, *, symbol_id=None, path=None):
         state = self.states.get(run_id)
         if state is None or state.graph is None:
@@ -1386,6 +1486,9 @@ class AtlasSessions:
                 raise ServiceError("文件差异或单文件符号分页需要指定文件路径。")
 
             key = (section, symbol_id or path)
+            if section == "timeline" and offset == 0:
+                # Another worktree can record a turn without changing this revision.
+                state.sections.pop(key, None)
             if section in ("source", "diff", "symbolDiff"):
                 if offset == 0:
                     state.sections.pop(key, None)
@@ -1406,17 +1509,7 @@ class AtlasSessions:
                 elif section == "fileSymbols":
                     data = self._file_symbols_slice(state.graph, state.sections, state.revision, path)
                 elif section == "timeline":
-                    working_changed = sum(
-                        1 for p in (state.base.files.keys() | state.head.files.keys())
-                        if state.base.files.get(p) != state.head.files.get(p)
-                    ) if state.base and state.head else 0
-                    data = state.turns.timeline_summary(
-                        current_revision=state.head.revision if state.head else None,
-                        working_changed_count=working_changed,
-                        has_git=state.has_git,
-                        can_compare_master=state.has_git and state.comparison is None,
-                        active_scope=state.active_scope,
-                    )
+                    data = self._timeline(state)
                 else:
                     data = state.git_changes
                 state.sections[key] = _section_json(data)

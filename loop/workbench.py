@@ -1864,7 +1864,7 @@ def writer_lock_path(path, canonical=False):
 # target_root 可由已持有目录身份的调用方指定。exclude_thread / exclude_job
 # 用于放过当前续跑或落盘的写者；其他后台进程仍要独立核对退出状态。
 def guard_workspace_writer(
-    path, sv, exclude_thread=None, exclude_job=None, target_root=None
+    path, sv, exclude_thread=None, exclude_job=None, target_root=None, *, resuming_shell_actions=()
 ):
     """One automatic writer across V2, legacy sessions, L4 and recovered leases."""
     roots = {}
@@ -1892,7 +1892,8 @@ def guard_workspace_writer(
                 except OSError:
                     raise Problem("writer_busy", "调试目标进程树尚未确认退出", 409)
         if (
-            process.get("kind") in {"preview", "debug"}
+            (process.get("kind") in {"preview", "debug"}
+             or process.get("operationId") in resuming_shell_actions)
             and process.get("conversationId") == exclude_thread
             and process.get("state") == "running"
             and process.get("ownerPid")
@@ -2021,8 +2022,14 @@ def guard_continuation(directory, policy, sv):
 
         ensure_send(thread["id"], continuation=True)
 
+        # 续接消息不必等自己已转入后台的命令退出。实际写入仍走完整的写者互斥检查。
+        from . import project_processes
+        shell_actions = {
+            job.source["actionId"] for job in project_processes.owned_jobs()
+            if job.session == thread["id"] and job.yielded
+        }
         for path in selected_write_paths(thread["id"]):
-            guard_workspace_writer(path, sv, exclude_thread=thread["id"])
+            guard_workspace_writer(path, sv, exclude_thread=thread["id"], resuming_shell_actions=shell_actions)
         return effective_policy(thread["id"])
     if thread["kind"] != "implementation":
         return "readonly"
@@ -3586,7 +3593,7 @@ def route(method, path, q, b, sv, _conversation=False, *, scheduled_start=False)
     if action == "desktop":
         from . import desktop_tools
 
-        return desktop_tools.route(method, parts[1:], q, b)
+        return desktop_tools.route(method, parts[1:], q, b, server=sv)
     if action == "projects":
         from . import projects
 

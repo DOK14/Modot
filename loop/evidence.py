@@ -16,6 +16,7 @@ from .evidence_redaction import redact, redact_tool_arguments
 
 MAX_OUTPUT = 8 * 1024 * 1024
 MAX_LINE = 2 * 1024 * 1024
+DEFAULT_PAGE_BYTES = 4000
 PROJECTION_VERSION = 7
 ACTION_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 TERMINAL = {
@@ -565,7 +566,28 @@ def detail(ident, aid, sv, *, verify_owner=False):
         return value
 
 
-def tool_read(root, action_id, run_id, after=0, evidence_revision=None, view='raw'):
+def _fit_raw_page(result, owner, after):
+    """Price the actual model message, including JSON escaping and its evidence reference."""
+    from .history_compaction import _cold_token_bound
+    from .evidence_ranges import fit_prefix
+
+    text = result["text"]
+    envelope = dict(result, text="", _harnessEvidence=dict(actionId=owner.get("actionId"), runId=owner["runId"]))
+    message = dict(role="tool", tool_call_id=owner.get("toolCallId", ""),
+                   content=json.dumps(envelope, ensure_ascii=False))
+    room = owner["evidenceInputTokens"] - _cold_token_bound([message], [])
+    # 当前页尾的游标位数和 hasMore 字段长度在缩短后不会增加。
+    if room <= 0:
+        # 连消息外壳也放不下时，交原有小页给上下文压缩，不能返回原地不动的游标。
+        prefix = text.encode("utf-8")[:DEFAULT_PAGE_BYTES].decode("utf-8", "ignore")
+    else:
+        prefix = fit_prefix(text, room)
+    cursor = after + len(prefix.encode("utf-8"))
+    result.update(text=prefix, next=cursor, hasMore=cursor < result["bytes"])
+
+
+def tool_read(root, action_id=None, run_id=None, after=0, evidence_revision=None, view=None,
+              *, items=None, line=None, line_count=None, contains=None):
     """Retrieve an observed result in the caller's own current resource scope.
 
     Deliberately has no conversation/path/command selector and never invokes the
@@ -573,12 +595,22 @@ def tool_read(root, action_id, run_id, after=0, evidence_revision=None, view='ra
     """
     from .tools import current_call
     from .code_service import RuntimeView
+    from . import evidence_ranges as ranges
 
     owner = current_call() or {}
-    if view not in ('raw','formatted','input') or type(after) is not int or after < 0:
+    if view is None:
+        view = 'bookends' if items is not None else 'raw'
+    if view not in ('raw','formatted','input', *ranges.VIEWS) or type(after) is not int or after < 0:
         raise W.Problem('invalid_view','请选择有效的历史视图和分页位置')
     if not owner.get("sessionId") or not owner.get("runId"):
         raise W.Problem("identity_required", "历史证据读取需要实际执行身份", 403)
+    if items is not None:
+        if action_id is not None or after or evidence_revision is not None:
+            raise W.Problem('invalid_arguments', '批量节选的动作和版本放在 items 内，续页请单独读取对应动作')
+        def read(aid, rid, revision):
+            return tool_read(root, aid, rid, evidence_revision=revision, view=view,
+                             line=line, line_count=line_count, contains=contains)
+        return ranges.batch(items, run_id, view, owner, read)
     thread = projects.conversation(owner["sessionId"])
     if (thread.get("readonlyEvidence") or
             Path(W.workspace(thread["workspaceId"])["path"]).resolve() != Path(root).resolve()):
@@ -591,7 +623,7 @@ def tool_read(root, action_id, run_id, after=0, evidence_revision=None, view='ra
         check_history_scope(thread["id"], root, value)
         raise W.Problem("wrong_run", "轮次不匹配。该动作的原轮次为 " + str(value.get("runId")), 409)
     if (after and not evidence_revision) or (evidence_revision and evidence_revision != value["evidenceRevision"]):
-        raise W.Problem("evidence_changed", "继续读取需使用同一证据版本", 409)
+        raise W.Problem("evidence_changed", "续页需要上页返回的 evidenceRevision。若要从头取当前记录，只传原 action_id、run_id 和 view，不传 after 和 evidence_revision。", 409)
     if view=='formatted':
         from .tool_spill import read_page
         page=read_page(directory(thread['id'],sv), value, after,
@@ -599,16 +631,34 @@ def tool_read(root, action_id, run_id, after=0, evidence_revision=None, view='ra
         return dict(ok=True,historicalEvidence=True,source=dict(conversationId=thread['id'],
             actionId=action_id,runId=run_id,role=value.get('role'),state=value.get('state')),**page)
     check_history_scope(thread["id"], root, value)
+    selected = view in ranges.VIEWS
+    adaptive = (view == "raw" or selected) and type(owner.get("evidenceInputTokens")) is int
     if view == 'input':
         data = json.dumps(redact_tool_arguments(value["input"]), ensure_ascii=False).encode('utf-8')
         page = _output_page(data, after, value, complete=True)
     else:
-        page = output(thread["id"], action_id, after, sv)
+        from .tool_spill import PAGE_BYTES
+        # Keep raw pages eligible for direct inline delivery and last-resort excerpts.
+        size = PAGE_BYTES if adaptive else DEFAULT_PAGE_BYTES
+        page = output(thread["id"], action_id, 0 if selected else after, sv,
+                      page_size=MAX_OUTPUT if selected else size)
     if page["evidenceRevision"] != value["evidenceRevision"]:
         raise W.Problem("evidence_changed", "读取期间历史证据已变化", 409)
-    return dict(ok=True, historicalEvidence=True, source=dict(
+    if selected:
+        if not page['complete'] or page['hasMore']:
+            raise W.Problem('evidence_missing', '没有完整保留的回执可供节选，不能用摘要代替原文', 410)
+        excerpt = ranges.select(value, page['text'], view=view, line=line, line_count=line_count, contains=contains)
+        selected_bytes = excerpt.pop('text').encode('utf-8')
+        page = _output_page(selected_bytes, after, value, complete=not excerpt['excerpt'], page_size=size,
+                            format=ranges.FORMAT, view=view, sourceHasMore=excerpt.pop('hasMore'), **excerpt)
+    result = dict(ok=True, historicalEvidence=True, source=dict(
         conversationId=thread["id"], actionId=action_id, runId=run_id,
         role=value.get("role"), state=value.get("state")), **page)
+    if adaptive and (selected or page["complete"]) and page["text"]:
+        _fit_raw_page(result, owner, after)
+    if selected and (after or result['hasMore']):
+        result.update(excerpt=True, complete=False)
+    return result
 
 
 def check_history_scope(ident, root, value, allowed=None, *, scopes=None, archive_dir=None):
@@ -627,8 +677,6 @@ def check_history_scope(ident, root, value, allowed=None, *, scopes=None, archiv
     safe_metadata = {"inspect_subtasks", "inspect_delivery", "record_delivery_evidence",
                      "publish_artifact", "read_artifact",
                      "record_delegation_progress"}
-    if not ids and value.get("tool") not in safe_metadata:
-        raise W.Problem("scope_unknown", "历史动作缺少可核实的资料身份", 403)
     if allowed is None:
         allowed = projects.history_read_resources(ident)
     from .code_service import RuntimeView
@@ -640,6 +688,20 @@ def check_history_scope(ident, root, value, allowed=None, *, scopes=None, archiv
             archive_dir = directory(ident, RuntimeView())
         scopes[key] = projects.retained_run_reads(archive_dir, *key)
     previous = scopes[key]
+    if not ids and value.get('tool') == 'inspect_code':
+        impact = value.get('impact') or {}
+        rid = impact.get('resourceId')
+        if not rid and impact.get('revision'):
+            # A search page can contain many reads. Load the old session only
+            # once, and only for actions missing the resolved directory.
+            from .code_read_receipts import historical_sources
+            if 'codePages' not in scopes:
+                scopes['codePages'] = historical_sources(archive_dir or directory(ident, RuntimeView()), ident)
+            rid = scopes['codePages'].get((value['runId'], value['id'], impact.get('path'), impact['revision']))
+        if rid and previous is not None:
+            ids = [rid]
+    if not ids and value.get("tool") not in safe_metadata:
+        raise W.Problem("scope_unknown", "历史动作缺少可核实的资料身份", 403)
     current = projects.read_bindings(allowed.values())
     if not ids:
         if previous is None:
@@ -707,7 +769,7 @@ def check_output_access(ident, value):
             raise W.Problem("resource_denied", review.get("reason") or "这次调用的资料已不在读取范围内", 403)
 
 
-def output(ident, aid, after, sv, *, readable=False, live=False):
+def output(ident, aid, after, sv, *, readable=False, live=False, page_size=DEFAULT_PAGE_BYTES):
     if type(after) is not int or after < 0:
         raise W.Problem("invalid_cursor", "证据输出游标无效")
     value = detail(ident, aid, sv)
@@ -808,10 +870,10 @@ def output(ident, aid, after, sv, *, readable=False, live=False):
         metadata["requiredComponent"] = required_component
     if shell is not None:
         metadata["terminal"] = shell
-    return _output_page(data, after, value, complete=not notice, hash=meta["hash"], **metadata)
+    return _output_page(data, after, value, complete=not notice, hash=meta["hash"], page_size=page_size, **metadata)
 
 
-def _output_page(data, after, value, *, complete, page_size=4000, **metadata):
+def _output_page(data, after, value, *, complete, page_size=DEFAULT_PAGE_BYTES, **metadata):
     if after > len(data):
         raise W.Problem("invalid_cursor", "证据输出游标超出范围")
     # 输出游标是 UTF-8 字节偏移，页尾保留未完成码点；调用方必须沿 next 续读同一证据版本。

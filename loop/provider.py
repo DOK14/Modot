@@ -379,6 +379,8 @@ class Reply:
         # ★ 为什么要记：`finish_reason == "length"` = 预算被用完，输出可能是残的。
         #   不显形的话，"写了一半"会被当成"写完了"。
         self.finish_reason = finish_reason
+        # 只供显式支持断点续写的调用方使用，不把丢失的结束信号伪装成 length 或 stop。
+        self.stream_interrupted = False
         self.input_image_urls = None
         self.input_image_actions = None
         self.video_deliveries = ()
@@ -459,7 +461,8 @@ class StreamAcc:
       这里拼错的表现是"参数少一截"，而调用照常发出，报错在很远的地方。
     """
 
-    def __init__(self):
+    def __init__(self, *, accept_partial=False):
+        self.accept_partial = accept_partial
         self.reset()
 
     def reset(self):
@@ -476,6 +479,9 @@ class StreamAcc:
 
     def empty(self) -> bool:
         return not (self._text or self._reason or self._calls)
+
+    def can_resume_text(self) -> bool:
+        return bool(self.accept_partial and self._text and not self._calls)
 
     @staticmethod
     def _complete_json_object(raw: str) -> bool:
@@ -603,7 +609,7 @@ class StreamAcc:
         for pos, s in enumerate(ordered):
             raw = s["args"].strip()
             args = {}
-            bad = ""
+            bad = "" if raw else "未收到工具参数"
             if raw:
                 try:
                     args = json.loads(raw)
@@ -661,13 +667,16 @@ def stream_reply(lines, on_delta=None, acc=None, *, strict=False, observation=No
     if strict:
         if reply.only_tool_markup and not reply.wants_tool:
             raise ProviderError('模型只返回了文字形式的工具标记，本次未执行工具。', kind='tool_text', can_fallback=False)
-        if reply.finish_reason == 'length' and (reply.tool_calls or not reply.text):
+        if reply.finish_reason in ('length', 'max_tokens') and (reply.tool_calls or not reply.text):
             raise ProviderError('模型输出预算不足，未执行残缺调用', kind='budget', can_fallback=False)
         if not (reply.text.strip() or reply.tool_calls):
             raise ProviderError('上游未返回有效模型响应', kind='empty_response')
         if not (acc.done or reply.finish_reason):
-            raise ProviderError('模型响应在完成之前断开', kind='incomplete_stream')
-        if any(call.get('_bad_args') or not call.get('name') for call in reply.tool_calls):
+            if not acc.can_resume_text():
+                raise ProviderError('模型响应在完成之前断开', kind='incomplete_stream')
+            reply.stream_interrupted = True
+        if any(call.get('_bad_args') or not call.get('name') or not isinstance(call.get('args'), dict)
+               for call in reply.tool_calls):
             raise ProviderError('模型工具参数不完整，未执行工具', kind='incomplete_stream')
     return reply
 
@@ -735,6 +744,7 @@ class OpenAICompatProvider(Provider):
       这个文件 600 权限，且 `.gitignore` 里也挡了一道。
     """
     name = "openai-compat"
+    supports_stream_resume = True
     # ★ 声明能力，别让调用方 hasattr 猜。真调用的服务端不一定支持
     #   stream_options，但「支持流式」这件事本身是 OpenAI 兼容端点的通例。
     supports_stream = True
@@ -812,6 +822,9 @@ class OpenAICompatProvider(Provider):
         self.reasoning_effort = (os.environ.get(pre + "REASONING")
                                  or reasoning_profile.get("reasoningEffort", cred.get(pre + "REASONING", "")))
         self.model_capabilities = reasoning_profile.get("capabilities") or {}
+        self.adaptive_efforts = (tuple(self.model_capabilities.get("reasoningEfforts", ()))
+                                 if self.reasoning_effort == "adaptive" and reasoning_profile.get("adaptiveReasoning")
+                                 else ())
         # Keep the Modot output budget independent of input context, while honoring
         # endpoint-declared output ceilings so requests don't exceed model limits.
         from .models import output_limit
@@ -976,11 +989,13 @@ class OpenAICompatProvider(Provider):
             output = min(output, gemini_video.OUTPUT_LIMIT)
         if output > 0:
             body[service.get("completion_limit_field", "max_tokens")] = output
-        if self.reasoning_effort:
+        from .adaptive_reasoning import request_effort
+        effort = request_effort(self, owner)
+        if effort:
             if deepseek_thinking:
-                body["thinking"] = {"type": "disabled" if self.reasoning_effort == "none" else "enabled"}
-            if not deepseek_thinking or self.reasoning_effort != "none":
-                body["reasoning_effort"] = self.reasoning_effort
+                body["thinking"] = {"type": "disabled" if effort == "none" else "enabled"}
+            if not deepseek_thinking or effort != "none":
+                body["reasoning_effort"] = effort
         if tools:
             body["tools"] = [{"type": "function", "function": t} for t in tools]
         if stream:
@@ -1270,7 +1285,9 @@ class OpenAICompatProvider(Provider):
                      finish_reason=_fr)
         result.recovered_transport = recovery.success()
         from .image_evidence import request_image_actions, request_image_urls
+        from .subtasks import request_deliveries
         result.input_image_actions = request_image_actions(body)
+        result.input_subtask_deliveries = request_deliveries(body)
         result.input_image_urls = request_image_urls(body["messages"])
         result.video_deliveries = deliveries
         observation.finish(reply=result)
@@ -1310,16 +1327,35 @@ class OpenAICompatProvider(Provider):
 
         threading.Thread(target=work, daemon=True).start()
         idle_limit = getattr(self, "stream_idle_timeout", 0) or 0
+        acc = getattr(req, "_stream_acc", None)
+        tail_deadline = None
         last_activity = time.monotonic()
         seen_line = False
         try:
             while True:
                 if should_stop is not None and should_stop():
                     raise Interrupted("收到停止请求，放弃这次模型调用")
+                # finish_reason 已结束生成。用量可能在后一个网络包里，
+                # 收到它或 DONE 就收尾。等待期间照常响应取消，心跳不延长尾段。
+                wait = 0.1
+                if acc is not None and acc._finish:
+                    if tail_deadline is None:
+                        tail_deadline = time.monotonic() + min(2.0, idle_limit or 2.0)
+                    wait = min(wait, tail_deadline - time.monotonic())
+                    if wait <= 0:
+                        return
+                    if acc._usage:
+                        wait = 0  # 已有用量，只读已经排队的尾帧。
                 try:
-                    kind, val = q.get(timeout=0.1)
+                    kind, val = q.get(timeout=wait)
                 except queue.Empty:
+                    if tail_deadline is not None:
+                        if acc._usage:
+                            return
+                        continue
                     if seen_line and idle_limit > 0 and (time.monotonic() - last_activity) >= idle_limit:
+                        if acc is not None and acc.can_resume_text():
+                            return
                         raise ProviderError(
                             f"模型流式输出连续 {int(idle_limit)} 秒无新数据，已主动断开重连",
                             kind="incomplete_stream",
@@ -1327,6 +1363,9 @@ class OpenAICompatProvider(Provider):
                         )
                     continue
                 if kind == "err":
+                    if (isinstance(val, (OSError, IncompleteRead)) and acc is not None
+                            and (tail_deadline is not None or acc.can_resume_text())):
+                        return
                     raise val
                 if kind == "done":
                     return
@@ -1339,7 +1378,8 @@ class OpenAICompatProvider(Provider):
                 close_response(response[0])
 
     def chat_stream(self, messages: list[Msg], tools: list[dict],
-                    should_stop=None, on_delta=None, *, max_tokens=None, request_timeout=None) -> Reply:
+                    should_stop=None, on_delta=None, *, max_tokens=None, request_timeout=None,
+                    accept_partial=False) -> Reply:
         """Recover this response within the optional wall-clock limit, including retries."""
         from .context_manager import prepare
         from .provider_recovery import Recovery
@@ -1351,27 +1391,34 @@ class OpenAICompatProvider(Provider):
         recovery = Recovery(self, should_stop, request_timeout=request_timeout)
         while True:
             recovery.check()
-            acc = StreamAcc()
+            acc = StreamAcc(accept_partial=accept_partial)
             native = False
             observation = lines = None
             dispatch = ExitStack()
             try:
                 req, deliveries, native = dispatch.enter_context(self._dispatch(body, source, recovery.check))
                 observation = begin(req, self, recovery, 'sse')
+                req._stream_acc = acc
                 lines = self._iter_lines(req, recovery.check)
                 if native:
                     from .gemini_video import normalize_stream
                 result = stream_reply(normalize_stream(lines, model=self.model) if native else lines, on_delta, acc,
                                       strict=True, observation=observation)
                 recovery.check()
-                result.recovered_transport = recovery.success()
+                if not result.stream_interrupted:
+                    result.recovered_transport = recovery.success()
                 from .context_manager import record_usage
                 record_usage(self,body,result.usage)
                 from .image_evidence import request_image_actions, request_image_urls
+                from .subtasks import request_deliveries
                 result.input_image_actions = request_image_actions(body)
+                result.input_subtask_deliveries = request_deliveries(body)
                 result.input_image_urls = request_image_urls(body["messages"])
                 result.video_deliveries = deliveries
-                observation.finish(reply=result)
+                if result.stream_interrupted:
+                    observation.finish(error=ProviderError('模型响应在完成之前断开', kind='incomplete_stream'))
+                else:
+                    observation.finish(reply=result)
                 return result
             except Interrupted:
                 if observation is not None:
@@ -1427,6 +1474,7 @@ class FallbackProvider(Provider):
 
     name = "fallback"
     supports_stream = True
+    supports_stream_resume = True
 
     def __init__(self, chain: list, on_switch=None, quiet: bool = False):
         if not chain:
@@ -1487,7 +1535,7 @@ class FallbackProvider(Provider):
             #   换过去只会把它掩盖成另一个看起来像模型错的错误。
         raise last if last is not None else RuntimeError("没有可用的模型")
 
-    def chat_stream(self, messages, tools, should_stop=None, on_delta=None):
+    def chat_stream(self, messages, tools, should_stop=None, on_delta=None, *, accept_partial=False):
         last = None
         for i, p in enumerate(self.chain):
             got = False
@@ -1497,7 +1545,8 @@ class FallbackProvider(Provider):
                     got = got or kind in {'text', 'reasoning', 'tool'}
                     if on_delta:
                         on_delta(kind, value)
-                return p.chat_stream(messages, tools, should_stop=should_stop, on_delta=delta)
+                options = dict(accept_partial=True) if accept_partial and getattr(p, 'supports_stream_resume', False) else {}
+                return p.chat_stream(messages, tools, should_stop=should_stop, on_delta=delta, **options)
             except Interrupted:
                 raise
             except ProviderError as e:

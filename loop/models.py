@@ -344,7 +344,9 @@ def refresh_capabilities(pid, expected_revision=None):
         saved = save(data)
         if not saved.get("ok"):
             return saved
-        return {**saved, **({"capabilities": caps} if caps else {}), "capabilitiesEmpty": not bool(caps)}
+    from .limits import remember_limits
+    remember_limits(route, result["selectedLimits"])
+    return {**saved, **({"capabilities": caps} if caps else {}), "capabilitiesEmpty": not bool(caps)}
 
 
 def set_reasoning(pid, effort):
@@ -354,9 +356,8 @@ def set_reasoning(pid, effort):
         return dict(ok=False, error="当前模型连接不存在，请刷新后重选")
     if not model_capabilities.family(route.get("base_url", "")) or not route.get("capabilityDiscovery", True):
         return dict(ok=False, error="当前连接没有可用的思考档探测")
-    selected = model_capabilities.selection(record)
-    if not isinstance(effort, str) or (effort and effort not in
-                                      selected.get("capabilities", {}).get("reasoningEfforts", ())):
+    selected = model_capabilities.selection(dict(record, base_url=route["base_url"], reasoningEffort=effort))
+    if "reasoningEffort" not in selected:
         return dict(ok=False, code="reasoning_unsupported", error="这份连接未报告所选思考档，请刷新能力后重选")
     record["reasoningEffort"] = effort
     return save(data)
@@ -675,7 +676,7 @@ def resolve(role: str = "main") -> dict:
     else:
         stored = d.get("runtimeCapabilities", {})
         if stored.get("binding") == identity:
-            out.update(model_capabilities.selection(stored))
+            out.update(model_capabilities.selection(dict(stored, base_url=out["base_url"])))
     kind = model_capabilities.family(out["base_url"])
     key_source = srcs.get("api_key")
     key_base = (prof.get("base_url") if key_source == "models" and prof
@@ -949,11 +950,16 @@ def probe(
                 error.close()
             except (urllib.error.URLError, TimeoutError, ValueError, OSError):
                 pass
+    selection = {}
+    if selected_model:
+        from .limits import catalogue_limits
+        selection = dict(selectedModelFound=bool(selected), selectedCapabilities=selected_caps,
+                         selectedLimits=catalogue_limits(selected, selected_caps))
     return {
         "ok": True,
         "models": names,
         **({"capabilitiesByModel": entries} if entries else {}),
-        **({"selectedModelFound": bool(selected), "selectedCapabilities": selected_caps} if selected_model else {}),
+        **selection,
         "source": src,
         "count": len(names),
         "base_url": safe_reason(public_url(base)),

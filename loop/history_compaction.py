@@ -132,6 +132,9 @@ def _unmeasured_bytes(messages, tools):
     return cost + sum(len(_json(tool).encode('utf8')) + 16 for tool in tools)
 
 
+COLD_INPUT_OVERHEAD = 32
+
+
 def _cold_token_bound(messages, tools):
     """Conservative cold token upper bound that does not charge 3 tokens per CJK character.
 
@@ -284,14 +287,14 @@ def measured(provider, body, capacity=0):
             estimate = base + sum(current['nodes'][count:]) + sum(text_tokens(_json(t))+4 for t in tools)
             source = 'provider_usage_plus_dsh_growth'
     if capacity:
-        bound = base + _cold_token_bound(tail,tools) + 32
+        bound = base + _cold_token_bound(tail,tools) + COLD_INPUT_OVERHEAD
         if bound >= capacity and not base and tail and tail[0].get('role')=='system':
             overhead = dialogue_meter.get('overhead')
             if (isinstance(overhead,dict) and type(overhead.get('tokens')) is int and overhead['tokens']>0
                     and overhead.get('system')==identity[1][0] and isinstance(overhead.get('tools'),list)
                     and overhead.get('header')==_input_header(body,include_tools=False)):
                 new_schemas = _unseen(tools,overhead['tools'])
-                bound = min(bound,overhead['tokens'] + _cold_token_bound(tail[1:],new_schemas) + 32)
+                bound = min(bound,overhead['tokens'] + _cold_token_bound(tail[1:],new_schemas) + COLD_INPUT_OVERHEAD)
         if bound >= capacity and not base:
             archive = _saved_input_anchor(provider) or _checkpoint_anchor(provider)
             if archive:
@@ -300,7 +303,7 @@ def measured(provider, body, capacity=0):
                     # The entire old prompt is charged, including removed rows.
                     # Only identical rows/tools receive credit, once per occurrence.
                     remaining = _cold_token_bound(_unseen(tail,messages),_unseen(tools,schemas))
-                    bound = min(bound,actual+remaining+32)
+                    bound = min(bound,actual+remaining+COLD_INPUT_OVERHEAD)
         if bound >= capacity:
             return dict(tokens=max(bound,estimate),source='unmeasured_input_bound',exact=False)
     return dict(tokens=estimate,source=source,exact=False)
@@ -308,11 +311,10 @@ def measured(provider, body, capacity=0):
 
 def policy(session, provider, body, capacity):
     """131072 is INPUT cap, never W including the output reservation."""
-    from .context_manager import fingerprint, ContextBlocked
+    from .context_manager import model_window, ContextBlocked
     if not capacity:
         return dict(format=FORMAT, inputCap=0, threshold=0, retainTokens=0)
-    key = fingerprint(dict(endpoint=provider.base_url, model=provider.model))
-    window = getattr(session, 'context_model_limits', {}).get(key, 0)
+    window = model_window(session, provider) or 0
     output = body.get('max_completion_tokens', body.get('max_tokens', 0)) or 0
     threshold = math.floor(capacity * .8)
     message_budget = capacity
@@ -363,8 +365,11 @@ def range_end(messages, costs, retain_tokens):
     return None
 
 
+PRUNE_HEAD = 4096
+
+
 def prune_text(text):
-    return text if len(text) <= 8192 else text[:4096] + PRUNE_MARKER + text[-1024:]
+    return text if len(text) <= 8192 else text[:PRUNE_HEAD] + PRUNE_MARKER + text[-1024:]
 
 
 def frame(text, archive=None):

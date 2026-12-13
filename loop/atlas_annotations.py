@@ -14,7 +14,7 @@ from .working_context import atlas_basis
 from atlas_core.annotations import AnnotationStore, StructuralIndex, symbol_fingerprints_map
 from atlas_core.boundaries import BoundaryError
 from atlas_core.graph import build_annotation_plan, build_graph, module_paths_map, submodule_paths_map
-from atlas_core.shared_projects import shared_cache_root
+from atlas_core.shared_projects import SharedProjects, shared_cache_root
 from atlas_core.ts_extractor import TypeScriptExtractionError
 from atlas_core.turns import TurnLedger, baseline_is_current
 
@@ -128,11 +128,22 @@ def annotation_plan(session, root, resource_id, *, include_tests=True, symbol_sc
     return {"ok": True, "revision": after.revision, **plan}
 
 
-def turn_ledger(auth):
+def turn_owner(conversation_id, resource_id, checkout):
+    """Index key only. The caller still needs the corresponding live Atlas authority."""
+    scope = json.dumps([conversation_id, resource_id, str(checkout)], ensure_ascii=False)
+    return W.digest(scope.encode("utf-8"))
+
+
+def turn_ledger(auth, *, existing_only=False):
     checkout = Path(auth["path"])
-    scope = json.dumps([auth["conversationId"], auth["resourceId"], str(checkout)], ensure_ascii=False)
-    owner = W.digest(scope.encode("utf-8"))
+    owner = turn_owner(auth["conversationId"], auth["resourceId"], checkout)
     cache = index.atlas_graph_path(checkout).parent / "atlas-turns" / owner
+    # TurnLedger creates its cache directory. Listing other authorized sessions
+    # must not initialize a ledger just because they share the current repository.
+    if existing_only:
+        target = cache / SharedProjects.project_id(checkout) / "turns" / "ledger.json"
+        if not io_path(target, tree=True).is_file():
+            return None
     return TurnLedger(checkout, cache, path_for_io=lambda path: io_path(path, tree=True))
 
 

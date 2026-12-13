@@ -25,7 +25,7 @@ function githubPage(value) {
   return {repository,number:Number(number),section:section||'conversation',checkId,url:safeUrl};
 }
 const signInPage=value=>/^\/(login|logout|session|sessions|settings|account|accounts|signup|two-factor|orgs\/[^/]+\/sso)(?:\/|$)/i.test(githubUrl(value)?.pathname||'');
-module.exports=function browserController({getWindow,record,publishGitHub=()=>{}}){
+module.exports=function browserController({getWindow,record,publishGitHub=()=>{},onAgentTabOpened=()=>{}}){
   const tabs=new Map();
   let clearingGitHub=false;
   let host=null,visible=null;
@@ -86,10 +86,11 @@ module.exports=function browserController({getWindow,record,publishGitHub=()=>{}
       return ['http:','https:'].includes(u.protocol)||resource&&['ws:','wss:'].includes(u.protocol);
     }catch{return false;}
   }
-  function load(tab,url){
+  function load(tab,url,actor='human'){
     const wc=tab.view.webContents;
     tab.failedUrl=undefined;
     tab.notice='';
+    tab.pendingNavActor=actor||'human';
     return wc.loadURL(url).catch(error=>{
       if(wc.isDestroyed()||error.code==='ERR_ABORTED'||error.errno===-3)return;
       tab.failedUrl=url;
@@ -193,7 +194,9 @@ module.exports=function browserController({getWindow,record,publishGitHub=()=>{}
         value.failedUrl=undefined;
         value.httpStatus=status;value.navigating=false;publish(value);
         value.location=github?JSON.stringify([githubPage(url),signInPage(url)]):undefined;
-        log(value,{operation:'navigate',id:value.id,url});
+        const navActor=value.pendingNavActor||'human';
+        value.pendingNavActor=null;
+        log(value,{operation:'navigate',id:value.id,url,actor:navActor});
       });
       wc.on('did-navigate-in-page',(_event,url,main)=>{
         if(!github||!main)return;
@@ -213,8 +216,8 @@ module.exports=function browserController({getWindow,record,publishGitHub=()=>{}
       if(lookupPreview){value.timer=setInterval(async()=>{try{const app=await lookupPreview(true);if(tabs.has(value.id)&&app.state!=='ready'){value.blocked=true;value.notice='本地预览已失效，页面已停止';view.setVisible(false);wc.stop();}}catch{if(tabs.has(value.id)){value.blocked=true;value.notice='预览授权已变化，页面已停止';view.setVisible(false);wc.stop();}}},2000);value.timer.unref();}
       // Navigation errors are visible state, not an exception which discards
       // the page's address and user's draft.
-      void load(value,target);
-      log(value,{operation:'open',id:value.id,url:target,previewId:preview?.id});
+      if(!body.deferLoad)void load(value,target,body.actor||'human');
+      log(value,{operation:'open',id:value.id,url:target,previewId:preview?.id,actor:body.actor||'human'});
       return snapshot(value);
     }
     if(body.operation==='close')return close(body.id);
@@ -335,14 +338,153 @@ module.exports=function browserController({getWindow,record,publishGitHub=()=>{}
     }
     return {key:k,code:k,keyCode:0};
   }
-  async function cdpDispatchInputSteps(dbg,steps){
+  // ─────────────────── 内置页 Modot 独立模拟焦点（Shadow DOM，不吃点击/不抢焦点/不进截屏） ───────────────────
+  async function setTabFocusOverlay(tab,spec={}){
+    if(!tab||tab.view.webContents.isDestroyed())return {ok:false,errorCode:'window_closed'};
+    const wc=tab.view.webContents;
+    if(spec.clear){
+      await wc.executeJavaScript(`(()=>{const r=document.getElementById('__modot_sim_focus_root');if(r)r.remove();if(window.__modotFocusCleanup){try{window.__modotFocusCleanup();}catch{}window.__modotFocusCleanup=null;}return true;})()`).catch(()=>{});
+      return {ok:true,cleared:true,overlayVisibility:'cleared'};
+    }
+    const payload={
+      stage:String(spec.stage||'observing')==='executed'?'acted':String(spec.stage||'observing'),
+      label:String(spec.label||''),
+      locale:String(spec.locale||process.env.MODOT_UI_LOCALE||'zh-CN'),
+      elementId:spec.elementId?String(spec.elementId):'',
+      bounds:Array.isArray(spec.bounds)&&spec.bounds.length===4?spec.bounds:(Array.isArray(spec.elementBounds)&&spec.elementBounds.length===4?spec.elementBounds:null),
+      pointerXY:Array.isArray(spec.pointerXY)&&spec.pointerXY.length===2?spec.pointerXY:null,
+      pulse:!!spec.pulse,
+    };
+    const res=await wc.executeJavaScript(`((p)=>{
+      if(window.__modotFocusCleanup){try{window.__modotFocusCleanup();}catch{}window.__modotFocusCleanup=null;}
+      let host=document.getElementById('__modot_sim_focus_root');
+      if(!host){
+        host=document.createElement('div');
+        host.id='__modot_sim_focus_root';
+        host.style.cssText='position:fixed;inset:0;pointer-events:none !important;z-index:2147483647;user-select:none;overflow:hidden;';
+        document.documentElement.appendChild(host);
+      }
+      host.dataset.stage=p.stage;
+      const shadow=host.shadowRoot||host.attachShadow({mode:'open'});
+      const isEn=String(p.locale||'').toLowerCase().startsWith('en');
+      const accent=p.stage==='verified'?'#14A37F':'#FF7A1A';
+      const stageText=isEn
+        ?(p.stage==='preparing'?'Preparing':p.stage==='acted'?'Executed':p.stage==='verified'?'Verified':'Inspecting')
+        :(p.stage==='preparing'?'准备操作':p.stage==='acted'?'已执行':p.stage==='verified'?'已确认结果':'正在查看');
+      const badgeText=p.label?(stageText+' · '+p.label):stageText;
+      shadow.innerHTML=\`
+        <style>
+          :host{all:initial;pointer-events:none !important;}
+          .wrap{position:fixed;inset:0;pointer-events:none;}
+          .frame{position:fixed;inset:2px;border:2px solid \${accent};border-radius:6px;opacity:0.78;box-sizing:border-box;}
+          .frame-pill{position:fixed;top:10px;right:12px;display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;background:rgba(28,26,34,0.92);color:#fff;font:600 12px/1.3 "Microsoft YaHei UI",system-ui,sans-serif;border:1px solid \${accent};box-shadow:0 4px 12px rgba(0,0,0,0.28);white-space:nowrap;max-width:66vw;overflow:hidden;text-overflow:ellipsis;}
+          .dot{width:8px;height:8px;border-radius:999px;background:\${accent};flex:none;}
+          .box{position:fixed;border:2px solid \${accent};border-radius:6px;background:rgba(255,122,26,0.09);box-sizing:border-box;transition:all 120ms cubic-bezier(0.2,0,0,1);}
+          .cursor{position:fixed;left:0;top:0;transform:translate(-2px,-2px);transition:left 140ms cubic-bezier(0.2,0,0,1),top 140ms cubic-bezier(0.2,0,0,1);display:flex;align-items:flex-start;gap:4px;}
+          .cursor svg{width:22px;height:22px;filter:drop-shadow(0 2px 4px rgba(0,0,0,0.45));flex:none;}
+          .tag{margin-top:14px;padding:3px 8px;border-radius:999px;background:rgba(28,26,34,0.94);color:#fff;font:600 11px/1.25 "Microsoft YaHei UI",system-ui,sans-serif;border:1px solid \${accent};white-space:nowrap;max-width:240px;overflow:hidden;text-overflow:ellipsis;}
+          .pulse{position:fixed;width:28px;height:28px;margin:-14px 0 0 -14px;border-radius:999px;border:2px solid \${accent};animation:mp 460ms ease-out forwards;}
+          @keyframes mp{0%{transform:scale(0.35);opacity:0.95;}100%{transform:scale(1.65);opacity:0;}}
+        </style>
+        <div class="wrap"></div>
+      \`;
+      const wrap=shadow.querySelector('.wrap');
+      const resolveRect=()=>{
+        if(p.elementId){
+          const el=document.querySelector('[data-modot-el="'+CSS.escape(p.elementId)+'"]');
+          if(el){
+            const r=el.getBoundingClientRect();
+            if(r.width>0||r.height>0)return [Math.round(r.left),Math.round(r.top),Math.round(r.width),Math.round(r.height)];
+          }
+        }
+        return p.bounds;
+      };
+      const render=()=>{
+        wrap.innerHTML='';
+        const rect=resolveRect();
+        let px=p.pointerXY?Number(p.pointerXY[0]):null;
+        let py=p.pointerXY?Number(p.pointerXY[1]):null;
+        if(rect&&(px===null||py===null)){
+          px=Math.round(rect[0]+rect[2]/2);
+          py=Math.round(rect[1]+rect[3]/2);
+        }
+        if(!rect&&px===null){
+          const fr=document.createElement('div');fr.className='frame';
+          const pill=document.createElement('div');pill.className='frame-pill';
+          pill.innerHTML='<span class="dot"></span><span></span>';
+          pill.querySelector('span:last-child').textContent='Modot · '+badgeText;
+          wrap.appendChild(fr);wrap.appendChild(pill);
+          return {mode:'window',rect:null,pointer:null};
+        }
+        if(rect){
+          const box=document.createElement('div');box.className='box';
+          box.style.left=rect[0]+'px';box.style.top=rect[1]+'px';
+          box.style.width=Math.max(4,rect[2])+'px';box.style.height=Math.max(4,rect[3])+'px';
+          wrap.appendChild(box);
+        }
+        if(px!==null&&py!==null){
+          const cur=document.createElement('div');cur.className='cursor';
+          cur.style.left=px+'px';cur.style.top=py+'px';
+          cur.innerHTML='<svg viewBox="0 0 24 24" fill="none"><path d="M4 3L19 11.2L12.4 13.1L9.6 19.6L4 3Z" fill="#1C1A22" stroke="#FFFFFF" stroke-width="1.8" stroke-linejoin="round"/><circle cx="17.5" cy="17.5" r="4.5" fill="'+accent+'" stroke="#1C1A22" stroke-width="1.4"/><circle cx="17.5" cy="17.5" r="1.7" fill="#FFFFFF"/></svg><span class="tag"></span>';
+          cur.querySelector('.tag').textContent='Modot · '+badgeText;
+          wrap.appendChild(cur);
+          if(p.pulse){
+            const ring=document.createElement('div');ring.className='pulse';
+            ring.style.left=px+'px';ring.style.top=py+'px';
+            wrap.appendChild(ring);
+          }
+        }
+        return {mode:'target',rect,pointer:px!==null?[px,py]:null};
+      };
+      const out=render();
+      const onMove=()=>{try{render();}catch{}};
+      window.addEventListener('scroll',onMove,{passive:true,capture:true});
+      window.addEventListener('resize',onMove,{passive:true});
+      window.__modotFocusCleanup=()=>{
+        window.removeEventListener('scroll',onMove,true);
+        window.removeEventListener('resize',onMove);
+      };
+      return {ok:true,mode:out.mode,elementBounds:out.rect,pointerXY:out.pointer,viewport:{width:window.innerWidth,height:window.innerHeight,w:window.innerWidth,h:window.innerHeight}};
+    })(${JSON.stringify(payload)})`).catch(e=>({ok:false,error:e?.message||String(e)}));
+    return {...res,stage:payload.stage,overlayVisibility:tab.active&&!tab.blocked?'visible':'background_tab'};
+  }
+  async function cdpFocus(id,spec={}){
+    if(spec.clear&&!id){
+      for(const t of tabs.values())await setTabFocusOverlay(t,{clear:true});
+      return {ok:true,cleared:true};
+    }
+    const tab=tabs.get(id);
+    if(!tab||tab.view.webContents.isDestroyed())return {ok:false,errorCode:'window_closed'};
+    if(spec.reveal){
+      const wc=tab.view.webContents;
+      try{
+        onAgentTabOpened({
+          conversationId:spec.conversationId||tab.ownerConversationId||null,
+          tabId:tab.id,
+          url:tab.failedUrl||wc.getURL()||'',
+          title:wc.getTitle()||wc.getURL()||'',
+          loadFailed:!!tab.failedUrl,
+        });
+      }catch{}
+    }
+    if(!spec.clear){
+      for(const other of tabs.values()){
+        if(other.id!==id)await setTabFocusOverlay(other,{clear:true});
+      }
+    }
+    return setTabFocusOverlay(tab,spec);
+  }
+  async function cdpDispatchInputSteps(dbg,steps,tab=null,locale=''){
     let completed=0;
+    const isEn=String(locale||process.env.MODOT_UI_LOCALE||'').toLowerCase().startsWith('en');
     for(const step of (Array.isArray(steps)?steps:[])){
       const kind=String(step?.action||step?.type||'').toLowerCase();
       if(kind==='move'){
+        if(tab)await setTabFocusOverlay(tab,{stage:'preparing',pointerXY:[Number(step.x||0),Number(step.y||0)],label:isEn?'Moving pointer':'移动指针',locale});
         await dbg.sendCommand('Input.dispatchMouseEvent',{type:'mouseMoved',x:Number(step.x||0),y:Number(step.y||0)});
       }else if(kind==='click'||kind==='click_at'||kind==='double_click'||kind==='right_click'){
         const x=Number(step.x||0),y=Number(step.y||0);
+        if(tab)await setTabFocusOverlay(tab,{stage:'preparing',pointerXY:[x,y],label:isEn?'Clicking target':'点击坐标',locale});
         const button=kind==='right_click'?'right':'left';
         const clicks=kind==='double_click'?2:1;
         await dbg.sendCommand('Input.dispatchMouseEvent',{type:'mouseMoved',x,y});
@@ -350,20 +492,24 @@ module.exports=function browserController({getWindow,record,publishGitHub=()=>{}
           await dbg.sendCommand('Input.dispatchMouseEvent',{type:'mousePressed',x,y,button,clickCount:c});
           await dbg.sendCommand('Input.dispatchMouseEvent',{type:'mouseReleased',x,y,button,clickCount:c});
         }
+        if(tab)await setTabFocusOverlay(tab,{stage:'acted',pointerXY:[x,y],label:isEn?'Clicked':'已点击',pulse:true,locale});
       }else if(kind==='drag'){
         const x1=Number(step.from_x??step.from?.[0]??0),y1=Number(step.from_y??step.from?.[1]??0);
         const x2=Number(step.to_x??step.to?.[0]??0),y2=Number(step.to_y??step.to?.[1]??0);
         const segs=Math.max(4,Math.min(20,Number(step.steps||8)));
+        if(tab)await setTabFocusOverlay(tab,{stage:'preparing',pointerXY:[x1,y1],label:isEn?'Preparing drag':'准备拖拽',locale});
         await dbg.sendCommand('Input.dispatchMouseEvent',{type:'mouseMoved',x:x1,y:y1});
         await dbg.sendCommand('Input.dispatchMouseEvent',{type:'mousePressed',x:x1,y:y1,button:'left',clickCount:1});
         for(let i=1;i<=segs;i++){
           const ix=x1+(x2-x1)*i/segs,iy=y1+(y2-y1)*i/segs;
           await dbg.sendCommand('Input.dispatchMouseEvent',{type:'mouseMoved',x:ix,y:iy,button:'left',buttons:1});
+          if(tab&&(i===Math.floor(segs/2)||i===segs))await setTabFocusOverlay(tab,{stage:i===segs?'acted':'preparing',pointerXY:[Math.round(ix),Math.round(iy)],label:i===segs?(isEn?'Drag finished':'拖拽完成'):(isEn?'Dragging':'拖拽中'),pulse:i===segs,locale});
         }
         await dbg.sendCommand('Input.dispatchMouseEvent',{type:'mouseReleased',x:x2,y:y2,button:'left',clickCount:1});
       }else if(kind==='scroll_at'){
         const x=Number(step.x||0),y=Number(step.y||0);
         const deltaY=-Number(step.delta??-120);
+        if(tab)await setTabFocusOverlay(tab,{stage:'acted',pointerXY:[x,y],label:isEn?'Scrolled page':'滚动页面',pulse:true,locale});
         await dbg.sendCommand('Input.dispatchMouseEvent',{type:'mouseWheel',x,y,deltaX:0,deltaY});
       }else if(kind==='type_text'){
         await dbg.sendCommand('Input.insertText',{text:String(step.text||'')});
@@ -405,11 +551,54 @@ module.exports=function browserController({getWindow,record,publishGitHub=()=>{}
       const title=wc.getTitle()||url;
       if(q&&!title.toLowerCase().includes(q)&&!url.toLowerCase().includes(q))continue;
       out.push({id:tab.id,title,url,active:tab.active,blocked:tab.blocked,loading:wc.isLoading(),
+        loadFailed:!!tab.failedUrl,ownerConversationId:tab.ownerConversationId||null,
         previewId:tab.preview?.id||null,isGithub:!!tab.github});
     }
     return {ok:true,tabs:out};
   }
-  async function cdpObserve(id,{capture='none',crop_bounds=null,element_id=null,max_nodes=160}={}){
+  async function cdpOpen({url,conversationId=null}={}){
+    const target=String(url||'').trim();
+    if(!allowed(target,null,false,false)){
+      return {ok:false,errorCode:'invalid_url',error:'请输入有效的 HTTP 或 HTTPS 网页地址（不含内嵌凭据）',
+        isolatedInput:true,inputOccupied:false,focusStolenByApp:false};
+    }
+    let created;
+    try{
+      created=await command({operation:'open',url:target,deferLoad:true,actor:'agent'});
+    }catch(err){
+      return {ok:false,errorCode:'open_failed',error:err?.message||String(err),
+        isolatedInput:true,inputOccupied:false,focusStolenByApp:false};
+    }
+    const tab=tabs.get(created.id);
+    if(!tab||tab.view.webContents.isDestroyed()){
+      return {ok:false,errorCode:'window_closed',error:'新建内置浏览器标签页未能保持打开',
+        isolatedInput:true,inputOccupied:false,focusStolenByApp:false};
+    }
+    tab.ownerConversationId=conversationId?String(conversationId):null;
+    const wc=tab.view.webContents;
+    await load(tab,target,'agent');
+    if(tab.failedUrl){
+      // 加载失败时不抢占或覆盖当前面板里的原标签页，保留该失败标签句柄供诊断或显式关闭
+      return {ok:false,errorCode:'navigation_failed',status:'load_failed',
+        targetId:'tab:'+tab.id,tabId:tab.id,loadFailed:true,failedUrl:tab.failedUrl,
+        url:tab.failedUrl,title:wc.getTitle()||tab.failedUrl,httpStatus:tab.httpStatus||0,
+        error:tab.notice||'网页加载失败',isolatedInput:true,inputOccupied:false,focusStolenByApp:false};
+    }
+    try{
+      onAgentTabOpened({
+        conversationId:tab.ownerConversationId,
+        tabId:tab.id,
+        url:wc.getURL()||target,
+        title:wc.getTitle()||wc.getURL()||target,
+        loadFailed:false,
+      });
+    }catch{}
+    return {ok:true,status:'opened',targetId:'tab:'+tab.id,tabId:tab.id,
+      url:wc.getURL()||target,title:wc.getTitle()||wc.getURL()||target,
+      httpStatus:tab.httpStatus||200,loadFailed:false,
+      isolatedInput:true,inputOccupied:false,focusStolenByApp:false};
+  }
+  async function cdpObserve(id,{capture='none',crop_bounds=null,element_id=null,max_nodes=160,text_offset=0,max_text_chars=6000}={}){
     const tab=tabs.get(id);
     if(!tab||tab.view.webContents.isDestroyed())return {ok:false,errorCode:'window_closed',error:'目标内置浏览器标签页已关闭'};
     const wc=tab.view.webContents;
@@ -424,16 +613,20 @@ module.exports=function browserController({getWindow,record,publishGitHub=()=>{}
       axCount=(ax.nodes||[]).length;
     }catch{}
     const limit=Math.max(10,Math.min(Number(max_nodes)||160,400));
-    const domResult=await wc.executeJavaScript(`((limit)=>{
+    const textOff=Math.max(0,Math.floor(Number(text_offset)||0));
+    const textLim=Math.max(200,Math.min(Math.floor(Number(max_text_chars)||6000),20000));
+    const domResult=await wc.executeJavaScript(`((limit,textOff,textLim)=>{
       const els=[...document.querySelectorAll('button,a[href],input,textarea,select,canvas,[role],[contenteditable="true"],h1,h2,h3')];
       const out=[];
       for(let i=0;i<els.length&&out.length<limit;i++){
         const el=els[i];
+        if(el.closest&&el.closest('#__modot_sim_focus_root'))continue;
         const r=el.getBoundingClientRect();
         if(r.width<=0&&r.height<=0)continue;
         const tag=el.tagName.toLowerCase();
+        const isPassword=tag==='input'&&String(el.type||'').toLowerCase()==='password';
         const role=el.getAttribute('role')||(tag==='a'?'Hyperlink':tag==='button'?'Button':tag==='canvas'?'Canvas':(tag==='input'||tag==='textarea')?'Edit':tag==='select'?'ComboBox':tag);
-        const name=(el.getAttribute('aria-label')||el.innerText||el.value||el.getAttribute('placeholder')||el.id||'').trim().slice(0,160);
+        const name=(el.getAttribute('aria-label')||el.innerText||(isPassword?'':el.value)||el.getAttribute('placeholder')||el.id||'').trim().slice(0,160);
         const pats=[];
         if(tag==='button'||tag==='a'||role==='button'||el.onclick)pats.push('Invoke');
         if(tag==='input'||tag==='textarea'||el.isContentEditable)pats.push('Value');
@@ -442,12 +635,28 @@ module.exports=function browserController({getWindow,record,publishGitHub=()=>{}
         const modotId='modot_el_'+out.length;
         el.setAttribute('data-modot-el',modotId);
         out.push({elementId:modotId,role,name,aid:el.id||'',enabled:!el.disabled,
+          ...(isPassword?{isPassword:true}:{}),
           offscreen:(r.bottom<0||r.right<0||r.top>window.innerHeight||r.left>window.innerWidth),
           patterns:pats,bounds:[Math.round(r.left),Math.round(r.top),Math.round(r.width),Math.round(r.height)],
-          ...(typeof el.value==='string'&&el.type!=='password'?{value:el.value.slice(0,200)}:{})});
+          ...(typeof el.value==='string'&&!isPassword?{value:el.value.slice(0,200)}:{})});
       }
-      return {title:document.title,url:location.href,viewport:[window.innerWidth,window.innerHeight],controls:out};
-    })(${limit})`);
+      const rawText=String(document.body?.innerText||'').replace(/\\r\\n/g,'\\n').replace(/\\n{3,}/g,'\\n\\n').trim();
+      const slice=rawText.slice(textOff,textOff+textLim);
+      const hasMore=(textOff+slice.length)<rawText.length;
+      return {
+        title:document.title,
+        url:location.href,
+        viewport:[window.innerWidth,window.innerHeight],
+        scroll:[Math.round(window.scrollX||0),Math.round(window.scrollY||0)],
+        controls:out,
+        pageText:slice,
+        pageTextOffset:textOff,
+        pageTextLength:rawText.length,
+        pageTextHasMore:hasMore,
+        ...(hasMore?{pageTextNextOffset:textOff+slice.length}:{}),
+        pageTextComplete:!hasMore,
+      };
+    })(${limit},${textOff},${textLim})`);
     cdpSnapSeq++;
     const snapVer='bv_'+String(cdpSnapSeq).padStart(4,'0');
     tab.cdpSnapshots=tab.cdpSnapshots||new Map();
@@ -455,6 +664,8 @@ module.exports=function browserController({getWindow,record,publishGitHub=()=>{}
     if(tab.cdpSnapshots.size>12){const first=tab.cdpSnapshots.keys().next().value;tab.cdpSnapshots.delete(first);}
     let image=null,captureError=null;
     if(capture==='window'||capture==='region'){
+      // 截屏前临时隐藏页内模拟焦点层，避免把 Modot 指针或边框反复截进模型画面
+      await wc.executeJavaScript(`(()=>{const r=document.getElementById('__modot_sim_focus_root');if(r){r.dataset.prevDisplay=r.style.display;r.style.display='none';}})()`).catch(()=>{});
       try{
         let clip=null;
         if(capture==='region'){
@@ -487,10 +698,21 @@ module.exports=function browserController({getWindow,record,publishGitHub=()=>{}
             source:{kind:'desktop-capture',targetId:'tab:'+id,captureMode:capture,crop:clip?[clip.x,clip.y,clip.width,clip.height]:null}};
         }
       }catch(e){captureError=e.message||String(e);}
+      finally{
+        await wc.executeJavaScript(`(()=>{const r=document.getElementById('__modot_sim_focus_root');if(r){r.style.display=r.dataset.prevDisplay||'';delete r.dataset.prevDisplay;}})()`).catch(()=>{});
+      }
     }
     return {ok:true,targetId:'tab:'+id,snapshotVersion:snapVer,title:domResult.title,url:domResult.url,
-      viewport:{w:domResult.viewport[0],h:domResult.viewport[1]},axNodeCount:axCount,
+      canObserve:true,canDomControl:true,isolatedInput:true,
+      loadFailed:!!tab.failedUrl,...(tab.notice?{notice:tab.notice}:{}),
+      viewport:{width:domResult.viewport[0],height:domResult.viewport[1],w:domResult.viewport[0],h:domResult.viewport[1]},
+      scroll:{x:domResult.scroll[0],y:domResult.scroll[1]},
+      axNodeCount:axCount,
       elapsedMs:Date.now()-t0,controlCount:domResult.controls.length,controls:domResult.controls,
+      ...(domResult.pageTextLength?{pageText:domResult.pageText,pageTextOffset:domResult.pageTextOffset,
+        pageTextLength:domResult.pageTextLength,pageTextHasMore:domResult.pageTextHasMore,
+        ...(domResult.pageTextHasMore?{pageTextNextOffset:domResult.pageTextNextOffset}:{}),
+        pageTextComplete:domResult.pageTextComplete,pageTextSource:'visible_dom_text'}:{}),
       ...(image?{image}:{}),...(captureError?{captureError}:{})};
   }
   async function cdpAct(id,spec={}){
@@ -499,29 +721,61 @@ module.exports=function browserController({getWindow,record,publishGitHub=()=>{}
     const wc=tab.view.webContents;
     if(tab.blocked)return {ok:false,errorCode:'tab_blocked',error:'目标标签页已停止或不可用'};
     if(tab.github&&signInPage(wc.getURL()))return {ok:false,errorCode:'signin_protected',error:'GitHub 登录与账号页受保护，不执行自动操作'};
+    // 切换操作目标前先清理其他标签页上的旧模拟焦点
+    for(const other of tabs.values()){
+      if(other.id!==id)await setTabFocusOverlay(other,{clear:true});
+    }
     const dbg=ensureDebugger(wc);
+    const locale=String(spec.locale||process.env.MODOT_UI_LOCALE||'');
     if(Array.isArray(spec.input_steps)&&spec.input_steps.length){
-      const completed=await cdpDispatchInputSteps(dbg,spec.input_steps);
+      const completed=await cdpDispatchInputSteps(dbg,spec.input_steps,tab,locale);
+      const lastStep=spec.input_steps[spec.input_steps.length-1]||{};
+      const lastXY=Array.isArray(lastStep.to)?lastStep.to:(lastStep.x!=null&&lastStep.y!=null?[Number(lastStep.x),Number(lastStep.y)]:null);
       return {ok:true,status:'completed_by_cdp_input',completedStepIndex:completed,totalSteps:spec.input_steps.length,
+        ...(lastXY?{pointerXY:lastXY}:{}),overlayVisibility:tab.active&&!tab.blocked?'visible':'background_tab',
         inputOccupied:false,focusStolenByApp:false};
     }
     const action=String(spec.action||'').toLowerCase();
     if(['move','click','click_at','double_click','right_click','drag','scroll_at','type_text','keypress','wait_ms'].includes(action)){
-      const completed=await cdpDispatchInputSteps(dbg,[spec]);
+      const completed=await cdpDispatchInputSteps(dbg,[spec],tab,locale);
+      const lastXY=Array.isArray(spec.to)?spec.to:(spec.x!=null&&spec.y!=null?[Number(spec.x),Number(spec.y)]:null);
       return {ok:true,status:'completed_by_cdp_input',completedStepIndex:completed,totalSteps:1,
+        ...(lastXY?{pointerXY:lastXY}:{}),overlayVisibility:tab.active&&!tab.blocked?'visible':'background_tab',
         inputOccupied:false,focusStolenByApp:false};
     }
     if(action==='navigate'){
-      if(!allowed(spec.value,tab.preview,false,tab.github))return {ok:false,errorCode:'navigation_denied',error:'目标地址超出当前标签页允许范围'};
-      await load(tab,spec.value);
-      return {ok:true,status:'navigated',url:wc.getURL(),inputOccupied:false,focusStolenByApp:false};
+      if(!allowed(spec.value,tab.preview,false,tab.github))return {ok:false,errorCode:'navigation_denied',error:'目标地址超出当前标签页允许范围',inputOccupied:false,focusStolenByApp:false};
+      await load(tab,spec.value,'agent');
+      if(tab.failedUrl){
+        return {ok:false,errorCode:'navigation_failed',status:'load_failed',loadFailed:true,
+          failedUrl:tab.failedUrl,url:tab.failedUrl,httpStatus:tab.httpStatus||0,
+          error:tab.notice||'网页加载失败',inputOccupied:false,focusStolenByApp:false};
+      }
+      return {ok:true,status:'navigated',url:wc.getURL(),title:wc.getTitle()||wc.getURL(),
+        httpStatus:tab.httpStatus||200,loadFailed:false,inputOccupied:false,focusStolenByApp:false};
     }
     const elId=String(spec.element_id||'');
     const value=spec.value??'';
+    const focusLabel=String(spec.highlight_label||spec.label||action||'操作控件');
+    // 语义控件操作前先读取控件矩形并渲染「准备操作」轮廓框与 Modot 指针
+    const preProbe=elId?await wc.executeJavaScript(`((elId)=>{
+      const el=document.querySelector('[data-modot-el="'+CSS.escape(elId)+'"]');
+      if(!el)return null;
+      const r=el.getBoundingClientRect();
+      return {bounds:[Math.round(r.left),Math.round(r.top),Math.round(r.width),Math.round(r.height)],
+        center:[Math.round(r.left+r.width/2),Math.round(r.top+r.height/2)]};
+    })(${JSON.stringify(elId)})`).catch(()=>null):null;
+    if(preProbe){
+      await setTabFocusOverlay(tab,{stage:'preparing',label:focusLabel,elementId:elId,bounds:preProbe.bounds,pointerXY:preProbe.center,locale});
+    }
     const outcome=await wc.executeJavaScript(`((elId,action,value)=>{
       const el=elId?document.querySelector('[data-modot-el="'+CSS.escape(elId)+'"]'):null;
       if(!el)return {ok:false,errorCode:'element_not_found',error:'未在当前页面找到目标元素，请先重新观测'};
-      if(action==='invoke'||action==='toggle'){el.click();return {ok:true,status:'control_acted',action};}
+      const r=el.getBoundingClientRect();
+      const elementBounds=[Math.round(r.left),Math.round(r.top),Math.round(r.width),Math.round(r.height)];
+      const pointerXY=[Math.round(r.left+r.width/2),Math.round(r.top+r.height/2)];
+      const viewport={width:window.innerWidth,height:window.innerHeight,w:window.innerWidth,h:window.innerHeight};
+      if(action==='invoke'||action==='toggle'){el.click();return {ok:true,status:'control_acted',action,elementBounds,pointerXY,viewport};}
       if(action==='set_value'){
         el.focus();
         const proto=el.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;
@@ -529,21 +783,38 @@ module.exports=function browserController({getWindow,record,publishGitHub=()=>{}
         if(setter)setter.call(el,String(value));else el.value=String(value);
         el.dispatchEvent(new Event('input',{bubbles:true}));
         el.dispatchEvent(new Event('change',{bubbles:true}));
-        return {ok:true,status:'control_acted',action,verifiedValue:String(el.value||''),valueMatched:String(el.value||'')===String(value)};
+        const isPassword=el.tagName==='INPUT'&&String(el.type||'').toLowerCase()==='password';
+        return {ok:true,status:'control_acted',action,elementBounds,pointerXY,viewport,
+          ...(isPassword?{valueMatched:String(el.value||'')===String(value)}:{verifiedValue:String(el.value||''),valueMatched:String(el.value||'')===String(value)})};
       }
       if(action==='select'){
         if(el.tagName==='SELECT'){el.value=String(value);el.dispatchEvent(new Event('change',{bubbles:true}));}
         else el.click();
-        return {ok:true,status:'control_acted',action};
+        return {ok:true,status:'control_acted',action,elementBounds,pointerXY,viewport};
       }
       if(action==='scroll'){
         const dir=String(value||'down').toLowerCase();
         el.scrollBy(dir==='right'?300:dir==='left'?-300:0,dir==='up'?-300:300);
-        return {ok:true,status:'control_acted',action};
+        return {ok:true,status:'control_acted',action,elementBounds,pointerXY,viewport};
       }
       return {ok:false,errorCode:'unsupported_action',error:'不支持的页面动作：'+action};
     })(${JSON.stringify(elId)},${JSON.stringify(action)},${JSON.stringify(value)})`);
+    if(outcome&&outcome.ok){
+      const doneStage=outcome.valueMatched===true?'verified':'acted';
+      const ov=await setTabFocusOverlay(tab,{
+        stage:doneStage,
+        label:focusLabel,
+        elementId:elId,
+        bounds:outcome.elementBounds||preProbe?.bounds||null,
+        pointerXY:outcome.pointerXY||preProbe?.center||null,
+        pulse:true,
+        locale,
+      });
+      return {...outcome,title:wc.getTitle()||wc.getURL()||'',url:wc.getURL()||'',
+        focusStage:doneStage,overlayVisibility:ov?.overlayVisibility||(tab.active&&!tab.blocked?'visible':'background_tab'),
+        inputOccupied:false,focusStolenByApp:false};
+    }
     return {...outcome,inputOccupied:false,focusStolenByApp:false};
   }
-  return {command,close,cdpList,cdpObserve,cdpAct};
+  return {command,close,cdpList,cdpOpen,cdpObserve,cdpAct,cdpFocus};
 };

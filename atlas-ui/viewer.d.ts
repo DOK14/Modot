@@ -169,6 +169,9 @@ export interface AtlasRisk {
 }
 
 export interface AtlasTurnMeta {
+  createdAt?: string | null;
+  firstAt?: string | null;
+  latestAt?: string | null;
   scopeId?: string;
   title: string;
   topicTitle?: string;
@@ -187,7 +190,22 @@ export interface AtlasAnnotationCoverage {
   unannotatedRelations: string[];
 }
 
+export interface AtlasChangeMap {
+  available: boolean;
+  nodes: Array<Pick<AtlasSymbolNode, "id" | "path" | "name" | "kind" | "startLine" | "endLine" | "change"> & {
+    qualifiedName: string; moduleId: string; submoduleId?: string | null;
+  }>;
+  edges: Array<{
+    source: string; target: string; sourcePath: string; targetPath: string;
+    kind: string; line: number; count: number; change: "added" | "removed";
+  }>;
+  removedFiles: Array<{ path: string; moduleId: string; submoduleId?: string | null; change: "removed" }>;
+  risks: AtlasRisk[];
+}
+
 export interface AtlasOverview {
+  changeMap?: AtlasChangeMap;
+  architectureRisks?: AtlasRisk[];
   mode: "4d" | "3d" | "2d";
   summary: string;
   impact: AtlasImpact;
@@ -274,6 +292,7 @@ export interface AtlasTimelineTurn {
 }
 
 export interface AtlasTimelineBatch {
+  firstAt?: string;
   id: string;
   title: string;
   turnCount: number;
@@ -303,6 +322,9 @@ export interface AtlasTimeline {
   baseline?: AtlasTimelineBaseline | null;
   hasSinceBaseline?: boolean;
   batches: AtlasTimelineBatch[];
+  repositoryTurns?: Array<Pick<AtlasTimelineTurn, "id" | "title" | "createdAt" | "kind" | "changedCount" | "seq"> & {
+    scopeId: string; current: boolean; checkout: string; label: string;
+  }>;
   retainedScopes?: Array<{ id: string; label: string; runId?: string }>;
 }
 
@@ -377,7 +399,7 @@ export interface AtlasUpdateNotice {
 }
 
 export interface AtlasViewerController {
-  setGraph(payload: AtlasGraphPayload | null, notice?: string): void;
+  setGraph(payload: AtlasGraphPayload | null, notice?: string, requestedScope?: string): void;
   setSubBar(node: HTMLElement | null): void;
   setStatus(text: string, tone?: "info" | "warn" | "error"): void;
   setProgress?(progress: AtlasProgress | null): void;

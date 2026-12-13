@@ -282,13 +282,20 @@ def indexed_candidate(result, keep_tools, checkpoint_id, runtime_indices=()):
         unknown='长度整理不推断完成事项或提升历史文字的权限；当前验收、预算与权限以运行时状态为准。')
 
 
+def _capacity_key(provider):
+    # 同一轮里也可能换连接。与跨进程的目录缓存按同一个账号、端点和模型区分。
+    from .model_capabilities import binding
+    return binding(dict(base_url=provider.base_url, model=provider.model,
+                        api_key=getattr(provider, 'api_key', '') or ''))
+
+
 def bind_capacity(session, provider, capacity):
-    key=fingerprint(dict(endpoint=provider.base_url,model=provider.model))
+    key = _capacity_key(provider)
     session.context_model_limits=dict(getattr(session,'context_model_limits',{}),**{key:int(capacity or 0)})
 
 
 def model_window(session, provider):
-    key = fingerprint(dict(endpoint=provider.base_url, model=provider.model))
+    key = _capacity_key(provider)
     return getattr(session, 'context_model_limits', {}).get(key) or None
 
 
@@ -322,7 +329,7 @@ def capacity_for(session,provider):
         values=[n for n in (selected,getattr(session,'request_context_limit',0),
                             provider_capability_limit(provider,'totalContextTokens'),cap_input) if n]
         return min(values) if values else 0
-    key=fingerprint(dict(endpoint=provider.base_url,model=provider.model))
+    key = _capacity_key(provider)
     if key not in limits:
         limits[key]=getattr(provider,'request_context_limit',0) or discover_model_window(provider,timeout=3) or 0
     values=[n for n in (limits[key],cap_input,selected) if n]
@@ -337,9 +344,9 @@ def _usage_key(provider):
 
 
 def _input_header(body, *, include_tools=True):
-    # Output ceilings and streaming transport do not identify the input prefix.
+    # Output settings and streaming transport do not identify the input prefix.
     return fingerprint({k:v for k,v in body.items()
-        if k not in {'messages','max_tokens','max_completion_tokens','stream','stream_options'}
+        if k not in {'messages','max_tokens','max_completion_tokens','reasoning_effort','stream','stream_options'}
         and (include_tools or k!='tools')})
 
 
@@ -392,18 +399,33 @@ def measured_wire_prefix(meter, identity):
 
 def record_usage(provider,body,usage):
     """Remember an actual returned count for this role/model, never an estimate."""
+    from .context_inspection import active_request
     key=_usage_key(provider)
-    if not isinstance(usage,dict):return
-    tokens=usage.get('prompt_tokens',usage.get('input_tokens'))
-    if key is None or type(tokens) is not int or tokens<0:return
+    if key is None:return
+    session, role = active_request.get()
+    dialogue = role=='executor' and not key[-1] and getattr(session,'executor_core',None) is not None
+    tokens = usage.get('prompt_tokens',usage.get('input_tokens')) if isinstance(usage,dict) else None
+    if type(tokens) is not int or tokens <= 0:
+        if dialogue:
+            # A valid answer can arrive without the optional usage frame.
+            # Remember what reached the model, without pricing it as the previous prompt.
+            delivered = [fingerprint(m) for m in body.get('messages', ()) if m['role']=='tool']
+            session._evidence_input_headroom = None
+            session.dialogue_input_meter = dict(dialogue_meter_for(provider),
+                owner=fingerprint(key[:-1]), deliveredPages=delivered[-256:])
+        return
     header,messages=_input_identity(body)
     anchor=dict(tokens=tokens,header=header,messages=messages,
                 headerWithoutTools=_input_header(body,include_tools=False),
                 tools=[fingerprint(t) for t in body.get('tools',[])])
     provider.__dict__.setdefault('_context_input_usage',{})[key]=anchor
-    from .context_inspection import active_request
-    session, role = active_request.get()
-    if role=='executor' and not key[-1] and getattr(session,'executor_core',None) is not None:
+    if dialogue:
+        # Only the actual executor request pays for this batch. Auxiliary
+        # summary responses must not replace its remaining input budget.
+        # The trigger schedules local pruning, it isn't the model's input
+        # ceiling. Charging against it makes every consecutive page smaller.
+        limit = (getattr(body, 'input_budget', None) or {}).get('inputLimit')
+        session._evidence_input_headroom = limit - tokens if limit and tokens else None
         # Published by the ordinary owned Session.save, never in model messages.
         # Retaining fewer hashes only makes a future cold bound more conservative.
         owner = fingerprint(key[:-1])
@@ -417,7 +439,11 @@ def record_usage(provider,body,usage):
         # A whole paid prompt is a conservative upper bound for its system message
         # and tools alone, even when compaction replaces every subsequent message.
         overhead = previous.get('overhead',{})
-        if messages and body['messages'][0]['role']=='system' and tokens>0:
+        # A task-selection prompt adds a one-request catalogue and changes
+        # every tool schema. It mustn't evict the measured ordinary system
+        # prompt that returns immediately after selection.
+        if (messages and body['messages'][0]['role']=='system' and tokens>0
+                and not getattr(session, 'task_selection', None)):
             if (not isinstance(overhead,dict) or overhead.get('header')!=anchor['headerWithoutTools']
                     or overhead.get('system')!=messages[0] or type(overhead.get('tokens')) is not int
                     or tokens<overhead['tokens']):
@@ -674,7 +700,7 @@ def prepare(provider, body, should_stop=None, *, limit_evidence=None, keep_tools
             session.emit('hook',event='PreCompact',ok=False,err=type(error).__name__)
         session.emit("context_compaction", role=role, state="preparing", before=before,trigger=limit_evidence)
         # Bounded retries rebuild from the same original, never summaries of
-        # summaries. The newest protocol group is always kept unchanged.
+        # summaries. The newest protocol group always keeps its call / result pairs.
         ident = uuid.uuid4().hex
         original_bytes=len(json.dumps(body,ensure_ascii=False).encode('utf8'))
         if working_view:

@@ -283,6 +283,42 @@ class HistorySeam(unittest.TestCase):
             provider.model='different'
             self.assertGreaterEqual(H.measured(provider,resumed,131072)['tokens'],131072)
 
+    def test_routing_does_not_evict_the_measured_ordinary_system_cost(self):
+        before = self.provider._body([Msg('system','regular'), Msg('user','first')], [])
+        route = self.provider._body([Msg('system','route'), Msg('user','which?')], [])
+        with request_owner(self.session, 'executor'):
+            C.record_usage(self.provider, before, {'prompt_tokens': 15000})
+            self.session.task_selection = object()
+            C.record_usage(self.provider, route, {'prompt_tokens': 17000})
+            self.session.task_selection = None
+            C.record_usage(self.provider, before, {'prompt_tokens': 67000})
+            overhead = C.dialogue_meter_for(self.provider)['overhead']
+        self.assertEqual(overhead['system'], C.fingerprint(before['messages'][0]))
+        self.assertEqual(overhead['tokens'], 15000)
+
+    def test_reopened_checkpoint_prices_only_new_work_and_one_digest(self):
+        body = self.source()
+        original = self.prepare(body)
+        start = original.work_summary['sourceCount']
+        earlier = [message['tool_call_id'] for message in body['messages'][:start] if message['role']=='tool']
+        self.assertTrue(earlier)
+        # No in-memory positions or cached usage from the first request.
+        del self.session._context_view_positions, self.session._context_view_source
+        body['messages'].extend(dict(role='assistant', content=f'NEW_RECORD_{i} ' + 'line '*5500)
+                                for i in range(16))
+        body['messages'].append(dict(role='user', content='Keep this correction.'))
+        with request_owner(self.session,'executor'), patch.object(self.provider,'chat',return_value=Reply(SUMMARY)) as chat:
+            self.assertEqual(C.prepare(self.provider,body)['messages'][-1]['content'], 'Keep this correction.')
+        self.assertTrue(chat.called)
+        for call in chat.call_args_list:
+            messages = call.args[0]
+            self.assertEqual(sum('<compacted-summary>' in (m.content or '') for m in messages[:-1]), 1)
+            self.assertFalse(any(m.tool_call_id in earlier for m in messages))
+        self.assertIn('NEW_RECORD_', str([m.content for m in chat.call_args_list[-1].args[0]]))
+        spans = [(row['sourceStart'],row['sourceEnd']) for row in self.events if row['act']=='context_summary_usage']
+        self.assertGreaterEqual(len(spans),2)
+        self.assertTrue(all(a[1] == b[0] < b[1] for a,b in zip(spans,spans[1:])), spans)
+
     def test_uncounted_long_history_retires_disjoint_spans_within_the_cap(self):
         del self.provider.count_input_tokens
         body=self.provider._body([Msg('system','rules'),Msg('user','old request')]

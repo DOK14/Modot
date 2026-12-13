@@ -182,7 +182,8 @@ export default function AtlasCanvas({ owner, fileRevision, onOpenFile, runs, onO
   const [runChoice, setRunChoice] = useState("");
   const [inspectorOffset, setInspectorOffset] = useState({ right: 0, bottom: 0 });
   const [dockClearance, setDockClearance] = useState(0);
-  const selectedRun = runs.find(run => run.id === runChoice) ?? runs[0];
+  // Check receipts belong to the open conversation, not another checkout's snapshot.
+  const selectedRun = scope.startsWith("repo:") ? undefined : runs.find(run => run.id === runChoice) ?? runs[0];
   const queryClient = useQueryClient();
   const sidecar = useQuery({
     queryKey: ["atlas-sidecar", ownerKey],
@@ -373,7 +374,7 @@ export default function AtlasCanvas({ owner, fileRevision, onOpenFile, runs, onO
       .catch((error: unknown) => {
         if (request.signal.aborted) return;
         binding.current = undefined;
-        if (!sharedProject.current) instance.setGraph(null);
+        if (!sharedProject.current) instance.setGraph(null, "", scope);
         instance.setStatus(error instanceof Error ? error.message : String(error), "error");
       })
       .finally(() => { if (!request.signal.aborted) instance.setBusy(false); });

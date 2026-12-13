@@ -61,17 +61,10 @@ def _page_key(receipt, source):
             W.digest(text.encode("utf-8")))
 
 
-def for_request(session, body, *, reuse=True):
-    """Filter live scopes early, then shorten only against prior complete pages."""
-    from .subtasks import validate_child
-
-    parent = Path(session.dir).name
+def _code_pages(messages):
+    """Pair only original read tool replies with their call, never quoted history."""
     calls = set()
-    scope = None
-    live_bindings = {}
-    anchors = {}
-    changes = {}
-    for index, message in enumerate(body["messages"]):
+    for index, message in enumerate(messages):
         for call in message.get("tool_calls") or ():
             if call.get("function", {}).get("name") in _READ_TOOLS:
                 calls.add(call["id"])
@@ -85,6 +78,32 @@ def for_request(session, body, *, reuse=True):
             continue
         if not isinstance(receipt, dict) or not isinstance(receipt.get(_SOURCE), dict):
             continue
+        yield index, receipt
+
+
+def historical_sources(directory, ident):
+    """Index old reads by their saved action and observed file, never today's default root."""
+    sources = {}
+    for _, receipt in _code_pages(W.read(Path(directory) / 'session.json').get('msgs', ())):
+        source = receipt[_SOURCE]
+        ref = receipt.get('_harnessEvidence')
+        if (isinstance(ref, dict) and source.get('sessionId') == ident
+                and ref.get('runId') == source.get('runId') and ref.get('actionId')):
+            key = (ref['runId'], ref['actionId'], source.get('path'), source.get('revision'))
+            sources[key] = source.get('resourceId')
+    return sources
+
+
+def for_request(session, body, *, reuse=True):
+    """Filter live scopes early, then shorten only against prior complete pages."""
+    from .subtasks import validate_child
+
+    parent = Path(session.dir).name
+    scope = None
+    live_bindings = {}
+    anchors = {}
+    changes = {}
+    for index, receipt in _code_pages(body["messages"]):
         source = receipt[_SOURCE]
         ref = receipt.get("_harnessEvidence")
         resource_id = source.get("resourceId")
