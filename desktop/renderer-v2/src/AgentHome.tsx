@@ -165,6 +165,20 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     setDisplayedChanges({owner,run,frames});
   },[]);
   const [agentBrowserTabs, setAgentBrowserTabs] = useState<Record<string, { active?: string; tabs: AgentBrowserTabSummary[] }>>({});
+  const removeBrowserTab = useCallback((owner: string, tabId: string) => {
+    setAgentBrowserTabs(old => {
+      const cur = old[owner];
+      if (!cur) return old;
+      const remaining = cur.tabs.filter(item => item.tabId !== tabId);
+      if (!remaining.length) {
+        const next = { ...old };
+        delete next[owner];
+        return next;
+      }
+      const active = cur.active === tabId ? remaining.at(-1)?.tabId : cur.active;
+      return { ...old, [owner]: { active, tabs: remaining } };
+    });
+  }, []);
   // 手动网页可能在独立链接页签，也可能就在浏览器面板。按原生实例定位，避免接手时重新挂载或关掉原页。
   const manualPages = useRef(new Map<string, {
     owner: string; tab: SideTab; page: AgentBrowserTabSummary; retain: () => void;
@@ -177,6 +191,17 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     if (!info?.tabId) return;
     const owner = info.conversationId || selected;
     if (!owner) return;
+    if (info.closed) return removeBrowserTab(owner, info.tabId);
+    // 子页加载完只更新标签标题，不能把用户刚切回的原页再次顶掉。
+    if (info.updateOnly) {
+      setAgentBrowserTabs(old => {
+        const cur = old[owner];
+        if (!cur) return old;
+        const tabs = cur.tabs.map(tab => tab.tabId === info.tabId ? { ...tab, title: info.title, url: info.url } : tab);
+        return { ...old, [owner]: { ...cur, tabs } };
+      });
+      return;
+    }
     const page = manualPages.current.get(info.tabId);
     if (page?.owner === owner) {
       showTabFor(owner, page.tab);
@@ -196,7 +221,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       return { ...old, [owner]: { active: info.tabId, tabs: nextTabs } };
     });
     showTabFor(owner, "browser");
-  }), [selected, showTabFor]);
+  }), [selected, showTabFor, removeBrowserTab]);
   const [sideChatRead, setSideChatRead] = useState<{tab:SideTab;owner:string;cursor:number}>();
   useEffect(()=>saveJSON("side-read-content-v1",seenSide),[seenSide]);
   useEffect(() => saveJSON("conversation-web-sources", webSources), [webSources]);
@@ -1331,18 +1356,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
             })}
             onCloseAgentTab={tabId => {
               void window.workbench?.browser?.({ operation: "close", id: tabId }).catch(() => {});
-              setAgentBrowserTabs(old => {
-                const cur = old[owner];
-                if (!cur) return old;
-                const remaining = cur.tabs.filter(item => item.tabId !== tabId);
-                if (!remaining.length) {
-                  const next = { ...old };
-                  delete next[owner];
-                  return next;
-                }
-                const nextActive = cur.active === tabId ? remaining.at(-1)?.tabId : cur.active;
-                return { ...old, [owner]: { active: nextActive, tabs: remaining } };
-              });
+              removeBrowserTab(owner, tabId);
             }}
             onClose={() => {
               closeSideTab("browser");newTabButton.current?.focus();

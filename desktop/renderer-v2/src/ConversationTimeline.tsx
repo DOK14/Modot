@@ -777,6 +777,7 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
           conversationId={conversationId}
           active={!!active && first.event.run_id === runId}
           targetTitles={desktopTitlesByTarget}
+          renderThought={item => renderItem(item, detailsVisible)}
           onEvidence={onEvidence}
           onSendReply={onSendReply}
         />

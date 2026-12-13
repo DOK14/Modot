@@ -1,11 +1,11 @@
 // 聊天时间线中的桌面操作回执卡与同名目标消歧卡。
 // 把连续的桌面观测/点击/等待步骤收拢为一张可读回执，不把聊天塞满重复工具标题。
 // 主要引用方：`ConversationTimeline.tsx`。
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "./client";
 import type { ConversationItem } from "./conversationProjection";
-import { toolTitle } from "./toolActivityGroups";
+import { isDesktopActivity, toolTitle } from "./toolActivityGroups";
 import { Badge, Button, UiIcon, useToast, type SemanticTone } from "./ui";
 import { useUiLanguage } from "./UiLanguage";
 import type { UiMessage } from "./uiMessages";
@@ -46,6 +46,8 @@ export type DesktopEventMeta = {
   focusStolenByApp?: boolean;
   reclaimedByUser?: boolean;
   status?: string;
+  action?: string;
+  valueMatched?: boolean;
   errorCode?: string;
   operationId?: string;
   until?: string;
@@ -80,13 +82,28 @@ export type DesktopEventMeta = {
   };
 };
 
-export function isDesktopActivity(item: ConversationItem): boolean {
-  return (
-    item.kind === "activity" &&
-    !item.thoughtOnly &&
-    typeof item.event.tool === "string" &&
-    item.event.tool.startsWith("desktop_")
-  );
+function failedDesktopStep(item: ConversationItem) {
+  const e = item.event;
+  const meta = e.desktopMeta as DesktopEventMeta | undefined;
+  return e.state === "failed" || e.ok === false || !!meta?.errorCode || !!meta?.loadFailed || meta?.valueMatched === false;
+}
+
+function inputIssue(meta?: DesktopEventMeta): UiMessage | undefined {
+  if (meta?.errorCode === "value_unconfirmed") return "未能核对输入值";
+  if (meta?.valueMatched === false) return "输入值不匹配";
+}
+
+// 操作名称来自模型，只描述动作。旧填写回执只在核对输入值后才记录 verified。
+function completedStepLabel(item: ConversationItem): UiMessage {
+  const e = item.event;
+  if (e.state === "waiting_approval") return "等待批准";
+  if (e.state === "cancelled_before_start") return "已停止";
+  if (e.state !== "completed") return "待核对";
+  if (e.tool !== "desktop_act") return "已完成";
+  const meta = e.desktopMeta as DesktopEventMeta | undefined;
+  const action = meta?.action || (e.args as {action?:string} | undefined)?.action;
+  const verified = meta?.valueMatched ?? (action === "set_value" && meta?.focusVisual?.stage === "verified");
+  return verified ? "输入值已核对" : "已执行";
 }
 
 export function isPureDesktopBatch(items: readonly ConversationItem[]): boolean {
@@ -142,8 +159,6 @@ function focusStageLabel(stage: string | undefined): UiMessage | undefined {
     case "acted":
     case "executed":
       return "已执行";
-    case "verified":
-      return "已确认结果";
     default:
       return undefined;
   }
@@ -237,6 +252,7 @@ export function DesktopReceiptCard({
   conversationId,
   active,
   targetTitles,
+  renderThought,
   onEvidence,
   onSendReply,
 }: {
@@ -244,6 +260,7 @@ export function DesktopReceiptCard({
   conversationId?: string;
   active?: boolean;
   targetTitles?: ReadonlyMap<string, string>;
+  renderThought: (item: ConversationItem) => ReactNode;
   onEvidence: (actionId: string | null, runId?: string) => void;
   onSendReply?: (text: string) => void;
 }) {
@@ -255,6 +272,7 @@ export function DesktopReceiptCard({
 
   const calls = items.filter(isDesktopActivity);
   if (!calls.length) return null;
+  let stepNumber = 0;
 
   let targetLabel = "";
   let isolated = false;
@@ -264,7 +282,8 @@ export function DesktopReceiptCard({
   let sensitiveWarning = "";
   let activeHumanWait: { opId?: string; reason?: string; hint?: string } | undefined;
   let ambiguousTargets: AmbiguousDesktopTarget[] | undefined;
-  let verifiedSummary = "";
+  let summary: {label: UiMessage; text: string} | undefined;
+  let failures = 0;
   let latestStage: UiMessage | undefined;
   let failedItem: ConversationItem | undefined;
   let failedMeta: DesktopEventMeta | undefined;
@@ -288,22 +307,11 @@ export function DesktopReceiptCard({
     if (meta.imageSent) screenshotsSent += 1;
     if (meta.diskBoundaryNotice) diskNotice = meta.diskBoundaryNotice;
     if (meta.sensitiveWindowWarning) sensitiveWarning = meta.sensitiveWindowWarning;
-    if (meta.focusVisual?.stage) {
-      const stageText = focusStageLabel(meta.focusVisual.stage);
-      if (stageText) latestStage = stageText;
-    }
     if (Array.isArray(meta.ambiguousTargets) && meta.ambiguousTargets.length > 1) {
       ambiguousTargets = meta.ambiguousTargets;
     }
-    if (meta.observedFacts?.fileExists && meta.observedFacts.path) {
-      const bytes = typeof meta.observedFacts.sizeBytes === "number" ? `（${meta.observedFacts.sizeBytes.toLocaleString()} B）` : "";
-      verifiedSummary = `文件已落盘：${meta.observedFacts.path}${bytes}`;
-    } else if (meta.observedFacts?.resumedBy) {
-      verifiedSummary = "用户已完成交接并继续执行";
-    } else if (meta.highlightLabel && e.state === "completed") {
-      verifiedSummary = meta.highlightLabel;
-    }
     if (e.state === "running") {
+      latestStage = focusStageLabel(meta.focusVisual?.stage);
       const opId = typeof e.operationId === "string" ? e.operationId : meta.operationId;
       // 与悬浮任务卡对齐：desktop_request_input(mode="human_step") 进入 running 即刻展示接手提示，不等待二次回写 operationId
       const isHumanWait =
@@ -320,16 +328,28 @@ export function DesktopReceiptCard({
     }
     if (e.checkState === "cancelled" || meta.status === "stopped") {
       anyStopped = true;
-    } else if (e.state === "failed" || e.ok === false || meta.errorCode || meta.loadFailed) {
+    } else if (failedDesktopStep(item)) {
+      failures++;
       failedItem = item;
       failedMeta = meta;
+      summary = undefined;
+    } else if (e.state === "completed") {
+      if (meta.observedFacts?.fileExists && meta.observedFacts.path) {
+        const bytes = typeof meta.observedFacts.sizeBytes === "number" ? `（${meta.observedFacts.sizeBytes.toLocaleString()} B）` : "";
+        summary = {label: "已验证结果", text: `文件已落盘：${meta.observedFacts.path}${bytes}`};
+      } else if (meta.observedFacts?.resumedBy) {
+        summary = {label: "已完成", text: "用户已完成交接并继续执行"};
+      } else if (e.tool === "desktop_act" || meta.highlightLabel) {
+        summary = {label: completedStepLabel(item), text: meta.highlightLabel || item.text};
+      }
     }
   }
 
   const cardTone: "warning" | "danger" | undefined =
     failedItem ? "danger" : (activeHumanWait || diskNotice || hostInputUsed ? "warning" : undefined);
 
-  const statusTone: SemanticTone = activeHumanWait
+  const awaitingApproval = calls.some(item => item.event.state === "waiting_approval");
+  const statusTone: SemanticTone = activeHumanWait || awaitingApproval
     ? "warning"
     : anyRunning
       ? "accent"
@@ -339,7 +359,7 @@ export function DesktopReceiptCard({
           ? "danger"
           : "success";
 
-  const statusText: UiMessage = activeHumanWait
+  const statusText: UiMessage = awaitingApproval ? "等待批准" : activeHumanWait
     ? "等待你操作"
     : anyRunning
       ? "进行中"
@@ -355,10 +375,9 @@ export function DesktopReceiptCard({
       ? { label: "独立键鼠 · 0干扰", tone: "success" }
       : { label: "未占用键鼠", tone: "neutral" };
 
-  const lastAction = calls.at(-1)!;
-  const lastActionId = typeof lastAction.event.action_id === "string" ? lastAction.event.action_id : null;
-  const lastRunId = lastAction.event.run_id ?? undefined;
-  const failTitle = errorCodeLabel(failedMeta?.errorCode) || (failedMeta?.loadFailed ? "网页加载失败" : undefined);
+  const {action_id: evidenceId, run_id: evidenceRun} = (failedItem ?? calls.at(-1)!).event;
+  const failTitle = inputIssue(failedMeta) || errorCodeLabel(failedMeta?.errorCode) ||
+    (failedMeta?.loadFailed ? "网页加载失败" : undefined);
 
   async function resumeHumanStep() {
     if (!conversationId || !activeHumanWait?.opId || resuming) return;
@@ -404,6 +423,7 @@ export function DesktopReceiptCard({
       <div className="desktop-receipt-body">
         <div className="desktop-receipt-meta">
           <span>{t("共 {n} 步", { n: calls.length })}</span>
+          {!!failures && <Badge tone="danger">{t("{n} 步失败", { n: failures })}</Badge>}
           <span>·</span>
           <span>
             {screenshotsSent > 0
@@ -462,12 +482,12 @@ export function DesktopReceiptCard({
           </div>
         )}
 
-        {!failedItem && !activeHumanWait && verifiedSummary && (
-          <div className="desktop-receipt-notice" data-tone="success">
-            <UiIcon name="check" size="sm" />
+        {!activeHumanWait && summary && (
+          <div className="desktop-receipt-notice" data-tone={summary.label === "已执行" ? "neutral" : "success"}>
+            <UiIcon name={summary.label === "已执行" ? "activity" : "check"} size="sm" />
             <div className="desktop-receipt-notice-text">
-              <strong>{t("已验证结果")}</strong>
-              <span>{verifiedSummary}</span>
+              <strong>{t(summary.label)}</strong>
+              <span>{summary.text}</span>
             </div>
           </div>
         )}
@@ -485,8 +505,8 @@ export function DesktopReceiptCard({
             <UiIcon name={expanded ? "chevron-up" : "chevron-down"} size="sm" />
             {t(expanded ? "收起步骤" : "展开步骤")}
           </Button>
-          {lastActionId && (
-            <Button variant="ghost" size="sm" onClick={() => onEvidence(lastActionId, lastRunId)}>
+          {evidenceId && (
+            <Button variant="ghost" size="sm" onClick={() => onEvidence(evidenceId, evidenceRun ?? undefined)}>
               <UiIcon name="search" size="sm" />
               {t("查看原始证据")}
             </Button>
@@ -495,30 +515,30 @@ export function DesktopReceiptCard({
 
         {expanded && (
           <ol className="desktop-receipt-steps">
-            {calls.map((item, idx) => {
+            {items.map(item => {
+              if (item.thoughtOnly) return <li key={item.id}>{renderThought(item)}</li>;
+              if (!isDesktopActivity(item)) return null;
               const e = item.event;
               const meta = (e.desktopMeta || {}) as DesktopEventMeta;
               const actionId = typeof e.action_id === "string" ? e.action_id : null;
               const stepDesc = meta.highlightLabel || item.text || toolTitle(String(e.tool || ""));
+              const failed = failedDesktopStep(item);
               const stepTone: SemanticTone =
-                e.state === "failed" || e.ok === false
+                failed
                   ? "danger"
                   : e.state === "running"
                     ? "accent"
                     : "neutral";
               return (
                 <li key={item.id} className="desktop-receipt-step">
-                  <span className="desktop-receipt-step-index">#{idx + 1}</span>
+                  <span className="desktop-receipt-step-index">#{++stepNumber}</span>
                   <span className="desktop-receipt-step-text" title={stepDesc}>
                     {stepDesc}
                   </span>
                   {meta.imageSent && <Badge tone="neutral">{meta.captureMode || "img"}</Badge>}
                   <Badge tone={stepTone}>
-                    {e.state === "failed" || e.ok === false
-                      ? t("未成功")
-                      : e.state === "running" && active
-                        ? t("进行中")
-                        : t("已完成")}
+                    {t(failed ? inputIssue(meta) || "未成功" :
+                      e.state === "running" && active ? "进行中" : completedStepLabel(item))}
                   </Badge>
                   {actionId && (
                     <Button variant="ghost" size="sm" onClick={() => onEvidence(actionId, e.run_id ?? undefined)}>
