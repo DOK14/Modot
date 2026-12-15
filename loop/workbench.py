@@ -2601,7 +2601,7 @@ def conversation_route(method, parts, q, b, sv, *, scheduled_start=False, manage
     if len(parts) >= 4 and parts[3] == "project-work":
         from . import project_work
 
-        return project_work.route(parts[2], parts[4:], method, b, sv)
+        return project_work.route(parts[2], parts[4:], method, b, sv, q)
     if len(parts) == 6 and parts[3] == "project-processes" and parts[5] == "stop" and method == "POST":
         from . import project_processes
 

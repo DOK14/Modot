@@ -653,12 +653,19 @@
   margin-top: var(--space-2);
 }
 
-.settings-form-grid > label {
+.settings-form-grid[data-custom] {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 248px), 1fr));
+  align-items: start;
+}
+
+.settings-dialog .settings-form-grid label {
   display: grid;
+  min-width: 0;
+  margin: 0;
   gap: var(--space-1_5);
 }
 
-.settings-form-grid > label > span {
+.settings-form-grid label > span {
   font-size: var(--text-xs);
   font-weight: 600;
   color: var(--fg-secondary);
@@ -666,6 +673,27 @@
 
 .settings-form-grid :is(select, input) {
   width: min(420px, 100%);
+}
+
+.settings-form-grid[data-custom] :is(input, select) {
+  width: 100%;
+  min-width: 0;
+  height: var(--control-h-lg);
+}
+
+.model-id-field {
+  display: flex;
+  gap: var(--space-2);
+  align-items: end;
+  min-width: 0;
+}
+
+.model-id-field label { flex: 1; }
+.model-id-field select { flex: 0 1 40%; }
+.model-connect-tip, .model-chat-status {
+  display: block;
+  margin-top: var(--space-2);
+  overflow-wrap: anywhere;
 }
 
 .settings-form-actions {

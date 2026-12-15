@@ -324,7 +324,7 @@ def linked_file(conversation_id, path, resource_id=None, scope_revision=None, *,
 # 参数沿用 linked_file 返回的绑定。absolute_path 是页面持有的上次解析结果，
 # 读取前重新按会话范围定位文件，并核对两次定位是否指向同一位置。
 # 超过 2 MiB 的大文本/Markdown 文件自动回退到 UTF-8 分页读取（支持继续加载下一页）。
-def linked_file_content(conversation_id, path, resource_id, scope_revision, absolute_path, *, after=None, revision=None):
+def linked_file_content(conversation_id, path, resource_id, scope_revision, absolute_path, *, after=None, revision=None, image=False):
     lookup_path = absolute_path if resource_id == 'local' and absolute_path else path
     scope_revision, root, relative, file = _linked_path(conversation_id, lookup_path, resource_id, scope_revision)
     if Path(absolute_path).resolve() != file:
@@ -332,7 +332,10 @@ def linked_file_content(conversation_id, path, resource_id, scope_revision, abso
     read_rel = file.name if root['resourceId'] == 'local' else relative
     workspace = {'path': root['path']}
     try:
-        if after is not None:
+        if image:
+            # 会话图片借用工作间现有的图像解码、缩放和文件版本检查，不另开本机文件通道。
+            content = W.workspace_file_page(workspace, read_rel, None, '0', 'preview')
+        elif after is not None:
             content = W.file_text_page(workspace, read_rel, revision, str(after))
         else:
             try:
@@ -470,14 +473,15 @@ def route(method, parts, query, body):
         return 200, open_root(body)
     if parts == ['linked-file', 'authorize'] and method == 'POST':
         return 200, authorize_linked_file(body)
-    if parts in (['linked-file'], ['linked-file', 'content']) and method == 'GET':
+    if parts in (['linked-file'], ['linked-file', 'content'], ['linked-file', 'image']) and method == 'GET':
         basic = {'conversationId', 'path'}
         bound = basic | {'resourceId', 'scopeRevision'}
         if parts == ['linked-file']:
-            allowed = (basic, bound)
+            # 轮次变更知道资源编号，首次点击时由当前会话解析 scopeRevision。
+            allowed = (basic, basic | {'resourceId'}, bound)
         else:
             content_base = bound | {'absolutePath'}
-            allowed = (content_base, content_base | {'after', 'revision'})
+            allowed = (content_base,) if parts[-1] == 'image' else (content_base, content_base | {'after', 'revision'})
         if set(query) not in allowed or any(len(values) != 1 or not values[0] for values in query.values()):
             raise W.Problem('workroom_arguments', '文件链接查询需要有效的会话、路径和检出目录')
         if parts == ['linked-file']:
@@ -489,6 +493,7 @@ def route(method, parts, query, body):
             query['resourceId'][0],
             query['scopeRevision'][0],
             query['absolutePath'][0],
+            image=parts[-1] == 'image',
             after=query['after'][0] if 'after' in query else None,
             revision=query['revision'][0] if 'revision' in query else None,
         )

@@ -1,6 +1,8 @@
 // 管理当前会话的草稿、独立的临时产物和已写回的版本。
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import { ConversationFileLink } from "./ResourceLinks";
+import { useUiLanguage } from "./UiLanguage";
 import { api } from "./client";
 import { RetainedDialog } from "./RetainedDialog";
 import { Badge, Button, InlineAlert, UiIcon } from "./ui";
@@ -24,12 +26,39 @@ const confirmation = {
 };
 const done = { writeback: "已写回，可回滚。", discard: "草稿已丢弃。", rollback: "已回滚这批改动。", clear: "临时产物已清理。" };
 
-export function ProjectWork({ conversationId, open: controlledOpen, onOpenChange }: {
-  conversationId: string;
+type FileScope = { conversationId:string; scopeRevision?:string; runId?:string; active?:boolean };
+type FilePage = {files:{resourceId:string;resourceName:string;path:string;runId:string;updated:number;changeId:string;fileIndex:number}[];hasMore:boolean};
+
+// 只在打开面板时按页取文件。变更记录不属于临时产物，不提供清理动作。
+function ConversationFiles({conversationId,scopeRevision,runId,active,url,onOpened}:FileScope & {url:string;onOpened:()=>void}) {
+  const {t}=useUiLanguage();
+  const query=useInfiniteQuery({
+    queryKey:[url,scopeRevision,runId,active],
+    initialPageParam:0,
+    queryFn:({pageParam})=>api<FilePage>(url+"?offset="+pageParam),
+    getNextPageParam:(last,_pages,offset)=>last.hasMore?offset+last.files.length:undefined,
+    retry:false, gcTime:0,
+  });
+  const files=query.data?.pages.flatMap(page=>page.files)??[];
+  const multiple=new Set(files.map(f=>f.resourceId)).size>1;
+  return <section aria-label={t("会话文件")}><h3>{t("会话文件")}</h3>
+    {query.error && <InlineAlert tone="danger" title={query.error.message}/>}
+    {files.length>0 ? <ul>{files.map(file=><li key={file.resourceId+":"+file.path}>
+      <ConversationFileLink conversationId={conversationId} resourceId={file.resourceId} path={file.path} onOpened={onOpened}
+        review={{conversationId,resourceId:file.resourceId,changeId:file.changeId,fileIndex:file.fileIndex,runId:file.runId}}>
+        <span>{multiple && <small>{file.resourceName} / </small>}{file.path}</span>
+      </ConversationFileLink>
+    </li>)}</ul> : !query.error && <p className="project-panel-muted">{t(query.isPending?"正在读取…":"暂无会话文件")}</p>}
+    {query.hasNextPage && <Button size="sm" loading={query.isFetchingNextPage} onClick={()=>void query.fetchNextPage()}>{t("更多文件")}</Button>}
+  </section>;
+}
+
+export function ProjectWork({ conversationId, open: controlledOpen, onOpenChange, scopeRevision, runId, active }: FileScope & {
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
 }) {
   const [localOpen, setLocalOpen] = useState(false);
+  const client=useQueryClient();
   const open = controlledOpen ?? localOpen;
   const setOpen = (next: boolean) => {
     if (onOpenChange) onOpenChange(next);
@@ -60,6 +89,7 @@ export function ProjectWork({ conversationId, open: controlledOpen, onOpenChange
       setChoice(undefined);
       setBusy(false);
       void query.refetch();
+      void client.invalidateQueries({queryKey:[path+"/files"]});
     }
   }
 
@@ -125,6 +155,8 @@ export function ProjectWork({ conversationId, open: controlledOpen, onOpenChange
             </Button>
           </div>
         </div>}
+        {open && <ConversationFiles conversationId={conversationId} url={path+"/files"}
+          scopeRevision={scopeRevision} runId={runId} active={active} onOpened={()=>{setOpen(false);setChoice(undefined);}}/>}
         {query.data && <>
           <section aria-label="未写回的草稿"><h3>未写回的草稿</h3>
             {query.data.drafts.length ? <ul>{query.data.drafts.map(row => change(row, "drafts"))}</ul> : <p className="project-panel-muted">暂无草稿</p>}

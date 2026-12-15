@@ -7,11 +7,15 @@ import type { ReviewLocation } from "./InlineCodeChanges";
 import type { RunChangeFile, RunChangeSummary } from "./generated";
 import { UiIcon } from "./UiIcon";
 import { useWorkroomChangeMenu } from "./WorkroomChangeLink";
+import { ConversationFileLink } from "./ResourceLinks";
+
+export const runChangesKey=(conversationId:string,runId:string,accessVersion?:string,live=false,offset=0,version="")=>
+  ["run-changes",conversationId,runId,accessVersion,offset,live,version];
 
 export function useRunChanges(conversationId:string, runId:string, accessVersion?:string, live=false, offset=0, frames?:string[]) {
   const version=frames?.join(",")||"";
   return useQuery<RunChangeSummary>({
-    queryKey:["run-changes",conversationId,runId,accessVersion,offset,live,version],
+    queryKey:runChangesKey(conversationId,runId,accessVersion,live,offset,version),
     queryFn:()=>api(`/api/v2/conversations/threads/${queryString(conversationId)}/change-ranges?scope=run-summary&runId=${queryString(runId)}&fileOffset=${offset}${version?`&frames=${version}`:""}`),
     enabled:!!conversationId&&!!runId&&accessVersion!==undefined,
     refetchInterval:live?2000:false,
@@ -38,9 +42,13 @@ function ChangeFiles({summary,limit,conversationId,onReview}:{summary:RunChangeS
   const multiple=new Set(summary.files.map(file=>file.resourceId)).size>1;
   return <ul className="run-change-files">
     {summary.files.slice(0,limit).map(file=><li key={`${file.resourceId}:${file.path}`}>
-      <button type="button" title={file.path} onClick={()=>onReview(runFileLocation(conversationId,summary.runId,file))}
-        onContextMenu={event=>openMenu?.(event,{...file,conversationId,kind:"range"})}>
+      {file.status!=="deleted" && <ConversationFileLink conversationId={conversationId} resourceId={file.resourceId} path={file.path}
+        review={runFileLocation(conversationId,summary.runId,file)}>
         <span className="change-path">{multiple&&file.resourceName?<small>{file.resourceName} / </small>:null}{file.path}</span>
+      </ConversationFileLink>}
+      <button type="button" title={"查看变更 · "+file.path} onClick={()=>onReview(runFileLocation(conversationId,summary.runId,file))}
+        onContextMenu={event=>openMenu?.(event,{...file,conversationId,kind:"range"})}>
+        {file.status==="deleted" && <span className="change-path">{multiple&&file.resourceName?<small>{file.resourceName} / </small>:null}{file.path}</span>}
         <small title={file.attribution==="derived_verified_writes"?"与保留写入核对一致":"动作期间观察到的改动"}>{changeStatus(file.status)}</small>
         <LineCounts {...file}/>
       </button>

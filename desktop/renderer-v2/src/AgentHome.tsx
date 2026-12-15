@@ -888,6 +888,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       onSelect={(owner,id)=>{showConversation(owner);historyNavigation.jumpToRound(owner,id);}}/>}
     {thread&&!thread.readonlyEvidence&&(thread.projectId||currentScope.data?.resources.some(resource=>resource.kind==="code"))&&
       <ProjectWork key={selected} conversationId={selected}
+        scopeRevision={availableScope?.revision} runId={runIdForOverview} active={!!thread.runtime?.active}
         open={dockedProjectPanel==="work"}
         onOpenChange={next=>setDockedProjectPanel(next?"work":"")}/>}
   </> : null;
@@ -1370,7 +1371,8 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
             page.kind==="web"?<BrowserPane conversationId={page.owner} initialUrl={page.url} visible={visible&&shown}
               onManualPage={(view, retain) => registerManualPage(page.owner, tab, view, retain)}
             onClose={()=>closeSideTab(tab)} onQuote={(text, source)=>quoteWeb(page.owner,text,source)}/>:
-            <Suspense fallback={<p role="status">正在打开文件审查…</p>}><LinkedFileReview target={page.target}
+            <Suspense fallback={<p role="status">正在打开文件审查…</p>}><LinkedFileReview key={page.target.line??"preview"} target={page.target}
+              onReview={page.target.review?.conversationId===selected?openCodeReview:undefined}
               visible={visible&&shown}/></Suspense>}
         </div>;
       })}

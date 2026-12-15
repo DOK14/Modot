@@ -8,11 +8,12 @@ import { MessageArtifact } from "./MessageArtifact";
 import { MermaidDiagram } from "./MermaidDiagram";
 import { ResourceLinkOwner, useResourceLinks } from "./ResourceLinks";
 import { parseResourceLink, parseRetainedOutput } from "./resourceOpeners";
+import { indexReplyFiles, replyFileHref, resolveReplyLink, type ReplyFile, type ReplyFileIndex } from "./replyFiles";
 import Markdown, { type Components, type ExtraProps, type Options } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { Plugin } from "unified";
 import type { Element, Root } from "hast";
-import type { Text as MarkdownText } from "mdast";
+import type { Parent, Text as MarkdownText } from "mdast";
 import { appendMarkdown, type MarkdownStream, type MarkdownTree } from "./streamingMarkdown";
 import { draftGlyphAge, proseFadeDuration, recordDraftPaint, type DraftPaint } from "./draftFade";
 import './message-reading.css';
@@ -95,9 +96,49 @@ function MarkdownPre({children}:{children?:ReactNode}) {
 }
 
 const InsideLink = createContext(false);
+const outsideReply:readonly ReplyFile[]=[];
+export const ReplyFiles=createContext<readonly ReplyFile[]>(outsideReply);
+const ReplyIndex=createContext<ReplyFileIndex | undefined>(undefined);
+
+// Only assistant prose and whole inline literals become links. Keep code blocks,
+// existing links, citations and the source used for copying or streaming intact.
+const fileReferences:Plugin<[ReplyFileIndex],Parent> = files => tree => {
+  function walk(parent:Parent) {
+    const output:Parent["children"]=[];
+    for(const child of parent.children){
+      if(child.type==="inlineCode"){
+        const url=replyFileHref(child.value,files,true);
+        output.push(url?{type:"link",url,children:[child]}:child);
+        continue;
+      }
+      if(child.type==="text" && child.value.includes(".")){
+        let last=0;
+        for(const match of child.value.matchAll(/\$\$[\s\S]*?\$\$|\$[^$\n]*\$|[^$\s，。；：、！？（）【】《》“”‘’<>()[\]{},;]+/gu)){
+          const path=match[0].replace(/[.:!?]+$/,"");
+          if(!path.includes("."))continue;
+          const url=replyFileHref(path,files);
+          if(!url)continue;
+          const start=match.index!;
+          if(start>last)output.push(textFragment(child,last,start));
+          last=start+path.length;
+          output.push({type:"link",url,children:[textFragment(child,start,last)]});
+        }
+        if(last){
+          if(last<child.value.length)output.push(textFragment(child,last,child.value.length));
+          continue;
+        }
+      }
+      if("children" in child && child.type!=="link" && child.type!=="linkReference")walk(child);
+      output.push(child);
+    }
+    parent.children=output;
+  }
+  walk(tree);
+};
 
 function MarkdownLink({ href, children }: { href?: string; children?: ReactNode }) {
   const onEvidence=useContext(EvidenceAction);
+  const files=useContext(ReplyIndex);
   const owner=useContext(ResourceLinkOwner);
   const actions=useResourceLinks();
   if (!href) return <span>{children}</span>;
@@ -105,7 +146,7 @@ function MarkdownLink({ href, children }: { href?: string; children?: ReactNode 
   const label = <InsideLink.Provider value={true}>{children}</InsideLink.Provider>;
   const reference=parseRetainedOutput(href);
   if(reference)return <MessageArtifact reference={reference} label={label}/>;
-  const link=parseResourceLink(href);
+  const link=resolveReplyLink(parseResourceLink(href),files);
   if(!link||link.kind==="file"&&!actions)return <span>{children}</span>;
   return <a className="message-resource-link" href={link.kind==="file"?"#":link.href} onClick={event=>{
     if(actions)actions.activate(event,link,owner);
@@ -200,7 +241,10 @@ const MarkdownBody = memo(function MarkdownBody({ text, tree, streaming, evidenc
   text?: string; tree?: MarkdownTree; streaming: boolean; evidence: boolean; fadeOrigin?:number;
 }) {
   const plugins = evidence ? evidencePlugins : ordinaryPlugins;
-  const remarkPlugins: Options["remarkPlugins"] = tree ? [...plugins, [useParsedTree, tree]] : plugins;
+  const files=useContext(ReplyIndex);
+  const remarkPlugins: Options["remarkPlugins"] = [...plugins];
+  if(tree)remarkPlugins.push([useParsedTree,tree]);
+  if(files)remarkPlugins.push([fileReferences,files]);
   return <CodeStreaming.Provider value={streaming}><Markdown
     remarkPlugins={remarkPlugins}
     rehypePlugins={fadeOrigin===undefined?undefined:[[fadeDraftTail,fadeOrigin]]}
@@ -231,6 +275,8 @@ export function Message({
   liveCaret?:boolean;
   onEvidence?: (id: string) => void;
 }) {
+  const files=useContext(ReplyFiles);
+  const index=useMemo(()=>files===outsideReply?undefined:indexReplyFiles(files),[files]);
   const committed = useRef<MarkdownStream>(undefined);
   const committedPaint = useRef<DraftPaint>({source:"",ranges:[],now:0});
   const wasStreamed = useRef(false);
@@ -249,10 +295,10 @@ export function Message({
   const stableBodies = useMemo(() => stable?.map(part =>
     <MarkdownBody key={part.start} tree={part.tree} streaming={false} evidence={evidence}/>
   ) ?? [], [stable, evidence]);
-  return <EvidenceAction.Provider value={onEvidence}><ProsePaint.Provider value={fade?paint:undefined}><div className="message-reading" data-streaming={liveCaret || undefined}>
+  return <ReplyIndex.Provider value={index}><EvidenceAction.Provider value={onEvidence}><ProsePaint.Provider value={fade?paint:undefined}><div className="message-reading" data-streaming={liveCaret || undefined}>
     {live ? [...stableBodies,
       <MarkdownBody key={live.tail.start} tree={live.tail.tree} streaming={streaming} evidence={evidence}
         fadeOrigin={streaming && fade ? live.tail.origin : undefined}/>
     ] : <MarkdownBody key={0} text={text} streaming={false} evidence={evidence}/>}
-  </div></ProsePaint.Provider></EvidenceAction.Provider>;
+  </div></ProsePaint.Provider></EvidenceAction.Provider></ReplyIndex.Provider>;
 }

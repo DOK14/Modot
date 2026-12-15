@@ -3,7 +3,7 @@
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, workbenchBootstrapPath } from "./client";
+import { api, APIError, workbenchBootstrapPath } from "./client";
 import { useUiLanguage, type LanguageChoice } from "./UiLanguage";
 import { isUiMessage, type UiMessage } from "./uiMessages";
 import {
@@ -49,6 +49,16 @@ type ConfirmDialogState = {
   tone?: "primary" | "danger";
   onConfirm: () => void;
 };
+
+const chatTestMessages = {
+  ok: "测试对话成功，已收到有效回复（{ms} 毫秒）。",
+  auth: "对话鉴权失败",
+  network: "对话接口连接失败",
+  limit: "对话请求受限",
+  rejected: "对话请求被拒",
+  invalid: "测试对话未完成",
+} as const;
+type ChatTest = { status: keyof typeof chatTestMessages; ms?: number; detail?: string };
 
 const groups = [
   ["应用", [["general", "常规", "settings"], ["appearance", "外观", "palette"], ["shortcuts", "快捷键", "terminal"]]],
@@ -346,7 +356,9 @@ export function Settings({
   const [importCount, setImportCount] = useState(0);
   const [editId, setEditId] = useState("");
   const [editRevision, setEditRevision] = useState<string | undefined>();
-  const [modelBusy, setModelBusy] = useState(false);
+  const [modelPending, setModelPending] = useState("");
+  const modelBusy = !!modelPending;
+  const [chatTest, setChatTest] = useState<ChatTest>();
   const [availableModels, setAvailableModels] = useState<string[]>([]);
   const [providerChoice, setProviderChoice] = useState("");
   const providers = state.data?.providers || [];
@@ -356,6 +368,18 @@ export function Settings({
     (editId || url ? "custom" : "pick");
   const selectedProvider = providers.find((p: any) => p.id === providerId);
   const blockedProvider = selectedProvider?.runtime_supported === false;
+  const custom = providerId === "custom";
+  const addressInput = useRef<HTMLInputElement>(null);
+  const addressCaret = useRef<number | null>(null);
+  // Editing a preset URL moves the field out of Advanced. Continue typing at the same offset.
+  useLayoutEffect(() => {
+    if (!custom || addressCaret.current === null) return;
+    addressInput.current?.focus();
+    addressInput.current?.setSelectionRange(addressCaret.current, addressCaret.current);
+    addressCaret.current = null;
+  }, [custom]);
+  const canProbe = !blockedProvider && !!(editId || (url.trim() && key.trim()));
+  const canTest = canProbe && !!model.trim();
   const [discovery, setDiscovery] = useState<{
     list_url: string;
     fetched_at: number;
@@ -367,7 +391,9 @@ export function Settings({
   useEffect(() => {
     setAvailableModels([]);
     setDiscovery(undefined);
+    setConnectionError("");
   }, [url, key, editId]);
+  useEffect(() => setChatTest(undefined), [url, key, editId, model]);
 
   function resetModelForm() {
     setEditId("");
@@ -397,6 +423,8 @@ export function Settings({
     setDiscovery(undefined);
     setAdvanced(false);
     setConnectionError("");
+    setNote("");
+    settingRoot.current?.querySelector(".settings-model-form")?.scrollIntoView({ block: "start" });
   }
 
   // 按原档案与配置修订开始编辑。存在未保存输入时通过 UiDialog 确认后再切换。
@@ -423,46 +451,44 @@ export function Settings({
   }
 
   // 将模型操作绑定到已读取修订，按新增、更新或探测结果刷新配置及界面反馈。
-  async function write(body: object) {
+  async function write(body: { act: string; [key: string]: unknown }) {
     if (modelBusy) return;
-    setModelBusy(true);
+    const action = body.act;
+    setModelPending(action);
+    setNote("");
+    setConnectionError("");
+    setChatTest(undefined);
     try {
       const result = await api(
         "/api/models",
         {
           ...body,
           expectedRevision:
-            (body as any).act === "save" && editId ? editRevision : state.data?.revision,
+            action === "save" && editId ? editRevision : state.data?.revision,
         },
-        (body as any).act === "probe",
+        action === "probe" || action === "test_chat",
       );
-      if (result.ok === false) throw Error(result.error || result.why || "模型配置未保存");
-      const action = (body as { act: string }).act;
+      if (action === "test_chat") {
+        setChatTest({ status: result.chatStatus, ms: result.elapsedMs });
+        return;
+      }
       if (action === "import_env") setImportCount(result.ids?.length ?? 0);
       setNote(
         action === "probe"
           ? "已读取模型列表，未更改配置"
           : action === "save"
-            ? "模型连接已保存"
+            ? body.useAsDefault ? "已保存并设为默认，下次运行时生效。" : "模型连接已保存"
             : action === "select"
-              ? (body as { role?: string }).role === "vision"
+              ? body.role === "vision"
                 ? "视觉核心模型已更新"
-                : (body as { role?: string }).role === "atlas"
+                : body.role === "atlas"
                   ? "图谱副核心模型已更新"
                   : "默认模型已更新"
               : action === "del"
                 ? "模型连接已删除"
                 : "已导入 {count} 份模型配置",
       );
-      if ((body as any).act === "save") {
-        setKey("");
-        setEditId("");
-        setEditRevision(undefined);
-        setName("");
-        setURL("");
-        setModel("");
-        setProviderChoice("");
-      }
+      if (action === "save") resetModelForm();
       if (Array.isArray(result.models)) {
         setConnectionError("");
         setAvailableModels(
@@ -477,26 +503,22 @@ export function Settings({
       }
       await state.refetch({ throwOnError: true });
     } catch (e) {
-      if ((body as any).act === "probe") {
+      const message = e instanceof Error ? e.message : String(e);
+      if (action === "test_chat") {
+        const status = e instanceof APIError && Object.hasOwn(chatTestMessages, e.code)
+          ? e.code as ChatTest["status"] : "invalid";
+        setChatTest({ status, detail: message });
+      } else if (action === "probe") {
         setAvailableModels([]);
         setDiscovery(undefined);
-      }
-      const message = e instanceof Error ? e.message : String(e);
-      if ((body as any).act === "probe") {
         setConnectionError(message);
-        setNote(
-          message.includes("401")
-            ? "连接失败（HTTP 401），请检查 Key 和账户。"
-            : message.includes("404")
-              ? "此服务未提供模型目录，可手动填写模型。"
-              : "连接未完成，请检查服务与 Key。",
-        );
+        if (!custom) setAdvanced(true);
       } else {
         setNote("");
         onError(e);
       }
     } finally {
-      setModelBusy(false);
+      setModelPending("");
     }
   }
 
@@ -533,8 +555,15 @@ export function Settings({
     setModel("");
     setNote("");
     setConnectionError("");
-    setAdvanced(id === "custom" || !!p?.requires_endpoint);
+    setAdvanced(!!p?.requires_endpoint);
   };
+
+  function saveModel(useAsDefault = false) {
+    void write({
+      act: "save", id: editId, name: name.trim() || model.trim(), base_url: url.trim(),
+      model: model.trim(), api_key: key.trim(), ...(useAsDefault ? {useAsDefault} : {}),
+    });
+  }
 
   function go(page: string, item?: string) {
     setTab(page);
@@ -552,6 +581,29 @@ export function Settings({
 
   const highlight = (id: string) => jump?.item === id || undefined;
   const profiles: any[] = state.data?.profiles || [];
+  const addressField = (
+    <input ref={addressInput} autoComplete="off" placeholder={t("API 地址")} title={editId ? saved?.base_url : undefined}
+      value={url} onChange={e => {
+        setURL(e.target.value);
+        setNote("");
+        if (!custom && !selectedProvider?.requires_endpoint) {
+          if (e.currentTarget === document.activeElement) addressCaret.current = e.currentTarget.selectionStart;
+          setProviderChoice("custom");
+        }
+      }}/>
+  );
+  const modelField = (
+    <input autoComplete="off" placeholder={t("模型名称")} list="settings-model-list"
+      value={model} onChange={e => setModel(e.target.value)}/>
+  );
+  const modelList = (
+    <select id="settings-model-select" aria-label={t("可用模型")}
+      disabled={!availableModels.length} hidden={custom && !availableModels.length}
+      value={availableModels.includes(model) ? model : ""} onChange={e => setModel(e.target.value)}>
+      <option value="">{availableModels.length ? t("选择模型") : t("连接后自动读取")}</option>
+      {availableModels.map(m => <option key={m} value={m}>{m}</option>)}
+    </select>
+  );
 
   return (
     <section
@@ -999,6 +1051,169 @@ export function Settings({
               <InlineAlert tone="danger" title={t("模型配置暂不可读取。")} description={String(state.data.error)} />
             )}
 
+            <div className="settings-card settings-model-form">
+              <div className="settings-card-header">
+                <h3>{editId ? t("修改连接") : t("连接模型")}</h3>
+                {editId && <Badge tone="accent">{t("正在编辑")}</Badge>}
+              </div>
+              <div className="settings-form-grid" data-custom={custom || undefined}>
+                <label>
+                  <span>{t("供应商")}</span>
+                  <select aria-label={t("模型供应商")} value={providerId} onChange={e => chooseProvider(e.target.value)}>
+                    <option value="pick" disabled>{t("选择供应商")}</option>
+                    <option value="custom">{t("自定义兼容端点")}</option>
+                    {Array.from(new Set(providers.map((p: any) => p.group || "其他服务"))).map(group => (
+                      <optgroup
+                        key={String(group)}
+                        label={typeof group === "string" && isUiMessage(group) ? t(group) : String(group)}
+                      >
+                        {providers
+                          .filter((p: any) => (p.group || "其他服务") === group)
+                          .map((p: any) => (
+                            <option key={p.id} value={p.id}>
+                              {isUiMessage(p.name) ? t(p.name) : p.name}
+                            </option>
+                          ))}
+                      </optgroup>
+                    ))}
+                  </select>
+                </label>
+                {custom && <label>
+                  <span>{t("API 地址")}</span>
+                  {addressField}
+                  {editId && !url && <small>{t("留空沿用已保存的地址")} · {saved?.base_url}</small>}
+                </label>}
+                <label data-setting-item="key" data-highlight={highlight("key")}>
+                  <span>API Key</span>
+                  <input
+                    autoComplete="off"
+                    type="password"
+                    placeholder={editId ? t("留空沿用已保存的 Key") : t("粘贴 API Key")}
+                    value={key}
+                    disabled={providerId === "pick" || blockedProvider}
+                    onChange={e => { setKey(e.target.value); setNote(""); }}
+                  />
+                </label>
+                {custom ? <div className="model-id-field">
+                  <label><span>{t("模型 ID")}</span>{modelField}</label>
+                  {modelList}
+                </div> : <label>
+                  <span>{t("模型")}</span>
+                  {modelList}
+                </label>}
+              </div>
+              {custom && <small className="model-connect-tip">{t("可手填模型 ID，或读取目录后选择。")}</small>}
+              {discovery && model && !availableModels.includes(model) && (
+                <small>{t("原模型已保留，可重新选择。")}</small>
+              )}
+              {blockedProvider && <InlineAlert tone="warning" title={t("这个接口暂未适配，请选择其他供应商。")} />}
+              <div className="settings-form-actions">
+                <button
+                  type="button"
+                  className={custom ? undefined : "primary"}
+                  disabled={!canProbe}
+                  onClick={() => void write({ act: "probe", base_url: url.trim(), api_key: key.trim(), id: editId || undefined })}
+                >
+                  {modelPending === "probe" ? t("连接中…") : t("连接并获取模型")}
+                </button>
+                <button type="button" disabled={!canTest} aria-describedby="chat-test-hint"
+                  onClick={() => void write({
+                    act: "test_chat", base_url: url.trim(), api_key: key.trim(), id: editId || undefined, model: model.trim(),
+                  })}>
+                  {modelPending === "test_chat" ? t("测试中…") : t("测试对话")}
+                </button>
+                <button type="button" disabled={!canTest} onClick={() => saveModel()}>
+                  {t("保存模型")}
+                </button>
+                <button type="button" className="primary" disabled={!canTest} onClick={() => saveModel(true)}>
+                  {t("保存并设为默认")}
+                </button>
+                {editId && (
+                  <Button
+                    variant="ghost"
+                    size="md"
+                    onClick={() => {
+                      if (!dirty) {
+                        resetModelForm();
+                        return;
+                      }
+                      setConfirmState({
+                        title: t("取消编辑"),
+                        body: t("取消未保存的修改？"),
+                        confirmLabel: t("放弃修改"),
+                        tone: "danger",
+                        onConfirm: () => {
+                          setConfirmState(undefined);
+                          resetModelForm();
+                        },
+                      });
+                    }}
+                  >
+                    {t("取消编辑")}
+                  </Button>
+                )}
+              </div>
+
+              <small className="model-connect-tip" id="chat-test-hint">{t("点击「测试对话」会发送一句简短测试，可能产生用量。")}</small>
+              {chatTest && <div className="model-chat-status" data-status={chatTest.status}>
+                <InlineAlert tone={chatTest.status === "ok" ? "success" : "danger"}
+                  title={t(chatTestMessages[chatTest.status], { ms: chatTest.ms ?? 0 })} description={chatTest.detail}/>
+              </div>}
+              {connectionError && <div className="settings-note">
+                <InlineAlert tone="warning" title={t("未读到模型目录，仍可手填模型 ID 测试对话。")} description={connectionError}/>
+              </div>}
+              {note && <div className="settings-note">
+                <InlineAlert tone="info" title={t(note, { count: importCount })} />
+              </div>}
+              <details className="model-advanced" open={advanced} onToggle={e => setAdvanced(e.currentTarget.open)}>
+                <summary>{t("高级连接选项")}</summary>
+                <div className="settings-fields">
+                  <input
+                    autoComplete="off"
+                    placeholder={t("档案名称")}
+                    aria-label={t("显示名称（可选）")}
+                    value={name}
+                    onChange={e => setName(e.target.value)}
+                  />
+                  {!custom && <>{addressField}{modelField}<small>
+                    {t("自定义地址或未提供模型目录时使用。")}
+                    {selectedProvider?.requires_endpoint && selectedProvider.endpoint_hint}
+                  </small></>}
+                </div>
+              </details>
+              <datalist id="settings-model-list">
+                {availableModels.map(m => (
+                  <option key={m} value={m} />
+                ))}
+              </datalist>
+
+              {selectedProvider && (
+                <details aria-label={t("供应商接入说明")}>
+                  <summary>{t("服务信息")}</summary>
+                  <p>{selectedProvider.note || t("模型以接口返回为准。")}</p>
+                  <a href={selectedProvider.docs_url} target="_blank" rel="noreferrer">{t("官方接入说明")}</a>
+                </details>
+              )}
+              {discovery && (
+                <details aria-label={t("模型列表来源")}>
+                  <summary>{t("模型来源 · {count} 项", { count: availableModels.length })}</summary>
+                  <p>
+                    {discovery.list_url} · {new Date(discovery.fetched_at * 1000).toLocaleString(locale)}
+                  </p>
+                  {discovery.provider ? (
+                    <a href={discovery.provider.docs_url} target="_blank" rel="noreferrer">{t("官方模型文档")}</a>
+                  ) : (
+                    <p>{t("自定义网关：尚未核实官方网页。")}</p>
+                  )}
+                  <p>
+                    {isUiMessage(discovery.availability) ? t(discovery.availability) : discovery.availability}
+                    {discovery.omitted ? " " + t("{count} 项未展示。", { count: discovery.omitted }) : ""}
+                    {discovery.has_more ? " " + t("还有后续目录页。") : ""}
+                  </p>
+                </details>
+              )}
+            </div>
+
             <div className="settings-card settings-saved-models-card" data-setting-item="saved-models">
               <div className="settings-card-header">
                 <div className="settings-card-title-group">
@@ -1030,7 +1245,7 @@ export function Settings({
                 </div>
               </div>
               {!profiles.length ? (
-                <p className="settings-empty-hint">{t("暂无已保存的模型连接，请在下方选择供应商并连接。")}</p>
+                <p className="settings-empty-hint">{t("暂无已保存的模型连接。")}</p>
               ) : (
                 <div className="settings-saved-models-list">
                   {profiles.map((p: any) => {
@@ -1165,185 +1380,10 @@ export function Settings({
                 </select>
               </label>
             </div>
-
-            <div className="settings-card settings-model-form">
-              <div className="settings-card-header">
-                <h3>{editId ? t("修改连接") : t("连接模型")}</h3>
-                {editId && <Badge tone="accent">{t("正在编辑")}</Badge>}
-              </div>
-              <div className="settings-form-grid">
-                <label>
-                  <span>{t("供应商")}</span>
-                  <select aria-label={t("模型供应商")} value={providerId} onChange={e => chooseProvider(e.target.value)}>
-                    <option value="pick" disabled>{t("选择供应商")}</option>
-                    <option value="custom">{t("自定义兼容端点")}</option>
-                    {Array.from(new Set(providers.map((p: any) => p.group || "其他服务"))).map(group => (
-                      <optgroup
-                        key={String(group)}
-                        label={typeof group === "string" && isUiMessage(group) ? t(group) : String(group)}
-                      >
-                        {providers
-                          .filter((p: any) => (p.group || "其他服务") === group)
-                          .map((p: any) => (
-                            <option key={p.id} value={p.id}>
-                              {isUiMessage(p.name) ? t(p.name) : p.name}
-                            </option>
-                          ))}
-                      </optgroup>
-                    ))}
-                  </select>
-                </label>
-                <label data-setting-item="key" data-highlight={highlight("key")}>
-                  <span>API Key</span>
-                  <input
-                    autoComplete="off"
-                    type="password"
-                    placeholder={editId ? t("留空沿用已保存的 Key") : t("粘贴 API Key")}
-                    value={key}
-                    disabled={providerId === "pick" || blockedProvider}
-                    onChange={e => setKey(e.target.value)}
-                  />
-                </label>
-                <label>
-                  <span>{t("模型")}</span>
-                  <select
-                    id="settings-model-select"
-                    aria-label={t("可用模型")}
-                    disabled={!availableModels.length}
-                    value={availableModels.includes(model) ? model : ""}
-                    onChange={e => setModel(e.target.value)}
-                  >
-                    <option value="">{availableModels.length ? t("选择模型") : t("连接后自动读取")}</option>
-                    {availableModels.map(m => (
-                      <option key={m} value={m}>{m}</option>
-                    ))}
-                  </select>
-                </label>
-              </div>
-              {discovery && model && !availableModels.includes(model) && (
-                <small>{t("原模型已保留，可重新选择。")}</small>
-              )}
-              {blockedProvider && <InlineAlert tone="warning" title={t("这个接口暂未适配，请选择其他供应商。")} />}
-              <div className="settings-form-actions">
-                <button
-                  type="button"
-                  className="primary"
-                  disabled={blockedProvider || (!editId && (!url || !key))}
-                  onClick={() => void write({ act: "probe", base_url: url, api_key: key, id: editId || undefined })}
-                >
-                  {modelBusy ? t("连接中…") : t("连接并获取模型")}
-                </button>
-                <button
-                  type="button"
-                  disabled={blockedProvider || !model || (!editId && (!url || !key))}
-                  onClick={() =>
-                    void write({
-                      act: "save",
-                      id: editId,
-                      name: name.trim() || model,
-                      base_url: url,
-                      model,
-                      api_key: key,
-                    })
-                  }
-                >
-                  {t("保存模型")}
-                </button>
-                {editId && (
-                  <Button
-                    variant="ghost"
-                    size="md"
-                    onClick={() => {
-                      if (!dirty) {
-                        resetModelForm();
-                        return;
-                      }
-                      setConfirmState({
-                        title: t("取消编辑"),
-                        body: t("取消未保存的修改？"),
-                        confirmLabel: t("放弃修改"),
-                        tone: "danger",
-                        onConfirm: () => {
-                          setConfirmState(undefined);
-                          resetModelForm();
-                        },
-                      });
-                    }}
-                  >
-                    {t("取消编辑")}
-                  </Button>
-                )}
-              </div>
-
-              <details className="model-advanced" open={advanced} onToggle={e => setAdvanced(e.currentTarget.open)}>
-                <summary>{t("高级连接选项")}</summary>
-                <div className="settings-fields">
-                  <input
-                    autoComplete="off"
-                    placeholder={t("档案名称")}
-                    aria-label={t("显示名称（可选）")}
-                    value={name}
-                    onChange={e => setName(e.target.value)}
-                  />
-                  <input
-                    autoComplete="off"
-                    placeholder={t("API 地址")}
-                    value={url}
-                    onChange={e => {
-                      setURL(e.target.value);
-                      if (!selectedProvider?.requires_endpoint) setProviderChoice("custom");
-                    }}
-                  />
-                  <input
-                    autoComplete="off"
-                    placeholder={t("模型名称")}
-                    list="settings-model-list"
-                    value={model}
-                    onChange={e => setModel(e.target.value)}
-                  />
-                  <small>
-                    {t("自定义地址或未提供模型目录时使用。")}
-                    {selectedProvider?.requires_endpoint && selectedProvider.endpoint_hint}
-                  </small>
-                </div>
-              </details>
-              <datalist id="settings-model-list">
-                {availableModels.map(m => (
-                  <option key={m} value={m} />
-                ))}
-              </datalist>
-
-              {selectedProvider && (
-                <details aria-label={t("供应商接入说明")}>
-                  <summary>{t("服务信息")}</summary>
-                  <p>{selectedProvider.note || t("模型以接口返回为准。")}</p>
-                  <a href={selectedProvider.docs_url} target="_blank" rel="noreferrer">{t("官方接入说明")}</a>
-                </details>
-              )}
-              {discovery && (
-                <details aria-label={t("模型列表来源")}>
-                  <summary>{t("模型来源 · {count} 项", { count: availableModels.length })}</summary>
-                  <p>
-                    {discovery.list_url} · {new Date(discovery.fetched_at * 1000).toLocaleString(locale)}
-                  </p>
-                  {discovery.provider ? (
-                    <a href={discovery.provider.docs_url} target="_blank" rel="noreferrer">{t("官方模型文档")}</a>
-                  ) : (
-                    <p>{t("自定义网关：尚未核实官方网页。")}</p>
-                  )}
-                  <p>
-                    {isUiMessage(discovery.availability) ? t(discovery.availability) : discovery.availability}
-                    {discovery.omitted ? " " + t("{count} 项未展示。", { count: discovery.omitted }) : ""}
-                    {discovery.has_more ? " " + t("还有后续目录页。") : ""}
-                  </p>
-                </details>
-              )}
-              {connectionError && <InlineAlert tone="danger" title={t("连接详情")} description={connectionError} />}
-            </div>
           </fieldset>
         </section>
 
-        {note && (
+        {note && tab !== "models" && (
           <div className="settings-note">
             <InlineAlert tone="info" title={t(note, { count: importCount })} />
           </div>

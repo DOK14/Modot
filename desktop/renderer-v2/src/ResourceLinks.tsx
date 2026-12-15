@@ -4,8 +4,10 @@ import { useUiLanguage } from "./UiLanguage";
 import {createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode} from "react";
 import {createPortal} from "react-dom";
 import {api, APIError} from "./client";
+import {FileTypeIcon} from "./FileTypeIcon";
 import type {FileContent,LinkedWorkroomFile,WorkspaceTextPage} from "./generated";
 import type {WorkroomFileTarget} from "./WorkroomChangeLink";
+import type {ReviewLocation} from "./InlineCodeChanges";
 import {resourceOpeners, type ResourceLink, type ResourceOpener, type ResourceTarget} from "./resourceOpeners";
 import "./workroom-file-context-menu.css";
 
@@ -16,7 +18,8 @@ export type ResourceSidePage = WebLinkPage | ImageArtifactPage | {kind:"file"; i
 export const ResourceLinkOwner = createContext<string | undefined>(undefined);
 
 type LinkActions = {
-  activate:(event:MouseEvent<HTMLAnchorElement>,link:ResourceLink,owner?:string)=>void;
+  activate:(event:MouseEvent<HTMLAnchorElement>,link:ResourceLink,owner?:string,onOpened?:()=>void)=>void;
+  nativeFile:(event:MouseEvent<HTMLElement>,target:LinkedFileTarget,action:NativeAction)=>void;
   showMenu:(event:MouseEvent<HTMLAnchorElement>,link:ResourceLink,owner?:string)=>void;
   showFileMenu:(event:MouseEvent<HTMLElement>,target:LinkedFileTarget)=>void;
 };
@@ -31,17 +34,30 @@ type Menu = {
 
 export type LinkedFileContentPage = FileContent | WorkspaceTextPage;
 
-function fileQuery(
+export function ConversationFileLink({conversationId,resourceId,path,children,onOpened,review}:{
+  conversationId:string; resourceId:string; path:string; children?:ReactNode; onOpened?:()=>void; review?:ReviewLocation;
+}) {
+  const actions=useResourceLinks();
+  const link:ResourceLink={kind:"file",href:path,path,resourceId,review};
+  return <a className="conversation-file-link" href="#" title={path}
+    onClick={event=>actions?.activate(event,link,conversationId,onOpened)}
+    onContextMenu={event=>actions?.showMenu(event,link,conversationId)}>
+    <FileTypeIcon path={path} filled/>{children??path}
+  </a>;
+}
+
+export function fileQuery(
   conversationId:string,
   path:string,
-  file?:LinkedWorkroomFile,
+  file?:{resourceId?:string;scopeRevision?:string},
   expectedPath?:string,
   page?:{after:number;revision:string},
 ) {
   return new URLSearchParams({
     conversationId,
     path,
-    ...(file?{resourceId:file.resourceId,scopeRevision:file.scopeRevision}:{}),
+    ...(file?.resourceId?{resourceId:file.resourceId}:{}),
+    ...(file?.scopeRevision?{scopeRevision:file.scopeRevision}:{}),
     ...(expectedPath?{absolutePath:expectedPath}:{}),
     ...(page?{after:String(page.after),revision:page.revision}:{}),
   }).toString().replaceAll("..","%2E%2E");
@@ -76,14 +92,14 @@ async function readWholeLinkedFile(file:LinkedWorkroomFile, stillCurrent:()=>boo
 async function resolveFile(target:ResourceTarget):Promise<LinkedFileTarget> {
   if(target.kind!=="file"||!target.conversationId)throw Error("文件链接需要所属会话");
   const previous=target.file;
-  const file=await api<LinkedWorkroomFile>("/api/v2/workroom/linked-file?"+fileQuery(target.conversationId,previous?.path??target.path,previous));
+  const file=await api<LinkedWorkroomFile>("/api/v2/workroom/linked-file?"+fileQuery(target.conversationId,previous?.path??target.path,previous??target));
   if(previous&&(file.resourceId!==previous.resourceId||file.scopeRevision!==previous.scopeRevision||
     file.absolutePath!==previous.absolutePath))throw Error("文件所在的检出目录或位置已变化，请重新打开链接");
   return {...target,file};
 }
 
 function reviewable(target:ResourceTarget):target is LinkedFileTarget {
-  return target.kind==="file"&&!!target.file?.revision&&target.file.mode!=="binary";
+  return target.kind==="file"&&!!target.file&&(!!target.file.revision||target.file.mode==="binary");
 }
 
 type NativeAction = Parameters<Window["workbench"]["linkedFileAction"]>[0]["action"];
@@ -131,8 +147,8 @@ export function ResourceLinks({owner,scope,onWeb,onFile,onReview,children}:{
     {id:"file-reveal",label:t("在资源管理器中定位"),accepts:localFile,open:native("reveal")},
     {id:"file-save",label:t("另存为…"),accepts:localFile,open:native("save")},
     {id:"file-copy-path",label:t("复制路径"),accepts:localFile,open:t=>{if(localFile(t))return copy(t.file.absolutePath,"文件路径已复制");}},
-    {id:"file-copy-content",label:t("复制文件内容"),accepts:reviewable,open:async t=>{
-      if(!reviewable(t))return;
+    {id:"file-copy-content",label:t("复制文件内容"),accepts:t=>reviewable(t)&&t.file.mode!=="binary",open:async t=>{
+      if(!reviewable(t)||t.file.mode==="binary")return;
       const openedFor={serial:serial.current,scope:currentScope.current};
       const stillCurrent=()=>serial.current===openedFor.serial&&currentScope.current===openedFor.scope;
       const text=await readWholeLinkedFile(t.file,stillCurrent);
@@ -210,14 +226,17 @@ export function ResourceLinks({owner,scope,onWeb,onFile,onReview,children}:{
   function showMenu(event:MouseEvent<HTMLAnchorElement>,link:ResourceLink,source?:string) {
     showTargetMenu(event,linkTarget(event,link,source));
   }
-  function activate(event:MouseEvent<HTMLAnchorElement>,link:ResourceLink,source?:string) {
+  function nativeFile(event:MouseEvent<HTMLElement>,target:LinkedFileTarget,action:NativeAction) {
+    void choose("file-"+action,{...menuAt(event,target),pending:false});
+  }
+  function activate(event:MouseEvent<HTMLAnchorElement>,link:ResourceLink,source?:string,onOpened?:()=>void) {
     event.preventDefault();
     const target=linkTarget(event,link,source);
     if(target.kind==="file"){
       const next={...menuAt(event,target),autoOpen:true};
       setMenu(undefined);
       resolveMenuFile(next,resolved=>{
-        if(reviewable(resolved))onReview(resolved);
+        if(reviewable(resolved)){onOpened?.();onReview(resolved);}
         else setMenu({...next,target:resolved,pending:false});
       });
       return;
@@ -279,7 +298,7 @@ export function ResourceLinks({owner,scope,onWeb,onFile,onReview,children}:{
     }
   }
 
-  return <Actions.Provider value={{activate,showMenu,showFileMenu:showTargetMenu}}>{children}
+  return <Actions.Provider value={{activate,showMenu,showFileMenu:showTargetMenu,nativeFile}}>{children}
     {visible&&createPortal(<div className="workroom-file-context-menu resource-link-menu" aria-label={t("链接打开方式")}
       role="group" tabIndex={-1} ref={panel}>
       {visible.approvalRequired && visible.target.kind==="file" ? <div className="resource-link-approval">

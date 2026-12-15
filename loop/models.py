@@ -250,13 +250,15 @@ def user_action(body):
     from .filelock import FileLock
 
     act = str(body.get("act") or "save").strip().lower()
-    if act == "probe":
-        return probe(
+    if act in ("probe", "test_chat"):
+        connection = dict(
             base_url=str(body.get("base_url") or ""),
             api_key=str(body.get("api_key") or ""),
             pid=str(body.get("id") or ""),
-            role=str(body.get("role") or "main"),
         )
+        if act == "test_chat":
+            return _test_chat(**connection, model=str(body.get("model") or ""))
+        return probe(**connection, role=str(body.get("role") or "main"))
     if act == "capabilities":
         return refresh_capabilities(str(body.get("id") or ""), body.get("expectedRevision"))
     with FileLock(path().with_suffix(".lock")):
@@ -281,6 +283,7 @@ def user_action(body):
                 model=str(body.get("model") or ""),
                 max_tokens=body.get("max_tokens"),
                 max_output_tokens=body.get("max_output_tokens"),
+                use_as_default=body.get("useAsDefault") is True,
             )
         if act == "reasoning":
             return set_reasoning(str(body.get("id") or ""), body.get("reasoningEffort"))
@@ -364,7 +367,7 @@ def set_reasoning(pid, effort):
 
 
 def _clean_url(u: str) -> str:
-    u = str(u or "").strip().rstrip("/")
+    u = str(u or "").strip().rstrip("/").removesuffix("/chat/completions").rstrip("/")
     if u and not (u.startswith("http://") or u.startswith("https://")):
         return ""
     return u
@@ -390,6 +393,7 @@ def upsert(
     model: str = "",
     max_tokens=None,
     max_output_tokens=None,
+    use_as_default=False,
 ) -> dict:
     """新增或改一份档案。`api_key` 留空 = 不改（和原来那个面板的约定一致）。"""
     d = load()
@@ -440,13 +444,16 @@ def upsert(
         # 同一个 id 已经在（同名字同端点同模型）⇒ 覆盖，不要存两份
         d["profiles"] = [p for p in d["profiles"] if p.get("id") != x["id"]]
         d["profiles"].append(x)
-        if not d.get("main"):
+        if use_as_default or not d.get("main"):
             d["main"] = x["id"]
         r = save(d)
         if not r.get("ok"):
             return r
+        from .limits import remember_selection
+        remember_selection(x)
         return {"ok": True, "id": x["id"], "note": "存好了：%s" % x["name"]}
 
+    url = url or _clean_url(cur.get("base_url") or "")
     if url and url != _clean_url(cur.get("base_url") or "") and not str(api_key or "").strip():
         return dict(ok=False,error="API 地址已改变，请为新地址重新填写 Key；未复用原档案密钥")
     if ((url and url != _clean_url(cur.get("base_url") or ""))
@@ -473,9 +480,13 @@ def upsert(
         else:
             cur[field] = value
     cur["at"] = _now()
+    if use_as_default:
+        d["main"] = cur["id"]
     r = save(d)
     if not r.get("ok"):
         return r
+    from .limits import remember_selection
+    remember_selection(cur)
     return {"ok": True, "id": cur["id"], "note": "改好了：%s" % cur.get("name")}
 
 
@@ -701,6 +712,102 @@ def resolve(role: str = "main") -> dict:
     return out
 
 
+def _connection(base_url, api_key, pid, *, role=None):
+    """目录和对话测试使用同一份表单，只有原地址才可以沿用已保存的密钥。"""
+    from urllib.parse import urlsplit
+
+    prof = next((x for x in load()["profiles"] if x["id"] == pid), None) if pid else None
+    if pid and prof is None:
+        raise ValueError("待查询档案已经不存在，请刷新后重选")
+    original = _clean_url((prof or {}).get("base_url", ""))
+    base = _clean_url(base_url) if base_url else original
+    key = str(api_key or "").strip()
+    source = (prof or {}).get("name") or ""
+    if prof and not key:
+        if base != original:
+            raise ValueError("API 地址已改变，请为新地址重新填写 Key；未发送原档案密钥")
+        key = prof.get("api_key", "").strip()
+    if not prof and role and not base_url and not api_key:
+        route = resolve(role)
+        base, key = _clean_url(route.get("base_url")), route.get("api_key", "").strip()
+        source = "当前生效的那套"
+    if not base or not key:
+        raise ValueError("请先填写 API 地址和 Key")
+    try:
+        parsed = urlsplit(base)
+        if (not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment
+                or any(ord(c) < 33 for c in base) or "\\" in base):
+            raise ValueError()
+        parsed.port
+    except ValueError:
+        raise ValueError("请填写不含账号、查询参数或片段的 HTTP(S) API 地址") from None
+    if any(ord(c) < 32 for c in key):
+        raise ValueError("Key 包含无效控制字符，未发送请求")
+    return base, key, source, (prof or {}).get("model", "")
+
+
+def _test_chat(base_url, api_key, pid, model):
+    """只发一次固定的流式问候，不启动任务、不传历史和工具，也不向界面转发响应原文。"""
+    import http.client
+    import urllib.error
+    import urllib.request
+    from .limits import endpoint_opener
+    from .provider import ProviderError, stream_reply
+
+    start = time.monotonic()
+
+    def report(status, why=""):
+        elapsed = int((time.monotonic() - start) * 1000)
+        result = dict(ok=status == "ok", chatStatus=status, elapsedMs=elapsed)
+        if why:
+            result.update(code=status, error=why, why=why)
+        return result
+
+    try:
+        base, key, _, saved_model = _connection(base_url, api_key, pid)
+    except ValueError as error:
+        return report("invalid", str(error))
+    model = model.strip() or saved_model
+    if not model or len(model) > 256 or any(ord(c) < 32 for c in model):
+        return report("invalid", "请填写有效的模型 ID")
+
+    service = model_source(base) or {}
+    body = dict(model=model, messages=[dict(role="user", content="Reply only OK.")],
+                stream=True, stream_options={"include_usage": True})
+    body[service.get("completion_limit_field", "max_tokens")] = 128
+    try:
+        request = urllib.request.Request(
+            base + "/chat/completions", data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json", **request_headers(base, key)})
+        with endpoint_opener().open(request, timeout=15) as response:
+            reply = stream_reply(response, strict=True)
+    except urllib.error.HTTPError as error:
+        status = error.code
+        error.close()
+        if status in (401, 403):
+            return report("auth", f"对话接口 HTTP {status}，请核对 Key 和模型访问权限")
+        if status in (402, 429):
+            return report("limit", f"对话接口 HTTP {status}，请核对余额、额度或请求频率")
+        if 300 <= status < 400:
+            return report("rejected", "对话接口发生重定向，未转发密钥，请填写最终 API 地址")
+        return report("rejected", f"对话接口 HTTP {status}，请核对 API 地址、模型 ID 和流式对话支持")
+    except ProviderError as error:
+        if error.kind == "auth":
+            return report("auth", "模型拒绝鉴权，请核对 Key 和模型访问权限")
+        if error.kind in ("balance", "rate_limit", "context_limit", "output_limit"):
+            return report("limit", "模型返回额度、频率或请求长度限制")
+        if error.kind in ("bad_request", "server"):
+            return report("rejected", "模型未受理对话请求，请核对模型 ID 和接口协议")
+        return report("invalid", "未收到完整的流式正文，请核对接口是否支持流式对话")
+    except (OSError, http.client.HTTPException):
+        return report("network", "对话接口连接失败或超时，请检查网络和 API 地址")
+    except (ValueError, TypeError, AttributeError):
+        return report("invalid", "请求或响应格式无效，请核对连接信息与流式对话协议")
+    if reply.stream_interrupted or not reply.text.strip() or reply.finish_reason not in ("", "stop", None):
+        return report("invalid", "未收到完整的对话正文，可能为空或已截断")
+    return report("ok")
+
+
 def probe(
     base_url: str = "",
     api_key: str = "",
@@ -723,43 +830,12 @@ def probe(
     """
     import urllib.error
     import urllib.request
-    from urllib.parse import urlsplit
-
-    d = load()
-    prof = next((x for x in d["profiles"] if x.get("id") == pid), None) if pid else None
-    if pid and prof is None:
-        return dict(ok=False, models=[], why="待查询档案已经不存在，请刷新后重选")
-    original_base = str((prof or {}).get("base_url") or "").strip().rstrip("/")
-    base = str(base_url or original_base).strip().rstrip("/")
-    key = api_key
-    src = (prof or {}).get("name") or ""
-    if prof and not key and base == original_base:
-        key = str(prof.get("api_key") or "")
-    elif prof and not key:
-        return dict(ok=False, models=[], why="API 地址已改变，请为新地址重新填写 Key；未发送原档案密钥")
-    if not prof and not base_url and not api_key:
-        r = resolve(role)
-        base = str(r.get("base_url") or "").strip().rstrip("/")
-        key = r.get("api_key") or ""
-        src = src or "当前生效的那套"
-    if not (base and key):
-        return {
-            "ok": False,
-            "models": [],
-            "why": "还没有端点和 key —— 先填上（或在「档案」里存一份）再拉",
-        }
+    from . import limits
 
     try:
-        parsed = urlsplit(base)
-        if (parsed.scheme not in ("http", "https") or not parsed.hostname
-                or parsed.username or parsed.password or parsed.query or parsed.fragment
-                or any(ord(c) < 33 for c in base) or "\\" in base):
-            raise ValueError()
-        parsed.port
-    except ValueError:
-        return dict(ok=False, models=[], why="请填写不含账号、查询参数或片段的 HTTP(S) API 地址")
-    if any(ord(c) < 32 for c in key):
-        return dict(ok=False, models=[], why="Key 包含无效控制字符，未发送请求")
+        base, key, src, _ = _connection(base_url, api_key, pid, role=role)
+    except ValueError as error:
+        return dict(ok=False, models=[], why=str(error))
 
     src = public_name(src, base)
 
@@ -774,15 +850,8 @@ def probe(
     req = urllib.request.Request(
         base + "/models", headers=request_headers(base, key)
     )
-    class NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, newurl):
-            return None
     try:
-        # ★ 和 provider / mcp 用**同一个出口**（默认直连）——
-        #   否则"拉取可用模型"会被同一个会失效的系统代理拖住。
-        from . import netpath as _NP
-
-        opener = _NP.opener(handlers=(NoRedirect(),))
+        opener = limits.endpoint_opener()
         with opener.open(req, timeout=timeout) as r:
             payload = r.read(1024 * 1024 + 1)
             if len(payload) > 1024 * 1024:
@@ -822,7 +891,7 @@ def probe(
             "source": src,
             "why": "端点未返回有效JSON，原配置未修改",
         }
-    items = j.get("data") if isinstance(j, dict) else j
+    items = limits.catalogue_items(j)
     if not isinstance(items, list):
         return {
             "ok": False,
@@ -833,7 +902,7 @@ def probe(
     names = set()
     omitted = 0
     for it in items:
-        nm = it.get("id") if isinstance(it, dict) else str(it)
+        nm = (it.get("id") or it.get("name")) if isinstance(it, dict) else str(it)
         if (
             not isinstance(nm, str)
             or not nm
@@ -957,9 +1026,10 @@ def probe(
                 pass
     selection = {}
     if selected_model:
-        from .limits import catalogue_limits
         selection = dict(selectedModelFound=bool(selected), selectedCapabilities=selected_caps,
-                         selectedLimits=catalogue_limits(selected, selected_caps))
+                         selectedLimits=limits.catalogue_limits(selected, selected_caps))
+    else:
+        limits.stage_catalogue(base, key, items, names, entries)
     return {
         "ok": True,
         "models": names,
