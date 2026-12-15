@@ -125,6 +125,19 @@ def _store(path, row):
         pass
 
 
+def effective_capabilities(route):
+    """手动探测的档案可能比拒绝后重查的目录旧。只收紧端点上限，不更改用户选项。"""
+    caps = route["capabilities"]
+    cached = _read(_cache_path(route))
+    if not cached:
+        return caps
+    narrowed = {}
+    for name, field in (("totalContextTokens", "total"), ("maxOutputTokens", "output")):
+        if caps.get(name) and cached[field] and cached[field] < caps[name]:
+            narrowed[name] = cached[field]
+    return {**caps, **narrowed}
+
+
 def remember_limits(route, row):
     """手动探测已保存时同步当前连接，避免继续套用刷新前的自动探测结果。"""
     path = _cache_path(route)
@@ -136,10 +149,31 @@ def remember_limits(route, row):
         pass
 
 
-def _catalogue(base_url, api_key, model, timeout):
+def remember_smaller_window(provider, previous, window):
+    """只更新刚被服务拒绝的总窗口，不把单次可用的剩余空间当成输出上限。"""
+    path = _cache_path(dict(base_url=provider.base_url, model=provider.model,
+                            api_key=getattr(provider, "api_key", "")))
+    if not path.exists():
+        return
+    try:
+        with FileLock(path.with_suffix(".lock"), timeout=3):
+            row = _read(path)
+            if row and row["total"] == previous:
+                _store(path, dict(row, total=window, withHint=window))
+    except OSError:
+        # 当前请求仍可以按新窗口重算。
+        pass
+
+
+def _catalogue(base_url, api_key, model, timeout, *, rejected_output=None):
+    def usable(row):
+        # 并发会话可能已经更新了上限。锁内再核对，只让第一个收到拒绝的请求回源。
+        return row is not None and (not rejected_output or
+                                    (row["output"] is not None and row["output"] < rejected_output))
+
     path = _cache_path(dict(base_url=base_url, model=model, api_key=api_key))
     row = _read(path)
-    if row is not None:
+    if usable(row):
         return row
     # 每轮是不同的进程。只串行化同一连接的首次请求，等锁的进程复用先到的结果。
     lock = FileLock(path.with_suffix(".lock"), timeout=timeout)
@@ -151,7 +185,7 @@ def _catalogue(base_url, api_key, model, timeout):
         return _read(path)
     try:
         row = _read(path)
-        if row is None:
+        if not usable(row):
             row = _fetch(base_url, api_key, model, timeout)
             if row is not None:
                 _store(path, row)
@@ -161,11 +195,11 @@ def _catalogue(base_url, api_key, model, timeout):
 
 
 def probe_limits(base_url: str, api_key: str, model: str, timeout: float = 20.0, *,
-                 allow_input_hint: bool = True) -> tuple[int | None, int | None]:
+                 allow_input_hint: bool = True, rejected_output: int | None = None) -> tuple[int | None, int | None]:
     """只复用端点数据，不保存用户选定的窗口、输出预留或压缩门槛。"""
     if not (base_url and model) or not timeout:
         return None, None
-    row = _catalogue(base_url, api_key, model, timeout)
+    row = _catalogue(base_url, api_key, model, timeout, rejected_output=rejected_output)
     if row is None:
         return None, None
     return row["withHint" if allow_input_hint else "total"], row["output"]

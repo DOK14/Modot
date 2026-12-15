@@ -1,7 +1,7 @@
 // 把正在生成的消息按显示帧节奏平滑显现为可读正文，防高速流卡顿且收尾不跳动。
 // 主要引用方包括 `ConversationTimeline.tsx`。
 
-import {useEffect,useLayoutEffect,useMemo,useRef,useState} from "react";
+import {memo,useEffect,useLayoutEffect,useMemo,useRef,useState} from "react";
 import {Message} from "./Panels";
 import {useApplicationSettings} from "./ApplicationSettings";
 import {draftMarkdownPrefix,planDraftMarkdown} from "./streamingMarkdown";
@@ -29,7 +29,7 @@ function advanceByGraphemes(source: string, from: number, limit: number, count: 
 
 // Original display preference: reveal received text smoothly, or paint each
 // received block directly. Neither option hides a live response until final.
-export function StreamingMessage({text,streaming,reveal=false,reasoning=false,immediate=false,settle=false,visibleUntil,onEvidence,onRevealed}:{text:string;streaming:boolean;reveal?:boolean;reasoning?:boolean;immediate?:boolean;settle?:boolean;visibleUntil?:number;onEvidence?:(id:string)=>void;onRevealed?:()=>void}){
+export const StreamingMessage = memo(function StreamingMessage({text,streaming,reveal=false,reasoning=false,immediate=false,settle=false,visibleUntil,onEvidence,onRevealed}:{text:string;streaming:boolean;reveal?:boolean;reasoning?:boolean;immediate?:boolean;settle?:boolean;visibleUntil?:number;onEvidence?:(id:string)=>void;onRevealed?:()=>void}){
   const {display,reducedMotion}=useApplicationSettings();
   const typeOutput=!reducedMotion&&(reasoning||display.output==='type');
   const wasStreaming=useRef(streaming);
@@ -156,4 +156,4 @@ export function StreamingMessage({text,streaming,reveal=false,reasoning=false,im
   const draft=markdown?draftMarkdownPrefix(text,animate?Math.min(through,available):available,markdown):{text,suffix:""};
   const showCaret = !reasoning && (streaming || (animate && through < available));
   return <Message text={draft.text} markdownSuffix={draft.suffix} streaming={pending} fade={fade} liveCaret={showCaret} onEvidence={onEvidence}/>;
-}
+});

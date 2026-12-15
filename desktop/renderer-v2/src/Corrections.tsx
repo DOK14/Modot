@@ -1,7 +1,8 @@
 // 提交以原消息、动作或成果版本定位的纠正，并展示待处理和已应用记录。
 // 主要引用方包括 `AgentHome.tsx` 和 `ArtifactPane.tsx`。
 import { useRef, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
+import { usePanelQuery } from "./PanelVisibility";
 import { api } from "./client";
 import type { Correction, CorrectionPage, CorrectionTarget } from "./generated";
 
@@ -97,7 +98,7 @@ export function CorrectionQueue({
     [note, setNote] = useState(""),
     [busy, setBusy] = useState(false);
   const base = `/api/v2/conversations/threads/${conversationId}/corrections`;
-  const queue = useQuery<CorrectionPage>({
+  const queue = usePanelQuery<CorrectionPage>({
     queryKey: ["corrections", conversationId, before],
     queryFn: () => api(base + (before ? "?before=" + before : "")),
     refetchInterval: 2000,

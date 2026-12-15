@@ -1,5 +1,6 @@
-"""Recover authorised source-page facts for the selected task, without reopening its files."""
+"""Recover authorised read and write receipts without reopening the project files."""
 
+from hashlib import sha256
 import json
 from pathlib import Path
 import re
@@ -8,8 +9,165 @@ from . import context_archive, context_evidence, evidence, evidence_ranges, work
 from .code_service import RuntimeView
 from .context_manager import fingerprint
 from .filelock import read_text
-from .tool_results import source_receipt
+from .tool_results import source_receipt, write_receipt
 from .tools import current_call, reset_call, set_call
+
+
+WRITE_NOTICE = ("中断前已成功的写入，续做时勿重复执行。resourceId 是实际写入目录，"
+                "staged=true 表示当时写入沙箱草稿，只有 writeback=published 才已写回，"
+                "staged=false 表示直接写入原件。后续修改以当前文件和用户新要求为准")
+
+
+def visible_writes(writes, previous, bindings):
+    """自动建树发生在首个请求之后，逐笔核对实际检出，不借用原目录的读取权限。"""
+    from .projects import covers_reads
+
+    for item in writes:
+        rid = item.get("resourceId")
+        if bindings is None:
+            yield item
+        elif rid and rid in bindings and (previous or {}).get(rid) in (None, bindings[rid]):
+            yield item
+        elif not rid and previous is not None and covers_reads(bindings, previous):
+            yield item
+
+
+def _write_resource(directory, action, args, result):
+    rid = (result.get("checkout") or {}).get("resourceId") or result.get("resourceId") or args.get("resource_id")
+    if rid or not result.get("operationId"):
+        return rid
+    # 旧记录允许省略目录。用同一会话原操作的实际目标，不按重开时的默认目录猜。
+    from . import code_service
+    try:
+        prior = code_service.operation(directory.name, result["operationId"])
+    except W.Problem:
+        return None
+    if prior["operation"] == "write" and prior["source"].get("actionId") == action["action_id"]:
+        return prior["resourceId"]
+
+
+def _completed_writes(directory, state):
+    """工具按批返回，某一笔的完成事件和原始结果可能比整批回执更早落盘。"""
+    from .current_receipts import WRITES
+
+    run = state.get("run_id")
+    log = directory / "events.jsonl"
+    if not run or not log.exists():
+        return
+    calls, completed = {}, {}
+    with log.open("rb") as stream:
+        stream.seek(state.get("writeRunOffset") or 0)
+        for line in stream:
+            if not line.endswith(b"\n"):
+                break
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue  # 跟 Session.events 一样，跳过以往中断留下的半条记录。
+            if (row.get("run_id") != run or row.get("agent_id") or row.get("childId")
+                    or row.get("tool") not in WRITES):
+                continue
+            aid = row.get("action_id")
+            # 已入档的批次只需目录线索，不在恢复期间攒下整份文件正文。
+            if row.get("turn") != state.get("turns"):
+                row["args"] = {"resource_id": (row.get("args") or {}).get("resource_id")}
+            if row.get("act") == "action" and row.get("role") == "executor":
+                if row.get("state") == "running":
+                    calls[aid] = row
+                elif row.get("state") == "completed":
+                    completed[aid] = row
+            elif row.get("act") == "tool" and aid in completed:
+                # 旧记录只有整批返回时才写入模型调用编号。
+                if row.get("ok") is True:
+                    calls[aid] = row
+                else:
+                    completed.pop(aid)
+    for aid, action in completed.items():
+        ref = action.get("outputEvidence")
+        if not ref or ref.get("state") != "retained" or ref.get("id") != aid or not evidence.ACTION_ID.fullmatch(aid):
+            continue
+        path = W.file_path({"path": str(directory)}, "evidence-output/" + aid + ".json")
+        if not path.is_file():
+            continue
+        raw = path.read_bytes()
+        if sha256(raw).hexdigest() != ref["hash"]:
+            continue
+        result = json.loads(raw)
+        if result.get("ok") is True:
+            yield action, calls.get(aid, {}), result
+
+
+def _draft_id(revision):
+    # stage:<草稿编号>:<修改次数>。同一份草稿里每次编辑都会改变最后一段。
+    if isinstance(revision, str) and revision.startswith("stage:"):
+        return revision.split(":", 2)[1]
+
+
+def _attach_writebacks(receipts, state):
+    """接回旧草稿后，写回可能发生在新一轮，甚至早于本轮的最终回答。"""
+    if state.get("projectWritebackRunId") != state.get("run_id"):
+        return
+    settled = {}
+    for row in state.get("projectWriteback") or ():
+        draft = row.get("draftId") or _draft_id(row.get("revision"))
+        if draft:
+            settled[row["resourceId"], draft] = row
+    for item in receipts:
+        row = settled.get((item["resourceId"], item.get("draftId")))
+        if row:
+            status = row["state"]
+            if status == "published" and item["path"] not in row["paths"]:
+                status = "unchanged"
+            item["writeback"] = status
+
+
+def recover_writes(directory, state):
+    """续接提示覆盖本次运行。只为中断的最后一批补齐消息，不复原已压缩的历史。"""
+    from .provider import Msg
+
+    task = state.get("taskInput") or {}
+    receipts = [dict(item) for item in task.get("resumedWrites") or ()]
+    messages = state["msgs"]
+    first = task.get("messageStart") or 0
+    pending, saved = {}, set()
+    for index in range(first, len(messages)):
+        message = messages[index]
+        if message["role"] == "assistant":
+            for call in message.get("tool_calls") or ():
+                pending[call["id"]] = index
+        elif message["role"] == "tool":
+            saved.add(message["tool_call_id"])
+
+    run = state.get("run_id")
+    for action, call, result in _completed_writes(directory, state):
+        aid = action["action_id"]
+        args = call.get("args") or {}
+        # 自动分配的工作树优先于模型最初请求的目录。
+        resource = _write_resource(directory, action, args, result)
+        item = dict(actionId=aid, path=result.get("path"), operationId=result.get("operationId"),
+                    resourceId=resource, staged=bool(result.get("staged")))
+        if item["staged"]:
+            item["draftId"] = _draft_id(result.get("projectRevision"))
+        receipts.append(item)
+
+        cid = call.get("call_id")
+        if not cid or cid in saved or action.get("turn") != state.get("turns"):
+            continue
+        value = write_receipt(result, args)
+        value["_harnessEvidence"] = dict(runId=run, actionId=aid)
+        if cid in pending:
+            pos = pending[cid] + 1
+            while pos < len(messages) and messages[pos]["role"] == "tool":
+                pos += 1
+        else:
+            tool = dict(id=cid, type="function", function=dict(
+                name=action["tool"], arguments=json.dumps(args, ensure_ascii=False)))
+            messages.append(Msg("assistant", "", tool_calls=[tool]).dump())
+            pos = len(messages)
+        messages.insert(pos, Msg("tool", json.dumps(value, ensure_ascii=False), tool_call_id=cid).dump())
+        saved.add(cid)
+    _attach_writebacks(receipts, state)
+    return receipts
 
 
 def _reads(directory, runs, target=None):

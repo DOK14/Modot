@@ -74,8 +74,11 @@ def for_request(session, body, *, reuse=True):
             continue
         if name in READS and not isinstance(value.get('entries'), list):
             continue
-        if isinstance(args.get('resource_id'), str):
-            rows.append((i, group, count, name, args['resource_id'], value, ref))
+        # 首次写入可以实际落到自动新建的工作树。按落盘位置核对，不能把成功回执抹成范围变化。
+        checkout = value.get('checkout')
+        resource = checkout.get('resourceId') if isinstance(checkout, dict) else args.get('resource_id')
+        if isinstance(resource, str):
+            rows.append((i, group, count, name, resource, value, ref))
     if not rows and not replacements:
         return body
     ident = Path(session.dir).name

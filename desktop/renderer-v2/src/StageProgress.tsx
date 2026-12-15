@@ -1,6 +1,6 @@
 // 按运行身份显示阶段事实、交付进度并连接原始证据入口。
 // 主要引用方包括 `AgentHome.tsx`。
-import { useQuery } from "@tanstack/react-query";
+import { usePanelQuery } from "./PanelVisibility";
 import { api } from "./client";
 import type { RoleProgress, Runtime, StageOverview } from "./generated";
 import {CompletionSummary} from './CompletionSummary';
@@ -33,11 +33,11 @@ export function StageProgress({
   conversationId: string;
   onInspect: (run: string, gap?: EvidenceGap) => void;
 }) {
-  const overview = useQuery<StageOverview>({
+  const overview = usePanelQuery<StageOverview>({
     queryKey: ["stage-progress", conversationId],
     queryFn: () =>
       api("/api/v2/conversations/threads/" + conversationId + "/progress"),
-    refetchInterval: 2000,
+    // 同一进度弹窗里的 RoleHeartbeat 已按运行状态刷新这份查询。
   });
   const data = overview.data;
   const view=presentRun(data,{loading:overview.isPending,error:!!overview.error,empty:!conversationId});

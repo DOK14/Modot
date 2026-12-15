@@ -130,6 +130,8 @@ class TaskSelection:
                 waitQuestion=checkpoint.get('waitQuestion'), waitConflictId=checkpoint.get('waitConflictId'),
             )
             normal = previous.get('selection') not in {'aside', 'unresolved', 'pending'}
+            if checkpoint.get('interruptedWrites'):
+                row['interruptedWrites'] = checkpoint['interruptedWrites']
             if normal:
                 active = self.directory['active'] = current
                 records.pop(current, None)
@@ -186,6 +188,10 @@ class TaskSelection:
                 row['handoff'] = {k: handoff[k] for k in ('said_tail', 'tools_tail') if handoff.get(k)}
                 break
 
+    def _writes(self, item):
+        from .task_receipt_facts import visible_writes
+        return list(visible_writes(item.get('interruptedWrites') or (), item.get('readBindings'), self.reads))
+
     def instructions(self):
         menu = []
         for number, item in enumerate(self.targets, 1):
@@ -199,6 +205,9 @@ class TaskSelection:
                     row['待答问题'] = item['waitQuestion']
                 if item.get('handoff'):
                     row['该任务中断前的进度，仅在选中时接续'] = item['handoff']
+            if item.get('interruptedWrites') and (writes := self._writes(item)):
+                from .task_receipt_facts import WRITE_NOTICE
+                row[WRITE_NOTICE] = writes
             menu.append(row)
         self.options = '\n'.join(
             f"[[task:resume:{row['编号']}]] 或 [[task:amend:{row['编号']}]] 对应 {row['目标'][:90]!r}"
@@ -300,13 +309,13 @@ class TaskSelection:
         """Commit exactly once, after a complete response and before tool dispatch."""
         choice = self.take_choice(reply)
         binding, material = self.resolve(choice, session.run_id, self.text)
-        selected = self.selected or {}
-        if selected and not self.readable(selected):
+        restorable = self.selected or {}
+        if restorable and not self.readable(restorable):
             # Derived summaries and old answers can quote previously readable sources.
             material = dict(taskId=binding['id'], revision=binding['revision'],
                             entries=[dict(kind=e['kind'], text=e['text']) for e in material['entries']])
             material['contentHash'] = inputs.requirements_hash(material)
-            selected = {}
+            restorable = {}
         # messageStart is a storage boundary. Moving it to a past turn here
         # would splice unrelated turns out of Session.save's retained prefix.
         # The active task lives in session.taskInput + executorWork. Never keep
@@ -315,6 +324,8 @@ class TaskSelection:
             self.directory['tasks'].pop(binding['id'], None)
         if choice == 'new':
             binding['title'] = inputs._clip_middle(material['entries'][0]['text'], 600)
+        if self.selected and (writes := self._writes(self.selected)):
+            binding['resumedWrites'] = writes
         session.task_input.update(binding)
         session.effective_requirements = material
         task = inputs.effective_text(material)
@@ -323,7 +334,7 @@ class TaskSelection:
         if core:
             # Tools were registered for this run. Changing the registry lookup
             # scope here would hide the handlers advertised in the first request.
-            core.bind_task(selected.get('executorWork') or {})
+            core.bind_task(restorable.get('executorWork') or {})
             if getattr(core, 'context_plugins', None):
                 core.context_plugins.task = binding['id']
             update['executorWork'] = core.state
@@ -331,12 +342,14 @@ class TaskSelection:
         if core and binding['selection'] not in {'aside', 'unresolved'}:
             from .delivery_review import bind_pending_requirements
             bind_pending_requirements(session.dir.name, binding['id'])
-        if binding['kind'] == 'answer' and selected.get('waitConflictId'):
+        if binding['kind'] == 'answer' and restorable.get('waitConflictId'):
             from .memory_learning import answer_pending
-            answer_pending(session.dir.name, self.text, conflict_id=selected['waitConflictId'])
+            answer_pending(session.dir.name, self.text, conflict_id=restorable['waitConflictId'])
         session.emit('task_input', **session.task_input)
-        if selected and core and getattr(core, 'root', None):
+        if self.selected and core and getattr(core, 'root', None):
+            # A checkout change can invalidate executor state without revoking
+            # every past read. The index checks each receipt and reply afresh.
             from .task_handoff import TaskHandoff
-            session.task_handoff = TaskHandoff(core.root, selected, session.run_id)
+            session.task_handoff = TaskHandoff(core.root, binding['id'], self.selected.get('runId'), session.run_id)
         session.task_selection = None
         return task

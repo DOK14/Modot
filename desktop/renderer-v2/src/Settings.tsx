@@ -197,6 +197,7 @@ export function Settings({
   initialTab,
   conversationId,
   workflowSettings,
+  onWorkflowVisible,
   defaults,
   onDefaults,
   display,
@@ -212,6 +213,7 @@ export function Settings({
   preferences: Preferences;
   zoom: InterfaceZoom;
   workflowSettings: HTMLDivElement;
+  onWorkflowVisible: (visible: boolean) => void;
   initialTab: string;
   conversationId: string;
   defaults: ExecutionConfig;
@@ -244,8 +246,9 @@ export function Settings({
     (host: HTMLDivElement | null) => {
       if (host) host.append(workflowSettings);
       else workflowSettings.remove();
+      onWorkflowVisible(!!host);
     },
-    [workflowSettings],
+    [workflowSettings, onWorkflowVisible],
   );
   const words = search.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
   const score = (name: string, aliases: string) => {
@@ -286,7 +289,7 @@ export function Settings({
     } finally {
       await Promise.all([
         policy.refetch(),
-        settingsQueryClient.invalidateQueries({ queryKey: ["permission-requests", ""], exact: true }),
+        settingsQueryClient.invalidateQueries({ queryKey: ["permission-profile", ""], exact: true }),
       ]);
     }
   }
@@ -306,7 +309,7 @@ export function Settings({
     } finally {
       await Promise.all([
         policy.refetch(),
-        settingsQueryClient.invalidateQueries({ queryKey: ["permission-requests", ""], exact: true }),
+        settingsQueryClient.invalidateQueries({ queryKey: ["permission-profile", ""], exact: true }),
       ]);
       setSandboxDraftBusy(false);
     }
@@ -986,7 +989,7 @@ export function Settings({
               />
             )}
           </div>
-          <PermissionReview />
+          <PermissionReview visible={tab === "permissions"} />
         </section>
 
         <section id="settings-models" role="tabpanel" aria-labelledby="tab-models" hidden={tab !== "models"}>

@@ -1,7 +1,7 @@
 // 列出当前会话的成果和版本，并提供预览、导出与纠正入口。
 // 主要引用方包括 `AgentHome.tsx`。
 import { useRef, useState, useEffect } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { usePanelQuery } from "./PanelVisibility";
 import { api, loadJSON, saveJSON } from "./client";
 import { Message } from "./Panels";
 import { CorrectionForm } from "./Corrections";
@@ -84,7 +84,7 @@ function ArtifactVersionView({
     item.id;
   const [offset, setOffset] = useState(0);
   const compareEpoch = useRef(0);
-  const view = useQuery<ArtifactRead>({
+  const view = usePanelQuery<ArtifactRead>({
     queryKey: ["artifact-version", conversationId, item.id, versionId, offset],
     queryFn: () => api(base + "/versions/" + versionId + "?offset=" + offset),
   });
@@ -265,7 +265,7 @@ export function ArtifactPane({
     "/api/v2/conversations/threads/" +
     encodeURIComponent(conversationId) +
     "/artifacts";
-  const list = useQuery<{ artifacts: Artifact[] }>({
+  const list = usePanelQuery<{ artifacts: Artifact[] }>({
     queryKey: ["artifacts", conversationId],
     queryFn: () => api(base),
     refetchInterval: 2000,

@@ -1,7 +1,7 @@
 // 处理隔离子任务成果的比较、合入预览、冲突选择和结果核对。
 // 主要引用方包括 `AgentHome.tsx`。
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { usePanelQuery } from "./PanelVisibility";
 import { api } from "./client";
 import type {
   IntegrationPage,
@@ -116,7 +116,7 @@ export function IntegrationPane({
       { token: string; abandon: boolean; reason: string; abortReason: string }
     >
   >({});
-  const list = useQuery({
+  const list = usePanelQuery({
     queryKey: ["integrations", conversationId, before],
     queryFn: () =>
       api<IntegrationPage>(base + (before ? `?before=${before}` : "")),
@@ -145,14 +145,14 @@ export function IntegrationPane({
   const setAbandon = (abandon: boolean) => patchManagement({ abandon });
   const setDiscardReason = (reason: string) => patchManagement({ reason });
   const setReason = (abortReason: string) => patchManagement({ abortReason });
-  const detail = useQuery({
+  const detail = usePanelQuery({
     queryKey: ["integration", conversationId, id],
     queryFn: () => api<IntegrationPlan>(base + "/" + id),
     enabled: open && !!id,
     refetchInterval: open ? 2000 : false,
   });
   const plan = detail.data;
-  const page = useQuery({
+  const page = usePanelQuery({
     queryKey: [
       "integration-file",
       conversationId,

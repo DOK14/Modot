@@ -490,10 +490,10 @@ def project(session, role, body, *, work_summary=None):
         try:
             live = projects.history_read_resources(session.dir.name)
             live_bindings = projects.read_bindings(live.values())
+            rendered_dialogue = task_input.render_recent_dialogue(dialogue, live_bindings, directory=session.dir)
         except (OSError, ValueError, workbench.Problem):
-            live_bindings = None
+            live_bindings = rendered_dialogue = None
     if dialogue:
-        rendered_dialogue = task_input.render_recent_dialogue(dialogue, live_bindings) if live_bindings is not None else None
         if rendered_dialogue:
             name = 'recent-public-dialogue'
             text = ('[model-context:' + name + ']\n'

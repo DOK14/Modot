@@ -21,6 +21,24 @@ def _directory_identity(path):
         raise W.Problem("schedule_checkout_moved", "计划绑定的目录已移动或不可用", 409) from error
 
 
+def _owned_checkout(data, target, checkout_id):
+    """确认计划时取原会话当前选择，派发时只认已确认的工作树，包括已停放的树。"""
+    thread = data["threads"].get(target["checkoutConversationId"], {})
+    origin = target["resourceId"]
+    if checkout_id is None:
+        binding = thread.get("codeWorktrees", {}).get(origin, {})
+        available = binding.get("active")
+    else:
+        binding = next((tree for key, tree in projects.checkout_bindings(thread)
+                        if key == origin and tree["id"] == checkout_id), {})
+        available = binding.get("active") or binding.get("used")
+    if (thread.get("projectId") != target["projectId"] or thread.get("archived") or thread.get("subtaskOf")
+            or thread.get("readonlyEvidence") or not available or origin not in thread.get("resourceIds", [])
+            or binding.get("projectId") != target["projectId"] or binding.get("sourcePath") != target["originPath"]):
+        raise W.Problem("schedule_checkout_changed", "指定会话的工作树登记或授权已失效", 409)
+    return binding
+
+
 # 将来自计划表单或已确认计划的登记 ID 解析成检出目录。普通会话的目录在会话物化时单独建立。
 def _target(selection):
     project_id = selection.get("projectId")
@@ -48,13 +66,7 @@ def _target(selection):
                     identity=origin_identity, checkoutResourceId=resource_id)
     # 从指定会话复制工作树绑定前，复核项目归属、授权、Git 共同目录和当前分支。`conversation_worktrees.py` 提供 Git 查询。
     if owner is not None:
-        thread = registry["threads"].get(owner, {})
-        binding = thread.get("codeWorktrees", {}).get(resource_id, {})
-        if (thread.get("projectId") != project_id or thread.get("archived") or thread.get("subtaskOf")
-                or thread.get("readonlyEvidence") or not binding.get("active")
-                or binding.get("projectId") != project_id or binding.get("sourcePath") != origin_path
-                or resource_id not in thread.get("resourceIds", [])):
-            raise W.Problem("schedule_checkout_changed", "指定会话的工作树已切换或失去授权", 409)
+        binding = _owned_checkout(registry, selected, selection.get("checkoutResourceId"))
         path = binding["path"]
         try:
             workspace = W.workspace(binding["workspaceId"])
@@ -144,11 +156,12 @@ def _scope_fields(plan, target, authority, resource, run_id=None):
 # 复制仍生效且路径吻合的工作树登记，供定时会话解析选定资源。
 def _with_checkout(data, fields, target):
     checkouts = {}
-    if owner := target.get("checkoutConversationId"):
-        resource_id = target["resourceId"]
-        checkout = data["threads"].get(owner, {}).get("codeWorktrees", {}).get(resource_id, {})
-        if checkout.get("active") and checkout.get("path") == target["path"]:
-            checkouts[resource_id] = dict(checkout)
+    if target.get("checkoutConversationId"):
+        checkout = _owned_checkout(data, target, target["checkoutResourceId"])
+        if checkout["path"] != target["path"] or checkout["workspaceId"] != target["workspaceId"]:
+            raise W.Problem("schedule_checkout_changed", "计划工作树的登记目录已变化", 409)
+        # 只在定时任务的专属会话里选中这棵树，不切换原会话的工作区。
+        checkouts[target["resourceId"]] = dict(checkout, active=True)
     return dict(fields, codeWorktrees=checkouts)
 
 
@@ -199,8 +212,7 @@ def prepare(record, ident, sv):
     # 本次运行使用计划确认的检出身份，授权还受会话与默认配置的当前上限约束。
     plan = record["plan"]
     signed = plan["target"]
-    current, origin = _target({key: signed[key] for key in ("projectId", "resourceId", "checkoutConversationId")
-                               if key in signed})
+    current, origin = _target(signed)
     if signed != current:
         raise W.Problem("schedule_checkout_changed", "当前检出目录身份与计划确认时不同", 409)
     saved = plan["authority"]

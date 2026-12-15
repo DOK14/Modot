@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -11,9 +12,11 @@ from pathlib import Path
 import re
 import sys
 from tempfile import NamedTemporaryFile
+from threading import Lock
+from weakref import WeakValueDictionary
 
 from .boundaries import BoundaryError, is_link, project_root
-from .engine import ATLAS_GRAPH_VERSION, cache_directory
+from .engine import ATLAS_GRAPH_VERSION, cache_directory, cache_io_path
 
 
 _PACKAGE = "shared-graph-v1.jsonl"
@@ -73,6 +76,22 @@ def read_lock(path: Path):
     return write_lock(path) if os.name == "nt" else nullcontext()
 
 
+_readers = WeakValueDictionary()
+_readers_lock = Lock()
+
+
+@contextmanager
+def _graph_read_lock(directory: Path):
+    # Windows 的 LK_LOCK 遇到占用会整秒重试。先在本进程按检出目录排队，
+    # 上一个读者释放后马上接手，不同目录仍可并行。跨进程仍用原文件锁。
+    reader = nullcontext()
+    if os.name == "nt":
+        with _readers_lock:
+            reader = _readers.setdefault(directory, Lock())
+    with reader, read_lock(directory / "shared-graph.lock"):
+        yield
+
+
 def _project_id(path: Path) -> str:
     return sha256(os.path.normcase(str(path)).encode("utf-8")).hexdigest()
 
@@ -81,8 +100,129 @@ def _encode(data) -> str:
     return json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
-def _revision(content: str, branch: str) -> str:
-    return sha256((content + "\n" + branch).encode("utf-8")).hexdigest()
+def _revision(chunks, branch: str) -> str:
+    # v1 的摘要仍是正文、一个 LF、分支名。直接复用文件的 UTF-8 字节。
+    digest = sha256()
+    for part in chunks:
+        digest.update(part)
+    digest.update(b"\n")
+    digest.update(branch.encode("utf-8"))
+    return digest.hexdigest()
+
+
+def symbol_chunks(symbols, encode, *, sort_keys=False):
+    """按记录分批编码符号和边，保持原 JSON 数组及字段顺序。"""
+    yield "{"
+    for i, key in enumerate(sorted(symbols) if sort_keys else symbols):
+        yield ("," if i else "") + _encode(key) + ":"
+        rows = symbols[key]
+        if not isinstance(rows, list):
+            yield encode(rows)
+            continue
+        yield "["
+        for start in range(0, len(rows), 512):
+            if start:
+                yield ","
+            yield encode(rows[start:start + 512])[1:-1]
+        yield "]"
+    yield "}"
+
+
+def _graph_bytes(payload):
+    # 少量非 BMP 字符就会使整条 Python 字符串的每个字符占 4 字节。
+    # 仅保留各段的紧凑字节，共享缓存仍是相同的两行 JSON。
+    yield b"{"
+    for i, key in enumerate(sorted(payload)):
+        yield (("," if i else "") + _encode(key) + ":").encode("utf-8")
+        if key == "symbols":
+            for part in symbol_chunks(payload[key], _encode, sort_keys=True):
+                yield part.encode("utf-8")
+        else:
+            yield _encode(payload[key]).encode("utf-8")
+    yield b"}"
+
+
+def _indexed_rows(body):
+    """遍历 _graph_bytes 写出的紧凑对象。只保留当前一批文本和一条解码记录。
+
+    JSONDecoder 处理嵌套、转义和字段内容；这里仅展开图谱顶层与符号数组，
+    并把字符长度换成原包的 UTF-8 字节长度，便于后续直接 seek。
+    """
+    block = 256 * 1024
+    chunks = iter(codecs.iterdecode((body[i:i+block] for i in range(0, len(body), block)), "utf-8"))
+    decoder = json.JSONDecoder()
+    text, pos, offset = "", 0, 0
+
+    def extend():
+        nonlocal text, pos
+        part = next(chunks, None)
+        if part is None:
+            raise ValueError("Incomplete shared Atlas graph")
+        text, pos = text[pos:] + part, 0
+
+    def take(token):
+        nonlocal pos, offset
+        if pos == len(text):
+            extend()
+        if text[pos] != token:
+            return False
+        pos += 1
+        offset += 1
+        return True
+
+    def value():
+        nonlocal pos, offset
+        while True:
+            try:
+                item, end = decoder.raw_decode(text, pos)
+            except json.JSONDecodeError:
+                extend()
+                continue
+            if end == len(text):  # 数字可能跨块，等待分隔符
+                extend()
+                continue
+            offset += len(text[pos:end].encode("utf-8"))
+            pos = end
+            return item
+
+    def fields():
+        if not take("{"):
+            raise ValueError("Expected a shared Atlas object")
+        if take("}"):
+            return
+        while True:
+            key = value()
+            if not take(":"):
+                raise ValueError("Missing shared Atlas field")
+            yield key
+            if take("}"):
+                return
+            if not take(","):
+                raise ValueError("Invalid shared Atlas object")
+
+    for name in fields():
+        if name != "symbols":
+            item = value()
+            if name == "overview":
+                yield name, item, None
+            elif name == "version" and item != ATLAS_GRAPH_VERSION:
+                raise ValueError("Unsupported shared Atlas graph version")
+            continue
+        for key in fields():
+            if not take("["):
+                value()
+                continue
+            if take("]"):
+                continue
+            while True:
+                start = offset
+                row = value()
+                if key in ("nodes", "internalEdges", "externalEdges"):
+                    yield key, row, (start, offset - start)
+                if take("]"):
+                    break
+                if not take(","):
+                    raise ValueError("Invalid shared Atlas array")
 
 
 def _project_entry(line: str, project_id: str) -> dict | None:
@@ -113,6 +253,7 @@ class SharedProjects:
 
     def __init__(self, cache_root=None):
         self.cache_root = shared_cache_root(cache_root)
+        self._io_root = cache_io_path(self.cache_root)
 
     @staticmethod
     def project_id(root) -> str:
@@ -121,7 +262,7 @@ class SharedProjects:
     def _path(self, project_id: str) -> Path | None:
         if not isinstance(project_id, str) or not _DIGEST.fullmatch(project_id):
             return None
-        directory = self.cache_root / project_id
+        directory = self._io_root / project_id
         try:
             if directory.resolve() != directory or is_link(directory.lstat()):
                 return None
@@ -136,15 +277,15 @@ class SharedProjects:
         path = self._path(project_id)
         if path is None:
             return None
-        with read_lock(path.parent / "shared-graph.lock"):
+        with _graph_read_lock(path.parent):
             return self._read_path(path, project_id, with_graph=with_graph)
 
     @staticmethod
     def _read_path(path: Path, project_id: str, *, with_graph=False) -> dict | None:
         try:
-            with path.open(encoding="utf-8") as handle:
-                header = handle.readline()
-                content = handle.readline().rstrip("\n") if with_graph else ""
+            with path.open("rb") as handle:
+                header = handle.readline().decode("utf-8")
+                content = handle.readline().rstrip(b"\r\n") if with_graph else b""
             entry = _project_entry(header, project_id)
             if entry is None or not with_graph:
                 return entry
@@ -152,7 +293,7 @@ class SharedProjects:
             if (
                 not isinstance(graph, dict) or graph.get("version") != ATLAS_GRAPH_VERSION
                 or not isinstance(graph.get("overview"), dict) or not isinstance(graph.get("symbols"), dict)
-                or _revision(content, entry["branch"]) != entry["revision"]
+                or _revision((content,), entry["branch"]) != entry["revision"]
             ):
                 return None
             return {"project": entry, "graph": graph}
@@ -232,14 +373,14 @@ class SharedProjects:
     def list_projects(self) -> list[dict]:
         entries = (
             self.metadata(path.parent.name)
-            for path in self.cache_root.glob(f"*/{_PACKAGE}")
+            for path in self._io_root.glob(f"*/{_PACKAGE}")
         )
         return sorted((entry for entry in entries if entry), key=lambda entry: entry["updatedAt"], reverse=True)
 
     def prune_unavailable(self) -> dict[str, int]:
         """Remove cached graph packages whose original checkout directory no longer exists."""
         removed = 0
-        for package_path in list(self.cache_root.glob(f"*/{_PACKAGE}")):
+        for package_path in list(self._io_root.glob(f"*/{_PACKAGE}")):
             project_id = package_path.parent.name
             path = self._path(project_id)
             if path is None:
@@ -266,12 +407,44 @@ class SharedProjects:
     def read(self, project_id: str) -> dict | None:
         return self._load(project_id, with_graph=True)
 
+    @contextmanager
+    def open_revision(self, project_id: str, revision: str):
+        """定位到同一版主包正文。偏移相对于正文，头部时间或 Windows 换行不影响定位。"""
+        path = self._path(project_id)
+        if path is None:
+            yield None
+            return
+        with _graph_read_lock(path.parent):
+            try:
+                handle = path.open("rb")
+            except FileNotFoundError:
+                # 列表清理可能在定位主包后、获得读锁前移除该快照。
+                yield None
+                return
+            with handle:
+                entry = _project_entry(handle.readline().decode("utf-8"), project_id)
+                yield handle if entry and entry["revision"] == revision else None
+
+    def indexed_rows(self, project):
+        """只在首次检索时读一次原包，校验后释放文件锁，再建立位置索引。"""
+        with self.open_revision(project["id"], project["revision"]) as handle:
+            if handle is None:
+                return None
+            raw = handle.read()
+        end = len(raw)
+        while end and raw[end - 1] in b"\r\n":
+            end -= 1
+        body = memoryview(raw)[:end]
+        if _revision((body,), project["branch"]) != project["revision"]:
+            return None
+        return _indexed_rows(body)
+
     def read_overview(self, project_id: str) -> dict | None:
         """只读图谱总览部分（不加载 symbols），用于共享项目列表点击与热启动秒开。"""
         path = self._path(project_id)
         if path is None:
             return None
-        with read_lock(path.parent / "shared-graph.lock"):
+        with _graph_read_lock(path.parent):
             return self._read_overview_path(path, project_id)
 
     def publish(
@@ -298,8 +471,8 @@ class SharedProjects:
         for field in ("hasGit", "gitChangeCount"):
             if field in graph:
                 payload[field] = graph[field]
-        content = _encode(payload)
-        revision = _revision(content, branch)
+        chunks = tuple(_graph_bytes(payload))
+        revision = _revision(chunks, branch)
         project_id = _project_id(root)
         directory = cache_directory(root, self.cache_root)
         path = directory / _PACKAGE
@@ -327,9 +500,11 @@ class SharedProjects:
             }
             temporary = None
             try:
-                with NamedTemporaryFile(mode="w", dir=directory, encoding="utf-8", delete=False) as handle:
+                with NamedTemporaryFile(mode="wb", dir=directory, delete=False) as handle:
                     temporary = Path(handle.name)
-                    handle.write(_encode(entry) + "\n" + content + "\n")
+                    handle.write(_encode(entry).encode("utf-8") + b"\n")
+                    handle.writelines(chunks)
+                    handle.write(b"\n")
                 temporary.replace(path)
                 self._write_overview_locked(directory, entry, payload)
             finally:

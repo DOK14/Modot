@@ -332,16 +332,21 @@ def _prepare_model_messages(session, messages, *,
     return submission
 
 
+def _switches_checkout(job):
+    return job['name'] == 'manage_worktrees' and job['args'].get('action') in ('create', 'select', 'auto')
+
+
 # `_jobs` 来自同一条模型回复。`job['i']` 是调用在回复里的位置，`_exec` 返回 `(回执, 耗时毫秒)`。
 # 回退快照另按调用位置登记。后续仍按模型提交顺序记回执，即使只读工具先执行或提前完成。
 def _dispatch_tool_batch(_jobs, _exec, *, parallel_tools, tool_timeout,
                          _stop_step, review, _tool_cancel, _batch_wait, rec, turn):
-    """先调度只读工具，再逐个执行其余工具，等待已启动的任务真实结束。"""
-    # ★ 只有标了 readonly 的才并发。默认 False，所以新工具忘了标
-    #   的代价是"少并行一次"，而不是"两个写操作同时动一个文件还不报错"。
-    _par = [_j for _j in _jobs
-            if _j["tool"] is not None
-            and getattr(_j["tool"], "readonly", False)]
+    """只读工具可提前并发，但不能越过决定其读取位置的切树操作。"""
+    _par = []
+    for job in _jobs:
+        if _switches_checkout(job):
+            break
+        if getattr(job["tool"], "readonly", False):
+            _par.append(job)
     _par_i = {_j["i"] for _j in _par}
     _seq = [_j for _j in _jobs if _j["i"] not in _par_i]
     _results: dict = {}
@@ -839,17 +844,28 @@ def run(task: str, provider, registry, verify, *,
     # A tool call can settle the task before the model sends its public answer.
     routed_turn = selection is not None
 
-    def resume_drafts():
+    def resume_drafts(*, draft_ids=None):
         if not project_owner:
             return []
-        rows = project_task_view.resume(execution_core.root, project_owner, _run_id,
-                                        getattr(session, 'task_input', None), should_stop)
+        return project_task_view.resume(execution_core.root, project_owner, _run_id,
+                                        getattr(session, 'task_input', None), should_stop, draft_ids=draft_ids)
+
+    def report_drafts(rows):
         if rows:
             from .working_context import append_update
             append_update(msgs, 'project-drafts', json.dumps(rows, ensure_ascii=False))
-        return rows
 
     resumed_drafts = [] if selection else resume_drafts()
+    report_drafts(resumed_drafts)
+
+    def resume_switched_drafts(resource_id):
+        # 模型可在切树后同一批工具里立即读文件。只重接本任务起初未能恢复的那份草稿。
+        pending = {r['draftId']: i for i, r in enumerate(resumed_drafts)
+                   if r['resourceId'] == resource_id and r['state'] == 'retained'}
+        if pending:
+            for row in resume_drafts(draft_ids=pending):
+                if row['draftId'] in pending:
+                    resumed_drafts[pending[row['draftId']]] = row
 
     def _settle_and_publish_reply(st, turns, why, settlement):
         """Settle project changes before publishing the final answer."""
@@ -882,12 +898,13 @@ def run(task: str, provider, registry, verify, *,
                              projectWritebackBoundary=dict(status=st, turns=turns, why=why))
                 rec('project_writeback', results=writeback_rows)
         atlas_rows = []
-        if project_owner:
+        # 最近一次成功保存时已经见过本轮是否登记图谱。没有登记时不再读整份会话。
+        if project_owner and getattr(session, "atlas_settlement_run", _run_id) == _run_id:
             from .atlas_annotations import settle_run_turns
 
             try:
                 atlas_rows = settle_run_turns(session, _run_id, writeback_rows or [])
-            except (OSError, RuntimeError, ValueError) as error:
+            except (OSError, RuntimeError, ValueError, MemoryError) as error:
                 rec('atlas_turn_settlement', state='failed', cause=type(error).__name__)
         if writeback_rows:
             receipt = project_delivery.receipt_message(writeback_rows)
@@ -1083,13 +1100,17 @@ def run(task: str, provider, registry, verify, *,
             rec('action', action_id=action, tool='harness_join_subtasks', actor='harness', role='executor', state='unknown' if result['unknown'] else 'completed', finishedAt=time.time(), outputEvidence=observed)
         return result
 
+    # 同一次运行的下一次模型请求也可能中断。起点保留在首次执行工具之前。
+    write_run_offset = getattr(session, "_size", 0)
+
     def _checkpoint(turn: int, *, handoff_id=None) -> bool:
-        """每轮开头存一次 msgs。崩在任意一步，最多丢一轮。"""
+        """保存当前消息和这次运行的写入查找起点。"""
         if session is None:
             return False
         try:
             state = dict(run_id=_run_id, status="running", turns=turn, task=task,
                          msgs=[m.dump() for m in msgs])
+            state["writeRunOffset"] = write_run_offset
             if handoff_id:
                 # 等待时应用可能直接退出。交接编号与这一步工具历史要落在同一份检查点。
                 state['taskInput'] = dict(session.task_input, suspendedOperation=handoff_id)
@@ -1546,6 +1567,9 @@ def run(task: str, provider, registry, verify, *,
             attached_images=attached_images, submission_attachments=submission_attachments,
             origins=origins,
         )
+        if (getattr(session, 'context_scope', None) or {}).get('checkoutProjection'):
+            from .projects import project_checkout
+            _call_msgs = project_checkout(_call_msgs, session.context_scope, origins)
         if selection:
             _call_msgs = selection.project(_call_msgs, origins)
         # ★ 发送前把"这一份到底是哪些东西组成的"记下来（2026-10-27 用户要的
@@ -1734,9 +1758,13 @@ def run(task: str, provider, registry, verify, *,
             identity["nativeVideo"] = supports_native_video(provider)
         _call_token = _TOOLS.set_call(identity)
         try:
-            rec("action", action_id=_j["action_id"], tool=_j["name"], state="running", summary=_TOOLS.describe(_j["name"], _j["args"]), role="executor", args=_j["args"], location=str(Path.cwd()), startedAt=time.time(), turn=turn)
+            rec("action", action_id=_j["action_id"], tool=_j["name"], state="running",
+                call_id=_j["cid"], summary=_TOOLS.describe(_j["name"], _j["args"]),
+                role="executor", args=_j["args"], location=str(Path.cwd()), startedAt=time.time(), turn=turn)
             value = _invoke_tool_job(_j, turn=turn, snapshots=snapshots)
             result = value[0]
+            if resumed_drafts and _switches_checkout(_j) and result.get('ok'):
+                resume_switched_drafts(result['current'])
             if (execution_core and _j["name"] in {"inspect_code", "read_project_resource"}
                     and isinstance(result, dict) and "_harnessCodePage" in result):
                 # Preserve the original result used by evidence and
@@ -1971,6 +1999,8 @@ def run(task: str, provider, registry, verify, *,
                 job for job in jobs if not check_reused(results.get(job['i'], (None, 0))[0])
             ]
             execution_core.observe(observed_jobs, results)
+            if resumed_drafts and any(_switches_checkout(job) for job in jobs):
+                report_drafts(resumed_drafts)
             if same > max_same:
                 from .working_context import append_update
                 append_update(msgs, 'repeat-warning', '同一工具同参数连续出现 ' + str(same) +
@@ -2119,6 +2149,7 @@ def run(task: str, provider, registry, verify, *,
             _record_model_reply(reply, _call_msgs, public_stream, turn, origins)
             if deciding:
                 resumed_drafts = resume_drafts()
+                report_drafts(resumed_drafts)
                 if session.task_input['kind'] != 'new':
                     from .entry_material import resume_requirements
                     from .working_context import append_update
@@ -2293,6 +2324,9 @@ def run(task: str, provider, registry, verify, *,
                      why="轮数用满 %d 轮（max_turns=%d）" % (_limit, max_turns))
 
     except Exception as error:
+        if isinstance(error, MemoryError):
+            # 丢开失败步骤持有的大对象，给检查点留出内存。
+            error.__traceback__ = None
         failure_status, use_current_turn = _record_run_failure(
             error, review=review, executor_only=executor_only, record=rec,
         )

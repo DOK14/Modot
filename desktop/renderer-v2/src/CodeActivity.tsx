@@ -1,7 +1,7 @@
 // 展示会话已记录的代码动作和回执，允许定位源码与变更。
 // 主要引用方包括 `AgentHome.tsx`。
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { usePanelQuery } from "./PanelVisibility";
 import { CodeBlock } from "./CodeBlock";
 import { api } from "./client";
 import { callResult } from "./toolActivityGroups";
@@ -14,7 +14,7 @@ function CheckOutput({
   op: CodeOperation;
 }) {
   const [offset, setOffset] = useState(0);
-  const page = useQuery<CodeResult>({
+  const page = usePanelQuery<CodeResult>({
     queryKey: ["check-output", conversationId, op.id, offset],
     enabled: offset > 0,
     queryFn: () =>
@@ -56,7 +56,7 @@ function CheckOutput({
 }
 export function CodeActivity({ conversationId }: { conversationId: string }) {
   const [before, setBefore] = useState<number | null>(null);
-  const activity = useQuery<{
+  const activity = usePanelQuery<{
     operations: CodeOperation[];
     hasMore: boolean;
     nextBefore: number | null;

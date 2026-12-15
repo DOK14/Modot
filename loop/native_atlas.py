@@ -17,6 +17,7 @@ import tempfile
 from . import baseline, change_history, change_ranges, index, project_workroom
 from . import workbench as W
 from .filelock import read_text
+from .windows_paths import io_path, resolve_path
 
 
 # This is fixed relative to the trusted backend, never to the selected project.
@@ -42,7 +43,7 @@ def _overlap_git_reads(root):
     # On compact checkouts the subprocess startups outweigh the reads. Large
     # scans keep their serial Git reads to avoid competing for filesystem IO.
     try:
-        info = (root / ".git" / "index").stat()
+        info = io_path(root / ".git" / "index").stat()
     except OSError:
         return False
     return stat.S_ISREG(info.st_mode) and info.st_size <= _COMPACT_GIT_INDEX_BYTES
@@ -69,7 +70,7 @@ def authority(conversation_id, resource_id, scope_revision):
         raise W.Problem("resource_denied", "代码目录不在当前会话范围", 403)
     path = Path(item["path"])
     try:
-        canonical = path.is_absolute() and path.resolve(strict=True) == path and path.is_dir()
+        canonical = path.is_absolute() and resolve_path(path, strict=True) == path and io_path(path).is_dir()
     except (OSError, RuntimeError, ValueError):
         canonical = False
     if not canonical:
@@ -102,7 +103,7 @@ def _paths(root, protected):
             yield name
     # An explicit boundary config is authoritative even when ignored by Git.
     try:
-        (root / CONFIG_NAME).lstat()
+        io_path(root / CONFIG_NAME).lstat()
     except FileNotFoundError:
         return
     if not _selected_path(root, CONFIG_NAME, protected):
@@ -145,7 +146,7 @@ def _live_sources(root, previous, stamps, pending, protected):
         observed[name] = _kind_stamp(info)
         raw = (previous[name] if observed[name] == stamps.get(name) and name not in pending
                else _read_source(root, name, checked=source))
-        if _kind_stamp(source.path.lstat()) != observed[name]:
+        if _kind_stamp(io_path(source.path).lstat()) != observed[name]:
             raise W.Problem("atlas_changed", "图谱扫描期间文件版本变化，请刷新", 409)
         size += len(raw)
         sources[name] = raw
@@ -266,7 +267,7 @@ def _ignored(root, paths):
         # Use the same Git ignore interpretation as the text index for folders
         # without a checkout marker. Only ancestors of the proposed paths matter.
         parents = {parent for name in paths for parent in Path(name).parents}
-        if not any((root / parent / ".gitignore").is_file() for parent in parents):
+        if not any(io_path(root / parent / ".gitignore").is_file() for parent in parents):
             return set()
         with tempfile.TemporaryDirectory(prefix="modot-atlas-rules-") as metadata:
             _git(root, ["-c", "init.templateDir=", "init", "--quiet", "--bare", metadata])

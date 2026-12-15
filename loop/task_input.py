@@ -36,6 +36,41 @@ def effective(previous, binding, original, incoming, checkpoint):
     return dict(material, contentHash=requirements_hash(material))
 
 
+def restore_user_goals(checkpoint):
+    """旧首问把开工时的资料也存成了目标。只用原消息的来源分段恢复用户原话。"""
+    from .projects import RESOURCE_NOTICE
+    tasks = checkpoint.get("dialogueTasks") or {}
+    rows = [checkpoint, *tasks.get("tasks", {}).values(), *tasks.get("handoffs", {}).values()]
+    pending = {}
+    for row in rows:
+        material = row.get("effectiveRequirements") or {}
+        entries = material.get("entries")
+        if entries and entries[0]["kind"] == "goal" and RESOURCE_NOTICE in entries[0]["text"]:
+            pending.setdefault(entries[0]["text"], []).append(material)
+    if not pending:
+        return
+
+    # 对照完整目标，不能按用户可能引用的提示词、目录名或编号截断正文。
+    for msg in checkpoint.get("msgs", ()):
+        if msg.get("role") != "user" or not isinstance(msg.get("content"), str):
+            continue
+        text = msg["content"]
+        spans = msg.get("context_spans") or ()
+        if not spans or spans[0][0] != "task" or not any(s[0] == "resources" for s in spans):
+            continue
+        _, start, end = spans[0]
+        goal = text.removeprefix("[goal]\n")
+        if goal not in pending or text[start:end] == goal:
+            continue
+        for material in pending.pop(goal):
+            material["entries"][0]["text"] = text[start:end]
+            material["contentHash"] = requirements_hash(material)
+            if material is checkpoint.get("effectiveRequirements"):
+                checkpoint["task"] = effective_text(material)
+        if not pending:
+            break
+
+
 def effective_text(material):
     history = "\n\n".join("[" + entry["kind"] + "]\n" +
         ("待答问题：" + str(entry["question"]) + "\n" if entry.get("question") else "") + entry["text"]
@@ -223,8 +258,8 @@ def recent_public_dialogue(checkpoint, directory, *, exclude_run_ids=None, exclu
     lightweight conversation continuity survives short pings ("还在吗") and explicit
     topic switches without leaking revoked read scopes.
     """
-    from . import event_index, projects
-    from .context_archive import dialogue_source, public_turn
+    from . import event_index
+    from .context_archive import dialogue_source, public_turn, reply_source
     from .evidence_redaction import redact
 
     excluded = {rid for rid in (exclude_run_ids or ()) if isinstance(rid, str) and rid}
@@ -272,7 +307,7 @@ def recent_public_dialogue(checkpoint, directory, *, exclude_run_ids=None, exclu
         bucket = runs.get(rid)
         if bucket is None:
             bucket = {
-                "runId": rid, "taskId": "", "user": "", "reply": "", "replyRole": "executor",
+                "runId": rid, "taskId": "", "user": "", "reply": "",
                 "status": "", "why": "", "question": "",
             }
             runs[rid] = bucket
@@ -289,11 +324,12 @@ def recent_public_dialogue(checkpoint, directory, *, exclude_run_ids=None, exclu
             text = dialogue_source(row)[0].strip()
             if text:
                 bucket["reply"] = text
-                bucket["replyRole"] = row.get("role") or "executor"
+                bucket["replyEvent"] = row
         elif act == "ask_human":
             q = redact(str(row.get("question") or "")).strip()
             if q:
                 bucket["question"] = q
+                bucket["questionEvent"] = row
         elif act == "end":
             st = str(row.get("status") or "").strip()
             if st:
@@ -301,6 +337,7 @@ def recent_public_dialogue(checkpoint, directory, *, exclude_run_ids=None, exclu
             why = redact(str(row.get("why") or "")).strip()
             if why:
                 bucket["why"] = why
+                bucket["whyEvent"] = row
 
     # Fallback/supplement from latest checkpoint (handles legacy checkpoints or tests without say events).
     cp = checkpoint or {}
@@ -311,7 +348,7 @@ def recent_public_dialogue(checkpoint, directory, *, exclude_run_ids=None, exclu
         if bucket is None:
             bucket = {
                 "runId": cp_rid, "taskId": cp_task.get("id") or "", "user": "", "reply": "",
-                "replyRole": "executor", "status": "", "why": "", "question": "",
+                "status": "", "why": "", "question": "",
             }
             runs[cp_rid] = bucket
             order.append(cp_rid)
@@ -343,49 +380,67 @@ def recent_public_dialogue(checkpoint, directory, *, exclude_run_ids=None, exclu
     last_reply_idx = max((i for i, b in enumerate(selected) if b["reply"]), default=-1)
     entries = []
     for idx, bucket in enumerate(selected):
-        reply_bindings = None
-        if bucket["reply"] or bucket["question"] or bucket["why"]:
-            if directory is not None:
-                reply_bindings = projects.retained_run_reads(directory, bucket["runId"], bucket["replyRole"])
-            if reply_bindings is None and bucket["runId"] == cp_rid:
-                reply_bindings = cp_task.get("readBindings")
         entry = {}
         if bucket["user"]:
             entry["user"] = _clip_middle(bucket["user"], 600, head_ratio=0.6)
-        if bucket["reply"] and reply_bindings is not None:
-            reply_limit = 2000 if idx == last_reply_idx else 800
-            entry["reply"] = _clip_middle(bucket["reply"], reply_limit, head_ratio=0.4)
-        if bucket["question"] and reply_bindings is not None:
-            entry["question"] = _clip_middle(bucket["question"], 300, head_ratio=0.6)
         if bucket["status"] and bucket["status"] != "success":
             entry["status"] = bucket["status"]
-            if bucket["why"] and reply_bindings is not None:
-                entry["why"] = _clip_middle(bucket["why"], 180, head_ratio=0.6)
+        # 每条公开内容各自对应当时的请求。只保留来源和日志位置，后续每次发包再查授权。
+        bindings = cp_task.get("readBindings") if bucket["runId"] == cp_rid else None
+        requests = {}
+        for field, limit in (("reply", 2000 if idx == last_reply_idx else 800), ("question", 300), ("why", 180)):
+            if not bucket[field] or (field == "why" and "status" not in entry):
+                continue
+            event = bucket.get(field + "Event")
+            if directory is not None and event:
+                source = reply_source(event, directory, requests)
+                if source is not None:
+                    entry.setdefault("_sources", {})[field] = (source, event["sourceOffset"])
+            if field in entry.get("_sources", {}) or bindings is not None:
+                entry[field] = _clip_middle(bucket[field], limit, head_ratio=0.4 if field == "reply" else 0.6)
         if entry:
-            entries.append((entry, reply_bindings))
+            entries.append((entry, bindings))
     return entries or None
 
 
-def render_recent_dialogue(entries, live_bindings, *, max_chars=6000):
+def render_recent_dialogue(entries, live_bindings, *, directory=None, max_chars=6000):
     """Filter per-turn replies against live read bindings and pack into a bounded JSON block."""
-    from . import projects
+    from . import context_archive, projects, workbench as W
 
     if not entries:
         return None
+    allowed = root = None
+    scopes = {}
+
+    def readable(entry, field, fallback):
+        nonlocal allowed, root
+        origin = entry.get("_sources", {}).get(field)
+        if origin is None:
+            return fallback is not None and projects.covers_reads(live_bindings, fallback)
+        source, offset = origin
+        if projects.covers_reads(live_bindings, source.bindings):
+            return True
+        if directory is None:
+            return False
+        if allowed is None:
+            thread = projects.conversation(directory.name)
+            root = W.workspace(thread['workspaceId'])['path']
+            allowed = projects.receipt_resources(directory.name)
+        return context_archive.source_visible(source, offset, directory, allowed, scopes, root)
+
     visible = []
     for entry, reply_bindings in entries:
         item = {}
         if entry.get("user"):
             item["用户"] = entry["user"]
-        can_see_reply = reply_bindings is not None and projects.covers_reads(live_bindings, reply_bindings)
-        if entry.get("reply") and can_see_reply:
+        if entry.get("reply") and readable(entry, "reply", reply_bindings):
             item["答复"] = entry["reply"]
-        if entry.get("question") and can_see_reply:
+        if entry.get("question") and readable(entry, "question", reply_bindings):
             item["待答问题"] = entry["question"]
         if entry.get("status") and "答复" not in item:
             item["状态"] = entry["status"]
             # B3：end.why 可能包含旧模型对已撤权资料的提问摘要，必须与答复/待答问题同受读权限闸门约束。
-            if entry.get("why") and can_see_reply:
+            if entry.get("why") and readable(entry, "why", reply_bindings):
                 item["说明"] = entry["why"]
         if item:
             visible.append(item)

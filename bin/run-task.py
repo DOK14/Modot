@@ -1053,7 +1053,9 @@ def main(argv=None) -> int:
             print("✗ 这个会话目录不存在：%s" % resume_p, file=sys.stderr)
             return 2
         _sess = Session(resume_p, on_event=lambda r: print(fmt_event(r)))
-        _st = _sess.load()
+        _st = _sess.load_for_resume()
+        if _native_l0 and _bound_thread:
+            task_input.restore_user_goals(_st)
         _prior_config = _EXECUTION.checkpoint_config(_sess.dir, _st)
         _same_delegation, _fresh_native = _resume_input_scope(
             _prior_config, native_l0=_native_l0, scheduled_new_task=_scheduled_new_task,
@@ -1254,6 +1256,13 @@ def main(argv=None) -> int:
     if _input_kind == "new" and not _selection and _display:
         from loop.evidence import redact
         _task_input['title'] = task_input._clip_middle(redact(_display), 600)
+    # 首问从 task.md 进入，里面既有原话也有本轮环境。长期要求只存原话；
+    # 资料、分叉背景和附件提示仍随第一次请求发出。
+    _submission_context = ""
+    if _native_l0 and not a.resume and not _controller and _display is not None:
+        from loop.evidence import redact
+        task = _display
+        _submission_context = redact("".join(part for kind, part in _prepared_parts if kind != "task"))
     if _input_kind == "new" and a.resume:
         task = _controller["contract"]["goal"] if _controller else (_display or _raw_intent or a.say or task)
     # 同一会话内只要存在前序归档历史，就默认附带近期干净公开对话窗口（剥离旧工具输出、逐轮校验读权限），
@@ -1464,8 +1473,8 @@ def main(argv=None) -> int:
             # ★ 把规划者的 intent 和它试跑发现的风险带给执行者（2026-10-29）。
             #   不给的话，执行者只有"要过哪几条"，不知道"这件事要改变什么行为" ——
             #   而判据是压缩过的，照着字面凑是能凑过的。
-            _task_agent = task
-            _task_parts = list(_task_context_parts(task, _prepared_parts if not a.say else (), _controller))
+            _task_agent = task + _submission_context
+            _task_parts = list(_task_context_parts(_task_agent, _prepared_parts if not a.say else (), _controller))
             _flush_all_delta()
             system, prompt_fragments, _task_agent, _task_parts = _entry.prepare(
                 reg, system, a.system or '', _task_input, _resume_msgs, _task_agent,

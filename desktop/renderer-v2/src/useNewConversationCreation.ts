@@ -53,7 +53,7 @@ export function useNewConversationSetup(selected: string) {
   function adoptProject(origin: NewChatRoute, projectId: string) {
     const owner = setupKey(origin.entry);
     const current = read(owner) ?? { projectId: origin.entry, title: "", workFolder: true };
-    if (!current.attempt) save(owner, { ...current, projectId, worktreeResourceId: undefined });
+    if (!current.attempt) save(owner, { ...current, projectId, worktreeResourceId: undefined, worktreeMode: undefined, worktreeSource: undefined });
   }
 
   return { route, routeRef, inputOwner, setup, enter, save, read, update, adoptProject };
@@ -126,10 +126,12 @@ export function useNewConversationCreation({
         title: Array.from(firstText.trim().split(/\r?\n/, 1)[0]).slice(0, 60).join("") || requested.title.trim() || t("新对话"),
         projectId: requested.projectId,
         workFolder: !requested.projectId,
+        ...(requested.projectId && { worktreeMode: requested.worktreeResourceId ? "manual" : requested.worktreeMode ?? "auto" }),
         ...(requested.permissionMode && { permissionMode: requested.permissionMode, confirmFullAccess: requested.permissionMode === "full" }),
         ...(typeof requested.sandboxDraft === "boolean" && { sandboxDraft: requested.sandboxDraft }),
       },
       worktreeResourceId: requested.projectId ? requested.worktreeResourceId : undefined,
+      worktreeSource: requested.worktreeSource,
       firstMessage: sendFirst && firstText.trim() ? firstText : undefined,
     };
     const outgoing = attempt.firstMessage ? presentMessage(owner, attempt.firstMessage) : undefined;
@@ -154,7 +156,7 @@ export function useNewConversationCreation({
       setBusy(true, record.id);
       const threadRoute = threadsPath + "/" + encodeURIComponent(record.id);
       const choice = record.projectId && attempt.worktreeResourceId
-        ? { projectId: record.projectId, resourceId: attempt.worktreeResourceId } : undefined;
+        ? { projectId: record.projectId, resourceId: attempt.worktreeResourceId, source: attempt.worktreeSource } : undefined;
       if (choice) rememberWorktree(record.id, choice);
       let scope: ConversationScope | undefined;
       let next: ExecutionConfig | undefined;
@@ -165,7 +167,7 @@ export function useNewConversationCreation({
       }
       if (choice) {
         try {
-          scope = await prepareConversationWorktree(record.id, choice);
+          scope = await prepareConversationWorktree(record.id, choice, t("独立工作树"));
           queryClient.setQueryData(["scope", record.id], scope);
           rememberWorktree(record.id);
         } catch (failure) {
@@ -247,7 +249,7 @@ export function useNewConversationCreation({
     if (!chosenWorktree || isSubmitting(owner)) return;
     setBusy(true, owner);
     try {
-      const scope = await prepareConversationWorktree(owner, chosenWorktree);
+      const scope = await prepareConversationWorktree(owner, chosenWorktree, t("独立工作树"));
       queryClient.setQueryData(["scope", owner], scope);
       rememberWorktree(owner);
     } catch (failure) {

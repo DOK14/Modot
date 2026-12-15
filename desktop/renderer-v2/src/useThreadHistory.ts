@@ -26,6 +26,8 @@ type HistoryWindow = HistoryPage & {
 // Shared by the live tail and the scrolling window. Unchanged event objects cost one encoding.
 const byteLengths = new WeakMap<EventRow, number>();
 const encoder = new TextEncoder();
+export const historyEventLimit = 2000;
+export const historyByteLimit = 4 * 1024 * 1024;
 
 export function eventBytes(event: EventRow) {
   const cached = byteLengths.get(event);
@@ -39,9 +41,9 @@ export function eventBytes(event: EventRow) {
 function boundEvents(events: EventRow[]) {
   let bytes = 0;
   const kept: EventRow[] = [];
-  for (const event of events.slice(-2000).reverse()) {
+  for (const event of events.slice(-historyEventLimit).reverse()) {
     const size = eventBytes(event);
-    if (kept.length && bytes + size > 4 * 1024 * 1024) break;
+    if (kept.length && bytes + size > historyByteLimit) break;
     kept.push(event);
     bytes += size;
   }
@@ -83,7 +85,7 @@ export function useThreadHistory(
       if (!old || changed) {
         const run = [...events].reverse().find(e => e.run_id)?.run_id;
         while (run && !events.some(e => e.act === "user" && e.run_id === run)
-          && hasMore && events.length < 2000) {
+          && hasMore && events.length < historyEventLimit) {
           const first = events[0]?.sourceOffset;
           if (typeof first !== "number" || first <= 0) break;
           const older = await api<HistoryPage>(endpoint + "?tail=1&limit=500&before_offset=" +
@@ -138,16 +140,36 @@ export function useThreadHistory(
   const past = useQuery<HistoryPage>({
     queryKey: ["past", base, threadId, historyBefore, history.data?.generation],
     gcTime: 0,
-    queryFn: () =>
-      api<HistoryPage>(
-        base +
-          "/threads/" +
-          queryString(threadId) +
-          "/events?tail=1&limit=200&before_offset=" +
-          historyBefore +
-          "&generation=" +
-          queryString(history.data!.generation),
-      ),
+    queryFn: async ({signal}) => {
+      const live = history.data!;
+      const endpoint = base + "/threads/" + queryString(threadId) + "/events?generation=" + queryString(live.generation);
+      const page = await api<HistoryPage>(endpoint + "&tail=1&limit=200&before_offset=" + historyBefore);
+      // 有些轮次的定位记录是问题本身。从同一代日志补上本轮后文，别把下一轮挤到跳转位置。
+      const target = page.events.at(-1);
+      if (target?.act !== "user" || !target.run_id || target.sourceOffset === undefined) return page;
+      const at = live.events.findIndex(row => row.sourceOffset === target.sourceOffset);
+      const following: EventRow[] = [];
+      let cursor = target.sourceOffset;
+      let bytes = eventBytes(target);
+      // 一轮的思考流可能超过一次 500 条读取。沿物理游标读到本轮答复，沿用阅读窗的容量。
+      readTurn: while (!signal.aborted) {
+        const chunk = at >= 0 && at + 1 < live.events.length && cursor === target.sourceOffset
+          ? { events: live.events.slice(at + 1), has_more: true }
+          : await api<HistoryPage>(endpoint + "&limit=500&after_offset=" + cursor);
+        let answered = false;
+        for (const row of chunk.events) {
+          if (row.run_id && row.run_id !== target.run_id) break readTurn;
+          bytes += eventBytes(row);
+          if (following.length + 1 >= historyEventLimit || bytes > historyByteLimit) break readTurn;
+          following.push(row);
+          if (row.act === "say" && !row.toolPrelude && !row.toolPreludeFallback) answered = true;
+        }
+        const last = chunk.events.at(-1)?.sourceOffset;
+        if (answered || !chunk.has_more || last === undefined || last <= cursor) break;
+        cursor = last;
+      }
+      return { ...page, events: page.events.concat(following) };
+    },
     enabled:
       visible && !!base && !!threadId && !!historyBefore && !!history.data?.generation,
   });

@@ -4,7 +4,7 @@ import json
 
 from . import context_archive, event_index, projects
 from .task_input import _clip_middle
-from .task_receipt_facts import iter_read_facts
+from .task_receipt_facts import WRITE_NOTICE, iter_read_facts, visible_writes
 
 
 def _prior_work(directory, task_id, last_run, current):
@@ -35,17 +35,17 @@ def _prior_work(directory, task_id, last_run, current):
     return runs, statements
 
 
-def _progress(facts, statements, directory, bindings):
+def _progress(facts, statements, directory, root):
     """Quote the next public remark after a read batch once, only with its original scope."""
     seen = set()
+    scopes = {}
+    allowed = projects.receipt_resources(directory.name)
     for run in dict.fromkeys(f['runId'] for f in facts):
         if run not in statements:
             continue
-        scope = projects.retained_run_reads(directory, run, 'executor')
-        if scope is None or not projects.covers_reads(bindings, scope):
-            continue
         final = next((row for row in statements[run] if not row.get('toolPrelude')), None)
-        if final and final['seq'] > min(f['seq'] for f in facts if f['runId'] == run):
+        if (final and final['seq'] > min(f['seq'] for f in facts if f['runId'] == run)
+                and context_archive._reply_visible(final, directory, allowed, scopes, root)):
             seen.add(final['seq'])
             text, truncated = context_archive.dialogue_source(final)
             yield dict(seq=final['seq'], 当时答复=_clip_middle(text, 800) + ('…' if truncated else ''))
@@ -53,7 +53,8 @@ def _progress(facts, statements, directory, bindings):
             if fact['runId'] != run:
                 continue
             row = next((r for r in reversed(statements[run]) if r['seq'] > fact['seq']), None)
-            if row and row['seq'] not in seen:
+            if (row and row['seq'] not in seen
+                    and context_archive._reply_visible(row, directory, allowed, scopes, root)):
                 seen.add(row['seq'])
                 text, truncated = context_archive.dialogue_source(row)
                 yield dict(seq=row['seq'], 说明=_clip_middle(text, 800) + ('…' if truncated else ''))
@@ -93,11 +94,21 @@ def _index(session, root, task_id, last_run, bindings, *, max_chars=6000):
     runs, statements = _prior_work(session.dir, task_id, last_run, session.run_id)
     # Like recent dialogue, give the newest entries priority. Never cut through an ID.
     facts, entries, pending = [], [], []
+    parked = {}
     remaining = max_chars
     more = False
     for fact in iter_read_facts(session, root, runs):
         target = entries if fact['pageDelivery'] == 'confirmed' else pending
-        source = '以下记录共用 ' + _json(dict(run_id=fact['runId'], resource_id=fact['resourceId']))
+        # Keep same-named files from different checkouts distinct without
+        # advertising a parked directory ID to the current execution tools.
+        origin = dict(run_id=fact['runId'])
+        resource = fact['resourceId']
+        if resource in bindings:
+            origin['resource_id'] = resource
+        else:
+            number = parked.setdefault(resource, len(parked) + 1)
+            origin['来源'] = f'历史检出 {number}（仅回执，非当前目录）'
+        source = '以下记录共用 ' + _json(origin)
         line = _json(_entry(fact))
         size = len(line) + 1
         if not target or target[-1][0] != source:
@@ -120,7 +131,7 @@ def _index(session, root, task_id, last_run, bindings, *, max_chars=6000):
     ]
     if more:
         lines.append('此处只列近期读取，更早记录可用 search_conversation_history 查询。')
-    for note in _progress(facts, statements, session.dir, bindings):
+    for note in _progress(facts, statements, session.dir, root):
         if remaining <= 0:
             break
         label = '模型当时的进度说明（未经独立验证）'
@@ -146,10 +157,10 @@ def _index(session, root, task_id, last_run, bindings, *, max_chars=6000):
 class TaskHandoff:
     """Keep the prior-run prefix stable during tool calls; a new scope invalidates it."""
 
-    def __init__(self, root, selected, run_id):
+    def __init__(self, root, task_id, last_run, run_id):
         self.root = root
-        self.task_id = selected['id']
-        self.last_run = selected.get('runId')
+        self.task_id = task_id
+        self.last_run = last_run
         self.run_id = run_id
         self.bindings = None
         self.text = ''
@@ -159,5 +170,10 @@ class TaskHandoff:
             return ''
         if bindings != self.bindings:
             self.text = _index(session, self.root, self.task_id, self.last_run, bindings)
+            # 首包任务目录在选中任务后撤下。加载工具、核对文件时仍需要上一笔写入的状态。
+            if prior := session.task_input.get('resumedWrites'):
+                writes = list(visible_writes(prior, session.task_input.get('readBindings'), bindings))
+                if writes:
+                    self.text = '\n'.join(filter(None, (self.text, WRITE_NOTICE, _json(writes))))
             self.bindings = dict(bindings)
         return self.text

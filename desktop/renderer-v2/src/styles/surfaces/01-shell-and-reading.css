@@ -24,7 +24,7 @@
 .conversation-item.activity :is(.tool-call-log h4,.inline-code-label) { margin:8px 0 5px;font-size:var(--text-xs);color:var(--dim); }
 .conversation-item.activity details > button { margin:8px 0; }
 .conversation-timeline .thought-block {
-  max-height:min(250px,35vh); overflow-y:auto; overscroll-behavior-y:contain;
+  max-height:min(250px,35vh); overflow-y:auto; overscroll-behavior-y:auto;
   scrollbar-gutter:stable; margin:4px 0 8px 6px; padding:4px 12px;
   border-inline-start:2px solid var(--border-hairline); overflow-wrap:anywhere;
   color:var(--conversation-process-ink);
@@ -254,6 +254,12 @@
 .restored-legacy[data-sidebar-hidden="true"] .shell:not(.has-code-review) { grid-template-columns:minmax(0,1fr); }
 .restored-legacy[data-sidebar-hidden="true"] .shell.has-code-review { grid-template-columns:minmax(220px,1fr) 5px minmax(300px,min(var(--rightw,48%),72vw)); }
 .restored-legacy .legacy-composer { flex-shrink:0; }
+.composer-text-slot { display:contents; }
+/* 由拖动手柄决定高度。让逐字输入的布局停在输入框，避免重排同列的长历史。 */
+.restored-legacy .legacy-composer .composer-text-slot {
+  position:relative; display:block; width:100%; height:var(--composer-height,86px);
+}
+.restored-legacy .composer-text-slot #agent-composer { position:absolute; inset:0; height:100%; }
 .restored-legacy #agent-composer { min-height:var(--composer-height,86px);max-height:280px;resize:none;flex:1;min-width:0; }
 .restored-legacy .crow { position:relative;flex-wrap:wrap; }
 .restored-legacy .legacy-tool-dialog {

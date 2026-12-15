@@ -1,7 +1,7 @@
 // 沿已保存的图片证据或成果版本显示预览，并提供放大和审查入口。
 // 主要引用方包括 `ConversationTimeline.tsx` 和 `EvidenceInspector.tsx`。
 import {useEffect, useLayoutEffect, useRef, useState} from "react";
-import {useQuery} from "@tanstack/react-query";
+import { usePanelQuery } from "./PanelVisibility";
 import {api, queryString} from "./client";
 import {ImageViewport} from './ImageViewport';
 import {captureDialogReturn} from './useDialogFocus';
@@ -31,14 +31,14 @@ export function ConversationImageCard({conversation, action, version, title, sta
     return () => observer.disconnect();
   }, []);
   const enabled = !!version && state === "completed" && (inView || zoom);
-  const authority = useQuery({queryKey:["action-image-authority", conversation, action, version],
+  const authority = usePanelQuery({queryKey:["action-image-authority", conversation, action, version],
     queryFn:()=>api<ImageMetadata>(route + "?meta=1"), enabled, retry:false, gcTime:0,
     refetchInterval:enabled ? 3000 : false, refetchIntervalInBackground:true});
   const metadata = enabled && !authority.error ? authority.data : undefined;
-  const thumb = useQuery({queryKey:["action-image", conversation, action, version, metadata?.hash],
+  const thumb = usePanelQuery({queryKey:["action-image", conversation, action, version, metadata?.hash],
     queryFn:()=>api<ImagePreview>(route), enabled:!!metadata, retry:false, gcTime:0, staleTime:Infinity});
   const preview = !thumb.error && thumb.data?.hash === metadata?.hash ? thumb.data : undefined;
-  const large = useQuery({queryKey:["action-image-full", conversation, action, version, metadata?.hash, zoomRequest],
+  const large = usePanelQuery({queryKey:["action-image-full", conversation, action, version, metadata?.hash, zoomRequest],
     queryFn:()=>api<ImagePreview>(route + "?full=1"), enabled:!!preview && zoom, retry:false, gcTime:0, staleTime:Infinity});
   const full = !large.error && large.data?.hash === preview?.hash ? large.data : undefined;
   const modal = !!preview && zoom;

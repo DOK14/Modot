@@ -163,7 +163,7 @@ def search(ws, relative, query, context_lines, limit, output_chars, scan_budget,
         return page()
 
 
-def read(ws, relative, args, stopped):
+def read(ws, relative, args, stopped, *, filter_text=None):
     """Seek with bounded scans, then return only the requested lines or line fragments."""
     cursor = args.get("cursor")
     with W.text_file_snapshot(ws, relative, expected_path=Path(ws["path"]) / relative) as (stream, revision, size):
@@ -249,9 +249,12 @@ def read(ws, relative, args, stopped):
         more = not beyond_size and pos < size
         if not more:
             reason = None
+        page = "".join(text_parts)
+        if filter_text and page:
+            page = filter_text(stream, pos - output_bytes, page)
         result = dict(path=relative, revision=revision, revisionKind="file_stamp", sizeBytes=size,
                       readMode="stream", readKind="text" if text_parts else "scan_progress" if more else "text",
-                      text="".join(text_parts), startLine=first, endLine=last, scannedBytes=pos-initial,
+                      text=page, startLine=first, endLine=last, scannedBytes=pos-initial,
                       hasMore=more, truncated=bool(reason), nextOffset=None)
         if more:
             result["nextCursor"] = locator("r1", (pos, line, target if reason else line,

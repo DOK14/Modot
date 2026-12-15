@@ -39,6 +39,7 @@ def impact(result):
             "code",
             "path",
             "readKind",
+            "resourceId",
             "readBytes",
             "written",
             "edited",
@@ -430,6 +431,11 @@ def projection(root):
                 db.execute("DELETE FROM progress_summaries")
                 db.execute("DELETE FROM progress_attempts")
                 state = {}
+            elif stat and state["offset"] == stat.st_size and not state["catchingUp"]:
+                # 文件身份和首尾指纹已核对，无新增事件时不再扫尾、重算序号或改写索引。
+                # 调用方仍需核验本次实际引用的原始记录。
+                yield db, state
+                return
             state.setdefault("offset", 0)
             state.setdefault("records", 0)
             state.setdefault("duplicateCount", 0)
@@ -587,12 +593,8 @@ def _fit_raw_page(result, owner, after):
 
 
 def tool_read(root, action_id=None, run_id=None, after=0, evidence_revision=None, view=None,
-              *, items=None, line=None, line_count=None, contains=None):
-    """Retrieve an observed result in the caller's own current resource scope.
-
-    Deliberately has no conversation/path/command selector and never invokes the
-    original tool. A readonly discussion keeps its narrower selected reader.
-    """
+              *, items=None, line=None, line_count=None, contains=None, conversation_id=None):
+    """Read a saved result without running a command or switching the caller's checkout."""
     from .tools import current_call
     from .code_service import RuntimeView
     from . import evidence_ranges as ranges
@@ -608,29 +610,36 @@ def tool_read(root, action_id=None, run_id=None, after=0, evidence_revision=None
         if action_id is not None or after or evidence_revision is not None:
             raise W.Problem('invalid_arguments', '批量节选的动作和版本放在 items 内，续页请单独读取对应动作')
         def read(aid, rid, revision):
-            return tool_read(root, aid, rid, evidence_revision=revision, view=view,
+            return tool_read(root, aid, rid, evidence_revision=revision, view=view, conversation_id=conversation_id,
                              line=line, line_count=line_count, contains=contains)
         return ranges.batch(items, run_id, view, owner, read)
     thread = projects.conversation(owner["sessionId"])
     if (thread.get("readonlyEvidence") or
             Path(W.workspace(thread["workspaceId"])["path"]).resolve() != Path(root).resolve()):
         raise W.Problem("wrong_source", "只能回取当前执行会话的历史证据", 403)
+    reader = None
+    if conversation_id is not None and conversation_id != thread["id"]:
+        from .shared_conversations import receipt_source
+        reader = thread["id"]
+        thread = receipt_source(reader, conversation_id)
     sv = RuntimeView()
     value = detail(thread["id"], action_id, sv)
     if value.get('role') != (owner.get('role') or 'executor'):
         raise W.Problem('wrong_role', '只能读取当前角色有可核实来源的历史动作', 403)
+    if run_id is None:
+        run_id = value.get("runId")
+    if view != 'formatted' or reader or value.get('tool') in SESSION_RECEIPTS or value.get("runId") != run_id:
+        check_history_scope(thread["id"], root, value, reader_id=reader)
     if not isinstance(run_id, str) or value.get("runId") != run_id:
-        check_history_scope(thread["id"], root, value)
         raise W.Problem("wrong_run", "轮次不匹配。该动作的原轮次为 " + str(value.get("runId")), 409)
     if (after and not evidence_revision) or (evidence_revision and evidence_revision != value["evidenceRevision"]):
         raise W.Problem("evidence_changed", "续页需要上页返回的 evidenceRevision。若要从头取当前记录，只传原 action_id、run_id 和 view，不传 after 和 evidence_revision。", 409)
     if view=='formatted':
         from .tool_spill import read_page
         page=read_page(directory(thread['id'],sv), value, after,
-            ident=thread['id'], role=owner.get('role'), root=root)
+            ident=thread['id'], role=owner.get('role'), root=None if reader else root)
         return dict(ok=True,historicalEvidence=True,source=dict(conversationId=thread['id'],
             actionId=action_id,runId=run_id,role=value.get('role'),state=value.get('state')),**page)
-    check_history_scope(thread["id"], root, value)
     selected = view in ranges.VIEWS
     adaptive = (view == "raw" or selected) and type(owner.get("evidenceInputTokens")) is int
     if view == 'input':
@@ -661,12 +670,38 @@ def tool_read(root, action_id=None, run_id=None, after=0, evidence_revision=None
     return result
 
 
-def check_history_scope(ident, root, value, allowed=None, *, scopes=None, archive_dir=None):
+SESSION_RECEIPTS = frozenset({'read_shared_conversation', 'list_project_conversations', 'manage_worktrees'})
+
+
+def check_history_scope(ident, root, value, allowed=None, *, scopes=None, archive_dir=None, reader_id=None):
     """Apply the same live resource checks to history discovery and retrieval."""
-    from .code_service import context_resource
+    from .code_service import RuntimeView, context_resource
     args = value.get("input")
     if not isinstance(args, dict) or args.get("truncated"):
         raise W.Problem("scope_unknown", "历史动作授权范围无法核实，请通过审查入口查看", 403)
+    tool = value.get("tool")
+    if archive_dir is None:
+        archive_dir = directory(ident, RuntimeView())
+    if tool in SESSION_RECEIPTS:
+        from . import shared_conversations
+        snapshot = {}
+        if (value.get("output") or {}).get("state") == "retained":
+            snapshot = json.loads(_retained_bytes(archive_dir, value))
+        if tool == "read_shared_conversation":
+            shared_conversations.check_query_receipt(ident, args, reader_id, progress=snapshot.get("progress") or {})
+        elif tool == "list_project_conversations":
+            shared_conversations.check_list_receipt(ident, snapshot.get("conversations", []), reader_id)
+        else:
+            # 清单回执包含目标仓的工作树，也可能列出了当时挂载的其他仓库。
+            if allowed is None:
+                allowed = projects.receipt_resources(ident, reader_id)
+            items = snapshot.get("items")
+            origins = {items[0]["id"] if items else None}
+            origins.update(repo["resourceId"] for repo in snapshot.get("repositories", []))
+            readable = {r.get("worktreeOf") or r["id"] for r in allowed.values() if r["kind"] == "code"}
+            if not origins <= readable:
+                raise W.Problem("resource_denied", "工作树清单所属的项目目录在当前范围内不可读", 403)
+        return
     ids = args.get("resource_ids", [])
     if "resource_id" in args:
         ids = [args["resource_id"], *ids] if isinstance(ids, list) else None
@@ -678,19 +713,18 @@ def check_history_scope(ident, root, value, allowed=None, *, scopes=None, archiv
                      "publish_artifact", "read_artifact",
                      "record_delegation_progress"}
     if allowed is None:
-        allowed = projects.history_read_resources(ident)
-    from .code_service import RuntimeView
-    key = value.get('runId'), value.get('role')
+        allowed = projects.receipt_resources(ident, reader_id)
     if scopes is None:
         scopes = {}
-    if key not in scopes:
-        if archive_dir is None:
-            archive_dir = directory(ident, RuntimeView())
-        scopes[key] = projects.retained_run_reads(archive_dir, *key)
-    previous = scopes[key]
-    if not ids and value.get('tool') == 'inspect_code':
-        impact = value.get('impact') or {}
+    previous = projects.action_reads(archive_dir, value, scopes)
+    impact = value.get('impact') or {}
+    if tool in ('inspect_code', 'read_project_resource'):
+        # 自动建树后，模型可能仍传开工时的目录编号。以实际回读的文件为准。
         rid = impact.get('resourceId')
+        if not rid and impact.get('readKind') == 'directory' and (value.get("output") or {}).get("state") == "retained":
+            rid = json.loads(_retained_bytes(archive_dir, value)).get('resourceId')
+        if not rid and ids:
+            rid = ids[0]
         if not rid and impact.get('revision'):
             # A search page can contain many reads. Load the old session only
             # once, and only for actions missing the resolved directory.
@@ -699,7 +733,17 @@ def check_history_scope(ident, root, value, allowed=None, *, scopes=None, archiv
                 scopes['codePages'] = historical_sources(archive_dir or directory(ident, RuntimeView()), ident)
             rid = scopes['codePages'].get((value['runId'], value['id'], impact.get('path'), impact['revision']))
         if rid and previous is not None:
-            ids = [rid]
+            ids = [rid, *ids[1:]]
+    if impact.get("changeId") and tool in ("edit_project_file", "write_project_file", "run_project_shell",
+                                          "run_project_check", "restore_project_file", "undo_own_project_write"):
+        # 第一次写入可能在请求发出后才分配工作树。写回记录保存着实际作用的检出和路径。
+        from . import change_history
+        change = change_history.authorized_record(ident, impact["changeId"])
+        if (change["source"].get("actionId") == value["id"]
+                and change["source"].get("runId") == value["runId"]):
+            ids = [change["resourceId"], *args.get("resource_ids", [])]
+            previous = dict(previous or {})
+            previous[ids[0]] = W.digest(change["resourcePath"].encode())
     if not ids and value.get("tool") not in safe_metadata:
         raise W.Problem("scope_unknown", "历史动作缺少可核实的资料身份", 403)
     current = projects.read_bindings(allowed.values())
@@ -717,26 +761,33 @@ def check_history_scope(ident, root, value, allowed=None, *, scopes=None, archiv
         resource = allowed.get(rid)
         if not resource:
             raise W.Problem("resource_denied", "该历史资料已不在本轮读取授权内", 403)
-        if resource.get("kind") == "code":
+        if resource.get("kind") == "code" and not reader_id and not resource.get("receiptOnly"):
             context_resource(root, rid)
+    if len(set(ids)) == 1:
+        return allowed[ids[0]]
 
 
-def _verify_source(root, value, db, *, verify_owner=False):
+def _source_refs(value):
     if value.get("sourceUnverified"):
         raise W.Problem(
             "evidence_unverifiable",
             "此动作关联原始记录超出核验上限，请检查原日志；不能作为已核实证据",
             409,
         )
+    yield from value.get("sourceRefs", [])
+    if value.get("imageDelivery"):
+        yield value["imageDelivery"]
+    if value.get("videoDelivery"):
+        yield value["videoDelivery"]["source"]
+    for name in ("formattedOutputSource", "formattedOutputConflictSource"):
+        if value.get(name):
+            yield value[name]
+
+
+def _verify_source(root, value, db, *, verify_owner=False):
     # 从原日志按字节范围重算指纹；校验失败清空可重建索引并返回冲突，不把缓存继续当证据。
+    refs = list(_source_refs(value))
     with (root / "events.jsonl").open("rb") as stream:
-        refs = value.get("sourceRefs", [])
-        if value.get("imageDelivery"):
-            refs = [*refs, value["imageDelivery"]]
-        if value.get("videoDelivery"):
-            refs = [*refs, value["videoDelivery"]["source"]]
-        for name in ('formattedOutputSource','formattedOutputConflictSource'):
-            if value.get(name):refs=[*refs,value[name]]
         for ref in refs:
             stream.seek(ref["offset"])
             raw = stream.read(ref["bytes"])
@@ -767,6 +818,19 @@ def check_output_access(ident, value):
         review = action_review.graph(ident, value, 0)
         if review["restricted"]:
             raise W.Problem("resource_denied", review.get("reason") or "这次调用的资料已不在读取范围内", 403)
+
+
+def _retained_bytes(archive_dir, value):
+    root = archive_dir / "evidence-output"
+    if not root.resolve().is_relative_to(archive_dir.resolve()):
+        raise W.Problem("path_escape", "证据路径已经变化", 403)
+    path = W.file_path({"path": str(root)}, value["id"] + ".json")
+    if not path.is_file() or path.stat().st_size > MAX_OUTPUT:
+        raise W.Problem("evidence_missing", "原始输出已删除或超出保留限制", 410)
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != value["output"].get("hash"):
+        raise W.Problem("evidence_changed", "原始证据内容已变化，不能作为当时输出", 409)
+    return data
 
 
 def output(ident, aid, after, sv, *, readable=False, live=False, page_size=DEFAULT_PAGE_BYTES):
@@ -816,15 +880,7 @@ def output(ident, aid, after, sv, *, readable=False, live=False, page_size=DEFAU
             "reason": "原始输出未保留；这里只是历史摘要",
             "evidenceRevision": value["evidenceRevision"],
         }
-    root = directory(ident, sv) / "evidence-output"
-    if not root.resolve().is_relative_to(directory(ident, sv).resolve()):
-        raise W.Problem("path_escape", "证据路径已经变化", 403)
-    path = W.file_path({"path": str(root)}, aid + ".json")
-    if not path.is_file() or path.stat().st_size > MAX_OUTPUT:
-        raise W.Problem("evidence_missing", "原始输出已删除或超出保留限制", 410)
-    data = path.read_bytes()
-    if hashlib.sha256(data).hexdigest() != meta.get("hash"):
-        raise W.Problem("evidence_changed", "原始证据内容已变化，不能作为当时输出", 409)
+    data = _retained_bytes(directory(ident, sv), value)
     if value.get("tool") == "inspect_subtasks":
         receipt = json.loads(data)
         scope = receipt.get("statusScope") if isinstance(receipt, dict) else None

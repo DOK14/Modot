@@ -127,7 +127,7 @@ def _gemini_reasoning(item):
 
 def from_model(kind, item):
     """Each total, input and output limit retains its endpoint-defined semantics."""
-    if kind not in _DISCOVERY_FAMILIES or not isinstance(item, dict):
+    if (kind != "custom" and kind not in _DISCOVERY_FAMILIES) or not isinstance(item, dict):
         return {}
     if kind == "deepseek":
         effort = item.get("effort")

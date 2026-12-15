@@ -1,6 +1,6 @@
 // 把当前轮次有证据支持的角色状态展示在会话页。
 // 主要引用方包括 `AgentHome.tsx`。
-import {useQuery} from '@tanstack/react-query';
+import { usePanelQuery } from "./PanelVisibility";
 import {api} from './client';
 import type {EventRow,Runtime,StageOverview} from './generated';
 import {presentRun, roleName, roleStatus} from './runPresentation';
@@ -15,7 +15,7 @@ export function RoleHeartbeat({conversationId,runtime,summaryRole,summaryRunId,a
   conversationId:string;runtime?:Runtime;summaryRole?:string;summaryRunId?:string;awaitingApproval?:boolean;nativeEnd?:EventRow;
 }){
   // Share the existing progress query with the detailed review; no new endpoint or model calls.
-  const overview=useQuery<StageOverview>({queryKey:['stage-progress',conversationId],
+  const overview=usePanelQuery<StageOverview>({queryKey:['stage-progress',conversationId],
     queryFn:()=>api('/api/v2/conversations/threads/'+conversationId+'/progress'),
     enabled:!!conversationId,refetchIntervalInBackground:true,
     refetchInterval:()=>runtime?.active?500:2000});

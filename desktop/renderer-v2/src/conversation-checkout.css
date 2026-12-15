@@ -1,0 +1,52 @@
+.restored-legacy .conversation-header #feedcap .conversation-checkout-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: var(--control-h-sm);
+  overflow: hidden;
+  flex-shrink: 1;
+  border-color: transparent;
+  background: transparent;
+  color: var(--fg-muted);
+}
+.restored-legacy .conversation-checkout-trigger svg { flex-shrink: 0; }
+.restored-legacy .conversation-header #feedcap .conversation-checkout-trigger:is(:hover, [aria-expanded="true"]) {
+  background: var(--bg-hover);
+  border-color: var(--border-control);
+}
+.conversation-checkouts {
+  min-width: 0;
+  margin: var(--space-3) 0;
+  padding: 0;
+  border: 0;
+  display: grid;
+  gap: var(--space-2);
+  grid-template-columns: minmax(0, 1fr);
+}
+.restored-legacy .conversation-checkouts > button {
+  display: grid;
+  gap: var(--space-1);
+  justify-items: start;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  padding: var(--space-3);
+  background: var(--bg-surface);
+  color: var(--fg-default);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+}
+.conversation-checkouts strong { display: flex; align-items: center; gap: var(--space-2); }
+.conversation-checkouts small { font-size: var(--text-xs); color: var(--fg-muted); }
+.restored-legacy .conversation-checkouts > button:enabled:hover { border-color: var(--border-control); background: var(--bg-hover); }
+.restored-legacy .conversation-checkouts > button:is([aria-current="true"],[aria-pressed="true"]) {
+  background: var(--bg-selected);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+  opacity: 1;
+}
+.conversation-checkouts form { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-2); }
+.conversation-checkouts form input { flex: 1 1 100%; min-width: 0; }
+.conversation-checkouts form select { flex: 1 1 auto; min-width: 0; }
+.conversation-handoff { padding-top: var(--space-3); border-top: 1px solid var(--border-hairline); }
+.conversation-handoff summary { cursor: pointer; margin-bottom: var(--space-3); }

@@ -85,11 +85,11 @@ export function ConversationSubtasks({tasks, onOpen}: {
 }
 
 // 以父会话标识轮询子任务全局概述，供工具栏和详情共用。
-export function useSubtaskOverview(id: string) {
+export function useSubtaskOverview(id: string, visible: boolean) {
   return useQuery({
     queryKey: ["subtask-overview", id],
     queryFn: () => api<SubtaskOverview>(threadPath(id) + "/subtasks/overview"),
-    enabled: !!id,
+    enabled: query => !!id && (visible || !!query.state.data?.tasks.some(task => activeStates.has(task.state))),
     refetchInterval: 3000,
     refetchIntervalInBackground: true,
   });
@@ -331,7 +331,9 @@ export function RelatedChatPane({ chat, visible, onRead }: { chat: Conversation;
 }
 
 // 以会话已授权代码资料选择检出目录，再打开 Git 或终端页签。
-export function WorkspaceSidePane({ kind, resources }: { kind: "git" | "terminal"; resources: ProjectResource[] }) {
+export function WorkspaceSidePane({ conversationId, kind, resources }: {
+  conversationId: string; kind: "git" | "terminal"; resources: ProjectResource[];
+}) {
   const [selected, setSelected] = useState("");
   const [opened, setOpened] = useState<{ resource: string; workspace: Workspace; run?: ProcessRun }>();
   const [paths, setPaths] = useState<string[]>([]);
@@ -360,7 +362,7 @@ export function WorkspaceSidePane({ kind, resources }: { kind: "git" | "terminal
       const value = workspace ?? await api<Workspace>("/api/v2/workspaces", { path: resource.path });
       setOpened({ resource: resource.id, workspace: value });
       if (kind === "terminal" && value.capabilities.pty) {
-        const run = await api<ProcessRun>(wsPath(value.id, "terminals"), { confirm: true });
+        const run = await api<ProcessRun>(wsPath(value.id, "terminals"), { confirm: true, conversationId });
         setOpened({ resource: resource.id, workspace: value, run });
       }
     });

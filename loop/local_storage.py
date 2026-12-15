@@ -9,7 +9,7 @@ import stat
 import threading
 import time
 
-from . import workbench as W
+from . import projects, workbench as W
 
 
 CATEGORIES = ("conversations", "agents", "archives", "evidence", "worktrees", "other")
@@ -83,7 +83,7 @@ def inventory(data, registry, *, seconds=7, max_entries=250_000):
             private = Path(workspace["path"])
             if private.parent == home / "conversations":
                 scopes[private] = bucket
-        for binding in thread.get("codeWorktrees", {}).values():
+        for _, binding in projects.checkout_bindings(thread):
             if binding.get("path"):
                 own_tree(Path(binding["path"]), thread)
         task = (thread.get("subtaskOf") or {}).get("taskId", "")

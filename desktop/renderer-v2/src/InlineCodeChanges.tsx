@@ -1,7 +1,8 @@
 // 在会话内展示文件变更摘要，并生成交给完整审查页的定位信息。
 // 主要引用方包括 `RunChanges.tsx` 和 `ActionFileReview.tsx`。
 import { useState,useEffect,useRef } from "react";
-import { useInfiniteQuery,useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery } from "@tanstack/react-query";
+import { usePanelQuery } from "./PanelVisibility";
 import { api,APIError,queryString } from "./client";
 import type { SourceChange,SourceChangePage,SourceChangeSummary,SourceFilePage } from "./generated";
 import { CodeRows,type CodeTarget,codeURL } from "./SourceCodeView";
@@ -61,7 +62,7 @@ function InlineFile({target,resourceId,onReview}:{target:CodeTarget;resourceId:s
   </section>;
 }
 function InlineChange({conversationId,change,onReview,accessVersion}:{accessVersion:string;conversationId:string;change:SourceChangeSummary;onReview:(location:ReviewLocation)=>void}) {
-  const detail=useQuery<SourceChange>({queryKey:["inline-change",conversationId,change.id,change.revision,accessVersion],
+  const detail=usePanelQuery<SourceChange>({queryKey:["inline-change",conversationId,change.id,change.revision,accessVersion],
     queryFn:()=>api<SourceChange>(`/api/v2/conversations/threads/${queryString(conversationId)}/changes/${queryString(change.id)}`).then(result=>{
       if(result.revision!==change.revision)throw Error("动作版本已更新，正在等待新记录");
       return result;
@@ -82,7 +83,7 @@ function InlineChange({conversationId,change,onReview,accessVersion}:{accessVers
 }
 export function InlineCodeChanges({conversationId,actionId,active,onReview,accessVersion}:{accessVersion:string;conversationId:string;actionId:string;active?:boolean;onReview:(location:ReviewLocation)=>void}) {
   const [before,setBefore]=useState<number|null>(null);
-  const query=useQuery<SourceChangePage>({queryKey:["inline-changes",conversationId,actionId,before,accessVersion],
+  const query=usePanelQuery<SourceChangePage>({queryKey:["inline-changes",conversationId,actionId,before,accessVersion],
     queryFn:()=>api(`/api/v2/conversations/threads/${queryString(conversationId)}/changes?actionId=${queryString(actionId)}${before?`&before=${before}`:""}`),
     refetchInterval:active?2500:3000,refetchIntervalInBackground:true});
   useEffect(()=>{if(active===false)void query.refetch();},[active]);

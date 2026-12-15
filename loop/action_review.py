@@ -89,12 +89,18 @@ def allowed_resources(ident):
                 raise
         else:
             allowed[rid] = resource
-    for origin, binding in thread.get("codeWorktrees", {}).items():
+    for origin, binding in projects.checkout_bindings(thread):
         if projects.switched_code(thread, origin):
             for rid in (origin, binding["id"]):
                 resource = projects.retained_code(ident, rid)
                 if resource:
                     allowed[rid] = resource
+    reclaimed = projects.reclaimed_receipts(thread, scope)
+    allowed.update(reclaimed)
+    # 首次写入请求可能仍带原目录编号，随后才分配自动树。
+    for origin in {item["worktreeOf"] for item in reclaimed.values()} - allowed.keys():
+        if resource := projects.retained_code(ident, origin):
+            allowed[origin] = resource
     return allowed
 
 
@@ -144,7 +150,10 @@ def scoped_read_restricted(ident, action):
         if rid is None:
             return True
         audit_child(ident, rid)
-        if projects.switched_code(projects.conversation(ident), rid):
+        thread = projects.conversation(ident)
+        if rid in thread.get("reclaimedCheckouts", {}):
+            return rid not in projects.reclaimed_receipts(thread, projects._scope(thread))
+        if projects.switched_code(thread, rid):
             return projects.retained_code(ident, rid) is None
         scope = projects.scope(ident)
         current = next((r for r in scope["resources"] if r["id"] == rid), None)

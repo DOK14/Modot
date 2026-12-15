@@ -218,8 +218,7 @@ class TurnLedger:
 
     def __init__(self, root, cache_root, *, path_for_io=None):
         self.root = project_root(root)
-        directory = cache_directory(self.root, cache_root) / "turns"
-        self.dir = path_for_io(directory) if path_for_io is not None else directory
+        self.dir = cache_directory(self.root, cache_root, path_for_io=path_for_io) / "turns"
         self.blobs_dir = self.dir / "blobs"
         self.ledger_path = self.dir / "ledger.json"
 

@@ -325,6 +325,19 @@ def _delivery_check_revision(ident, fact, target):
     return None
 
 
+def _delivery_environment(ident):
+    """工具沿用本轮权限及父任务上限。界面没有工具上下文，按验收所属会话核对。"""
+    from . import code_service, tools
+
+    if tools.current_call():
+        return code_service.check_environment()
+    token = tools.set_call({"sessionId": ident})
+    try:
+        return code_service.check_environment()
+    finally:
+        tools.reset_call(token)
+
+
 def historical_check(ident, fact, target, task):
     """Allow only a persisted same-demand check in the still-selected checkout."""
     from . import code_service as C
@@ -348,7 +361,7 @@ def historical_check(ident, fact, target, task):
                 and source.get("logicalTaskId") == task.get("id") and source.get("demandRevision") == task.get("revision")
                 and resource.get("permission") == "read" and resource.get("execute")
                 and ws.get("path") == resource.get("path")
-                and op.get("target", {}).get("environment") == C.check_environment()
+                and op.get("target", {}).get("environment") == _delivery_environment(ident)
                 and op.get("result", {}).get("verification", {}).get("status") in {"passed", "failed"}
                 and (not op.get("target", {}).get("retain_output")
                      or op.get("result", {}).get("process", {}).get("retainedOutput", {}).get("versionId"))):

@@ -1,13 +1,13 @@
 // 显示子任务的输入范围、运行状态及成果交接，并提供控制操作。
 // 主要引用方包括 `AgentHome.tsx`。
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { usePanelQuery } from "./PanelVisibility";
 import { api } from "./client";
 import type { Subtask, SubtaskPage, Conversation } from "./generated";
 
 // 以父会话和可选子任务标识轮询原始任务记录，详情不沿用其他父任务的结果。
 export function useSubtasks(conversationId: string) {
-  return useQuery({
+  return usePanelQuery({
     queryKey: ["subtasks", conversationId],
     queryFn: () => api<SubtaskPage>(
       `/api/v2/conversations/threads/${encodeURIComponent(conversationId)}/subtasks`,

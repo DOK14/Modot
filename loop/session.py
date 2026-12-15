@@ -223,10 +223,12 @@ class Session:
                 self._size = self.events_path.stat().st_size
             except OSError:
                 pass
-        if act in ("tool_cancelling", "needs_human", "prep", "benni_start"):
+        is_task = act == "task_input" and self.run_id and not row.get("agent_id") and not row.get("childId")
+        if is_task or act in ("tool_cancelling", "needs_human", "prep", "benni_start"):
             from . import runtime as RT
             try:
                 RT.update_owned(self.dir,
+                    task_input_seq=row["seq"] if is_task else None,
                     state={"tool_cancelling":"stopping", "needs_human":"waiting_approval"}.get(act),
                     phase={"prep":"preparing", "benni_start":"reviewing"}.get(act))
             except (OSError, TimeoutError) as error:
@@ -269,12 +271,8 @@ class Session:
                 state['run_id'] = owned
             elif self.run_id:
                 raise RuntimeError('会话运行所有权已变化，不能覆盖新轮次状态')
-            old = {}
-            if self.state_path.exists():
-                try:
-                    old = json.loads(self.state_path.read_text(encoding="utf-8"))
-                except Exception:
-                    old = {}
+            # 读取失败时保留旧检查点，不能把内存不足误作“没有历史”再写回空前缀。
+            old = self.load()
             if meter := getattr(self,'dialogue_input_meter',None):
                 state['dialogueInputMeter'] = meter
             update = clean(state)
@@ -291,11 +289,31 @@ class Session:
             # ★ 原子写：先写 .tmp 再换名。半截的 session.json 比没有更坏 ——
             #   它会让"续跑"读到一份不完整的状态，然后跑出更奇怪的结果。
             atomic_json(self.state_path, old)
+            self.atlas_settlement_run = (old.get("atlasTurnSettlement") or {}).get("runId")
 
     def load(self) -> dict:
         if not self.state_path.exists():
             return {}
-        return json.loads(self.state_path.read_text(encoding="utf-8"))
+        return json.loads(self.state_path.read_bytes())
+
+    def load_for_resume(self):
+        """在新一轮取得会话后，先补齐上一次中断时已经落盘的工具回执。"""
+        from .task_receipt_facts import recover_writes
+
+        with FileLock(self.dir / "runtime.lock"), FileLock(self.dir / "state.lock"):
+            state = self.load()
+            if state.get("status") not in {"running", "error", "paused"} or not state.get("msgs"):
+                return state
+            before = len(state["msgs"])
+            receipts = recover_writes(self.dir, state)
+            if len(state["msgs"]) != before:
+                if self.run_id and not self.owned_run_id():
+                    raise RuntimeError("会话运行所有权已变化，不能覆盖新轮次状态")
+                # 沿用旧 run_id 和消息边界。新一轮的首个检查点会归档这个前缀。
+                atomic_json(self.state_path, state)
+            if receipts:
+                state["interruptedWrites"] = receipts
+            return state
 
     # ── 读事件：给人看（也给自己排障） ──
     def events(self) -> list[dict]:

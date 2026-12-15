@@ -19,7 +19,7 @@ from zipfile import BadZipFile, ZipFile
 
 from .boundaries import (
     BoundaryError, CONFIG_NAME, _stamp, checked_path, is_excluded, is_link, load_boundaries,
-    module_for, open_source, parse_boundaries, project_path_parts, project_root,
+    io_path, module_for, open_source, parse_boundaries, project_path_parts, project_root, resolved_path,
 )
 from .python_extractor import PythonExtractor
 from .ts_extractor import TypeScriptExtractor, accepts_source
@@ -156,7 +156,7 @@ class AtlasEngine:
 
     def __init__(self, root, cache_root, limits, *, typescript=None, code_only=False):
         self.root = project_root(root)
-        self.cache_root = Path(cache_root).resolve()
+        self.cache_root = resolved_path(cache_root)
         if self.cache_root.is_relative_to(self.root):
             raise BoundaryError("The Atlas cache must be outside the project.")
         self.limits = limits
@@ -177,8 +177,9 @@ class AtlasEngine:
             raise BoundaryError("Project scan exceeds max_files.")
 
     def _walk(self, directory, walk_filter=None, *, with_stats=False):
-        for child in sorted(directory.iterdir()):
-            relative = child.relative_to(self.root).as_posix()
+        native_root = io_path(self.root, tree=True)
+        for child in sorted(io_path(directory, tree=True).iterdir()):
+            relative = child.relative_to(native_root).as_posix()
             if is_excluded(relative) or (walk_filter is not None and not walk_filter(relative)):
                 continue
             info = child.lstat()
@@ -206,7 +207,7 @@ class AtlasEngine:
         for parent in path.parents:
             if parent == self.root or not parent.is_relative_to(self.root):
                 break
-            if os.path.lexists(parent / ".git"):
+            if os.path.lexists(io_path(parent / ".git")):
                 nested = parent.relative_to(self.root).as_posix()
         return nested
 
@@ -569,9 +570,16 @@ class AtlasEngine:
                 temporary.unlink(missing_ok=True)
 
 
-def cache_directory(root, cache_root):
-    cache_root = Path(cache_root).resolve()
+def cache_io_path(path):
+    return io_path(path, tree=True)
+
+
+def cache_directory(root, cache_root, *, path_for_io=None):
+    # 项目标识使用原检出路径。宿主的长路径转换要早于建目录，且边界比较两端须用同一种路径。
     project_id = sha256(os.path.normcase(str(root)).encode("utf-8")).hexdigest()
+    adapt = path_for_io or cache_io_path
+    root = adapt(root)
+    cache_root = adapt(Path(cache_root)).resolve()
     directory = cache_root / project_id
     if cache_root.is_relative_to(root) or directory.resolve() != directory:
         raise BoundaryError("Unexpected Atlas cache location.")

@@ -1,6 +1,6 @@
 // 摘要展示指定运行的角色复核、检查事实和证据定位入口。
 // 主要引用方包括 `ActionFileReview.tsx` 和 `EvidenceInspector.tsx`。
-import {useQuery} from "@tanstack/react-query";
+import { usePanelQuery } from "./PanelVisibility";
 import {api, queryString} from "./client";
 import {roleLabel} from "./conversationProjection";
 import {UiIcon} from "./UiIcon";
@@ -33,7 +33,7 @@ export function AuditRoundSummary({base,run,onRun,onEvidence}:{
   base:string;run:string;onRun:(run:string)=>void;
   onEvidence:(action:string,run:string)=>void;
 }){
-  const query = useQuery<RoundReview>({
+  const query = usePanelQuery<RoundReview>({
     queryKey:["audit-round",base,run],
     queryFn:()=>api(base+"/summary/round"+(run?"?run="+queryString(run):"")),
     refetchInterval:4000,

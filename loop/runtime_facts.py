@@ -167,12 +167,15 @@ def refresh(core,messages):
     from . import projects, permissions, plugins, workbench as W
     session=core.session
     registry=RuntimeFacts()
-    def workspace():
-        return [dict(resourceId=r['id'],path=r['path'],permission=r['permission'],
-            write=r.get('write',False),execute=r.get('execute',False))
-            for r in projects.scope(session.dir.name)['resources']
-            if r['kind']=='code' and r['permission']=='read']
-    resources=sorted(workspace(),key=lambda r:r['resourceId'])
+    scope = projects.scope(session.dir.name)
+    # 自动分配和模型切树都会更新本轮快照。请求检查与实际发包共用它，不重做授权。
+    captured = scope.get('lastRun') or {}
+    if captured.get('checkoutAccess') or 'checkoutProjection' in captured:
+        session.context_scope = captured
+    resources = sorted((dict(resourceId=r['id'], path=r['path'], permission=r['permission'],
+                             write=r.get('write', False), execute=r.get('execute', False))
+                        for r in scope['resources'] if r['kind']=='code' and r['permission']=='read'),
+                       key=lambda r: r['resourceId'])
     def permission():
         live=permissions.profile(session.dir.name)
         frozen=permissions.freeze(session.run_id,session.dir.name)

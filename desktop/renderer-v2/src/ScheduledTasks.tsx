@@ -130,7 +130,7 @@ function PlanForm({
   const [confirmation, setConfirmation] = useState("");
   const permissions = useQuery({
     queryKey: [...schedulesKey, "permissions"],
-    queryFn: () => api<PermissionProfile>("/api/v2/permissions"),
+    queryFn: () => api<PermissionProfile>("/api/v2/permissions?view=profile"),
     enabled: active, refetchInterval: 4000,
   });
   const project = projects.find(item => item.id === destination.projectId);

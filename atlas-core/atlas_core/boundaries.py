@@ -67,12 +67,38 @@ def is_link(info):
     )
 
 
+def io_path(path, *, tree=False):
+    """Windows 扩展路径仅用于读写，短根目录下同样可能存在很深的子目录。"""
+    if not isinstance(path, Path):
+        path = Path(path)
+    if os.name != "nt" or str(path).startswith(("\\\\?\\", "\\\\.\\")):
+        return path
+    if not tree and path.is_absolute() and len(str(path).encode("utf-16-le", "surrogatepass")) < 248 * 2:
+        return path
+    absolute = os.path.abspath(path)
+    if absolute.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + absolute[2:])
+    return Path("\\\\?\\" + absolute)
+
+
+def resolved_path(path, *, strict=False):
+    """解析实际目标后还原检出路径，避免项目和仓库白话因临时前缀换了编号。"""
+    resolved = io_path(path).resolve(strict=strict)
+    if os.name == "nt":
+        value = str(resolved)
+        if value.startswith("\\\\?\\UNC\\"):
+            return Path("\\\\" + value[8:])
+        if value.startswith("\\\\?\\") and Path(value[4:]).is_absolute():
+            return Path(value[4:])
+    return resolved
+
+
 def project_root(value):
     try:
-        root = Path(value).resolve(strict=True)
+        root = resolved_path(value, strict=True)
     except (OSError, RuntimeError, ValueError) as error:
         raise BoundaryError("Project root is unavailable.") from error
-    if not root.is_dir():
+    if not io_path(root).is_dir():
         raise BoundaryError("Project root must be a directory.")
     return root
 
@@ -86,19 +112,19 @@ def _checked_path(root, relative, missing_ok=False):
     parts = project_path_parts(relative)
     current = root
     info = None
-    for index, part in enumerate(parts):
-        current = current / part
+    for part in parts:
+        current = io_path(current / part)
         try:
             info = current.lstat()
         except FileNotFoundError:
             if missing_ok:
-                return current.joinpath(*parts[index + 1:]), None
+                return root.joinpath(*parts), None
             raise
         if is_link(info):
             raise BoundaryError(f"Linked paths are outside the Atlas scan policy: {relative}")
-    if not current.resolve(strict=True).is_relative_to(root):
+    if not resolved_path(current, strict=True).is_relative_to(root):
         raise BoundaryError(f"Path escapes the project root: {relative}")
-    return current, info
+    return root.joinpath(*parts), info
 
 
 def _stamp(info):
@@ -117,7 +143,7 @@ class _CheckedSource:
     @contextmanager
     def open(self):
         expected = _stamp(self.info)
-        with self.path.open("rb") as handle:
+        with io_path(self.path).open("rb") as handle:
             try:
                 if _stamp(os.fstat(handle.fileno())) != expected:
                     raise BoundaryError(f"File identity changed: {self.relative}")
@@ -183,7 +209,7 @@ def load_boundaries(root, *, byte_limit=None):
     """Load explicit configuration. Only an absent file selects the defaults."""
     root = project_root(root)
     try:
-        (root / CONFIG_NAME).lstat()
+        io_path(root / CONFIG_NAME).lstat()
     except FileNotFoundError:
         return parse_boundaries(None)
     except OSError as error:

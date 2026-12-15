@@ -49,7 +49,7 @@ def output_directory(view):
         return directory
 
 
-def _resource(session, scope, path, *, write=False):
+def _resource(session, scope, path, *, write=False, output=False):
     if scope.get('conversationId') != session:
         raise W.Problem('resource_denied', '当前会话没有该项目的访问权限', 403)
     thread = projects.conversation(session)
@@ -57,6 +57,12 @@ def _resource(session, scope, path, *, write=False):
     resource = next((row for row in permissions['resources']
                      if row['id'] == scope['resourceId'] and row['path'] == str(path)
                      and row['kind'] == 'code' and row['permission'] == 'read'), None)
+    if output and not resource and not write:
+        # 独立产物存放在应用内。只用现选项目根核实读取权，不让旧树参与写回或回滚。
+        old = projects.reclaimed_receipts(thread, permissions).get(scope['resourceId'])
+        if old and old['pathVersion'] == W.digest(str(path).encode()):
+            resource = next(row for row in permissions['resources']
+                            if (row.get('worktreeOf') or row['id']) == old['worktreeOf'])
     if not resource or thread.get('readonlyEvidence'):
         raise W.Problem('resource_denied', '当前会话没有该项目的访问权限', 403)
     inherited = permissions.get('checkoutAccess', {}).get('resourceId') == resource['id']
@@ -66,11 +72,11 @@ def _resource(session, scope, path, *, write=False):
     return thread, resource
 
 
-def _read_allowed(session, scope, path, root):
+def _read_allowed(session, scope, path, root, *, output=False):
     try:
-        _resource(session, scope, path)
+        _, resource = _resource(session, scope, path, output=output)
         if root is not None:
-            C.context_resource(root, scope['resourceId'], register_workspace=False)
+            C.context_resource(root, resource['id'], register_workspace=False)
         return True
     except W.Problem:
         return False
@@ -105,7 +111,7 @@ def listing(session, *, root=None):
         try:
             _, directory, record = _output(marker.stem)
             if ((task and record['taskId'] != task)
-                    or not _read_allowed(session, record, Path(record['projectPath']), root)):
+                    or not _read_allowed(session, record, Path(record['projectPath']), root, output=True)):
                 continue
             entries = [path.name for _, path in zip(range(41), directory.iterdir())]
             if entries:
@@ -131,7 +137,8 @@ def _change(session, view, action):
         view.check_checkout()
         if W.file_workspace_state(ws) != checkout:
             raise W.Problem('checkout_changed', '写回期间工作树或分支已变化', 409)
-        W.guard_workspace_writer(view.project, C.RuntimeView(), exclude_thread=session)
+        W.guard_workspace_writer(view.project, C.RuntimeView(), exclude_thread=session,
+                                 allow_parallel_chat=W.parallel_project_chat(thread))
     def path_guard(name, write):
         return baseline.hit('write' if write else 'read', view.project / name, root=view.project)
     if action == 'rollback':
@@ -157,7 +164,7 @@ def route(session, parts, method, body, sv):
     kind, ident = parts
     if method == 'GET' and kind == 'outputs':
         _, directory, scope = _output(ident)
-        _resource(session, scope, Path(scope['projectPath']))
+        _resource(session, scope, Path(scope['projectPath']), output=True)
         return 200, dict(directory=str(directory))
     action = body.get('action')
     if (method != 'POST' or body.get('confirm') is not True

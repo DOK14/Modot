@@ -1373,10 +1373,11 @@ export function mountAtlasViewer(options) {
       const sig = activeAbort ? activeAbort.signal : undefined;
       symbolsPromise = Promise.resolve(loadSymbols(sig))
         .then(data => {
+          if (destroyed || sig?.aborted) return null;
           indexSymbols(data || { nodes: [], internalEdges: [], externalEdges: [], blastRadius: [] });
           return symbolsData;
         })
-        .catch(() => ({ nodes: [], internalEdges: [], externalEdges: [], blastRadius: [] }));
+        .catch(() => null);
     }
     return symbolsPromise;
   }
@@ -1396,13 +1397,13 @@ export function mountAtlasViewer(options) {
   function ensureFileSymbols(path) {
     if (!path) return Promise.resolve({ nodes: [], internalEdges: [], externalEdges: [] });
     const existing = getFileSymbolsSlice(path);
-    if (existing) return Promise.resolve(existing);
+    if (existing || fileSymbolsCache.has(path)) return Promise.resolve(existing);
     if (payload?.symbols) {
       indexSymbols(payload.symbols);
       return Promise.resolve(getFileSymbolsSlice(path));
     }
     if (!loadFileSymbols) {
-      return ensureSymbols().then(() => getFileSymbolsSlice(path) || { nodes: [], internalEdges: [], externalEdges: [] });
+      return ensureSymbols().then(data => data && getFileSymbolsSlice(path));
     }
     if (!fileSymbolsPending.has(path)) {
       const sig = activeAbort ? activeAbort.signal : undefined;
@@ -1424,7 +1425,10 @@ export function mountAtlasViewer(options) {
           return clean;
         })
         .catch(() => {
-          if (fileSymbolsPending.get(path) === req) fileSymbolsPending.delete(path);
+          if (sig?.aborted || fileSymbolsPending.get(path) !== req) return;
+          // A failed read is not an empty file. Retry with the next graph, not on each redraw.
+          fileSymbolsCache.set(path, null);
+          fileSymbolsPending.delete(path);
         });
       fileSymbolsPending.set(path, req);
     }
@@ -1789,7 +1793,15 @@ export function mountAtlasViewer(options) {
     }
   }
 
+  function showSearchFailure() {
+    if (!searchList.querySelector("[data-atlas-search-result]")) clearNode(searchList);
+    searchList.append(h(doc, "div", { class: "av-empty", text: bi(
+      "无法读取符号，请刷新图谱后重试。", "Could not read symbols. Refresh the graph and try again.",
+    ) }));
+  }
+
   function renderSearchPopover() {
+    if (searchTimer) { clearTimeout(searchTimer); searchTimer = 0; }
     clearNode(searchChips);
     const filterChoices = [
       ["all", bi("全部", "All")],
@@ -1807,11 +1819,15 @@ export function mountAtlasViewer(options) {
 
     clearNode(searchList);
     if (!ov()) return;
-    const q = state.searchQuery.trim().toLowerCase();
+    const query = state.searchQuery.trim();
+    const q = query.toLowerCase();
+    const filter = state.searchFilter;
+    const suggesting = !q && filter === "all";
     const results = [];
 
     if (state.searchFilter !== "orphan") {
       for (const m of ov().modules || []) {
+        if (results.length >= 40) break;
         if (state.searchFilter === "changed" && m.change === "unchanged") continue;
         const sum = describeModuleSummary(m, currentLocale);
         const hay = `${m.id} ${m.name} ${m.summary} ${(m.capabilities || []).join(" ")}`.toLowerCase();
@@ -1820,6 +1836,7 @@ export function mountAtlasViewer(options) {
         }
       }
       for (const s of ov().submodules || []) {
+        if (results.length >= 40) break;
         if (state.searchFilter === "changed" && s.change === "unchanged") continue;
         const sum = describeSubmoduleSummary(s, currentLocale);
         const hay = `${s.name} ${s.moduleId} ${s.summary}`.toLowerCase();
@@ -1828,6 +1845,7 @@ export function mountAtlasViewer(options) {
         }
       }
       for (const f of ov().files || []) {
+        if (results.length >= 40) break;
         if (state.searchFilter === "changed" && f.change === "unchanged") continue;
         const sum = describeFileSummary(f, currentLocale);
         const hay = `${f.path} ${f.summary} ${(f.facts || []).join(" ")}`.toLowerCase();
@@ -1837,10 +1855,14 @@ export function mountAtlasViewer(options) {
       }
     }
 
+    // 空搜索按原顺序展示板块、结构、文件和函数。总览填满列表时不用再读函数。
+    const needsSymbols = !suggesting || results.length < 40;
     const cacheKey = `${state.searchFilter}\0${q}`;
-    if (!symbolsData && searchGraph) {
+    let failed = false;
+    if (needsSymbols && !symbolsData && searchGraph) {
       const cached = serverSearchCache.get(cacheKey);
-      if (cached) {
+      failed = cached?.failed;
+      if (cached?.results) {
         const rowTag = row => {
           if (row.kind === "module") return localizeLayerShort("4d", currentLocale);
           if (row.kind === "submodule") return localizeLayerShort("3d", currentLocale);
@@ -1848,71 +1870,66 @@ export function mountAtlasViewer(options) {
           if (row.kind === "symbol") return localizeLayerShort("1d", currentLocale);
           return row.tag || "";
         };
-        const mapped = cached.map(row => ({
-          tag: rowTag(row),
-          name: row.name,
-          sub: row.sub || "",
-          go: () => {
-            if (row.kind === "module") { state.mode = "arch"; drillIntoModule(row.moduleId || row.id); }
-            else if (row.kind === "submodule") { state.mode = "arch"; drillIntoSubmodule(row.moduleId, row.submoduleId || row.id); }
-            else if (row.kind === "file") drillIntoFile(row.path || row.id);
-            else drillIntoFile(row.path, row.id);
-          },
-        }));
-        if (!mapped.length) {
-          searchList.append(h(doc, "div", { class: "av-empty", text: bi("没有匹配的板块、文件或符号", "No matching modules, files, or symbols") }));
-          return;
-        }
-        for (const item of mapped.slice(0, 40)) {
-          searchList.append(h(doc, "button", {
-            type: "button",
-            class: "av-search-row",
-            dataset: { atlasSearchResult: "1" },
-            onClick: () => { state.searchOpen = false; renderPopovers(); item.go(); },
-          },
-            h(doc, "span", { class: "av-search-tag", text: item.tag }),
-            h(doc, "div", { class: "av-search-main" },
-              h(doc, "div", { class: "av-search-name", text: item.name }),
-              h(doc, "div", { class: "av-search-sub", text: item.sub }),
-            ),
-          ));
-        }
-        return;
-      }
-      if (searchTimer) clearTimeout(searchTimer);
-      searchTimer = setTimeout(() => {
-        searchTimer = 0;
-        if (destroyed || !state.searchOpen) return;
-        const sig = activeAbort ? activeAbort.signal : undefined;
-        void Promise.resolve(searchGraph(state.searchQuery.trim(), state.searchFilter, sig))
-          .then(res => {
-            if (destroyed) return;
-            serverSearchCache.set(cacheKey, res?.results || []);
-            if (state.searchOpen && `${state.searchFilter}\0${state.searchQuery.trim().toLowerCase()}` === cacheKey) {
-              renderSearchPopover();
-            }
-          })
-          .catch(() => {});
-      }, 60);
-    } else if (symbolsData?.nodes) {
-      for (const sym of symbolsData.nodes) {
-        if (state.searchFilter === "changed" && sym.change === "unchanged") continue;
-        if (state.searchFilter === "orphan" && !sym.orphan) continue;
-        const hay = `${sym.name} ${sym.qualifiedName} ${sym.path} ${sym.doc || ""}`.toLowerCase();
-        if (!q || hay.includes(q)) {
+        if (!suggesting) results.length = 0;
+        for (const row of cached.results) {
+          if (suggesting && row.kind !== "symbol") continue;
           results.push({
-            tag: localizeLayerShort("1d", currentLocale),
-            name: sym.qualifiedName || sym.name,
-            sub: `${sym.path}:${sym.startLine}${sym.doc ? " · " + sym.doc : ""}`,
-            go: () => drillIntoFile(sym.path, sym.id),
+            tag: rowTag(row),
+            name: row.kind === "submodule" && row.moduleId ? `${row.moduleId} / ${row.name}` : row.name,
+            sub: row.sub || "",
+            go: () => {
+              if (row.kind === "module") { state.mode = "arch"; drillIntoModule(row.moduleId || row.id); }
+              else if (row.kind === "submodule") { state.mode = "arch"; drillIntoSubmodule(row.moduleId, row.submoduleId || row.id); }
+              else if (row.kind === "file") drillIntoFile(row.path || row.id);
+              else drillIntoFile(row.path, row.id);
+            },
           });
         }
       }
-    } else if (loadSymbols) {
-      void ensureSymbols().then(() => { if (state.searchOpen) renderSearchPopover(); });
+      if (!cached) searchTimer = setTimeout(async () => {
+        searchTimer = 0;
+        if (destroyed || !state.searchOpen) return;
+        // Reserve the query while the host reads it. setGraph clears these entries on revision changes.
+        const entry = {};
+        serverSearchCache.set(cacheKey, entry);
+        try {
+          entry.results = (await searchGraph(query, filter, activeAbort?.signal))?.results || [];
+        } catch {
+          entry.failed = true;
+        }
+        if (!destroyed && serverSearchCache.get(cacheKey) === entry && state.searchOpen &&
+            state.searchFilter === filter && state.searchQuery.trim().toLowerCase() === q) renderSearchPopover();
+      }, 60);
+    } else if (needsSymbols && symbolsData?.nodes) {
+      const extra = [];
+      for (const sym of symbolsData.nodes) {
+        if (results.length >= 40) break;
+        if (state.searchFilter === "changed" && sym.change === "unchanged") continue;
+        if (state.searchFilter === "orphan" && !sym.orphan) continue;
+        const hay = `${sym.name} ${sym.qualifiedName} ${sym.path} ${sym.doc || ""}`.toLowerCase();
+        const primary = !q || hay.includes(q);
+        if (!primary && (extra.length >= 40 || !sym.summary?.toLowerCase().includes(q))) continue;
+        const description = primary ? sym.doc : sym.summary;
+        (primary ? results : extra).push({
+          tag: localizeLayerShort("1d", currentLocale),
+          name: sym.qualifiedName || sym.name,
+          sub: `${sym.path}:${sym.startLine}${description ? " · " + description : ""}`,
+          go: () => drillIntoFile(sym.path, sym.id),
+        });
+      }
+      results.push(...extra);
+    } else if (needsSymbols && !symbolsData && loadSymbols) {
+      const sig = activeAbort?.signal;
+      void ensureSymbols().then(data => {
+        if (destroyed || sig?.aborted || !state.searchOpen || state.searchFilter !== filter ||
+            state.searchQuery.trim().toLowerCase() !== q) return;
+        if (data) renderSearchPopover();
+        else showSearchFailure();
+      });
     }
 
     if (!results.length) {
+      if (failed) return showSearchFailure();
       searchList.append(h(doc, "div", { class: "av-empty", text: bi("没有匹配的板块、文件或符号", "No matching modules, files, or symbols") }));
       return;
     }
@@ -1934,6 +1951,7 @@ export function mountAtlasViewer(options) {
         ),
       ));
     }
+    if (failed) showSearchFailure();
   }
 
   // ---------------- Spatial Board Viewport Factory (Pan + Zoom + Instant Hover Glow) ----------------
@@ -5864,7 +5882,13 @@ export function mountAtlasViewer(options) {
           class: "av-btn-violet",
           dataset: { atlasAnnotateOne: "file" },
           text: onAnnotate ? bi("补全此文件", "Annotate this file") : bi(`${fileIcon} 补全此文件（含函数层）`, `${fileIcon} Annotate File (+1D)`),
-          onClick: () => {
+          onClick: async () => {
+            // 共享预览的指令需要具体函数编号。普通会话直接把文件交给副核心。
+            if (!onAnnotate && loadFileSymbols && !symbolsByPath.has(f.path)) {
+              const signal = activeAbort?.signal;
+              await ensureFileSymbols(f.path);
+              if (destroyed || signal?.aborted || state.selected !== sel) return;
+            }
             const fSyms = (symbolsByPath.get(f.path) || []).slice(0, 30);
             void triggerSingleAnnotate({
               target: { scope: "node", layer: "2d", targetId: f.path },

@@ -128,6 +128,7 @@ export function useConversationAttachments(
   isSubmitting: (owner: string) => boolean,
   fail: (error: unknown, owner?: string) => void,
   callbacks?: {
+    visible?: boolean;
     onClearError?: (owner: string) => void;
     onUploadError?: (error: unknown, fileName: string, owner: string) => void;
   },
@@ -163,7 +164,7 @@ export function useConversationAttachments(
   const attachments = useQuery<{ attachments: Attachment[] }>({
     queryKey: ["attachments", selected],
     queryFn: () => api(attachmentUrl(selected)),
-    enabled: !!selected,
+    enabled: !!selected && (callbacks?.visible !== false || attachmentBusy),
     refetchInterval: 3000,
   });
 

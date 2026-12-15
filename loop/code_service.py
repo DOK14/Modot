@@ -72,7 +72,21 @@ def selected_write_paths(ident):
     ]
 
 
-def context_resource(root, resource_id, capability=None, *, register_workspace=True, require_repo_root=False):
+def checkout_snapshot(thread, resource):
+    """草稿、命令和检查只记住开始时实际使用的那棵树及其授权。"""
+    if not thread.get("projectId") or not resource:
+        return None
+    frozen = thread["resourceSnapshot"]
+    rid = resource["id"]
+    snapshot = dict(projectId=frozen["projectId"], origin=resource.get("worktreeOf") or rid,
+                    resources=[r for r in frozen["resources"] if r["id"] == rid])
+    if frozen.get("checkoutAccess", {}).get("resourceId") == rid:
+        snapshot["checkoutAccess"] = frozen["checkoutAccess"]
+    return snapshot
+
+
+def context_resource(root, resource_id, capability=None, *, register_workspace=True, require_repo_root=False,
+                     bound_checkout=None):
     # `root` 绑定启动时的工作区，`resource_id` 来自工具参数。
     # `tools.current_call` 提供实际动作归属，授权以 `projects.py` 的实时范围和本轮快照为准。
     from .tools import current_call
@@ -97,6 +111,18 @@ def context_resource(root, resource_id, capability=None, *, register_workspace=T
     # 资源路径必须同时存在于当前范围和本轮快照；写入/执行也要求两份记录都已授权。
     # 撤权立即参与本次校验，新增授权不能自行扩大已捕获的本轮范围。
     scope = projects._scope(thread)
+    if bound_checkout is not None:
+        # 已经开始的工作按原检出收尾，仍要通过当前授权核对。新动作只能选当前检出。
+        origin = bound_checkout["origin"]
+        if scope["projectId"] != bound_checkout["projectId"]:
+            raise W.Problem("resource_denied", "工作树所属项目已变化", 403)
+        candidates = [r for r in (*scope["resources"], *scope["historicCode"])
+                      if (r.get("worktreeOf") or r["id"]) == origin]
+        scope = dict(scope, resources=candidates, lastRun=bound_checkout)
+        if scope.get("checkoutAccess") and origin == scope.get("folderResourceId"):
+            scope["checkoutAccess"] = dict(resourceId=resource_id)
+    else:
+        resource_id = projects.active_code_id(thread, resource_id)
     resource = next((item for item in scope["resources"] if item["id"] == resource_id), None)
     captured = next(
         (r for r in (scope["lastRun"] or {}).get("resources", []) if r["id"] == resource_id),
@@ -1334,9 +1360,8 @@ def _read_code_page(result, args):
     return page_result
 
 
-# 搜索页证明各已读文件的版本，不构造整仓一致快照；续查绑定查询、文件列表和当前文件指纹。
-def _inspect_code(thread_id, resource_id, ws, args, *, project_view, stopped, require_running):
-    """读取代码文件，或返回所选目录的 Git 与检查版本信息。"""
+def validate_text_page(args):
+    """代码、只读参考资料和文本附件共用同一套行号与续页参数。"""
     path = args.get("relative_path")
     if 'cursor' in args and (not isinstance(args['cursor'], str) or not path or path == '.'
                               or set(args) & {'line','offset','line_count','definition','include_check_revision'}):
@@ -1352,6 +1377,12 @@ def _inspect_code(thread_id, resource_id, ws, args, *, project_view, stopped, re
             or "line" in args and (type(line) is not int or line < 1 or "offset" in args)
             or "line_count" in args and (line is None or type(count) is not int or not 1 <= count <= 2000)):
         raise W.Problem("invalid_arguments", "line（从1开始）与 offset（字符偏移）不能同时提供；line_count 仅与 line 一起使用，允许1–2000")
+
+
+def _inspect_code(thread_id, resource_id, ws, args, *, project_view, stopped, require_running):
+    """读取代码文件，或返回所选目录的 Git 与检查版本信息。"""
+    validate_text_page(args)
+    path, line, offset = args.get('relative_path'), args.get('line'), args.get('offset', 0)
     result = projects.read_resource(
         thread_id, resource_id, path if path is not None else ".", offset, confirm=True, line=line,
         text_page=args, stopped=stopped
@@ -1631,11 +1662,16 @@ def matching_code_resource(thread, target, resource_id=None):
     """Prefer the deepest selected code root containing the resolved target."""
     matches = []
     for resource in selected_code_resources(thread):
-        if resource_id and resource_id != resource["id"]:
+        if resource_id and resource_id not in (resource["id"], resource.get("worktreeOf")):
             continue
         base = resolve_path(resource["path"])
         if target.is_relative_to(base):
             matches.append((len(base.parts), resource, target.relative_to(base).as_posix()))
+        elif resource.get("worktreeOf"):
+            # 模型可能沿用开工前拿到的原目录绝对路径，仍在该会话的当前检出内操作。
+            source = resolve_path(thread["codeWorktrees"][resource["worktreeOf"]]["sourcePath"])
+            if target.is_relative_to(source):
+                matches.append((len(source.parts), resource, target.relative_to(source).as_posix()))
     if not matches:
         return None
     _, resource, relative = max(matches, key=lambda match: match[0])
@@ -1683,14 +1719,11 @@ def _resolve_resource_or_local(operation, resource_id, args):
 
 
 def invoke(root, operation, resource_id, **args):
-    from . import project_task_view
     resource_id, args, local_result = _resolve_resource_or_local(operation, resource_id, args)
     if local_result is not None:
         return local_result
-    gate = project_task_view.action_gate(resource_id) if operation in {'check','edit','write','restore','undo','branch','initialize'} else nullcontext()
     with ExitStack() as action, W.git_observation.operation() as costs:
-        action.enter_context(gate)
-        result = _invoke(root, operation, resource_id, action.close, **args)
+        result = _invoke(root, operation, resource_id, action, **args)
         if isinstance(result, dict):
             result["operationCosts"] = W.git_observation.summary(costs)
         return result
@@ -1740,12 +1773,17 @@ def _locked_preflight(root, resource_id, capability, operation, args, project_vi
     )
     thread, _, ws, _ = bindings
     require_running()
-    W.guard_workspace_writer(
-        ws["path"], RuntimeView(), exclude_thread=thread["id"]
-    )
     isolated_check = operation == "check" and args.get("capture_changes", False) is False
+    undo_draft = operation == "restore" and project_view is not None and bool(args.get("source_operation_id"))
+    # 只读检查在隔离副本中运行，复制及结束时另有版本核对，无须等本机命令退出。
+    if not isolated_check:
+        W.guard_workspace_writer(
+            ws["path"], RuntimeView(), exclude_thread=thread["id"],
+            allow_parallel_chat=operation == "write" or undo_draft,
+            target_file=W.file_path(ws, args["relative_path"]) if operation == "write" else None,
+        )
     with W.git_observation.phase('preflight'):
-        if project_view is not None and (operation == 'check' or operation == 'restore' and args.get('source_operation_id')):
+        if (project_view is not None and operation == 'check') or undo_draft:
             state = project_task_view.check_state(ws, project_view)
         elif isolated_check or operation == "restore":
             state = W.check_source_state(ws)
@@ -2488,7 +2526,7 @@ def _discard_check_views(disposable, pinned):
                 pinned.discard()
 
 
-def _invoke(root, operation, resource_id, release_action, /, **args):
+def _invoke(root, operation, resource_id, action, /, **args):
     from .tools import current_stop
 
     # 先归一化动作，再按宿主调用身份校验所需能力；工具参数中的路径或名称不构成授权。
@@ -2551,6 +2589,20 @@ def _invoke(root, operation, resource_id, release_action, /, **args):
             root, resource_id, capability, require_repo_root=operation in {"initialize", "branch"}
         )
         from . import project_task_view
+        resource_id = resource["id"]
+        # 普通检查已有隔离副本。沿用用户和模型正在看的文件，包括未提交的版本。
+        if operation in {"write", "branch"} or (operation == "check" and args.get("capture_changes") is True):
+            from .managed_checkouts import ensure_for_action
+            edit_path = args.get("relative_path") if operation == "write" and args.get("expected_revision") else None
+            resource_id = ensure_for_action(thread, resource, relative_path=edit_path)
+            if resource_id != resource["id"]:
+                thread, resource, ws, source = context_resource(root, resource_id, capability)
+        from .check_sessions import observer
+        background = observer.get() if operation == 'check' else None
+        if background:
+            background.bind_checkout(thread, resource)
+        if capability:
+            action.enter_context(project_task_view.action_gate(resource_id))
         project_view = (project_task_view.for_action(root, thread, resource, ws, source, capability)
                         if operation in {'check','write','restore'} or operation == 'inspect' and args.get('include_check_revision') else None)
         if operation == 'check':
@@ -2562,9 +2614,9 @@ def _invoke(root, operation, resource_id, release_action, /, **args):
             )
         # File edits share the checkout gate, but serialize capture/write/receipt
         # for the same target. Snapshots and worktree switches use it exclusively.
-        file_lock = (FileLock(W.file_write_lock_path(ws, args["relative_path"]).with_suffix(".operation.lock"), check=require_running)
-                     if operation == "write" else nullcontext())
-        with FileLock(W.writer_lock_path(ws["path"]), check=require_running, shared=operation == "write") as writer_lock, file_lock:
+        gate = (W.file_edit_gate(W.file_path(ws, args["relative_path"]), check=require_running)
+                if operation == "write" else FileLock(W.writer_lock_path(ws["path"]), check=require_running))
+        with gate as writer_lock:
             locked = time.monotonic()
             bindings, state = _locked_preflight(
                 root, resource_id, capability, operation, args, project_view, require_running,
@@ -2605,10 +2657,9 @@ def _invoke(root, operation, resource_id, release_action, /, **args):
                     if key in args
                 },
             }
-            from .check_sessions import observer
-            background = observer.get() if operation == 'check' else None
             if background:
-                op.update(id=background.operation_id, started=background.started, preparationOnly=False)
+                op.update(id=background.operation_id, started=background.started, preparationOnly=False,
+                          commandSnapshot=checkout_snapshot(thread, resource))
             if operation == "check":
                 _describe_check_target(op, check, state, background)
                 if background:
@@ -2667,7 +2718,7 @@ def _invoke(root, operation, resource_id, release_action, /, **args):
                     process, tested_stage, cutoff, launch_start, launched = _launch_check(
                         root, thread, resource, ws, source, state, op, check,
                         project_view=project_view, background=background, writer_lock=writer_lock,
-                        release_action=release_action, require_running=require_running, attempt=attempt,
+                        release_action=action.close, require_running=require_running, attempt=attempt,
                     )
                 finally:
                     pinned, disposable = attempt.pinned, attempt.disposable
@@ -2715,6 +2766,11 @@ def _invoke(root, operation, resource_id, release_action, /, **args):
                     preflight=round((history_start-locked)*1000), historyBefore=round((prepared-history_start)*1000),
                     effectAndObservation=round((finalize_start-prepared)*1000),
                     historyAfter=round((time.monotonic()-finalize_start)*1000))
+            if resource.get("worktreeOf"):
+                result["checkout"] = dict(resourceId=resource_id, path=resource["path"], name=resource["name"])
+            if operation == "write":
+                # 相对路径可省略目录编号。回执保留解析后的实际目标，供中断续做核对。
+                result["resourceId"] = resource_id
             cost = W.git_observation.current()
             if cost is not None:
                 result["operationCosts"] = W.git_observation.summary(cost)
@@ -2741,6 +2797,11 @@ def _invoke(root, operation, resource_id, release_action, /, **args):
             "code": getattr(error, "code", "code_failed"),
             "error": getattr(error, "message", str(error)),
         }
+        if result["code"] == "writer_busy" and op is None and operation == "write" and thread:
+            from .managed_checkouts import busy_write_hint
+            hint = busy_write_hint(thread, resource, source)
+            if hint:
+                result["error"] += "。" + hint
         if op is not None:
             _record_operation_failure(
                 thread, ws, op, args, error, result,

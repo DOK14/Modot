@@ -517,6 +517,11 @@ def authorize(ident, row):
     thread = projects.conversation(ident)
     from .subtasks import audit_child
     audit_child(ident, row["resourceId"])
+    if row["resourceId"] in thread.get("reclaimedCheckouts", {}):
+        receipt = projects.reclaimed_receipts(thread, projects._scope(thread)).get(row["resourceId"])
+        if not receipt or receipt["pathVersion"] != W.digest(row["resourcePath"].encode()):
+            raise W.Problem("resource_denied", "修改历史资料已不在当前读取范围内", 403)
+        return receipt
     resource = projects.retained_code(ident, row["resourceId"])
     captured = next((r for r in thread.get("resourceSnapshot", {}).get("resources", []) if r["id"] == row["resourceId"]), None)
     transitioned = projects.switched_code(thread, row["resourceId"])

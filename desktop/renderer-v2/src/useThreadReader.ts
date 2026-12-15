@@ -1,12 +1,17 @@
 // 维护会话历史的有界阅读窗口，按滚动方向加载记录并保留阅读锚点。
 // 主要引用方包括 `AgentHome.tsx` 和 `ConversationSideTabs.tsx`。
-import { useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, useTransition, type RefObject } from "react";
 import { api, queryString } from "./client";
+import { scrollingThought } from "./useConversationScroll";
 import type { EventRow } from "./domain";
-import { eventBytes, useThreadHistory, type HistoryPage } from "./useThreadHistory";
+import { eventBytes, historyByteLimit, historyEventLimit, useThreadHistory, type HistoryPage } from "./useThreadHistory";
 
 type Direction = "older" | "newer";
-type Slice = { page: HistoryPage; older: boolean; newer: boolean };
+type Slice = {
+  page: HistoryPage; older: boolean; newer: boolean;
+  // 一次读取可能够排好几屏，后续同向滚动接着消费这页，避免反复请求同一批事件。
+  remaining?: { direction: Direction; page: HistoryPage };
+};
 type Anchor = { owner: string; rows: {id:string; offset?:string; top:number}[] };
 const messagesPerPage = 120;
 
@@ -17,16 +22,38 @@ function readingRows(row: EventRow) {
   return row.toolPrelude ? 2 : 1;
 }
 
-// A reply may span many streaming events. Bound both the event data and independent messages.
-function bounded(rows: EventRow[], keepStart: boolean) {
-  let bytes = 0, messages = 0, count = 0;
-  for (let i = 0; i < rows.length && i < 2000; i++) {
+// 长正文和思考有多行排版成本。按已有的阅读预算分批，额外的切分只发生在轮次之间。
+const lineCounts = new WeakMap<EventRow, number>();
+function extraLines(row: EventRow) {
+  if (!row.text || (!readingRows(row) && row.act !== "agent_thought_chunk")) return 0;
+  const saved = lineCounts.get(row);
+  if (saved !== undefined) return saved;
+  let lines = 0;
+  for (let i = 0; i < row.text.length; i++) if (row.text[i] === "\n") lines++;
+  lineCounts.set(row, lines);
+  return lines;
+}
+
+function bounded(rows: EventRow[], keepStart: boolean, part: "window" | "addition" = "window") {
+  const blockBudget = part === "addition" ? messagesPerPage : 360;
+  let bytes = 0, messages = 0, blocks = 0, count = 0;
+  let run: string | undefined;
+  let crossedTurn = false;
+  for (let i = 0; i < rows.length && i < historyEventLimit; i++) {
     const row = rows[keepStart ? i : rows.length - 1 - i];
+    if (row.run_id && run && row.run_id !== run) {
+      // 单条超长回答就能用完整页。保留相邻轮次，翻页前后的正文才能重叠。
+      if (blocks >= blockBudget && (part === "addition" || crossedTurn)) break;
+      crossedTurn = true;
+    }
     const n = eventBytes(row);
-    if (count && (bytes + n > 4 * 1024 * 1024 || messages >= 360)) break;
+    if (count && (bytes + n > historyByteLimit || messages >= 360)) break;
     bytes += n;
     count++;
-    messages += readingRows(row);
+    run = row.run_id ?? run;
+    const weight = readingRows(row);
+    messages += weight;
+    blocks += weight + extraLines(row);
   }
   if (count === rows.length) return rows;
   return keepStart ? rows.slice(0, count) : rows.slice(-count);
@@ -46,6 +73,8 @@ export function useThreadReader(
 
   const owner = JSON.stringify([base, id, tail?.generation, state.historyBefore]);
   const [windows, setWindows] = useState(() => new Map<string, Slice>());
+  const [reading, setReading] = useState<{ owner: string; page: HistoryPage }>();
+  const [paging, turnPage] = useTransition();
   const [failure, setFailure] = useState<{ owner: string; direction: Direction; message: string }>();
   const active = useRef<symbol | null>(null);
   const readingDirection = useRef<Direction | undefined>(undefined);
@@ -55,6 +84,7 @@ export function useThreadReader(
   current.current = owner;
 
   function setSlice(slice: Slice | undefined) {
+    setReading(undefined);
     setWindows(previous => {
       const next = new Map(previous);
       next.delete(owner);
@@ -65,7 +95,12 @@ export function useThreadReader(
     });
   }
 
-  const read = windows.get(owner);
+  // 尾页仍可增量更新。只有新一批事件将裁掉正在阅读的页首，才把这页当作历史页保留。
+  const held = reading?.owner === owner ? reading.page : undefined;
+  const heldStart = held?.events[0]?.sourceOffset;
+  const liveStart = liveWindow?.events[0]?.sourceOffset;
+  const read: Slice | undefined = windows.get(owner) ?? (held && heldStart !== undefined && liveStart !== undefined && liveStart > heldStart
+    ? { page: held, older: heldStart > 0, newer: true } : undefined);
   const visibleHistory = read?.page ?? initial;
   const first = visibleHistory?.events[0]?.sourceOffset;
   const last = visibleHistory?.events.at(-1)?.sourceOffset;
@@ -75,12 +110,42 @@ export function useThreadReader(
     ? read.newer || (liveLast !== undefined && last !== undefined && liveLast > last)
     : !!state.historyBefore;
 
+  function resumeTail() {
+    setSlice(undefined);
+    if (state.historyBefore) state.setHistoryBefore(0);
+  }
+
   useLayoutEffect(() => {
     active.current = null;
     readingDirection.current = undefined;
+    setReading(undefined);
     if (anchor.current?.owner !== id) anchor.current = null;
     setFailure(undefined);
   }, [owner, id]);
+
+  useLayoutEffect(() => {
+    const node = feed.current;
+    if (!node || !visible || read || state.historyBefore || !liveWindow) return;
+    // 在旧 DOM 仍在时记录阅读窗口。等新页渲染完才测量，浏览器已清掉被移除节点中的选区。
+    let selecting = false;
+    const remember = (event: Event) => {
+      const selection = window.getSelection();
+      const selected = !!selection && !selection.isCollapsed && node.contains(selection.anchorNode);
+      if (event.type === "selectionchange" && !selected && !selecting) return;
+      selecting = selected;
+      if (selected || node.scrollHeight - node.scrollTop - node.clientHeight >= 32) {
+        setReading(previous => previous?.page === liveWindow ? previous : {owner, page:liveWindow});
+      } else {
+        setReading(undefined);
+      }
+    };
+    node.addEventListener("scroll", remember, { passive: true });
+    document.addEventListener("selectionchange", remember);
+    return () => {
+      node.removeEventListener("scroll", remember);
+      document.removeEventListener("selectionchange", remember);
+    };
+  }, [feed, visible, read, state.historyBefore, liveWindow, owner]);
 
   // 追加旧页或调整可见窗口前，记录视区中的稳定行和位置，供布局完成后恢复。
   function saveAnchor(node: HTMLElement) {
@@ -116,7 +181,12 @@ export function useThreadReader(
     const older = direction === "older";
     const cursor = older ? first : last;
     const node = feed.current;
-    if (!node || !visibleHistory || cursor === undefined || active.current) return;
+    if (!node || !visibleHistory || cursor === undefined || active.current || paging) return;
+    if (!older && read && !canReadNewer && cursor === liveLast) {
+      saveAnchor(node);
+      resumeTail();
+      return;
+    }
     if (!(older ? canReadOlder : canReadNewer)) return;
     const ticket = Symbol();
     active.current = ticket;
@@ -134,7 +204,8 @@ export function useThreadReader(
       } else {
         params.set("after_offset", String(cursor));
       }
-      const page = await api<HistoryPage>(base + "/threads/" + queryString(id) + "/events?" + params);
+      const page = read?.remaining?.direction === direction ? read.remaining.page
+        : await api<HistoryPage>(base + "/threads/" + queryString(id) + "/events?" + params);
       if (current.current !== owner || active.current !== ticket) return;
       if (readingDirection.current && readingDirection.current!==direction) {
         recheckEdge.current?.();
@@ -145,8 +216,11 @@ export function useThreadReader(
         return;
       }
 
-      const added = page.events.filter(e => typeof e.sourceOffset === "number" &&
+      const available = page.events.filter(e => typeof e.sourceOffset === "number" &&
         (older ? e.sourceOffset < cursor : e.sourceOffset > cursor));
+      const added = bounded(available, !older, "addition");
+      const remaining = added.length < available.length ? {direction, page} : undefined;
+      const hasMore = page.has_more || !!remaining;
       const rows = older ? [...added, ...visibleHistory.events] : [...visibleHistory.events, ...added];
       saveAnchor(node);
       let events = bounded(rows, older);
@@ -162,17 +236,18 @@ export function useThreadReader(
         }
       }
       const clippedStart=events[0]!==rows[0], clippedEnd=events.at(-1)!==rows.at(-1);
-      // Resume polling the live tail only when the end of this page actually overlaps it.
-      if (!older && !clippedEnd && !page.has_more && tail?.events.some(e => e.sourceOffset === events.at(-1)?.sourceOffset)) {
+      // 末尾相接时，长思考可能已把当前锚点挤出尾页。先让读者看完中间几轮，再回到实时跟随。
+      if (!older && !clippedEnd && !hasMore && !(liveStart !== undefined && pinned < liveStart) &&
+          tail?.events.some(e => e.sourceOffset === events.at(-1)?.sourceOffset)) {
         state.retainTailPrefix(events,visibleHistory.generation);
-        setSlice(undefined);
-        if (state.historyBefore) state.setHistoryBefore(0);
+        resumeTail();
       } else {
-        setSlice({
-          page: { ...page, events },
-          older: clippedStart || (older ? page.has_more : canReadOlder),
-          newer: clippedEnd || (older ? canReadNewer : page.has_more),
-        });
+        // 整页历史的 Markdown 可分帧解析，输入和滚动优先。
+        turnPage(() => setSlice({
+          page: { ...page, events }, remaining,
+          older: clippedStart || (older ? hasMore : canReadOlder),
+          newer: clippedEnd || (older ? canReadNewer : hasMore),
+        }));
       }
     } catch (error) {
       if (current.current === owner && active.current === ticket)
@@ -183,7 +258,7 @@ export function useThreadReader(
   }
 
   const handler = useRef(load);
-  handler.current = load;
+  useLayoutEffect(() => { handler.current = load; });
   useLayoutEffect(() => {
     const node = feed.current;
     if (!node || !visible || !id) return;
@@ -200,7 +275,7 @@ export function useThreadReader(
     const check = () => { if (!frame) frame = requestAnimationFrame(edge); };
     recheckEdge.current = check;
     const wheel = (event: WheelEvent) => {
-      if (!event.deltaY) return;
+      if (!event.deltaY || scrollingThought(event)) return;
       readingDirection.current = event.deltaY < 0 ? "older" : "newer";
       check();
     };
@@ -213,6 +288,7 @@ export function useThreadReader(
     const down = () => { dragging = true; readingDirection.current = undefined; };
     const up = () => { dragging = false; };
     const onScroll = () => {
+      if (anchor.current?.owner === id) saveAnchor(node);
       if (dragging && node.scrollTop !== previous) readingDirection.current = node.scrollTop < previous ? "older" : "newer";
       previous = node.scrollTop;
       check();

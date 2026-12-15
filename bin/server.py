@@ -1242,18 +1242,24 @@ def _continue(d: Path, text: str, min_reads=None, min_chars=None,
                             or jid != saved.get('delegationId'))
         from contextlib import ExitStack
         from loop.code_service import reconcile_interrupted_writes, selected_write_paths
-        targets = [workbench.recorded_directory(d,sys.modules[__name__])] + selected_write_paths(d.name)
+        own_directory = workbench.recorded_directory(d, sys.modules[__name__])
+        targets = [own_directory] + selected_write_paths(d.name)
+        parallel = workbench.parallel_project_chat(workbench.registry()["threads"].get(d.name))
         with ExitStack() as ownership:
-            # Admission already serializes the guard and spawn under the workbench
-            # lock. A busy checkout must not park every other conversation there.
-            try:
-                for target in sorted({str(workbench.writer_lock_path(path)) for path in targets}):
+            # 自己的会话目录仍然独占。其他会话正在写项目时，可以先聊天和读文件，
+            # 只对本次取得锁的检出核对中断回执。
+            locks = {path: str(workbench.writer_lock_path(path)) for path in targets}
+            held = set()
+            for target in sorted(set(locks.values())):
+                try:
                     ownership.enter_context(FileLock(target, timeout=0))
-            except TimeoutError:
-                return 409, {"error": "检出目录正在写入或准备副本，请稍后继续", "code": "writer_busy"}
+                    held.add(target)
+                except TimeoutError:
+                    if not parallel or target == locks[own_directory]:
+                        return 409, {"error": "检出目录正在写入或准备副本，请稍后继续", "code": "writer_busy"}
             try:
                 policy = workbench.guard_continuation(d, policy or POLICY, sys.modules[__name__])
-                recovered = reconcile_interrupted_writes(d.name, targets)
+                recovered = reconcile_interrupted_writes(d.name, [p for p in targets if locks[p] in held])
                 from loop import projects, permissions
                 original = text if user_input else None
                 display = None
@@ -2784,6 +2790,8 @@ def main(argv=None) -> int:
     from loop import project_task_view, project_transaction
     threading.Thread(target=project_transaction.recover, args=(project_task_view.store(),),
                      name="project-write-staging-recovery", daemon=True).start()
+    from loop import checkout_reclaim
+    checkout_reclaim.start(sys.modules[__name__])
     from loop import sandbox_lifecycle
     sandbox_lifecycle.start_recovery(P.data_root())
     print("harness 接口：http://127.0.0.1:%d/api/health" % a.port)

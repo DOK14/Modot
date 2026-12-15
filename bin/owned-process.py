@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import signal
 import subprocess
 import sys
 import threading
@@ -21,10 +22,18 @@ from loop import core_runtime, win_efficiency
 from loop.filelock import atomic_json
 
 
+def _terminal_interrupt(signum, frame):
+    # Windows 会向整个控制台广播 Ctrl+C。两个托管进程继续等待，
+    # 让终端自己的 shell 和前台程序处理这次中断。
+    return
+
+
 def member(config):
     if sys.stdin.buffer.read(1) != b"G":
         return 125
     cfg = json.loads(Path(config).read_text(encoding="utf8"))
+    if cfg.get("tty"):
+        signal.signal(signal.SIGINT, _terminal_interrupt)
     if cfg["mode"] == "server":
         if os.environ.get("HARNESS_COMPILED_CORE"):
             from bin.server import main as serve
@@ -94,6 +103,8 @@ def _watch_owner(owner_pid, owner_identity, stopped, stop_watch):
 
 def controller(config, server=False):
     cfg = json.loads(Path(config).read_text(encoding="utf8"))
+    if cfg.get("tty"):
+        signal.signal(signal.SIGINT, _terminal_interrupt)
     if os.name != "nt":
         raise RuntimeError("当前进程树所有权控制器仅支持 Windows")
     stopped = threading.Event()
@@ -154,7 +165,7 @@ def controller(config, server=False):
     code = 125
     confirmed = False
     try:
-        created = Family(process)
+        created = Family(process, name=cfg.get("terminalJob"))
         with family_lock:
             family = created
             for pid in pending_attach:
