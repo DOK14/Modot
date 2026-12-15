@@ -310,7 +310,17 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
   function openFileReview(target:LinkedFileTarget) {
     if(settingsPage||!conversationId)return;
     const label=target.file.path.split(/[\\/]/).at(-1)||target.label;
-    setSidebarPages(old=>[...old,{kind:"file",id:crypto.randomUUID(),owner:conversationId,label,target}]);
+    const id=crypto.randomUUID();
+    setSidebarPages(old=>{
+      // 同一份文件从正文、文件列表和差异来回打开时只激活原页签。
+      // 模型发起的工作间请求仍各自保留回执。
+      const existing=!target.agentRequestId && old.find(page=>page.kind==="file" && !page.target.agentRequestId &&
+        page.owner===conversationId && page.target.file.conversationId===target.file.conversationId &&
+        page.target.file.resourceId===target.file.resourceId && page.target.file.scopeRevision===target.file.scopeRevision &&
+        page.target.file.absolutePath===target.file.absolutePath);
+      const next:ResourceSidePage={kind:"file",id:existing?existing.id:id,owner:conversationId,label,target};
+      return existing?old.map(page=>page===existing?next:page):[...old,next];
+    });
     switchSurface("agent");
   }
   function openImageArtifact(owner:string, artifactId:string, versionId:string, label:string) {

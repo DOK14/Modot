@@ -72,6 +72,9 @@
   box-shadow:var(--shadow-xs);
   transition:border-color var(--dur-fast) var(--ease-standard),background-color var(--dur-fast) var(--ease-standard),color var(--dur-fast) var(--ease-standard);
 }
+/* Chromium inserts line breaks around a selected flex child when copying prose. */
+.message-reading a.message-resource-link:any-link:has(> .message-file-icon) { display:inline-block; }
+.message-reading a.message-resource-link > .message-file-icon { margin-inline-end:5px;vertical-align:middle; }
 :is(.message-reading,.legacy-conversation .message-reading) a.message-resource-link:any-link code {
   color:inherit;background:transparent;border:0;padding:0;font-size:inherit;
 }

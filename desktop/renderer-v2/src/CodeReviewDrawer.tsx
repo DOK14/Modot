@@ -7,9 +7,10 @@ import type { ConversationScope,SourceChange,SourceChangePage,SourceRange,Correc
 import { CorrectionForm } from "./Corrections";
 import { SourceCodeView,initialCodeReading,type CodeAnchor,type CodeReading,type CodeTarget } from "./SourceCodeView";
 import type { ReviewLocation } from "./InlineCodeChanges";
-import { changeStatus, LineCounts, useRunChanges } from "./RunChanges";
+import { changeStatus, LineCounts, useRunChanges, runFileLocation } from "./RunChanges";
 import { UiIcon } from "./UiIcon";
 import {ReviewPopover} from "./ReviewPopover";
+import {ConversationFileLink} from "./ResourceLinks";
 import {useUiLanguage} from "./UiLanguage";
 import { useWorkroomChangeMenu, workroomLine } from "./WorkroomChangeLink";
 
@@ -334,6 +335,8 @@ export function CodeReviewDrawer({conversationId,runId,running,initial,bookmark,
           <span className="change-path">{file.path}</span>{resources.length>1&&<small>{resources.find(r=>r.id===file.resourceId)?.name}</small>}
           <small>{changeStatus(file.status)}</small><LineCounts {...file}/>
         </button>
+        {file.status!=="deleted" && <ConversationFileLink conversationId={conversationId} resourceId={file.resourceId}
+          path={file.path} review={runFileLocation(conversationId,selectedRun,file)}>{t("打开文件")}</ConversationFileLink>}
         <FileActions path={file.path} before={file.beforeKind} after={file.afterKind} onSource={side=>openRunFile(file,side)} onDiff={()=>openRunFile(file)}
           related={relatedCalls({conversationId,changeId:file.changeId,revision:file.revision,fileIndex:file.fileIndex},file.path)}/>
       </div>)}
@@ -354,6 +357,9 @@ export function CodeReviewDrawer({conversationId,runId,running,initial,bookmark,
               kind:isRange?"range":"operation",path:f.path,afterKind:f.after.kind,changeId:d.id,revision:d.revision,fileIndex:i});}}>
             <span className="change-path">{f.path}</span><small>{changeStatus(f.status)}</small><LineCounts {...f}/>
           </button>
+          {f.after.kind!=="absent" && <ConversationFileLink conversationId={conversationId} resourceId={d.resourceId} path={f.path}
+            review={{conversationId,resourceId:d.resourceId,changeId:d.id,revision:d.revision,fileIndex:i,
+              kind:isRange?"range":undefined,runId:selectedRun}}>{t("打开文件")}</ConversationFileLink>}
           {fileTarget&&<FileActions path={f.path} before={f.before.kind} after={f.after.kind} onSource={side=>openView(side,undefined,fileTarget)}
             onDiff={()=>{setIndex(i);setActiveTab("");}}
             related={isRange&&f.sourceIds?.length?relatedCalls({conversationId,changeId:d.id,revision:d.revision,fileIndex:i},f.path):undefined}/>}

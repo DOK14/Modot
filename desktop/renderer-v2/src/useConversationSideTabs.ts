@@ -12,7 +12,7 @@ export function useConversationSideTabs(
   onCloseLinkPage: (id: string) => void,
 ) {
   const [sideStates, setSideStates] = useState<Record<string, SideState>>(() => loadJSON(storageKey, {}));
-  const openedLinkPages = useRef(new Set<string>());
+  const openedLinkPages = useRef(new Map<string,ResourceSidePage>());
   const side = (selected ? sideStates[selected] : undefined) ?? emptySideState;
   const visibleTab = side.collapsed ? undefined : side.active;
 
@@ -24,8 +24,8 @@ export function useConversationSideTabs(
   }, [sideStates]);
 
   useLayoutEffect(() => {
-    const added = linkPages.filter(page => !openedLinkPages.current.has(page.id));
-    openedLinkPages.current = new Set(linkPages.map(page => page.id));
+    const added = linkPages.filter(page => openedLinkPages.current.get(page.id)!==page);
+    openedLinkPages.current = new Map(linkPages.map(page => [page.id,page]));
     if (!added.length) return;
     setSideStates(old => {
       const next = { ...old };

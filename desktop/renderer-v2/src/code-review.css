@@ -170,6 +170,7 @@
 .legacy-conversation .review-file { min-width:0;align-items:center;justify-content:flex-start;gap:8px;padding:9px 7px;border:0;border-radius:0; }
 .legacy-conversation .review-file:hover { background:var(--bg-hover); }
 .legacy-conversation .review-file-row > .review-file { flex:1; }
+.legacy-conversation .review-file-row .conversation-file-link {white-space:nowrap;padding-inline:var(--space-2);font-size:var(--text-xs);}
 .legacy-conversation .change-path { flex:1;min-width:0;text-overflow:ellipsis;overflow:hidden;white-space:nowrap;text-align:left; }
 .legacy-conversation .change-counts { flex:none;white-space:nowrap;font-variant-numeric:tabular-nums; }
 .legacy-conversation .change-uncounted { white-space:nowrap; }
@@ -213,6 +214,12 @@
 .legacy-conversation .run-change-files > li + li { border-top:1px solid var(--border-hairline); }
 .legacy-conversation .run-change-files button { display:flex;align-items:center;gap:var(--space-2);width:100%;padding:var(--space-2) var(--space-3);border:0;border-radius:0;background:transparent;color:var(--fg-default);font-size:var(--text-xs); }
 .legacy-conversation .run-change-files button:hover { background:var(--bg-hover); }
+.legacy-conversation .run-change-files > li {display:flex;align-items:stretch;}
+.legacy-conversation .run-change-files .conversation-file-link {flex:1;min-width:0;padding:var(--space-2) var(--space-3);font-size:var(--text-xs);}
+.legacy-conversation .run-change-files .conversation-file-link + button {width:auto;flex:none;}
+.conversation-file-link {display:flex;align-items:center;gap:var(--space-2);color:var(--fg-default);text-decoration:none;overflow-wrap:anywhere;}
+.conversation-file-link > .message-file-icon {flex:none;}
+.conversation-file-link:hover {color:var(--accent);text-decoration:underline;background:var(--bg-hover);}
 .legacy-conversation :is(.running-change-popover,.run-change-card) > small { display:block;padding:5px 10px; }
 .legacy-conversation .review-file {
   position:relative;border-color:transparent;background:transparent;border-radius:var(--radius-md);padding:6px 10px;

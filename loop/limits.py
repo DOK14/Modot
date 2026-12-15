@@ -19,13 +19,15 @@
 from __future__ import annotations
 
 import http.client
+from functools import lru_cache
 import json
 import urllib.error
 import urllib.request
 
-from . import paths
+from . import netpath, paths
 from .filelock import FileLock, atomic_json, read_text
 from .model_capabilities import binding, find_model
+from .model_catalog import request_headers
 
 # 各家给窗口用的字段名（都见过，不收白不收）
 _TOTAL_FIELDS = ("context_window", "context_length", "max_context_length",
@@ -78,25 +80,42 @@ def catalogue_limits(item, capabilities=None):
                 output=caps.get("maxOutputTokens") or _output_limit(item))
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def endpoint_opener():
+    """手动连接与自动探测共用聊天的代理选择，凭据只发往选定端点。"""
+    return netpath.opener(handlers=(_NoRedirect(),))
+
+
+def _open_catalogue(request, timeout):
+    return endpoint_opener().open(request, timeout=timeout)
+
+
+def catalogue_items(body):
+    if isinstance(body, dict):
+        body = body.get('data') or body.get('models', body.get('data'))
+        if isinstance(body, dict):
+            body = list(body.values())
+    return body if isinstance(body, list) else None
+
+
 def _fetch(base_url, api_key, model, timeout):
     """一次目录请求读出两项上限。未查到模型与已查到但未公布限额分开处理。"""
     try:
-        req = urllib.request.Request(base_url.rstrip("/") + "/models", headers={
-            "Authorization": "Bearer " + (api_key or ""), "Accept": "application/json",
-        })
-        with urllib.request.urlopen(req, timeout=timeout) as response:
+        headers = dict(request_headers(base_url, api_key or ""), Accept="application/json")
+        req = urllib.request.Request(base_url.rstrip("/") + "/models", headers=headers)
+        with _open_catalogue(req, timeout=timeout) as response:
             body = json.loads(response.read())
     except urllib.error.HTTPError as error:
         error.close()
         return None
     except (OSError, ValueError, http.client.HTTPException):
         return None
-    if not isinstance(body, dict):
-        return None
-    items = body.get("data") or body.get("models")
-    if isinstance(items, dict):
-        items = list(items.values())
-    if not isinstance(items, list):
+    items = catalogue_items(body)
+    if not items:
         return None
     item = find_model(items, model)
     return catalogue_limits(item) if item else None
@@ -104,6 +123,34 @@ def _fetch(base_url, api_key, model, timeout):
 
 def _cache_path(route):
     return paths.data_root() / "runs" / "_model-limits" / (binding(route) + ".json")
+
+
+@lru_cache(maxsize=4)
+def _pending(root, account):
+    """只在设置进程暂存最近目录的额度。账号使用现有摘要，不保留地址或密钥。"""
+    return {}
+
+
+def stage_catalogue(base, key, items, names, capabilities):
+    # 用户拉取目录时未必选定了模型，不能为整份目录逐条写入磁盘。
+    rows = {}
+    listed = set(names)
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        model = item.get('id') or item.get('name')
+        if isinstance(model, str) and model in listed and model not in rows:
+            rows[model] = catalogue_limits(item, capabilities.get(model))
+    account = binding(dict(base_url=base, api_key=key))
+    _pending(paths.data_root(), account)['rows'] = rows
+
+
+def remember_selection(route):
+    """保存档案后，只有用户真正选用的、同一端点和账号的模型才交给运行进程。"""
+    account = binding(dict(base_url=route['base_url'], api_key=route['api_key']))
+    row = _pending(paths.data_root(), account).get('rows', {}).get(route['model'])
+    if row is not None and _read(_cache_path(route)) is None:
+        remember_limits(route, row)
 
 
 def _read(path):

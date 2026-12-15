@@ -1,13 +1,17 @@
-"""Stored project drafts, reversible writebacks and task output directories."""
+"""Stored drafts, reversible writebacks, task output directories and delivered files."""
 
+from functools import lru_cache
 import json
+import os
 from pathlib import Path
 import re
+import threading
 
-from . import baseline, code_service as C, project_task_view as drafts
+from . import baseline, change_history, code_service as C, project_task_view as drafts, project_workroom
 from . import project_transaction as transactions, projects, repository_staging as staging, workbench as W
 from .filelock import FileLock
 from .tools import current_call
+from .windows_paths import io_path
 
 
 def output_store():
@@ -125,6 +129,105 @@ def listing(session, *, root=None):
     return rows
 
 
+def _write_targets(row):
+    """只认实际写入，不能把检查或预览期间观察到的外部编辑列为成品。"""
+    if row['state'] != 'observed':
+        return
+    targets = None
+    for index, file in enumerate(row['files']):
+        after = file['after']['kind']
+        if file.get('attribution') != 'verified_file_write':
+            # 大文件超过差异快照上限，不保留内容哈希。只有明确写回的目标
+            # 才可列出当前磁盘文件，原始回执和差异的核验状态保持不变。
+            if row['operation'] != 'write' or 'large' not in (file['before']['kind'], after):
+                continue
+            if targets is None:
+                targets = {os.path.normcase(p) for p in row.get('capturePaths') or ()}
+            if os.path.normcase(file['path']) not in targets or after not in ('large', 'text', 'binary', 'absent'):
+                continue
+        yield index, file['path'], after != 'absent'
+
+
+class _WrittenFiles:
+    """只留写入身份和顺序，不缓存授权、文件内容或文件是否还在。"""
+
+    def __init__(self, session):
+        self.session = session
+        self.lock = threading.Lock()
+        self.through = None
+        self.latest = {}
+        self.rows = ()
+
+    def read(self):
+        with self.lock, change_history.database() as db:
+            # 首次按会话读取旧记录。后续按封存序号增量更新，不能用动作启动序号，
+            # 否则第一次打开面板时仍在执行的操作，完成后就不会再被看到。
+            db.execute('BEGIN')
+            end = db.execute('SELECT COALESCE(MAX(seq), 0) FROM observations').fetchone()[0]
+            if self.through == end:
+                return self.rows
+            if self.through is None:
+                changes = db.execute('SELECT data FROM changes WHERE thread=?', (self.session,))
+            else:
+                changes = db.execute("""
+                    SELECT c.data FROM observations o CROSS JOIN changes c ON c.id=o.change_id
+                    WHERE o.seq>? AND c.thread=?
+                """, (self.through, self.session))
+            dirty = False
+            for raw, in changes:
+                row = json.loads(raw)
+                rid, directory = row['resourceId'], row['resourcePath']
+                order = row.get('observationOrder', 0), row.get('finished', row['started'])
+                for index, path, present in _write_targets(row):
+                    key = rid, directory, os.path.normcase(path)
+                    if key in self.latest and self.latest[key][0] >= order:
+                        continue
+                    run = row['source'].get('runId') or ''
+                    # 差异跳到这一次写入的留档。预览则从当前检出目录取文件。
+                    item = (rid, directory, path, run, order[1], row['id'], index)
+                    self.latest[key] = order, item if present else None
+                    dirty = True
+            if dirty:
+                latest = sorted(self.latest.values(), key=lambda entry: entry[0], reverse=True)
+                self.rows = tuple(item for _, item in latest if item is not None)
+            self.through = end
+            return self.rows
+
+
+@lru_cache(maxsize=4)
+def _file_index(home, session):
+    return _WrittenFiles(session)
+
+
+def files(session, offset):
+    if offset < 0:
+        raise W.Problem('invalid_cursor', '文件列表游标无效')
+    view = project_workroom.context(session)
+    if view['status'] != 'ready' or not io_path(W.home() / 'change-history.sqlite3').is_file():
+        return dict(files=[], hasMore=False)
+    roots = {(r['resourceId'], r['path']): r['name'] for r in view['roots']}
+    protected = baseline.read_snapshot_guard()
+    page = []
+    for rid, directory, path, run, updated, change_id, index in _file_index(W.home(), session).read():
+        if (rid, directory) not in roots:
+            continue
+        base = Path(directory)
+        try:
+            target = W.file_path_from_root(base, path)
+            if target != base / path or protected(target) or not io_path(target).is_file():
+                continue
+        except (W.Problem, OSError, RuntimeError):
+            continue
+        if offset:
+            offset -= 1
+            continue
+        if len(page) == 100:
+            return dict(files=page, hasMore=True)
+        page.append(dict(resourceId=rid, resourceName=roots[rid, directory], path=path, runId=run,
+                         updated=updated, changeId=change_id, fileIndex=index))
+    return dict(files=page, hasMore=False)
+
+
 def _change(session, view, action):
     scope = view.record['delivery']
     thread, resource = _resource(session, scope, view.project, write=True)
@@ -155,10 +258,16 @@ def _change(session, view, action):
             view.park()
 
 
-def route(session, parts, method, body, sv):
+def route(session, parts, method, body, sv, query=None):
     if method == 'GET' and not parts:
         projects.conversation(session)
         return 200, listing(session)
+    if method == 'GET' and parts == ['files']:
+        try:
+            offset = int(((query or {}).get('offset') or ['0'])[0])
+        except (TypeError, ValueError):
+            raise W.Problem('invalid_cursor', '文件列表游标无效')
+        return 200, files(session, offset)
     if len(parts) != 2:
         raise W.Problem('not_found', '找不到草稿或临时产物入口', 404)
     kind, ident = parts

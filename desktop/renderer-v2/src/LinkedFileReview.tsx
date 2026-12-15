@@ -2,16 +2,18 @@
  * 右侧栏「文件阅读 / 只读审查」标签页组件（由 `AgentHome.tsx` 懒加载挂载）。
  *
  * 支持项目检出目录与跨目录授权打开的本机文件：
- * - Markdown 文件（`.md` / `.markdown`）默认以排版渲染视图打开，一键可切「查看源码」；
+ * - Markdown、HTML 和 SVG 默认展示预览，带行号的链接直接打开源码；
  * - 超过 2 MiB 的大文本/Markdown 文件自动进入 UTF-8 分页只读预览，支持按需「继续加载更多」；
  * - 其他源码/文本文件使用只读 CodeMirror 编辑器展示并支持跳行。
  */
-import {useEffect,useRef,useState} from "react";
+import {memo,useEffect,useRef,useState} from "react";
 import {useQuery} from "@tanstack/react-query";
 import type {ReactCodeMirrorRef} from "@uiw/react-codemirror";
 import {useApplicationSettings} from "./ApplicationSettings";
 import {api,APIError} from "./client";
 import {EditorView} from "./EditorView";
+import {LinkedMedia} from "./LinkedMedia";
+import type {ReviewLocation} from "./InlineCodeChanges";
 import {Message} from "./Panels";
 import {readLinkedFile,useResourceLinks,type LinkedFileTarget} from "./ResourceLinks";
 import {useUiLanguage} from "./UiLanguage";
@@ -23,7 +25,29 @@ function formatBytes(bytes: number): string {
   return `${bytes} B`;
 }
 
-export default function LinkedFileReview({target,visible}:{target:LinkedFileTarget;visible:boolean}) {
+// 只处理预览副本。沙箱隔离脚本和宿主，子文档只用内联样式和内嵌图像，
+// 另去掉可让框架自身跳到外部页面的链接和自动刷新。
+const StaticPreview = memo(function StaticPreview({text,name,svg}:{text:string;name:string;svg:boolean}) {
+  if (svg) return <div className="linked-file-svg">
+    <img alt={name} src={"data:image/svg+xml;charset=utf-8," + encodeURIComponent(text)}/>
+  </div>;
+  const policy = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'";
+  const page = new DOMParser().parseFromString(
+    `<!doctype html><meta http-equiv="Content-Security-Policy" content="${policy}">${text}`, "text/html",
+  );
+  for (const node of page.querySelectorAll('base,link,script,iframe,object,embed,meta[http-equiv="refresh" i]')) node.remove();
+  for (const link of page.querySelectorAll("a,area")) {
+    link.removeAttribute("href");
+    link.removeAttribute("xlink:href");
+    link.removeAttribute("ping");
+  }
+  return <iframe className="linked-file-html" title={name} sandbox="" referrerPolicy="no-referrer"
+    srcDoc={"<!doctype html>" + page.documentElement.outerHTML}/>;
+});
+
+export default function LinkedFileReview({target,visible,onReview}:{
+  target:LinkedFileTarget;visible:boolean;onReview?:(location:ReviewLocation)=>void;
+}) {
   const {t}=useUiLanguage();
   const {theme,preferences}=useApplicationSettings();
   const actions=useResourceLinks();
@@ -31,12 +55,16 @@ export default function LinkedFileReview({target,visible}:{target:LinkedFileTarg
   const responded=useRef(false);
   const [line,setLine]=useState(target.line??1);
   const file=target.file;
+  const binary=file.mode==="binary";
   const isMarkdown=/\.(md|markdown)$/i.test(file.path);
-  const [sourceView,setSourceView]=useState(!isMarkdown || !!target.line);
+  const isSvg=/\.svg$/i.test(file.path);
+  const canRender=!binary && (isMarkdown || isSvg || /\.html?$/i.test(file.path));
+  const [sourceView,setSourceView]=useState(!canRender || !!target.line);
+  useEffect(()=>setSourceView(!canRender || !!target.line),[canRender,target]);
   const displayName=file.path.split(/[\\/]/).at(-1) || file.path;
   const content=useQuery({
-    queryKey:["linked-file-content",file.conversationId,file.scopeRevision,file.resourceId,file.path,file.absolutePath],
-    queryFn:()=>readLinkedFile(file),enabled:visible,retry:false,refetchOnWindowFocus:true,
+    queryKey:["linked-file-content",file.conversationId,file.scopeRevision,file.resourceId,file.path,file.absolutePath,file.revision],
+    queryFn:()=>readLinkedFile(file),enabled:visible&&!binary,retry:false,refetchOnWindowFocus:true,
   });
   const [pagedExtra,setPagedExtra]=useState<{revision:string;text:string;nextOffset:number;hasMore:boolean}>();
   const [loadingMore,setLoadingMore]=useState(false);
@@ -48,14 +76,14 @@ export default function LinkedFileReview({target,visible}:{target:LinkedFileTarg
   }, [content.data?.revision, file.absolutePath, file.scopeRevision]);
 
   useEffect(() => {
-    if (!visible || !target.agentRequestId || responded.current || content.isPending) return;
+    if (binary || !visible || !target.agentRequestId || responded.current || content.isPending) return;
     responded.current = true;
     void api("/api/v2/workroom/file-open-response", {
       conversationId: file.conversationId,
       id: target.agentRequestId,
       state: content.isSuccess ? "opened" : "failed",
     }).catch(() => {});
-  }, [content.isPending, content.isSuccess, file.conversationId, target.agentRequestId, visible]);
+  }, [binary, content.isPending, content.isSuccess, file.conversationId, target.agentRequestId, visible]);
 
   const activeExtra = pagedExtra && pagedExtra.revision === content.data?.revision ? pagedExtra : undefined;
   const displayText = content.data ? (activeExtra ? content.data.text + activeExtra.text : content.data.text) : "";
@@ -106,24 +134,30 @@ export default function LinkedFileReview({target,visible}:{target:LinkedFileTarg
       <div>
         <h2 title={file.absolutePath}>{displayName}</h2>
         <small title={file.absolutePath}>
-          {isMarkdown && !sourceView ? file.absolutePath : `${t("只读审查")} · ${t("第 {line} 行", {line})}`}
+          {binary || (isMarkdown && !sourceView) ? file.absolutePath : sourceView
+            ? `${t("只读审查")} · ${t("第 {line} 行", {line})}`
+            : `${t("静态预览")} · ${file.absolutePath}`}
         </small>
       </div>
       <div className="linked-file-header-actions">
-        {isMarkdown && <button type="button" onClick={()=>setSourceView(v=>!v)}>
-          {t(sourceView ? "渲染阅读" : "查看源码")}
+        {canRender && <button type="button" onClick={()=>setSourceView(v=>!v)}>
+          {t(sourceView ? (isMarkdown ? "渲染阅读" : "预览") : "查看源码")}
         </button>}
+        {target.review && onReview && <button type="button" onClick={()=>onReview(target.review!)}>{t("查看变更")}</button>}
+        <button type="button" onClick={event=>actions?.nativeFile(event,target,"reveal")}>{t("定位文件")}</button>
         <button type="button" aria-label={t("文件操作")} onClick={event=>actions?.showFileMenu(event,target)}>{t("文件操作")}</button>
       </div>
     </header>
+    {binary ? <LinkedMedia target={target} visible={visible}/> : <>
     {content.isPending&&<p role="status">{t("正在读取文件…")}</p>}
     {content.error&&<p role="alert">{content.error.message} <button onClick={()=>void content.refetch()}>{t("重新读取")}</button></p>}
     {content.data&&!content.error&&(
-      isMarkdown && !sourceView
-        ? <div className="linked-file-markdown md"><Message text={displayText}/></div>
-        : <EditorView key={content.data.revision} editorRef={editor} path={file.path}
+      sourceView
+        ? <EditorView key={content.data.revision} editorRef={editor} path={file.path}
             value={displayText} theme={theme==="light"?"light":"dark"} codeSize={preferences.codeSize??12}
             lineJump={visible&&target.line?{line:target.line,serial:1}:undefined} onLine={setLine} readOnly/>
+        : isMarkdown ? <div className="linked-file-markdown md"><Message text={displayText}/></div>
+        : <StaticPreview text={displayText} name={displayName} svg={isSvg}/>
     )}
     {content.data&&!content.error&&isPaged&&(
       <footer className="linked-file-paging" role="status">
@@ -144,5 +178,6 @@ export default function LinkedFileReview({target,visible}:{target:LinkedFileTarg
         )}
       </footer>
     )}
+    </>}
   </section>;
 }

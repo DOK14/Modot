@@ -13,11 +13,13 @@ import {AnswerCitations} from "./AnswerCitation";
 import { Message } from "./Panels";
 import { parentEvent, projectConversation, roleLabel, type ConversationItem } from "./conversationProjection";
 import type { EventRow,ConversationScope,EvidenceOutput,MessageAttachment,SubtaskOverviewItem } from "./generated";
-import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import type {RunChangeSummary} from "./generated";
+import {ReplyFiles} from "./Message";
 import { PanelVisible, usePanelQuery } from "./PanelVisibility";
 import { api,queryString } from "./client";
 import { InlineCodeChanges,type ReviewLocation } from "./InlineCodeChanges";
-import { RunChangeCard } from "./RunChanges";
+import { RunChangeCard, runChangesKey, runFileLocation } from "./RunChanges";
 import type { ActionReview } from "./ActionFileReview";
 import { ConversationImageCard } from "./ConversationImageCard";
 import { MessageArtifacts, type OpenArtifact } from "./MessageArtifact";
@@ -49,6 +51,22 @@ const ThoughtBlock = memo(function ThoughtBlock({text,revealing,streaming,settle
       immediate={!revealing} settle={settle} reasoning onRevealed={onRevealed}/></div>
   </div>;
 });
+
+// 正文只订阅本轮变更卡已有的数据，翻历史不会为每条回复再发请求。
+function ReplyFileContext({conversationId,run,revision,children}:{
+  conversationId:string;run:string;revision?:string;children:ReactNode;
+}) {
+  const changes=useQuery<RunChangeSummary>({
+    queryKey:runChangesKey(conversationId,run,revision),enabled:false,
+  });
+  const summary=revision&&!changes.error?changes.data:undefined;
+  const files=useMemo(()=>summary && summary.nextOffset==null
+    ? summary.files.filter(f=>f.status!=="deleted").map(file=>({
+        resourceId:file.resourceId,path:file.path,review:runFileLocation(conversationId,run,file),
+      }))
+    : [],[summary,conversationId,run]);
+  return <ReplyFiles.Provider value={files}>{children}</ReplyFiles.Provider>;
+}
 
 function CopyMarkdownButton({ text }: { text: string }) {
   const { t } = useUiLanguage();
@@ -905,7 +923,10 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
     const delegated = run && subtaskAnchors.get(run) === segment.key ? subtasksByRun.get(run) : undefined;
     // Keep the original receipt mounted when the completed run folds its tool steps.
     return <div key={segment.key} className="role-rail" data-rail-role={segment.role}>
-      {rows}{importRecovery && segment.groups.some(ownsImportRecovery) && importRecovery.panel}
+      {segment.role==="executor" && parentEvent(first.event) && conversationId
+        ? <ReplyFileContext conversationId={conversationId} run={run||""} revision={scope.error?undefined:scope.data?.revision}>{rows}</ReplyFileContext>
+        : rows}
+      {importRecovery && segment.groups.some(ownsImportRecovery) && importRecovery.panel}
       {delegated && onSubtask && <ConversationSubtasks tasks={delegated} onOpen={onSubtask}/>}
     </div>;
   }
