@@ -50,10 +50,17 @@ function reviewerLabel(reviewer: string): UiMessage {
 export function permissionPath(owner = "") {
  return owner ? "/api/v2/conversations/threads/" + encodeURIComponent(owner) + "/permissions" : "/api/v2/permissions";
 }
+export function usePermissionProfile(owner:string){
+ return useQuery<{mode:string;sandboxMode:string;sandboxDraft?:boolean;revision:number}>({
+   queryKey:['permission-profile',owner],queryFn:()=>api(permissionPath(owner)+"?view=profile"),
+   retry:false,refetchOnWindowFocus:true,
+   refetchInterval:query=>query.state.status==="error"?5000:false});
+}
 export function usePermissionRequests(watch=true, owner=""){
- return useQuery<{mode:string;sandboxMode:string;sandboxDraft?:boolean;revision:number;requests:Request[]}>({
-   queryKey:['permission-requests',owner],queryFn:()=>api(permissionPath(owner)),
-   enabled:watch,refetchInterval:watch?750:false,refetchIntervalInBackground:true});
+ return useQuery<{requests:Request[]}>({
+   queryKey:['permission-requests',owner],queryFn:()=>api(permissionPath(owner)+"?view=requests"),
+   enabled:watch,retry:false,refetchInterval:query=>query.state.status==="error"?5000:750,
+   refetchIntervalInBackground:true});
 }
 function usePermissionDecision(refetch:()=>Promise<unknown>){
  const { t } = useUiLanguage();
@@ -219,6 +226,7 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
 function RequestDetails({row,busy,onDecide}:{row:Request;busy:boolean;onDecide:(row:Request,decision:string,note?:string)=>void}){
   const { t } = useUiLanguage();
  const [open,setOpen]=useState(row.state==='pending'||row.state==='reviewing');
+ if(row.state==="unavailable")return <p role="status">{t("此会话权限暂不可读取")} · {row.sessionId}</p>;
  return <details open={open} onToggle={e=>setOpen(e.currentTarget.open)}>
   <summary>{labels[row.state] ? t(labels[row.state]!) : row.state} · {row.sessionId.slice(0,10)} · {t(reviewerLabel(row.reviewer))}</summary>
   <RequestAction row={row} enabled={open} busy={busy} onDecide={onDecide}/>
@@ -234,9 +242,9 @@ export function ComposerApproval({row,refetch}:{row:Request;refetch:()=>Promise<
  </section>;
  return dock?.owner===row.sessionId ? createPortal(content,dock.approval) : content;
 }
-export function PermissionReview(){
+export function PermissionReview({visible}:{visible:boolean}){
   const { t } = useUiLanguage();
- const data=usePermissionRequests();
+ const data=usePermissionRequests(visible);
  const {busy,error,decide}=usePermissionDecision(data.refetch);
  return <div className="permission-review">
   {data.error&&<p role="alert">{t("批准记录暂不可读取")}</p>}{error&&<p role="alert">{error}</p>}

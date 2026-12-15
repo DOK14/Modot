@@ -6,7 +6,7 @@ Bodies (including terminal input, code and model keys) are never retained here.
 
 # 主要引用方包括 `workbench.py` 和 `project_activity.py`。
 
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 import json
 import os
 import re
@@ -14,7 +14,6 @@ import sqlite3
 import time
 import uuid
 from . import workbench as W, runtime as RT
-from .filelock import FileLock
 from .evidence_redaction import redact
 from .windows_paths import io_path
 
@@ -198,11 +197,12 @@ def perform(path, body, sv, call):
             workspace = W.workspace(match.group(1))
             file_save = path.endswith("/file")
             root = W.local_writer_root(workspace["path"]) if file_save else W.writer_root(workspace["path"])
-            W.guard_workspace_writer(workspace["path"], sv, target_root=root)
-            file_lock = (FileLock(W.file_write_lock_path(workspace, body["path"]).with_suffix(".operation.lock"))
-                         if file_save else nullcontext())
-            with FileLock(W.writer_lock_path(root, canonical=True), shared=file_save), file_lock:
-                W.guard_workspace_writer(workspace["path"], sv, target_root=root)
+            target = W.file_path(workspace, body["path"]) if file_save else None
+            W.guard_workspace_writer(workspace["path"], sv, target_root=root, allow_parallel_chat=file_save,
+                                     target_file=target)
+            with W.file_edit_gate(target) if file_save else W.writer_gate(root):
+                W.guard_workspace_writer(workspace["path"], sv, target_root=root, allow_parallel_chat=file_save,
+                                         target_file=target)
                 code, result = call()
                 if code == 200 and path.endswith("/file"):
                     from .project_activity import record_human

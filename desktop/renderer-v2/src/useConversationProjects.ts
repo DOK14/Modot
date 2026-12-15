@@ -19,11 +19,12 @@ export function useConversationProjects(
   getBlockedReason: () => string,
   showNewChatSetup: (id: string) => void,
   closeSidebarDrawer: () => boolean,
+  visible: boolean,
 ) {
   const { t } = useUiLanguage();
   const queryClient = useQueryClient();
   const projects = useQuery<ProjectDirectory>({
-    queryKey: projectsKey, queryFn: () => api("/api/v2/projects"), refetchInterval: 4000,
+    queryKey: projectsKey, queryFn: () => api("/api/v2/projects"), enabled: visible, refetchInterval: 4000,
   });
   const [projectOwners, setProjectOwners] = useState<Record<string, boolean>>({});
   const folderOpening = useRef(false);

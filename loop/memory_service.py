@@ -78,6 +78,12 @@ def permitted(node, thread, project_id):
             selected = set(source_resources(thread)) if thread else set()
             for rid in source["resourceIds"]:
                 r = p.get("resources", {}).get(rid)
+                # 附件和普通聊天的工作目录只登记在原会话，不能从同项目的其他会话借用。
+                if not r and thread and thread.get("id") == source.get("conversationId"):
+                    r = thread.get("attachments", {}).get(rid)
+                    own = thread.get("workResource")
+                    if not project_id and own and own["id"] == rid:
+                        r = own
                 if (
                     not r
                     or r.get("permission") != "read"
@@ -687,7 +693,7 @@ def source_resources(thread):
     if not thread.get("subtaskOf"):
         return list(selected)
     parent = projects.conversation(thread["subtaskOf"]["parentId"])
-    origins = {binding["id"]: origin for origin, binding in parent.get("codeWorktrees", {}).items()}
+    origins = {binding["id"]: origin for origin, binding in projects.checkout_bindings(parent)}
     resources = projects.project(thread["projectId"]).get("resources", {})
     return [
         origins.get(resources[rid]["originResourceId"], resources[rid]["originResourceId"])

@@ -23,7 +23,7 @@ import time
 import uuid
 import re
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import lru_cache
 from pathlib import Path
 from . import paths as P, runtime as RT, netguard as NG, event_index as EI
@@ -1143,6 +1143,25 @@ def shell_process_for_action(thread_id, run_id, action_id, *, process_id=None, h
     return found
 
 
+def _terminal_prompt(ident, idle):
+    # 输入和输出由不同线程处理，不能用启动时的旧记录覆盖停止请求。
+    with _lock:
+        path = record_path(ident)
+        row = read(path)
+        if row.get("state") == "running" and row.get("atPrompt") is not idle:
+            atomic_json(path, dict(row, atPrompt=idle))
+
+
+def _terminal_idle(process):
+    if not process.get("atPrompt") or process.get("state") != "running":
+        return False
+    from .process_family import job_process_count
+
+    # cmd 可在后台任务退出前返回提示符。作业内应只剩托管成员和 cmd 本身。
+    count = job_process_count("Local\\ModotTerminal-" + process["id"])
+    return count is not None and count <= 2
+
+
 def process_record(ident):
     r = read(record_path(ident))
     if not r:
@@ -1258,6 +1277,10 @@ def launch(w, argv, kind="check", rows=24, cols=100, on_finished=None, *,
     if environment_id is not None and (not managed or kind != "check"):
         raise Problem("invalid_scope", "准备环境只用于隔离检查")
     owned = os.name == "nt" and not managed
+    interactive = owned and kind == "terminal" and argv == [os.environ.get("COMSPEC", "cmd.exe")]
+    if interactive:
+        # 默认 cmd 每次等待输入时发出 OSC 133 提示符标记。保留原提示符，不猜命令文本或耗时。
+        env["PROMPT"] = "$E]133;A$E\\" + (env.get("PROMPT") or "$P$G")
     control = directory / (ident + ".owner.json")
     if owned:
         atomic_json(
@@ -1270,6 +1293,7 @@ def launch(w, argv, kind="check", rows=24, cols=100, on_finished=None, *,
                 argv=argv,
                 cwd=w["path"],
                 tty=kind == "terminal",
+                terminalJob="Local\\ModotTerminal-" + ident if interactive else None,
                 nonce=uuid.uuid4().hex,
                 ownerPid=os.getpid(),
                 ownerIdentity=RT.identity(os.getpid()),
@@ -1351,6 +1375,8 @@ def launch(w, argv, kind="check", rows=24, cols=100, on_finished=None, *,
         "exitCode": None,
         "outputFormat": 'separate' if separate_output else 'combined',
     }
+    if interactive:
+        r["atPrompt"] = True
     if environment_id is not None and getattr(p, "workspace_lease", None):
         p.workspace_lease["lastRevision"] = revision
         r["environmentId"] = p.workspace_lease["environmentId"]
@@ -1386,11 +1412,22 @@ def launch(w, argv, kind="check", rows=24, cols=100, on_finished=None, *,
         try:
             if kind == "terminal":
                 guard = PrivateKeyFilter()
+                prompt, tail, first = "\x1b]133;A\x1b\\", "", True
                 while p.isalive():
                     try:
-                        append_output(ident, guard.feed(p.read(4096)))
+                        chunk = p.read(4096)
                     except EOFError:
                         break
+                    if interactive:
+                        output = tail + chunk
+                        prompts = output.count(prompt)
+                        if prompts:
+                            # 第一个标记是启动提示，不应解除启动期间已提交的命令。
+                            if not first or prompts > 1:
+                                _terminal_prompt(ident, True)
+                            first = False
+                        tail = output[-(len(prompt) - 1):]
+                    append_output(ident, guard.feed(chunk))
                 append_output(ident, guard.finish())
                 code = p.exitstatus
             else:
@@ -1851,22 +1888,58 @@ def file_workspace_state(ws):
 
 
 def file_write_lock_path(ws, relative):
-    path = file_path(ws, relative)
+    return _file_lock_path(file_path(ws, relative))
+
+
+def _file_lock_path(path):
     return home() / ("file-" + digest(os.path.normcase(str(path)).encode()) + ".lock")
 
 
 def writer_lock_path(path, canonical=False):
     root = resolve_path(path) if canonical else local_writer_root(path)
-    return home() / ("writer-" + digest(os.path.normcase(str(root)).encode()) + ".lock")
+    return _writer_lock(home(), root)
+
+
+def _writer_lock(directory, root):
+    return directory / ("writer-" + digest(os.path.normcase(str(root)).encode()) + ".lock")
+
+
+@contextmanager
+def writer_gate(root, *, shared=False, check=None, immediate=False):
+    """文件保存共享沿途的目录锁。命令只在核对占用到登记进程之间独占它的目录。"""
+    directory = home()
+    with ExitStack() as held:
+        # 父、子目录可以分别登记成项目，甚至有各自的 Git 根。按实际路径从外向内取锁。
+        for path in (*reversed(root.parents), root):
+            lock = FileLock(_writer_lock(directory, path), check=check, timeout=0 if immediate else 10,
+                            shared=shared or path != root)
+            if not lock.acquire():
+                raise Problem("writer_busy", "目录里有操作正在写入或启动，请稍后重试或切换独立工作树。", 409)
+            held.callback(lock.release)
+        yield
+
+
+@contextmanager
+def file_edit_gate(target, *, check=None):
+    # 工作间和模型走同一把文件锁，从版本核对一直持有到保存回执写完。
+    operation = _file_lock_path(target).with_suffix(".operation.lock")
+    with writer_gate(target.parent, shared=True, check=check), FileLock(operation, check=check):
+        yield
+
+
+def parallel_project_chat(thread):
+    return bool(thread and thread.get("projectless") and thread.get("projectId")
+                and not any(thread.get(k) for k in ("scheduledRun", "subtaskOf", "activeDelegation")))
 
 
 # path 由文件编辑、会话启动或后台命令入口提供；默认归一为实际检出目录。
 # target_root 可由已持有目录身份的调用方指定。exclude_thread / exclude_job
 # 用于放过当前续跑或落盘的写者；其他后台进程仍要独立核对退出状态。
 def guard_workspace_writer(
-    path, sv, exclude_thread=None, exclude_job=None, target_root=None, *, resuming_shell_actions=()
+    path, sv, exclude_thread=None, exclude_job=None, target_root=None, *, resuming_shell_actions=(),
+    allow_parallel_chat=False, target_file=None, host_launch=False
 ):
-    """One automatic writer across V2, legacy sessions, L4 and recovered leases."""
+    """有独立副本或文件级互斥的操作可以和普通项目会话并行，实际进程和写入锁照常检查。"""
     roots = {}
 
     def root_of(value):
@@ -1884,6 +1957,8 @@ def guard_workspace_writer(
         process = read(file)
         if process.get("kind") == "check" and process.get("isolation") in {"appcontainer-task-copy", "appcontainer-project-overlay"}:
             continue  # The supervised process cannot write back to the source checkout.
+        if host_launch and process.get("kind") != "check":
+            continue
         if process.get("kind") == "debug":
             debugger = _debuggers.get(process.get("id"))
             if debugger is not None and debugger.p.poll() is not None:
@@ -1911,19 +1986,42 @@ def guard_workspace_writer(
         }:
             continue
         ws = registry()["workspaces"].get(process.get("workspaceId"))
-        if not ws or root_of(ws["path"]) != target:
+        if not ws:
+            continue
+        host_command = (process.get("source") or {}).get("tool") == "run_project_shell"
+        if host_command:
+            # 命令可能生成多份文件。按它登记的项目目录判断，不能只比较两个 Git 根。
+            scope = resolve_path(ws["path"])
+            if target_file is not None:
+                overlaps = target_file.is_relative_to(scope)
+            else:
+                requested = resolve_path(path)
+                overlaps = requested.is_relative_to(scope) or scope.is_relative_to(requested)
+            if not overlaps:
+                continue
+        elif root_of(ws["path"]) != target:
+            continue
+        if target_file is not None and process.get("kind") == "terminal" and _terminal_idle(process):
             continue
         actual = RT.identity(process.get("pid"))
         if actual is not None and (
             actual == "unknown" or actual == process.get("identity")
         ):
+            if host_command:
+                raise Problem("writer_busy", "这个目录里有本机命令还在运行，请切换独立工作树或等命令结束后重试。", 409)
+            if process.get("kind") == "terminal":
+                raise Problem("writer_busy", "该目录的交互终端仍有命令在运行，请等命令结束后再试。", 409)
             raise Problem(
                 "writer_busy", "同一代码目录的检查进程尚未确认退出，请先核对", 409
             )
+    if host_launch:
+        return
     for other in registry()["threads"].values():
         if other["id"] == exclude_thread:
             continue
         if other.get("projectless"):
+            if allow_parallel_chat and parallel_project_chat(other):
+                continue
             directory = sv._resolve_sid(other["id"])
             if not directory or not RT.status(directory)["active"]:
                 continue
@@ -2021,6 +2119,10 @@ def guard_continuation(directory, policy, sv):
         from .subtasks import ensure_send
 
         ensure_send(thread["id"], continuation=True)
+
+        # 发送问题不占用整个项目。真正执行命令、切分支或保存文件时按实际选中的检出判断。
+        if parallel_project_chat(thread):
+            return effective_policy(thread["id"])
 
         # 续接消息不必等自己已转入后台的命令退出。实际写入仍走完整的写者互斥检查。
         from . import project_processes
@@ -2395,7 +2497,7 @@ def conversation_route(method, parts, q, b, sv, *, scheduled_start=False, manage
         if parts[3:] == ["permissions"]:
             from . import permissions
             if method == "GET":
-                return 200, dict(permissions.profile(parts[2]), requests=permissions.listing(summary=True, session=parts[2]))
+                return permissions.read_view(q, parts[2])
             if method == "POST":
                 if any(question.get(key) for key in ("archived", "readonlyEvidence", "scheduledPlanId", "scheduledRun")):
                     raise Problem("permission_managed", "该会话的权限由其来源管理", 403)
@@ -2553,6 +2655,15 @@ def conversation_route(method, parts, q, b, sv, *, scheduled_start=False, manage
         from . import permissions
         initial_permissions = None if managed_child else permissions.new_chat_profile(b)
         pid=b.get("projectId")
+        mode = b.get("worktreeMode", "auto" if pid and not managed_child else "local")
+        if mode not in ("auto", "local", "manual"):
+            raise Problem("invalid_worktree_mode", "请选择自动、原目录或独立工作树")
+        if fork_origin is not None:
+            from . import managed_checkouts, projects
+            parent_thread = projects.conversation(fork_origin["conversationId"])
+            inherited = permissions.profile(parent_thread["id"])
+            initial_permissions = dict(mode=inherited["mode"], sandboxMode=inherited["sandboxMode"],
+                                       sandboxDraft=inherited.get("sandboxDraft", False), revision=1)
         if 'workFolder' in b and type(b['workFolder']) is not bool:
             raise Problem('invalid_path', '工作目录选项无效')
         if pid:
@@ -2562,39 +2673,55 @@ def conversation_route(method, parts, q, b, sv, *, scheduled_start=False, manage
         if not pid and b.get('workFolder') is True:
             from .work_folders import conversation_resource
             own = conversation_resource()
-        parent = home() / "conversations"
-        io_path(parent).mkdir(exist_ok=True)
-        directory = parent / uuid.uuid4().hex
-        io_path(directory).mkdir()
-        if not resolve_path(directory).is_relative_to(resolve_path(home())):
-            raise Problem("invalid_path", "内部对话目录超出应用数据范围", 403)
-        w = register(str(directory), kind="conversation")
-        code, item = route(
-            "POST",
-            "/api/v2/workspaces/" + w["id"] + "/threads",
-            q,
-            {"title": b.get("title") or "新对话", "kind": "discussion"},
-            sv,
-            True,
-        )
-        if code == 200:
+        with ExitStack() as pending:
+            # 多仓分叉在子会话登记全部检出后才算完成，之前任一仓失败都撤销本次新建的树。
+            fork_roots = managed_checkouts.fork_checkouts(parent_thread, pending) if pid and fork_origin else None
+            parent = home() / "conversations"
+            io_path(parent).mkdir(exist_ok=True)
+            directory = parent / uuid.uuid4().hex
+            io_path(directory).mkdir()
+            if not resolve_path(directory).is_relative_to(resolve_path(home())):
+                raise Problem("invalid_path", "内部对话目录超出应用数据范围", 403)
+            w = register(str(directory), kind="conversation")
+            code, item = route(
+                "POST",
+                "/api/v2/workspaces/" + w["id"] + "/threads",
+                q,
+                {"title": b.get("title") or "新对话", "kind": "discussion"},
+                sv,
+                True,
+            )
+            if code != 200:
+                return code, item
             item["projectless"] = True
             item["projectId"] = pid or None
             if initial_permissions is not None:
                 permissions.save_new_chat_profile(item["id"], initial_permissions)
             if fork_origin is not None:
                 item["forkOf"] = fork_origin
+
             def bind_project(data):
+                thread = data["threads"][item["id"]]
                 if fork_origin is not None:
-                    data["threads"][item["id"]]["forkOf"] = fork_origin
+                    thread["forkOf"] = fork_origin
                 owner = data.get('projects', {}).get(pid, {})
                 root = owner.get('resources', {}).get(owner.get('folderResourceId'), {})
-                ids = [root['id']] if root.get('kind') == 'code' else []
+                if fork_roots is not None:
+                    ids = list(fork_roots)
+                else:
+                    ids = [root['id']] if root.get('kind') == 'code' else []
                 if own:
-                    data['threads'][item['id']]['workResource'] = own
+                    thread['workResource'] = own
                     ids.append(own['id'])
-                data['threads'][item['id']].update(projectless=True, projectId=pid or None, resourceIds=ids)
+                thread.update(projectless=True, projectId=pid or None, resourceIds=ids)
+                if pid:
+                    thread['worktreeMode'] = mode
+                for origin, binding in (fork_roots or {}).items():
+                    if binding:
+                        managed_checkouts._bind(thread, origin, binding, "auto", primary=origin == root.get("id"))
+
             change_registry(bind_project)
+            pending.pop_all()
             item = public(item)
         return code, item
     if len(parts) >= 4 and parts[3] == 'record':
@@ -3437,12 +3564,31 @@ def _workbench_runtime_io_route(action, method, parts, get, b):
         if not p or r["kind"] != "terminal":
             raise Problem("not_found", "交互终端已结束", 409)
         if parts[-1] == "input":
-            p.write(str(b.get("text", ""))[:16384])
+            text = str(b.get("text", ""))[:16384]
+            if r.get("atPrompt") and ("\r" in text or "\n" in text):
+                _terminal_prompt(ident, False)
+            p.write(text)
             return 200, {"ok": True}
         if parts[-1] == "resize":
             p.setwinsize(max(2, min(200, b["rows"])), max(10, min(400, b["cols"])))
             return 200, {"ok": True}
     return None
+
+
+def _side_terminal(w, argv, conversation_id):
+    """侧栏沿用当前会话的目录和权限，包括子进程放行及运行期间的降权监听。"""
+    from . import project_workroom, tools
+
+    view = project_workroom.context(conversation_id)
+    if view["status"] == "readonly":
+        raise Problem("readonly_evidence", view["notice"], 403)
+    if not any(Path(root["path"]) == Path(w["path"]) for root in view["roots"]):
+        raise Problem("resource_denied", "该目录已不在当前会话的工作区内，请重新选择。", 403)
+    token = tools.set_call({"sessionId": conversation_id})
+    try:
+        return launch(w, argv, "terminal")
+    finally:
+        tools.reset_call(token)
 
 
 # 在已登记的工作区内查看和启动检查、终端、调试器，并保存运行配置。
@@ -3463,6 +3609,8 @@ def _workspace_runtime_route(w, op, method, b):
         argv = b.get("argv") or (
             [os.environ.get("COMSPEC", "cmd.exe")] if os.name == "nt" else ["/bin/sh"]
         )
+        if "conversationId" in b:
+            return 200, _side_terminal(w, argv, b["conversationId"])
         return 200, launch(w, argv, "terminal")
     if op == "debuggers":
         if method == "GET":
@@ -3562,7 +3710,7 @@ def route(method, path, q, b, sv, _conversation=False, *, scheduled_start=False)
         return host_response
     if action == "permissions":
         from . import permissions
-        return permissions.route(method, parts[1:], b)
+        return permissions.route(method, parts[1:], b, q)
     if action == "memory":
         from . import memory_service
         return memory_service.route(method, parts[1:], q, b)

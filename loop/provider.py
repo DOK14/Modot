@@ -147,6 +147,17 @@ def _context_limit_error(error):
                 inputTokens=number(('input_tokens','prompt_tokens'),r'(\d+)\s+in (?:the )?(?:messages|prompt|input)'))
 
 
+def _output_limit_rejected(error):
+    """只在服务明确拒绝请求中的输出长度时重新查目录。"""
+    if not isinstance(error, dict):
+        return False
+    if error.get("code") in {"max_tokens_exceeded", "max_output_tokens_exceeded"}:
+        return True
+    detail = f"{error.get('param', '')} {error.get('message', '')}"
+    return bool(re.search(r"\bmax_(?:completion_|output_)?tokens\b", detail, re.I)
+                and re.search(r"<=|less than|at most|too (?:large|high)|exceed|maximum|上限|超过|不大于", detail, re.I))
+
+
 def _image_failure(error, status=None):
     if not isinstance(error, dict):
         return None
@@ -216,6 +227,8 @@ def _http_failure(error, *, native_video=False, api_key=""):
             if error.code in {400,413,415,422}:
                 detail=json.loads(raw).get('error')
                 details=_context_limit_error(detail)
+                if not details and _output_limit_rejected(detail):
+                    kind = "output_limit"
                 if not details and native_video:
                     from .gemini_video import video_failure
                     media_error = video_failure(detail, error.code)
@@ -237,7 +250,42 @@ def _http_failure(error, *, native_video=False, api_key=""):
     return result
 
 
+def _recover_output(provider, body, should_stop):
+    """只重发未被受理的模型请求。保留上次发包的消息和工具回执，不重走执行循环。"""
+    from copy import copy
+    from .context_inspection import active_request
+    from .context_manager import bind_capacity, capacity_for
+    from .limits import probe_limits
+
+    key = "max_completion_tokens" if "max_completion_tokens" in body else "max_tokens"
+    sent = body.get(key)
+    if not sent:
+        return None
+    should_stop()
+    caps = provider.model_capabilities
+    window, output = probe_limits(provider.base_url, provider.api_key, provider.model, timeout=3,
+                                  allow_input_hint=not caps.get("maxInputTokens"), rejected_output=sent)
+    if not output or output >= sent:
+        return None
+    provider.model_output_limit = output
+    provider.max_tokens = min(provider.max_tokens, output)
+    revised = copy(body)
+    revised[key] = output
+    owner = active_request.get()
+    if owner:
+        session, role = owner
+        if window:
+            bind_capacity(session, provider, window)
+        if getattr(body, "input_budget", None):
+            from .input_budget import report_after_rejection
+            revised.input_budget = report_after_rejection(session, provider, revised, capacity_for(session, provider))
+        session.emit("context_output_adjustment", role=role, limit=window, maxOutput=output)
+    return revised
+
+
 def _recover_context(provider,body,error,attempt,should_stop):
+    if error.kind == "output_limit" and not attempt:
+        return _recover_output(provider, body, should_stop)
     details=getattr(error,'context_limit',None)
     if not details:return None
     from .context_inspection import active_request
@@ -250,6 +298,9 @@ def _recover_context(provider,body,error,attempt,should_stop):
                       else model_window(owner[0], provider))
     if window and (current_window is None or window < current_window):
         bind_capacity(owner[0],provider,window)
+        if current_window:
+            from .limits import remember_smaller_window
+            remember_smaller_window(provider, current_window, window)
     effective=capacity_for(owner[0],provider)
     if getattr(body, 'budget_optional_retry', False):
         from .input_budget import reject_optional_retry
@@ -562,6 +613,8 @@ class StreamAcc:
                 failure=ProviderError('上游明确返回上下文超限',kind='context_limit',can_fallback=False)
                 failure.context_limit=details
                 raise failure
+            if _output_limit_rejected(error):
+                raise ProviderError("上游拒绝了输出长度", kind="output_limit", can_fallback=False)
             if failure:=_image_failure(error):
                 raise failure
             tag = str(error.get('type', '')) + ' ' + str(error.get('code', ''))

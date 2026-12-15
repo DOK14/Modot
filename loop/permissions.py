@@ -380,9 +380,15 @@ def current():
 
 def launch_intent(directory, text):
     """Bind the original input to this launch before any prompt assembly."""
+    from .tools import current_call
+
     nonce = uuid.uuid4().hex
     atomic_json(Path(directory) / "launch-intent.json", dict(nonce=nonce, text=text))
-    return {"HARNESS_LAUNCH_INTENT": nonce}
+    env = {"HARNESS_LAUNCH_INTENT": nonce}
+    action = current_call() or {}
+    if action.get("tool") == "fork_conversation":
+        env["HARNESS_FORK_PARENT_RUN"] = action["runId"]
+    return env
 
 
 def runner_intent(directory, fallback, *, managed):
@@ -405,7 +411,14 @@ def bind_intent(run_id, session_id, user_text, *, verified=True, delegation_id=N
         row = json.loads(db.execute("SELECT data FROM runs WHERE id=?", (run_id,)).fetchone()[0])
         if "intentVersion" in row:
             return
-        parent = W.registry()["threads"].get(session_id, {}).get("subtaskOf")
+        thread = W.registry()["threads"].get(session_id, {})
+        parent = thread.get("subtaskOf")
+        # 只有模型派发的首轮借用来源运行的真实用户要求。之后用户直接在分支里发言照常记录。
+        fork_run = os.environ.pop("HARNESS_FORK_PARENT_RUN", None)
+        if fork_run and thread.get("forkOf"):
+            parent = {"runId": fork_run}
+            delegated_task = user_text
+            row["forkParentRun"] = fork_run
         if parent:
             found = db.execute("SELECT data FROM runs WHERE id=?", (parent["runId"],)).fetchone()
             row["delegatedTask"] = delegated_task
@@ -512,7 +525,15 @@ def listing(summary=False, session=None):
         rows = [json.loads(x[0]) for x in records]
         installed = cache(installed_plugins)
         for row in rows:
-            if expire(row, installed):
+            try:
+                changed = expire(row, installed)
+            except W.Problem as exc:
+                if session or not summary or exc.code != "security_unavailable":
+                    raise
+                # 仅在全局列表中标出无法核对的会话。保留原审批，恢复后照常检查期限和权限。
+                row["state"] = "unavailable"
+                continue
+            if changed:
                 _put(db, row)
     if summary:
         for row in rows:
@@ -1133,13 +1154,25 @@ def watch_host(alive, stop, revision=None):
     threading.Thread(target=watch, daemon=True).start()
 
 
-def route(method, parts, body):
+def read_view(query, session=None):
+    """查看档位不需要打开审批库。原有完整查询仍返回档位和审批记录。"""
+    view = query.get("view")
+    result = {}
+    if view != ["requests"]:
+        result = profile(session) if session else default_profile()
+        if not session:
+            result["modes"] = [dict(id=k, name=v) for k, v in MODES.items()]
+    if view != ["profile"]:
+        try:
+            result["requests"] = listing(summary=True, session=session)
+        except sqlite3.OperationalError as exc:
+            raise W.Problem("approval_unavailable", "批准记录暂不可读取", 503) from exc
+    return 200, result
+
+
+def route(method, parts, body, query=None):
     if not parts and method == "GET":
-        return 200, dict(
-            default_profile(),
-            modes=[dict(id=k, name=v) for k, v in MODES.items()],
-            requests=listing(summary=True),
-        )
+        return read_view(query or {})
     if len(parts) == 1 and method == "GET":
         from .evidence_redaction import redact
         with database() as db:

@@ -47,11 +47,12 @@ def _source(ident, ref, sv):
         process_id = evidence_targets.check_process(ident, op, launcher)
     if cited["tool"] == "read_check_output":
         args = cited.get("input") or {}
-        # Preparation can be polled by operation ID before a process exists.
-        by_operation = args.get("operation_id") == op["id"]
-        by_process = bool(process_id) and args.get("process_id") == process_id
-        if (not (by_operation or by_process) or ("process_id" in args and not by_process)
-                or ("operation_id" in args and not by_operation)
+        from .check_sessions import output_ids
+        # 回看沿用原查询的编号解析，仍核对实际进程、版本和资源。
+        requested_op, requested_pid = output_ids(ident, args)
+        by_operation = requested_op == op["id"] and requested_pid is None
+        by_process = bool(process_id) and requested_pid == process_id and requested_op is None
+        if (not (by_operation or by_process)
                 or (process and (process.get("id") != process_id or process.get("revision") != op["beforeRevision"]))
                 or action_review.input_resource(cited) != op["resourceId"]):
             raise W.Problem("wrong_source", "这段输出与原检查的进程或版本不符", 409)

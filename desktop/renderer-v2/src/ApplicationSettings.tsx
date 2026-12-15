@@ -26,6 +26,7 @@ type SharedSettings = {
   closeSettings:(restore?:boolean)=>boolean;
   settingsVisible:boolean;
   workflowSettings:HTMLDivElement;
+  workflowVisible:boolean;
   catalogRequest:number;
   settingsPage: ReactNode;
   newExecution:ExecutionConfig;
@@ -51,6 +52,7 @@ export function ApplicationSettings({ children,conversationId,onConversationDele
   useEffect(()=>saveJSON('new-conversation-execution-v2',newExecution),[newExecution]);
   const [initialTab,setInitialTab]=useState('models');
   const [settingsVisit,setSettingsVisit]=useState(0);
+  const [workflowVisible,setWorkflowVisible]=useState(false);
   const [workflowSettings]=useState(()=>document.createElement("div"));
   const [preferences, setPreferences] = useState<Preferences>(() => {
     const defaults=oldLook();
@@ -115,14 +117,14 @@ export function ApplicationSettings({ children,conversationId,onConversationDele
     setInitialTab(tab);setSettingsVisit(n=>n+1);setError("");setOpen(true);
   }
   const settingsPage = open && <div className={"settings-page legacy-conversation theme-" + theme} data-theme={theme} style={{ fontSize: preferences.fontSize }}>
-      <Settings key={settingsVisit} initialTab={initialTab} conversationId={conversationId} workflowSettings={workflowSettings} defaults={newExecution} onDefaults={setNewExecution} display={display} onDisplay={setDisplay} preferences={preferences} zoom={zoom} onChange={setPreferences} onClose={()=>close()} canLeave={canLeave}
+      <Settings key={settingsVisit} initialTab={initialTab} conversationId={conversationId} workflowSettings={workflowSettings} onWorkflowVisible={setWorkflowVisible} defaults={newExecution} onDefaults={setNewExecution} display={display} onDisplay={setDisplay} preferences={preferences} zoom={zoom} onChange={setPreferences} onClose={()=>close()} canLeave={canLeave}
         onConversationDeleted={onConversationDeleted}
         onOpenPlugins={()=>{if(close(false))setCatalogRequest(n=>n+1);}}
         onError={e => setError(e instanceof Error ? e.message : String(e))}
         onPolicy={setDefaultPolicy} />
       {error && <div className="shared-settings-error" role="alert">{error}<button onClick={() => setError("")}>关闭提示</button></div>}
     </div>;
-  return <Context.Provider value={{ display,reducedMotion,setDisplay,preferences,updatePreferences: patch => setPreferences(old => ({ ...old, ...patch })),zoom,theme,newExecution,setNewExecution, openSettings: () => openAt('models'),openConversationSettings:()=>openAt('conversation'),openSettingsAt:openAt,closeSettings:close,settingsVisible:open,workflowSettings,settingsPage,catalogRequest, defaultPolicy, setDefaultPolicy }}>
+  return <Context.Provider value={{ display,reducedMotion,setDisplay,preferences,updatePreferences: patch => setPreferences(old => ({ ...old, ...patch })),zoom,theme,newExecution,setNewExecution, openSettings: () => openAt('models'),openConversationSettings:()=>openAt('conversation'),openSettingsAt:openAt,closeSettings:close,settingsVisible:open,workflowSettings,workflowVisible,settingsPage,catalogRequest, defaultPolicy, setDefaultPolicy }}>
     {children}
   </Context.Provider>;
 }

@@ -32,6 +32,39 @@ _UNPUBLISHED = (
 )
 
 
+def _matches_resource(op, requested):
+    """同一次自动建树检查可以沿用启动参数或实际检出编号，不能借用后来切换的树。"""
+    from . import projects
+
+    if requested == op['resourceId']:
+        return True
+    if not requested or not op.get('backgroundCheck'):
+        return False
+    checkout = op.get('commandSnapshot')
+    if checkout:
+        return requested == (op.get('backgroundArgs') or {}).get('resource_id') == checkout['origin']
+    # 建树已写入本轮资料，但检查线程还在登记工作区。只有本次未绑定的准备记录
+    # 能查本轮自动分配，不能把手动切换的当前工作树当作别名。
+    if op.get('preparationOnly') and op['state'] == 'running':
+        with _lock:
+            job = _jobs.get(_key(op['id']))
+        if job and job.context['sessionId'] == op['source']['sessionId']:
+            thread = projects.conversation(job.context['sessionId'])
+            return projects.active_code_id(thread, op['resourceId']) == requested
+    return False
+
+
+def output_ids(session, args):
+    """准备期只有检查编号。若它被填进进程栏，仍按本会话的原检查读取，不用于停止。"""
+    oid, pid = args.get('operation_id'), args.get('process_id')
+    if oid is None and isinstance(pid, str) and len(pid) == 32 and not W.record_path(pid).exists():
+        with C.database() as db:
+            original = C._read_operation(db, session, pid)
+        if original and original.get('backgroundCheck'):
+            return pid, None
+    return oid, pid
+
+
 def task_owns_check(operation, context, args):
     from . import project_task_view
     if operation not in TASK_CHECKS:
@@ -40,14 +73,15 @@ def task_owns_check(operation, context, args):
     if operation in {'check-start', 'check-join'}:
         return isinstance(resource, str) and project_task_view.lookup(context['sessionId'], resource) is not None
     # The durable reservation keeps retries on the same owner after its job completes.
-    oid, pid = args.get('operation_id'), args.get('process_id')
     try:
+        oid, pid = (output_ids(context['sessionId'], args) if operation == 'check-output'
+                    else (args.get('operation_id'), args.get('process_id')))
         if oid is None and isinstance(pid, str) and len(pid) == 32:
             oid = W.process_record(pid).get('operationId')
         if not isinstance(oid, str) or len(oid) != 32:
             return False
         op = C.operation(context['sessionId'], oid)
-        return (op.get('backgroundCheck') and op.get('resourceId') == resource
+        return (op.get('backgroundCheck') and _matches_resource(op, resource)
                 and op.get('ownerPid') == os.getpid() and op.get('ownerIdentity') == W.RT.identity(os.getpid()))
     except W.Problem:
         return False
@@ -125,8 +159,9 @@ def result(op):
 def _preparing(oid, *, stopping=False):
     return dict(ok=True, code='stopping' if stopping else 'preparing', background=True, operationId=oid,
                 execution=dict(state='stopping' if stopping else 'starting', exitCode=None),
+                readOutput=dict(tool='read_check_output', operation_id=oid, wait_ms=30000),
                 summary=('已请求停止；请按operation_id查询终态。' if stopping else
-                         '检查正在准备；请按operation_id查询，不要重新启动。'))
+                         '正在准备，尚无进程编号。用 read_check_output 的 operation_id 查询原检查。'))
 
 
 def _dialogue_source(ws, include):
@@ -315,6 +350,15 @@ class Job:
         with self.lock:
             self.op = deepcopy(op)
 
+    def bind_checkout(self, thread, resource):
+        # 首次分树时，模型可能在检查还没准备完就已看到新编号。先同步准备记录，
+        # 保留原始 backgroundArgs 供重试和查询核对，最终记录仍由 recorded 接手。
+        if resource['id'] != self.reservation['resourceId']:
+            binding = dict(id=self.operation_id, resourceId=resource['id'],
+                           commandSnapshot=C.checkout_snapshot(thread, resource))
+            C.prepare_check(thread['id'], binding)
+            self.reservation = dict(self.reservation, **binding)
+
     def mark_yielded(self):
         with C.database() as db:
             db.execute("UPDATE operations SET data=json_set(data,'$.backgroundYielded',json('true')) WHERE thread=? AND id=?",
@@ -350,7 +394,7 @@ class Job:
                 verification=dict(status='running', revision=self.op['beforeRevision']),
                 environment=self.op['target'].get('environment'), purpose=self.op['target'].get('purpose', 'acceptance'),
                 summary=self.op['target'].get('checkLabel') or '后台检查',
-                note='检查仍在运行；需要结果时按process_id查询，不代表检查通过。')
+                note='检查仍在运行，可继续用原 operation_id 查询。')
 
     def run(self):
         from . import control, permissions
@@ -372,8 +416,12 @@ class Job:
                     if permissions.profile(ident)['revision'] != permission_revision:
                         self.cancel.set()
                     else:
-                        # 授权轮询只读，工作区登记由检查准备路径负责。
-                        C.context_resource(self.root, self.args['resource_id'], 'execute', register_workspace=False)
+                        # 启动前只能检查当前工作树。启动后按实际检出的编号和授权核对，
+                        # 切去另一棵树不改变原进程的输入，也不允许新操作沿用该权限。
+                        op = self.op if self.process is not None else None
+                        rid = op['resourceId'] if op else self.args['resource_id']
+                        C.context_resource(self.root, rid, 'execute', register_workspace=False,
+                                           bound_checkout=op.get('commandSnapshot') if op else None)
                 except W.Problem:
                     if self.op is None:
                         # Preflight can still return the resource error before an operation exists.
@@ -474,7 +522,6 @@ def settle_review(root, context, args, directory, validate_live=lambda: None):
 
     def status(reference):
         oid, resource_id = reference['operationId'], reference['resourceId']
-        _, _, workspace, _ = C.context_resource(root, resource_id, 'execute')
         with _lock:
             job = _jobs.get(_key(oid))
         try:
@@ -483,9 +530,12 @@ def settle_review(root, context, args, directory, validate_live=lambda: None):
             if error.code != 'not_found':
                 raise
             return dict(reference, status='unknown')
+        if not op.get('backgroundCheck') or not _matches_resource(op, resource_id):
+            raise W.Problem('wrong_source', '检查不属于本次复核的资源和轮次', 403)
+        _, _, workspace, _ = C.context_resource(root, op['resourceId'], 'execute',
+                                                 bound_checkout=op.get('commandSnapshot'))
         source = op['source']
-        if (not op.get('backgroundCheck') or op['resourceId'] != resource_id
-                or op.get('workspaceId') not in (None, workspace['id'])
+        if (op.get('workspaceId') not in (None, workspace['id'])
                 or source.get('runId') != reference.get('runId', review.review_id)
                 or any(source.get(key) != context.get(key) for key in
                        ('sessionId', 'logicalTaskId', 'demandRevision', 'role'))):
@@ -793,11 +843,11 @@ def query(root, context, args, *, stop=False, validate_live=lambda: None):
     wait_ms = _milliseconds(args.pop('wait_ms', None), 'wait_ms')
     can_defer = wait_ms and not (args.keys() & {'query', 'after', 'stream'})
     deadline = _wait_deadline(context, wait_ms)
-    rid, pid = args.pop('resource_id', None), args.get('process_id')
-    # 读输出需要当前读取授权；停止路径仍严格绑定原会话/资源/进程，允许撤权后请求收尾。
-    if not stop:
-        thread, _, ws, _ = C.context_resource(root, rid)
-    oid = args.pop('operation_id', None)
+    rid = args.pop('resource_id', None)
+    oid, pid = ((args.get('operation_id'), args.get('process_id')) if stop
+                else output_ids(context['sessionId'], args))
+    args.pop('operation_id', None)
+    args.pop('process_id', None)
     if (pid is None) == (oid is None):
         raise W.Problem('invalid_arguments', 'process_id与operation_id需且只能提供一个', 400)
     reason = None
@@ -813,9 +863,12 @@ def query(root, context, args, *, stop=False, validate_live=lambda: None):
             if error.code != 'not_found':raise
             return dict(ok=False,code='unknown',operationId=oid,execution=dict(state='unknown',exitCode=None),
                 error='未找到原检查的确认记录，未重新执行。')
-        if recorded['resourceId']!=rid or not recorded.get('backgroundCheck'):
+        if not recorded.get('backgroundCheck') or not _matches_resource(recorded, rid):
             raise W.Problem('wrong_source', '操作不属于当前资源的后台检查', 403)
         pid = recorded.get('processId')
+        if not pid and not stop:
+            _, _, ws, _ = C.context_resource(root, recorded['resourceId'],
+                                              bound_checkout=recorded.get('commandSnapshot'))
         if not pid and wait_ms and owned and recorded['state'] == 'running':
             if can_defer and waits_in_loop(recorded, context):
                 reason = 'required_background'
@@ -825,7 +878,8 @@ def query(root, context, args, *, stop=False, validate_live=lambda: None):
         if not pid:
             if not stop:
                 if wait_ms:
-                    _, _, ws, _ = C.context_resource(root, rid)
+                    _, _, ws, _ = C.context_resource(root, recorded['resourceId'],
+                                                      bound_checkout=recorded.get('commandSnapshot'))
                 if recorded.get('workspaceId') not in (None, ws['id']):
                     raise W.Problem('wrong_source', '检查工作区已变化', 403)
             validate_live()
@@ -846,17 +900,22 @@ def query(root, context, args, *, stop=False, validate_live=lambda: None):
                              execution=dict(state='unknown', exitCode=None),
                              summary='检查尚无已确认进程，不要重新启动。')
             return dict(value, waitReason=reason) if reason else value
-        args['process_id'] = pid
+    args['process_id'] = pid
     process = W.process_record(pid)
     if (process.get('conversationId') != context['sessionId']
             or oid is not None and process.get('operationId') != oid):
         raise W.Problem('wrong_source', '检查不属于当前会话和所选资源', 403)
     oid = process.get('operationId')
     op = C.operation(context['sessionId'], oid)
-    if op['resourceId'] != rid or op['workspaceId'] != process.get('workspaceId'):
+    if not _matches_resource(op, rid) or op['workspaceId'] != process.get('workspaceId'):
         raise W.Problem('wrong_source', '检查不属于所选资源', 403)
-    if not stop and process.get('workspaceId') != ws['id']:
-        raise W.Problem('wrong_source', '检查工作区已变化', 403)
+    # 先确认原会话、资源与进程的归属，再按启动时的检出复核当前读权限。
+    # 停止只请求原进程收尾，不读取输出，撤权后仍允许停止。
+    if not stop:
+        checkout = op.get('commandSnapshot') if op.get('backgroundCheck') else None
+        thread, _, ws, _ = C.context_resource(root, op['resourceId'], bound_checkout=checkout)
+        if process.get('workspaceId') != ws['id']:
+            raise W.Problem('wrong_source', '检查工作区已变化', 403)
     if not op.get('backgroundCheck'):
         if stop:
             raise W.Problem('not_background_check', '此记录不属于后台检查', 409)
@@ -881,7 +940,7 @@ def query(root, context, args, *, stop=False, validate_live=lambda: None):
         elif op['state'] != 'running':
             reason = 'check_ready'
     # A long wait cannot retain read access revoked while it was waiting.
-    _, _, current_ws, _ = C.context_resource(root, rid)
+    _, _, current_ws, _ = C.context_resource(root, op['resourceId'], bound_checkout=checkout)
     if current_ws['id'] != process.get('workspaceId'):
         raise W.Problem('wrong_source', '检查工作区已变化', 403)
     validate_live()

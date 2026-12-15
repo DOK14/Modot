@@ -45,6 +45,7 @@ from pathlib import Path
 
 from . import paths as P
 from . import leaks as _LKS
+from .windows_paths import io_path
 
 # 别往里走：这些目录里的人不会想被索引，而且量极大
 SKIP_DIRS = {".git", ".hg", ".svn", ".harness", ".scratch", "node_modules", "__pycache__", ".venv", "venv",
@@ -187,6 +188,7 @@ def _skip(p: Path) -> bool:
 
 
 def _plain_files(root: Path):
+    root = io_path(root, tree=True)
     for dirpath, dirnames, filenames in os.walk(str(root)):
         dirnames[:] = [d for d in dirnames if d.lower() not in SKIP_DIRS
                        and not d.startswith(".git") and (Path(dirpath) / d).resolve() == Path(dirpath) / d]
@@ -195,7 +197,7 @@ def _plain_files(root: Path):
 
 
 def _project_files(root: Path, *, overlap_git=False):
-    in_repo = any((p / ".git").exists() for p in (root, *root.parents))
+    in_repo = any(io_path(p / ".git").exists() for p in (root, *root.parents))
     if not in_repo:
         paths = list(_plain_files(root))
         if not any(p.name == ".gitignore" for p in paths):

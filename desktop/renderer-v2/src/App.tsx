@@ -22,7 +22,7 @@ import {PanelBoundary} from "./Panels";
 import desktopPackage from "../../package.json";
 import {ApplicationNavigation} from './ApplicationNavigation';
 import {CommandPalette, type CommandPaletteItem} from './CommandPalette';
-import {Kbd, ToastHost, ToastProvider, useToast} from './ui';
+import {Button, Kbd, ToastHost, ToastProvider, UiDialog, useToast} from './ui';
 import {ModelBrandIcon, detectModelBrand, modelBrandLabel, shortModelLabel} from './ModelBrandIcon';
 import {conversationsKey} from './useNewConversationCreation';
 import {builtinApplications} from './builtinApplications';
@@ -79,6 +79,8 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
   const {preferences,updatePreferences,zoom,theme,openSettingsAt,closeSettings,settingsPage,catalogRequest}=useApplicationSettings();
   useEffect(()=>{window.workbench.chromeTheme(theme).catch(()=>{});},[theme]);
   const [memoryVisited,setMemoryVisited]=useState(false),[extensionsVisited,setExtensionsVisited]=useState(false),[atlasVisited,setAtlasVisited]=useState(false);
+  const [atlasEntry, setAtlasEntry] = useState<{ target?: AtlasOpenTarget }>();
+  const dismissAtlasEntry = useCallback(() => setAtlasEntry(undefined), []);
   const [atlasFocus,setAtlasFocus]=useState<AtlasFocusRequest>();
   const atlasFocusSerial = useRef(0);
   useEffect(() => { setAtlasFocus(undefined); }, [conversationId]);
@@ -224,23 +226,32 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, []);
+  // 首次进入才挂载图谱。确认前保留原页面和工作间传来的检出目录、文件定位。
+  function switchSurface(value: string, target?: AtlasOpenTarget) {
+    if (value === "atlas" && !atlasVisited) {
+      setMenu("");
+      setAtlasEntry({ target });
+      return false;
+    }
+    return activateSurface(value, target);
+  }
   // 离开应用设置须通过未保存编辑的离开检查。已访问应用保留本地状态。
-  function switchSurface(value: string) {
+  function activateSurface(value: string, target?: AtlasOpenTarget) {
     if (!closeSettings(false)) return false;
     setMenu("");
     if (value !== "workbench") setWorkroomFile(undefined);
     if (value === "workbench") setToolsVisited(true);
-    if (value === "atlas") setAtlasVisited(true);
+    if (value === "atlas") {
+      setAtlasVisited(true);
+      if (target) setAtlasFocus({ ...target, serial: ++atlasFocusSerial.current });
+    }
     if(value==='memory')setMemoryVisited(true);
     if(value==='extensions')setExtensionsVisited(true);
     setSurface(value);
     return true;
   }
   function openAtlasApp(target?: AtlasOpenTarget) {
-    if (settingsPage || !switchSurface("atlas")) return;
-    if (target) {
-      setAtlasFocus({ ...target, serial: ++atlasFocusSerial.current });
-    }
+    if (!settingsPage) switchSurface("atlas", target);
   }
   function openSharedAtlasProject(target: AtlasSharedOpened) {
     if (!switchSurface("workbench")) return;
@@ -736,6 +747,16 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
       </div>}
       {settingsPage}
       <CommandPalette open={paletteOpen} items={paletteItems} onClose={() => setPaletteOpen(false)} />
+      <UiDialog open={!!atlasEntry} title={t("打开 Atlas 图谱？")} onClose={dismissAtlasEntry}
+        footer={<>
+          <Button data-atlas-entry-cancel onClick={dismissAtlasEntry}>{t("取消")}</Button>
+          <Button data-atlas-entry-confirm variant="primary" onClick={() => {
+            dismissAtlasEntry();
+            activateSurface("atlas", atlasEntry?.target);
+          }}>{t("打开图谱")}</Button>
+        </>}>
+        <p>{t("加载大型项目的图谱会占用较多内存，可能导致电脑卡顿。")}</p>
+      </UiDialog>
       <ToastHost />
       {help&&<div className="modal-backdrop" onClick={()=>setHelp("")}><Dialog className={"application-help"+(help==="about"?" application-about":"")} label={t(helpPages[help])} onClose={()=>setHelp("")}>
         <header><h2>{t(helpPages[help])}</h2><button type="button" className="application-help-close" onClick={()=>setHelp("")}>{t("关闭")}</button></header>

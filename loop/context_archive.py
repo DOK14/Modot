@@ -1,6 +1,7 @@
 """Read an agent's own retained public message, without executing its contents."""
 # 主要引用方包括 `tools.py`。
 import json
+from dataclasses import dataclass
 from pathlib import Path
 import re
 from . import workbench as W, projects
@@ -40,18 +41,103 @@ def own_public_role(row, role):
     return row.get("role") in {None, role} or (row.get("act") == "user" and row.get("role") == "user")
 
 
-def _reply_visible(row, directory, allowed, scopes):
-    """A public reply can quote any source that was available during that run."""
+@dataclass(frozen=True)
+class ReplySource:
+    """只缓存答复当时的来源，不缓存权限判断或请求正文。"""
+    run: str
+    role: str
+    bindings: dict
+    listed: set
+    actions: tuple | None
+
+
+def _reply_source(snapshot, previous):
+    # 目录和普通文本只在清单中列名，正文通过工具取得。图片可能直接随消息发送。
+    listed = {r['id'] for r in snapshot['resourceScope']['resources']
+              if r.get('status') == 'available_not_loaded' and
+              (r.get('kind') == 'documents' or
+               (r.get('kind') == 'attachment' and r.get('mime') in ('text/plain', 'text/markdown')))}
+    results = snapshot.get('results')
+    actions = None
+    if (snapshot.get('purpose') == 'dialogue' and snapshot.get('omittedResults') == 0
+            and isinstance(results, list) and not snapshot.get('checkpointId')
+            and all(r.get('actionRunId') == snapshot['runId'] and r.get('actionId') for r in results)):
+        actions = tuple(r['actionId'] for r in results)
+    return ReplySource(snapshot['runId'], snapshot['role'], previous, listed, actions)
+
+
+def reply_source(row, directory, scopes):
+    """同一轮可以多次切树。查历史和下一轮入包都按公开消息之前最近的请求定位。"""
     run = row.get('run_id')
+    if not isinstance(run, str) or not run:
+        return None
+    role = row.get('role') or 'executor'
+    key = ('replies', run, role)
+    if key not in scopes:
+        scopes[key] = sorted(((snap.get('at', 0), _reply_source(snap, previous))
+                              for snap, previous in projects.request_snapshots(directory, run, role)),
+                             key=lambda item: item[0], reverse=True)
+    return next((source for at, source in scopes[key] if not row.get('at') or at <= row['at']), None)
+
+
+def _first_resource_uses(directory):
+    """答复能引用先前轮次的结果。按原日志偏移核对第一次使用，不依赖本轮工具数。"""
+    from . import evidence
+    with evidence.projection(directory) as (db, state):
+        if state.get('catchingUp') or state.get('malformedCount'):
+            return None
+        first = {}
+        rows = db.execute("""
+            SELECT json_extract(a.data, '$.sourceRefs[0].offset'),
+                   json_extract(a.data, '$.input.resource_id'),
+                   json_extract(a.data, '$.impact.resourceId'), r.value
+              FROM actions a LEFT JOIN json_each(a.data, '$.input.resource_ids') r
+             ORDER BY a.position
+        """)
+        for offset, *ids in rows:
+            for rid in ids:
+                if rid:
+                    first.setdefault(rid, offset or 0)
+        return first
+
+
+def _reply_visible(row, directory, allowed, scopes, root):
     if row.get('act') != 'say':
         return True
-    if not isinstance(run, str) or not run:
+    source = reply_source(row, directory, scopes)
+    return source is not None and source_visible(source, row['sourceOffset'], directory, allowed, scopes, root)
+
+
+def source_visible(reply, offset, directory, allowed, scopes, root):
+    """用本次查阅或入包的授权重核来源。停放的检出只供核对旧记录。"""
+    current = projects.read_bindings(allowed.values())
+    if projects.covers_reads(current, reply.bindings):
+        return True
+    missing = reply.bindings.keys() - current.keys()
+    if reply.actions is None or not missing.issubset(reply.listed) or not projects.covers_reads(current, {
+            rid: binding for rid, binding in reply.bindings.items() if rid not in missing}):
         return False
-    key = run, row.get('role') or 'executor'
-    if key not in scopes:
-        scopes[key] = projects.retained_run_reads(directory, *key)
-    previous = scopes[key]
-    return previous is not None and projects.covers_reads(projects.read_bindings(allowed.values()), previous)
+    if 'firstUse' not in scopes:
+        scopes['firstUse'] = _first_resource_uses(directory)
+    first = scopes['firstUse']
+    if first is None or any(rid in first and first[rid] <= offset for rid in missing):
+        return False
+    from . import evidence
+    from .code_service import RuntimeView
+    run, role = reply.run, reply.role
+    for aid in reply.actions:
+        source = ('reply-source', run, role, aid)
+        if source not in scopes:
+            try:
+                record = evidence.detail(directory.name, aid, RuntimeView(), verify_owner=True)
+                if record.get('runId') != run or record.get('role') != role:
+                    return False
+                evidence.check_history_scope(directory.name, root, record, allowed, scopes=scopes,
+                                             archive_dir=directory)
+            except W.Problem:
+                return False
+            scopes[source] = True
+    return True
 
 
 def dialogue_source(row):
@@ -65,7 +151,7 @@ def read_dialogue(root, before=None, contains="", *, position=None, offset=0, me
     from . import event_index
 
     owner, thread, directory = _owned_history(root)
-    allowed = projects.history_read_resources(thread['id'])
+    allowed = projects.receipt_resources(thread['id'])
     scopes = {}
     if position is not None:
         if (type(position) is not int or position < 0 or type(offset) is not int or offset < 0
@@ -75,7 +161,7 @@ def read_dialogue(root, before=None, contains="", *, position=None, offset=0, me
         row = rows[0] if rows and rows[0]['sourceOffset'] == position else {}
         if not public_turn(row, 1) or not own_public_role(row, owner.get('role') or 'executor'):
             raise W.Problem('history_missing', '此位置没有可以读取的公开消息', 410)
-        if not _reply_visible(row, directory, allowed, scopes):
+        if not _reply_visible(row, directory, allowed, scopes, root):
             raise W.Problem('resource_denied', '该历史答复的资料已不在当前读取范围', 403)
         text, truncated = dialogue_source(row)
         version = fingerprint([thread['id'], position, row['seq'], text])
@@ -98,7 +184,7 @@ def read_dialogue(root, before=None, contains="", *, position=None, offset=0, me
         next_before = row["sourceOffset"] or None
         turn = public_turn(row, 500)
         if (turn and own_public_role(row, owner.get('role') or 'executor')
-                and _reply_visible(row, directory, allowed, scopes)):
+                and _reply_visible(row, directory, allowed, scopes, root)):
             safe, _ = dialogue_source(row)
             if not needle or needle in safe.casefold():
                 turns.append(dict(turn, text=safe[:500], seq=row.get("seq"), position=row['sourceOffset']))
@@ -128,12 +214,19 @@ def _archive_record(directory, checkpoint_id, role):
 
 
 def _checked_message(root, directory, thread, role, checkpoint_id, message_index, allowed, visited, *, record=None):
-    from .subtasks import validate_child, audit_child
     if not isinstance(checkpoint_id,str):
         raise W.Problem('invalid_version','上下文检查点编号无效')
     if checkpoint_id in visited or len(visited)>=32:
         raise W.Problem('history_changed','历史来源关联无法核实',409)
     row=record if record is not None else _archive_record(directory,checkpoint_id,role)
+    captured_ids = _checkpoint_scope(row, thread, role, allowed)
+    return _message_from_record(root, directory, thread, role, checkpoint_id, message_index,
+                                allowed, visited, row, captured_ids)
+
+
+def _checkpoint_scope(row, thread, role, allowed):
+    """整份检查点共用的授权。搜索多条候选消息时只需核对一次。"""
+    from .subtasks import validate_child, audit_child
     captured = row.get('resourceScope', {}).get('resources')
     if captured is None and role is not None:
         captured = []
@@ -149,6 +242,11 @@ def _checked_message(root, directory, thread, role, checkpoint_id, message_index
             live = allowed.get(rid)
         if not live or live.get('permission') != 'read' or live.get('path') != ref.get('path'):
             raise W.Problem('resource_denied', '检查点包含已不在当前读取范围内的资料', 403)
+    return {ref['id'] for ref in captured}
+
+
+def _message_from_record(root, directory, thread, role, checkpoint_id, message_index,
+                         allowed, visited, row, captured_ids):
     messages=row['original'].get('messages',[])
     if type(message_index) is not int or not 0<=message_index<len(messages):
         raise W.Problem('invalid_cursor','历史消息或偏移无效')
@@ -156,12 +254,11 @@ def _checked_message(root, directory, thread, role, checkpoint_id, message_index
     calls=message.get('tool_calls') or []
     if message.get('role')=='tool':
         # A copied receipt keeps the scope of the invocation that produced it.
-        source=next((call for m in reversed(messages[:message_index]) for call in (m.get('tool_calls') or [])
+        source=next((call for i in range(message_index-1, -1, -1) for call in (messages[i].get('tool_calls') or [])
                      if call.get('id')==message.get('tool_call_id')),None)
         if source is None:
             raise W.Problem('history_changed','历史回执无法关联原调用',409)
         calls=[source]
-    captured_ids={ref['id'] for ref in captured}
     for call in calls:
         fn=call.get('function') or {}
         try:
@@ -191,20 +288,27 @@ def _checked_message(root, directory, thread, role, checkpoint_id, message_index
             if not isinstance(refs, list) or not refs:
                 raise W.Problem('scope_unknown', '无法核实历史回执的来源', 403)
             view = args.get('view', 'raw')
+            source_id = args.get('conversation_id', thread['id'])
             for item in refs:
                 aid, rid, version = evidence_ranges.reference(item, args.get('run_id'))
                 if role is not None:
-                    evidence.tool_read(root, aid, rid, evidence_revision=version,
+                    evidence.tool_read(root, aid, rid, evidence_revision=version, conversation_id=source_id,
                                        view='raw' if view in evidence_ranges.VIEWS else view)
                     continue
                 from .code_service import RuntimeView
-                source = evidence.detail(thread['id'], aid, RuntimeView())
-                if source.get('runId') != rid:
+                if source_id != thread['id']:
+                    from .shared_conversations import receipt_source
+                    receipt_source(thread['id'], source_id)
+                source = evidence.detail(source_id, aid, RuntimeView())
+                if rid is not None and source.get('runId') != rid:
                     raise W.Problem('wrong_run', '历史证据不属于指定轮次', 409)
-                evidence.check_output_access(thread['id'], source)
+                if source_id != thread['id'] or source.get('tool') in evidence.SESSION_RECEIPTS:
+                    reader = thread['id'] if source_id != thread['id'] else None
+                    evidence.check_history_scope(source_id, root, source, reader_id=reader)
+                evidence.check_output_access(source_id, source)
                 if view == 'formatted':
                     from .tool_spill import read_page
-                    read_page(directory, source, 0, ident=thread['id'], role=row.get('role'))
+                    read_page(evidence.directory(source_id, RuntimeView()), source, 0, ident=source_id, role=row.get('role'))
     return row,message
 
 

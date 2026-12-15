@@ -164,12 +164,14 @@ def launch(root, resource_id=None, argv=None, timeout=None, outside_reason=None,
 
 
 class Command:
-    def __init__(self, root, source, resource_id, view, args, directory, operation_id, await_result, *, checkout=None):
+    def __init__(self, root, source, resource_id, view, args, directory, operation_id, await_result, *,
+                 checkout=None, command_snapshot=None):
         self.root, self.source, self.resource_id = root, source, resource_id
         self.view, self.args, self.directory, self.id = view, args, directory, operation_id
         self.key = (str(W.home()), operation_id)
         self.session = source['sessionId']
         self.checkout = Path(checkout) if checkout is not None else view.project
+        self.command_snapshot = command_snapshot
         self.await_result = await_result
         self.mode = permissions.profile(self.session)['mode']
         self.cancel, self.done = threading.Event(), threading.Event()
@@ -178,16 +180,25 @@ class Command:
         self.process_id = None
         self.result = None
 
-    def live(self):
+    @property
+    def launched_snapshot(self):
+        return self.command_snapshot if self.process_id else None
+
+    def stop_reason(self):
         if self.cancel.is_set():
-            raise W.Problem('cancelled', '用户已停止命令，已保留草稿', 409)
+            return W.Problem('cancelled', '用户已停止命令，已保留草稿', 409)
         if permissions.RANK[permissions.profile(self.session)['mode']] < permissions.RANK[self.mode]:
-            raise W.Problem('approval_revoked', '会话执行权限已收紧，命令已停止', 403)
+            return W.Problem('approval_revoked', '会话执行权限已收紧，命令已停止', 403)
+
+    def live(self):
+        if reason := self.stop_reason():
+            raise reason
         thread = W.registry()['threads'].get(self.session)
         if not thread or thread.get('archived'):
             raise W.Problem('conversation_closed', '会话已归档或删除，命令已停止', 409)
         if self.resource_id is not None:
-            _, resource, _, _ = C.context_resource(self.root, self.resource_id, 'execute', register_workspace=False)
+            _, resource, _, _ = C.context_resource(self.root, self.resource_id, 'execute', register_workspace=False,
+                                                    bound_checkout=self.launched_snapshot)
             if Path(resource['path']) != self.checkout:
                 raise W.Problem('resource_denied', '所选检出目录已变化，命令已停止', 403)
         if self.view is None and self.process_id is None and permissions.sandbox_draft(self.session):
@@ -296,7 +307,7 @@ def start(root, source, args, directory, validate_live):
     view = project_transaction.View.load(project_task_view.store(), draft) if draft else None
     operation = check_sessions.operation_identity(source)
     command = Command(root, source, resource_id, view, args, directory, operation, await_result,
-                      checkout=workspace['path'])
+                      checkout=workspace['path'], command_snapshot=C.checkout_snapshot(thread, resource))
     with view.lock if view is not None else nullcontext():
         runtime = W.RT.read(directory)
         if runtime.get('run_id') != source['runId']:
@@ -310,6 +321,7 @@ def start(root, source, args, directory, validate_live):
         owner = dict(pid=os.getpid(), identity=W.RT.identity(os.getpid()))
         prior = C.reserve_check(thread['id'], dict(id=operation, operation='shell', source=source, owner=owner,
             resourceId=resource_id, workspaceId=workspace['id'], draftId=draft, started=time.time(),
+            commandSnapshot=command.command_snapshot,
             state='running', backgroundArgs=args, awaitResult=await_result, target=dict(checkLabel='运行终端命令')))
         if prior is not None:
             if (prior.get('operation') != 'shell' or prior.get('backgroundArgs') != args
@@ -391,8 +403,9 @@ def query(root, source, args, directory, validate_live):
     validate_live()
     if operation == 'stop':
         return stop(session, operation_id)
+    snapshot = op.get('commandSnapshot')
     if op['resourceId'] is not None:
-        _, _, workspace, _ = C.context_resource(root, resource_id)
+        _, _, workspace, _ = C.context_resource(root, resource_id, bound_checkout=snapshot)
         if op['workspaceId'] != workspace['id']:
             raise W.Problem('wrong_source', '所选检出目录已变化', 403)
     with _lock:
@@ -406,7 +419,7 @@ def query(root, source, args, directory, validate_live):
         validate_live()
     validate_live()
     if resource_id is not None:
-        C.context_resource(root, resource_id, register_workspace=False)
+        C.context_resource(root, resource_id, register_workspace=False, bound_checkout=snapshot)
     receipt = value(session, C.operation(session, operation_id))
     if defer and (receipt.get('execution') or {}).get('state') in check_sessions.ACTIVE:
         receipt = dict(receipt, waitReason='required_background')

@@ -258,6 +258,12 @@ def _resolve_shell_target(root, resource_id, cwd):
             or any(thread.get(k) for k in ("subtaskOf", "readonlyEvidence", "scheduledRun", "archived"))):
         raise W.Problem("shell_scope", "项目终端限当前用户会话的原生执行者", 403)
 
+    def checkout(selected):
+        from .managed_checkouts import ensure_for_action
+        result = C.context_resource(root, selected, "execute")
+        actual = ensure_for_action(result[0], result[1])
+        return result if actual == result[1]["id"] else C.context_resource(root, actual, "execute")
+
     if cwd:
         target_dir = local_file_access._local_path(cwd)
         if hit := baseline.hit("write", target_dir):
@@ -267,7 +273,7 @@ def _resolve_shell_target(root, resource_id, cwd):
             match = C.matching_code_resource(thread, target_dir)
         if match:
             selected, relative = match
-            return (*C.context_resource(root, selected, "execute"), relative)
+            return (*checkout(selected), relative)
         if permissions.sandbox_draft(session_id):
             raise W.Problem("sandbox_draft_scope",
                             "沙箱草稿需要绑定终端工作目录。请先关联并选择该目录，或关闭沙箱草稿后再运行宿主终端。",
@@ -284,7 +290,7 @@ def _resolve_shell_target(root, resource_id, cwd):
             resource_id = code_roots[0]["id"]
         else:
             raise W.Problem("invalid_arguments", "请提供 cwd（本机绝对工作目录）或 resource_id。")
-    return (*C.context_resource(root, resource_id, "execute"), ".")
+    return (*checkout(resource_id), ".")
 
 
 def run(root, resource_id=None, argv=None, timeout=None, outside_reason=None, *, cwd=None):
@@ -327,7 +333,8 @@ def _run(root, resource_id, argv, timeout, outside_reason, *, background=None, c
             if resource is not None:
                 C.context_resource(root, resource["id"], "execute", register_workspace=False)
         if resource is not None and mode != "read-only":
-            C.context_resource(root, resource["id"], "write", register_workspace=False)
+            C.context_resource(root, resource["id"], "write", register_workspace=False,
+                               bound_checkout=background.launched_snapshot if background else None)
 
     from .policy import Policy
     policy = Policy("trusted", root=Path(ws["path"]))
@@ -380,12 +387,18 @@ def _run(root, resource_id, argv, timeout, outside_reason, *, background=None, c
                 sync = WorkspaceChanges(ws, Path(folder), hidden)
         tested_stage = project_view.revision() if project_view is not None else None
         launch_workspace = ws if isolated else dict(ws, path=str(actual_cwd))
-        process = W.launch(launch_workspace, argv, source=owner, operation_id=owner.get("actionId"), check=live,
-                           force_isolated=isolated, host_grant=grant if project_view is None else None,
-                           expected_revision=source_revision, capture_host_revision=False, project_view=project_view,
-                           working_directory=working_directory if isolated else ".",
-                           readonly_source=mode == "read-only", stage_material=sync.capture_base if sync else None,
-                           retain_output=sync.collect if sync else None)
+        with ExitStack() as starting:
+            if not isolated:
+                directory = resolve_path(ws["path"])
+                starting.enter_context(W.writer_gate(directory, immediate=True))
+                W.guard_workspace_writer(directory, C.RuntimeView(), host_launch=True)
+                live()
+            process = W.launch(launch_workspace, argv, source=owner, operation_id=owner.get("actionId"), check=live,
+                               force_isolated=isolated, host_grant=grant if project_view is None else None,
+                               expected_revision=source_revision, capture_host_revision=False, project_view=project_view,
+                               working_directory=working_directory if isolated else ".",
+                               readonly_source=mode == "read-only", stage_material=sync.capture_base if sync else None,
+                               retain_output=sync.collect if sync else None)
         deadline = time.monotonic() + timeout if timeout is not None else None
         ident = process["id"]
         interruption = None
@@ -410,6 +423,9 @@ def _run(root, resource_id, argv, timeout, outside_reason, *, background=None, c
         result = dict(ok=row["state"] == "completed" and row.get("exitCode") == 0,
                       exitCode=row.get("exitCode"), processId=ident, sandboxMode=mode,
                       isolation=row.get("isolation"), output=page["text"], hasMore=page["hasMore"])
+        # 宿主权限监视器可能在下一次 live() 前先停掉进程，此时也要区分降权和用户停止。
+        if background and interruption is None and row["state"] == "interrupted":
+            interruption = background.stop_reason()
         if interruption:
             result.update(ok=False, code=interruption.code, error=interruption.message, processState=row["state"])
             if interruption.code == "shell_timeout":

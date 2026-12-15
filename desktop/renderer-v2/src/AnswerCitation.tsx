@@ -2,7 +2,7 @@
 // 主要引用方包括 `ConversationTimeline.tsx` 和 `Message.tsx`。
 import {createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode} from "react";
 import {createPortal} from "react-dom";
-import {useQuery} from "@tanstack/react-query";
+import { usePanelQuery } from "./PanelVisibility";
 import {api, APIError, queryString} from "./client";
 import {Badge, Button, InlineAlert, UiIcon, type SemanticTone} from "./ui";
 import {useUiLanguage} from "./UiLanguage";
@@ -37,7 +37,7 @@ function statusTone(status: Status, exitCode?: number): SemanticTone {
 const pending = (status?:Status) => status==="running" || status==="starting" || status==="stopping" || status==="waiting_approval";
 const path = (thread:string,id:string) => "/api/v2/conversations/threads/"+queryString(thread)+"/evidence/"+queryString(id)+"/citation";
 function useHeader(source:Source, id:string, enabled:boolean, open=false) {
-  return useQuery<Header>({
+  return usePanelQuery<Header>({
     queryKey:["answer-citation",source.conversationId,source.accessVersion,id],
     queryFn:()=>api(path(source.conversationId!,id)), enabled:enabled && !!source.accessVersion && !!source.conversationId,
     staleTime:30_000, gcTime:0,
@@ -91,7 +91,7 @@ function CitationDialog({source,id,close}:{source:Source;id:string;close:()=>voi
   const bound=header.error ? undefined : header.data;
   const [positions,setPositions]=useState<(number|"cited")[]>(["cited"]);
   const after=positions.at(-1)!;
-  const page=useQuery<LogPage>({
+  const page=usePanelQuery<LogPage>({
     queryKey:["answer-citation-log",source.conversationId,source.accessVersion,id,bound?.revision,bound?.status,after],
     queryFn:()=>api(path(source.conversationId!,id)+"?revision="+queryString(bound!.revision)+"&after="+after),
     enabled:!!bound && !!source.accessVersion, retry:false,gcTime:0,

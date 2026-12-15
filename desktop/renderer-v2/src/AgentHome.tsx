@@ -47,7 +47,7 @@ import { useConversationDiscussion } from "./useConversationDiscussion";
 import { useConversationScheduling } from "./useConversationScheduling";
 import { requestConversationDelegationDraft } from "./DelegationControl";
 import type {ChromeCommand} from "./App";
-import { ComposerApproval, permissionPath, usePermissionRequests } from "./PermissionReview";
+import { ComposerApproval, permissionPath, usePermissionProfile, usePermissionRequests } from "./PermissionReview";
 import { RepositoryImportHelp, repositoryImportIssue } from "./RepositoryImportHelp";
 import { Message } from "./Panels";
 import { useApplicationSettings } from "./ApplicationSettings";
@@ -72,6 +72,7 @@ import { ProjectWork } from "./ProjectWork";
 import { attachmentNeedsReselection, LocalFileChips, MessageAttachments } from "./ComposerInputs";
 import {ComposerAddMenu} from "./ComposerAddMenu";
 import ImageArtifactTab from "./ImageArtifactTab";
+import { PanelVisible } from "./PanelVisibility";
 import { StageProgress } from "./StageProgress";
 import { RoleHeartbeat } from "./RoleHeartbeat";
 import { ComposerPermissions, type PermissionMode } from "./ComposerPermissions";
@@ -105,7 +106,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   const forkingMessageRef = useRef(false);
   const [dockedProjectPanel, setDockedProjectPanel] = useState<"" | "activity" | "work">("");
   const emptyDraftFeedback = t("输入内容后发送。");
-  const { preferences, theme, openSettings,openSettingsAt,closeSettings,workflowSettings,newExecution,setNewExecution, display:look, settingsVisible } = useApplicationSettings();
+  const { preferences, theme, openSettings,openSettingsAt,closeSettings,workflowSettings,workflowVisible,newExecution,setNewExecution, display:look, settingsVisible } = useApplicationSettings();
   const visible = chatActive && !settingsVisible;
   const narrowSidebar = useNarrowConversationSidebar();
   const sidebarDrawerOpen = visible && sidebarOpen && narrowSidebar;
@@ -235,8 +236,10 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     return true;
   }
   // 从设置进入侧栏时先还原会话视图。
-  function openSideTab(tab: SideTab) {
+  const [handoffOwner, setHandoffOwner] = useState("");
+  function openSideTab(tab: SideTab, handoffPreview = true) {
     if (!selected || !revealConversation()) return;
+    if (tab === "handoff") setHandoffOwner(handoffPreview ? selected : "");
     showTab(tab);
   }
   function openAgent(id?: string, run?: string) {
@@ -269,7 +272,8 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     projectCreation, openProjectCreation, closeProjectCreation, newFolderProject, adoptFolderProject,
     projectRemoval, setProjectRemoval, removingProject, projectRemovalError,
     openProjectRemoval, confirmProjectRemoval, changeProjectVisibility,
-  } = useConversationProjects(selected, selectionRef, destination, getNewChatBlockedReason, showNewChatSetup, closeSidebarDrawer);
+  } = useConversationProjects(selected, selectionRef, destination, getNewChatBlockedReason, showNewChatSetup, closeSidebarDrawer,
+    conversationVisible || (schedulesActive && !settingsVisible));
   // 归一异步异常消息并交给发起操作的会话显示。
   const fail = (e: unknown, owner = selected) =>
     setError(e instanceof Error ? e.message : String(e), owner);
@@ -337,7 +341,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       setForkingMessage(false);
     }
   }
-  const agents = useSubtaskOverview(thread?.subtaskOf ? "" : selected);
+  const agents = useSubtaskOverview(thread?.subtaskOf ? "" : selected, conversationVisible || !!thread?.runtime?.active);
   useEffect(()=>{
     if(!selected||!agents.isSuccess||agents.error||agents.data.tasks.length||!side.tabs.includes("agents"))return;
     updateSide(state=>{
@@ -361,22 +365,35 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   const execution = useQuery<ExecutionView>({
     queryKey: ["execution", selected],
     queryFn: () => api(base + "/threads/" + selected + "/execution"),
-    enabled: !!selected,
+    enabled: !!selected && (conversationVisible || workflowVisible),
     refetchInterval: 3000,
   });
   const currentScope = useQuery<ConversationScope>({
     queryKey: ["scope", selected],
     queryFn: () =>
       api(base + "/threads/" + encodeURIComponent(selected) + "/scope"),
-    enabled: !!selected,
+    enabled: !!selected && (conversationVisible || workflowVisible),
     refetchInterval: 3000,
     refetchIntervalInBackground: !!selected,
   });
+  // 自动分配可能在第一次写入时才发生。短任务结束时立即核对检出目录，不等下次轮询。
+  const checkedRun = useRef<{owner: string; run?: string; active?: boolean} | null>(null);
+  useEffect(() => {
+    const before = checkedRun.current;
+    const run = thread?.runtime?.run_id;
+    const active = thread?.runtime?.active;
+    if (conversationVisible && thread?.projectId && !active && before?.owner === selected &&
+        (before.active || (run && run !== before.run))) {
+      void queryClient.invalidateQueries({ queryKey: ["scope", selected], exact: true });
+    }
+    checkedRun.current = {owner: selected, run, active};
+  }, [conversationVisible, selected, thread?.projectId, thread?.runtime?.run_id, thread?.runtime?.active, queryClient]);
   const {
     attachments, attachmentBusy, scopeBusy, selectedAttachmentIds,
     pendingUploads, localPreviews, importFiles, cancelPendingUpload,
     addAttachmentSelection, discardAttachmentSelection, upsertAttachmentCache, removeComposerAttachment,
   } = useConversationAttachments(selected, projectBusy || executionBusy, isSubmitting, fail, {
+    visible: conversationVisible,
     onClearError: owner => setError("", owner),
     onUploadError: (err, fileName) => toast({
       tone: "danger",
@@ -773,8 +790,9 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       field.setSelectionRange(field.value.length,field.value.length);
     });
   }
-  const approvals = usePermissionRequests(true, selected);
-  const savedPermission = approvals.isError ? undefined : approvals.data;
+  const profile = usePermissionProfile(selected);
+  const approvals = usePermissionRequests(!!selected && !!thread?.runtime?.active, selected);
+  const savedPermission = profile.isError ? undefined : profile.data;
   const permissionMode = (!selected && setup.permissionMode) || savedPermission?.mode;
   const sandboxDraft = !selected && typeof setup.sandboxDraft === "boolean"
     ? setup.sandboxDraft
@@ -816,7 +834,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       setError(error instanceof Error ? error.message : String(error), owner);
     } finally {
       await Promise.all([
-        queryClient.invalidateQueries({queryKey: ["permission-requests", owner], exact:true}),
+        queryClient.invalidateQueries({queryKey: ["permission-profile", owner], exact:true}),
         queryClient.invalidateQueries({queryKey: ["scope", owner], exact:true}),
       ]);
     }
@@ -834,23 +852,29 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     } catch (error) {
       setError(error instanceof Error ? error.message : String(error), owner);
     } finally {
-      await approvals.refetch();
+      await profile.refetch();
     }
   }
-  const sidebar=<ConversationSidebar projects={projects.data?.projects} removedProjects={projects.data?.removedProjects}
-    threads={sidebarThreads} selected={selected}
-    onRemoveProject={openProjectRemoval}
-    onRestoreProject={project=>changeProjectVisibility(project, false)}
-    onStartNewChat={startNewChat} revealedChat={revealedChat} onSelect={selectFromSidebar}
-    onConversationDeleted={onConversationDeleted}
-    conversationActive={chatActive}
-    onCloseDrawer={sidebarDrawerOpen?onHideSidebar:undefined} onManageProjects={openProjectCreation}
- scopeBusy={scopeBusy} newChatBlockedReason={newChatBlockedReason} seen={seen} onChanged={()=>conversations.refetch()} error={conversations.error?.message}/>;
   const captionProjectId = thread?.projectId;
   const captionProjectName = projects.data?.projects.find(project=>project.id===captionProjectId)?.name || thread?.projectName || "项目名称待核对";
+  const availableScope = currentScope.error ? undefined : currentScope.data;
+  const resources = availableScope?.resources.filter(resource => resource.permission === "read") ?? [];
+  const codeResources = resources.filter(resource => resource.kind === "code");
+  const primaryCheckout = codeResources.find(resource =>
+    (resource.worktreeOf || resource.id) === availableScope?.folderResourceId) ?? codeResources[0];
+  const canSwitchWorkspace = !!primaryCheckout && !thread?.subtaskOf && !thread?.readonlyEvidence &&
+    !thread?.scheduledPlanId && !thread?.archived;
   const caption=selected ? <>
     <h1 ref={readerHeading} tabIndex={-1}>{thread?.title || t("会话")}</h1>
-    {captionProjectId&&<small className="conversation-project-label" title={t("项目会话")}>{captionProjectName}</small>}
+    {captionProjectId && (canSwitchWorkspace
+      ? <button type="button" className="conversation-checkout-trigger" aria-label={t("工作位置")}
+          aria-expanded={visibleTab === "handoff"} title={`${t("工作位置")} · ${captionProjectName}\n${primaryCheckout.path}`}
+          onClick={() => openSideTab("handoff", false)}>
+          <UiIcon name={primaryCheckout.worktreeOf ? "branch" : "folder"} size="sm"/>
+          <span className="conversation-project-label">{captionProjectName}{primaryCheckout.worktreeOf && " · " + primaryCheckout.name}</span>
+          <UiIcon name="chevron-down" size="sm"/>
+        </button>
+      : <small className="conversation-project-label" title={t("项目会话")}>{captionProjectName}</small>)}
     {thread?.scheduledPlanId && <div className="conversation-schedule">
       <span className="conversation-schedule-label" title={t("定时任务")}><UiIcon name="calendar"/><span>{t("定时任务")}</span></span>
       {scheduledPlan && <small className="conversation-schedule-next">
@@ -897,7 +921,6 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       />
     </>;
   };
-  const availableScope = currentScope.error ? undefined : currentScope.data;
   const activeProject = projects.data?.projects.find(item => item.id === (availableScope?.projectId ?? thread?.projectId));
   const primaryProjectFolderId = activeProject?.folderResourceId;
   // 当前项目会话已额外附加的持久参考文件夹（排除项目主目录及普通附件），仅在 `+` 菜单按需展示与移除。
@@ -985,12 +1008,10 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       });
     }
   }
-  const resources = availableScope?.resources.filter(resource => resource.permission === "read") ?? [];
   const searchSources = useQuery({queryKey: ["search-sources", selected],
     queryFn: () => api<{items: SearchSource[]}>(`/api/v2/conversations/threads/${encodeURIComponent(selected)}/search-sources`),
-    enabled: !!selected && !thread?.subtaskOf, refetchInterval: 5000, refetchIntervalInBackground: true});
+    enabled: conversationVisible && !!selected && !thread?.subtaskOf, refetchInterval: 5000, refetchIntervalInBackground: true});
   const search = searchSources.error ? [] : searchSources.data?.items ?? [];
-  const codeResources = resources.filter(resource => resource.kind === "code");
   const changeSummary = useRunChanges(selected, runIdForOverview, availableScope?.revision, !!thread?.runtime?.active);
   const web = (webSources[selected] ?? []).filter(item => item.sent || draft.includes("地址：" + item.url + "\n"));
   // 各来源成功读取后才生成对应已读版本，读取失败不等于内容为空。
@@ -1060,7 +1081,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       agents={agents.error ? undefined : agents.data} currentRun={runIdForOverview} related={related}
       seen={relatedSeen} sources={resources.length + web.length + search.length} searchCount={search.length}
       hasWorkspace={!!codeResources.length} hasWorktree={codeResources.some(resource => !!resource.worktreeOf)}
-      canSwitchWorkspace={!!codeResources.length && !thread?.subtaskOf && !thread?.readonlyEvidence && !thread?.scheduledPlanId}
+      canSwitchWorkspace={canSwitchWorkspace}
       onOpen={openSideTab} onToggle={toggleSide}
       onAgent={openAgent}
       onAddSource={() => void openScope(true)} onReadSources={() => openSideTab("sources")}
@@ -1082,6 +1103,15 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   // Only requests owned by the current run can appear in this composer.
   const pendingApproval=summaryRole!=="planner"&&!nativeEnd&&runtime?.active&&!approvals.error ? approvals.data?.requests.find(row=>
     row.state==="pending"&&row.sessionId===selected&&row.runId===runtime.run_id) : undefined;
+  const sidebar=<ConversationSidebar projects={projects.data?.projects} removedProjects={projects.data?.removedProjects}
+    threads={sidebarThreads} selected={selected} pendingApprovalFor={pendingApproval?.sessionId}
+    onRemoveProject={openProjectRemoval}
+    onRestoreProject={project=>changeProjectVisibility(project, false)}
+    onStartNewChat={startNewChat} revealedChat={revealedChat} onSelect={selectFromSidebar}
+    onConversationDeleted={onConversationDeleted}
+    conversationActive={chatActive}
+    onCloseDrawer={sidebarDrawerOpen?onHideSidebar:undefined} onManageProjects={openProjectCreation}
+    scopeBusy={scopeBusy} newChatBlockedReason={newChatBlockedReason} seen={seen} onChanged={()=>conversations.refetch()} error={conversations.error?.message}/>;
   const visibleImport = useMemo(() => repositoryImportIssue(visibleHistory?.events ?? []), [visibleHistory?.events]);
   const importIssue = thread && !pendingApproval && !history.error && !thread.readonlyEvidence && !thread.subtaskOf && !thread.archived &&
     (!historyBefore || visibleImport?.ssh) ? visibleImport : undefined;
@@ -1103,9 +1133,9 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   const sendFeedback = sendReason(draft);
   const permissionControl = !thread?.scheduledPlanId && !thread?.subtaskOf && <ComposerPermissions key={"permissions:" + inputOwner} policy={permissionMode} readOnly={!!readOnlyPermission}
     sandboxDraft={sandboxDraft}
-    count={selected ? approvals.data?.requests.filter(row=>row.state==="pending").length ?? 0 : 0}
-    pending={approvals.isFetching} disabled={!!(thread?.archived || thread?.readonlyEvidence || (!selected && (busy || setup.attempt)))}
-    onChange={changePolicy} onToggleSandboxDraft={toggleSandboxDraft} onRetry={()=>void approvals.refetch()} onSettings={()=>openSettingsAt('permissions')}/>;
+    count={runtime?.active ? approvals.data?.requests.filter(row=>row.state==="pending" && row.runId===runtime.run_id).length ?? 0 : 0}
+    pending={profile.isPending && !profile.errorUpdatedAt} disabled={!!(thread?.archived || thread?.readonlyEvidence || (!selected && (busy || setup.attempt)))}
+    onChange={changePolicy} onToggleSandboxDraft={toggleSandboxDraft} onRetry={()=>void profile.refetch()} onSettings={()=>openSettingsAt('permissions')}/>;
   const recoveredDrafts = Object.entries(drafts).filter(([key])=>key.startsWith("local-draft:"));
   const recoverDrafts = recoveredDrafts.length + failedSendDrafts.length > 0 && <details className="composer-recovered">
     <summary>{failedSendDrafts.length ? t("可恢复的草稿 · {n}", { n: recoveredDrafts.length + failedSendDrafts.length }) : <>未建档的本机草稿 · {recoveredDrafts.length}</>}</summary>
@@ -1141,6 +1171,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
               </button>
             </section>
           )}
+    {runtime?.active&&approvals.isError&&<div role="alert">{t("批准记录暂不可读取")} <button type="button" onClick={()=>void approvals.refetch()}>{t("重试")}</button></div>}
     {pendingApproval&&<ComposerApproval key={pendingApproval.id} row={pendingApproval} refetch={approvals.refetch}/>}
     {!pendingApproval&&question&&!busy&&<section className="composer-question" role="group" aria-label={t("需要你的选择")} aria-live="polite">
       <strong>{delegationReply ? t("委托需要你答复") : t("Agent 需要你选择")}</strong><p>{question.question}</p>
@@ -1163,6 +1194,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
 
       <input ref={filePick} type="file" multiple hidden onChange={e=>{const files=Array.from(e.target.files||[]);e.target.value='';void importFiles(files);}}/>
       <label htmlFor="agent-composer" className="sr-only">{t("告诉 Agent 你想做什么")}</label>
+      <div className="composer-text-slot">
       <textarea ref={composerInput} id="agent-composer" rows={1} aria-describedby="composer-feedback" disabled={!!thread?.subtaskOf||!!thread?.archived} value={draft}
         placeholder={t("告诉 Agent 你想做什么…")}
         onCompositionStart={()=>{composing.current=true;}} onCompositionEnd={()=>{composing.current=false;}}
@@ -1188,6 +1220,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
           if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send();}
         }}
         onChange={e=>{const value=e.target.value;setDrafts(old=>({...old,[selected]:value}));if(errors[selected])setError("",selected);}}/>
+      </div>
       <div className="composer-toolbar">
         <ComposerAddMenu owner={selected} active={!settingsVisible && (chatActive || !!conversationDock)}
           disabled={!draftOwner || busy || currentScope.isPending} attachmentsBusy={scopeBusy} scopeRevision={availableScope?.revision}
@@ -1256,7 +1289,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   const hasWorkDock = !!selected && !!thread && !thread.readonlyEvidence &&
     (!!thread.projectId || !!currentScope.data?.resources.some(resource=>resource.kind==="code"));
   const dockedPanelOpen = (dockedProjectPanel === "activity" && hasActivityDock) || (dockedProjectPanel === "work" && hasWorkDock);
-  return <WorkroomChangeLinks onOpen={onOpenWorkroomFile} active={conversationVisible?selected:""}><div className="application-surface" hidden={!chatActive} inert={settingsVisible} data-surface="agent"><ConversationLayout sidebarOpen={sidebarOpen} sidebarDrawerOpen={sidebarDrawerOpen} onHideSidebar={onHideSidebar} theme={theme} compact={preferences.compact} fontSize={preferences.fontSize} feedRef={messageElement} reviewOpen={!!selected && !!visibleTab} dockedPanelOpen={dockedPanelOpen} chatSetup={!selected}
+  return <PanelVisible value={conversationVisible}><WorkroomChangeLinks onOpen={onOpenWorkroomFile} active={conversationVisible?selected:""}><div className="application-surface" hidden={!chatActive} inert={settingsVisible} data-surface="agent"><ConversationLayout sidebarOpen={sidebarOpen} sidebarDrawerOpen={sidebarDrawerOpen} onHideSidebar={onHideSidebar} theme={theme} compact={preferences.compact} fontSize={preferences.fontSize} feedRef={messageElement} reviewOpen={!!selected && !!visibleTab} dockedPanelOpen={dockedPanelOpen} chatSetup={!selected}
     conversationDock={conversationDock} onFeedMoved={scroll.viewportMoved}
     history={selected&&<ConversationHistoryRail key={selected} conversation={selected} feed={messageElement} revision={`${historyBefore}:${lastVisible?.seq}:${visibleHistory?.generation}`} running={!!thread?.runtime?.active}
       menuOpen={historyNavigation.menuOpen} onCloseMenu={historyNavigation.closeMenu}
@@ -1382,12 +1415,16 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       </div>}
       {(["git","terminal"] as const).filter(kind => side.tabs.includes(kind)).map(kind =>
         <div className="side-tab-body" key={selected+kind} hidden={visibleTab !== kind}>
-          <WorkspaceSidePane kind={kind} resources={codeResources}/>
+          <WorkspaceSidePane conversationId={selected} kind={kind} resources={codeResources}/>
         </div>)}
       {(["environment","handoff"] as const).filter(kind => side.tabs.includes(kind)).map(kind =>
         <div className="side-tab-body" key={selected+kind} hidden={visibleTab !== kind}>
-          <ConversationWorkspace conversation={selected} kind={kind} resources={codeResources} onChanged={() => currentScope.refetch()}
-            initialResourceId={kind==="handoff" ? chosenWorktree?.resourceId : undefined}/>
+          <ConversationWorkspace conversation={selected} kind={kind} resources={codeResources}
+            visible={conversationVisible && visibleTab === kind} active={!!thread?.runtime?.active}
+            onChanged={() => queryClient.invalidateQueries({ queryKey: ["scope",selected], exact: true })}
+            previewHandoff={handoffOwner === selected || !!worktreePending}
+            initialSource={chosenWorktree && worktreePending ? chosenWorktree.source ?? "committed" : undefined}
+            initialResourceId={kind==="handoff" ? chosenWorktree?.resourceId ?? availableScope?.folderResourceId : undefined}/>
         </div>)}
       {side.tabs.filter(tab => tab.startsWith("chat:")).map(tab => {
         const chat = related.find(item => item.id === tab.slice(5));
@@ -1422,7 +1459,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       thread={thread}
       scope={currentScope.data}
       pane={workflowPane}
-      settingsVisible={settingsVisible}
+      settingsVisible={workflowVisible}
       artifactFocus={artifactFocus?.owner === selected ? artifactFocus : undefined}
       modelsUnavailable={!models.isPending && (!models.data?.effective?.main?.model || !!models.error)}
       executionError={execution.error}
@@ -1483,5 +1520,5 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         conversations={sidebarThreads} conversationsUnavailable={conversations.isError}
         returnLabel={t(selected ? "返回会话" : "返回新聊天")} onReturn={closeScheduledPage}
         onOpenConversation={openScheduledConversation}/>
-    </div></WorkroomChangeLinks>;
+    </div></WorkroomChangeLinks></PanelVisible>;
 }

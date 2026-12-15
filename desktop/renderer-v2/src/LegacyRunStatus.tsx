@@ -1,7 +1,7 @@
 // 为会话输入区提供运行状态、实际模型和上下文控制入口。
 // 主要引用方包括 `AgentHome.tsx`。
 import {useCallback,useEffect,useId,useRef,useState,type CSSProperties} from "react";
-import {useQuery} from "@tanstack/react-query";
+import { usePanelQuery } from "./PanelVisibility";
 import {api} from "./client";
 import type {ContextView} from "./generated";
 import {useUiLanguage} from "./UiLanguage";
@@ -45,7 +45,7 @@ export function LegacyContextButton({id,runId,limit,modelWindow,disabled,onLimit
   const contextPath=`/api/v2/conversations/threads/${encodeURIComponent(id)}/context`;
   const params=new URLSearchParams(runId?{run:runId}:{});
   // 默认查询持续提供圆环用量和当前轮的候选记录。会话没有当前运行 ID 时，由最新快照确定轮次。
-  const latest=useQuery<ContextView>({
+  const latest=usePanelQuery<ContextView>({
     queryKey:['context-usage',id,runId,''],
     queryFn:()=>api(`${contextPath}?${params}`),
     enabled:!!id,refetchInterval:5000,
@@ -58,7 +58,7 @@ export function LegacyContextButton({id,runId,limit,modelWindow,disabled,onLimit
   const role=showRoles&&roleChoice&&roleChoice.runId===requestRun&&roleOptions.some(([key])=>key===roleChoice.role)
     ? roleChoice.role : "";
   // 选择角色时发出独立查询，固定同一轮次。只在菜单打开时轮询该角色。
-  const byRole=useQuery<ContextView>({
+  const byRole=usePanelQuery<ContextView>({
     queryKey:['context-usage',id,requestRun,'role',role],
     queryFn:()=>api(`${contextPath}?${new URLSearchParams({run:requestRun||"",role})}`),
     enabled:!!id&&!!requestRun&&!!role&&open,refetchInterval:5000,
@@ -191,7 +191,7 @@ export function LegacyContextButton({id,runId,limit,modelWindow,disabled,onLimit
 
 // 按运行标识查实际模型。当前配置可变，显示值要与原运行匹配。
 export function RuntimeModelBadge({id,runId}:{id:string;runId?:string}){
-  const view=useQuery<ContextView>({queryKey:['context-usage',id],queryFn:()=>api(`/api/v2/conversations/threads/${encodeURIComponent(id)}/context`),enabled:!!id,refetchInterval:5000});
+  const view=usePanelQuery<ContextView>({queryKey:['context-usage',id],queryFn:()=>api(`/api/v2/conversations/threads/${encodeURIComponent(id)}/context`),enabled:!!id,refetchInterval:5000});
   // 用实际快照的运行 ID 绑定徽标。刚切换运行时，旧快照的模型不会显示在新一轮上。
   const request=view.data?.snapshot;
   if(!request||request.runId!==runId)return null;

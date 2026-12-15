@@ -3,7 +3,7 @@
 import { useUiLanguage } from "./UiLanguage";
 import type { UiTranslator } from "./uiMessages";
 import {batchSummary, batchTitle, groupConversationSteps, readableProcess, timelineToolStatus, toolTitle, type ToolStatus} from "./toolActivityGroups";
-import {Fragment,useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState,type ReactNode} from "react";
+import {Fragment,memo,useContext,useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState,type ReactNode} from "react";
 import {createPortal} from "react-dom";
 import {UiIcon} from "./UiIcon";
 import {useToast} from "./ui";
@@ -13,7 +13,8 @@ import {AnswerCitations} from "./AnswerCitation";
 import { Message } from "./Panels";
 import { parentEvent, projectConversation, roleLabel, type ConversationItem } from "./conversationProjection";
 import type { EventRow,ConversationScope,EvidenceOutput,MessageAttachment,SubtaskOverviewItem } from "./generated";
-import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
+import { PanelVisible, usePanelQuery } from "./PanelVisibility";
 import { api,queryString } from "./client";
 import { InlineCodeChanges,type ReviewLocation } from "./InlineCodeChanges";
 import { RunChangeCard } from "./RunChanges";
@@ -29,15 +30,15 @@ import {AgentWaitingPresence, deriveWaitingState} from "./AgentWaitingPresence";
 import {DesktopReceiptCard, hasInteractiveDesktopCard, isPureDesktopBatch} from "./DesktopActivityCards";
 
 // 思考正文由运行投影传入；跟随其局部滚动，展开期间保留读者的位置。
-function ThoughtBlock({text,revealing,streaming,settle,onRevealed}:{text:string;revealing:boolean;streaming:boolean;settle:boolean;onRevealed?:()=>void}) {
+const ThoughtBlock = memo(function ThoughtBlock({text,revealing,streaming,settle,onRevealed}:{text:string;revealing:boolean;streaming:boolean;settle:boolean;onRevealed?:()=>void}) {
   const { t } = useUiLanguage();
   const viewport=useRef<HTMLDivElement>(null), body=useRef<HTMLDivElement>(null);
   const follow=useRef(true);
   useEffect(()=>{
     const view=viewport.current, content=body.current;
-    if(!view||!content)return;
+    if(!revealing||!view||!content)return;
     const observer=new ResizeObserver(()=>{
-      if(revealing&&follow.current&&view.clientHeight)view.scrollTop=view.scrollHeight;
+      if(follow.current&&view.clientHeight)view.scrollTop=view.scrollHeight;
     });
     observer.observe(content);
     return ()=>observer.disconnect();
@@ -47,7 +48,7 @@ function ThoughtBlock({text,revealing,streaming,settle,onRevealed}:{text:string;
     <div ref={body}><StreamingMessage text={text} streaming={streaming} reveal={revealing}
       immediate={!revealing} settle={settle} reasoning onRevealed={onRevealed}/></div>
   </div>;
-}
+});
 
 function CopyMarkdownButton({ text }: { text: string }) {
   const { t } = useUiLanguage();
@@ -183,7 +184,7 @@ function ToolCallLog({conversationId, actionId, accessVersion, running, tail}: {
   const evidencePath = `/api/v2/conversations/threads/${queryString(conversationId)}/evidence/${queryString(actionId)}`;
   // The action may depend on another conversation's live grant, which is
   // not represented in this conversation's own scope revision.
-  const access = useQuery<{ review: ActionReview }>({
+  const access = usePanelQuery<{ review: ActionReview }>({
     queryKey: ["tool-call-log-access", conversationId, actionId, accessVersion],
     queryFn: () => api(evidencePath),
     enabled: !running,
@@ -192,6 +193,7 @@ function ToolCallLog({conversationId, actionId, accessVersion, running, tail}: {
     gcTime: 0,
   });
   const allowed = running || (!!access.data && !access.error && !access.data.review.restricted);
+  const visible = useContext(PanelVisible);
   const output = useInfiniteQuery({
     queryKey: ["tool-call-log", conversationId, actionId, accessVersion, running],
     initialPageParam: 0,
@@ -200,7 +202,7 @@ function ToolCallLog({conversationId, actionId, accessVersion, running, tail}: {
     ),
     getNextPageParam: page => page.hasMore ? page.next : undefined,
     refetchInterval: running ? 1500 : false,
-    enabled: allowed,
+    enabled: visible && allowed,
     gcTime: 0,
   });
   const pages = allowed && !output.error ? output.data?.pages : undefined;
@@ -359,7 +361,7 @@ function UserMessageBody({
   );
 }
 
-export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvidence, onDiscuss, onSendReply, onForkAt, forkBusy, active,runId,runStatus,awaitingApproval,awaitingQuestion,submitting,conversationId,onReview,onSummary,onSources,onArtifact,pendingMessage,onMessageSettled,showFollowups,subtasks,onSubtask }: {
+type TimelineProps = {
   events: EventRow[];
   nativeRuns: ReadonlySet<string>;
   importRecovery?: {runId: string; actionId: string; panel: ReactNode};
@@ -384,9 +386,29 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
   onMessageSettled?: (owner: string, messageId: string) => void;
   subtasks?: readonly SubtaskOverviewItem[];
   onSubtask?: (task: SubtaskOverviewItem) => void;
-}) {
+};
+
+// 输入草稿时宿主会重建操作回调。保持按钮引用稳定，点击时仍读本次提交的会话和草稿。
+function useAction<A extends unknown[]>(action: (...args: A) => void): (...args: A) => void;
+function useAction<A extends unknown[]>(action?: (...args: A) => void): ((...args: A) => void) | undefined;
+function useAction<A extends unknown[]>(action?: (...args: A) => void) {
+  const latest = useRef(action);
+  useLayoutEffect(() => { latest.current = action; }, [action]);
+  const invoke = useCallback((...args: A) => latest.current?.(...args), []);
+  return action && invoke;
+}
+
+export function ConversationTimeline(props: TimelineProps) {
+  return <TimelineBody {...props}
+    onEvidence={useAction(props.onEvidence)} onDiscuss={useAction(props.onDiscuss)}
+    onSendReply={useAction(props.onSendReply)} onForkAt={useAction(props.onForkAt)}
+    onReview={useAction(props.onReview)} onSources={useAction(props.onSources)}
+    onArtifact={useAction(props.onArtifact)} onSubtask={useAction(props.onSubtask)} />;
+}
+
+const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importRecovery, onEvidence, onDiscuss, onSendReply, onForkAt, forkBusy, active,runId,runStatus,awaitingApproval,awaitingQuestion,submitting,conversationId,onReview,onSummary,onSources,onArtifact,pendingMessage,onMessageSettled,showFollowups,subtasks,onSubtask }: TimelineProps) {
   const { t } = useUiLanguage();
-  const scope=useQuery<ConversationScope>({queryKey:["scope",conversationId],enabled:!!conversationId,
+  const scope=usePanelQuery<ConversationScope>({queryKey:["scope",conversationId],enabled:!!conversationId,
     queryFn:()=>api(`/api/v2/conversations/threads/${queryString(conversationId!)}/scope`),
     refetchInterval:3000,refetchIntervalInBackground:true});
   const {display:look,reducedMotion}=useApplicationSettings();
@@ -659,7 +681,7 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
               <div className="mhead"><span className="mname">{label}{item.roleSummary?' · '+t('总结'):''}{typeof e.model==='string'?' · '+e.model:''}</span></div>}
             <div className="body md"><StreamingMessage text={item.text} streaming={streaming}
               reveal={revealing} immediate={!revealing} settle={settle} visibleUntil={bodyLimits.get(item.id)} onRevealed={onRevealed}
-              onEvidence={id=>onEvidence(id)}/></div>
+              onEvidence={onEvidence}/></div>
           </div></div>}
         {item.streaming && !active && e.run_id===runId && ["failed","interrupted","cancelled","stopped"].includes(runStatus??"") &&
           <small>{t("执行已停止，保留已收到的内容。")}</small>}
@@ -675,7 +697,7 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
             {(canStartChat || action) && <div className="conversation-message-side">
               {canStartChat && item.text.trim() && <CopyMarkdownButton text={item.text}/>}
               {canForkHere && <button type="button" disabled={forkBusy}
-                title={t("从此处分支（保留到此回复为止的完整上下文）")} aria-label={t("从此处分支")}
+                title={t("从此处分支，沿用到此处的问答和分叉时的工作进度")} aria-label={t("从此处分支")}
                 onClick={() => onForkAt(e.sourceOffset!)}><UiIcon name="branch" size="sm"/></button>}
               {canStartChat && <button type="button" title={t("引用到新会话（仅带入这段回复）")} aria-label={t("用这段回复开新会话")}
                 onClick={() => onDiscuss(item.text)}><UiIcon name="compose" size="sm"/></button>}
@@ -912,4 +934,4 @@ export function ConversationTimeline({ events, nativeRuns, importRecovery, onEvi
       <PendingMessageBubble key={pendingMessage.id} message={pendingMessage} conversationId={conversationId}/>}
     {waitingState && <AgentWaitingPresence {...waitingState}/>}
   </div></MessageArtifacts></AnswerCitations>;
-}
+});

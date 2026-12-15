@@ -34,18 +34,20 @@ def _text_page(stream, offset, text):
     decoder = codecs.getincrementaldecoder('utf8')(errors='replace')
     stream.seek(0)
     remaining = offset
+    start_line = 1
     while remaining:
         chunk = stream.read(min(65536, remaining))
         if not chunk:
             raise W.Problem('local_file_changed', '读取期间文件发生变化，请重新读取。', 409)
         remaining -= len(chunk)
+        start_line += chunk.count(b'\n')
         filt.feed(decoder.decode(chunk, final=remaining == 0))
     inside = bool(filt.end)
     carried = filt.tail if not inside else ''
     result = filt.feed(text) + filt.finish()
     if carried and result.startswith(carried):
         result = result[len(carried):]
-    return leaks.redact_source((private_keys.MASK if inside else '') + result)
+    return leaks.redact_source((private_keys.MASK if inside else '') + result), start_line
 
 
 def _local_path(value):
@@ -274,9 +276,9 @@ def _file(path, backing, offset, view, revision, *, verify_opened=None):
             else:
                 if offset == 0:
                     text = text.removeprefix('\ufeff')
-                text = _text_page(stream, offset, text)
+                text, start_line = _text_page(stream, offset, text)
                 inspected = offset
-                result = dict(readKind='text', text=text, next=end if end < size else None)
+                result = dict(readKind='text', text=text, startLine=start_line, next=end if end < size else None)
         if verify_opened is not None:
             verify_opened(stream)
         if W.file_text_stamp(stream) != stamp:

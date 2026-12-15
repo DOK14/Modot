@@ -1,8 +1,9 @@
 // 提供轮次历史的索引和跳转请求，由会话视图负责切页及滚动定位。
 // 主要引用方包括 `AgentHome.tsx`。
+import { firstReadingRow } from "./useConversationScroll";
 import { useUiLanguage } from "./UiLanguage";
-import {useEffect, useRef, useState, type ReactNode, type RefObject} from "react";
-import {useQuery} from "@tanstack/react-query";
+import {useContext, useEffect, useRef, useState, type ReactNode, type RefObject} from "react";
+import { PanelVisible, usePanelQuery } from "./PanelVisibility";
 import {api, queryString} from "./client";
 import {RetainedDialog} from "./RetainedDialog";
 import {UiIcon} from "./UiIcon";
@@ -31,8 +32,9 @@ export function ConversationHistoryRail({conversation, feed, revision, running, 
   const [error, setError] = useState("");
   const [current, setCurrent] = useState("");
   const [hover, setHover] = useState<{round: HistoryRound; y: number}>();
+  const visible = useContext(PanelVisible);
   const [showProgress, setShowProgress] = useState(false);
-  const latest = useQuery({queryKey:["history-rounds",conversation],queryFn:()=>api<RoundPage>(roundRoute(conversation)),
+  const latest = usePanelQuery({queryKey:["history-rounds",conversation],queryFn:()=>api<RoundPage>(roundRoute(conversation)),
     refetchInterval:running ? 1400 : 4500,refetchIntervalInBackground:running});
   const records = new Map([...older.flatMap(page=>page.rounds),...latest.data?.rounds ?? []].map(round=>[round.id,round]));
   const rounds = [...records.values()].sort((a,b)=>a.position-b.position);
@@ -69,7 +71,7 @@ export function ConversationHistoryRail({conversation, feed, revision, running, 
       cancelAnimationFrame(frame);
       frame=requestAnimationFrame(()=>{
         const top=node!.getBoundingClientRect().top;
-        const anchor=[...node!.querySelectorAll<HTMLElement>("[data-history-run]")].find(el=>el.getClientRects().length&&el.getBoundingClientRect().bottom>top+8);
+        const anchor=firstReadingRow(node!,"[data-history-run]",top);
         setCurrent(anchor?.dataset.historyRun ?? "");
       });
     }
@@ -133,6 +135,8 @@ export function ConversationHistoryRail({conversation, feed, revision, running, 
       {error&&<p role="alert">{error}</p>}
       {!!next&&<button type="button" disabled={loading} onClick={loadOlder}>加载更早轮次</button>}
     </RetainedDialog>
-    <RetainedDialog open={showProgress} label="本轮角色进度" onClose={closeProgress} compact>{progress(closeProgress)}</RetainedDialog>
+    <RetainedDialog open={showProgress} label="本轮角色进度" onClose={closeProgress} compact>
+      <PanelVisible value={visible && showProgress}>{progress(closeProgress)}</PanelVisible>
+    </RetainedDialog>
   </div>;
 }

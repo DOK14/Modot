@@ -1,6 +1,6 @@
 // 管理当前会话的应用预览、打开与停止操作，并展示预览下载状态。
 // 主要引用方包括 `AgentHome.tsx`。
-import { useQuery } from "@tanstack/react-query";
+import { usePanelQuery } from "./PanelVisibility";
 import { api } from "./client";
 import type { ApplicationPreview } from "./generated";
 // `downloads.py` 返回的原下载记录。
@@ -9,7 +9,7 @@ type Download = {id:string;fileName:string;state:string;notice:string;bytes?:num
 // 展示当前预览的下载回执。
 // `preview-window.cjs` 在文件名未确认时先登记占位记录，这里隐藏尚未产生实际文件名的接收或取消条目。
 function Downloads({base}:{base:string}) {
-  const rows=useQuery<{downloads:Download[];hasMore:boolean}>({queryKey:["preview-downloads",base],
+  const rows=usePanelQuery<{downloads:Download[];hasMore:boolean}>({queryKey:["preview-downloads",base],
     queryFn:()=>api(base+"/downloads"),refetchInterval:3000});
   if(rows.error)return <p role="alert">下载记录：{rows.error.message}</p>;
   const visible=rows.data?.downloads.filter(r=>r.fileName!=="download.pending" || !["receiving","cancelled"].includes(r.state));
@@ -30,7 +30,7 @@ export function ApplicationPane({
   onError: (e: unknown) => void;
 }) {
   const base = "/api/v2/conversations/threads/" + conversationId + "/previews";
-  const list = useQuery<{ previews: ApplicationPreview[]; hasMore: boolean }>({
+  const list = usePanelQuery<{ previews: ApplicationPreview[]; hasMore: boolean }>({
     queryKey: ["previews", conversationId],
     queryFn: () => api(base),
     refetchInterval: 4000,

@@ -676,7 +676,7 @@ class View:
     def publish(self, live, before=None, after=None, *, on_published=None):
         if self.parent or self.record.get('checkOnly'):
             raise W.Problem('disposable_check', '临时检查层只能丢弃', 409)
-        with self.lock, FileLock(W.writer_lock_path(self.project), check=live):
+        with self.lock, W.writer_gate(W.local_writer_root(self.project), check=live):
             self._usable()
             if self.record.get('mounts') or self.record.get('backgroundShells'):
                 raise W.Problem('project_unmount_busy', '本轮仍有活动命令，尚未写回', 409)

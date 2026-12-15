@@ -90,7 +90,7 @@ def register(directory, pid, phase="running", policy=None):
 
 
 # PID 会复用；只有当前进程及其创建身份都匹配，才允许修改这份运行状态。
-def update_owned(directory, state=None, phase=None, outcome=None):
+def update_owned(directory, state=None, phase=None, outcome=None, *, task_input_seq=None):
     with FileLock(Path(directory) / "runtime.lock"):
         rec = read(directory)
         if rec.get("pid") != os.getpid() or rec.get("identity") != identity(
@@ -105,6 +105,8 @@ def update_owned(directory, state=None, phase=None, outcome=None):
                 rec["finished_at"] = time.time()
         if outcome:
             rec["outcome"] = outcome
+        if task_input_seq is not None:
+            rec["taskInputSeq"] = task_input_seq
         atomic_json(Path(directory) / "runtime.json", rec)
 
 

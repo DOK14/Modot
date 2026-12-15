@@ -59,10 +59,18 @@ def conversation(ident):
     return with_resource_snapshot(value)
 
 
+def checkout_bindings(thread):
+    """同一项目根可以保留多个任务的工作树，只有当前绑定可以参与本轮读写。"""
+    yield from thread.get("codeWorktrees", {}).items()
+    for origin, parked in thread.get("parkedWorktrees", {}).items():
+        for binding in parked.values():
+            yield origin, binding
+
+
 # resource 是会话工作树绑定的 ID，origin 是它在项目中替代的资料 ID。
 # 当前范围只解析 active 绑定，证据回读可解析 used 记录。
 def code_checkout(thread, resource, *, historical=False):
-    for origin, binding in thread.get("codeWorktrees", {}).items():
+    for origin, binding in checkout_bindings(thread):
         if binding["id"] != resource or binding["projectId"] != thread.get("projectId"):
             continue
         source = project(binding["projectId"])["resources"].get(origin)
@@ -70,7 +78,8 @@ def code_checkout(thread, resource, *, historical=False):
                 or origin not in thread.get("resourceIds", [])
                 or not (binding.get("used") if historical else binding.get("active"))):
             return None
-        return dict(source, id=resource, path=binding["path"], worktreeOf=origin)
+        return dict(source, id=resource, path=binding["path"], worktreeOf=origin,
+                    name=binding.get("name") or source["name"])
     return None
 
 
@@ -102,7 +111,7 @@ def retained_code(ident, resource_id):
 def switched_code(thread, resource_id):
     return any(binding.get("used") and binding["projectId"] == thread.get("projectId")
                and resource_id in {origin, binding["id"]}
-               for origin, binding in thread.get("codeWorktrees", {}).items())
+               for origin, binding in checkout_bindings(thread))
 
 
 # 项目成员关系不等于资料授权：这里只返回会话明确选中的资源，读取/写入仍分别校验能力。
@@ -155,7 +164,7 @@ def _scope(t):
                      if (limited := scoped_resource(scheduled, t.get("projectId"), resource)) is not None}
     # 历史工作树只为回查旧证据保留，不能替代当前 active 工作树成为新的执行目标。
     historic = []
-    for origin, binding in t.get("codeWorktrees", {}).items():
+    for origin, binding in checkout_bindings(t):
         if not binding.get("used") or origin not in selected or origin not in available:
             continue
         item = (p or {}).get("resources", {}).get(origin) if binding.get("active") else code_checkout(t, binding["id"], historical=True)
@@ -257,11 +266,68 @@ def run_code_permissions(scope, resource, captured, *, inherit_checkout=False):
 def history_read_resources(ident):
     """Intersect the selected live grants with the grants frozen for this run."""
     selected = scope(ident)
+    return _live_reads(selected)
+
+
+def _live_reads(selected):
     frozen = {r["id"]: r for r in (selected.get("lastRun") or {}).get("resources", [])}
     return {r["id"]: r for r in selected["resources"]
             if r.get("permission") == "read" and r["id"] in frozen
             and frozen[r["id"]].get("permission") == "read" and not checkout_grant_changed(selected, r)
             and r.get("path") and r["path"] == frozen[r["id"]].get("path")}
+
+
+def reclaimed_receipts(thread, selected):
+    """只核对已回收检出的历史身份。目录撤权、移出项目或改绑路径后，不再提供凭据。"""
+    records = thread.get("reclaimedCheckouts")
+    if not records or not thread.get("projectId"):
+        return {}
+    owner = project(thread["projectId"])
+    if owner.get("removed"):
+        return {}
+    readable = {r.get("worktreeOf") or r["id"] for r in selected["resources"]
+                if r["kind"] == "code" and r["permission"] == "read"}
+    result = {}
+    for rid, record in records.items():
+        origin = record["origin"]
+        source = owner["resources"].get(origin)
+        if (record["projectId"] != thread["projectId"] or origin not in readable or not source
+                or W.digest(source["path"].encode()) != record["sourceVersion"]):
+            continue
+        result[rid] = dict(id=rid, kind="code", permission="read", receiptOnly=True, worktreeOf=origin,
+                           name=record["name"], pathVersion=record["pathVersion"])
+    return result
+
+
+def receipt_resources(ident, reader_id=None):
+    """仅用于历史回执。共享项目根可核对来源会话用过的检出，不给调用者增加实时目录。"""
+    thread = conversation(ident)
+    selected = _scope(thread)
+    allowed = _live_reads(selected)
+    reader = history_read_resources(reader_id) if reader_id else allowed
+    # 切树后两边的检出编号可能不同。逐仓取交集，主仓授权不能代替附加仓授权。
+    roots = {r.get("worktreeOf") or r["id"]: r for r in selected["resources"]
+             if r["kind"] == "code" and r["permission"] == "read"}
+    shared = roots.keys() & {r.get("worktreeOf") or r["id"] for r in reader.values() if r["kind"] == "code"}
+    owner = project(selected["projectId"]) if shared and selected["projectId"] else None
+    if owner and not owner.get("removed"):
+        # 来源会话手动切树后不必再发一轮消息。停放和已回收的树只供读取历史。
+        for item in [*roots.values(), *selected["historicCode"], *reclaimed_receipts(thread, selected).values()]:
+            rid = item["id"]
+            origin = item.get("worktreeOf") or rid
+            if origin not in shared:
+                continue
+            name = item["name"] if item is roots[origin] else item["name"].removesuffix(" · 历史工作树")
+            grant = allowed.get(rid) or dict(item, receiptOnly=True)
+            allowed[rid] = dict(grant, repositoryId=origin, repositoryName=owner["resources"][origin]["name"],
+                                checkoutName=name if item.get("worktreeOf") else "项目原目录")
+    else:
+        shared.clear()
+    if reader_id:
+        allowed = {rid: r for rid, r in allowed.items()
+                   if (r.get("worktreeOf") or rid) in shared
+                   or (rid in reader and reader[rid]["path"] == r["path"])}
+    return allowed
 
 
 def read_bindings(resources):
@@ -270,18 +336,37 @@ def read_bindings(resources):
             for r in resources if r.get("permission", "read") == "read"}
 
 
-def retained_run_reads(directory, run, role):
-    """Read a frozen request scope. Older snapshots retained resource IDs only."""
+def request_snapshots(directory, run, role):
+    """一次读出同一轮、同一角色的请求和资料身份，供历史动作与公开答复核对。"""
     import re
     if isinstance(run, str) and re.fullmatch(r'[a-zA-Z0-9_-]{1,80}', run):
         for path in (Path(directory) / 'context-requests').glob(run + '-*.json'):
             try:
                 snap = json.loads(read_text(path))
                 if snap.get('runId') == run and snap.get('role') == role:
-                    return read_bindings(snap['resourceScope']['resources'])
+                    yield snap, read_bindings(snap['resourceScope']['resources'])
             except (OSError, ValueError, TypeError, KeyError):
                 continue
-    return None
+
+
+def _request_grants(directory, run, role):
+    for snap, reads in request_snapshots(directory, run, role):
+        yield snap.get('at', 0), reads
+
+
+def retained_run_reads(directory, run, role):
+    """Read a frozen request scope. Older snapshots retained resource IDs only."""
+    return next((reads for _, reads in _request_grants(directory, run, role)), None)
+
+
+def action_reads(directory, action, cache):
+    """同一运行可反复切树。按动作开始前的请求取证，回查一页只解析每轮一次。"""
+    run, role = action.get('runId'), action.get('role')
+    key = ('requests', run, role)
+    if key not in cache:
+        cache[key] = sorted(_request_grants(directory, run, role), key=lambda item: item[0], reverse=True)
+    started = action.get('startedAt') or action.get('finishedAt')
+    return next((grants for at, grants in cache[key] if not started or at <= started), None)
 
 
 def covers_reads(current, previous):
@@ -419,6 +504,49 @@ def selected_import_location(thread, scope):
     return None
 
 
+RESOURCE_NOTICE = (
+    '\n\n本轮可读取的资料（尚未读取）。用 read_project_resource：'
+    '附件只需传 resource_id 即打开原文件；目录资料传 path="." 列目录，传文件相对路径读取内容。'
+)
+
+
+def project_checkout(messages, captured, origins):
+    """切树后只投影本轮清单中的项目根，保留已裁剪的附件、用户原文和历史回执。"""
+    from copy import copy
+
+    replacements = captured.get('checkoutProjection')
+    if not replacements:
+        return messages
+    selected = {r['id']: r for r in captured['resources']}
+    rows = list(messages)
+    for i, msg in enumerate(rows):
+        if msg.role != 'user':
+            continue
+        for j, (kind, part) in enumerate(msg.context_parts):
+            if kind != 'resources' or not part.startswith(RESOURCE_NOTICE):
+                continue
+            items = json.loads(part[len(RESOURCE_NOTICE):])
+            if not any(r['id'] in replacements for r in items):
+                continue
+            items = [selected[replacements[r['id']]] if r['id'] in replacements else r for r in items]
+            notice = RESOURCE_NOTICE + json.dumps(items, ensure_ascii=False)
+            # 图文发送的首块是用户问题。宿主附加的清单在用户原话之后。
+            text = msg.content if isinstance(msg.content, str) else msg.content[0]['text']
+            head, match, tail = text.rpartition(part)
+            if not match:
+                continue
+            projected = copy(msg)
+            projected.context_parts = list(msg.context_parts)
+            projected.context_parts[j] = (kind, notice)
+            content = head + notice + tail
+            projected.content = (content if isinstance(msg.content, str) else
+                                 [dict(msg.content[0], text=content), *msg.content[1:]])
+            origins[id(projected)] = origins.get(id(msg), msg)
+            rows[i] = projected
+            break
+    return rows
+
+
 def prepare_turn(directory, text, *, user_input=True, answer_text=None, display_text=None, recovered_writes=(), attachment_ids=None):
     from .private_keys import text as protect_text
     text, answer_text, display_text = map(protect_text, (text, answer_text, display_text))
@@ -473,12 +601,7 @@ def prepare_turn(directory, text, *, user_input=True, answer_text=None, display_
                 continue
         tool_resources.append(item)
     if tool_resources:
-        parts.append((
-            "resources",
-            '\n\n本轮可读取的资料（尚未读取）。用 read_project_resource：'
-            '附件只需传 resource_id 即打开原文件；目录资料传 path="." 列目录，传文件相对路径读取内容。'
-            + json.dumps(tool_resources, ensure_ascii=False)
-        ))
+        parts.append(("resources", RESOURCE_NOTICE + json.dumps(tool_resources, ensure_ascii=False)))
     text = "".join(fragment for _, fragment in parts)
     start = 0
     spans = []
@@ -522,6 +645,12 @@ def display_input(directory, prepared, *, with_parts=False, with_attachments=Fal
     if with_attachments:
         return value["text"], parts, value.get("attachments", [])
     return value["text"], parts
+
+
+def active_code_id(thread, resource_id):
+    """仅在自动分配发生的这一轮，按每个原仓库编号解析实际检出。"""
+    allocations = (thread.get("resourceSnapshot") or {}).get("checkoutAllocations", {})
+    return allocations.get(resource_id, resource_id)
 
 
 def _read_scope(conversation_id, resource_id):
@@ -611,7 +740,7 @@ def read_resource(conversation_id, resource_id, path=None, offset=0, *, confirm=
                 if (deferred := deferred_read(conversation_id, r, candidate, video)) is not None:
                     return deferred
             return video_frames.read(conversation_id, r, candidate, video)
-        result = attachment_references.read(r, offset)
+        result = attachment_references.read(r, offset, text_page=text_page, stopped=stopped)
         _read_scope(conversation_id, resource_id)
         return result
     candidate = W.file_path(w, path) if attachment else W.agent_file_path(w, path)
@@ -699,14 +828,14 @@ def read_resource(conversation_id, resource_id, path=None, offset=0, *, confirm=
 
         relative = W.agent_file_path(w, path).relative_to(root).as_posix()
         observed = watch(t, r, relative)
-        if r["kind"] == "code" and text_page is not None and (
+        if text_page is not None and (
                 "cursor" in text_page or native.is_file() and native.stat().st_size > W.LIMIT):
             from . import project_text
             from .subtasks import validate_child
 
             if snap and not any(item["id"] == resource_id and item["path"] == r["path"]
                                 and item.get("permission") == "read" for item in snap["resources"]):
-                raise W.Problem("resource_denied", "代码文件不在本轮已授权范围内", 403)
+                raise W.Problem("resource_denied", "文件不在本轮已授权范围内", 403)
             result = project_text.read(w, relative, text_page, stopped or (lambda: False))
             validate_child(conversation_id, resource_id)
             live = history_read_resources(conversation_id).get(resource_id)
@@ -754,7 +883,7 @@ def read_resource(conversation_id, resource_id, path=None, offset=0, *, confirm=
                 record_source(result, conversation_id, t.get("projectId"), r, relative)
     else:
         if attachment_references.is_streamed_copy(r):
-            result = attachment_references.read(r, offset)
+            result = attachment_references.read(r, offset, text_page=text_page, stopped=stopped)
             _read_scope(conversation_id, resource_id)
             return result
         result = W.file_read(w, path)
@@ -800,7 +929,8 @@ def tool_read_image(root, path, resource_id=None, *, allow_attachment=False, vie
 # 读取代码行时交给 `code_service.invoke` 走代码检查入口。
 # 直接读取资料时 `offset` 表示字符偏移，并由本模块确认会话与资源的关系。
 def tool_read(root, resource_id, path=None, offset=None, line=None, line_count=None, video=None, cursor=None):
-    if line is not None or line_count is not None or cursor is not None:
+    by_line = line is not None or line_count is not None or cursor is not None
+    if by_line:
         if video is not None:
             return {"ok": False, "error": "视频时间范围不能与代码行号一起使用", "code": "invalid_video_range"}
         args = dict(relative_path=path)
@@ -808,8 +938,8 @@ def tool_read(root, resource_id, path=None, offset=None, line=None, line_count=N
         if line_count is not None: args['line_count'] = line_count
         if cursor is not None: args['cursor'] = cursor
         if offset is not None: args['offset'] = offset
-        from .code_service import invoke
-        return invoke(root, 'inspect', resource_id, **args)
+    else:
+        args = dict(offset=0 if offset is None else offset)
     offset = 0 if offset is None else offset
     if type(offset) is not int or offset < 0:
         raise W.Problem("invalid_cursor", "offset 需要非负整数字符偏移")
@@ -820,25 +950,28 @@ def tool_read(root, resource_id, path=None, offset=None, line=None, line_count=N
         if t.get("projectless") and Path(w.get("path", "")).resolve() == root:
             try:
                 from .tools import current_call, current_stop
-                result = read_resource(t["id"], resource_id, path, offset, confirm=True, video=video,
-                                       text_page=dict(offset=offset), stopped=current_stop(),
+                from . import code_service
+                resource_id = active_code_id(with_resource_snapshot(t), resource_id)
+                selected = next((r for r in _scope(t)["resources"] if r["id"] == resource_id), None)
+                is_code = selected and selected["kind"] == "code"
+                if by_line:
+                    if is_code:
+                        return code_service.invoke(root, 'inspect', resource_id, **args)
+                    if not path and selected and selected["kind"] == "attachment":
+                        args["relative_path"] = selected["file"]
+                    code_service.validate_text_page(args)
+                result = read_resource(t["id"], resource_id, path, offset, confirm=True, line=line, video=video,
+                                       text_page=args, stopped=current_stop(),
                                        defer_video=bool((current_call() or {}).get("nativeVideo")))
                 if result.get("readMode") == "stream":
                     return dict(result, ok=True)
-                if "text" in result and any(r["id"] == resource_id and r["kind"] == "code"
-                                             for r in scope(t["id"])["resources"]):
-                    from .code_service import _read_code_page
-                    result = _read_code_page(result, dict(offset=offset))
+                if "text" in result and (is_code or by_line) and "nextOffset" not in result:
+                    result = code_service._read_code_page(result, args)
                 if "text" in result and "nextOffset" not in result:
-                    if (
-                        isinstance(offset, bool)
-                        or not isinstance(offset, int)
-                        or offset < 0
-                    ):
-                        raise W.Problem("invalid_cursor", "读取偏移无效")
                     text = result["text"]
                     result.update(
                         text=text[offset : offset + 4000],
+                        startLine=text.count("\n", 0, offset) + 1,
                         nextOffset=offset + 4000 if offset + 4000 < len(text) else None,
                         totalChars=len(text),
                     )

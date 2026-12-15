@@ -5,19 +5,24 @@ import type { Project } from "./generated";
 import { groupSidebarConversations } from "./conversationSidebarGroups";
 import { UiIcon, type UiIconName } from "./UiIcon";
 import { ModotBrandMark } from "./ModotBrandMark";
+import { WorktreeSourceSelect, type WorktreeSource } from "./ConversationWorkspace";
 import { PendingMessageBubble, type PendingUserMessage } from "./ConversationTimeline";
 import { AgentWaitingPresence } from "./AgentWaitingPresence";
 import type { UiMessage } from "./uiMessages";
 import "./new-conversation-setup.css";
 
-export type ConversationSetup = { projectId: string | null; title: string; workFolder: boolean };
+export type ConversationSetup = {
+  projectId: string | null; title: string; workFolder: boolean;
+  worktreeMode?: "auto" | "local" | "manual";
+};
 export type CreationAttempt = {
   id: string;
   body: ConversationSetup & { permissionMode?: PermissionMode; confirmFullAccess?: boolean; sandboxDraft?: boolean };
   worktreeResourceId?: string;
+  worktreeSource?: WorktreeSource;
   firstMessage?: string;
 };
-export type SetupDraft = ConversationSetup & { permissionMode?: PermissionMode; sandboxDraft?: boolean; worktreeResourceId?: string; attempt?: CreationAttempt };
+export type SetupDraft = ConversationSetup & { permissionMode?: PermissionMode; sandboxDraft?: boolean; worktreeResourceId?: string; worktreeSource?: WorktreeSource; attempt?: CreationAttempt };
 
 export function projectCodeRoots(project?: Project) {
   return Object.values(project?.resources ?? {}).filter(root => root.kind === "code" && root.permission === "read" && !root.worktreeOf);
@@ -156,7 +161,7 @@ export function NewConversationHome({ draft, text, projects, heading, blockedRea
           <label className="new-conversation-destination-item new-conversation-destination-pill" title={t("会话归属")}>
             <UiIcon name="folder" size="sm"/>
             <select aria-label={t("归属")} value={settings.projectId ?? ""} onChange={event => onChange({
-              ...draft, projectId: event.target.value || null, worktreeResourceId: undefined,
+              ...draft, projectId: event.target.value || null, worktreeResourceId: undefined, worktreeMode: undefined, worktreeSource: undefined,
             })}>
               <option value="">{t("普通会话")}</option>
               {settings.projectId && !project && <option value={settings.projectId} disabled>{t("项目暂未列出")}</option>}
@@ -169,13 +174,22 @@ export function NewConversationHome({ draft, text, projects, heading, blockedRea
           </button>
           {settings.projectId ? <label className="new-conversation-destination-item new-conversation-destination-pill" title={t("工作位置")}>
             <UiIcon name="branch" size="sm"/>
-            <select aria-label={t("工作位置")} value={worktree}
-              onChange={event => onChange({ ...draft, worktreeResourceId: event.target.value || undefined })}>
-              <option value="">{t("项目目录")}</option>
+            <select aria-label={t("工作位置")} value={settings.worktreeMode === "local" ? "local" : worktree}
+              onChange={event => {
+                const value = event.target.value;
+                onChange({ ...draft, worktreeMode: value === "local" ? "local" : value ? "manual" : "auto",
+                  worktreeResourceId: value && value !== "local" ? value : undefined, worktreeSource: undefined });
+              }}>
+              <option value="">{t("自动")}</option>
+              <option value="local">{t("项目原目录")}</option>
               {worktree && !roots.some(root => root.id === worktree) && <option value={worktree} disabled>{t("工作树来源暂不可用")}</option>}
               {roots.map(root => <option key={root.id} value={root.id}>{t("新建独立工作树")}{roots.length > 1 ? " · " + root.name : ""}</option>)}
             </select>
           </label> : <span className="new-conversation-destination-item new-conversation-destination-hint"><UiIcon name="folder-open" size="sm"/>{t("独立会话目录")}</span>}
+          {worktree && <label className="new-conversation-destination-item new-conversation-destination-pill">
+            <WorktreeSourceSelect source={(draft.attempt ?? draft).worktreeSource}
+              onChange={worktreeSource => onChange({ ...draft, worktreeSource })}/>
+          </label>}
         </fieldset>
         <div className="new-conversation-composer"
           onDragOver={event => { if (onFiles && event.dataTransfer.types.includes("Files")) event.preventDefault(); }}

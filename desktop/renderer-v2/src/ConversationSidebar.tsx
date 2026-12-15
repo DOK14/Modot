@@ -32,9 +32,9 @@ function initialExpansion() {
   );
 }
 
-function threadStatus(thread: Conversation): { state: string; text: import('./uiMessages').UiMessage } | undefined {
+function threadStatus(thread: Conversation, pendingApprovalFor?: string): { state: string; text: import('./uiMessages').UiMessage } | undefined {
   const runtime = thread.runtime;
-  if (runtime?.state === "waiting_approval" || runtime?.state === "needs_human") return { state: "waiting", text: "待回应" };
+  if (thread.id === pendingApprovalFor || runtime?.state === "waiting_approval" || runtime?.state === "needs_human") return { state: "waiting", text: "待回应" };
   if (runtime?.state === "unknown") return { state: "unknown", text: "状态待核对" };
   if (runtime?.active) return { state: "running", text: "运行中" };
   if (runtime?.state === "failed") return { state: "failed", text: "运行失败" };
@@ -47,12 +47,13 @@ function StatusDot({ state, text }: { state: string; text: string }) {
 
 export function ConversationSidebar({
   threads, selected, onSelect, onStartNewChat, revealedChat, scopeBusy, newChatBlockedReason, seen, onChanged,
-  onConversationDeleted,
+  onConversationDeleted, pendingApprovalFor,
   error, onSkills, entries, projects = emptyProjects, removedProjects = emptyProjects,
   onManageProjects, onRemoveProject, onRestoreProject, onCloseDrawer, conversationActive = true,
 }: {
   threads: Conversation[];
   selected: string;
+  pendingApprovalFor?: string;
   onSelect: (id: string) => void;
   onStartNewChat: (projectId: string | null) => void;
   revealedChat?: Pick<Conversation, "id" | "projectId">;
@@ -432,7 +433,7 @@ export function ConversationSidebar({
   }
 
   function renderRow(thread: Conversation) {
-    const runtime = threadStatus(thread);
+    const runtime = threadStatus(thread, pendingApprovalFor);
     const lastSeen = seen[thread.id] || 0;
     const cursor = thread.eventCursor ?? 0;
     const record = thread.eventCursor === null || cursor < lastSeen ? { state: "unknown", text: "记录待核对" as const }
@@ -526,7 +527,7 @@ export function ConversationSidebar({
     const record = (project.removed ? removedProjects : projects).find(item => item.id === project.id);
     const listId = "sidebar-project-" + encodeURIComponent(project.id);
     const hasCurrent = conversationActive && !expanded && project.matches.some(thread => thread.id === selected);
-    const hasWaiting = !expanded && project.matches.some(thread => threadStatus(thread)?.state === "waiting");
+    const hasWaiting = !expanded && project.matches.some(thread => threadStatus(thread, pendingApprovalFor)?.state === "waiting");
     const indicators = hasCurrent || hasWaiting ? listId + "-state" : undefined;
     return <section key={project.id} className="sidebar-project-group" data-project-group={project.id} aria-label={project.label}>
       <div className="sidebar-project-heading">

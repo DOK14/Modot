@@ -147,12 +147,14 @@ def for_action(root, thread, resource, ws, source, capability, *, stop=None, for
         captured = copy_context()
         stop = stop or current_stop()
         v.checkout = checkout
+        bound_checkout = C.checkout_snapshot(thread, resource)
         def access(need):
             if stop and stop():
                 raise W.Problem('cancelled', '用户已停止本轮，已保留草稿', 409)
             if permissions.RANK[permissions.profile(key[0])['mode']] < permissions.RANK[start_mode]:
                 raise W.Problem('approval_revoked', '本轮的权限已收紧', 403)
-            _, actual, _, _ = C.context_resource(root, key[2], need, register_workspace=False)
+            _, actual, _, _ = C.context_resource(root, key[2], need, register_workspace=False,
+                                                 bound_checkout=bound_checkout)
             if actual['path'] != ws['path']:
                 raise W.Problem('resource_denied', '工作目录或授权已变化', 403)
         v.guard = lambda: captured.copy().run(access, None)
@@ -161,7 +163,9 @@ def for_action(root, thread, resource, ws, source, capability, *, stop=None, for
             state = W.file_workspace_state(ws)
             if state != v.checkout:
                 raise W.Problem('checkout_changed', '工作树或分支已变化，未写回，草稿已保留', 409)
-            W.guard_workspace_writer(v.project, C.RuntimeView(), exclude_thread=thread['id'])
+            # View.publish 持有检出目录写锁，并在写入第一项之前核对整批文件的原版本。
+            W.guard_workspace_writer(v.project, C.RuntimeView(), exclude_thread=thread['id'],
+                                     allow_parallel_chat=W.parallel_project_chat(thread))
         v.publish_guard = publish_guard
         v.path_guard = lambda name, write: baseline.hit('write' if write else 'read', v.project / name, root=v.project)
         v.metadata = thread, resource, ws, source
@@ -169,10 +173,11 @@ def for_action(root, thread, resource, ws, source, capability, *, stop=None, for
         return v
 
 
-def resume(root, session, run, task, stop):
+def resume(root, session, run, task, stop, *, draft_ids=None):
     if not task or task.get('kind') == 'new':
         return []
-    views = list(_resume_candidates(session, task['id']))
+    views = [v for v in _resume_candidates(session, task['id'])
+             if draft_ids is None or v.marker.stem in draft_ids]
     if not views:
         return []
     resumed = []

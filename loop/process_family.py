@@ -73,9 +73,10 @@ def _active(kernel, handle):
     return info.active
 
 
-def job_quiet(name):
+def job_process_count(name):
+    """查询 Windows 作业中的活动进程数。作业已退出时返回 0，无法打开时返回 None。"""
     if os.name != "nt":
-        return True
+        return 0
     from ctypes import wintypes
     from . import isolate
 
@@ -85,11 +86,15 @@ def job_quiet(name):
     open_job.restype = wintypes.HANDLE
     handle = open_job(4, False, name)  # JOB_OBJECT_QUERY
     if not handle:
-        return ctypes.get_last_error() == 2  # ERROR_FILE_NOT_FOUND
+        return 0 if ctypes.get_last_error() == 2 else None  # ERROR_FILE_NOT_FOUND
     try:
-        return _active(kernel, handle) == 0
+        return _active(kernel, handle)
     finally:
         kernel.CloseHandle(handle)
+
+
+def job_quiet(name):
+    return job_process_count(name) == 0
 
 
 class Family:

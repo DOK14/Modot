@@ -113,13 +113,23 @@ def create(path, ident, *, staged):
     return item
 
 
-def read(item, offset):
+def read(item, offset, *, text_page=None, stopped=None):
     """Reuse bounded substantive reads for explicit text or binary requests."""
     from . import local_file_access
 
     if type(offset) is not int or offset < 0:
         raise W.Problem("invalid_offset", "请提供有效的文件读取位置。")
     path = verify(item)
+    if text_page and ('line' in text_page or 'cursor' in text_page):
+        from . import project_text
+
+        def filtered_page(stream, start, text):
+            verify(item, opened=stream)
+            return local_file_access._text_page(stream, start, text)[0]
+
+        result = project_text.read({'path': item['path']}, item['file'], text_page, stopped or (lambda: False),
+                                   filter_text=filtered_page)
+        return dict(result, ok=True, name=item["name"], source=dict(id=item["id"], hash=item["hash"]))
     result = local_file_access._file(path, io_path(path), offset, "text", None,
                                      verify_opened=lambda stream: verify(item, opened=stream))
     result["nextOffset"] = result.pop("next")

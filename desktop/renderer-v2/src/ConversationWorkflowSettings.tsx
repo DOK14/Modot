@@ -1,4 +1,5 @@
 // 设置里的会话诊断页签展示运行记录、产物和任务验收。草稿仍由聊天页持有。
+import { PanelVisible } from "./PanelVisibility";
 import { ApplicationPane } from "./ApplicationPane";
 import { ArtifactPane } from "./ArtifactPane";
 import { CodeActivity } from "./CodeActivity";
@@ -53,10 +54,13 @@ export function ConversationWorkflowSettings({
         <button key={id} data-workflow-target={id} aria-pressed={pane === id}
           onClick={() => onPane(id)}>{t(title)}</button>)}
     </nav>
+    <PanelVisible value={settingsVisible && pane === "materials"}>
     <section className="workflow-options" data-workflow-pane="materials" hidden={pane !== "materials"}>
       <ArtifactPane key={"artifacts:" + conversationId} conversationId={conversationId}
         focus={artifactFocus} onError={onError} onAsk={onAppendDraft}/>
     </section>
+    </PanelVisible>
+    <PanelVisible value={settingsVisible && pane === "task"}>
     <section className="workflow-options" data-workflow-pane="task" hidden={pane !== "task"}>
       {!thread?.subtaskOf &&
         <IntegrationPane key={"integrations:" + conversationId} conversationId={conversationId}
@@ -75,6 +79,8 @@ export function ConversationWorkflowSettings({
       <SubtaskPane key={conversationId} conversationId={conversationId} thread={thread}
         onSelect={onSelectConversation} onOpenTask={onOpenAgents} onDelegate={onAppendDraft}/>
     </section>
+    </PanelVisible>
+    <PanelVisible value={settingsVisible && pane === "records"}>
     <section className="workflow-options" data-workflow-pane="records" hidden={pane !== "records"}>
       <RuntimeModelBadge id={conversationId} runId={thread?.runtime?.run_id}/>
       {thread?.discussionOf &&
@@ -91,5 +97,6 @@ export function ConversationWorkflowSettings({
       <ApplicationPane key={"applications:" + conversationId} conversationId={conversationId}
         onError={onError} onFeedback={onAppendDraft}/>
     </section>
+    </PanelVisible>
   </>;
 }

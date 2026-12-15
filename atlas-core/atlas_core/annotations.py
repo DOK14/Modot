@@ -9,8 +9,8 @@ import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from .boundaries import BoundaryError, is_link, project_path_parts, project_root
-from .engine import cache_directory
+from .boundaries import BoundaryError, io_path, is_link, project_path_parts, project_root, resolved_path
+from .engine import cache_directory, cache_io_path
 from .shared_projects import _PACKAGE as _SHARED_PACKAGE, read_lock, write_lock
 
 
@@ -31,7 +31,7 @@ def _git_common_dir(root: Path) -> Path | None:
     """只读定位当前目录所属 Git 仓库的公共 .git 目录（同一仓库的主目录与所有 worktree 返回同一路径）。"""
     cur = root
     while True:
-        dot_git = cur / ".git"
+        dot_git = io_path(cur / ".git")
         try:
             info = dot_git.lstat()
         except OSError:
@@ -39,7 +39,7 @@ def _git_common_dir(root: Path) -> Path | None:
         if info is not None and not is_link(info):
             if dot_git.is_dir():
                 try:
-                    return dot_git.resolve()
+                    return resolved_path(dot_git)
                 except OSError:
                     return None
             if dot_git.is_file():
@@ -51,12 +51,12 @@ def _git_common_dir(root: Path) -> Path | None:
                     raw = first.split(":", 1)[1].strip()
                     gd = Path(raw)
                     try:
-                        gd = (cur / gd).resolve() if not gd.is_absolute() else gd.resolve()
-                        common_file = gd / "commondir"
+                        gd = resolved_path(cur / gd)
+                        common_file = io_path(gd / "commondir")
                         if common_file.is_file() and not is_link(common_file.lstat()):
                             rel = common_file.read_text(encoding="utf-8", errors="ignore").strip()
                             if rel:
-                                return (gd / rel).resolve()
+                                return resolved_path(gd / rel)
                         return gd
                     except OSError:
                         return None
@@ -71,8 +71,8 @@ def _repo_annotation_path(root: Path, cache_root: Path) -> tuple[Path | None, Pa
     common = _git_common_dir(root)
     if common is None:
         return None, None
-    resolved_cache = Path(cache_root).resolve()
-    if resolved_cache.is_relative_to(root):
+    resolved_cache = cache_io_path(cache_root).resolve()
+    if resolved_cache.is_relative_to(cache_io_path(root)):
         return None, None
     repo_id = sha256(os.path.normcase(str(common)).encode("utf-8")).hexdigest()
     repos_dir = resolved_cache / "repos" / repo_id
@@ -313,6 +313,7 @@ class AnnotationStore:
         self.root = project_root(root)
         self.cache_root = Path(cache_root).resolve()
         self.path = cache_directory(self.root, self.cache_root) / "annotations.json"
+        self._io_root = self.path.parent.parent
         self.repo_common_dir, self.repo_path = _repo_annotation_path(self.root, self.cache_root)
 
     @staticmethod
@@ -424,8 +425,8 @@ class AnnotationStore:
             return base, (None if file_sig is None else ("repo", file_sig))
         # 存量兼容：尚未建共享底座时按路径有序逐个短持锁读取同仓库兄弟检出目录，避免与 repo.lock 产生锁序反转。
         siblings: list[tuple[int, str, dict, tuple | None]] = []
-        if self.cache_root.exists():
-            pkg_paths = sorted(self.cache_root.glob(f"*/{_SHARED_PACKAGE}"), key=lambda p: str(p))
+        if self._io_root.exists():
+            pkg_paths = sorted(self._io_root.glob(f"*/{_SHARED_PACKAGE}"), key=lambda p: str(p))
             for pkg_path in pkg_paths:
                 ann_path = pkg_path.parent / "annotations.json"
                 if ann_path == self.path or not ann_path.exists():
@@ -439,7 +440,7 @@ class AnnotationStore:
                     if not isinstance(raw_path, str) or not raw_path:
                         continue
                     sibling_root = Path(raw_path)
-                    if not sibling_root.exists():
+                    if not io_path(sibling_root).exists():
                         continue
                     if _git_common_dir(sibling_root) != self.repo_common_dir:
                         continue
@@ -456,7 +457,8 @@ class AnnotationStore:
                     continue
                 count = self.count_entries(loaded)
                 if count > 0 or ann_sig is not None:
-                    siblings.append((count, str(ann_path), loaded, ann_sig))
+                    logical_path = self.cache_root / ann_path.relative_to(self._io_root)
+                    siblings.append((count, str(logical_path), loaded, ann_sig))
         if not siblings:
             return self._empty(), None
         # 签名按稳定路径顺序汇总，便于任何兄弟工作树（含旧宿主 9bb5d976）更新白话时立刻失效旧快照。
@@ -505,8 +507,8 @@ class AnnotationStore:
         candidates: list[Path] = [self.path]
         if self.repo_path is not None:
             candidates.append(self.repo_path)
-            if not self.repo_path.exists() and self.repo_common_dir is not None and self.cache_root.exists():
-                for pkg_path in sorted(self.cache_root.glob(f"*/{_SHARED_PACKAGE}"), key=lambda p: str(p)):
+            if not self.repo_path.exists() and self.repo_common_dir is not None and self._io_root.exists():
+                for pkg_path in sorted(self._io_root.glob(f"*/{_SHARED_PACKAGE}"), key=lambda p: str(p)):
                     ann_path = pkg_path.parent / "annotations.json"
                     if ann_path == self.path or not ann_path.exists():
                         continue
@@ -516,7 +518,7 @@ class AnnotationStore:
                         with pkg_path.open(encoding="utf-8") as handle:
                             header = json.loads(handle.readline())
                         raw_path = header.get("path") if isinstance(header, dict) else None
-                        if isinstance(raw_path, str) and raw_path and Path(raw_path).exists():
+                        if isinstance(raw_path, str) and raw_path and io_path(raw_path).exists():
                             if _git_common_dir(Path(raw_path)) == self.repo_common_dir:
                                 candidates.append(ann_path)
                     except (OSError, ValueError, BoundaryError):

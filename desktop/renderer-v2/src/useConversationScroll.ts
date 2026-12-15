@@ -3,6 +3,33 @@
 
 import { useCallback, useLayoutEffect, useRef, useState, type RefObject } from "react";
 
+// 两个阅读锚点都按事件顺序排列。折叠的工具步骤没有布局框，不参与定位。
+export function firstReadingRow(feed: HTMLElement, selector: string, top: number) {
+  const rows = feed.querySelectorAll<HTMLElement>(selector);
+  let start = 0, end = rows.length;
+  let found: HTMLElement | undefined;
+  while (start < end) {
+    const mid = (start + end) >>> 1;
+    let i = mid;
+    while (i < end && !rows[i].getClientRects().length) i++;
+    if (i === end) {
+      end = mid;
+    } else if (rows[i].getBoundingClientRect().bottom <= top + 8) {
+      start = i + 1;
+    } else {
+      found = rows[i];
+      end = mid;
+    }
+  }
+  return found;
+}
+
+// 思考框内还有内容时，不要翻动外层历史或取消正文跟随。
+export function scrollingThought(event: WheelEvent) {
+  const box = event.target instanceof Element && event.target.closest<HTMLElement>(".thought-block");
+  return !!box && (event.deltaY < 0 ? box.scrollTop > 0 : box.scrollTop + box.clientHeight < box.scrollHeight - 1);
+}
+
 /** Follow new output only while the reader stays at the bottom. */
 export function useConversationScroll(
   element: RefObject<HTMLElement | null>, owner: string, revision: string, paused = false, live = true,
@@ -68,8 +95,7 @@ export function useConversationScroll(
     // 保存当前视口第一条有效事件和相对位置，用于内容高度变化后还原。
     function rememberAnchor(){
       const top=el!.getBoundingClientRect().top;
-      const node=[...el!.querySelectorAll<HTMLElement>("[data-conversation-item-id]")]
-        .find(item=>item.getClientRects().length&&item.getBoundingClientRect().bottom>top+8);
+      const node=firstReadingRow(el!,"[data-conversation-item-id]",top);
       anchor=node?{node,offset:node.getBoundingClientRect().top-top}:undefined;
     }
     function restoreViewport() {
@@ -141,6 +167,7 @@ export function useConversationScroll(
     if(!following.current)rememberAnchor();
     const releaseRestore=()=>{pendingRestore.current=null;navigating.current=false;};
     const onWheel=(event:WheelEvent)=>{
+      if(scrollingThought(event))return;
       releaseRestore();
       if(event.deltaY<0){following.current=false;followedTop.current=null;}
     };

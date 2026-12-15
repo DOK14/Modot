@@ -1,6 +1,6 @@
 // 展示会话内已记录的调试进程和其可回查的状态、输出或位置。
 // 主要引用方包括 `AgentHome.tsx`。
-import { useQuery } from "@tanstack/react-query";
+import { usePanelQuery } from "./PanelVisibility";
 import { api } from "./client";
 import type { AgentDebugger } from "./generated";
 
@@ -11,7 +11,7 @@ export function DebugEvidence({
   conversationId: string;
   onWorkbench: () => void;
 }) {
-  const list = useQuery<{ debuggers: AgentDebugger[]; hasMore: boolean }>({
+  const list = usePanelQuery<{ debuggers: AgentDebugger[]; hasMore: boolean }>({
     queryKey: ["agent-debuggers", conversationId],
     queryFn: () =>
       api(

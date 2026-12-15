@@ -5,6 +5,10 @@
 import json
 import re
 from collections import Counter
+from copy import deepcopy
+from functools import lru_cache
+from .filelock import read_text
+from .windows_paths import io_path
 from . import workbench as W
 
 ROLES = ("planner", "executor", "reviewer")
@@ -317,7 +321,8 @@ def verify_run(root, run, db, evidence):
     refs = {
         s["record"]["offset"]: s["record"] for s in sources if s and s.get("record")
     }
-    evidence._verify_source(root, {"sourceRefs": list(refs.values())}, db)
+    # 一次查询共用一份原始日志，动作及其图片、视频、排版输出仍逐条核验。
+    references = list(refs.values())
     action_rows = db.execute(
         "SELECT data FROM actions WHERE run=? LIMIT 51", (run["id"],)
     ).fetchall()
@@ -327,7 +332,8 @@ def verify_run(root, run, db, evidence):
         if value.get("sourceUnverified"):
             provisional = True
         else:
-            evidence._verify_source(root, value, db)
+            references.extend(evidence._source_refs(value))
+    evidence._verify_source(root, {"sourceRefs": references}, db)
     return provisional
 
 
@@ -438,6 +444,28 @@ def _completion_acceptance_text(verify, contract_configured):
     return "未配置运行内验收"
 
 
+@lru_cache(maxsize=16)
+def _saved_progress(path, version):
+    """只复用同一文件版本的收尾信息，不把会话正文和工具历史常驻内存。"""
+    session = json.loads(read_text(path))
+    native = session.get("executorCompletion", {})
+    saved = dict(run_id=session.get("run_id"), executorCompletion=native)
+    if native.get("completion") and native.get("runId") == saved["run_id"]:
+        verify = session.get("verify") or {}
+        saved.update(status=session.get("status"),
+                     checks=_completion_check_text(verify.get("codeChecks") or {}),
+                     acceptance=_completion_acceptance_text(verify, bool(session.get("contract"))))
+    return saved
+
+
+def _session_progress(path):
+    try:
+        stat = io_path(path).stat()
+        return deepcopy(_saved_progress(path, (stat.st_ino, stat.st_mtime_ns, stat.st_size)))
+    except (OSError, ValueError):
+        return {}
+
+
 def _completion_facts(completion, session):
     """Render saved facts for one run without changing its outcome or obligations."""
     run = {
@@ -448,12 +476,7 @@ def _completion_facts(completion, session):
         run = {
             "budget": "本轮额度已用尽", "stuck": "本轮执行停滞", "interrupted": "本轮已中断",
         }.get(session.get("status"), run)
-    verify = session.get("verify") or {}
-    return dict(
-        run=run,
-        checks=_completion_check_text(verify.get("codeChecks") or {}),
-        acceptance=_completion_acceptance_text(verify, bool(session.get("contract"))),
-    )
+    return dict(run=run, checks=session["checks"], acceptance=session["acceptance"])
 
 
 def route(ident, parts, method, q, sv):
@@ -585,7 +608,7 @@ def route(ident, parts, method, q, sv):
         completion = None
         native_session = None
         if run:
-            session = W.read(root / 'session.json')
+            session = _session_progress(root / 'session.json')
             native = session.get('executorCompletion', {})
             if native.get('runId') == run['id']:
                 completion = native.get('completion')

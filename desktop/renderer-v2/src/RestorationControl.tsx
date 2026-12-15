@@ -1,7 +1,7 @@
 // 展示单文件恢复预览、计划授权和执行后的核对状态。
 // 主要引用方包括 `AgentHome.tsx` 和 `EvidenceInspector.tsx`。
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { usePanelQuery } from "./PanelVisibility";
 import { api, loadJSON, saveJSON } from "./client";
 import type {
   RestorationPlan,
@@ -28,7 +28,7 @@ export function RestorationHistory({
 }) {
   const [selected, setSelected] = useState(""),
     [before, setBefore] = useState<number | null>(null);
-  const query = useQuery<RestorationPage>({
+  const query = usePanelQuery<RestorationPage>({
     queryKey: ["restoration-plans", conversationId, before],
     queryFn: () =>
       api(
@@ -99,13 +99,13 @@ export function RestorationControl({
     [showBaseline, setShowBaseline] = useState(false),
     [after, setAfter] = useState(0);
   const base = `/api/v2/conversations/threads/${conversationId}/restorations`;
-  const query = useQuery<RestorationPlan>({
+  const query = usePanelQuery<RestorationPlan>({
     queryKey: ["restoration", conversationId, planId],
     queryFn: () => api(base + "/" + planId),
     enabled: !!planId,
     refetchInterval: planId ? 3000 : false,
   });
-  const baseline = useQuery<RestorationBaseline>({
+  const baseline = usePanelQuery<RestorationBaseline>({
     queryKey: ["restoration-baseline", conversationId, planId, after],
     queryFn: () => api(base + "/" + planId + "/baseline?after=" + after),
     enabled: !!planId && showBaseline,

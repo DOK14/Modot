@@ -1,7 +1,7 @@
-"""Discover retained, role-local evidence without replaying the action or reading its output."""
+"""Discover retained actions in the current conversation or a named project peer."""
 # 主要引用方包括 `tools.py`。
 import json
-from . import context_archive as archive, event_index, evidence, projects, workbench as W
+from . import context_archive as archive, event_index, evidence, projects, shared_conversations, workbench as W
 from .context_manager import fingerprint
 from .evidence_redaction import redact, terminal_command
 
@@ -32,11 +32,20 @@ def _action(row, records, thread, root, directory, allowed, upper, role, scopes,
         return dict(item, access='source_unverified')
     args = record.get('input')
     try:
-        evidence.check_history_scope(thread['id'], root, record, allowed, scopes=scopes, archive_dir=directory)
+        resource = evidence.check_history_scope(thread['id'], root, record, allowed, scopes=scopes,
+                                                archive_dir=directory, reader_id=scopes.get('reader'))
     except W.Problem as error:
         item['historicalState'] = item.pop('state')
         return dict(item, access=error.code, accessMessage=redact(error.message))
+    if resource and resource.get('checkoutName'):
+        item.update(checkoutName=redact(resource['checkoutName']), repositoryId=resource['repositoryId'],
+                    repositoryName=redact(resource['repositoryName']))
+    if resource and resource.get('kind') == 'attachment':
+        # 附件读取通常只传编号。用刚核对过的附件补全原名，撤销后不再匹配这些标签。
+        item.update(attachmentName=redact(resource['name']), resourceId=resource['id'])
     ref = dict(action_id=aid, run_id=run, evidence_revision=evidence.revision(record))
+    if scopes.get('reader'):
+        ref['conversation_id'] = thread['id']
     retained = record.get('output') or {}
     has_output = retained.get('state') == 'retained' and retained.get('id') == aid
     if has_output:
@@ -68,28 +77,49 @@ def _checkpoint(row, root, directory, thread, allowed, role):
             return dict(item, access='evidence_changed')
         messages = record['original']['messages']
         span = (record.get('workSummary') or {}).get('archive') or {}
-        groups = record.get('handoff', {}).get('retiredGroups', [])
+        handoff = record.get('handoff', {})
+        groups = handoff.get('retiredGroups', [])
         if groups:
-            first = groups[0]['firstIndex']
-            archive._checked_message(root, directory, thread, role, ident, first, allowed, set(), record=record)
-            return dict(item, access='available', firstIndex=first, endExclusive=groups[-1]['endExclusive'],
-                        retiredGroupCount=len(groups), retiredRanges=[
-                            dict(firstIndex=g['firstIndex'], endExclusive=g['endExclusive']) for g in groups[:20]],
-                        read=dict(tool='read_context_history', arguments=dict(checkpoint_id=ident, message_index=first)))
-        end = min(len(messages), span.get('end_message_index', len(messages)))
-        retired = set(record.get('handoff', {}).get('retiredUserIndices', []))
-        index = next((i for i in range(end) if messages[i].get('role') in {'assistant', 'tool'} or i in retired), None)
-        if index is None:
-            return dict(item, access='record_only')
-        archive._checked_message(root, directory, thread, role, ident, index, allowed, set(), record=record)
-        return dict(item, access='available', firstIndex=index, endExclusive=end,
-                    read=dict(tool='read_context_history', arguments=dict(checkpoint_id=ident, message_index=index)))
+            end = groups[-1]['endExclusive']
+            indices = (i for g in groups for i in range(g['firstIndex'], g['endExclusive']))
+        else:
+            end = min(len(messages), span.get('end_message_index', len(messages)))
+            indices = range(end)
+        from .history_compaction import FORMAT
+        retired = set(handoff.get('retiredUserIndices', [])) if handoff.get('summaryFormat') == FORMAT else set()
+        captured = archive._checkpoint_scope(record, thread, role, allowed)
+        denied = None
+        for index in indices:
+            # 旧树的一次调用可能排在开头。只推荐能按原入口实际读出的消息。
+            try:
+                _, message = archive._message_from_record(root, directory, thread, role, ident, index,
+                                                         allowed, set(), record, captured)
+            except W.Problem as error:
+                denied = denied or error.code
+                continue
+            if message.get('role') not in {'assistant', 'tool'} and not (
+                    message.get('role') == 'user' and index in retired):
+                continue
+            if groups:
+                item.update(retiredGroupCount=len(groups), retiredRanges=[
+                    dict(firstIndex=g['firstIndex'], endExclusive=g['endExclusive']) for g in groups[:20]])
+            return dict(item, access='available', firstIndex=index, endExclusive=end,
+                        read=dict(tool='read_context_history', arguments=dict(checkpoint_id=ident, message_index=index)))
+        return dict(item, access=denied or 'record_only')
     except W.Problem as error:
         return dict(item, access=error.code)
 
 
-def search(root, contains='', kind='all', run_id=None, cursor=None, access=None):
+def search(root, contains='', kind='all', run_id=None, cursor=None, access=None, conversation_id=None):
     owner, thread, directory = archive._owned_history(root)
+    reader = None
+    if conversation_id is not None and conversation_id != thread['id']:
+        reader = thread['id']
+        thread = shared_conversations.receipt_source(reader, conversation_id)
+        directory = shared_conversations._directory(conversation_id)
+        if kind not in ('action', 'all'):
+            raise W.Problem('invalid_filter', '跨会话查动作请用 action，公开问答请用 read_shared_conversation')
+        kind = 'action'
     role = owner.get('role') or 'executor'
     if (not isinstance(contains, str) or len(contains)>120 or kind not in ('all','action','dialogue','checkpoint')
             or (run_id is not None and (not isinstance(run_id,str) or len(run_id)>128))
@@ -129,8 +159,9 @@ def search(root, contains='', kind='all', run_id=None, cursor=None, access=None)
                 by_id = False
     generation = cursor.get('generation') if cursor else None
     gap = catching_up = False
-    allowed = projects.history_read_resources(thread['id'])
-    scopes, items = {}, []
+    allowed = projects.history_read_resources(thread['id']) if kind in ('all', 'checkpoint') else {}
+    scopes, items = {'reader': reader}, []
+    action_grants = projects.receipt_resources(thread['id'], reader) if kind != 'checkpoint' else {}
     # The event index already limits bytes per physical page. Bound sparse searches as well.
     for _ in range(8):
         rows, _, meta = event_index.page(events, tail=True, limit=256, before_position=before)
@@ -141,7 +172,8 @@ def search(root, contains='', kind='all', run_id=None, cursor=None, access=None)
         rows = [row for row in rows if not (row.get('agent_id') or row.get('childId'))
                 and archive.own_public_role(row, role)
                 and (row.get('run_id') == run_id if run_id else row.get('run_id') != owner['runId'])]
-        for position, item in _matches(rows, kind, needle, root, thread, directory, allowed, upper, role, scopes, meta):
+        for position, item in _matches(rows, kind, needle, root, thread, directory, allowed, upper, role, scopes, meta,
+                                       action_grants):
             if access is not None and item.get('access') != access:
                 continue
             items.append(item)
@@ -160,7 +192,7 @@ def search(root, contains='', kind='all', run_id=None, cursor=None, access=None)
                 catchingUp=catching_up, gap=gap)
 
 
-def _matches(rows, kind, needle, root, thread, directory, allowed, upper, role, scopes, meta):
+def _matches(rows, kind, needle, root, thread, directory, allowed, upper, role, scopes, meta, action_grants):
     records = {}
     ids = {r['action_id'] for r in rows if kind in ('all', 'action') and isinstance(r.get('action_id'), str)}
     if ids:
@@ -175,12 +207,13 @@ def _matches(rows, kind, needle, root, thread, directory, allowed, upper, role, 
             meta['catchingUp'] = meta['catchingUp'] or state.get('catchingUp', False)
     for row in reversed(rows):
         position = row['sourceOffset']
-        item = (_action(row, records, thread, root, directory, allowed, upper, role, scopes, needle)
+        item = (_action(row, records, thread, root, directory, action_grants, upper, role, scopes, needle)
                 if kind in ('all', 'action') else None)
         match = ''
         if item:
             match = ' '.join(str(item.get(k) or '') for k in (
-                'tool', 'actionId', 'runId', 'state', 'historicalState', 'access', 'accessMessage', *ACTION_LABELS,
+                'tool', 'actionId', 'runId', 'state', 'historicalState', 'access', 'accessMessage', 'checkoutName',
+                'repositoryId', 'repositoryName', 'attachmentName', 'resourceId', *ACTION_LABELS,
             ))
         elif (kind in ('all', 'checkpoint') and row.get('act') == 'context_compaction'
               and row.get('state') == 'completed'):
@@ -189,7 +222,7 @@ def _matches(rows, kind, needle, root, thread, directory, allowed, upper, role, 
                 continue
             item = _checkpoint(row, root, directory, thread, allowed, role)
         elif kind in ('all', 'dialogue') and (turn:=archive.public_turn(row, 160)):
-            if not archive._reply_visible(row, directory, allowed, scopes):
+            if not archive._reply_visible(row, directory, action_grants, scopes, root):
                 continue
             match, truncated = archive.dialogue_source(row)
             item = dict(kind='dialogue', role=turn['role'], runId=row.get('run_id'), seq=row['seq'],

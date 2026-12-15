@@ -1,7 +1,7 @@
 // 管理当前会话的版本化交付要求、证据覆盖、发现与人工验收决定。
 // 主要引用方包括 `AgentHome.tsx`。
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { usePanelQuery } from "./PanelVisibility";
 import { api, APIError, loadJSON, saveJSON } from "./client";
 import type {
   Artifact,
@@ -114,14 +114,14 @@ export function DeliveryReview({
   const [pending, setPending] = useState<Record<string, unknown> | null>(() =>
     loadJSON(pendingKey, null),
   );
-  const outputs = useQuery<{ artifacts: Artifact[] }>({
+  const outputs = usePanelQuery<{ artifacts: Artifact[] }>({
     queryKey: ["delivery-artifacts", conversationId],
     queryFn: () => api(base + "/artifacts"),
     enabled: open,
     refetchInterval: open ? 5000 : false,
   });
   const [kind, id] = selection.split(":");
-  const query = useQuery<DeliveryOverview>({
+  const query = usePanelQuery<DeliveryOverview>({
     queryKey: [
       "delivery",
       conversationId,
@@ -146,7 +146,7 @@ export function DeliveryReview({
     enabled: open,
     refetchInterval: open ? 5000 : false,
   });
-  const actions = useQuery<EvidencePage>({
+  const actions = usePanelQuery<EvidencePage>({
     queryKey: ["delivery-actions", conversationId],
     queryFn: () => api(base + "/evidence?tool=run_project_check"),
     enabled: open && !!id,

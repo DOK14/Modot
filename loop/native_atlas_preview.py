@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 from secrets import token_hex
 from threading import Lock, Thread
+from typing import Callable
 
 from . import atlas_observations, baseline, change_history, change_ranges, index, leaks, native_atlas, workbench as W
 
@@ -18,7 +19,7 @@ from atlas_core.boundaries import BoundaryError, CONFIG_NAME, parse_boundaries
 from atlas_core.engine import AtlasEngine, ScanLimits, Snapshot, _source_text, source_digest
 from atlas_core.git_compare import local_master_revision, symbol_unified_diff, unified_source_diff
 from atlas_core.graph import build_graph
-from atlas_core.shared_projects import SharedProjects, shared_cache_root
+from atlas_core.shared_projects import SharedProjects, shared_cache_root, symbol_chunks
 from atlas_core.ts_extractor import TypeScriptExtractionError, TypeScriptExtractor
 from atlas_core.turns import (
     baseline_is_current, merge_turn_bundle, repository_turns, resolve_repository_turn, same_repository,
@@ -49,6 +50,31 @@ class _Source:
 
 
 @dataclass(frozen=True)
+class _LiveCheckout:
+    sources: dict
+    protected: Callable
+    has_git: bool
+    head: str
+    skipped: bool
+    runtime: tuple
+
+    def version(self):
+        # 读取顺序由 _live_sources 固定。按原始字节比较，保留换行和非符号文件的变化。
+        files = W.digest(_encode([(path, W.digest(raw)) for path, raw in self.sources.items()]).encode())
+        return self.has_git, self.head, self.skipped, self.runtime, files
+
+
+@dataclass(frozen=True)
+class _ViewInputs:
+    checkout: tuple
+    annotation_signature: tuple | None
+    branch: str
+    can_compare_master: bool
+    timeline_digest: str
+    shared_revision: str | None
+
+
+@dataclass(frozen=True)
 class _View:
     revision: str
     pages: dict
@@ -63,6 +89,18 @@ class _View:
     working_changed_count: int | None
     source_auth: dict | None = None
     timeline_sources: tuple = ()
+    # 复用前核对检出和图谱输入，不保留整份源码或解析树。
+    inputs: _ViewInputs | None = None
+    live_revision: str | None = None
+    _symbol_lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
+
+    @property
+    def symbol_pages(self):
+        # 首次读取完整符号区才编码。只让同一视图的符号请求等待，搜索和单文件下钻直接读结构化数据。
+        with self._symbol_lock:
+            if "symbols" not in self.pages:
+                self.pages["symbols"] = _SymbolPages(self.symbols, _encode)
+            return self.pages["symbols"]
 
 
 # snapshot 保存提取结果，sources 是这次进入提取器的原始字节，键为检出目录内的相对路径。
@@ -95,7 +133,15 @@ class _FileVersions:
     after: _SourceVersion | None
 
 
+@dataclass
+class _PendingView:
+    lock: Lock = field(default_factory=Lock)
+    users: int = 0
+    view: _View | None = None
+
+
 _CACHE_LOCK = Lock()
+_PENDING_VIEWS = {}
 _VIEWS = OrderedDict()
 _MAX_VIEWS = 4
 _PUBLICATION_LOCK = Lock()
@@ -211,7 +257,7 @@ def _working_head(root):
 
 
 # scope 来自界面选项：working 用当前 HEAD 对照磁盘，master 则用当前检出可读的本地 master 对照磁盘。
-def _workspace(auth, scope):
+def _live_inputs(auth, scope):
     native_atlas._recheck(auth)
     root = Path(auth["path"])
     protected = baseline.read_snapshot_guard()
@@ -224,18 +270,24 @@ def _workspace(auth, scope):
             raise W.Problem("atlas_master_missing", "当前代码目录没有本地 master 分支。", 409)
     elif has_git:
         head = _working_head(root)
+    return _LiveCheckout(live, protected, has_git, head, skipped, native_atlas._host_runtime())
+
+
+def _workspace(auth, scope, checkout=None):
+    root = Path(auth["path"])
+    checkout = checkout or _live_inputs(auth, scope)
+    live, head, skipped = checkout.sources, checkout.head, checkout.skipped
     saved, objects = {}, {}
     if head:
         if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head):
             raise BoundaryError("Git 基线标识不可核对")
-        objects, links, base_skipped = native_atlas._git_tree(root, head, protected, local_only=True)
+        objects, links, base_skipped = native_atlas._git_tree(root, head, checkout.protected, local_only=True)
         saved = native_atlas._git_contents(root, objects, live, local_only=True)
         parse_boundaries(saved.get(CONFIG_NAME), links=links)
         skipped = skipped or base_skipped
     native_atlas._recheck(auth)
 
-    runtime = native_atlas._host_runtime()
-    with _engine(root, runtime) as engine:
+    with _engine(root, checkout.runtime) as engine:
         after = _snapshot(engine, live)
         before = _snapshot(engine, saved) if head else after
 
@@ -244,14 +296,14 @@ def _workspace(auth, scope):
         notice = f"工作区相对本地 master（{head[:12]}）的结构变化。"
     if skipped:
         notice += " 部分源文件超过现有读取上限。"
-    if not runtime and any(Path(path).suffix.casefold() in native_atlas._JS_SUFFIXES
+    if not checkout.runtime and any(Path(path).suffix.casefold() in native_atlas._JS_SUFFIXES
                            for sources in (live, saved) for path in sources):
         notice += " TypeScript 编译器不可用，未提取 TypeScript 和 JavaScript 结构。"
     native_atlas._recheck(auth)
     # Atlas can otherwise read project manifests and READMEs outside the native scan.
     current = _Projection(replace(after, project_root=""), live)
     prior = _Projection(replace(before, project_root=""), saved, "git", objects) if head else current
-    return _Workspace(prior, current, has_git, head, notice)
+    return _Workspace(prior, current, checkout.has_git, head, notice)
 
 
 def workspace_snapshots(auth):
@@ -312,8 +364,6 @@ def _ledger_projection(auth, ledger, files, revision):
 
 # 历史范围按工作间改动记录或当前会话的图谱台账回读当时版本。baseline/unrecorded 用封存版本对照活体工作区。
 def _scope_workspace(auth, scope, ledger):
-    if scope in {"working", "master"}:
-        return _workspace(auth, scope)
     if scope == "task" or scope.startswith("run:"):
         return _retained_workspace(auth, scope)
 
@@ -439,7 +489,7 @@ def _recheck_source(auth, source):
     native_atlas._recheck(source)
 
 
-def _timeline(auth, workspace, scope, can_compare_master, changed_count, ledger, sources):
+def _timeline(auth, scope, can_compare_master, changed_count, ledger, sources, *, live_revision, has_git):
     if scope == "working":
         working_count = changed_count
     else:
@@ -447,8 +497,8 @@ def _timeline(auth, workspace, scope, can_compare_master, changed_count, ledger,
             working_view = _VIEWS.get(_view_key(auth))
         working_count = working_view.working_changed_count if working_view is not None else None
     timeline = ledger.timeline_summary(
-        current_revision=workspace.after.snapshot.revision if workspace.after.kind == "live" else None,
-        working_changed_count=working_count or 0, has_git=workspace.has_git,
+        current_revision=live_revision,
+        working_changed_count=working_count or 0, has_git=has_git,
         can_compare_master=can_compare_master, active_scope=scope,
     )
     timeline.update(retainedScopes=_retained_scopes(auth))
@@ -568,16 +618,48 @@ def annotation_graph(auth, *, snapshots=None, guard=None):
     return workspace.before.snapshot, workspace.after.snapshot, notes, graph
 
 
+def _view_inputs(version, signature, branch, can_compare_master, timeline, shared_entry):
+    if version is None:
+        return None
+    return _ViewInputs(version, signature, branch, can_compare_master, W.digest(_encode(timeline).encode()),
+                       shared_entry["revision"] if shared_entry else None)
+
+
 # revision 是这次生成的视图标识，区别于源码快照摘要和 scopeRevision。共享缓存只接收核对过授权的工作区视图。
-def _make_view(auth, scope="working"):
+def _make_view(auth, scope="working", *, previous=None):
     from .atlas_annotations import turn_ledger
 
     ledger = turn_ledger(auth)
     sources, bindings = _repository_sources(auth)
-    # The tab and its menu still belong to the entry session. Only the selected
-    # historical turn, annotations and source versions come from its original owner.
+    version = None
+    branch = ""
+    cache = shared_cache_root()
+    shared = SharedProjects(cache) if scope == "working" else None
     source = auth
-    if scope.startswith("repo:"):
+    if scope in {"working", "master"}:
+        root = Path(auth["path"])
+        checkout = _live_inputs(auth, scope)
+        version = checkout.version()
+        can_compare_master = scope == "master" or bool(checkout.has_git and _master_revision(root))
+        if shared and checkout.head:
+            branch = native_atlas._git(root, ["symbolic-ref", "--quiet", "--short", "HEAD"], accepted=(0, 1),
+                                       local_only=True).decode("utf-8").strip()
+        if (previous is not None and previous.inputs.checkout == version
+                and previous.timeline_sources == tuple(bindings.values())):
+            timeline = _timeline(auth, scope, can_compare_master, previous.working_changed_count, ledger, sources,
+                                 live_revision=previous.live_revision, has_git=checkout.has_git)
+            signature = AnnotationStore(root, cache).disk_signature()
+            current = shared.metadata(shared.project_id(root)) if shared else None
+            if (not shared or current) and previous.inputs == _view_inputs(
+                    version, signature, branch, can_compare_master, timeline, current):
+                native_atlas._recheck(auth)
+                for binding in bindings.values():
+                    _recheck_source(auth, binding)
+                return previous
+        # 若检出有变化，用刚核对过的源码构建，不再扫一次磁盘。
+        workspace = _workspace(auth, scope, checkout)
+    elif scope.startswith("repo:"):
+        # 标签和菜单归入口会话；历史轮次、白话和源码来自原会话的检出目录。
         selected = resolve_repository_turn(ledger, sources, scope)
         if selected is None:
             raise W.Problem("atlas_turn_missing", "当前仓库没有这条可读取的历史轮次，请刷新图谱", 404)
@@ -589,36 +671,38 @@ def _make_view(auth, scope="working"):
     else:
         workspace = _scope_workspace(auth, scope, ledger)
     root = Path(source["path"])
-    cache = shared_cache_root()
     annotations = AnnotationStore(root, cache)
-    shared = SharedProjects(cache) if scope == "working" else None
+    published = None
     revision = token_hex(32)
-    can_compare_master = scope == "master" or bool(workspace.has_git and _master_revision(Path(auth["path"])))
-    branch = (native_atlas._git(root, ["symbolic-ref", "--quiet", "--short", "HEAD"], accepted=(0, 1),
-                                local_only=True).decode("utf-8").strip()
-              if shared and workspace.baseline_revision else "")
+    if version is None:
+        can_compare_master = bool(workspace.has_git and _master_revision(Path(auth["path"])))
+    live_revision = workspace.after.snapshot.revision if workspace.after.kind == "live" else None
     for _ in range(2):
         notes, signature = annotations.snapshot()
         graph = _annotated_graph(source, workspace, annotations, notes,
                                  scope=scope, run_id=auth["conversationId"])
         graph["scope"]["projectRoot"] = str(root)
         changed = graph["overview"]["impact"]["changedFileCount"]
+        timeline = _timeline(auth, scope, can_compare_master, changed, ledger, sources,
+                             live_revision=live_revision, has_git=workspace.has_git)
         graph.update(
             runId=auth["conversationId"], revision=revision, activeScope=scope,
             projectName=root.name, hasGit=workspace.has_git,
             canCompareMaster=can_compare_master, notice=workspace.notice,
-            timeline=_timeline(auth, workspace, scope, can_compare_master, changed, ledger, sources),
+            timeline=timeline,
         )
         sanitized = _redact_graph(graph)
+        del graph
         native_atlas._recheck(auth)
         for binding in bindings.values():
             _recheck_source(auth, binding)
-        if shared is None or shared.publish(
-            root, sanitized, host="Modot", branch=branch, annotation_signature=signature,
-        ) is not None:
+        if shared is None:
+            break
+        published = shared.publish(root, sanitized, host="Modot", branch=branch, annotation_signature=signature)
+        if published is not None:
             break
     symbols = sanitized.pop("symbols")
-    pages = {"overview": _encode(sanitized), "symbols": _encode(symbols)}
+    pages = {"overview": _encode(sanitized)}
     versions = _file_versions(workspace)
     return _View(revision, pages, _locations(workspace.before.snapshot, workspace.after.snapshot, versions),
                  workspace.after.snapshot.files, versions,
@@ -627,7 +711,8 @@ def _make_view(auth, scope="working"):
                  sanitized["overview"], symbols, workspace.after.kind == "live",
                  working_changed_count=changed if scope == "working" else None,
                  source_auth=source if source is not auth else None,
-                 timeline_sources=tuple(bindings.values()))
+                 timeline_sources=tuple(bindings.values()), live_revision=live_revision,
+                 inputs=_view_inputs(version, signature, branch, can_compare_master, timeline, published))
 
 
 def _encode(data):
@@ -737,57 +822,119 @@ def _file_symbols(auth, view, path):
     external = [edge for edge in symbols["externalEdges"] if path in
                 (edge.get("sourcePath"), edge.get("targetPath"))]
     peer_ids = {edge[key] for edge in external for key in ("source", "target")}
-    peers = [dict(id=node["id"], path=node["path"], name=node["name"],
-                  qualifiedName=node.get("qualifiedName", node["name"]), kind=node.get("kind", "function"),
-                  startLine=node.get("startLine", 1), endLine=node.get("endLine", 1))
-             for node in symbols["nodes"] if node["id"] in peer_ids and node["path"] != path]
+    peers = [_peer(node) for node in symbols["nodes"] if node["id"] in peer_ids and node["path"] != path]
     return dict(path=path, nodes=nodes, internalEdges=internal, externalEdges=external, peerNodes=peers)
 
 
-def _search(view, query, mode):
-    term = query.strip().casefold()
-    results = []
+def _peer(node):
+    return dict(id=node["id"], path=node["path"], name=node["name"],
+                qualifiedName=node.get("qualifiedName", node["name"]), kind=node.get("kind", "function"),
+                startLine=node.get("startLine", 1), endLine=node.get("endLine", 1))
+
+
+def _search_fields(item):
+    name = item.get("qualifiedName") or item.get("name") or Path(item["path"]).name
+    description = item.get("summary") or item.get("doc") or item.get("scope") or ""
+    return name, description
+
+
+def _search_entry(item, reference, *, shared_kind=None):
+    # 共享项目原先在画布内按层搜索，会话图按展示名称和说明搜索。
+    # 保留各自原有的命中顺序，新增字段只补空位，避免挤掉第 40 条。
+    name = item.get("name")
+    path = item.get("path")
+    summary = item.get("summary")
+    facts = item.get("facts") or ()
+    capabilities = item.get("capabilities") or ()
+    if shared_kind == "symbol":
+        primary = (name, item.get("qualifiedName"), path, item.get("doc"))
+    elif shared_kind == "module":
+        primary = (item.get("id"), name, summary, *capabilities)
+    elif shared_kind == "submodule":
+        primary = (name, item.get("moduleId"), summary)
+    elif shared_kind == "file":
+        primary = (path, summary, *facts)
+    else:
+        primary = (*_search_fields(item), path, item.get("id"), item.get("moduleId"), *(facts or capabilities))
+    fields = (name, item.get("qualifiedName"), path, item.get("id"), item.get("moduleId"),
+              summary, item.get("doc"), item.get("scope"), *facts, *capabilities)
+    text = " ".join(filter(None, primary))
+    extra = " ".join(field for field in fields if field and field not in primary)
+    return (text.casefold().encode("utf-8"), extra.casefold().encode("utf-8"),
+            item.get("change", "unchanged") != "unchanged", bool(item.get("orphan")), reference)
+
+
+def _search_graph(overview, symbol_entries, query, mode, resolve, *, shared=False):
+    keyword = query.strip().casefold()
+    term = keyword.encode("utf-8")
+    matches, additional = [], []
     total = 0
-    groups = (("module", "功能", view.overview["modules"]),
-              ("submodule", "结构", view.overview.get("submodules", ())),
-              ("file", "代码", view.overview["files"]),
-              ("symbol", "函数", view.symbols["nodes"]))
-    for kind, tag, entries in groups:
-        for item in entries:
-            if mode == "changed" and item.get("change", "unchanged") == "unchanged":
+    groups = (("module", "功能", overview.get("modules", ())),
+              ("submodule", "结构", overview.get("submodules", ())),
+              ("file", "代码", overview["files"]),
+              ("symbol", "函数", None))
+    for kind, tag, rows in groups:
+        if mode == "orphan" and kind != "symbol":
+            continue
+        entries = symbol_entries if kind == "symbol" else (
+            _search_entry(row, row, shared_kind=kind if shared else None) for row in rows)
+        for text, extra, changed, orphan, ref in entries:
+            if (mode == "changed" and not changed) or (mode == "orphan" and not orphan):
                 continue
-            if mode == "orphan" and (kind != "symbol" or not item.get("orphan")):
-                continue
-            path = item.get("path")
-            name = item.get("qualifiedName") or item.get("name") or Path(path).name
-            description = item.get("summary") or item.get("doc") or item.get("scope") or ""
-            fields = [name, description, path or "", item.get("id") or "", item.get("moduleId") or ""]
-            fields.extend(item.get("facts") or item.get("capabilities") or ())
-            if term and term not in " ".join(fields).casefold():
+            if not term or term in text:
+                bucket = matches
+            elif term in extra:
+                bucket = additional
+            else:
                 continue
             total += 1
-            if len(results) == 40:
-                continue
-            location = f"{path}:{item['startLine']}" if kind == "symbol" else path
-            result = dict(kind=kind, tag=tag, id=item.get("id") or path, name=name,
-                          sub=f"{location} · {description}" if location and description else location or description)
-            if path:
-                result["path"] = path
-            if kind == "module":
-                result["moduleId"] = item["id"]
-            if kind == "submodule":
-                result["submoduleId"] = item["id"]
-            for field in ("moduleId", "submoduleId"):
-                if item.get(field):
-                    result[field] = item[field]
-            results.append(result)
+            if len(bucket) < 40:
+                bucket.append((kind, tag, ref))
+
+    # 共享图只按字节位置读取最终展示的节点，后面的命中只参与计数。
+    results = []
+    for kind, tag, ref in (matches + additional)[:40]:
+        item = resolve(ref) if kind == "symbol" else ref
+        path = item.get("path")
+        name, description = _search_fields(item)
+        if kind == "symbol" and item.get("doc"):
+            # 共享预览原来展示原注释，搜索白话时让用户能看见命中的那句话。
+            if shared:
+                description = item["doc"]
+            if keyword and keyword not in description.casefold():
+                for source in (item.get("summary"), item["doc"]):
+                    if source and keyword in source.casefold():
+                        description = source
+                        break
+        location = f"{path}:{item['startLine']}" if kind == "symbol" else path
+        result = dict(kind=kind, tag=tag, id=item.get("id") or path, name=name,
+                      sub=f"{location} · {description}" if location and description else location or description)
+        if path:
+            result["path"] = path
+        if kind == "module":
+            result["moduleId"] = item["id"]
+        if kind == "submodule":
+            result["submoduleId"] = item["id"]
+        for field in ("moduleId", "submoduleId"):
+            if item.get(field):
+                result[field] = item[field]
+        results.append(result)
     return dict(results=results, totalMatched=total)
+
+
+def _search(view, query, mode):
+    nodes = (_search_entry(node, node) for node in view.symbols["nodes"])
+    return _search_graph(view.overview, nodes, query, mode, lambda node: node)
 
 
 def _query_args(query):
     if any(len(values) != 1 or (key != "query" and not values[0]) for key, values in query.items()):
         raise W.Problem("atlas_arguments", "图谱预览参数缺失或重复")
-    return {key: values[0] for key, values in query.items()}
+    args = {key: values[0] for key, values in query.items()}
+    # HTTP 的 parse_qs 会省略 query=，空搜索仍应按所选筛选项列出结果。
+    if args.get("section") == "search":
+        args.setdefault("query", "")
+    return args
 
 
 def _page_offset(args):
@@ -806,6 +953,28 @@ def _page_arguments(query, required):
     return args, _page_offset(args)
 
 
+class _SymbolPages:
+    """按原字符偏移续读，各批独立保存，避免一条表情把几十 MB 的符号串整体扩成四倍。"""
+
+    def __init__(self, symbols, encode):
+        self.parts = tuple(symbol_chunks(symbols, encode))
+        self.size = sum(map(len, self.parts))
+
+    def __len__(self):
+        return self.size
+
+    def page(self, start, end):
+        pieces = []
+        for part in self.parts:
+            if start < len(part):
+                pieces.append(part[max(start, 0):end])
+            start -= len(part)
+            end -= len(part)
+            if end <= 0:
+                break
+        return "".join(pieces)
+
+
 # content 是已序列化的 JSON。offset 与 page_chars 都按 Python 字符切片，
 # pageRevision 绑定视图、区段及文件/符号，供客户端在续页时核对没有串读。
 def _page(content, revision, section, args, offset, page_chars):
@@ -818,7 +987,8 @@ def _page(content, revision, section, args, offset, page_chars):
         raise W.Problem("atlas_cursor", "图谱续读位置已超出当前图谱")
     end = offset + page_chars
     return dict(pageRevision=page_revision, offset=offset,
-                nextOffset=end if end < len(content) else None, chunk=content[offset:end])
+                nextOffset=end if end < len(content) else None,
+                chunk=content.page(offset, end) if isinstance(content, _SymbolPages) else content[offset:end])
 
 
 def _arguments(query):
@@ -861,6 +1031,32 @@ def _view_key(auth, scope="working"):
             auth["path"], auth["projectId"], scope)
 
 
+def _overview(auth, scope, *, display=True):
+    key = _view_key(auth, scope)
+    if scope not in {"working", "master"}:
+        view = _make_view(auth, scope)
+        _remember(key, view)
+        return view
+    # 切走不会终止已经开始的首图请求。仅同一授权、同一检出、同一范围的
+    # 重叠请求排在一起；别的会话和已有图谱的续页不必等待。
+    with _CACHE_LOCK:
+        pending = _PENDING_VIEWS.get(key)
+        if pending is None:
+            pending = _PENDING_VIEWS[key] = _PendingView(view=_VIEWS.get(key))
+        pending.users += 1
+    try:
+        with pending.lock:
+            pending.view = _make_view(auth, scope, previous=pending.view)
+            if display:
+                _remember(key, pending.view)
+            return pending.view
+    finally:
+        with _CACHE_LOCK:
+            pending.users -= 1
+            if not pending.users:
+                del _PENDING_VIEWS[key]
+
+
 def _publish_pending(path):
     while True:
         with _PUBLICATION_LOCK:
@@ -872,7 +1068,7 @@ def _publish_pending(path):
         try:
             native_atlas._recheck(auth)
             with native_atlas._safe_errors():
-                _make_view(auth)
+                _overview(auth, "working", display=False)
         except (W.Problem, ValueError):
             _LOG.warning("Shared Atlas graph refresh failed", exc_info=True)
 
@@ -938,14 +1134,12 @@ def get(conversation_id, query, *, page_chars):
         store = SharedProjects()
         return store.metadata(store.project_id(auth["path"]))
     scope = args.get("scope", "working")
-    key = _view_key(auth, scope)
     with native_atlas._safe_errors():
         try:
             if section == "overview" and not offset:
-                view = _make_view(auth, scope)
-                _remember(key, view)
+                view = _overview(auth, scope)
             else:
-                view = _cached_view(key)
+                view = _cached_view(_view_key(auth, scope))
             if args.get("revision", view.revision) != view.revision:
                 raise W.Problem("atlas_changed", "图谱版本已变化，请刷新图谱", 409)
             source = auth
@@ -972,7 +1166,7 @@ def get(conversation_id, query, *, page_chars):
             elif section in {"diff", "symbolDiff"}:
                 content = _encode(_diff(source, view, args.get("path"), symbol=args.get("symbolId")))
             else:
-                content = view.pages[section]
+                content = view.symbol_pages if section == "symbols" else view.pages[section]
             native_atlas._recheck(auth)
             return _page(content, view.revision, section, args, offset, page_chars)
         except (BoundaryError, TypeScriptExtractionError) as error:

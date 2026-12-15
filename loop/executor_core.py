@@ -180,11 +180,32 @@ class ExecutorCore:
             local_file_access.install(registry, self.session)
             account_balance.install(registry, self.session, provider)
             imagine_tools.install(registry, self.session, provider)
+            if thread.get('projectless') and self.session.run_id:
+                registry.add(Tool('fork_conversation',
+                    '需要另开可独立对话的分支时，从当前会话创建分支并立即派发一项任务。'
+                    'title 为便于找到的标题，task 写清独立目标与范围。返回 conversationId 表示已建会话，'
+                    'started 表示任务已启动。通过 list_project_conversations 查进度、read_shared_conversation 查答复。',
+                    dict(type='object', properties=dict(title=dict(type='string', maxLength=100), task=dict(type='string')),
+                         required=['title', 'task'], additionalProperties=False),
+                    agent_gateway.adapter('conversation-fork'), zone='offflow', kind='lifecycle'))
         has_checkout = ordinary_conversation and any(
             r.get('kind') == 'code' and r.get('permission') == 'read'
             for r in (projects.resource_snapshot(thread) or {}).get('resources', ()))
         string = dict(type='string')
         if has_checkout:
+            from . import managed_checkouts
+            if thread.get("projectId"):
+                registry.add(Tool("manage_worktrees",
+                    "同一树可做多件事。list 返回本轮仓库 repositories 和所选仓的工作树 items。"
+                    "resource_id 省略时默认主仓，操作附加仓请传该仓 resourceId 或当前检出编号。"
+                    "create 传 name 新建并切换。source=committed（默认）从该仓原目录最新提交开始，"
+                    "source=current 从正在用的检出开始，含未提交改动和未忽略的新文件，不含沙箱草稿。"
+                    "select 传 checkout_id=items 中的 id 切回已有树或原目录。"
+                    "保留原树改动，不自动合并；auto 恢复该仓自动选择。切换后按 current 和对应路径重新读取文件。",
+                    dict(type="object", properties=dict(action=dict(type="string", enum=["list","create","select","auto"]),
+                         resource_id=string, name=string, checkout_id=string,
+                         source=dict(type="string", enum=["committed","current"])), required=["action"], additionalProperties=False),
+                    lambda **kw: managed_checkouts.manage(self.root, **kw), zone="offflow", kind="lifecycle"))
             from . import atlas_annotations, project_work
 
             atlas_annotations.install(self.session, self.root, registry)
@@ -251,7 +272,7 @@ class ExecutorCore:
         output = registry.get('read_check_output')
         if output:
             output.parameters = deepcopy(output.parameters)
-            output.description += '只等终态时传进程或操作ID和wait_ms；等待新输出时另传上次next作为after。'
+            output.description += '按回执 readOutput 查询。后台检查可一直用 operation_id=operationId。等终态传 wait_ms，等新输出另传上次 next 作为 after。'
             output.parameters['properties']['stream'] = dict(type='string',enum=['stdout','stderr'],
                 description='可选：分流日志，配合after；省略读取合并日志。旧记录可能只有合并日志。')
         registry.add(Tool('read_task_requirements', '按需读取本任务用户原话、补充和答复；工作记录不能撤销用户要求。',
@@ -333,8 +354,8 @@ class ExecutorCore:
             'subtasks': {n for n in registry.names() if 'subtask' in n},
             'memory': {n for n in registry.names() if 'memory' in n or n in {'remember','propose_learned_habit','compare_memory_choices'}},
             'artifacts': {'transform_image','publish_artifact','read_artifact','generate_image','generate_video','read_video_generation'},
-            'history': {'search_conversation_history','read_context_history','read_conversation_dialogue','read_action_evidence','read_correction_evidence','read_project_activity','read_discussion_background','list_project_conversations','read_shared_conversation'},
-            'workspace': {'initialize_code_project','prepare_code_branch','import_public_repository','import_private_repository','download_project_file'},
+            'history': {'search_conversation_history','read_context_history','read_conversation_dialogue','read_action_evidence','read_correction_evidence','read_project_activity','read_discussion_background','list_project_conversations','read_shared_conversation','fork_conversation'},
+            'workspace': {'manage_worktrees','initialize_code_project','prepare_code_branch','import_public_repository','import_private_repository','download_project_file'},
             'plugins': {n for n in registry.names()
                         if 'plugin' in n or n.startswith('ctx_') or n == 'find_github_repositories'},
         }
@@ -480,11 +501,13 @@ class ExecutorCore:
             'subtasks=子 Agent（并行只读调研 kind=report 或隔离改代码 kind=code，适合多模块分析、大范围代码检索或可并行独立子任务）；'
             if 'subtasks' in groups else ''
         )
+        fork_hint = '、fork_conversation 创建普通分支并派发任务' if 'fork_conversation' in advertised else ''
         registry.add(Tool('use_tool_group',
             '先确定要做的动作，再按需取得工具定义。verification=检查记录/必验登记；'
             'workroom=重复测试场景/准备材料，普通命令与一次性脚本无需启用；recovery=撤销与恢复；'
             f'debug=Python调试；{application_hint}{desktop_hint}{subtasks_hint}memory=记忆采集/升格；'
-            f'{skill_hint}artifacts=成果/图片{imagine_hint}；history=本会话记录、分支起点、同项目会话标题/运行状态/公开问答（按需）。用户可在会话菜单选择“从此会话分支”；workspace=项目/分支/导入仓库/从网址下载文件到项目{atlas_hint}；plugins=已授权插件清单/服务/调用{worker_hint}。不会扩大权限。',
+            f'{skill_hint}artifacts=成果/图片{imagine_hint}；history=本会话记录、分支起点、相关会话运行状态/最新公开问答{fork_hint}；'
+            f'workspace=工作树（manage_worktrees 可以查看、按需创建或切换，同一树可做多个任务）/项目/分支/导入仓库/从网址下载文件到项目{atlas_hint}；plugins=已授权插件清单/服务/调用{worker_hint}。不会扩大权限。',
             dict(type='object', properties=dict(group=dict(type='string', enum=sorted(groups))), required=['group']),
             choose, zone='offflow', kind='read', readonly=True))
         refresh()
@@ -523,6 +546,11 @@ class ExecutorCore:
         # 仅在父核心主运行且本轮允许派发原生子 Agent 时注入调度指引，避免子任务误触发递归拆派。
         from . import projects as _P
         _thread = _P.conversation(self.session.dir.name) or {}
+        if 'manage_worktrees' in getattr(self, 'budget_groups', {}).get('workspace', ()):
+            text += ('\n同一工作树可以做多个任务。需要隔离或切回已有工作时，在 workspace 组用 manage_worktrees。'
+                     '各仓工作树独立，附加仓传 resource_id 指定，list 可查仓名和编号。'
+                     '自动模式下首次写入、切分支或使用本机终端时，按项目原目录的当前磁盘内容建立工作树。文件以最新工作位置为准，'
+                     '切换后用相对路径在当前树核对，无须在项目原目录重复写入。')
         if (
             not _thread.get('subtaskOf')
             and not getattr(self.session, 'continuous_delegation', False)
@@ -716,15 +744,22 @@ class ExecutorCore:
 
     def observe(self, jobs, results):
         changed = False
+        def resource_of(job):
+            receipt = results.get(job['i'], ({}, 0))[0] or {}
+            checkout = receipt.get('checkout')
+            if isinstance(checkout, dict) and checkout.get('resourceId'):
+                return checkout['resourceId']
+            return job['args'].get('resource_id')
+
         file_writes = {'edit_project_file','write_project_file','create_project_file','delete_project_file','download_project_file'}
-        written = {job['args'].get('resource_id') for job in jobs
+        written = {resource_of(job) for job in jobs
             if job['name'] in file_writes
             and (results.get(job['i'], ({}, 0))[0] or {}).get('ok') is not False}
         # First account for every write in this batch; an earlier check cannot
         # close a problem against a later version in the same response.
         for job in jobs:
             out = results.get(job['i'], ({}, 0))[0] or {}
-            rid = job['args'].get('resource_id')
+            rid = resource_of(job)
             revision = out.get('projectRevisionAfter') or out.get('checkRevision') or out.get('projectRevision')
             if job['name'] in file_writes:
                 revision = revision or out.get('fileChangeRevision') or ('pending:' + str(job.get('action_id')))
@@ -735,7 +770,7 @@ class ExecutorCore:
                 changed = True
         for job in jobs:
             out = results.get(job['i'], ({}, 0))[0] or {}
-            rid = job['args'].get('resource_id')
+            rid = resource_of(job)
             if job['name']=='run_project_check' and out.get('executionEnvironment') and rid:
                 self.state.setdefault('environmentObservations',{})[rid]=dict(
                     lastObserved=deepcopy(out['executionEnvironment']),
@@ -750,7 +785,7 @@ class ExecutorCore:
                     self.state['environmentObservations'].pop(rid)
                     changed=True
             v = out.get('verification') or {}
-            rid, action = job['args'].get('resource_id'), job.get('action_id')
+            action = job.get('action_id')
             if not rid or not action or not v.get('revision'):
                 continue
             self.state['versions'].setdefault(rid, v['revision'])

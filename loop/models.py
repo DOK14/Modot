@@ -195,7 +195,7 @@ def public() -> dict:
                 "key_masked": _mask(x.get("api_key")),
                 "has_key": bool(x.get("api_key")),
                 "at": x.get("at") or "",
-                "capabilityDiscovery": bool(model_capabilities.family(x.get("base_url", ""))),
+                "capabilityDiscovery": bool(x.get("base_url") and x.get("api_key") and x.get("model")),
                 **model_capabilities.selection(x),
             }
         )
@@ -320,7 +320,7 @@ def refresh_capabilities(pid, expected_revision=None):
     if expected_revision is not None and expected_revision != current_revision:
         return stale
     route, _ = _capability_binding(load(), pid)
-    if not route or not route.get("model") or not model_capabilities.family(route.get("base_url", "")):
+    if not route or not route.get("model") or not route.get("base_url"):
         return dict(ok=False, code="capability_unavailable", error="当前连接没有可探测的模型能力目录")
     if not route.get("capabilityDiscovery", True):
         return dict(ok=False, code="capability_unavailable", error="请为当前端点配置同一连接的 API Key")
@@ -677,12 +677,17 @@ def resolve(role: str = "main") -> dict:
         stored = d.get("runtimeCapabilities", {})
         if stored.get("binding") == identity:
             out.update(model_capabilities.selection(dict(stored, base_url=out["base_url"])))
+    if out.get("capabilities"):
+        from .limits import effective_capabilities
+        out["capabilities"] = effective_capabilities(out)
     kind = model_capabilities.family(out["base_url"])
     key_source = srcs.get("api_key")
     key_base = (prof.get("base_url") if key_source == "models" and prof
                 else cred.get(pre + "BASE_URL") if key_source == "creds" else "")
-    out["capabilityDiscovery"] = bool(kind and out["api_key"] and
-        (not key_base or model_capabilities.family(key_base) == kind))
+    # 自定义连接也能手动重读 /models。两个未识别的地址不能因 family 都为空而共用凭据。
+    out["capabilityDiscovery"] = bool(out["base_url"] and out["model"] and out["api_key"] and
+        (not key_base or key_base.rstrip("/") == out["base_url"].rstrip("/")
+         or (kind and model_capabilities.family(key_base) == kind)))
     if os.environ.get(pre + "REASONING"):
         out["reasoningSource"] = "env"
     elif "reasoningEffort" in out:
@@ -858,7 +863,7 @@ def probe(
                 if caps := model_capabilities.from_model(kind, item):
                     entries.setdefault(item["id"], caps)
     selected = model_capabilities.find_model(items, selected_model) if selected_model else {}
-    selected_caps = model_capabilities.from_model(kind, selected)
+    selected_caps = model_capabilities.from_model(kind or "custom", selected)
     if kind == "grok" and selected_model and "reasoningEfforts" not in selected_caps:
         # xAI's language catalogue can carry reasoning fields missing from /models.
         try:
