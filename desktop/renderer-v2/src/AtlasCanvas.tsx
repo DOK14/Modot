@@ -346,7 +346,7 @@ export default function AtlasCanvas({ owner, fileRevision, onOpenFile, runs, onO
             const saved = await readSharedAtlasPage<AtlasGraphPayload>(shared, "overview", request.signal);
             request.signal.throwIfAborted();
             sharedProject.current = shared;
-            instance.setGraph({ ...saved, runId: conversationId, activeScope: "working" });
+            instance.setGraph({ ...saved, runId: conversationId, activeScope: "working", timelinePending: true });
             instance.setStatus(language.current.t("已打开共享图谱，正在核对当前检出目录…"));
             instance.setBusy(false);
           }

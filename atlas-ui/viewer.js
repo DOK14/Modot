@@ -380,6 +380,8 @@ function scopeDisplayTitle(payload, locale = "zh") {
   }
   if (scope === "unrecorded") return en ? "Unrecorded working edits" : "未归档工作区改动";
   if (scope === "working") {
+    if (payload?.overview?.changeMap?.available === false)
+      return en ? "Workspace (no comparison base)" : "工作区（暂无对比基线）";
     const cnt = payload?.overview?.impact?.changedFileCount ?? 0;
     return cnt > 0
       ? (en ? `Working Tree (HEAD → Now · ${cnt})` : `工作区改动 (HEAD → 当前 · ${cnt})`)
@@ -768,7 +770,7 @@ export function mountAtlasViewer(options) {
     type: "button",
     class: "av-mode-btn",
     dataset: { atlasMode: "flow" },
-    onClick: () => switchMode("flow"),
+    onClick: openChanges,
   }, modeFlowLabelEl, flowCountEl);
 
   const modeArchBtn = h(doc, "button", {
@@ -1546,8 +1548,35 @@ export function mountAtlasViewer(options) {
     renderAll();
   }
 
+  // A checkout without HEAD can still have a recorded before/after pair.
+  // Never borrow a sibling checkout, or pick a task aggregate instead of a turn.
+  function openChanges() {
+    const timeline = payload?.timeline;
+    if (activeScope === "working" && ov()?.changeMap?.available === false && onSelectScope && timeline) {
+      let latest;
+      let at = -Infinity;
+      const consider = (id, time) => {
+        const value = Date.parse(time);
+        if (value > at) { latest = id; at = value; }
+      };
+      for (const batch of timeline.batches || []) {
+        for (const turn of batch.turns) if (turn.changedCount > 0) consider("turn:" + turn.id, turn.createdAt);
+      }
+      for (const run of timeline.retainedScopes || []) {
+        if (run.runId && run.hasChanges) consider(run.id, run.latestAt);
+      }
+      if (latest) return openRecordedScope(latest);
+    }
+    switchMode("flow");
+  }
+
   function switchMode(nextMode) {
-    if (state.mode === nextMode) return;
+    // The walkthrough and local graph are drill-downs, not sticky tab choices.
+    if (state.mode === nextMode && !(nextMode === "flow" && (mapView.reading || mapView.local))) return;
+    if (nextMode === "flow") {
+      mapView.reading = mapView.returnToMap = false;
+      mapView.local = null;
+    }
     if (nextMode === "arch" && state.mode === "flow" && ov()?.changeMap?.available) mapView.returnToMap = true;
     state.mode = nextMode;
     state.selected = null;
@@ -1576,7 +1605,8 @@ export function mountAtlasViewer(options) {
     if (state.searchOpen) renderSearchPopover();
   }
 
-  // The ledger records the time the turn was saved, not when editing began.
+  // Ledger timestamps describe saved turns. Workroom ranges carry separate
+  // edit or run intervals, never the time a graph was opened or refreshed.
   function recordStamp(entry) {
     const format = value => {
       if (!value) return "";
@@ -1595,6 +1625,10 @@ export function mountAtlasViewer(options) {
 
   function repositoryScope() {
     return activeScope.startsWith("repo:");
+  }
+
+  function localHistoryScope() {
+    return activeScope.startsWith("run:") || activeScope.startsWith("turn:") || activeScope === "task";
   }
 
   // A repository turn is a view of another recorded checkout. Selecting it
@@ -1673,12 +1707,29 @@ export function mountAtlasViewer(options) {
     list();
   }
 
-  function activeStamp() {
+  function activeRecord() {
     const id = payload?.activeScope || payload?.timeline?.activeScope;
+    if (id === "task" || id?.startsWith("run:")) {
+      return payload?.timeline?.retainedScopes?.find(s => s.id === id);
+    }
+    if (recordStamp(ov()?.turn)) return ov().turn;
     const batches = payload?.timeline?.batches || [];
     const entry = id?.startsWith("turn:") ? batches.flatMap(b => b.turns).find(t => "turn:" + t.id === id)
       : id?.startsWith("topic:") ? batches.find(b => "topic:" + b.id === id) : null;
-    return recordStamp(ov()?.turn) || recordStamp(entry || payload?.timeline?.repositoryTurns?.find(t => t.scopeId === id));
+    return entry || payload?.timeline?.repositoryTurns?.find(t => t.scopeId === id);
+  }
+
+  function timeLabel(record, stamp) {
+    if (!stamp) return record?.runId || record?.id === "task" ? bi("时间未记录", "Time not recorded") : "";
+    if (record?.timeKind === "change") return bi("改动时间 ", "Edited ") + stamp;
+    if (record?.timeKind === "run") return bi("运行时间 ", "Run time ") + stamp;
+    return bi("记录于 ", "Saved ") + stamp;
+  }
+
+  function turnTime() {
+    const record = activeRecord();
+    const text = timeLabel(record, recordStamp(record));
+    return text && h(doc, "time", { class: "av-record-time", text, dataset: { atlasTurnTime: 1 } });
   }
 
   function renderScopeMenu() {
@@ -1708,7 +1759,8 @@ export function mountAtlasViewer(options) {
       }, top);
       const stamp = recordStamp(record);
       if (sub || stamp) btn.append(h(doc, "div", { class: "av-scope-item-sub" },
-        stamp && h(doc, "span", { class: "av-record-time", text: stamp, title: bi("本地记录时间", "Recorded · local time") }),
+        stamp && h(doc, "span", { class: "av-record-time", text: record.timeKind ? timeLabel(record, stamp) : stamp,
+          title: bi("本地时间", "Local time") }),
         sub || ""));
       scopePopover.append(btn);
     };
@@ -1772,16 +1824,21 @@ export function mountAtlasViewer(options) {
       }
     }
 
+    if (payload.timelinePending) {
+      scopePopover.append(h(doc, "div", { class: "av-scope-sec", text: bi("正在读取本机运行记录…", "Loading local run history…") }));
+    }
     if (tl?.retainedScopes?.length) {
       scopePopover.append(h(doc, "div", {
         class: "av-scope-sec",
         text: bi("保留运行", "Retained runs"),
       }));
-      for (const scope of tl.retainedScopes) addOption(scope.id, retainedScopeTitle(scope, currentLocale));
+      for (const scope of tl.retainedScopes) addOption(scope.id, retainedScopeTitle(scope, currentLocale), { record: scope });
     }
 
     scopePopover.append(h(doc, "div", { class: "av-scope-sec", text: bi("Git 对照基准", "Git Reference") }));
-    addOption("working", bi("全部未提交改动 (HEAD → 当前)", "All uncommitted changes (HEAD → Now)"), {
+    if (tl?.hasGit === false || (active === "working" && ov()?.changeMap?.available === false)) {
+      addOption("working", bi("当前工作区", "Current workspace"));
+    } else addOption("working", bi("全部未提交改动 (HEAD → 当前)", "All uncommitted changes (HEAD → Now)"), {
       sub: tl
         ? bi(`工作区 ${tl.workingChangedCount} 个代码文件改动`, `${tl.workingChangedCount} modified source file${tl.workingChangedCount === 1 ? "" : "s"}`)
         : bi("当前工作区相对基线", "Current working tree vs baseline"),
@@ -2584,13 +2641,7 @@ export function mountAtlasViewer(options) {
   }
   function returnToMapButton() {
     return h(doc, "button", { type: "button", class: "av-chip-btn av-map-return",
-      text: bi("← 返回改动图", "← Back to changes"), dataset: { atlasReturnMap: 1 }, onClick: () => {
-        state.mode = "flow";
-        state.selected = null;
-        mapView.returnToMap = mapView.reading = false;
-        mapView.local = null;
-        renderAll();
-      } });
+      text: bi("← 返回改动图", "← Back to changes"), dataset: { atlasReturnMap: 1 }, onClick: () => switchMode("flow") });
   }
   function changeLevel(next) {
     if (next === mapView.level) return;
@@ -2745,9 +2796,9 @@ export function mountAtlasViewer(options) {
     }
     renderMapBar(data, graph);
     if (!focus) {
-      stage.append(h(doc, "div", { class: "av-empty", text: level === "1d"
+      stage.append(h(doc, "div", { class: "av-empty" }, turnTime(), level === "1d"
         ? bi("这次没有识别到函数改动或新的关系，切到文件层查看。", "No symbol changes detected. Check the file view.")
-        : bi("本次对比没有改动。", "No changes in this comparison.") }));
+        : bi("本次对比没有改动。", "No changes in this comparison.")));
       return renderInspector();
     }
     if (!local) mapView.anchor = anchorOf(focus);
@@ -2824,11 +2875,12 @@ export function mountAtlasViewer(options) {
       place(item, x, y - 42, cardWidth, 84, key);
     };
     if (!local) {
-      const stamp = activeStamp();
-      const turn = h(doc, "div", { class: "av-map-turn", dataset: { atlasChangeTurn: 1 }, title: data.turn?.title },
-        h(doc, "span", { text: data.turn ? bi("本轮任务", "This turn") : bi("对比范围", "Comparison") }),
-        h(doc, "strong", { text: data.turn?.title || scopeDisplayTitle(payload, currentLocale) }),
-        stamp && h(doc, "time", { class: "av-record-time", text: bi("记录于 ", "Saved ") + stamp, dataset: { atlasTurnTime: 1 } }),
+      const run = activeScope.startsWith("run:");
+      const title = data.turn?.title || scopeDisplayTitle(payload, currentLocale);
+      const turn = h(doc, "div", { class: "av-map-turn", dataset: { atlasChangeTurn: 1 }, title },
+        h(doc, "span", { text: data.turn || run ? bi("本轮任务", "This turn") : bi("对比范围", "Comparison") }),
+        run ? turnTime() : h(doc, "strong", { text: title }),
+        run ? h(doc, "div", { class: "av-map-run-id", text: title }) : turnTime(),
         h(doc, "div", { text: bi("修改 ", "Changed ") + [...graph.files.values()].filter(isChanged).length + bi(" 个文件", " files") }),
         h(doc, "div", { class: "av-map-totals", text: relationSummary(data.changeMap.edges) || bi("无关系增删", "No link changes") }));
       place(turn, 20, centerY - 114, 210, 228, "@turn");
@@ -2946,8 +2998,19 @@ export function mountAtlasViewer(options) {
       stage.append(h(doc, "div", { class: "av-empty", text: bi("正在等待图谱数据…", "Waiting for graph data…") }));
       return;
     }
-    if (data.changeMap?.available && !mapView.reading) return renderChangeMap(data);
-    if (data.changeMap?.available) stage.append(h(doc, "div", { class: "av-map-bar" }, returnToMapButton(), riskButton(false)));
+    if (data.changeMap && !mapView.reading) {
+      if (data.changeMap.available) return renderChangeMap(data);
+      renderMapBar(data, {});
+      stage.append(h(doc, "div", { class: "av-empty av-map-unavailable" },
+        turnTime(),
+        h(doc, "div", { text: payload.timelinePending
+          ? bi("正在读取当前工作区的改动记录…", "Loading workspace changes…")
+          : bi("当前范围缺少前后版本，无法绘制改动关系。", "This scope has no before/after snapshots for a change map.") }),
+        mapButton(bi("查看架构总览", "Open architecture"), () => switchMode("arch"))));
+      state.selected = null;
+      return renderInspector();
+    }
+    if (data.changeMap) stage.append(h(doc, "div", { class: "av-map-bar" }, returnToMapButton(), riskButton(false)));
     else stage.append(h(doc, "div", { class: "av-map-unavailable",
       text: bi("缺少改动前后的关系记录，无法判断调用增删。", "Before/after evidence unavailable. Link changes are unknown.") }));
     const scroll = h(doc, "div", { class: "av-stage-scroll" });
@@ -2972,6 +3035,8 @@ export function mountAtlasViewer(options) {
       class: "av-flow-banner-title",
       text: turn?.title || scopeDisplayTitle(payload, currentLocale),
     }));
+    const when = turnTime();
+    if (when) topRow.append(when);
 
     const changedMods = (data.modules || []).filter(m => m.change !== "unchanged");
     if (changedMods.length > 1) {
@@ -6021,7 +6086,7 @@ export function mountAtlasViewer(options) {
     repoBtn.textContent = bi("仓库时间轴", "Timeline");
     repoBtn.style.display = canBrowse ? "" : "none";
     repoPanel.setAttribute("aria-label", bi("仓库时间轴", "Repository timeline"));
-    repoBack.style.display = repo ? "" : "none";
+    repoBack.style.display = repo || (localHistoryScope() && onSelectScope) ? "" : "none";
     repoBack.textContent = bi("← 原工作区", "← Workspace");
     scopeWrap.style.display = repo && !payload ? "none" : "";
     shell.classList.toggle("av-foreign-turn", repo);
@@ -6054,9 +6119,10 @@ export function mountAtlasViewer(options) {
     modeArchBtn.classList.toggle("is-active", state.mode === "arch");
 
     scopeDot.className = `av-dot av-dot-${impact.scale || "local"}`;
-    const stamp = activeStamp();
+    const record = activeRecord();
+    const stamp = recordStamp(record);
     scopeText.textContent = (stamp ? stamp.slice(5, 16) + " · " : "") + scopeDisplayTitle(payload, currentLocale);
-    scopeText.setAttribute("title", stamp ? bi("记录于 ", "Saved ") + stamp : "");
+    scopeText.setAttribute("title", timeLabel(record, stamp));
   }
 
   function renderProgressIntoStage() {
@@ -6217,7 +6283,12 @@ export function mountAtlasViewer(options) {
     const isFreshOpen = !payload || payload.runId !== nextPayload?.runId || checkout(payload) !== checkout(nextPayload);
     const scopeId = graph => graph?.activeScope || graph?.timeline?.activeScope || graph?.overview?.turn?.scopeId;
     const scopeChanged = scopeId(payload) !== scopeId(nextPayload);
-    const leavingRepositoryTurn = scopeChanged && repositoryScope();
+    // An early Change Flow click was made on the shared first paint, before
+    // this checkout's own runs were available. Resolve it once, on that checkout only.
+    const pendingChanges = !isFreshOpen && !scopeChanged && payload?.timelinePending && !nextPayload?.timelinePending
+      && state.mode === "flow" && !mapView.reading && ov()?.changeMap?.available === false;
+    const leavingHistory = scopeChanged && (repositoryScope() ||
+      (scopeId(nextPayload) === "working" && localHistoryScope()));
     if (!nextPayload || isFreshOpen || scopeChanged) {
       state.repoOpen = false;
       mapView = newMapView();
@@ -6259,8 +6330,9 @@ export function mountAtlasViewer(options) {
         || (payload.overview?.changeFlows?.length || 0) > 0
       ));
 
-    if (isFreshOpen || leavingRepositoryTurn || (scopeChanged && hasTurn && payload.overview?.changeMap?.available)) {
-      state.mode = hasChanges ? "flow" : "arch";
+    const recorded = hasTurn || localHistoryScope();
+    if (isFreshOpen || leavingHistory || (scopeChanged && recorded && payload.overview?.changeMap)) {
+      state.mode = hasChanges || recorded ? "flow" : "arch";
       state.level = payload.overview?.mode === "2d" ? "2d" : "4d";
       state.moduleId = payload.overview?.mode === "2d" ? (payload.overview?.modules?.[0]?.id || null) : null;
       state.submoduleId = null;
@@ -6318,6 +6390,7 @@ export function mountAtlasViewer(options) {
     }
 
     renderAll();
+    if (pendingChanges) openChanges();
   }
 
   function setSubBar(node) {

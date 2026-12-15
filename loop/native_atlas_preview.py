@@ -1,9 +1,10 @@
 """Atlas graph and shared publication for the current conversation checkout."""
 
 # 工作间图谱从当前授权的检出取源码，和所选基线组成一份可分页的视图。共享目录只发布工作区图谱。
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 import json
 import logging
 from pathlib import Path
@@ -399,24 +400,78 @@ def _scope_workspace(auth, scope, ledger):
                       "", "显示本会话已经封存的原始源码版本。", turn_bundle=bundle)
 
 
+@dataclass
+class _RetainedChanges:
+    """只读操作回执里的文件版本。保留基线本身不代表改过文件。"""
+    versions: dict = field(default_factory=dict)
+    first: float | None = None
+    latest: float | None = None
+    kind: str | None = None
+
+    def include(self, started, finished, kind="change"):
+        if kind == "run" and self.kind == "change":
+            return
+        for at in (started, finished):
+            if isinstance(at, (int, float)):
+                self.kind = kind
+                self.first = at if self.first is None else min(self.first, at)
+                self.latest = at if self.latest is None else max(self.latest, at)
+
+    def summary(self):
+        result = {"hasChanges": any(not change_ranges.equivalent(a, b) for a, b in self.versions.values())}
+        if self.latest is not None:
+            def stamp(at):
+                return datetime.fromtimestamp(at, timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+            result.update(timeKind=self.kind, firstAt=stamp(self.first), latestAt=stamp(self.latest))
+        return result
+
+
 def _retained_scopes(auth):
     owner = auth["conversationId"], auth["resourceId"]
+    history = defaultdict(_RetainedChanges)  # None 汇总这棵检出的整个任务，包括没有 runId 的手动操作。
     with change_history.database() as db:
         task = db.execute("SELECT 1 FROM baselines WHERE thread=? AND resource=?", owner).fetchone()
-        runs = [run for (run,) in db.execute(
-            """SELECT run FROM run_baselines WHERE thread=? AND resource=?
-               UNION
-               SELECT DISTINCT json_extract(data,'$.source.runId') FROM changes
+        runs = {run for (run,) in db.execute(
+            "SELECT run FROM run_baselines WHERE thread=? AND resource=?", owner) if run}
+        # 和 change_ranges.materialize 一样按观测顺序看前后版本，不逐轮构造差异或读取源码。
+        rows = db.execute(
+            """SELECT json_extract(data,'$.source.runId'), json_extract(data,'$.started'),
+                      json_extract(data,'$.finished'), json_extract(data,'$.after'),
+                      json_extract(data,'$.state')='observed' AND json_array_length(data,'$.capturePaths')>0,
+                      json_extract(data,'$.files')
+               FROM changes
                WHERE thread=? AND json_extract(data,'$.resourceId')=?
                  AND json_extract(data,'$.resourcePath')=?
-                 AND json_extract(data,'$.state')='observed'
-                 AND json_array_length(data,'$.capturePaths')>0
-                 AND EXISTS (SELECT 1 FROM json_each(data,'$.files') AS f
-                             WHERE json_extract(f.value,'$.attribution')='verified_file_write')""",
-            (*owner, *owner, auth["path"]),
-        ) if run]
-    result = [{"id": "task", "label": "本任务累计"}] if task or runs else []
-    return result + [{"id": f"run:{run}", "label": f"运行 {run}", "runId": run} for run in reversed(runs)]
+                 AND json_array_length(data,'$.files')>0
+               ORDER BY json_extract(data,'$.observationOrder'), json_extract(data,'$.finished'), seq""",
+            (*owner, auth["path"]))
+        for run, started, finished, snapshot, targeted, files in rows:
+            for item in json.loads(files):
+                if run and targeted and item.get("attribution") == "verified_file_write":
+                    runs.add(run)
+                if not snapshot or item.get("status") == "unknown":
+                    continue
+                before, after = item["before"], item["after"]
+                if change_ranges.equivalent(before, after):
+                    continue
+                for key in (None, run) if run else (None,):
+                    scope = history[key]
+                    path = item["path"]
+                    original = scope.versions[path][0] if path in scope.versions else before
+                    scope.versions[path] = original, after
+                    scope.include(started, finished)
+        if not (task or runs):
+            return []
+        for run, started, finished in db.execute(
+            """SELECT run, started, finished FROM activity_runs
+               WHERE thread=? AND run IN (SELECT value FROM json_each(?))""",
+            (auth["conversationId"], json.dumps(list(runs)))):
+            history[run].include(started, finished, "run")
+            history[None].include(started, finished, "run")
+    result = [{"id": "task", "label": "本任务累计", **history[None].summary()}]
+    for run in sorted(runs, key=lambda key: (history[key].latest or 0, key), reverse=True):
+        result.append({"id": f"run:{run}", "label": f"运行 {run}", "runId": run, **history[run].summary()})
+    return result
 
 
 def _listed(thread):

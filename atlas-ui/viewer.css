@@ -1385,7 +1385,9 @@ html, body {
 .av-map-badge.is-unchanged { background:var(--surface-3); color:var(--text-muted); }
 .av-map-turn { background:var(--surface); border:1.5px dashed var(--accent); gap:9px; line-height:1.45; color:var(--text-muted); font-size:12px; }
 .av-map-turn > span { color:var(--accent-text); font-size:12px; font-weight:650; }
-.av-map-turn strong { font-size:15px; color:var(--text); display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden; }
+.av-map-turn > span + .av-record-time { font-size:14px; font-weight:650; color:var(--text); }
+.av-map-run-id { font-size:11px; overflow-wrap:anywhere; }
+.av-map-turn strong { font-size:15px; color:var(--text); display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden; overflow-wrap:anywhere; }
 .av-map-totals { color:var(--text-body); font-weight:550; }
 .av-map-empty { padding:15px; color:var(--text-muted); border:1px dashed var(--border-strong); text-align:center; border-radius:12px; font-size:13px; }
 .av-map-internal { background:var(--surface); border-style:dashed; }

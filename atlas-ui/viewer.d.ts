@@ -325,7 +325,10 @@ export interface AtlasTimeline {
   repositoryTurns?: Array<Pick<AtlasTimelineTurn, "id" | "title" | "createdAt" | "kind" | "changedCount" | "seq"> & {
     scopeId: string; current: boolean; checkout: string; label: string;
   }>;
-  retainedScopes?: Array<{ id: string; label: string; runId?: string }>;
+  retainedScopes?: Array<{
+    id: string; label: string; runId?: string; firstAt?: string; latestAt?: string;
+    timeKind?: "change" | "run"; hasChanges?: boolean;
+  }>;
 }
 
 export interface AtlasProgress {
@@ -342,6 +345,8 @@ export interface AtlasGraphPayload {
   runId: string;
   revision: string;
   activeScope?: string;
+  /** A saved working graph is visible while this checkout's history loads. */
+  timelinePending?: boolean;
   projectName: string;
   worktreePath?: string;
   hasGit?: boolean;
