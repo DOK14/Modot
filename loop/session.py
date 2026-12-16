@@ -296,7 +296,7 @@ class Session:
             return {}
         return json.loads(self.state_path.read_bytes())
 
-    def load_for_resume(self):
+    def load_for_resume(self, *, restart_run=None):
         """在新一轮取得会话后，先补齐上一次中断时已经落盘的工具回执。"""
         from .task_receipt_facts import recover_writes
 
@@ -305,7 +305,11 @@ class Session:
             if state.get("status") not in {"running", "error", "paused"} or not state.get("msgs"):
                 return state
             before = len(state["msgs"])
-            receipts = recover_writes(self.dir, state)
+            dialogue = None
+            if restart_run and restart_run == state.get("run_id"):
+                from .conversation_record import Dialogue
+                dialogue = Dialogue()
+            receipts = recover_writes(self.dir, state, dialogue=dialogue)
             if len(state["msgs"]) != before:
                 if self.run_id and not self.owned_run_id():
                     raise RuntimeError("会话运行所有权已变化，不能覆盖新轮次状态")
@@ -313,6 +317,8 @@ class Session:
                 atomic_json(self.state_path, state)
             if receipts:
                 state["interruptedWrites"] = receipts
+            if dialogue and (stream := dialogue.streams.get((restart_run, "executor", None))):
+                state["interruptedAnswer"] = "".join(stream["parts"])
             return state
 
     # ── 读事件：给人看（也给自己排障） ──

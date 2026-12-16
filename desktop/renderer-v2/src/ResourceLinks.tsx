@@ -298,7 +298,17 @@ export function ResourceLinks({owner,scope,onWeb,onFile,onReview,children}:{
     }
   }
 
-  return <Actions.Provider value={{activate,showMenu,showFileMenu:showTargetMenu,nativeFile}}>{children}
+  // 仅事件触发时读取最新的会话和打开方式。输入或滚动引起的父级刷新
+  // 不再让历史消息中的所有文件链接重新解析、重画图标。
+  const latest=useRef<LinkActions>({activate,showMenu,showFileMenu:showTargetMenu,nativeFile});
+  useLayoutEffect(()=>{latest.current={activate,showMenu,showFileMenu:showTargetMenu,nativeFile};});
+  const [actions]=useState<LinkActions>(()=>({
+    activate:(...args)=>latest.current.activate(...args),
+    showMenu:(...args)=>latest.current.showMenu(...args),
+    showFileMenu:(...args)=>latest.current.showFileMenu(...args),
+    nativeFile:(...args)=>latest.current.nativeFile(...args),
+  }));
+  return <Actions.Provider value={actions}>{children}
     {visible&&createPortal(<div className="workroom-file-context-menu resource-link-menu" aria-label={t("链接打开方式")}
       role="group" tabIndex={-1} ref={panel}>
       {visible.approvalRequired && visible.target.kind==="file" ? <div className="resource-link-approval">

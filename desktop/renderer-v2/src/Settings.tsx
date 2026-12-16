@@ -34,6 +34,7 @@ export const READING_WIDTH_VALUES: Record<ReadingWidth, string> = {
 // 本机展示偏好。
 // `system` 让外观跟随系统，`shortcuts` 只存用户覆盖项，其余从默认快捷键表读取。
 export type Preferences = {
+  interfaceMode: "normal" | "minimal";
   fontSize: number;
   codeSize?: number;
   readingWidth?: ReadingWidth;
@@ -82,6 +83,7 @@ const options = [
   ["general", "language", "界面语言", "language English 中文 语言 locale"],
   ["general", "close-window", "关闭窗口时", "退出 后台 托盘 保留"],
   ["general", "work-folders", "工作总目录", "文件夹 项目 会话 路径 保存 工作文件"],
+  ["appearance", "interface-mode", "界面模式", "正常模式 极简模式 低配电脑 性能 动画 绘制 interface mode normal minimal low-end performance animations"],
   ["appearance", "theme", "主题", "深色 浅色 颜色 跟随系统 高对比度 dark light"],
   ["appearance", "density", "紧凑密度", "密度 紧凑 舒适 间距 导航 compact density"],
   ["appearance", "zoom", "界面缩放", "比例 120% 放大 缩小 scale"],
@@ -768,6 +770,20 @@ export function Settings({
         <section id="settings-appearance" role="tabpanel" aria-labelledby="tab-appearance" hidden={tab !== "appearance"}>
           <p className="settings-intro">{t("统一调整对话、设置、代码审查和终端的外观。")}</p>
           <div className="settings-card">
+            <label className="settings-line" data-setting-item="interface-mode" data-highlight={highlight("interface-mode")}>
+              <span className="settings-line-copy">
+                <strong>{t("界面模式")}</strong>
+                <small>{t("极简模式保留全部功能，减少动画和重复绘制，适合低配电脑。")}</small>
+              </span>
+              <select
+                aria-label={t("界面模式")}
+                value={preferences.interfaceMode}
+                onChange={e => onChange({ ...preferences, interfaceMode: e.target.value as Preferences["interfaceMode"] })}
+              >
+                <option value="normal">{t("正常模式")}</option>
+                <option value="minimal">{t("极简模式")}</option>
+              </select>
+            </label>
             <div className="settings-line-block" data-setting-item="theme" data-highlight={highlight("theme")}>
               <label className="settings-line">
                 <span className="settings-line-copy">
@@ -825,7 +841,7 @@ export function Settings({
                 size="sm"
                 disabled={zoom.pending !== undefined}
                 onClick={() => {
-                  onChange({ ...preferences, theme: "system", fontSize: 14, codeSize: 12, readingWidth: "standard", compact: false });
+                  onChange({ ...preferences, interfaceMode: "normal", theme: "system", fontSize: 14, codeSize: 12, readingWidth: "standard", compact: false });
                   if (zoom.setting && zoom.setting.percent !== zoom.setting.defaultPercent) {
                     zoom.change(zoom.setting.defaultPercent);
                   }

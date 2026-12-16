@@ -252,6 +252,12 @@ class Dialogue:
         restored = None
         entry = None
         if act == 'say':
+            prefix = ""
+            for previous in row.get("continuedRuns") or ():
+                prior = self.streams.pop((previous, role, agent), None)
+                if prior and truncated:
+                    from .conversation_recovery import join_restart
+                    prefix = join_restart(prefix, "".join(prior["parts"]))
             opened = self.streams.get(scope)
             if opened is not None and (turn is None or opened['turn'] == turn):
                 entry = self.streams.pop(scope)
@@ -263,7 +269,10 @@ class Dialogue:
                         entry = former
             self.closed.pop((scope, turn), None)
             if entry is not None and truncated:
-                restored = _complete_stream_text(row, ''.join(entry['parts']).strip())
+                streamed = ''.join(entry['parts'])
+                if prefix:
+                    streamed = join_restart(prefix, streamed)
+                restored = _complete_stream_text(row, streamed.strip())
                 if restored is not None:
                     text, truncated = restored, False
         if entry is None:

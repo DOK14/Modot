@@ -1,46 +1,176 @@
-import type { UiMessage } from "./uiMessages";
+import type { UiMessage, UiTranslator } from "./uiMessages";
 import { useUiLanguage } from "./UiLanguage";
-import { useMemo, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { parentEvent } from "./conversationProjection";
 import type { EventRow, Runtime } from "./generated";
 import { UiIcon } from "./UiIcon";
 
-type Status = { kind: "running" | "reconnecting" | "waiting" | "failed"; label: UiMessage };
-const providerUnavailable: Status = { kind: "failed", label: "模型服务暂不可用" };
+export type Status = {
+  kind: "running" | "reconnecting" | "waiting" | "failed";
+  label: UiMessage;
+  modelName?: string;
+  attempt?: number;
+  startedAtMs?: number;
+  paused?: boolean;
+};
+
 const unconfirmed: Status = { kind: "waiting", label: "运行状态暂未确认" };
 const waitingForApproval: Status = { kind: "waiting", label: "等待批准" };
 const closingRecoveryStates = new Set(["recovered", "exhausted", "failed", "cancelled"]);
 const providerProgress = new Set(["user", "execution_config", "llm", "say", "role_attempt_end"]);
+const liveStreamActs = new Set(["agent_message_chunk", "agent_thought_chunk", "tool_prepare", "action"]);
 
-function providerStatus(events: EventRow[] | undefined, runId: string, end?: EventRow): Status | undefined {
+function eventAtMs(event: EventRow): number | undefined {
+  return typeof event.at === "number" && Number.isFinite(event.at) ? Math.round(event.at * 1000) : undefined;
+}
+
+function eventModel(event: EventRow | undefined): string | undefined {
+  return typeof event?.modelName === "string" && event.modelName.trim() ? event.modelName.trim() : undefined;
+}
+
+function eventAttempt(event: EventRow | undefined): number | undefined {
+  return typeof event?.attempt === "number" && Number.isFinite(event.attempt) && event.attempt > 0
+    ? Math.floor(event.attempt) : undefined;
+}
+
+function providerStatus(
+  events: EventRow[] | undefined,
+  runId: string,
+  end?: EventRow,
+  phase?: string | null,
+): Status | undefined {
   if (!events) return;
-  const settled = new Map<string, string>();
-  let latestWait: { requestId: string; errorKind: unknown } | undefined;
+  const settled = new Map<string, { state: string; modelName?: string; attempt?: number }>();
+  const earliestAtMs = new Map<string, number>();
+  let unavailable: { modelName?: string; attempt?: number } | undefined;
+  let latestWait: {
+    seq: number;
+    requestId: string;
+    errorKind: unknown;
+    requestSent: unknown;
+    modelName?: string;
+    attempt?: number;
+    atMs?: number;
+  } | undefined;
+  let latestSent: { seq: number; requestId?: string; modelName?: string; attempt?: number; atMs?: number } | undefined;
+  let latestLiveOutputSeq = -1;
 
   for (let index = events.length - 1; index >= 0; index--) {
     const event = events[index];
     if (event.run_id !== runId || !parentEvent(event) || (event.role && event.role !== "executor")) continue;
     if (end && event.seq > end.seq) continue;
-    if (event.act === "provider_unavailable") return providerUnavailable;
+    if (event.act === "provider_unavailable") {
+      unavailable ??= { modelName: eventModel(event), attempt: eventAttempt(event) };
+      continue;
+    }
     if (providerProgress.has(event.act)) break;
+    if (liveStreamActs.has(event.act) && latestLiveOutputSeq < 0) {
+      latestLiveOutputSeq = event.seq;
+      continue;
+    }
+    if (event.act === "model_request_sent" && !latestSent) {
+      latestSent = {
+        seq: event.seq,
+        requestId: typeof event.requestId === "string" ? event.requestId : undefined,
+        modelName: eventModel(event),
+        attempt: eventAttempt(event),
+        atMs: eventAtMs(event),
+      };
+      continue;
+    }
     if (event.act !== "provider_recovery" || typeof event.requestId !== "string" || !event.requestId
       || typeof event.state !== "string") continue;
 
+    const atMs = eventAtMs(event);
+    if (atMs !== undefined) earliestAtMs.set(event.requestId, atMs);
+
     if (event.state === "waiting") {
-      latestWait ??= { requestId: event.requestId, errorKind: event.errorKind };
+      latestWait ??= {
+        seq: event.seq,
+        requestId: event.requestId,
+        errorKind: event.errorKind,
+        requestSent: event.requestSent,
+        modelName: eventModel(event),
+        attempt: eventAttempt(event),
+        atMs,
+      };
     } else if (closingRecoveryStates.has(event.state) && !settled.has(event.requestId)) {
-      settled.set(event.requestId, event.state);
+      settled.set(event.requestId, {
+        state: event.state,
+        modelName: eventModel(event),
+        attempt: eventAttempt(event),
+      });
     }
   }
 
+  const unavailableStatus = (modelName?: string, attempt?: number): Status => ({
+    kind: "failed",
+    label: phase === "paused" ? "已暂停 · 模型服务暂不可用" : "模型服务暂不可用",
+    modelName,
+    attempt,
+    paused: phase === "paused",
+  });
+
+  if (unavailable) {
+    const matchedSettled = latestWait ? settled.get(latestWait.requestId) : undefined;
+    return unavailableStatus(
+      unavailable.modelName ?? matchedSettled?.modelName ?? latestWait?.modelName ?? latestSent?.modelName,
+      unavailable.attempt ?? matchedSettled?.attempt ?? latestWait?.attempt ?? latestSent?.attempt,
+    );
+  }
+
   // A receipt only settles its own request. A delayed waiting record cannot reopen it.
-  if (!latestWait) return;
-  const terminal = settled.get(latestWait.requestId);
-  if (terminal === "exhausted") return providerUnavailable;
-  if (terminal) return;
-  if (latestWait.errorKind === "rate_limit") return { kind: "waiting", label: "模型服务限流 · 等待重试" };
-  if (latestWait.errorKind === "network") return { kind: "reconnecting", label: "模型连接中断 · 正在重连" };
-  return { kind: "reconnecting", label: "模型请求异常 · 正在重试" };
+  if (latestWait) {
+    const terminal = settled.get(latestWait.requestId);
+    if (terminal?.state === "exhausted") {
+      return unavailableStatus(
+        terminal.modelName ?? latestWait.modelName ?? latestSent?.modelName,
+        terminal.attempt ?? latestWait.attempt ?? latestSent?.attempt,
+      );
+    }
+    if (!terminal) {
+      const sameRequestSent = latestSent && (!latestSent.requestId || latestSent.requestId === latestWait.requestId)
+        ? latestSent : undefined;
+      const modelName = sameRequestSent?.modelName ?? latestWait.modelName ?? latestSent?.modelName;
+      const attempt = Math.max(latestWait.attempt ?? 0, sameRequestSent?.attempt ?? 0) || undefined;
+      const startedAtMs = earliestAtMs.get(latestWait.requestId) ?? latestWait.atMs;
+      if (!end && latestLiveOutputSeq > latestWait.seq) {
+        return { kind: "running", label: "运行中", modelName, attempt };
+      }
+      if (latestWait.errorKind === "rate_limit") {
+        return { kind: "waiting", label: "模型服务限流 · 等待重试", modelName, attempt, startedAtMs };
+      }
+      if (latestWait.errorKind === "incomplete_stream") {
+        return { kind: "reconnecting", label: "输出中断 · 正在重试", modelName, attempt, startedAtMs };
+      }
+      if (latestWait.errorKind === "no_first_chunk") {
+        return { kind: "reconnecting", label: "未收到首段响应 · 正在重试", modelName, attempt, startedAtMs };
+      }
+      if (latestWait.errorKind === "heartbeat_timeout") {
+        return { kind: "reconnecting", label: "上游无有效输出 · 正在重试", modelName, attempt, startedAtMs };
+      }
+      if (latestWait.errorKind === "network") {
+        return {
+          kind: "reconnecting",
+          label: latestWait.requestSent === false ? "等待网络 · 正在重连" : "模型连接中断 · 正在重连",
+          modelName,
+          attempt,
+          startedAtMs,
+        };
+      }
+      return { kind: "reconnecting", label: "模型请求异常 · 正在重试", modelName, attempt, startedAtMs };
+    }
+  }
+
+  if (!end && latestSent && latestSent.seq > latestLiveOutputSeq) {
+    return {
+      kind: "running",
+      label: "等待首段响应",
+      modelName: latestSent.modelName,
+      attempt: latestSent.attempt,
+      startedAtMs: latestSent.atMs,
+    };
+  }
 }
 
 function waitingForBackground(events: EventRow[] | undefined, runId: string): Status | undefined {
@@ -55,7 +185,7 @@ function waitingForBackground(events: EventRow[] | undefined, runId: string): St
   }
 }
 
-type RunFacts = {
+export type RunFacts = {
   runtime?: Runtime;
   end?: EventRow;
   events?: EventRow[];
@@ -63,13 +193,13 @@ type RunFacts = {
   awaitingApproval: boolean;
 };
 
-function presentRunStatus({ runtime, end, events, runtimeReadFailed, awaitingApproval }: RunFacts): Status | undefined {
+export function presentRunStatus({ runtime, end, events, runtimeReadFailed, awaitingApproval }: RunFacts): Status | undefined {
   const phase = end ? end.status : runtime?.state;
   const runId = runtime?.run_id;
 
   if (phase === "success" || phase === "completed") return;
   if (phase === "failed" || phase === "error" || phase === "paused") {
-    const provider = runId ? providerStatus(events, runId, end) : undefined;
+    const provider = runId ? providerStatus(events, runId, end, phase) : undefined;
     if (provider?.kind === "failed") return provider;
     return phase === "paused" ? { kind: "waiting", label: "本轮已暂停" } : { kind: "failed", label: "本轮运行失败" };
   }
@@ -88,7 +218,25 @@ function presentRunStatus({ runtime, end, events, runtimeReadFailed, awaitingApp
   if (phase === "preparing") return { kind: "running", label: "准备中" };
   if (phase !== "running" || !runId) return unconfirmed;
 
-  return providerStatus(events, runId) ?? waitingForBackground(events, runId) ?? { kind: "running", label: "运行中" };
+  return providerStatus(events, runId, undefined, phase) ?? waitingForBackground(events, runId) ?? { kind: "running", label: "运行中" };
+}
+
+function formatDuration(seconds: number, t: UiTranslator): string {
+  const whole = Math.max(0, Math.floor(seconds));
+  if (whole < 60) return t("{n} 秒", { n: whole });
+  const mins = Math.floor(whole / 60);
+  const secs = whole % 60;
+  return `${t("{n} 分", { n: mins })} ${t("{n} 秒", { n: secs })}`;
+}
+
+export function formatStatusSummary(status: Status, elapsedSec: number | undefined, t: UiTranslator): string {
+  const parts: string[] = [t(status.label)];
+  if (status.attempt && status.attempt > 1) {
+    parts.push(status.kind === "failed" ? t("共 {n} 次", { n: status.attempt }) : t("第 {n} 次", { n: status.attempt }));
+  }
+  if (status.modelName) parts.push(status.modelName);
+  if (typeof elapsedSec === "number" && elapsedSec >= 1) parts.push(formatDuration(elapsedSec, t));
+  return parts.join(" · ");
 }
 
 export function ComposerFeedback({ runtime, end, events, runtimeReadFailed, awaitingApproval, sendFeedback, idleHint, error, onDismissError, notice, onLatest, children }: RunFacts & {
@@ -104,15 +252,30 @@ export function ComposerFeedback({ runtime, end, events, runtimeReadFailed, awai
   // The draft can change on every keystroke. Recheck the event window only when its inputs change.
   const status = useMemo(() => presentRunStatus({ runtime, end, events, runtimeReadFailed, awaitingApproval }),
     [runtime, end, events, runtimeReadFailed, awaitingApproval]);
+  const liveStartedAtMs = runtime?.active && !end ? status?.startedAtMs : undefined;
+  const [elapsedSec, setElapsedSec] = useState<number | undefined>(() =>
+    liveStartedAtMs !== undefined ? Math.max(0, Math.floor((Date.now() - liveStartedAtMs) / 1000)) : undefined,
+  );
+  useEffect(() => {
+    if (liveStartedAtMs === undefined) {
+      setElapsedSec(undefined);
+      return;
+    }
+    const sync = () => setElapsedSec(Math.max(0, Math.floor((Date.now() - liveStartedAtMs) / 1000)));
+    sync();
+    const timer = window.setInterval(sync, 1000);
+    return () => window.clearInterval(timer);
+  }, [liveStartedAtMs]);
+  const statusText = status ? formatStatusSummary(status, elapsedSec, t) : undefined;
   const message = error || notice;
   return <div className="composer-feedback">
     <div className="composer-feedback-main">
-      <span className="composer-run-status" role="status" aria-label={t("本轮运行状态")} data-state={status?.kind} title={status && t(status.label)}>
+      <span className="composer-run-status" role="status" aria-label={t("本轮运行状态")} data-state={status?.kind} title={statusText}>
         {status && <>
           <span className="composer-run-mark" aria-hidden="true">
             {status.kind === "reconnecting" && <UiIcon name="reload" />}
           </span>
-          <span>{t(status.label)}</span>
+          <span>{statusText}</span>
         </>}
       </span>
       <span id="composer-feedback" className="composer-send-feedback" role={error ? "alert" : "status"}

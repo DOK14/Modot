@@ -6,7 +6,8 @@ export function StepDisclosure({open,onOpen,summary,children,className,live,fold
   open:boolean;onOpen:(open:boolean)=>void;summary:ReactNode;children:(present:boolean)=>ReactNode;
   className:string;live?:boolean;foldOnMount?:boolean;
 }) {
-  const {reducedMotion}=useApplicationSettings();
+  const {reducedMotion:systemReducedMotion,preferences}=useApplicationSettings();
+  const reducedMotion=systemReducedMotion||preferences.interfaceMode==="minimal";
   const [retained,setRetained]=useState(open||foldOnMount&&!reducedMotion);
   const root=useRef<HTMLDetailsElement>(null);
   const previous=useRef(retained);
@@ -25,16 +26,21 @@ export function StepDisclosure({open,onOpen,summary,children,className,live,fold
     previous.current=open;
     const label=el.firstElementChild as HTMLElement;
     const content=label.nextElementSibling as HTMLElement;
+    // 直接使用原生展开状态，不为取消掉的动画读取两次布局。
+    if(reducedMotion||matchMedia("(prefers-reduced-motion: reduce)").matches){
+      for(const anim of motion.current)anim.cancel();
+      motion.current=[];
+      content.inert=!open;
+      delete el.dataset.folding;
+      setRetained(open);
+      return;
+    }
     const reversing=motion.current.length>0;
     const closed=label.offsetHeight;
     const from=open&&!reversing?closed:el.getBoundingClientRect().height;
     const opacity=reversing?Number(getComputedStyle(content).opacity):open?0:1;
     cancelMotion();
     content.inert=!open;
-    // A background window can receive a media change event after the next click.
-    if(matchMedia("(prefers-reduced-motion: reduce)").matches){
-      delete el.dataset.folding;setRetained(open);return;
-    }
     const to=open?el.getBoundingClientRect().height:closed;
     el.dataset.folding="";
     setRetained(true);

@@ -635,7 +635,18 @@ def _record_run_failure(error, *, review, executor_only, record):
         record('model_output_truncated', role='executor', reason=str(error))
         return "budget", True
     if isinstance(error, ProviderError) and error.kind == 'recovery_exhausted':
-        record('provider_unavailable', role='executor', reason=str(error))
+        fields = dict(role='executor', reason=str(error))
+        for attr, key in (
+            ('model_name', 'modelName'),
+            ('stage', 'stage'),
+            ('request_id', 'requestId'),
+            ('attempt', 'attempt'),
+            ('cause_kind', 'errorKind'),
+        ):
+            value = getattr(error, attr, None)
+            if value not in (None, ''):
+                fields[key] = value
+        record('provider_unavailable', **fields)
         return "paused", True
     if str(getattr(error, "code", "")).startswith(("approval_", "security_", "sandbox_", "unsupported_runtime")):
         record("needs_human", reason="security_boundary", why=str(error))
@@ -774,6 +785,9 @@ def run(task: str, provider, registry, verify, *,
 
     def rec(kind, **kw):
         kw.setdefault("run_id", _run_id)
+        if (kind == "say" and kw.get("roleSummary") and restart_pair
+                and kw.get("text", "").startswith(restart_pair[0].content.strip()[:20000])):
+            kw["continuedRuns"] = session.task_input.get("continuedRuns", [])
         # ★ 有 session 就立刻落盘。没有就只攒内存 —— 保持老行为，验收不受影响。
         if session is not None:
             row = session.emit(kind, **kw)
@@ -790,7 +804,8 @@ def run(task: str, provider, registry, verify, *,
     hold_text = False
     tool_text_retries = 0
     length_continued = False
-    continuation: tuple[Msg, Msg] | None = None
+    restart_pair = getattr(session, "restart_continuation", None)
+    continuation: tuple[Msg, Msg] | None = restart_pair
     continuation_tools: list[Msg] = []
     confirmation = ''
     confirmation_prefix = ''
@@ -811,6 +826,13 @@ def run(task: str, provider, registry, verify, *,
         # DeepSeek 可以在同一条回复中先续写再调用工具。直到工具结果返回
         # 才把这些正文移入最终答复，保留调用 ID、推理字段和成对的工具结果。
         body = first.content
+        if restart_pair and first is restart_pair[0]:
+            from .conversation_recovery import join_restart
+            if continuation_tools:
+                body = join_restart(body, continuation_tools[0].content)
+                continuation_tools[0].content = ""
+            else:
+                return join_restart(body, tail)
         for message in continuation_tools:
             body = _stitch_continuation(body, message.content)
             message.content = ''
@@ -2081,14 +2103,15 @@ def run(task: str, provider, registry, verify, *,
     try:
         if project_owner and resume_msgs:
             saved = session.load()
-            if saved.get('projectWritebackRunId') == _run_id and saved.get('projectWriteback'):
+            publication_run = getattr(session, "restart_run", None) or _run_id
+            if saved.get('projectWritebackRunId') == publication_run and saved.get('projectWriteback'):
                 # The filesystem outcome is final even if the process stopped between
                 # the receipt, answer and end event. Never replay project tools here.
                 writeback_rows = saved['projectWriteback']
-                owned = [e for e in session.events() if e.get('run_id') == _run_id]
+                owned = [e for e in session.events() if e.get('run_id') == publication_run]
                 boundary = saved.get('projectWritebackBoundary') or {}
                 recovered_answer = next((e for e in reversed(owned) if e.get('roleSummary')
-                                         and e.get('projectWritebackRunId') == _run_id), None)
+                                         and e.get('projectWritebackRunId') == publication_run), None)
                 end = next((e for e in reversed(owned) if e['act'] == 'end'), None)
                 if recovered_answer and end:
                     return _finish(end['status'], end['turns'], actions, recovered_answer['text'],
@@ -2172,6 +2195,8 @@ def run(task: str, provider, registry, verify, *,
                         and len((reply.text or '').strip()) >= (1 if interrupted else 120)
                         and not length_continued and turn < _limit):
                     length_continued = True
+                    if continuation:
+                        reply.text = _join_continuation(reply.text)
                     if interrupted:
                         confirmation = f'[[complete-{uuid.uuid4().hex}]]'
                     prompt = _continuation_prompt(reply.text, confirmation=confirmation)

@@ -122,6 +122,7 @@
     "loop/conversation_history.py",
     "loop/conversation_organization.py",
     "loop/conversation_record.py",
+    "loop/conversation_recovery.py",
     "loop/conversation_worktrees.py",
     "loop/core_runtime.py",
     "loop/corrections.py",

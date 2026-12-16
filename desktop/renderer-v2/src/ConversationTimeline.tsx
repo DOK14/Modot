@@ -1,7 +1,7 @@
 // 将会话事件渲染为正文、工具过程、证据和轮次变更。
 // 主要引用方包括 `AgentHome.tsx`。
 import { useUiLanguage } from "./UiLanguage";
-import type { UiTranslator } from "./uiMessages";
+import { isUiMessage, type UiTranslator } from "./uiMessages";
 import {batchSummary, batchTitle, groupConversationSteps, readableProcess, timelineToolStatus, toolTitle, type ToolStatus} from "./toolActivityGroups";
 import {Fragment,memo,useContext,useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState,type ReactNode} from "react";
 import {createPortal} from "react-dom";
@@ -130,9 +130,10 @@ function LiveElapsed({startedAt, prefix}: {startedAt?: number; prefix?: string})
 }
 
 // 协调同一工具记录的展开和输出定位，把原证据跳转留给上层。
-function CallDetails({open, onToggle, title, status, liveTimer, running, evidence, onEvidence, control, children}: {
+function CallDetails({open, onToggle, title, status, liveTimer, running, evidence, onEvidence, control, logTail, children}: {
   open: boolean; onToggle: (open: boolean) => void; title: string; status: ToolStatus; liveTimer?: ReactNode; running: boolean;
   evidence?: string; onEvidence: () => void; control?:ReactNode;
+  logTail: boolean;
   children: (tail: HTMLSpanElement | null, showThought:boolean) => ReactNode;
 }) {
   const [tail, setTail] = useState<HTMLSpanElement | null>(null);
@@ -140,7 +141,7 @@ function CallDetails({open, onToggle, title, status, liveTimer, running, evidenc
     summary={<summary aria-expanded={open}>
       <span className="tool-call-title" title={title}><span className="conversation-step-label" data-running={running||undefined}>{title}</span></span>
       <span className="tool-call-actions">
-        <span ref={setTail}/>
+        <span ref={logTail ? setTail : undefined}/>
         {control}
         {evidence && <CallIcon label={evidence} icon="search" activate={onEvidence}/>}
       </span>
@@ -332,11 +333,12 @@ export type PendingUserMessage = {
 
 export function PendingMessageBubble({message,conversationId}: {message:PendingUserMessage; conversationId?:string}) {
   const {t} = useUiLanguage();
-  const {reducedMotion} = useApplicationSettings();
+  const {reducedMotion,preferences} = useApplicationSettings();
+  const skipMotion=reducedMotion||preferences.interfaceMode==="minimal";
   const body = useRef<HTMLDivElement>(null);
   useLayoutEffect(
-    () => animateUserBubbleLiftoff(body.current, message.submittedAt, reducedMotion),
-    [message.id, message.submittedAt, reducedMotion],
+    () => animateUserBubbleLiftoff(body.current, message.submittedAt, skipMotion),
+    [message.id, message.submittedAt, skipMotion],
   );
   return <article className="conversation-item message" data-role="user" data-pending-message>
     <div className="msg user">
@@ -429,7 +431,7 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
   const scope=usePanelQuery<ConversationScope>({queryKey:["scope",conversationId],enabled:!!conversationId,
     queryFn:()=>api(`/api/v2/conversations/threads/${queryString(conversationId!)}/scope`),
     refetchInterval:3000,refetchIntervalInBackground:true});
-  const {display:look,reducedMotion}=useApplicationSettings();
+  const {display:look,reducedMotion,preferences}=useApplicationSettings();
   const openedAt=useRef(Date.now());
   const [revealed,setRevealed]=useState<Map<string,string>>(()=>new Map());
   const [details,setDetails]=useState<{defaultLook:string;values:Map<string,boolean>}>(()=>({defaultLook:look.think,values:new Map()}));
@@ -595,7 +597,8 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
       typeof e.operationId==="string" ? e.operationId : undefined;
     const running = !!command || inActiveRun && item.kind==="activity" && (item.thoughtOnly ? item.id===latestThought :
       e.state==="running" || e.act==="context_compaction" && e.state==="preparing" ||
-      e.act==="background_wait" && e.state==="waiting");
+      e.act==="background_wait" && e.state==="waiting" ||
+      e.act==="provider_recovery" && e.state==="waiting");
     const network = e.observedNetwork as {kind?:string; host:string; state?:string; operation?:string;
       httpStatus?:number; bytes?:number} | undefined;
     const networkStatus = network ? [
@@ -635,6 +638,20 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
       </article>;
     }
     const toolStatus = item.kind === "activity" ? timelineToolStatus(e) : undefined;
+    const isProviderNotice = e.act === "provider_recovery" || e.act === "provider_stream_interrupted";
+    const providerModel = isProviderNotice && typeof e.modelName === "string" && e.modelName ? e.modelName : undefined;
+    const providerAttempt = isProviderNotice && typeof e.attempt === "number" && e.attempt > 0 ? Math.floor(e.attempt) : undefined;
+    const providerStartedAt = e.act === "provider_recovery"
+      ? (typeof e.recoveryStartedAt === "number" ? e.recoveryStartedAt : typeof e.at === "number" ? e.at : undefined)
+      : typeof e.at === "number" ? e.at : undefined;
+    const providerStageHint = (() => {
+      if (e.act !== "provider_recovery") return undefined;
+      if (e.heartbeatOnly === true || e.errorKind === "heartbeat_timeout") return t("仅收到保活或空帧，未产生有效模型进展");
+      if (e.stage === "awaiting_first_chunk" || e.errorKind === "no_first_chunk") return t("已发送请求体，等待上游首段有效输出");
+      if (e.stage === "streaming" || e.errorKind === "incomplete_stream") return t("已收到部分输出后中途停顿");
+      if (e.stage === "connecting" || e.requestSent === false) return t("尚未完成请求体发送（建立连接阶段）");
+      return undefined;
+    })();
     const isLiveMessage = item.kind === "message" && !!item.streaming && inActiveRun;
     const canStartChat = item.kind === "message" && item.role !== "user" &&
       !isLiveMessage && e.toolPreludeFallback !== true;
@@ -645,15 +662,28 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
       data-activity-kind={e.tool==="download_project_file"?"download":e.tool==="run_project_shell"?"command":undefined}
       data-live-step={isLive(item)||undefined}
       data-role-summary={item.roleSummary||undefined} aria-label={streaming ? t("正在生成") : undefined} className={`conversation-item ${item.kind}`}>
-      {item.kind === "activity" ? <CallDetails open={open} running={running}
+      {item.kind === "activity" ? <CallDetails open={open} running={running} logTail={!item.thoughtOnly && !!action}
         title={e.act==="tool_prepare" ? t("正在准备工具 · {tool}", {tool: t(toolTitle(String(e.tool || "")) as Parameters<UiTranslator>[0])}) :
-          e.act==="background_wait" ? t(item.text as Parameters<UiTranslator>[0]) :
+          (e.act==="background_wait" || isProviderNotice) && isUiMessage(item.text) ? t(item.text) :
           item.thoughtOnly && item.text==="梳理当前步骤" ? t("思考详情") :
           typeof e.tool === "string" && titleText(item.text)===progressTitles.get(activityStep(item))
             ? t(toolTitle(e.tool) as Parameters<UiTranslator>[0]) : item.text}
         control={command&&conversationId?<StopProjectCommand conversationId={conversationId} operationId={command}/>:undefined}
-        status={{label: [label,toolStatus && t(toolStatus.label)].filter(Boolean).join(" · "), tone: toolStatus?.tone}}
-        liveTimer={running && (item.thoughtOnly || e.act === "tool_prepare") ? <LiveElapsed startedAt={typeof e.at === "number" ? e.at : undefined} /> : undefined}
+        status={{
+          label: [
+            label,
+            providerModel,
+            providerAttempt && providerAttempt > 1
+              ? (e.state === "exhausted" || e.state === "failed"
+                ? t("共 {n} 次", { n: providerAttempt })
+                : t("第 {n} 次", { n: providerAttempt }))
+              : undefined,
+            toolStatus && t(toolStatus.label),
+          ].filter(Boolean).join(" · "),
+          tone: toolStatus?.tone ?? (e.act === "provider_recovery" && e.state === "exhausted" ? "failed" : undefined),
+        }}
+        liveTimer={running && (item.thoughtOnly || e.act === "tool_prepare" || e.act === "provider_recovery")
+          ? <LiveElapsed startedAt={providerStartedAt} /> : undefined}
         evidence={!item.thoughtOnly && e.act !== "tool_prepare" ? action ? t("审查这次调用") : e.run_id ? t("查看本轮证据") : undefined : undefined}
         onEvidence={()=>onEvidence(action,e.run_id??undefined)} onToggle={next=>{
         if(next===open)return;
@@ -670,7 +700,17 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
             running={e.state === "running" || (!!active && e.state === "waiting_approval")} tail={tail}/>}
         </>}
         {e.act === "tool_prepare" && <p>{t("模型正在流式构建参数，完成后将立即执行。")}</p>}
-        {!item.thoughtOnly && e.act !== "tool_prepare" && !action && <p>{t("旧记录没有精确动作引用，可从本轮证据核对。")}</p>}
+        {e.act === "provider_recovery" && <div className="provider-recovery-details">
+          {providerModel && <p>{t("当前模型：{model}", { model: providerModel })}</p>}
+          {providerStageHint && <p>{t("请求阶段：{stage}", { stage: providerStageHint })}</p>}
+          {providerAttempt && <p>{t("已尝试 {n} 次", { n: providerAttempt })}</p>}
+          {e.state === "waiting" && typeof e.retryAfterSeconds === "number" && e.retryAfterSeconds > 0 &&
+            <p>{t("下次重试等待 {n} 秒", { n: Math.round(e.retryAfterSeconds) })}</p>}
+          {typeof e.httpStatus === "number" && e.httpStatus > 0 && <p>HTTP {e.httpStatus}</p>}
+          {typeof e.detail === "string" && e.detail && <p>{e.detail}</p>}
+        </div>}
+        {e.act === "provider_stream_interrupted" && <p>{t("上次中断的残缺输出与未完成工具调用已丢弃，不会执行。")}</p>}
+        {!item.thoughtOnly && e.act !== "tool_prepare" && !isProviderNotice && !action && <p>{t("旧记录没有精确动作引用，可从本轮证据核对。")}</p>}
         {detailsVisible&&open&&action&&conversationId&&onReview&&scope.data&&!scope.error&&<InlineCodeChanges key={scope.data.revision} accessVersion={scope.data.revision} conversationId={conversationId} actionId={action} active={active} onReview={onReview}/>}
         </>}
       </CallDetails> : <>
@@ -680,7 +720,7 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
             text={item.text}
             conversationId={conversationId}
             attachments={e.attachments}
-            reducedMotion={reducedMotion}
+            reducedMotion={reducedMotion||preferences.interfaceMode==="minimal"}
             handoffSubmittedAt={
               recentSubmission.current &&
               parentEvent(e) &&

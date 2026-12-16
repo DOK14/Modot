@@ -1,4 +1,15 @@
+.conversation-event-card:is([data-event-card="imageView"],[data-event-card="imageArtifact"]) {
+  width:fit-content;max-width:100%;padding-inline:var(--space-3);
+}
+.conversation-image-zoom { margin-inline:auto; }
+.conversation-image-preview[aria-busy="true"] > :not(dialog),
+.conversation-image-preview[aria-busy="true"] dialog :is(strong,.image-viewport img) { visibility:hidden; }
 .conversation-image-dialog.image-reader-dialog { width:min(1100px,calc(100vw - 42px));box-sizing:border-box; }
+/* Keep the controls and caption still. Only the image viewport scrolls during zoom. */
+.conversation-image-preview > .conversation-image-dialog[open] {
+  display:flex;flex-direction:column;height:min(90vh,980px);overflow:hidden;
+}
+.conversation-image-preview > .conversation-image-dialog header strong { min-width:0;overflow-wrap:anywhere; }
 .image-reader { min-width:0;display:flex;flex-direction:column; }
 .image-reader.is-lightbox { flex:1;min-height:0; }
 .image-view-controls { display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-block:6px 10px;font-size:var(--text-xs); }
@@ -20,7 +31,7 @@
 .image-reader.is-lightbox .image-viewport { flex:1;height:auto;min-height:0; }
 .image-viewport:focus-visible { outline:2px solid var(--accent);outline-offset:2px; }
 .image-viewport.is-dragging { cursor:grabbing; }
-.image-viewport-stage { display:grid;place-items:center; }
+.image-viewport-stage { display:grid;place-items:center;min-width:100%;min-height:100%; }
 .image-reader .image-viewport img { display:block;max-width:none;max-height:none;flex:none;user-select:none; }
 .image-reader-hint { display:block;margin-top:8px;color:var(--fg-muted);font-size:var(--text-xs);overflow-wrap:anywhere; }
 .image-artifact-tab {min-width:0;padding:12px;}

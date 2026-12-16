@@ -4,6 +4,7 @@ import {
   mountAtlasViewer, type AtlasFile, type AtlasGraphPayload, type AtlasSymbolsPayload, type AtlasViewerController,
 } from "../../../atlas-ui/viewer.js";
 import viewerCSS from "../../../atlas-ui/viewer.css?raw";
+import modeCSS from "./atlas-interface-mode.css?raw";
 import { api, APIError } from "./client";
 import { AtlasSidecar } from "./AtlasSidecar";
 import { UiIcon } from "./UiIcon";
@@ -236,7 +237,7 @@ export default function AtlasCanvas({ owner, fileRevision, onOpenFile, runs, onO
       readGraphPart(signal, (active, operation) => loadAtlasSection<T>(owner, { section, ...active, ...query }, operation));
 
     const instance = mountAtlasViewer({
-      root, css: viewerCSS, theme: appTheme(), locale: language.current.locale,
+      root, css: viewerCSS + modeCSS, theme: appTheme(), locale: language.current.locale,
       hideBrand: true,
       onSelectFile: path => setFileSelection({ ownerKey, path }),
       onLayoutChange: layout => {

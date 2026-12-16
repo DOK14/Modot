@@ -8,7 +8,7 @@ import {captureDialogReturn} from './useDialogFocus';
 
 // `image_evidence.py` 返回的图片信息。
 // `hash` 固定图片内容，`artifactId` 与 `versionId` 一起定位成果，`modelDelivered` 表示原动作是否有模型送达记录。
-type ImageMetadata = {name: string; hash: string; width?: number; height?: number; artifactId?: string; versionId?: string; edited?: boolean; modelDelivered?: boolean};
+type ImageMetadata = {name: string; hash: string; scopeRevision?: string; width?: number; height?: number; artifactId?: string; versionId?: string; edited?: boolean; modelDelivered?: boolean};
 type ImagePreview = ImageMetadata & {dataUrl: string};
 
 // 使用时间线传入的原动作身份。
@@ -31,15 +31,19 @@ export function ConversationImageCard({conversation, action, version, title, sta
     return () => observer.disconnect();
   }, []);
   const enabled = !!version && state === "completed" && (inView || zoom);
-  const authority = usePanelQuery({queryKey:["action-image-authority", conversation, action, version],
+  // 收尾时资料范围可能更新。立即按新范围复核，期间只保留同一动作的版面，不展示未确认的图片。
+  const authority = usePanelQuery<ImageMetadata>({queryKey:["action-image-authority", conversation, action, version],
+    placeholderData:(prior,query)=>query?.queryKey[1]===conversation && query.queryKey[2]===action ? prior : undefined,
     queryFn:()=>api<ImageMetadata>(route + "?meta=1"), enabled, retry:false, gcTime:0,
     refetchInterval:enabled ? 3000 : false, refetchIntervalInBackground:true});
   const metadata = enabled && !authority.error ? authority.data : undefined;
-  const thumb = usePanelQuery({queryKey:["action-image", conversation, action, version, metadata?.hash],
-    queryFn:()=>api<ImagePreview>(route), enabled:!!metadata, retry:false, gcTime:0, staleTime:Infinity});
+  // 首次读图可能比会话的范围同步更快。已经核过的同一版可保持显示，其他版本先遮住。
+  const checking = authority.isPlaceholderData && metadata?.scopeRevision !== version;
+  const thumb = usePanelQuery({queryKey:["action-image", conversation, action, metadata?.hash],
+    queryFn:()=>api<ImagePreview>(route), enabled:!!metadata && !checking, retry:false, gcTime:0, staleTime:Infinity});
   const preview = !thumb.error && thumb.data?.hash === metadata?.hash ? thumb.data : undefined;
-  const large = usePanelQuery({queryKey:["action-image-full", conversation, action, version, metadata?.hash, zoomRequest],
-    queryFn:()=>api<ImagePreview>(route + "?full=1"), enabled:!!preview && zoom, retry:false, gcTime:0, staleTime:Infinity});
+  const large = usePanelQuery({queryKey:["action-image-full", conversation, action, metadata?.hash, zoomRequest],
+    queryFn:()=>api<ImagePreview>(route + "?full=1"), enabled:!!preview && zoom && !checking, retry:false, gcTime:0, staleTime:Infinity});
   const full = !large.error && large.data?.hash === preview?.hash ? large.data : undefined;
   const modal = !!preview && zoom;
   useEffect(() => {
@@ -51,7 +55,7 @@ export function ConversationImageCard({conversation, action, version, title, sta
     return()=>{if(el.open)el.close();restore();};
   },[modal]);
   const close = () => {setZoom(false);};
-  return <div ref={card} className="conversation-image-preview" aria-label={title}>
+  return <div ref={card} className="conversation-image-preview" aria-label={title} aria-busy={checking}>
     {preview && <>
       <p>{preview.edited && "编辑图片 · "}{preview.name}{queued || metadata?.modelDelivered ? " · 已交给模型" : title === "查看图片" ? " · 已读取" : ""}</p>
       <button ref={zoomButton} type="button" className="conversation-image-zoom" aria-label={`放大 ${preview.name}`} onClick={()=>{setZoomRequest(n=>n+1);setZoom(true);}}>
@@ -66,7 +70,7 @@ export function ConversationImageCard({conversation, action, version, title, sta
     {enabled && (authority.error || thumb.error) && <small role="status">{(authority.error || thumb.error)?.message}</small>}
     {modal && <dialog className="conversation-image-dialog image-reader-dialog" ref={dialog} aria-label="大图预览" onCancel={e=>e.stopPropagation()} onClose={close}>
       <header><strong>{preview.name}</strong><button type="button" onClick={()=>dialog.current?.close()}>关闭大图</button></header>
-      {large.error ? <p role="alert">{large.error.message}</p> : full ? <ImageViewport key={JSON.stringify([conversation,action,version,full.hash])} src={full.dataUrl} name={full.name} allowPopout={false}/> : <p role="status">正在读取原图…</p>}
+      {large.error ? <p role="alert">{large.error.message}</p> : full ? <ImageViewport key={JSON.stringify([conversation,action,full.hash])} src={full.dataUrl} name={full.name} allowPopout={false}/> : <p role="status">正在读取原图…</p>}
     </dialog>}
   </div>;
 }

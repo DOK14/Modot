@@ -72,7 +72,8 @@ export function useConversationHistoryNavigation(
       if (anchor) {
         const distance = anchor.getBoundingClientRect().top - node.getBoundingClientRect().top - 22;
         const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
-        scroll.jumpTo(node.scrollTop + distance, !reduced && !request.instant && Math.abs(distance) < node.clientHeight);
+        const minimal = document.documentElement.dataset.interfaceMode === "minimal";
+        scroll.jumpTo(node.scrollTop + distance, !minimal && !reduced && !request.instant && Math.abs(distance) < node.clientHeight);
         clearLanding();
         if (!reduced) {
           anchor.dataset.historyLanded = "true";

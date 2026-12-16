@@ -256,4 +256,4 @@
   background:var(--app-panel); color:var(--app-ink); font-family:var(--app-font,system-ui);
 }
 .workroom-symbol-hover code {display:block;font-family:var(--font-mono)}
-.workroom-symbol-hover > * + * {margin-block-start:5px}
+.workroom-symbol-hover > :where(:not(:first-child)) {margin-block-start:5px}

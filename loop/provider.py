@@ -17,12 +17,13 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
-from http.client import IncompleteRead
+from http.client import IncompleteRead, RemoteDisconnected
 import json
 import os
 from pathlib import Path
 import queue
 import re
+import socket
 import ssl
 import threading
 import time
@@ -34,17 +35,136 @@ from . import netpath as _NP
 from . import private_keys, tool_markup
 
 
+class StreamProgress:
+    """Per-attempt stage, socket handle, transport activity, and effective model progress."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.started_at = time.monotonic()
+        self.phase = "connecting"
+        self.sent_at = None
+        self.headers_at = None
+        self.last_transport_at = None
+        self.first_progress_at = None
+        self.last_progress_at = None
+        self.transport_lines = 0
+        self.heartbeat_lines = 0
+        self.progress_events = 0
+        self._connection = None
+        self._closed = False
+
+    @property
+    def has_progress(self) -> bool:
+        return self.first_progress_at is not None
+
+    def bind_connection(self, conn):
+        with self._lock:
+            self._connection = conn
+            closed = self._closed
+        if closed:
+            self._shutdown_conn(conn)
+
+    def mark_sent(self):
+        now = time.monotonic()
+        with self._lock:
+            if self.sent_at is None:
+                self.sent_at = now
+            if self.phase == "connecting":
+                self.phase = "awaiting_first_chunk"
+
+    def mark_headers(self):
+        now = time.monotonic()
+        with self._lock:
+            if self.headers_at is None:
+                self.headers_at = now
+            self.last_transport_at = now
+            if self.phase == "connecting":
+                self.phase = "awaiting_first_chunk"
+
+    def mark_transport(self):
+        now = time.monotonic()
+        with self._lock:
+            self.last_transport_at = now
+            self.transport_lines += 1
+
+    def mark_progress(self):
+        now = time.monotonic()
+        with self._lock:
+            if self.first_progress_at is None:
+                self.first_progress_at = now
+            self.last_progress_at = now
+            self.phase = "streaming"
+            self.progress_events += 1
+
+    def mark_non_progress(self):
+        with self._lock:
+            self.heartbeat_lines += 1
+
+    @staticmethod
+    def _shutdown_conn(conn):
+        if conn is None:
+            return
+        try:
+            sock = getattr(conn, "sock", None)
+            if sock is not None:
+                sock.shutdown(socket.SHUT_RDWR)
+        except (AttributeError, OSError):
+            pass
+        def _close_conn():
+            try:
+                conn.close()
+            except (OSError, ValueError):
+                pass
+        threading.Thread(target=_close_conn, daemon=True).start()
+
+    def close_connection(self):
+        with self._lock:
+            self._closed = True
+            conn = self._connection
+            self._connection = None
+        self._shutdown_conn(conn)
+
+    def snapshot(self) -> dict:
+        now = time.monotonic()
+        with self._lock:
+            return {
+                "stage": self.phase,
+                "requestSent": self.sent_at is not None,
+                "elapsedMs": round((now - self.started_at) * 1000),
+                "waitedAfterSendMs": round((now - self.sent_at) * 1000) if self.sent_at is not None else None,
+                "lastTransportAgeMs": round((now - self.last_transport_at) * 1000) if self.last_transport_at is not None else None,
+                "lastProgressAgeMs": round((now - self.last_progress_at) * 1000) if self.last_progress_at is not None else None,
+                "transportLines": self.transport_lines,
+                "heartbeatLines": self.heartbeat_lines,
+                "progressEvents": self.progress_events,
+                "heartbeatOnly": (self.first_progress_at is None and (self.heartbeat_lines > 0 or self.transport_lines > 0)),
+            }
+
+
 class _ObserveModelSend:
     def do_open(self, http_class, req, **kwargs):
         observation = getattr(req, '_response_observation', None)
-        if observation is None:
+        progress = getattr(req, '_stream_progress', None)
+        if observation is None and progress is None:
             return super().do_open(http_class, req, **kwargs)
 
         class ObservedConnection(http_class):
+            def connect(self):
+                if progress is not None:
+                    progress.bind_connection(self)
+                super().connect()
+                if progress is not None:
+                    progress.bind_connection(self)
+
             def request(self, *args, **options):
+                if progress is not None:
+                    progress.bind_connection(self)
                 super().request(*args, **options)
                 # urllib reads the response only after the request body is written.
-                observation.sent()
+                if progress is not None:
+                    progress.mark_sent()
+                if observation is not None:
+                    observation.sent()
 
         return super().do_open(ObservedConnection, req, **kwargs)
 
@@ -125,10 +245,47 @@ def backoff(attempt: int, base: float = 1.0, cap: float = 8.0) -> float:
     return min(base * (2 ** attempt), cap)
 
 
-def transport_failure(error):
-    if isinstance(getattr(error, 'reason', error), ssl.SSLCertVerificationError):
-        return ProviderError('模型服务的 TLS 证书验证失败', kind='tls_certificate', can_fallback=False)
-    return ProviderError('模型连接中断或超时', kind='network')
+def transport_failure(error, *, progress=None, first_limit=None):
+    cause = getattr(error, 'reason', error)
+    if not isinstance(cause, BaseException):
+        cause = error
+    cause_name = type(cause).__name__
+    if isinstance(cause, ssl.SSLCertVerificationError):
+        err = ProviderError('模型服务的 TLS 证书验证失败', kind='tls_certificate', can_fallback=False)
+        err.stage = progress.phase if progress is not None else 'connecting'
+        err.transport_cause = cause_name
+        err.request_sent = bool(progress and progress.sent_at is not None)
+        return err
+
+    sent = bool(progress is not None and progress.sent_at is not None)
+    if progress is not None and progress.has_progress:
+        err = ProviderError('模型流式输出中途断开', kind='incomplete_stream')
+        err.stage = 'streaming'
+    elif sent:
+        waited = time.monotonic() - progress.sent_at
+        long_wait_floor = min(15.0, max(0.25, float(first_limit) * 0.5)) if first_limit else 15.0
+        if isinstance(cause, (TimeoutError, socket.timeout)):
+            err = ProviderError('请求已发送但等待首段响应超时', kind='no_first_chunk')
+            err.stage = 'awaiting_first_chunk'
+        elif progress.headers_at is not None:
+            if progress.heartbeat_lines > 0 or progress.transport_lines > 0:
+                err = ProviderError('上游仅返回保活或空帧，未收到有效模型输出', kind='heartbeat_timeout')
+                err.heartbeat_only = True
+            else:
+                err = ProviderError('上游已返回响应头但未收到有效模型输出', kind='no_first_chunk')
+            err.stage = 'awaiting_first_chunk'
+        elif isinstance(cause, (RemoteDisconnected, ConnectionResetError, ConnectionAbortedError, ssl.SSLEOFError)) and waited >= long_wait_floor:
+            err = ProviderError('请求已发送，等待首段响应期间连接断开', kind='no_first_chunk')
+            err.stage = 'awaiting_first_chunk'
+        else:
+            err = ProviderError('模型连接中断或超时', kind='network')
+            err.stage = 'connecting'
+    else:
+        err = ProviderError('模型连接中断或超时', kind='network')
+        err.stage = 'connecting'
+    err.transport_cause = cause_name
+    err.request_sent = sent
+    return err
 
 
 def _context_limit_error(error):
@@ -215,7 +372,54 @@ def _safe_upstream_detail(raw_bytes, *, api_key=""):
     return str(redact(snippet))[:180]
 
 
-def _http_failure(error, *, native_video=False, api_key=""):
+def _read_http_error_body(error, limit, *, should_stop=None, timeout=5.0):
+    """Read an HTTP error body with cancellation polling and a bounded wall-clock cap."""
+    from .provider_recovery import close_response
+
+    if limit <= 0:
+        return b""
+    chunks = []
+    done = threading.Event()
+    cancelled = threading.Event()
+
+    def work():
+        remaining = limit
+        try:
+            while remaining > 0 and not cancelled.is_set():
+                part = error.read(min(4096, remaining))
+                if not part:
+                    break
+                chunks.append(part)
+                remaining -= len(part)
+        except (OSError, ValueError, AttributeError):
+            pass
+        finally:
+            done.set()
+
+    th = threading.Thread(target=work, daemon=True)
+    th.start()
+    deadline = time.monotonic() + max(0.05, float(timeout)) if timeout is not None else None
+    try:
+        while not done.is_set():
+            if should_stop is not None and should_stop():
+                cancelled.set()
+                close_response(error)
+                raise Interrupted("收到停止请求，放弃读取错误响应")
+            if deadline is not None and time.monotonic() >= deadline:
+                cancelled.set()
+                close_response(error)
+                break
+            done.wait(0.05)
+    finally:
+        cancelled.set()
+        if not done.is_set():
+            close_response(error)
+    return b"".join(chunks)
+
+
+def _http_failure(error, *, native_video=False, api_key="", should_stop=None, body_timeout=5.0):
+    from .provider_recovery import close_response
+
     kind,fallback=_kind_of(error.code)
     if retryable(error.code) and kind=='bad_request':kind='server'
     details=None
@@ -223,18 +427,27 @@ def _http_failure(error, *, native_video=False, api_key=""):
     upstream_detail=""
     if error.code in {400,401,403,413,415,422,429,500,502,503,504,529}:
         try:
-            raw = error.read(65536 if error.code in {400,413,415,422} else 8192)
+            read_limit = 65536 if error.code in {400,413,415,422} else 8192
+            raw = _read_http_error_body(error, read_limit, should_stop=should_stop, timeout=body_timeout)
             if error.code in {400,413,415,422}:
-                detail=json.loads(raw).get('error')
-                details=_context_limit_error(detail)
-                if not details and _output_limit_rejected(detail):
-                    kind = "output_limit"
-                if not details and native_video:
-                    from .gemini_video import video_failure
-                    media_error = video_failure(detail, error.code)
-                if not details and not media_error:media_error=_image_failure(detail,error.code)
+                try:
+                    detail=json.loads(raw).get('error')
+                    details=_context_limit_error(detail)
+                    if not details and _output_limit_rejected(detail):
+                        kind = "output_limit"
+                    if not details and native_video:
+                        from .gemini_video import video_failure
+                        media_error = video_failure(detail, error.code)
+                    if not details and not media_error:media_error=_image_failure(detail,error.code)
+                except (ValueError, AttributeError):
+                    pass
+                if not details and not media_error and kind != "output_limit":
+                    upstream_detail = _safe_upstream_detail(raw, api_key=api_key)
             else:
                 upstream_detail = _safe_upstream_detail(raw, api_key=api_key)
+        except Interrupted:
+            close_response(error)
+            raise
         except (ValueError,AttributeError,OSError):pass
     base_msg = '模型接口 HTTP %s' % error.code
     if upstream_detail:
@@ -243,10 +456,12 @@ def _http_failure(error, *, native_video=False, api_key=""):
                          status=error.code,can_fallback=False if details else fallback)
     if upstream_detail:
         result.upstream_detail = upstream_detail
+    result.stage = 'http_error'
+    result.request_sent = True
     if details:result.context_limit=details
     try:result.retry_after=max(0,float(error.headers.get('Retry-After',0)))
     except (TypeError,ValueError,AttributeError):pass
-    error.close()
+    close_response(error)
     return result
 
 
@@ -623,7 +838,7 @@ class StreamAcc:
                     'rate_limit' if 'rate' in tag.lower() else 'server')
             raise ProviderError('模型流返回上游错误（%s）' % kind, kind=kind,
                                 can_fallback=kind in {'server','rate_limit'})
-        add = {"text": "", "reasoning": "", "tool": ""}
+        add = {"text": "", "reasoning": "", "tool": "", "tool_args": "", "progress": False}
         if obj.get("usage"):
             self._usage = obj["usage"]
         for ch in obj.get("choices") or []:
@@ -632,11 +847,13 @@ class StreamAcc:
             if t:
                 self._text.append(t)
                 add["text"] = t
+                add["progress"] = True
             # reasoning_content 是 DeepSeek 的字段名，有的服务端叫 reasoning
             r = d.get("reasoning_content") or d.get("reasoning") or ""
             if r:
                 self._reason.append(r)
                 add["reasoning"] = r
+                add["progress"] = True
             for tc in d.get("tool_calls") or []:
                 i = tc.get("index")
                 if i is None:
@@ -650,10 +867,14 @@ class StreamAcc:
                 if fn_name:
                     slot["name"] += fn_name
                     add["tool"] = slot["name"]
+                    add["progress"] = True
                 if fn.get("arguments"):
                     slot["args"] += fn["arguments"]
+                    add["tool_args"] += fn["arguments"]
+                    add["progress"] = True
             if ch.get("finish_reason"):
                 self._finish = ch["finish_reason"]
+                add["progress"] = True
         return add
 
     def reply(self) -> Reply:
@@ -679,7 +900,7 @@ class StreamAcc:
                      finish_reason=self._finish)
 
 
-def stream_reply(lines, on_delta=None, acc=None, *, strict=False, observation=None) -> Reply:
+def stream_reply(lines, on_delta=None, acc=None, *, strict=False, observation=None, progress=None) -> Reply:
     """吃一串 SSE 行，吐一个 Reply。on_delta(kind, text) 每批新增回调一次。
 
     ★ on_delta 在主线程被调用：调用方（CLI）要直接往 stdout 写，
@@ -696,11 +917,29 @@ def stream_reply(lines, on_delta=None, acc=None, *, strict=False, observation=No
         if observation is not None:
             observation.line(raw, obj)
         if obj is None:
+            if progress is not None:
+                progress.mark_non_progress()
+            if observation is not None:
+                observation.transport_activity(heartbeat=True)
             continue
         if obj == "DONE":
             acc.done = True
+            if progress is not None:
+                progress.mark_progress()
+            if observation is not None:
+                observation.model_progress()
             break
         add = acc.feed(obj)
+        if add.get("progress"):
+            if progress is not None:
+                progress.mark_progress()
+            if observation is not None:
+                observation.model_progress()
+        else:
+            if progress is not None:
+                progress.mark_non_progress()
+            if observation is not None:
+                observation.transport_activity(heartbeat=True)
         if on_delta:
             for kind in ("text", "reasoning", "tool"):
                 if add[kind]:
@@ -911,12 +1150,22 @@ class OpenAICompatProvider(Provider):
                                or cred.get(pre + "TIMEOUT") or 300)
         except ValueError:
             self.timeout = 300
-        # 流式段间静默超时：一旦开始收流却连续无新字节，避免半死 socket 干卡 3~5 分钟。
+        # 流式段间静默超时：一旦开始收流却连续无有效进展，避免半死 socket 或空保活干卡 3~5 分钟。
         try:
             idle_raw = os.environ.get(pre + "STREAM_IDLE_TIMEOUT") or os.environ.get("HARNESS_STREAM_IDLE_TIMEOUT")
             self.stream_idle_timeout = max(0, int(idle_raw)) if idle_raw not in (None, "") else min(90, self.timeout)
         except ValueError:
             self.stream_idle_timeout = min(90, self.timeout)
+        try:
+            first_raw = os.environ.get(pre + "FIRST_CHUNK_TIMEOUT") or os.environ.get("HARNESS_FIRST_CHUNK_TIMEOUT")
+            self.first_chunk_timeout = max(0, int(first_raw)) if first_raw not in (None, "") else None
+        except ValueError:
+            self.first_chunk_timeout = None
+        try:
+            err_body_raw = os.environ.get(pre + "ERROR_BODY_TIMEOUT") or os.environ.get("HARNESS_ERROR_BODY_TIMEOUT")
+            self.error_body_timeout = max(1, int(err_body_raw)) if err_body_raw not in (None, "") else min(5.0, float(self.timeout))
+        except ValueError:
+            self.error_body_timeout = min(5.0, float(self.timeout))
         # ★ 重试次数。原来是 0 —— 一次 429 或一次网络抖动，整轮任务废掉，钱还不退。
         #   默认 2（最多试 3 次）。只重试**可重试的**：限流 / 服务端 / 超时；
         #   4xx 里的语义错误（比如消息格式不对）重试一百次也一样，白花钱。
@@ -1180,6 +1429,23 @@ class OpenAICompatProvider(Provider):
         req._context_observation = reference
         return req
 
+    def _first_progress_timeout(self) -> float:
+        explicit = getattr(self, "first_chunk_timeout", None)
+        if explicit is not None:
+            return max(0.0, float(explicit))
+        idle = float(getattr(self, "stream_idle_timeout", 0) or 0)
+        timeout = float(getattr(self, "timeout", 300) or 300)
+        if idle > 0:
+            # 首段有效输出前允许比段间静默更宽的思考窗口（默认 90s*2=180s，受 timeout 封顶），
+            # 同时在测试缩短 stream_idle_timeout 时按比例同步缩短。
+            return min(timeout, idle * 2.0)
+        return timeout
+
+    def _error_body_timeout(self) -> float:
+        raw = getattr(self, "error_body_timeout", None)
+        timeout = float(getattr(self, "timeout", 300) or 300)
+        return min(timeout, max(0.05, float(raw))) if raw is not None else min(5.0, timeout)
+
     def _once(self, req, should_stop=None):
         """发一次请求，**但主线程不闷在 socket 里**。
 
@@ -1195,14 +1461,19 @@ class OpenAICompatProvider(Provider):
         box = {}
         cancelled = threading.Event()
         response = []
+        progress = getattr(req, "_stream_progress", None)
 
         def work():
             try:
                 with self._opener.open(req, timeout=self.timeout) as r:
                     response.append(r)
+                    if progress is not None:
+                        progress.mark_headers()
                     if cancelled.is_set():
                         return
                     payload = r.read()
+                    if progress is not None:
+                        progress.mark_transport()
                     observation = getattr(req, '_response_observation', None)
                     try:
                         box["d"] = json.loads(payload.decode("utf-8"))
@@ -1212,20 +1483,35 @@ class OpenAICompatProvider(Provider):
                         raise
                     if observation is not None:
                         observation.json_bytes(len(payload))
+                    if progress is not None:
+                        progress.mark_progress()
             except BaseException as e:          # 包括超时、连不上、HTTP 错误
                 box["e"] = e
 
         th = threading.Thread(target=work, daemon=True)
         th.start()
+        first_limit = self._first_progress_timeout()
         try:
             while th.is_alive():
                 if should_stop is not None and should_stop():
                     raise Interrupted("收到停止请求，放弃这次模型调用")
+                if progress is not None and progress.sent_at is not None and first_limit > 0:
+                    if (time.monotonic() - progress.sent_at) >= first_limit:
+                        err = ProviderError(
+                            f"请求已发送，连续 {int(first_limit)} 秒未收到响应",
+                            kind="no_first_chunk",
+                            can_fallback=True,
+                        )
+                        err.stage = "awaiting_first_chunk"
+                        err.request_sent = True
+                        raise err
                 th.join(0.1)
         finally:
             cancelled.set()
             if response:
                 close_response(response[0])
+            if progress is not None:
+                progress.close_connection()
         if "e" in box:
             raise box["e"]
         return box["d"]
@@ -1248,15 +1534,19 @@ class OpenAICompatProvider(Provider):
             recovery.check()
             observation = None
             native = False
+            progress = StreamProgress()
+            recovery.begin_attempt(progress)
             dispatch = ExitStack()
             try:
                 req, deliveries, native = dispatch.enter_context(self._dispatch(body, source, recovery.check))
+                req._stream_progress = progress
                 observation = begin(req, self, recovery, 'json')
-                d = self._once(req, recovery.check)
+                d = self._once(req, recovery.check_in_flight)
                 if native:
                     from .gemini_video import normalize_response
                     d = normalize_response(d, model=self.model)
                 observation.received(d)
+                observation.model_progress()
                 if not isinstance(d, dict):
                     raise ProviderError('模型响应格式错误', kind='incomplete_stream')
                 if d.get('error'):
@@ -1275,17 +1565,26 @@ class OpenAICompatProvider(Provider):
                         raise ProviderError('模型工具参数不完整，未执行工具', kind='incomplete_stream')
                 if m.get('tool_calls') and choices[0].get('finish_reason') == 'length':
                     raise ProviderError('模型输出预算不足，未执行残缺调用', kind='budget', can_fallback=False)
-                recovery.check()
+                recovery.check_cancel_only()
                 break
             except Interrupted:
                 if observation is not None:
                     observation.finish(error=Interrupted())
-                recovery.emit('cancelled')
+                recovery.emit_cancelled_once()
                 raise
             except urllib.error.HTTPError as e:
-                error = _http_failure(e, native_video=native, api_key=self.api_key)
+                try:
+                    error = _http_failure(
+                        e, native_video=native, api_key=self.api_key,
+                        should_stop=recovery.check_cancel_only, body_timeout=self._error_body_timeout(),
+                    )
+                except Interrupted:
+                    if observation is not None:
+                        observation.finish(error=Interrupted())
+                    recovery.emit_cancelled_once()
+                    raise
             except (urllib.error.URLError, TimeoutError, OSError, IncompleteRead) as e:
-                error = transport_failure(e)
+                error = transport_failure(e, progress=progress, first_limit=self._first_progress_timeout())
             except (ValueError, KeyError, TypeError):
                 error = ProviderError('模型响应格式错误', kind='incomplete_stream')
             except ProviderError as e:
@@ -1295,9 +1594,12 @@ class OpenAICompatProvider(Provider):
                     observation.finish(error=e)
                 raise
             finally:
+                progress.close_connection()
                 dispatch.close()
             if observation is not None:
                 observation.finish(error=error)
+            if error.kind in {'recovery_exhausted', 'request_deadline'}:
+                raise error
             if error.kind == "video_input" and not getattr(self, "_native_video_rejected", False):
                 self._native_video_rejected = True
                 source = self._body(messages, tools, **overrides)
@@ -1356,17 +1658,22 @@ class OpenAICompatProvider(Provider):
         ★ 和非流式的 `_once` 一样必须放线程：`readline()` 一样会阻塞。
           不放线程的话，"能中断"就退化成"能等这次读完"（实测过 4.13 秒）。
         ★ 用 0.1 秒轮询而不是死等：网络静默时（模型在思考、还没吐字）
-          仍然要能停。流式的"到达频繁"不能当心跳用。
+          仍然要能停。空行、注释心跳和重复空帧只更新传输时间，不延长有效进展时限。
         """
         from .provider_recovery import close_response
         q: queue.Queue = queue.Queue()
         cancelled = threading.Event()
         response = []
+        progress = getattr(req, "_stream_progress", None)
+        if progress is None:
+            progress = StreamProgress()
+            req._stream_progress = progress
 
         def work():
             try:
                 with self._opener.open(req, timeout=self.timeout) as r:
                     response.append(r)
+                    q.put(("headers", None))
                     if cancelled.is_set():
                         return
                     for raw in r:
@@ -1379,11 +1686,66 @@ class OpenAICompatProvider(Provider):
                 q.put(("done", None))
 
         threading.Thread(target=work, daemon=True).start()
-        idle_limit = getattr(self, "stream_idle_timeout", 0) or 0
+        idle_limit = float(getattr(self, "stream_idle_timeout", 0) or 0)
+        first_limit = self._first_progress_timeout()
         acc = getattr(req, "_stream_acc", None)
         tail_deadline = None
-        last_activity = time.monotonic()
-        seen_line = False
+
+        def check_progress_timers():
+            now = time.monotonic()
+            if progress.has_progress:
+                if idle_limit > 0 and (now - progress.last_progress_at) >= idle_limit:
+                    if acc is not None and acc.can_resume_text():
+                        return "resume_text"
+                    heartbeat_only = (
+                        progress.last_transport_at is not None
+                        and (now - progress.last_transport_at) < idle_limit
+                        and progress.heartbeat_lines > 0
+                    )
+                    msg = (
+                        f"模型流式输出连续 {int(idle_limit)} 秒仅收到保活或空帧，无有效进展，已主动断开重连"
+                        if heartbeat_only else
+                        f"模型流式输出连续 {int(idle_limit)} 秒无有效进展，已主动断开重连"
+                    )
+                    err = ProviderError(msg, kind="incomplete_stream", can_fallback=True)
+                    err.stage = "streaming"
+                    err.request_sent = True
+                    err.heartbeat_only = heartbeat_only
+                    raise err
+                return None
+
+            if progress.headers_at is not None and first_limit > 0:
+                anchor = progress.sent_at or progress.headers_at
+                if (now - anchor) >= first_limit:
+                    hb = progress.heartbeat_lines > 0 or progress.transport_lines > 0
+                    if hb:
+                        err = ProviderError(
+                            f"上游仅返回保活或空帧，连续 {int(first_limit)} 秒无有效模型输出",
+                            kind="heartbeat_timeout",
+                            can_fallback=True,
+                        )
+                        err.heartbeat_only = True
+                    else:
+                        err = ProviderError(
+                            f"上游已返回响应头但连续 {int(first_limit)} 秒无有效模型输出",
+                            kind="no_first_chunk",
+                            can_fallback=True,
+                        )
+                    err.stage = "awaiting_first_chunk"
+                    err.request_sent = True
+                    raise err
+            elif progress.sent_at is not None and first_limit > 0:
+                if (now - progress.sent_at) >= first_limit:
+                    err = ProviderError(
+                        f"请求已发送，连续 {int(first_limit)} 秒未收到首段响应",
+                        kind="no_first_chunk",
+                        can_fallback=True,
+                    )
+                    err.stage = "awaiting_first_chunk"
+                    err.request_sent = True
+                    raise err
+            return None
+
         try:
             while True:
                 if should_stop is not None and should_stop():
@@ -1399,6 +1761,9 @@ class OpenAICompatProvider(Provider):
                         return
                     if acc._usage:
                         wait = 0  # 已有用量，只读已经排队的尾帧。
+                else:
+                    if check_progress_timers() == "resume_text":
+                        return
                 try:
                     kind, val = q.get(timeout=wait)
                 except queue.Empty:
@@ -1406,14 +1771,14 @@ class OpenAICompatProvider(Provider):
                         if acc._usage:
                             return
                         continue
-                    if seen_line and idle_limit > 0 and (time.monotonic() - last_activity) >= idle_limit:
-                        if acc is not None and acc.can_resume_text():
-                            return
-                        raise ProviderError(
-                            f"模型流式输出连续 {int(idle_limit)} 秒无新数据，已主动断开重连",
-                            kind="incomplete_stream",
-                            can_fallback=True,
-                        )
+                    if check_progress_timers() == "resume_text":
+                        return
+                    continue
+                if kind == "headers":
+                    progress.mark_headers()
+                    obs = getattr(req, "_response_observation", None)
+                    if obs is not None:
+                        obs.transport_activity(heartbeat=False)
                     continue
                 if kind == "err":
                     if (isinstance(val, (OSError, IncompleteRead)) and acc is not None
@@ -1422,13 +1787,14 @@ class OpenAICompatProvider(Provider):
                     raise val
                 if kind == "done":
                     return
-                seen_line = True
-                last_activity = time.monotonic()
+                progress.mark_transport()
                 yield val
         finally:
             cancelled.set()
             if response:
                 close_response(response[0])
+            progress.close_connection()
+            progress.close_connection()
 
     def chat_stream(self, messages: list[Msg], tools: list[dict],
                     should_stop=None, on_delta=None, *, max_tokens=None, request_timeout=None,
@@ -1447,17 +1813,20 @@ class OpenAICompatProvider(Provider):
             acc = StreamAcc(accept_partial=accept_partial)
             native = False
             observation = lines = None
+            progress = StreamProgress()
+            recovery.begin_attempt(progress)
             dispatch = ExitStack()
             try:
                 req, deliveries, native = dispatch.enter_context(self._dispatch(body, source, recovery.check))
+                req._stream_progress = progress
                 observation = begin(req, self, recovery, 'sse')
                 req._stream_acc = acc
-                lines = self._iter_lines(req, recovery.check)
+                lines = self._iter_lines(req, recovery.check_in_flight)
                 if native:
                     from .gemini_video import normalize_stream
                 result = stream_reply(normalize_stream(lines, model=self.model) if native else lines, on_delta, acc,
-                                      strict=True, observation=observation)
-                recovery.check()
+                                      strict=True, observation=observation, progress=progress)
+                recovery.check_cancel_only()
                 if not result.stream_interrupted:
                     result.recovered_transport = recovery.success()
                 from .context_manager import record_usage
@@ -1476,12 +1845,21 @@ class OpenAICompatProvider(Provider):
             except Interrupted:
                 if observation is not None:
                     observation.finish(error=Interrupted())
-                recovery.emit('cancelled')
+                recovery.emit_cancelled_once()
                 raise
             except urllib.error.HTTPError as e:
-                error = _http_failure(e, native_video=native, api_key=self.api_key)
+                try:
+                    error = _http_failure(
+                        e, native_video=native, api_key=self.api_key,
+                        should_stop=recovery.check_cancel_only, body_timeout=self._error_body_timeout(),
+                    )
+                except Interrupted:
+                    if observation is not None:
+                        observation.finish(error=Interrupted())
+                    recovery.emit_cancelled_once()
+                    raise
             except (urllib.error.URLError, TimeoutError, OSError, IncompleteRead) as e:
-                error = transport_failure(e)
+                error = transport_failure(e, progress=progress, first_limit=self._first_progress_timeout())
             except ProviderError as e:
                 error = e
             except BaseException as e:
@@ -1492,21 +1870,33 @@ class OpenAICompatProvider(Provider):
                 close = getattr(lines, 'close', None)
                 if close:
                     close()
+                progress.close_connection()
                 dispatch.close()
             if observation is not None:
                 observation.finish(error=error)
+            if error.kind in {'recovery_exhausted', 'request_deadline'}:
+                if not acc.empty() and on_delta:
+                    on_delta('interrupted', 'exhausted')
+                raise error
             if (error.kind == "video_input" and acc.empty()
                     and not getattr(self, "_native_video_rejected", False)):
                 self._native_video_rejected = True
                 source = self._body(messages, tools, stream=True, **overrides)
                 body = prepare(self, source, should_stop)
                 continue
-            if not acc.empty() and on_delta:
-                on_delta('interrupted', '')
             revised=_recover_context(self,body,error,context_attempt,recovery.check) if acc.empty() else None
             if revised is not None:
                 body=revised;context_attempt+=1;continue
-            recovery.retry(error, partial=not acc.empty())
+            try:
+                recovery.retry(
+                    error,
+                    partial=not acc.empty(),
+                    on_wait=(lambda: on_delta('interrupted', '')) if (not acc.empty() and on_delta) else None,
+                )
+            except ProviderError:
+                if not acc.empty() and on_delta:
+                    on_delta('interrupted', 'exhausted')
+                raise
 
 
 class FallbackProvider(Provider):

@@ -30,7 +30,8 @@ function advanceByGraphemes(source: string, from: number, limit: number, count: 
 // Original display preference: reveal received text smoothly, or paint each
 // received block directly. Neither option hides a live response until final.
 export const StreamingMessage = memo(function StreamingMessage({text,streaming,reveal=false,reasoning=false,immediate=false,settle=false,visibleUntil,onEvidence,onRevealed}:{text:string;streaming:boolean;reveal?:boolean;reasoning?:boolean;immediate?:boolean;settle?:boolean;visibleUntil?:number;onEvidence?:(id:string)=>void;onRevealed?:()=>void}){
-  const {display,reducedMotion}=useApplicationSettings();
+  const {display,reducedMotion,preferences}=useApplicationSettings();
+  const minimal=preferences.interfaceMode==="minimal";
   const typeOutput=!reducedMotion&&(reasoning||display.output==='type');
   const wasStreaming=useRef(streaming);
   if(streaming)wasStreaming.current=true;
@@ -70,10 +71,10 @@ export const StreamingMessage = memo(function StreamingMessage({text,streaming,r
     // neighbouring rows can refresh the callback while the fade is running.
     if (!complete || streaming || !reportsReveal) return;
     const notify = revealCallback.current;
-    if (!animate) { notify?.(); return; }
+    if (!animate || minimal) { notify?.(); return; }
     const fade = window.setTimeout(() => notify?.(), proseFadeDuration + 5);
     return () => window.clearTimeout(fade);
-  }, [complete, animate, streaming, reportsReveal, text]);
+  }, [complete, animate, streaming, reportsReveal, text, minimal]);
 
   // Continuous frame-paced loop: incoming chunks update refs without restarting timers.
   useEffect(() => {
@@ -96,11 +97,13 @@ export const StreamingMessage = memo(function StreamingMessage({text,streaming,r
 
     function schedule() {
       if (!runningLoop.current) return;
-      if (document.hidden) {
+      // 极简仍按用户选择逐字或整段显示。合并相邻帧的字形推进，
+      // 保持按实际时间追赶积压，避免为每个字重排 Markdown。
+      if (document.hidden || minimal) {
         timerHandle.current = window.setTimeout(() => {
           timerHandle.current = null;
           tick(performance.now());
-        }, 32);
+        }, minimal ? 50 : 32);
       } else {
         frameHandle.current = window.requestAnimationFrame(now => {
           frameHandle.current = null;
@@ -152,7 +155,7 @@ export const StreamingMessage = memo(function StreamingMessage({text,streaming,r
       setThrough(available);
     }
   },[animate,available]);
-  const fade=typeOutput&&typed.current&&(streaming||animate);
+  const fade=!minimal&&typeOutput&&typed.current&&(streaming||animate);
   const draft=markdown?draftMarkdownPrefix(text,animate?Math.min(through,available):available,markdown):{text,suffix:""};
   const showCaret = !reasoning && (streaming || (animate && through < available));
   return <Message text={draft.text} markdownSuffix={draft.suffix} streaming={pending} fade={fade} liveCaret={showCaret} onEvidence={onEvidence}/>;

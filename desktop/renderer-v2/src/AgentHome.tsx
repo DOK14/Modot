@@ -663,7 +663,8 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         clearedDraft = true;
         setDrafts((old) => (old[id] === text ? { ...old, [id]: "" } : old));
       }
-      historyNavigation.toLatest();
+      // 运行中插话沿用原来的阅读位置。已在底部时，滚动组件会继续跟随新消息。
+      if (!thread?.runtime?.active || nativeEnd) historyNavigation.toLatest();
       const runId = await sendExistingReply({
         owner: id, text, operationId: outgoing.id, scopeRevision,
         attachmentIds: attachmentsForSend, githubPage, answerRunId, active: thread?.runtime?.active,

@@ -3022,6 +3022,8 @@ def _host_lifecycle_route(method, parts, q, b, sv):
             return 200, lifecycle(sv)
         if b.get("confirm") is not True:
             raise Problem("confirmation", "需要明确结束工作台进程")
+        from . import conversation_recovery
+        conversation_recovery.before_shutdown(sv)
         scheduler = getattr(sv, "SCHEDULED_TASKS", None)
         if scheduler:
             scheduler.stop()

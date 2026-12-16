@@ -167,9 +167,21 @@ def observe(db, row, position, source_ref):
             assign("latestCandidate", dict(id=row["candidateId"], state=row.get("state"), verdict=row.get("verdict")))
     # 重连反映请求可用性：耗尽记 paused，其余阶段记 running；结束结论仍等待独立事实。
     if kind == 'provider_recovery' and role:
-        labels = dict(waiting='正在重连上游', recovered='连接已恢复，继续任务',
-                      exhausted='上游暂不可用，进度已保存', cancelled='已取消重连', failed='模型请求失败')
-        phase(role, 'paused' if row.get('state') == 'exhausted' else 'running', labels.get(row.get('state'), '连接中'))
+        state = row.get('state')
+        err_kind = row.get('errorKind')
+        if state == 'waiting':
+            reason = {
+                'incomplete_stream': '响应输出中断，正在重试',
+                'no_first_chunk': '请求已发送，未收到首段响应，正在重试',
+                'heartbeat_timeout': '上游仅返回保活无有效输出，正在重试',
+                'rate_limit': '模型服务限流，等待重试',
+                'server': '上游服务异常，正在重试',
+            }.get(err_kind, '正在重连上游')
+        else:
+            labels = dict(recovered='连接已恢复，继续任务',
+                          exhausted='上游暂不可用，进度已保存', cancelled='已取消重连', failed='模型请求失败')
+            reason = labels.get(state, '连接中')
+        phase(role, 'paused' if state == 'exhausted' else 'running', reason)
     if kind == "role_phase":
         state = row.get("state")
         if (state == "running" and role and seq > run["roles"][role]["lastSeq"]):
