@@ -1200,7 +1200,7 @@ def _spawn_conversation(d, args, policy, launch_intent, *, stdin=None):
 def _continue(d: Path, text: str, min_reads=None, min_chars=None,
               max_turns=None, images=None, ctx=None, crew: str = "l0", policy=None, execution_config=None, *,
               user_input=True, steering=False, worker_wake=None, scheduled_start=False, wait_for_launch=True, from_pending=False,
-              attachment_ids=None, github_context=None, handoff_id=None):
+              attachment_ids=None, github_context=None, handoff_id=None, restart_run=None):
     from contextlib import nullcontext
     from loop import execution_policy, workbench
     # The FIFO worker holds the same admission gate across claim, spawn and receipt.
@@ -1220,6 +1220,12 @@ def _continue(d: Path, text: str, min_reads=None, min_chars=None,
                 return error.status, {"error":error.message,"code":error.code}
         checkpoint = workbench.read(d / 'session.json')
         saved = execution_policy.checkpoint_config(d, checkpoint)
+        if restart_run:
+            from loop import conversation_recovery
+            if not conversation_recovery.eligible(d, restart_run, checkpoint, sys.modules[__name__]):
+                return 409, {"code": "not_resumable"}
+            execution_config = saved
+            policy = RT.read(d)["policy"]
         config = execution_config or {}
         drafting = execution_policy.delegation_draft(config)
         jid = config.get('delegationId')
@@ -1268,6 +1274,10 @@ def _continue(d: Path, text: str, min_reads=None, min_chars=None,
                     if display is not None:
                         original = delegations.controller_answer()
                 launch_intent = permissions.launch_intent(d, original)
+                if restart_run:
+                    launch_intent["HARNESS_RESTART_RUN"] = restart_run
+                if (restart_run or native_message) and not (jid or drafting or scheduled_start):
+                    launch_intent["HARNESS_TRACK_CONVERSATION"] = "1"
                 if delegated_input:
                     launch_intent["HARNESS_TASK_INPUT_KIND"] = delegated_input
                 if github_context:
@@ -1286,10 +1296,14 @@ def _continue(d: Path, text: str, min_reads=None, min_chars=None,
                 if handoff_id:
                     launch_intent['HARNESS_TASK_INPUT_KIND'] = 'handoff:' + handoff_id
                 answer = original
-                text = projects.prepare_turn(d, text, user_input=user_input and bool(answer)
-                                             and kind in {None, 'answer', 'answer_amend'},
-                                             answer_text=answer, display_text=display, recovered_writes=recovered,
-                                             attachment_ids=attachment_ids)
+                if restart_run:
+                    # No synthetic user instruction or attachment selection on restart.
+                    text = json.dumps(recovered[:10], ensure_ascii=False) if recovered else ""
+                else:
+                    text = projects.prepare_turn(d, text, user_input=user_input and bool(answer)
+                                                 and kind in {None, 'answer', 'answer_amend'},
+                                                 answer_text=answer, display_text=display, recovered_writes=recovered,
+                                                 attachment_ids=attachment_ids)
             except workbench.Problem as e:
                 return e.status, {"error":e.message,"code":e.code}
             return _continue_unlocked(d, text, min_reads, min_chars, max_turns, images, ctx, crew, policy, execution_config,
@@ -2769,6 +2783,9 @@ def main(argv=None) -> int:
         print("首次启动：把模板拷到数据目录 —— %s" % "；".join(_sd["copied"]))
     if _sd.get("error"):
         print("✗ 数据目录有问题：%s" % _sd["error"])
+    # Snapshot before the queue can create tickets for this process's new sends.
+    from loop import conversation_recovery
+    tickets = conversation_recovery.candidates(RUNS)
     # 恢复上次服务退出时仍在等待的暂停/插话；claimed 不自动重放，防止重复起任务。
     OPS.recover(ROOT)
     _recover_pending()
@@ -2788,7 +2805,10 @@ def main(argv=None) -> int:
     threading.Thread(target=conversation_record.recover, args=(_resolve_sid,), daemon=True).start()
     threading.Thread(target=repository_staging.recover, name="repository-staging-recovery", daemon=True).start()
     from loop import project_task_view, project_transaction
-    threading.Thread(target=project_transaction.recover, args=(project_task_view.store(),),
+    def recover_projects(store):
+        project_transaction.recover(store)
+        conversation_recovery.recover(sys.modules[__name__], tickets)
+    threading.Thread(target=recover_projects, args=(project_task_view.store(),),
                      name="project-write-staging-recovery", daemon=True).start()
     from loop import checkout_reclaim
     checkout_reclaim.start(sys.modules[__name__])

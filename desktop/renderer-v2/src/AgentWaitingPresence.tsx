@@ -20,6 +20,7 @@ export type AgentWaitingState = {
   phase: AgentWaitingPhase;
   startedAt: number;
   modelLabel?: string;
+  attempt?: number;
 };
 
 type WaitingInput = {
@@ -56,6 +57,24 @@ export function deriveWaitingState({
     if (runStatus === "stopping") {
       return { phase: "stopping", startedAt: anchorStartedAt ?? Date.now() };
     }
+    const runEvents = events.filter(event => event.run_id === runId && parentEvent(event));
+    let lastRequest: EventRow | undefined;
+    let latestRecovery: EventRow | undefined;
+    for (const event of runEvents) {
+      if (event.act === "model_request_sent" || (event.act === "context_request" && event.purpose === "dialogue")) {
+        lastRequest = event;
+      }
+      if (event.act === "provider_recovery" && (!event.role || event.role === "executor")) {
+        latestRecovery = event;
+      }
+    }
+    const sent = lastRequest?.act === "model_request_sent" ? lastRequest : undefined;
+    const retrySentInFlight =
+      !!sent &&
+      !!latestRecovery &&
+      latestRecovery.state === "waiting" &&
+      sent.seq > latestRecovery.seq;
+
     const runItems = items.filter(item => item.event.run_id === runId && parentEvent(item.event));
     const hasLiveOutput = runItems.some(item => {
       if (item.kind === "message" && item.streaming) return true;
@@ -65,7 +84,7 @@ export function deriveWaitingState({
         if (e.state === "running" || e.state === "waiting_approval") return true;
         if (e.act === "context_compaction" && e.state === "preparing") return true;
         if (e.act === "background_wait" && e.state === "waiting") return true;
-        if (e.act === "provider_recovery" && e.state === "waiting") return true;
+        if (e.act === "provider_recovery" && e.state === "waiting") return !retrySentInFlight;
       }
       return false;
     });
@@ -74,14 +93,6 @@ export function deriveWaitingState({
     // 已经出现过助手错误条时不再把等待条叠在报错下方。
     if (runItems.some(item => item.kind === "error")) return null;
 
-    const runEvents = events.filter(event => event.run_id === runId && parentEvent(event));
-    const latestEventAtMs = (() => {
-      for (let i = runEvents.length - 1; i >= 0; i--) {
-        const at = runEvents[i].at;
-        if (typeof at === "number" && Number.isFinite(at)) return Math.round(at * 1000);
-      }
-      return undefined;
-    })();
     const firstEventAtMs = (() => {
       for (const event of runEvents) {
         if (typeof event.at === "number" && Number.isFinite(event.at)) return Math.round(event.at * 1000);
@@ -89,23 +100,33 @@ export function deriveWaitingState({
       return undefined;
     })();
     const startedAt = anchorStartedAt ?? pendingSubmittedAt ?? firstEventAtMs ?? Date.now();
-
-    let lastRequest: EventRow | undefined;
-    for (const event of runEvents) {
-      if (event.act === "model_request_sent" || (event.act === "context_request" && event.purpose === "dialogue")) {
-        lastRequest = event;
-      }
-    }
-    const sent = lastRequest?.act === "model_request_sent" ? lastRequest : undefined;
-    const modelLabel = typeof sent?.modelName === "string" ? sent.modelName : undefined;
+    const sentAtMs =
+      sent && typeof sent.at === "number" && Number.isFinite(sent.at) ? Math.round(sent.at * 1000) : undefined;
+    const modelLabel =
+      (typeof sent?.modelName === "string" && sent.modelName) ||
+      (typeof latestRecovery?.modelName === "string" && latestRecovery.modelName) ||
+      undefined;
+    const attempt =
+      typeof sent?.attempt === "number" && sent.attempt > 0
+        ? sent.attempt
+        : retrySentInFlight && typeof latestRecovery?.attempt === "number" && latestRecovery.attempt > 0
+          ? latestRecovery.attempt
+          : undefined;
     const lastStep = runItems.reduce<EventRow | undefined>((previous, item) =>
       item.role !== "user" ? item.event : previous, undefined);
+    if (retrySentInFlight) {
+      return { phase: "waiting_model", startedAt: sentAtMs ?? startedAt, modelLabel, attempt };
+    }
     if (lastStep) {
-      return { phase: "continuing", startedAt: latestEventAtMs ?? startedAt,
-        modelLabel: sent && sent.seq > lastStep.seq ? modelLabel : undefined };
+      if (sent && sent.seq > lastStep.seq) {
+        return { phase: "waiting_model", startedAt: sentAtMs ?? startedAt, modelLabel, attempt };
+      }
+      const stepAtMs =
+        typeof lastStep.at === "number" && Number.isFinite(lastStep.at) ? Math.round(lastStep.at * 1000) : undefined;
+      return { phase: "continuing", startedAt: stepAtMs ?? startedAt };
     }
     if (sent) {
-      return { phase: "waiting_model", startedAt, modelLabel };
+      return { phase: "waiting_model", startedAt: sentAtMs ?? startedAt, modelLabel, attempt };
     }
     const preparing = runStatus === "preparing" || runStatus === "running" || runEvents.some(event =>
       event.act === "run_config" || event.act === "execution_config" || event.act === "prep" || event.act === "user",
@@ -127,6 +148,7 @@ export function AgentWaitingPresence({
   phase,
   startedAt,
   modelLabel,
+  attempt,
 }: AgentWaitingState) {
   const { t } = useUiLanguage();
   const [elapsedSec, setElapsedSec] = useState(() =>
@@ -158,6 +180,11 @@ export function AgentWaitingPresence({
         return t("正在停止本轮运行…");
       case "waiting_model":
       default:
+        if (attempt && attempt > 1) {
+          return modelLabel
+            ? t("已向 {model} 发起第 {n} 次请求，正在等待首段响应…", { model: modelLabel, n: attempt })
+            : t("已发起第 {n} 次请求，正在等待首段响应…", { n: attempt });
+        }
         return modelLabel
           ? t("已发送给 {model}，正在等待响应…", { model: modelLabel })
           : t("已发送给模型，正在等待响应…");

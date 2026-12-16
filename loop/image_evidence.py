@@ -352,7 +352,8 @@ def authorize(ident, metadata):
         # 桌面/内置浏览器单窗抓图属于本会话工具瞬时采样证据，按会话归属留痕，不绑定项目磁盘文件。
         return
     rid = source.get("resourceId")
-    resource = next((item for item in projects.scope(ident)["resources"] if item["id"] == rid), None)
+    scope = projects.scope(ident)
+    resource = next((item for item in scope["resources"] if item["id"] == rid), None)
     if resource is None and rid:
         resource = projects.retained_code(ident, rid)
     if (not resource or resource["permission"] != "read" or resource["path"] != source.get("root")
@@ -364,6 +365,7 @@ def authorize(ident, metadata):
 
     if attachment_references.is_reference(resource) or resource.get("storage") == "streamed_copy":
         attachment_references.verify(resource)
+    return scope["revision"]
 
 
 # 工作间用会话与原动作 ID 读取图片。
@@ -407,7 +409,7 @@ def preview(ident, action, sv, full=False, metadata_only=False):
         raise W.Problem("image_missing", "原图未保留，无法从历史重建", 410)
     if not metadata.get("source"):
         raise W.Problem("image_missing", "图片来源无法核对，未保留预览", 410)
-    authorize(ident, metadata)
+    scope_revision = authorize(ident, metadata)
     if value["state"] != "completed" or not metadata.get("retained"):
         raise W.Problem("image_missing", "这次读取没有可显示的保留图片", 410)
     target = store_path(evidence.directory(ident, sv), metadata["hash"])
@@ -416,6 +418,8 @@ def preview(ident, action, sv, full=False, metadata_only=False):
     if metadata_only:
         if not target.is_file() or target.stat().st_size != metadata["bytes"]:
             raise W.Problem("image_missing", "保留图片已不可用", 410)
+        if scope_revision:
+            info["scopeRevision"] = scope_revision
         return info
     try:
         with target.open("rb") as stream:

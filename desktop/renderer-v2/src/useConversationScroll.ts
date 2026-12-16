@@ -4,7 +4,13 @@
 import { useCallback, useLayoutEffect, useRef, useState, type RefObject } from "react";
 
 // 两个阅读锚点都按事件顺序排列。折叠的工具步骤没有布局框，不参与定位。
-export function firstReadingRow(feed: HTMLElement, selector: string, top: number) {
+export function firstReadingRow(feed: HTMLElement, selector: string, top: number, previous?: HTMLElement) {
+  // 同一长段内滚动时，上一行仍跨过视口顶线就不必重新遍历整页。
+  // 翻页、折叠或切换会话后，按当前布局重新找锚点。
+  if (previous && feed.contains(previous) && previous.matches(selector)) {
+    const bounds = previous.getBoundingClientRect();
+    if (bounds.top <= top + 8 && bounds.bottom > top + 8) return previous;
+  }
   const rows = feed.querySelectorAll<HTMLElement>(selector);
   let start = 0, end = rows.length;
   let found: HTMLElement | undefined;
@@ -95,7 +101,7 @@ export function useConversationScroll(
     // 保存当前视口第一条有效事件和相对位置，用于内容高度变化后还原。
     function rememberAnchor(){
       const top=el!.getBoundingClientRect().top;
-      const node=firstReadingRow(el!,"[data-conversation-item-id]",top);
+      const node=firstReadingRow(el!,"[data-conversation-item-id]",top,anchor?.node);
       anchor=node?{node,offset:node.getBoundingClientRect().top-top}:undefined;
     }
     function restoreViewport() {

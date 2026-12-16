@@ -544,13 +544,16 @@ def listing(summary=False, session=None):
     return redact(rows)
 
 
-def waiting_for_run(run_id):
+def waiting_for_run(run_id, *, recovering=False):
     with database() as db:
         rows = db.execute("SELECT data FROM requests WHERE run=?", (run_id,)).fetchall()
         installed = cache(installed_plugins)
         for (raw,) in rows:
             row = json.loads(raw)
-            if expire(row, installed):
+            # 别把关机期间的审批超时当成原任务已经处理过这条结果。
+            if recovering and row["state"] == "expired" and not row.get("expiryObserved"):
+                return True
+            if not recovering and expire(row, installed):
                 _put(db, row)
             if row["state"] in {"pending", "reviewing", "approved"}:
                 return True
@@ -1071,6 +1074,9 @@ def authorize(action, *, human_only=False, validate_live=lambda: None, session_s
                 _put(db, row)
                 return row["id"]
             if row["state"] in {"denied", "revoked", "expired"}:
+                if row["state"] == "expired":
+                    row["expiryObserved"] = True
+                    _put(db, row)
                 state = json.loads(db.execute("SELECT data FROM runs WHERE id=?", (run["runId"],)).fetchone()[0])
                 state["denials"] += 1
                 # 软拒绝：单次拒绝不直接杀死本轮，把原因返回模型以便换方案或回复用户；

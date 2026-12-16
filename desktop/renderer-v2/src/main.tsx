@@ -12,6 +12,7 @@ import "./surface-navigation.css";
 import "./code-review.css";
 import "./settings.css";
 import "./application-fonts.css";
+import "./interface-mode.css";
 const client = new QueryClient({
   defaultOptions: {
     queries: {

@@ -48,7 +48,7 @@
   padding: 16px;
   line-height: 1.6;
 }
-.atlas-ask-feed > * + * { margin-top: 18px; }
+.atlas-ask-feed > :where(:not(:first-child)) { margin-top: 18px; }
 .atlas-ask-feed details { color: var(--fg-secondary); }
 .atlas-ask-feed summary { font-size: var(--text-xs); cursor: pointer; }
 .atlas-ask-empty {

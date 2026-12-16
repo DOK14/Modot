@@ -34,16 +34,25 @@ function extraLines(row: EventRow) {
   return lines;
 }
 
-function bounded(rows: EventRow[], keepStart: boolean, part: "window" | "addition" = "window") {
-  const blockBudget = part === "addition" ? messagesPerPage : 360;
-  let bytes = 0, messages = 0, blocks = 0, count = 0;
+function bounded(rows: EventRow[], keepStart: boolean, additionBudget?: number, folded = false) {
+  const blockBudget = additionBudget ?? 360;
+  let bytes = 0, messages = 0, blocks = 0, count = 0, slots = 0;
   let run: string | undefined;
+  let previous: EventRow | undefined;
   let crossedTurn = false;
-  for (let i = 0; i < rows.length && i < historyEventLimit; i++) {
+  for (let i = 0; i < rows.length; i++) {
     const row = rows[keepStart ? i : rows.length - 1 - i];
+    // 折叠时同一次思考的连续流片段只占一个展示位置。否则一段思考
+    // 就能把前后正文挤出阅读窗口。仍保留每条原始事件、游标和字节计费。
+    const thought = folded && row.act === "agent_thought_chunk";
+    const continuation = thought && previous?.act === row.act && previous.run_id === row.run_id &&
+      previous.turn === row.turn && previous.role === row.role &&
+      previous.agent_id === row.agent_id && previous.childId === row.childId;
+    if (!continuation && ++slots > historyEventLimit) break;
+    previous = row;
     if (row.run_id && run && row.run_id !== run) {
       // 单条超长回答就能用完整页。保留相邻轮次，翻页前后的正文才能重叠。
-      if (blocks >= blockBudget && (part === "addition" || crossedTurn)) break;
+      if (blocks >= blockBudget && (additionBudget !== undefined || crossedTurn)) break;
       crossedTurn = true;
     }
     const n = eventBytes(row);
@@ -172,6 +181,9 @@ export function useThreadReader(
         row = node.querySelector<HTMLElement>('[data-history-offset="' + CSS.escape(item.offset) + '"]');
       }
       if (!row?.checkVisibility()) continue;
+      // 上翻后恢复锚点也会触发 scroll。折叠思考有时只占几行，
+      // 仍在预读区内，不能用同一次上翻继续挤掉刚刚在读的回答。
+      if (readingDirection.current === "older") readingDirection.current = undefined;
       node.scrollTop += row.getBoundingClientRect().top - node.getBoundingClientRect().top - item.top;
       break;
     }
@@ -198,32 +210,64 @@ export function useThreadReader(
       const messages = rowsInView.reduce((total, row) => total + readingRows(row), 0);
       const size = Math.min(500,Math.max(messagesPerPage,Math.ceil(messagesPerPage*rowsInView.length/Math.max(1,messages))));
       const params = new URLSearchParams({ generation: visibleHistory.generation, limit: String(size) });
+      if (older) params.set("tail", "1");
+      const foldedSteps = () => !!node.querySelector(".conversation-reading:is(.think-collapse,.think-hide)") &&
+        !node.querySelector(".conversation-process[open],.thought-block");
+      // 一次滚动可能跨越多页收起的思考。沿同一游标读到可见消息再一起
+      // 排版，避免读者反复滚动却只看到同一条「执行过程」。
+      let page: HistoryPage;
+      let boundary = cursor, bytes = 0;
+      let available: EventRow[] = [];
+      do {
+        params.set(older ? "before_offset" : "after_offset", String(boundary));
+        // 尾页通常已包含前面几屏。只有同代缓存里能找到本次边界，
+        // 才取紧邻它的前一段。has_more 在这里表示是否还可以往前读。
+        const seam = older && tail?.generation === visibleHistory.generation
+          ? tail.events.findIndex(row => row.sourceOffset === boundary) : -1;
+        if (boundary === cursor && read?.remaining?.direction === direction) {
+          page = read.remaining.page;
+        } else if (tail && seam > 0) {
+          const events = tail.events.slice(Math.max(0, seam - size), seam);
+          page = { ...tail, events, has_more: (events[0].sourceOffset ?? 0) > 0 };
+        } else {
+          page = await api<HistoryPage>(base + "/threads/" + queryString(id) + "/events?" + params);
+        }
+        if (current.current !== owner || active.current !== ticket) return;
+        if (readingDirection.current && readingDirection.current!==direction) {
+          recheckEdge.current?.();
+          return;
+        }
+        if (page.generation !== visibleHistory.generation) {
+          void state.history.refetch();
+          return;
+        }
+        const chunk = page.events.filter(e => typeof e.sourceOffset === "number" &&
+          (older ? e.sourceOffset < boundary : e.sourceOffset > boundary));
+        available = older ? chunk.concat(available) : available.concat(chunk);
+        const next = chunk.at(older ? 0 : -1)?.sourceOffset;
+        if (next === undefined || !page.has_more) break;
+        // 尾页或 remaining 可能从一轮的中间开始，只剩思考和回答。
+        // 不足一批且还没读到提问时，沿游标补齐，避免同一轮要翻两次。
+        const partialTurn = older && available.length < size && !available.some(row => row.act === "user");
+        if (!partialTurn && (chunk.some(readingRows) || !foldedSteps())) break;
+        boundary = next;
+        for (const event of chunk) bytes += eventBytes(event);
+      } while (bytes < historyByteLimit);
+      // 上翻时按一屏的行数排入完整轮次，其余留在 remaining。
+      // 下翻回实时尾页仍按原批次衔接，避免在中间回复处提前恢复跟随。
+      let additionBudget = messagesPerPage;
       if (older) {
-        params.set("tail", "1");
-        params.set("before_offset", String(cursor));
-      } else {
-        params.set("after_offset", String(cursor));
+        const line = parseFloat(getComputedStyle(node).lineHeight);
+        if (line > 0 && node.clientHeight) additionBudget = Math.min(messagesPerPage, Math.ceil(node.clientHeight / line));
       }
-      const page = read?.remaining?.direction === direction ? read.remaining.page
-        : await api<HistoryPage>(base + "/threads/" + queryString(id) + "/events?" + params);
-      if (current.current !== owner || active.current !== ticket) return;
-      if (readingDirection.current && readingDirection.current!==direction) {
-        recheckEdge.current?.();
-        return;
-      }
-      if (page.generation !== visibleHistory.generation) {
-        void state.history.refetch();
-        return;
-      }
-
-      const available = page.events.filter(e => typeof e.sourceOffset === "number" &&
-        (older ? e.sourceOffset < cursor : e.sourceOffset > cursor));
-      const added = bounded(available, !older, "addition");
-      const remaining = added.length < available.length ? {direction, page} : undefined;
+      const folded = foldedSteps();
+      const added = bounded(available, !older, additionBudget, folded);
+      const remaining = added.length < available.length ? {direction, page: {...page, events:available}} : undefined;
       const hasMore = page.has_more || !!remaining;
       const rows = older ? [...added, ...visibleHistory.events] : [...visibleHistory.events, ...added];
       saveAnchor(node);
-      let events = bounded(rows, older);
+      const windowFor = (source: EventRow[], start: boolean) => bounded(source, start, undefined, folded);
+      let events = windowFor(rows, older);
       const pinned = Number(anchor.current?.rows[0]?.offset);
       if (Number.isFinite(pinned) && events.length < rows.length &&
           (older ? events.at(-1)!.sourceOffset! < pinned : events[0].sourceOffset! > pinned)) {
@@ -231,7 +275,7 @@ export function useThreadReader(
         // leading visible row and take only as much of the new page as fits.
         const at = rows.findIndex(row=>row.sourceOffset!>=pinned);
         if (at>=0) {
-          const anchored = older ? bounded(rows.slice(0,at+1),false) : bounded(rows.slice(Math.max(0,at-1)),true);
+          const anchored = older ? windowFor(rows.slice(0,at+1),false) : windowFor(rows.slice(Math.max(0,at-1)),true);
           if (older ? anchored[0].sourceOffset! < cursor : anchored.at(-1)!.sourceOffset! > cursor) events=anchored;
         }
       }
@@ -266,7 +310,7 @@ export function useThreadReader(
     let frame = 0, dragging = false;
     const edge = () => {
       frame = 0;
-      if (readingDirection.current === "older" && node.scrollTop < Math.min(180, node.clientHeight / 2)) {
+      if (readingDirection.current === "older" && node.scrollTop < node.clientHeight) {
         void handler.current("older");
       } else if (readingDirection.current === "newer" && node.scrollHeight - node.scrollTop - node.clientHeight < 180) {
         void handler.current("newer");

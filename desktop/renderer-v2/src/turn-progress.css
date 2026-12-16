@@ -311,7 +311,9 @@
   overflow: hidden;
 }
 
-.turn-progress-list > * + * {
+/* 只检查当前项的位置。通配的相邻选择器会让 Chromium 在对话
+   顶部插入历史时也检查大批无关的兄弟节点。:where 保持原权重。 */
+.turn-progress-list > :where(:not(:first-child)) {
   border-top: 1px solid var(--border-hairline);
 }
 

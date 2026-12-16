@@ -2,7 +2,7 @@
 // 主要引用方包括 `AgentHome.tsx`。
 import { firstReadingRow } from "./useConversationScroll";
 import { useUiLanguage } from "./UiLanguage";
-import {useContext, useEffect, useRef, useState, type ReactNode, type RefObject} from "react";
+import {useContext, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject} from "react";
 import { PanelVisible, usePanelQuery } from "./PanelVisibility";
 import {api, queryString} from "./client";
 import {RetainedDialog} from "./RetainedDialog";
@@ -36,13 +36,18 @@ export function ConversationHistoryRail({conversation, feed, revision, running, 
   const [showProgress, setShowProgress] = useState(false);
   const latest = usePanelQuery({queryKey:["history-rounds",conversation],queryFn:()=>api<RoundPage>(roundRoute(conversation)),
     refetchInterval:running ? 1400 : 4500,refetchIntervalInBackground:running});
-  const records = new Map([...older.flatMap(page=>page.rounds),...latest.data?.rounds ?? []].map(round=>[round.id,round]));
-  const rounds = [...records.values()].sort((a,b)=>a.position-b.position);
+  // 滚动只移动当前刻度。索引更新时再排序、格式化时间，轨道和菜单共用。
+  const rounds = useMemo(() => {
+    const records = new Map([...older.flatMap(page=>page.rounds),...latest.data?.rounds ?? []].map(round=>[round.id,round]));
+    return [...records.values()].sort((a,b)=>a.position-b.position)
+      .map(round => ({...round, stamp:time(round.started)}));
+  }, [older, latest.data?.rounds]);
   const next = (older.at(-1) ?? latest.data)?.nextBefore;
   const track = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const focusedRail = useRef(false);
   const progressOpener = useRef<HTMLElement | null>(null);
+  const progressVisited = useRef(false);
   function revealCurrent(){
     const scroller=list.current;
     const mark=scroller?.querySelector<HTMLElement>('[aria-current="true"]');
@@ -67,11 +72,12 @@ export function ConversationHistoryRail({conversation, feed, revision, running, 
     const node=feed.current;
     if(!node) return;
     let frame=0;
+    let anchor:HTMLElement|undefined;
     function update(){
       cancelAnimationFrame(frame);
       frame=requestAnimationFrame(()=>{
         const top=node!.getBoundingClientRect().top;
-        const anchor=firstReadingRow(node!,"[data-history-run]",top);
+        anchor=firstReadingRow(node!,"[data-history-run]",top,anchor);
         setCurrent(anchor?.dataset.historyRun ?? "");
       });
     }
@@ -90,6 +96,7 @@ export function ConversationHistoryRail({conversation, feed, revision, running, 
   }
   function closeMenu(){onCloseMenu();requestAnimationFrame(focusView);}
   function openProgress(fromMenu:boolean){
+    progressVisited.current=true;
     progressOpener.current=fromMenu?null:document.activeElement as HTMLElement;
     if(fromMenu)onCloseMenu();
     setHover(undefined);setShowProgress(true);
@@ -106,7 +113,7 @@ export function ConversationHistoryRail({conversation, feed, revision, running, 
     <nav aria-label="对话历史轮次" className="history-rail-marks" onFocus={()=>{focusedRail.current=true;}} onBlur={e=>{if(e.relatedTarget&&!e.currentTarget.contains(e.relatedTarget))focusedRail.current=false;}}>
       {!!next&&<button className="history-rail-control" aria-label="加载更早轮次" title="加载更早轮次" disabled={loading} onClick={loadOlder}><UiIcon name="more" size="sm"/></button>}
       <div className="history-rail-scroll" ref={list} onScroll={()=>setHover(undefined)}>{rounds.map(round=><button key={round.id} type="button" className="history-rail-mark" data-active={round.active||undefined}
-        aria-current={current===round.id?"true":undefined} aria-label={`${time(round.started)} ${round.goal}`}
+        aria-current={current===round.id?"true":undefined} aria-label={`${round.stamp} ${round.goal}`}
         onPointerEnter={e=>preview(round,e.currentTarget)} onFocus={e=>preview(round,e.currentTarget)} onClick={()=>{setHover(undefined);onJump(round);}}><i aria-hidden="true"/></button>)}</div>
       {rounds.length>0&&<button className="history-rail-control" aria-label="回到最新轮次" title="回到最新轮次" onClick={onLatest}><UiIcon name="arrow-down" size="sm"/></button>}
       {rounds.length>0&&<button className="history-rail-control" aria-label="本轮角色进度" title="本轮角色进度" onClick={()=>openProgress(false)}><UiIcon name="list" size="sm"/></button>}
@@ -127,7 +134,7 @@ export function ConversationHistoryRail({conversation, feed, revision, running, 
       {latest.isSuccess&&!rounds.length&&<p>暂无可定位的轮次。</p>}
       <ol className="history-menu-list">{[...rounds].reverse().map(round=><li key={round.id}>
         <button type="button" aria-current={current===round.id?"true":undefined} onClick={()=>{closeMenu();onJump(round);}}>
-          <small>{time(round.started)} · {status[round.outcome||""]??"结果待核对"}</small>
+          <small>{round.stamp} · {status[round.outcome||""]??"结果待核对"}</small>
           <strong>{round.goal || "原问题未保留"}</strong>
           <span>{round.blocker || round.result || (round.active?"等待本轮进展":"暂无保留结果")}</span>
         </button>
@@ -136,7 +143,8 @@ export function ConversationHistoryRail({conversation, feed, revision, running, 
       {!!next&&<button type="button" disabled={loading} onClick={loadOlder}>加载更早轮次</button>}
     </RetainedDialog>
     <RetainedDialog open={showProgress} label="本轮角色进度" onClose={closeProgress} compact>
-      <PanelVisible value={visible && showProgress}>{progress(closeProgress)}</PanelVisible>
+      {/* 首次查看才构建进度明细，之后保留筛选和展开状态。 */}
+      <PanelVisible value={visible && showProgress}>{progressVisited.current && progress(closeProgress)}</PanelVisible>
     </RetainedDialog>
   </div>;
 }

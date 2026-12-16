@@ -121,7 +121,7 @@ export function ImageViewport({src,name,allowPopout=true,onError}:{src:string;na
       onPointerMove={event=>{const start=drag.current;if(start?.pointer===event.pointerId){event.currentTarget.scrollLeft=start.left-(event.clientX-start.x);event.currentTarget.scrollTop=start.top-(event.clientY-start.y);}}}
       onPointerUp={event=>{endDrag();if(event.currentTarget.hasPointerCapture(event.pointerId))event.currentTarget.releasePointerCapture(event.pointerId);}}
       onPointerCancel={endDrag} onLostPointerCapture={endDrag}>
-      <div className="image-viewport-stage" style={{width:mode==='fit'?'100%':Math.max(box.width,width),height:mode==='fit'?'100%':Math.max(box.height,height)}}>
+      <div className="image-viewport-stage" style={{width:mode==='fit'?'100%':width,height:mode==='fit'?'100%':height}}>
         <img src={src} alt={name} draggable={false} style={ready?{width,height}:undefined} onLoad={event=>{setFailed(false);setNatural({width:event.currentTarget.naturalWidth,height:event.currentTarget.naturalHeight});}} onError={()=>{setFailed(true);onError?.();}}/>
       </div>
     </div>

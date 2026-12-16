@@ -60,7 +60,7 @@ export function roleStatus(role: string, phase: RoleProgress, runtime: Runtime) 
   const label = role === 'reviewer' && state === 'failed' ? '复核未完成'
     : role === 'reviewer' && state === 'completed' ? '已提交复核意见'
     : role === 'executor' && state === 'completed' ? '执行已结束'
-    : state === 'running' && phase.reason === '正在重连上游' ? '正在重连'
+    : state === 'running' && /正在重连|正在重试|等待重试/.test(phase.reason) ? '正在重连'
     : state === 'skipped' && skipped ? '已跳过 · ' + skipped
     : labels[state] || '状态待核对';
   return {state, label};

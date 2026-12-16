@@ -1,0 +1,36 @@
+/* 同一套控件和阅读布局。保留选中边框、焦点环及状态文字，只省去装饰性合成。 */
+html[data-interface-mode="minimal"] {
+  --shadow-xs: none;
+  --shadow-sm: none;
+  --shadow-md: none;
+  --shadow-lg: none;
+}
+html[data-interface-mode="minimal"] *,
+html[data-interface-mode="minimal"] *::before,
+html[data-interface-mode="minimal"] *::after {
+  animation: none !important;
+  transition: none !important;
+  scroll-behavior: auto !important;
+}
+html[data-interface-mode="minimal"] dialog::backdrop,
+html[data-interface-mode="minimal"] :is(.atlas-floating-popover,.atlas-floating-dock) {
+  backdrop-filter: none !important;
+}
+html[data-interface-mode="minimal"] .restored-legacy :is(.agent-waiting-label[data-shimmer],.conversation-step-label[data-running]) {
+  background: none;
+  color: var(--fg-secondary);
+  -webkit-text-fill-color: currentColor;
+}
+html[data-interface-mode="minimal"] .restored-legacy [data-history-landed] {
+  outline: 1px solid var(--accent);
+}
+/* 阅读区用实色底，滚动时不依赖下方图层。正文与思考始终保持真实高度。 */
+html[data-interface-mode="minimal"] .restored-legacy #feed {
+  background-color: var(--bg-canvas);
+}
+html[data-interface-mode="minimal"] .conversation-message-side {
+  opacity: 1;
+}
+html[data-interface-mode="minimal"] :is(.conversation-item .msg.user .body,.legacy-composer,.desktop-receipt,.settings-card,.message-file-icon) {
+  border-radius: var(--radius-sm);
+}

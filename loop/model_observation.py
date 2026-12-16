@@ -187,6 +187,13 @@ class Observation:
         self.row = dict(version=1, **ref, mode=mode, state='recording', at=time.time(),
             recoveryRequestId=getattr(recovery, 'id', None),
             attempt=getattr(recovery, 'attempt', 0)+1,
+            stage='connecting',
+            sentAt=None,
+            firstProgressAt=None,
+            lastTransportAt=None,
+            lastProgressAt=None,
+            heartbeatLines=0,
+            progressEvents=0,
             signals={name:dict(present=False, values=[]) for name in _signals},
             adapterFields={name:'Reply.finish_reason' if name=='finish_reason' else 'observed_only'
                            for name in _signals},
@@ -200,11 +207,41 @@ class Observation:
 
     @_quiet
     def sent(self):
-        if self.closed or self.row.get('purpose') != 'dialogue':
+        if self.closed:
             return
+        now = time.time()
+        self.row['sentAt'] = now
+        if self.row.get('stage') == 'connecting':
+            self.row['stage'] = 'awaiting_first_chunk'
+        if self.row.get('purpose') != 'dialogue':
+            return
+        extra = {}
+        if self.row.get('recoveryRequestId'):
+            extra['requestId'] = self.row['recoveryRequestId']
+        if self.row.get('attempt'):
+            extra['attempt'] = self.row['attempt']
         self.session.emit('model_request_sent', run_id=self.row['runId'], role=self.row['role'],
                           snapshot_id=self.row['snapshot_id'],
-                          modelName=_sanitize(self.row.get('modelName', ''), self.key))
+                          modelName=_sanitize(self.row.get('modelName', ''), self.key), **extra)
+
+    @_quiet
+    def transport_activity(self, *, heartbeat=False):
+        if self.closed:
+            return
+        self.row['lastTransportAt'] = time.time()
+        if heartbeat:
+            self.row['heartbeatLines'] = int(self.row.get('heartbeatLines') or 0) + 1
+
+    @_quiet
+    def model_progress(self):
+        if self.closed:
+            return
+        now = time.time()
+        if self.row.get('firstProgressAt') is None:
+            self.row['firstProgressAt'] = now
+        self.row['lastProgressAt'] = now
+        self.row['stage'] = 'streaming'
+        self.row['progressEvents'] = int(self.row.get('progressEvents') or 0) + 1
 
     @_quiet
     def json_bytes(self, count, malformed=False):
@@ -359,8 +396,17 @@ class Observation:
             counts = Counter(c.get('id') for c in calls if _ref(c.get('id')) is not None)
             self.row['reply']['duplicateCallIds'] = [key for key,count in counts.items() if count>1][:256]
         if error is not None:
-            self.row['error'] = dict(type=type(error).__name__, kind=getattr(error, 'kind', None),
-                                     httpStatus=getattr(error, 'status', None))
+            err_row = dict(type=type(error).__name__, kind=getattr(error, 'kind', None),
+                           httpStatus=getattr(error, 'status', None))
+            if getattr(error, 'stage', None):
+                err_row['stage'] = error.stage
+            if getattr(error, 'transport_cause', None):
+                err_row['transportCause'] = error.transport_cause
+            if getattr(error, 'request_sent', None) is not None:
+                err_row['requestSent'] = bool(error.request_sent)
+            if getattr(error, 'heartbeat_only', False):
+                err_row['heartbeatOnly'] = True
+            self.row['error'] = err_row
         # Signal strings can also be fragmented. Never persist a partial secret.
         for signal in self.row['signals'].values():
             strings = [v for v in signal['values'] if isinstance(v['value'], str)]
@@ -426,6 +472,9 @@ class Observation:
 
 
 class _NoObservation:
+    def sent(self): pass
+    def transport_activity(self, *, heartbeat=False): pass
+    def model_progress(self): pass
     def json_bytes(self, *args, **kwargs): pass
     def received(self, *args): pass
     def parsed(self, *args): pass

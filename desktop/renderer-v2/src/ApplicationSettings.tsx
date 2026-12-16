@@ -35,7 +35,7 @@ type SharedSettings = {
   setDefaultPolicy: (value: string) => void;
 };
 const Context = createContext<SharedSettings | null>(null);
-function oldLook():Preferences{try{const value=JSON.parse(localStorage.getItem('harness.look.v1')||'{}');return {
+function oldLook():Pick<Preferences, "fontSize" | "theme" | "compact">{try{const value=JSON.parse(localStorage.getItem('harness.look.v1')||'{}');return {
   fontSize:typeof value.fs==='number'&&value.fs>=11&&value.fs<=22?value.fs:14,
   theme:['light','dark','contrast'].includes(value.theme)?value.theme:'system',compact:value.density==='compact'};}catch{return {fontSize:14,theme:'system',compact:false};}}
 function oldDisplay(){try{const value=JSON.parse(localStorage.getItem('harness.disp')||'{}');return {output:['type','block'].includes(value.output)?value.output:'type',think:['collapse','expand','hide'].includes(value.think)?value.think:'collapse'};}catch{return {output:'type',think:'collapse'};}}
@@ -60,7 +60,8 @@ export function ApplicationSettings({ children,conversationId,onConversationDele
     const theme=saved?.theme;
     const width=saved?.readingWidth;
     const readingWidth:ReadingWidth=width&&["standard","wide","xwide","full"].includes(width)?width:"standard";
-    return {...defaults,...saved,readingWidth,theme:theme&&["light","dark","contrast","system"].includes(theme)?theme:defaults.theme};
+    const interfaceMode = saved?.interfaceMode === "minimal" ? "minimal" : "normal";
+    return {...defaults,...saved,interfaceMode,readingWidth,theme:theme&&["light","dark","contrast","system"].includes(theme)?theme:defaults.theme};
   });
   const [systemDark,setSystemDark]=useState(()=>matchMedia("(prefers-color-scheme: dark)").matches);
   const theme=preferences.theme==="system"?(systemDark?"dark":"light"):preferences.theme;
@@ -92,10 +93,11 @@ export function ApplicationSettings({ children,conversationId,onConversationDele
   const zoom = useInterfaceZoom();
   useLayoutEffect(() => {
     document.documentElement.dataset.theme = theme;
+    document.documentElement.dataset.interfaceMode = preferences.interfaceMode;
     document.documentElement.dataset.density = preferences.compact ? "compact" : "comfortable";
     document.documentElement.style.setProperty("--app-code-size",(preferences.codeSize??12)+"px");
     document.documentElement.style.setProperty("--app-reading-width", READING_WIDTH_VALUES[preferences.readingWidth ?? "standard"]);
-  }, [theme,preferences.compact,preferences.codeSize,preferences.readingWidth]);
+  }, [theme,preferences.interfaceMode,preferences.compact,preferences.codeSize,preferences.readingWidth]);
   useEffect(() => saveJSON("preferences", preferences), [preferences]);
   useLayoutEffect(()=>{
     if(!open&&restoreFocus.current){restoreFocus.current=false;if(opener.current?.isConnected)opener.current.focus({preventScroll:true});}

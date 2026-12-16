@@ -46,7 +46,7 @@ def _write_resource(directory, action, args, result):
         return prior["resourceId"]
 
 
-def _completed_writes(directory, state):
+def _completed_writes(directory, state, dialogue=None):
     """工具按批返回，某一笔的完成事件和原始结果可能比整批回执更早落盘。"""
     from .current_receipts import WRITES
 
@@ -64,6 +64,8 @@ def _completed_writes(directory, state):
                 row = json.loads(line)
             except json.JSONDecodeError:
                 continue  # 跟 Session.events 一样，跳过以往中断留下的半条记录。
+            if dialogue is not None and row.get("run_id") == run and row.get("turn") == state.get("turns"):
+                dialogue.add(row)
             if (row.get("run_id") != run or row.get("agent_id") or row.get("childId")
                     or row.get("tool") not in WRITES):
                 continue
@@ -121,7 +123,7 @@ def _attach_writebacks(receipts, state):
             item["writeback"] = status
 
 
-def recover_writes(directory, state):
+def recover_writes(directory, state, *, dialogue=None):
     """续接提示覆盖本次运行。只为中断的最后一批补齐消息，不复原已压缩的历史。"""
     from .provider import Msg
 
@@ -139,7 +141,7 @@ def recover_writes(directory, state):
             saved.add(message["tool_call_id"])
 
     run = state.get("run_id")
-    for action, call, result in _completed_writes(directory, state):
+    for action, call, result in _completed_writes(directory, state, dialogue):
         aid = action["action_id"]
         args = call.get("args") or {}
         # 自动分配的工作树优先于模型最初请求的目录。

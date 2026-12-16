@@ -1,0 +1,11 @@
+/* Atlas 使用 Shadow DOM。宿主切换外观时原画布、选择与缩放均保持不变。 */
+:host-context([data-interface-mode="minimal"]) .av-shell[data-theme] {
+  --shadow-card: none;
+  --shadow-pill: none;
+  --shadow-float: none;
+  --shadow-frame: 0 0 transparent;
+}
+:host-context([data-interface-mode="minimal"]) .av-shell * {
+  transition: none !important;
+  animation: none !important;
+}

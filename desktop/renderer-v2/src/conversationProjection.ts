@@ -73,6 +73,14 @@ function completeStreamText(event: EventRow, streamed: string) {
       Array.from(candidate).length === event.full_len) return candidate;
 }
 
+// 增量事件页可能只有定稿的前缀。与后端记录一样，只合并断点处完整重复的末行，
+// 再交由 completeStreamText 核对原始字数和定稿前缀。
+function joinRestart(prefix: string, tail: string) {
+  if (tail.startsWith(prefix)) return tail;
+  const last = prefix.slice(prefix.lastIndexOf("\n") + 1);
+  return prefix + (last.trim() && tail.startsWith(last) ? tail.slice(last.length) : tail);
+}
+
 /** One deterministic projection for recorded facts; no tool replay or inference. */
 export function projectConversation(events: EventRow[]): ConversationItem[] {
   const items: ConversationItem[] = [];
@@ -85,6 +93,7 @@ export function projectConversation(events: EventRow[]): ConversationItem[] {
   const closedReplies = new Map<string, Map<number, number[]>>();
   const contextPreparation = new Map<string, number>();
   const preparingTools = new Map<string, ConversationItem>();
+  const interruptedStreams = new Map<string, number>();
   const recoveries = new Map<string, number>();
   const backgroundWaits = new Map<string, number>();
   const removed = new Set<number>();
@@ -178,14 +187,70 @@ export function projectConversation(events: EventRow[]): ConversationItem[] {
       closeThought(scope, '本次响应中断'); closeText(scope); streams.delete(scope); thoughtTurns.delete(scope);
       if (typeof e.turn === "number") closedReplies.get(scope)?.delete(e.turn);
       else closedReplies.delete(scope);
-      items.push({id,kind:'activity',role,text:'上次响应中断，未执行其中的工具；正在重新请求',event:e});
+      const key = `${scope}:interrupted:${typeof e.turn === "number" ? e.turn : "live"}`;
+      const prior = interruptedStreams.get(key);
+      const priorCount = prior !== undefined && typeof items[prior].event.interruptedCount === "number"
+        ? (items[prior].event.interruptedCount as number) : 0;
+      const retrying = e.retrying !== false;
+      const interruptedCount = retrying ? priorCount + 1 : Math.max(1, priorCount);
+      const text = retrying
+        ? '上次响应中断，未执行其中的工具；正在重新请求'
+        : '上次响应中断，未执行其中的工具；已停止自动重试';
+      const item: ConversationItem = {
+        id: key,
+        kind: 'activity',
+        role,
+        text,
+        event: { ...e, retrying, interruptedCount },
+      };
+      if (prior === undefined) {
+        interruptedStreams.set(key, items.length);
+        items.push(item);
+      } else {
+        items[prior] = item;
+      }
       continue;
     }
     if (e.act === 'provider_recovery') {
-      const labels:Record<string,string>={waiting:'正在重连上游，任务进度保留',recovered:'连接已恢复，继续任务',exhausted:'上游暂不可用，进度已保存',cancelled:'已取消重连',failed:'模型请求失败'};
+      if (e.state !== 'recovered') preparingTools.delete(scope);
+      const state = String(e.state || '');
+      const waitingLabel = e.errorKind === 'incomplete_stream'
+        ? '响应输出中断，正在重试，任务进度保留'
+        : e.errorKind === 'no_first_chunk'
+          ? '请求已发送但未收到首段响应，正在重试，任务进度保留'
+          : e.errorKind === 'heartbeat_timeout'
+            ? '上游仅返回保活无有效输出，正在重试，任务进度保留'
+            : e.errorKind === 'rate_limit'
+              ? '模型服务限流，等待重试，任务进度保留'
+              : e.errorKind === 'server'
+                ? '上游服务异常，正在重试，任务进度保留'
+                : e.errorKind === 'network' && e.requestSent === false
+                  ? '等待网络恢复，任务进度保留'
+                  : '正在重连上游，任务进度保留';
+      const labels:Record<string,string>={
+        waiting: waitingLabel,
+        recovered: '连接已恢复，继续任务',
+        exhausted: '上游暂不可用，进度已保存',
+        cancelled: '已取消重连',
+        failed: '模型请求失败',
+      };
       const key = `${scope}:recovery:${e.requestId || id}`;
       const prior = recoveries.get(key);
-      const item: ConversationItem = {id:key,kind:'activity',role,text:labels[String(e.state)]||'正在连接上游',event:e};
+      const priorEvent = prior !== undefined ? items[prior].event : undefined;
+      const recoveryStartedAt = typeof priorEvent?.recoveryStartedAt === 'number'
+        ? priorEvent.recoveryStartedAt
+        : typeof priorEvent?.at === 'number'
+          ? priorEvent.at
+          : typeof e.at === 'number' ? e.at : undefined;
+      const modelName = typeof e.modelName === 'string' && e.modelName
+        ? e.modelName
+        : typeof priorEvent?.modelName === 'string' ? priorEvent.modelName : undefined;
+      const mergedEvent: EventRow = {
+        ...e,
+        ...(recoveryStartedAt !== undefined ? { recoveryStartedAt } : {}),
+        ...(modelName ? { modelName } : {}),
+      };
+      const item: ConversationItem = {id:key,kind:'activity',role,text:labels[state]||'正在连接上游',event:mergedEvent};
       if (prior === undefined) {
         recoveries.set(key, items.length);
         items.push(item);
@@ -310,6 +375,17 @@ export function projectConversation(events: EventRow[]): ConversationItem[] {
       if (e.act === "needs_human" && action && questions.has(action)) continue;
       if (e.act === "ask_human" && action && text) questions.add(action);
       const summary = e.act === "say" && e.toolPrelude !== true && e.roleSummary !== false;
+      let restartPrefix = "";
+      // 重开前的流式片段已拼进本次定稿。只有对应运行的未收尾正文可以被替换。
+      if (summary && Array.isArray(e.continuedRuns)) {
+        for (const run of e.continuedRuns) {
+          const previous = `${run}:root:${role}`;
+          const pending = streams.get(previous)?.parts ?? [];
+          if (e.truncated) restartPrefix = joinRestart(restartPrefix, pending.map(i => items[i].text).join(""));
+          for (const index of pending) removed.add(index);
+          streams.delete(previous);
+        }
+      }
       // 最终 say 与已显示的分段属于同一回复时原位收尾，只补尾部，避免把完整正文再次追加。
       const open = e.act === "say" ? streams.get(scope) : undefined;
       const current = open && (e.turn === undefined || open.turn === e.turn) ? open.parts : undefined;
@@ -328,7 +404,7 @@ export function projectConversation(events: EventRow[]): ConversationItem[] {
             event:{...part.event,toolPrelude:true,toolPreludeFallback:e.toolPreludeFallback}};
         }
         const streamed = parts.map(index=>items[index].text).join("");
-        const restored = completeStreamText(e, streamed);
+        const restored = completeStreamText(e, restartPrefix ? joinRestart(restartPrefix, streamed) : streamed);
         const canonical = restored ?? text;
         const suffix = canonical.startsWith(streamed) ? canonical.slice(streamed.length) : "";
         const finalText = parts.length === 1 ? canonical : items[last].text + suffix;

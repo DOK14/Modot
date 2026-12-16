@@ -225,7 +225,8 @@
 .message-attachment .attachment-remove:hover {background:var(--danger-subtle);border-color:var(--danger-border);color:var(--danger-text)}
 .settings-page .workflow-nav {display:flex;flex-wrap:wrap;gap:6px;margin-block:8px 12px}
 .settings-page .workflow-nav [aria-pressed=true] {background:var(--app-selected)}
-.settings-page .workflow-options > :not([hidden]) + :not([hidden]) {margin-block-start:12px}
+/* 首项和紧跟隐藏项的控件不加间距。只让 [hidden] 参与相邻项匹配。 */
+.settings-page .workflow-options > :where(:not(:first-child)):not([hidden]):not([hidden] + *) {margin-block-start:12px}
 .composer-toolbar .composer-send-mode {
   height: var(--control-h-md);
   max-width: 148px;

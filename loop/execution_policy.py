@@ -376,6 +376,9 @@ def begin(session, config, root, *, entry=None):
         policy="resource_capabilities",
         charterEffective="off",
     )
+    if previous_run := getattr(session, "restart_run", None):
+        previous = W.read(path(session, previous_run))
+        row.update(usedCalls=previous["usedCalls"], byRole=previous["byRole"])
     if entry:
         row['entry'] = entry
     if delegation_version:

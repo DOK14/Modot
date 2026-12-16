@@ -643,7 +643,12 @@ def _prepare_cli_stream(a, _sess, prov, _lease):
                 _ordered_output.flush()
                 _ordered_output.received.clear()
                 if _sess:
-                    _sess.emit('provider_stream_interrupted', role='executor', turn=int(_cur_turn.get('n') or 0))
+                    _sess.emit(
+                        'provider_stream_interrupted',
+                        role='executor',
+                        turn=int(_cur_turn.get('n') or 0),
+                        retrying=(text != 'exhausted'),
+                    )
                 return
             def _append(p, s):
                 try:
@@ -698,7 +703,7 @@ def _record_cli_submission(a, _sess, task, *, _asked_before, _native_l0, _iw):
     _prepared_parts = ()
     _message_attachments = []
     _user_event = None
-    if _sess is not None and not hasattr(_sess, 'handoff_history'):
+    if _sess is not None and not hasattr(_sess, 'handoff_history') and not getattr(_sess, 'restart_run', None):
         try:
             from loop.projects import display_input
             _display, _prepared_parts, _message_attachments = display_input(
@@ -920,6 +925,12 @@ def main(argv=None) -> int:
         except _EXECUTION.W.Problem as error:
             print(error.message, file=sys.stderr)
             return 4
+    _track_run = os.environ.pop("HARNESS_TRACK_CONVERSATION", None) == "1" and _native_l0
+    _restart_run = os.environ.pop("HARNESS_RESTART_RUN", None) if _track_run and a.resume else None
+    # A restart uses the runner's stdin transport for unresolved write receipts.
+    # They must never be interpreted as a new user turn.
+    if _restart_run:
+        _unconfirmed, a.say = a.say, ""
     _native_message = _native_l0 and bool(a.say.strip())
     if resume_p and not _native_message:
         saved = _EXECUTION.W.read(resume_p / 'session.json')
@@ -1053,7 +1064,11 @@ def main(argv=None) -> int:
             print("✗ 这个会话目录不存在：%s" % resume_p, file=sys.stderr)
             return 2
         _sess = Session(resume_p, on_event=lambda r: print(fmt_event(r)))
-        _st = _sess.load_for_resume()
+        _st = _sess.load_for_resume(restart_run=_restart_run)
+        if _restart_run:
+            if _st.get("run_id") != _restart_run or _st.get("status") != "running":
+                return 2
+            _sess.restart_run = _restart_run
         if _native_l0 and _bound_thread:
             task_input.restore_user_goals(_st)
         _prior_config = _EXECUTION.checkpoint_config(_sess.dir, _st)
@@ -1243,6 +1258,21 @@ def main(argv=None) -> int:
         except Exception as error:
             print("自检：无法启动，本轮继续执行：%s" % error)
     _task_input = task_input.bind(_st.get("taskInput") or {}, _input_kind, _sess.run_id, _st)
+    if _restart_run:
+        from loop import conversation_recovery
+        prior_input = _st["taskInput"]
+        for key in ("title", "userMessageSeq"):
+            if key in prior_input:
+                _task_input[key] = prior_input[key]
+        _task_input["resumedUnfinishedFrom"] = _restart_run
+        if prior_input.get("selection") == "pending":
+            # The model had not yet decided which logical task this message belongs to.
+            from loop.task_selection import TaskSelection
+            _sess.task_selection = TaskSelection(_st, directory=_sess.dir, reads=_read_bindings)
+            _followup_msg = next((msg for msg in _resume_msgs if msg.role == "user"), None)
+            _display = _st["effectiveRequirements"]["entries"][-1]["text"]
+        conversation_recovery.resume_context(
+            _sess, _st, _resume_msgs, _read_bindings, work_root, _history_withheld, _unconfirmed, _task_input)
     _selection = getattr(_sess, 'task_selection', None)
     if _selection:
         _selection.submission = _followup_msg
@@ -1284,6 +1314,10 @@ def main(argv=None) -> int:
         _sess, _st, _task_input, task, _raw_intent or _display or a.say or "", _resume_msgs,
         _history_withheld=_history_withheld, _native_l0=_native_l0, _fresh_native=_fresh_native,
     )
+    if _track_run and _bound_thread:
+        from loop import conversation_recovery
+        if conversation_recovery.ordinary(_bound_thread):
+            conversation_recovery.track(_sess)
     if not _selection and _bound_thread and _execution_config and _execution_config['crew'] == 'l0' and not (_drafting or _controller):
         from loop.delivery_review import bind_pending_requirements
         bind_pending_requirements(_sess.dir.name, _task_input['id'])
