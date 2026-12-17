@@ -4,6 +4,7 @@
 import { useEffect, useState } from "react";
 import { parentEvent, type ConversationItem } from "./conversationProjection";
 import type { EventRow } from "./generated";
+import { ModotThinkingEye } from "./ModotThinkingEye";
 import { useUiLanguage } from "./UiLanguage";
 import "./agent-waiting-presence.css";
 
@@ -203,8 +204,14 @@ export function AgentWaitingPresence({
     >
       <div className="agent-waiting-row">
         <span className="agent-waiting-mark" data-stopping={phase === "stopping" || undefined} aria-hidden="true">
-          <span className="agent-waiting-ring" />
-          <span className="agent-waiting-core" />
+          {phase === "stopping" ? (
+            <>
+              <span className="agent-waiting-ring" />
+              <span className="agent-waiting-core" />
+            </>
+          ) : (
+            <ModotThinkingEye size="sm" />
+          )}
         </span>
         <span className="agent-waiting-label" data-shimmer={phase !== "stopping" || undefined}>
           {primaryCopy}

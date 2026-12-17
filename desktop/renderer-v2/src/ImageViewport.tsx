@@ -1,6 +1,6 @@
-// 处理证据图片查看时的滚轮缩放、平移、浮窗大图与视图重置。
-// 主要引用方包括 `ConversationImageCard.tsx`、`ImageArtifactTab.tsx` 和 `ComposerInputs.tsx`。
-import {useEffect,useLayoutEffect,useRef,useState} from 'react';
+// 处理证据图片查看时的滚轮缩放、平移、无边框悬浮大图与视图重置。
+// 主要引用方包括 `ConversationImageCard.tsx`、`ImageArtifactTab.tsx`、`MermaidDiagram.tsx` 和 `ComposerInputs.tsx`。
+import {useEffect,useLayoutEffect,useRef,useState,type ReactNode} from 'react';
 import {UiIcon} from './UiIcon';
 import {useUiLanguage} from './UiLanguage';
 import {captureDialogReturn} from './useDialogFocus';
@@ -8,15 +8,119 @@ import './image-viewer.css';
 
 type ZoomAnchor = { imgX: number; imgY: number; viewX: number; viewY: number };
 
+/** 无边框全视口悬浮图层的原生 top-layer dialog，聚焦恢复、Esc 退出与点击空白区关闭统一在此维护。 */
+export function FloatingImageDialog({
+  label,
+  className,
+  onClose,
+  children,
+}: {
+  label: string;
+  className?: string;
+  onClose: () => void;
+  children: ReactNode;
+}) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const restore = captureDialogReturn();
+    if (!dialog.open) dialog.showModal();
+    return () => {
+      if (dialog.open) dialog.close();
+      restore();
+    };
+  }, []);
+  return (
+    <dialog
+      ref={dialogRef}
+      className={className ? `${className} is-floating-viewer` : "image-lightbox-dialog is-floating-viewer"}
+      data-image-lightbox
+      data-floating-image-viewer
+      aria-label={label}
+      onCancel={event => { event.stopPropagation(); }}
+      onClose={onClose}
+      onClick={event => {
+        if (event.target === event.currentTarget) event.currentTarget.close();
+      }}
+    >
+      {children}
+    </dialog>
+  );
+}
+
+/** 悬浮查看器在加载中或出错时显示的轻量居中提示与底部关闭浮栏。 */
+export function FloatingImageFallback({
+  message,
+  tone = "status",
+  closeLabel,
+  extraActions,
+  onClose,
+}: {
+  message: string;
+  tone?: "status" | "alert";
+  closeLabel?: string;
+  extraActions?: ReactNode;
+  onClose: () => void;
+}) {
+  const { t } = useUiLanguage();
+  return (
+    <section
+      className="image-reader is-lightbox is-floating is-fallback"
+      aria-label="原图阅读"
+      onClick={event => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div className="image-floating-fallback-body" onClick={event => {
+        if (event.target === event.currentTarget) onClose();
+      }}>
+        <p className="image-floating-message" role={tone}>{message}</p>
+      </div>
+      <div className="image-floating-dock-shell">
+        <div className="image-floating-dock" data-image-floating-dock>
+          <div className="image-view-controls" role="group" aria-label="图像阅读控制">
+            {extraActions}
+            <button type="button" className="image-floating-close" onClick={onClose}>
+              <UiIcon name="close" size="sm" />{closeLabel || t("关闭")}
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
 /** Reading controls consume an already-authorized image; they never fetch it. */
-export function ImageViewport({src,name,allowPopout=true,onError}:{src:string;name:string;allowPopout?:boolean;onError?:()=>void}){
+export function ImageViewport({
+  src,
+  name,
+  allowPopout = true,
+  variant = "inline",
+  onClose,
+  closeLabel,
+  extraActions,
+  statusNote,
+  onError,
+}: {
+  src: string;
+  name: string;
+  allowPopout?: boolean;
+  variant?: "inline" | "floating";
+  onClose?: () => void;
+  closeLabel?: string;
+  extraActions?: ReactNode;
+  statusNote?: string;
+  onError?: () => void;
+}) {
   const {t}=useUiLanguage();
+  const isFloating = variant === "floating";
   const viewport=useRef<HTMLDivElement>(null);
-  const lightboxDialog=useRef<HTMLDialogElement>(null);
   const [natural,setNatural]=useState({width:0,height:0}),[box,setBox]=useState({width:0,height:0});
   const [mode,setMode]=useState<'fit'|'manual'>('fit'),[manual,setManual]=useState(1),[failed,setFailed]=useState(false),[dragging,setDragging]=useState(false);
   const [lightboxOpen,setLightboxOpen]=useState(false);
-  const drag=useRef<{pointer:number;x:number;y:number;left:number;top:number}|undefined>(undefined);
+  const drag=useRef<{pointer:number;x:number;y:number;left:number;top:number;moved:boolean}|undefined>(undefined);
+  const suppressBackdropClick=useRef(false);
   const anchor=useRef<ZoomAnchor|undefined>(undefined);
   useLayoutEffect(()=>{
     const el=viewport.current!;
@@ -84,71 +188,119 @@ export function ImageViewport({src,name,allowPopout=true,onError}:{src:string;na
     return()=>el.removeEventListener('wheel',onWheel);
   },[]);
 
-  useLayoutEffect(()=>{
-    const dialog=lightboxDialog.current;
-    if(!lightboxOpen||!dialog)return;
-    const restore=captureDialogReturn();
-    if(!dialog.open)dialog.showModal();
-    return()=>{if(dialog.open)dialog.close();restore();};
-  },[lightboxOpen]);
-
   function reset(){anchor.current=undefined;setMode('fit');if(viewport.current){viewport.current.scrollLeft=0;viewport.current.scrollTop=0;}}
-  function endDrag(){drag.current=undefined;setDragging(false);}
-  return <section className={'image-reader'+(allowPopout?'':' is-lightbox')} aria-label="原图阅读">
+  function endDrag(){
+    if(drag.current?.moved)suppressBackdropClick.current=true;
+    drag.current=undefined;
+    setDragging(false);
+  }
+
+  const controls = (
     <div className="image-view-controls" role="group" aria-label="图像阅读控制">
       <button type="button" disabled={!ready} aria-pressed={mode==='fit'} onClick={reset}>{t("适应窗口")}</button>
       <button type="button" disabled={!ready} onClick={()=>zoom(1)}>100%</button>
       <button type="button" disabled={!ready||scale>=8} onClick={()=>zoom(scale*1.25)}>{t("放大")}</button>
       <button type="button" disabled={!ready||scale<=minimum} onClick={()=>zoom(scale/1.25)}>{t("缩小")}</button>
       <button type="button" disabled={!ready} onClick={reset}>{t("复位")}</button>
-      {allowPopout&&<button type="button" className="image-popout-btn" data-image-popout disabled={!ready} onClick={()=>setLightboxOpen(true)}>
-        <UiIcon name="open" size="sm"/>{t("浮窗查看")}
-      </button>}
-      <span role="status" aria-atomic="true">{ready?`${(scale*100).toFixed(scale<.1?1:0)}% · ${mode==='fit'?t('适应窗口'):t('手动缩放')}`:t('正在准备图像…')}</span>
+      {!isFloating && allowPopout && (
+        <button type="button" className="image-popout-btn" data-image-popout disabled={!ready} onClick={()=>setLightboxOpen(true)}>
+          <UiIcon name="open" size="sm"/>{t("浮窗查看")}
+        </button>
+      )}
+      {isFloating && <span className="image-floating-divider" aria-hidden="true" />}
+      <span role="status" aria-atomic="true">
+        {ready
+          ? isFloating
+            ? `${(scale*100).toFixed(scale<.1?1:0)}%`
+            : `${(scale*100).toFixed(scale<.1?1:0)}% · ${mode==='fit'?t('适应窗口'):t('手动缩放')}`
+          : t('正在准备图像…')}
+      </span>
+      {isFloating && extraActions && <>
+        <span className="image-floating-divider" aria-hidden="true" />
+        {extraActions}
+      </>}
+      {isFloating && onClose && <>
+        <span className="image-floating-divider" aria-hidden="true" />
+        <button type="button" className="image-floating-close" onClick={onClose}>
+          <UiIcon name="close" size="sm" />{closeLabel || t("关闭")}
+        </button>
+      </>}
     </div>
-    {failed&&<p role="alert">{t("无法显示这张图片。请关闭后重新打开。")}</p>}
+  );
+
+  const stage = (
     <div ref={viewport} className={'image-viewport'+(dragging?' is-dragging':'')} role="region" aria-label="原图阅读区" tabIndex={0}
-      onDoubleClick={()=>{
+      onClick={event=>{
+        if(!isFloating||!onClose)return;
+        if(suppressBackdropClick.current){suppressBackdropClick.current=false;return;}
+        if(event.target instanceof HTMLImageElement)return;
+        onClose();
+      }}
+      onDoubleClick={event=>{
         if(!ready)return;
-        if(allowPopout)setLightboxOpen(true);
+        if(isFloating&&!(event.target instanceof HTMLImageElement))return;
+        if(!isFloating&&allowPopout)setLightboxOpen(true);
         else if(mode==='fit')zoom(1);
         else reset();
       }}
       onPointerDown={event=>{
+        suppressBackdropClick.current=false;
         const el=event.currentTarget;if(event.button!==0||event.ctrlKey||event.metaKey||(el.scrollWidth<=el.clientWidth&&el.scrollHeight<=el.clientHeight))return;
-        event.preventDefault();el.focus({preventScroll:true});el.setPointerCapture(event.pointerId);drag.current={pointer:event.pointerId,x:event.clientX,y:event.clientY,left:el.scrollLeft,top:el.scrollTop};setDragging(true);
+        event.preventDefault();el.focus({preventScroll:true});el.setPointerCapture(event.pointerId);drag.current={pointer:event.pointerId,x:event.clientX,y:event.clientY,left:el.scrollLeft,top:el.scrollTop,moved:false};setDragging(true);
       }}
-      onPointerMove={event=>{const start=drag.current;if(start?.pointer===event.pointerId){event.currentTarget.scrollLeft=start.left-(event.clientX-start.x);event.currentTarget.scrollTop=start.top-(event.clientY-start.y);}}}
+      onPointerMove={event=>{
+        const start=drag.current;
+        if(start?.pointer===event.pointerId){
+          const dx=event.clientX-start.x,dy=event.clientY-start.y;
+          if(Math.abs(dx)>=4||Math.abs(dy)>=4)start.moved=true;
+          event.currentTarget.scrollLeft=start.left-dx;
+          event.currentTarget.scrollTop=start.top-dy;
+        }
+      }}
       onPointerUp={event=>{endDrag();if(event.currentTarget.hasPointerCapture(event.pointerId))event.currentTarget.releasePointerCapture(event.pointerId);}}
       onPointerCancel={endDrag} onLostPointerCapture={endDrag}>
       <div className="image-viewport-stage" style={{width:mode==='fit'?'100%':width,height:mode==='fit'?'100%':height}}>
         <img src={src} alt={name} draggable={false} style={ready?{width,height}:undefined} onLoad={event=>{setFailed(false);setNatural({width:event.currentTarget.naturalWidth,height:event.currentTarget.naturalHeight});}} onError={()=>{setFailed(true);onError?.();}}/>
       </div>
     </div>
+  );
+
+  if (isFloating) {
+    return (
+      <section
+        className="image-reader is-lightbox is-floating"
+        aria-label="原图阅读"
+        onClick={event => {
+          if (onClose && event.target === event.currentTarget) onClose();
+        }}
+      >
+        {failed && <p className="image-floating-message" role="alert">{t("无法显示这张图片。请关闭后重新打开。")}</p>}
+        {stage}
+        <div className="image-floating-dock-shell">
+          <div className="image-floating-dock" data-image-floating-dock>
+            {controls}
+          </div>
+          {(ready || statusNote) && (
+            <small className="image-reader-hint image-floating-caption" role={statusNote ? "status" : undefined}>
+              {statusNote || `${name ? `${name} · ` : ""}${natural.width} × ${natural.height} · ${t("滚轮缩放，放大后可拖动，双击切换 100%，点空白处或按 Esc 关闭")}`}
+            </small>
+          )}
+        </div>
+      </section>
+    );
+  }
+
+  return <section className={'image-reader'+(allowPopout?'':' is-lightbox')} aria-label="原图阅读">
+    {controls}
+    {failed&&<p role="alert">{t("无法显示这张图片。请关闭后重新打开。")}</p>}
+    {stage}
     {ready&&<small className="image-reader-hint">
       {natural.width} × {natural.height} · {allowPopout?t("滚轮缩放，放大后可拖动，双击或点「浮窗查看」查看大图。"):t("滚轮缩放，放大后可拖动，双击切换适应窗口 / 100%。")}
     </small>}
-    {allowPopout&&lightboxOpen&&<dialog ref={lightboxDialog} className="image-lightbox-dialog" data-image-lightbox
-      aria-label={name||t("浮窗查看原图")}
-      onCancel={event=>{event.stopPropagation();}}
-      onClose={()=>setLightboxOpen(false)}
-      onClick={event=>{
-        if(event.target!==event.currentTarget)return;
-        const rect=event.currentTarget.getBoundingClientRect();
-        if(event.clientX<rect.left||event.clientX>rect.right||event.clientY<rect.top||event.clientY>rect.bottom)event.currentTarget.close();
-      }}>
-      <header className="image-lightbox-header">
-        <div className="image-lightbox-title">
-          <strong>{name||t("原图预览")}</strong>
-          {ready&&<small>{natural.width} × {natural.height}</small>}
-        </div>
-        <button type="button" className="image-lightbox-close" onClick={()=>lightboxDialog.current?.close()}>
-          <UiIcon name="close" size="sm"/>{t("关闭")}
-        </button>
-      </header>
-      <div className="image-lightbox-body">
-        <ImageViewport src={src} name={name} allowPopout={false}/>
-      </div>
-    </dialog>}
+    {allowPopout&&lightboxOpen&&(
+      <FloatingImageDialog label={name||t("浮窗查看原图")} onClose={()=>setLightboxOpen(false)}>
+        <ImageViewport src={src} name={name} variant="floating" allowPopout={false} onClose={()=>setLightboxOpen(false)}/>
+      </FloatingImageDialog>
+    )}
   </section>;
 }

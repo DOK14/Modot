@@ -1,10 +1,9 @@
 // 沿已保存的图片证据或成果版本显示预览，并提供放大和审查入口。
 // 主要引用方包括 `ConversationTimeline.tsx` 和 `EvidenceInspector.tsx`。
-import {useEffect, useLayoutEffect, useRef, useState} from "react";
+import {useEffect, useRef, useState} from "react";
 import { usePanelQuery } from "./PanelVisibility";
 import {api, queryString} from "./client";
-import {ImageViewport} from './ImageViewport';
-import {captureDialogReturn} from './useDialogFocus';
+import {FloatingImageDialog, FloatingImageFallback, ImageViewport} from './ImageViewport';
 
 // `image_evidence.py` 返回的图片信息。
 // `hash` 固定图片内容，`artifactId` 与 `versionId` 一起定位成果，`modelDelivered` 表示原动作是否有模型送达记录。
@@ -18,7 +17,6 @@ export function ConversationImageCard({conversation, action, version, title, sta
   onArtifact?: (id: string, version: string) => void;
 }) {
   const card = useRef<HTMLDivElement>(null);
-  const dialog = useRef<HTMLDialogElement>(null);
   const zoomButton = useRef<HTMLButtonElement>(null);
   const [inView, setInView] = useState(false);
   const [zoom, setZoom] = useState(false);
@@ -49,11 +47,6 @@ export function ConversationImageCard({conversation, action, version, title, sta
   useEffect(() => {
     if (zoom && (!version || authority.error || thumb.error)) setZoom(false);
   }, [modal, zoom, version, authority.error, thumb.error]);
-  useLayoutEffect(()=>{
-    const el=dialog.current;if(!modal||!el)return;
-    const restore=captureDialogReturn();if(!el.open)el.showModal();
-    return()=>{if(el.open)el.close();restore();};
-  },[modal]);
   const close = () => {setZoom(false);};
   return <div ref={card} className="conversation-image-preview" aria-label={title} aria-busy={checking}>
     {preview && <>
@@ -68,9 +61,12 @@ export function ConversationImageCard({conversation, action, version, title, sta
     {state !== "completed" && state !== "failed" && <small>图片读取尚未确认。</small>}
     {enabled && !authority.error && (authority.isPending || thumb.isPending) && <small role="status">正在读取图片预览…</small>}
     {enabled && (authority.error || thumb.error) && <small role="status">{(authority.error || thumb.error)?.message}</small>}
-    {modal && <dialog className="conversation-image-dialog image-reader-dialog" ref={dialog} aria-label="大图预览" onCancel={e=>e.stopPropagation()} onClose={close}>
-      <header><strong>{preview.name}</strong><button type="button" onClick={()=>dialog.current?.close()}>关闭大图</button></header>
-      {large.error ? <p role="alert">{large.error.message}</p> : full ? <ImageViewport key={JSON.stringify([conversation,action,full.hash])} src={full.dataUrl} name={full.name} allowPopout={false}/> : <p role="status">正在读取原图…</p>}
-    </dialog>}
+    {modal && <FloatingImageDialog className="conversation-image-dialog image-reader-dialog" label="大图预览" onClose={close}>
+      {large.error
+        ? <FloatingImageFallback message={large.error.message} tone="alert" closeLabel="关闭大图" onClose={close}/>
+        : full
+        ? <ImageViewport key={JSON.stringify([conversation,action,full.hash])} src={full.dataUrl} name={full.name} variant="floating" allowPopout={false} closeLabel="关闭大图" onClose={close}/>
+        : <FloatingImageFallback message="正在读取原图…" tone="status" closeLabel="关闭大图" onClose={close}/>}
+    </FloatingImageDialog>}
   </div>;
 }

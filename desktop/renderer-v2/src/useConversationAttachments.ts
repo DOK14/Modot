@@ -219,6 +219,20 @@ export function useConversationAttachments(
     });
   }, []);
 
+  const readAttachmentSelection = useCallback((owner: string) => {
+    return [...(attachmentDraftsRef.current[owner] ?? [])];
+  }, []);
+
+  const restoreAttachmentSelection = useCallback((owner: string, entries: readonly { id: string; imported: boolean }[]) => {
+    if (!entries.length) return;
+    setAttachmentDrafts(old => {
+      const existing = old[owner] ?? [];
+      const seen = new Set(existing.map(item => item.id));
+      const merged = [...existing, ...entries.filter(item => !seen.has(item.id))];
+      return merged.length === existing.length ? old : { ...old, [owner]: merged };
+    });
+  }, []);
+
   const addAttachmentSelection = useCallback((owner: string, id: string, imported: boolean) => {
     setAttachmentDrafts(old => old[owner]?.some(item => item.id === id) ? old :
       { ...old, [owner]: [...old[owner] ?? [], { id, imported }] });
@@ -430,6 +444,8 @@ export function useConversationAttachments(
     importFiles,
     cancelPendingUpload,
     addAttachmentSelection,
+    readAttachmentSelection,
+    restoreAttachmentSelection,
     upsertAttachmentCache,
     discardAttachmentSelection,
     attachmentRemoved,

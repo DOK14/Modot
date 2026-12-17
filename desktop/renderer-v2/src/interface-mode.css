@@ -13,7 +13,7 @@ html[data-interface-mode="minimal"] *::after {
   scroll-behavior: auto !important;
 }
 html[data-interface-mode="minimal"] dialog::backdrop,
-html[data-interface-mode="minimal"] :is(.atlas-floating-popover,.atlas-floating-dock) {
+html[data-interface-mode="minimal"] :is(.atlas-floating-popover,.atlas-floating-dock,.image-floating-dock,.image-floating-caption) {
   backdrop-filter: none !important;
 }
 html[data-interface-mode="minimal"] .restored-legacy :is(.agent-waiting-label[data-shimmer],.conversation-step-label[data-running]) {

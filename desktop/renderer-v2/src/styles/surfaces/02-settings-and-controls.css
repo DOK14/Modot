@@ -231,10 +231,10 @@
 .conversation-image-preview p { margin-block:6px; overflow-wrap:anywhere; }
 .conversation-image-zoom { display:block; max-width:100%; padding:3px; }
 .conversation-image-zoom img { display:block; max-width:100%; max-height:180px; object-fit:contain; }
-.conversation-image-dialog { max-width:calc(100vw - 42px); max-height:calc(100vh - 48px); overflow:auto; padding:var(--space-4); background:var(--bg-surface-raised); color:var(--fg-default); border:1px solid var(--border-hairline); border-radius:var(--radius-xl); box-shadow:var(--shadow-lg); }
-.conversation-image-dialog::backdrop { background:var(--bg-backdrop); backdrop-filter:blur(2px); }
-.conversation-image-dialog header { display:flex; align-items:center; justify-content:space-between; gap:var(--space-3); padding-bottom:var(--space-3); margin-bottom:var(--space-3); border-bottom:1px solid var(--border-hairline); }
-.conversation-image-dialog img { display:block; max-width:100%; max-height:75vh; object-fit:contain; border-radius:var(--radius-md); }
+.conversation-image-dialog:not(.is-floating-viewer) { max-width:calc(100vw - 42px); max-height:calc(100vh - 48px); overflow:auto; padding:var(--space-4); background:var(--bg-surface-raised); color:var(--fg-default); border:1px solid var(--border-hairline); border-radius:var(--radius-xl); box-shadow:var(--shadow-lg); }
+.conversation-image-dialog:not(.is-floating-viewer)::backdrop { background:var(--bg-backdrop); backdrop-filter:blur(2px); }
+.conversation-image-dialog:not(.is-floating-viewer) header { display:flex; align-items:center; justify-content:space-between; gap:var(--space-3); padding-bottom:var(--space-3); margin-bottom:var(--space-3); border-bottom:1px solid var(--border-hairline); }
+.conversation-image-dialog:not(.is-floating-viewer) img { display:block; max-width:100%; max-height:75vh; object-fit:contain; border-radius:var(--radius-md); }
 .activity-row { text-align:start;max-width:100%;overflow-wrap:anywhere; }
 .evidence-inspector .activity-row,.conversation-timeline .activity-row {
   border:0;background:transparent;color:inherit;padding:var(--space-1) var(--space-2);border-radius:var(--radius-sm);

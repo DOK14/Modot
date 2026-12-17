@@ -82,14 +82,16 @@ type CreationOptions = {
   refreshConversations: () => Promise<unknown>;
   showConversation: (id: string) => void;
   focusNewConversation: (id: string) => void;
-  uploadNewChatFiles: (owner: string, conversationId: string) => Promise<string[]>;
+  uploadNewChatFiles: (owner: string, conversationId: string, selectUploaded?: boolean) => Promise<string[]>;
+  readNewChatFiles: (owner: string) => readonly { id: string; file: File }[];
+  restoreUploadedAttachments: (owner: string, ids: readonly string[]) => void;
   discardAttachmentSelection: (owner: string, ids: readonly string[]) => void;
 };
 
 export function useNewConversationCreation({
   selected, selectionRef, destination, composer, currentScope, defaultExecution, sendComposerMessage,
   getBlockedReason, destinationError, firstSendBlocked, setError, fail, refreshConversations,
-  showConversation, focusNewConversation, uploadNewChatFiles, discardAttachmentSelection,
+  showConversation, focusNewConversation, uploadNewChatFiles, readNewChatFiles, restoreUploadedAttachments, discardAttachmentSelection,
 }: CreationOptions) {
   const { t } = useUiLanguage();
   const queryClient = useQueryClient();
@@ -134,7 +136,10 @@ export function useNewConversationCreation({
       worktreeSource: requested.worktreeSource,
       firstMessage: sendFirst && firstText.trim() ? firstText : undefined,
     };
-    const outgoing = attempt.firstMessage ? presentMessage(owner, attempt.firstMessage) : undefined;
+    const initialLocalFiles = attempt.firstMessage ? [...readNewChatFiles(owner)] : [];
+    const outgoing = attempt.firstMessage
+      ? presentMessage(owner, attempt.firstMessage, undefined, initialLocalFiles.length ? initialLocalFiles : undefined)
+      : undefined;
     let pendingOwner = owner;
     creatingChat.current = true;
     setBusy(true, owner);
@@ -198,7 +203,7 @@ export function useNewConversationCreation({
       let uploadedAttachmentIds: string[] = [];
       let attachmentsReady = false;
       try {
-        uploadedAttachmentIds = await uploadNewChatFiles(owner, record.id);
+        uploadedAttachmentIds = await uploadNewChatFiles(owner, record.id, !outgoing);
         attachmentsReady = true;
       } catch (failure) {
         fail(failure, record.id);
@@ -219,11 +224,13 @@ export function useNewConversationCreation({
         } catch (failure) {
           settleMessage(record.id, outgoing.id);
           restoreFirstDraft(record.id);
+          if (uploadedAttachmentIds.length) restoreUploadedAttachments(record.id, uploadedAttachmentIds);
           fail(failure, record.id);
         }
       } else if (outgoing) {
         settleMessage(record.id, outgoing.id);
         restoreFirstDraft(record.id);
+        if (attachmentsReady && uploadedAttachmentIds.length) restoreUploadedAttachments(record.id, uploadedAttachmentIds);
       }
       void refreshConversations();
     } catch (failure) {

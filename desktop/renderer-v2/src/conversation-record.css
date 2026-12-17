@@ -1,8 +1,8 @@
-.restored-legacy .composer-feedback-main:has(.composer-record) {flex-wrap:wrap;column-gap:8px;row-gap:4px}
-.composer-record {display:inline-flex;align-items:center;flex-wrap:wrap;gap:5px;min-width:0;color:var(--conversation-secondary)}
+.composer-record {display:inline-flex;align-items:center;flex:0 1 auto;flex-wrap:nowrap;gap:5px;min-width:0;color:var(--conversation-secondary)}
+.composer-record > span {min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .composer-record [data-state="blocked"] {color:var(--conversation-failed)}
 .restored-legacy .composer-record button {
-  margin:0;padding:0 4px;border:0;background:transparent;color:var(--accent-text);font:inherit;
+  flex:none;white-space:nowrap;margin:0;padding:0 4px;border:0;background:transparent;color:var(--accent-text);font:inherit;
 }
 .composer-record button:hover {text-decoration:underline}
 .composer-record button:focus-visible {outline:2px solid var(--conversation-focus);outline-offset:1px}

@@ -79,8 +79,19 @@ export function useComposerDrafts(inputOwner: string) {
     setBusyOwners(old => old[owner] === value ? old : { ...old, [owner]: value });
   }
 
-  function presentMessage(owner: string, text: string, attachments?: PendingUserMessage["attachments"]) {
-    const message = { id: crypto.randomUUID(), text: text.trim(), submittedAt: Date.now(), attachments };
+  function presentMessage(
+    owner: string,
+    text: string,
+    attachments?: PendingUserMessage["attachments"],
+    localFiles?: PendingUserMessage["localFiles"],
+  ) {
+    const message: PendingUserMessage = {
+      id: crypto.randomUUID(),
+      text: text.trim(),
+      submittedAt: Date.now(),
+      attachments,
+      localFiles,
+    };
     setPendingMessages(previous => ({ ...previous, [owner]: message }));
     return message;
   }
