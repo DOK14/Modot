@@ -93,6 +93,7 @@ export function projectConversation(events: EventRow[]): ConversationItem[] {
   const closedReplies = new Map<string, Map<number, number[]>>();
   const contextPreparation = new Map<string, number>();
   const preparingTools = new Map<string, ConversationItem>();
+  const interruptedDrafts = new Map<string, Set<string>>();
   const interruptedStreams = new Map<string, number>();
   const recoveries = new Map<string, number>();
   const backgroundWaits = new Map<string, number>();
@@ -184,17 +185,27 @@ export function projectConversation(events: EventRow[]): ConversationItem[] {
     }
     if (e.act === 'provider_stream_interrupted') {
       preparingTools.delete(scope);
+      const draft = streams.get(scope);
       closeThought(scope, '本次响应中断'); closeText(scope); streams.delete(scope); thoughtTurns.delete(scope);
       if (typeof e.turn === "number") closedReplies.get(scope)?.delete(e.turn);
       else closedReplies.delete(scope);
       const key = `${scope}:interrupted:${typeof e.turn === "number" ? e.turn : "live"}`;
+      // Only collapse exact replays of a single interrupted message in the same turn.
+      // Distinct partial answers and the eventual final answer stay separate.
+      if (typeof e.turn === "number" && draft?.turn === e.turn && draft.parts.length === 1) {
+        const index = draft.parts[0];
+        const seenDrafts = interruptedDrafts.get(key) ?? new Set<string>();
+        if (seenDrafts.has(items[index].text)) removed.add(index);
+        seenDrafts.add(items[index].text);
+        interruptedDrafts.set(key, seenDrafts);
+      }
       const prior = interruptedStreams.get(key);
       const priorCount = prior !== undefined && typeof items[prior].event.interruptedCount === "number"
         ? (items[prior].event.interruptedCount as number) : 0;
       const retrying = e.retrying !== false;
       const interruptedCount = retrying ? priorCount + 1 : Math.max(1, priorCount);
       const text = retrying
-        ? '上次响应中断，未执行其中的工具；正在重新请求'
+        ? '上次响应中断，未执行其中的工具'
         : '上次响应中断，未执行其中的工具；已停止自动重试';
       const item: ConversationItem = {
         id: key,

@@ -1632,7 +1632,7 @@ export const english = {
   "共 {n} 次": "{n} attempts",
   "已向 {model} 发起第 {n} 次请求，正在等待首段响应…": "Sent attempt {n} to {model}, waiting for first chunk…",
   "已发起第 {n} 次请求，正在等待首段响应…": "Sent attempt {n}, waiting for first chunk…",
-  "上次响应中断，未执行其中的工具；正在重新请求": "Previous response was interrupted before running its tools; retrying",
+  "上次响应中断，未执行其中的工具": "Previous response was interrupted before running its tools",
   "上次响应中断，未执行其中的工具；已停止自动重试": "Previous response was interrupted before running its tools; auto-retry stopped",
   "响应输出中断，正在重试，任务进度保留": "Response stream interrupted; retrying with task progress preserved",
   "请求已发送但未收到首段响应，正在重试，任务进度保留": "Request sent with no first chunk; retrying with task progress preserved",
