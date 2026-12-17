@@ -46,9 +46,10 @@ export function ConversationRecordStatus({ conversationId, visible, onOpen }: {
     : record?.status === "pending" ? "正在保存会话记录"
     : record?.status === "blocked" ? failureLabels[record.errorCode ?? ""] ?? "会话记录保存受阻"
     : "会话记录待保存";
+  const labelText = `${t(label)}${!query.error && record?.hasHistoricalTruncation ? " · " + t("部分旧正文有截断") : ""}`;
   return <div className="composer-record">
-    <span role="status" aria-label={t("会话记录保存状态")} data-state={query.error ? "blocked" : record?.status}>
-      {t(label)}{!query.error && record?.hasHistoricalTruncation && " · "+t("部分旧正文有截断")}
+    <span role="status" aria-label={t("会话记录保存状态")} title={labelText} data-state={query.error ? "blocked" : record?.status}>
+      {labelText}
     </span>
     {file && <button type="button" title={file.path} onClick={() => onOpen(file)}>
       {record?.status === "saved" ? t("在工作间打开记录") : t("打开上次保存的记录")}

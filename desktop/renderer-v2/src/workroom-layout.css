@@ -1,10 +1,10 @@
 .project-workroom {height:100%;min-width:0;min-height:0;background:var(--bg-canvas);color:var(--fg-default)}
-.project-workroom .project-workroom-binding {min-height:48px;gap:10px;flex-wrap:nowrap;padding:6px 14px;background:var(--bg-surface);border-bottom:1px solid var(--border-hairline);position:relative;z-index:var(--z-sticky)}
+.project-workroom .project-workroom-binding {min-height:48px;gap:10px;flex-wrap:nowrap;padding:6px 14px;background:var(--bg-surface);border-bottom:1px solid var(--border-hairline);position:relative;z-index:var(--z-dropdown)}
 .workroom-project-picker {min-width:0;position:relative;flex:0 1 auto}
 .workroom-project-picker>summary {display:flex;align-items:center;gap:8px;cursor:pointer;min-width:0;list-style:none;padding:5px 10px;border:1px solid var(--border-hairline);border-radius:var(--radius-md);background:var(--bg-sidebar);color:var(--fg-default);transition:background-color var(--dur-fast) var(--ease-standard),border-color var(--dur-fast) var(--ease-standard)}
 .workroom-project-picker>summary:hover {background:var(--bg-hover);border-color:var(--border-control)}
 .workroom-project-picker strong {max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--text-sm);font-weight:600}
-.workroom-project-options {position:absolute;top:calc(100% + 8px);left:0;z-index:var(--z-sticky);width:min(360px,calc(100vw - 80px));box-sizing:border-box;padding:14px;background:var(--bg-surface-raised);border:1px solid var(--border-control);border-radius:var(--radius-xl);box-shadow:var(--shadow-lg);display:grid;gap:10px}
+.workroom-project-options {position:absolute;top:calc(100% + 8px);left:0;z-index:var(--z-dropdown);width:min(360px,calc(100vw - 80px));box-sizing:border-box;padding:14px;background:var(--bg-surface-raised);border:1px solid var(--border-control);border-radius:var(--radius-xl);box-shadow:var(--shadow-lg);display:grid;gap:10px}
 .workroom-project-options label {display:grid;gap:6px;font-size:var(--text-xs);color:var(--fg-muted)}
 .workroom-project-options select {width:100%;max-width:100%}
 .workroom-project-options .project-workroom-path {white-space:normal;overflow-wrap:anywhere;min-width:0;margin:0;padding:6px 8px;border-radius:var(--radius-sm);background:var(--bg-sidebar);font-family:var(--font-mono);font-size:var(--text-2xs);color:var(--fg-muted)}
@@ -13,7 +13,7 @@
 .workroom-toolbar details {position:relative}
 .workroom-toolbar details>summary {list-style:none;display:flex;align-items:center;gap:5px}
 .workroom-toolbar summary::-webkit-details-marker,.workroom-project-picker summary::-webkit-details-marker {display:none}
-.workroom-toolbar details>div {position:absolute;right:0;top:calc(100% + 8px);z-index:var(--z-sticky);min-width:188px;background:var(--bg-surface-raised);border:1px solid var(--border-control);box-shadow:var(--shadow-lg);border-radius:var(--radius-xl);padding:6px;display:grid;gap:2px}
+.workroom-toolbar details>div {position:absolute;right:0;top:calc(100% + 8px);z-index:var(--z-dropdown);min-width:188px;background:var(--bg-surface-raised);border:1px solid var(--border-control);box-shadow:var(--shadow-lg);border-radius:var(--radius-xl);padding:6px;display:grid;gap:2px}
 .workroom-toolbar details>div button {text-align:start;border:0;background:transparent;border-radius:var(--radius-sm)}
 .workroom-checkout {display:inline-flex;align-items:center;padding:2px 8px;border-radius:var(--radius-full);background:var(--accent-subtle);border:1px solid var(--accent-border);font-size:var(--text-2xs);font-weight:500;color:var(--accent-text);white-space:nowrap}
 .project-workroom>.workroom-workspace {height:auto;flex:1;min-height:0;background:var(--bg-canvas)}

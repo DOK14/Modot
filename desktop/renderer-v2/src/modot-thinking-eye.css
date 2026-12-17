@@ -1,0 +1,134 @@
+/* 基于 Modot 品牌徽标的光学思考核心（HAL 9000 / MOSS 风格），仅在允许动效时运转 */
+.modot-thinking-eye {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  line-height: 0;
+  vertical-align: middle;
+}
+.modot-thinking-eye--sm {
+  width: 17px;
+  height: 17px;
+}
+.modot-thinking-eye-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+.modot-eye-shell {
+  fill: var(--accent);
+}
+.modot-eye-scan {
+  stroke: var(--accent);
+  opacity: 0.72;
+  transform-origin: 32px 32px;
+}
+.modot-eye-halo {
+  fill: var(--accent);
+  opacity: 0.24;
+  transform-origin: 32px 32px;
+}
+.modot-eye-glint {
+  fill: var(--accent);
+  opacity: 0.65;
+}
+.modot-eye-shutter {
+  transform-origin: 32px 32px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .modot-thinking-eye-svg {
+    animation: modot-eye-chassis-glow 2.8s ease-in-out infinite;
+  }
+  .modot-eye-scan {
+    animation: modot-eye-scan-spin 3.2s linear infinite;
+  }
+  .modot-eye-gaze {
+    animation: modot-eye-gaze-sweep 4.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  }
+  .modot-eye-shutter {
+    animation: modot-eye-shutter-blink 4.8s ease-in-out infinite;
+  }
+  .modot-eye-halo {
+    animation: modot-eye-halo-pulse 2.2s ease-in-out infinite;
+  }
+  @keyframes modot-eye-chassis-glow {
+    0%,
+    100% {
+      filter: drop-shadow(0 0 0 transparent);
+    }
+    50% {
+      filter: drop-shadow(0 0 4px color-mix(in srgb, var(--accent) 55%, transparent));
+    }
+  }
+  @keyframes modot-eye-scan-spin {
+    from {
+      transform: rotate(0deg);
+    }
+    to {
+      transform: rotate(360deg);
+    }
+  }
+  @keyframes modot-eye-gaze-sweep {
+    0%,
+    14%,
+    100% {
+      transform: translate(0, 0);
+    }
+    28%,
+    38% {
+      transform: translate(3.2px, -1.6px);
+    }
+    54%,
+    64% {
+      transform: translate(-3.2px, -0.8px);
+    }
+    78%,
+    86% {
+      transform: translate(1.4px, 2.2px);
+    }
+  }
+  @keyframes modot-eye-shutter-blink {
+    0%,
+    68%,
+    82%,
+    100% {
+      transform: scale(0.96);
+    }
+    34% {
+      transform: scale(1.06);
+    }
+    74% {
+      transform: scale(1.05, 0.16);
+    }
+  }
+  @keyframes modot-eye-halo-pulse {
+    0%,
+    100% {
+      opacity: 0.18;
+      transform: scale(0.92);
+    }
+    50% {
+      opacity: 0.5;
+      transform: scale(1.1);
+    }
+  }
+}
+
+@media (forced-colors: active) {
+  .modot-thinking-eye-svg {
+    filter: none;
+    animation: none;
+  }
+  .modot-eye-shell {
+    fill: Highlight;
+  }
+  .modot-eye-scan {
+    stroke: Highlight;
+  }
+}

@@ -3,7 +3,7 @@ import {useQuery,useQueryClient} from "@tanstack/react-query";
 import {api} from "./client";
 import type {Attachment, MessageAttachment} from "./generated";
 import {DocumentPane} from "./DocumentPane";
-import {ImageViewport} from "./ImageViewport";
+import {FloatingImageDialog, FloatingImageFallback, ImageViewport} from "./ImageViewport";
 import {Message} from "./Panels";
 import {RetainedDialog} from "./RetainedDialog";
 import {UiIcon} from "./UiIcon";
@@ -111,7 +111,7 @@ export function LocalFileChips({
 }: {
   files: readonly { id: string; file: File }[];
   busy?: boolean;
-  onRemove: (id: string) => void;
+  onRemove?: (id: string) => void;
 }) {
   const { t } = useUiLanguage();
   const [preview, setPreview] = useState<{ id: string; file: File; text?: string }>();
@@ -176,25 +176,36 @@ export function LocalFileChips({
                 {sizeLabel && <small className="attachment-size">{sizeLabel}</small>}
               </div>
             </div>
-            <button type="button" className="attachment-remove" disabled={busy}
-              aria-label={t("移除附件 {name}", { name: entry.file.name })} onClick={() => onRemove(entry.id)}>
-              <UiIcon name="close" size="sm" />
-            </button>
+            {onRemove && (
+              <button type="button" className="attachment-remove" disabled={busy}
+                aria-label={t("移除附件 {name}", { name: entry.file.name })} onClick={() => onRemove(entry.id)}>
+                <UiIcon name="close" size="sm" />
+              </button>
+            )}
           </div>
         );
       })}
       {preview && (
-        <RetainedDialog label={preview.file.name} open={true} onClose={() => setPreview(undefined)}>
-          {objectUrls[preview.id] ? (
-            <ImageViewport key={preview.id} name={preview.file.name} src={objectUrls[preview.id]} />
-          ) : (
+        objectUrls[preview.id] ? (
+          <FloatingImageDialog label={preview.file.name} onClose={() => setPreview(undefined)}>
+            <ImageViewport
+              key={preview.id}
+              name={preview.file.name}
+              src={objectUrls[preview.id]}
+              variant="floating"
+              allowPopout={false}
+              onClose={() => setPreview(undefined)}
+            />
+          </FloatingImageDialog>
+        ) : (
+          <RetainedDialog label={preview.file.name} open={true} onClose={() => setPreview(undefined)}>
             <div className={"attachment-text-preview" + (preview.file.name.toLowerCase().endsWith(".md") ? " md" : "")}>
               {preview.file.name.toLowerCase().endsWith(".md")
                 ? <Message text={preview.text ?? ""} />
                 : <pre className="attachment-raw-preview">{preview.text ?? ""}</pre>}
             </div>
-          )}
-        </RetainedDialog>
+          </RetainedDialog>
+        )
       )}
     </div>
   );
@@ -340,7 +351,44 @@ export function MessageAttachments({conversationId,items,pending,localPreviews,b
     {viewItems.map(item=><AttachmentTile key={item.id} conversationId={conversationId} item={item}
       busy={busy} localPreviewUrl={localPreviews?.[item.id]} onRemove={onRemove} onPreview={setPreview}/>)}
     {pending?.map(item=><PendingAttachmentTile key={item.id} item={item} onCancel={onCancelPending}/>)}
-    {selected&&<RetainedDialog label={selected.name} open={true} onClose={()=>setPreview(undefined)}>
+    {selected && selectedIsImage && (
+      <FloatingImageDialog label={selected.name} onClose={() => setPreview(undefined)}>
+        {original.error && !originalSrc ? (
+          <FloatingImageFallback
+            message={t("图片原件不可用。")}
+            tone="alert"
+            onClose={() => setPreview(undefined)}
+          />
+        ) : originalSrc ? (
+          <ImageViewport
+            key={selected.id}
+            name={selected.name}
+            src={originalSrc}
+            variant="floating"
+            allowPopout={false}
+            statusNote={exportNote || undefined}
+            extraActions={selected.storage === "local_reference" ? (
+              <button type="button" disabled={previewAction} onClick={() => void saveSessionCopy(selected.id)}>
+                {t("保存会话副本")}
+              </button>
+            ) : (
+              <button type="button" onClick={() => void saveOriginal(selected.id)}>
+                {t("另存原件")}
+              </button>
+            )}
+            onClose={() => setPreview(undefined)}
+            onError={localOriginal ? () => setLocalOriginalFailed(true) : undefined}
+          />
+        ) : (
+          <FloatingImageFallback
+            message={t("正在读取图片…")}
+            tone="status"
+            onClose={() => setPreview(undefined)}
+          />
+        )}
+      </FloatingImageDialog>
+    )}
+    {selected && !selectedIsImage && <RetainedDialog label={selected.name} open={true} onClose={()=>setPreview(undefined)}>
       <div className="attachment-preview-bar">
         <span className="attachment-preview-meta">
           {formatAttachmentSize(selected.bytes)}
@@ -369,12 +417,7 @@ export function MessageAttachments({conversationId,items,pending,localPreviews,b
         </div>
       </div>
       {exportNote && <p className="attachment-preview-note" role="status">{exportNote}</p>}
-      {selectedIsImage ? (
-        original.error && !originalSrc ? <p role="alert">{t("图片原件不可用。")}</p>
-        : originalSrc ? <ImageViewport key={selected.id} name={selected.name} src={originalSrc}
-            onError={localOriginal ? ()=>setLocalOriginalFailed(true) : undefined}/>
-        : <p role="status">{t("正在读取图片…")}</p>
-      ) : selectedIsText ? (
+      {selectedIsText ? (
         textPreview.error ? <p role="alert">{textPreview.error.message}</p>
         : textPreview.isPending ? <p role="status">{t("正在读取文件…")}</p>
         : <div className={"attachment-text-preview" + (isMarkdown && !rawMode ? " md" : "")}>

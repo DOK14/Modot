@@ -24,7 +24,8 @@ import type { ActionReview } from "./ActionFileReview";
 import { ConversationImageCard } from "./ConversationImageCard";
 import { MessageArtifacts, type OpenArtifact } from "./MessageArtifact";
 import {StepDisclosure} from "./StepDisclosure";
-import {MessageAttachments} from "./ComposerInputs";
+import {LocalFileChips, MessageAttachments} from "./ComposerInputs";
+import {ModotThinkingEye} from "./ModotThinkingEye";
 import {QueuedFollowups} from "./QueuedFollowups";
 import {InputBudgetDetails} from "./InputBudgetDetails";
 import {ConversationSubtasks} from "./ConversationSideTabs";
@@ -130,8 +131,8 @@ function LiveElapsed({startedAt, prefix}: {startedAt?: number; prefix?: string})
 }
 
 // 协调同一工具记录的展开和输出定位，把原证据跳转留给上层。
-function CallDetails({open, onToggle, title, status, liveTimer, running, evidence, onEvidence, control, logTail, children}: {
-  open: boolean; onToggle: (open: boolean) => void; title: string; status: ToolStatus; liveTimer?: ReactNode; running: boolean;
+function CallDetails({open, onToggle, leading, title, status, liveTimer, running, evidence, onEvidence, control, logTail, children}: {
+  open: boolean; onToggle: (open: boolean) => void; leading?: ReactNode; title: string; status: ToolStatus; liveTimer?: ReactNode; running: boolean;
   evidence?: string; onEvidence: () => void; control?:ReactNode;
   logTail: boolean;
   children: (tail: HTMLSpanElement | null, showThought:boolean) => ReactNode;
@@ -139,6 +140,7 @@ function CallDetails({open, onToggle, title, status, liveTimer, running, evidenc
   const [tail, setTail] = useState<HTMLSpanElement | null>(null);
   return <StepDisclosure className="step-disclosure" open={open} onOpen={onToggle}
     summary={<summary aria-expanded={open}>
+      {leading}
       <span className="tool-call-title" title={title}><span className="conversation-step-label" data-running={running||undefined}>{title}</span></span>
       <span className="tool-call-actions">
         <span ref={logTail ? setTail : undefined}/>
@@ -329,9 +331,12 @@ export type PendingUserMessage = {
   submittedAt: number;
   runId?: string;
   attachments?: readonly MessageAttachment[];
+  localFiles?: readonly { id: string; file: File }[];
 };
 
-export function PendingMessageBubble({message,conversationId}: {message:PendingUserMessage; conversationId?:string}) {
+export function PendingMessageBubble({message,conversationId,localPreviews}: {
+  message:PendingUserMessage; conversationId?:string; localPreviews?:Readonly<Record<string,string>>;
+}) {
   const {t} = useUiLanguage();
   const {reducedMotion,preferences} = useApplicationSettings();
   const skipMotion=reducedMotion||preferences.interfaceMode==="minimal";
@@ -345,7 +350,9 @@ export function PendingMessageBubble({message,conversationId}: {message:PendingU
       <span className="sr-only">{t("正在发送消息")}</span>
       <div className="body md" ref={body}>
         {conversationId && !!message.attachments?.length &&
-          <MessageAttachments conversationId={conversationId} items={message.attachments}/>}
+          <MessageAttachments conversationId={conversationId} items={message.attachments} localPreviews={localPreviews}/>}
+        {!!message.localFiles?.length &&
+          <LocalFileChips files={message.localFiles}/>}
         <Message text={message.text}/>
       </div>
     </div>
@@ -357,12 +364,14 @@ function UserMessageBody({
   text,
   conversationId,
   attachments,
+  localPreviews,
   handoffSubmittedAt,
   reducedMotion,
 }: {
   text: string;
   conversationId?: string;
   attachments?: readonly MessageAttachment[];
+  localPreviews?: Readonly<Record<string, string>>;
   handoffSubmittedAt?: number;
   reducedMotion: boolean;
 }) {
@@ -374,7 +383,7 @@ function UserMessageBody({
   return (
     <div className="body md" ref={body}>
       {conversationId && !!attachments?.length && (
-        <MessageAttachments conversationId={conversationId} items={attachments} />
+        <MessageAttachments conversationId={conversationId} items={attachments} localPreviews={localPreviews} />
       )}
       <Message text={text} />
     </div>
@@ -392,6 +401,7 @@ type TimelineProps = {
   forkBusy?: boolean;
   active?: boolean;
   runId?: string;
+  activeRunId?: string;
   runStatus?: string;
   awaitingApproval?: boolean;
   awaitingQuestion?: boolean;
@@ -402,6 +412,7 @@ type TimelineProps = {
   onSources?:(run:string)=>void;
   onArtifact?:OpenArtifact;
   pendingMessage?: PendingUserMessage;
+  localPreviews?: Readonly<Record<string, string>>;
   showFollowups?: boolean;
   onMessageSettled?: (owner: string, messageId: string) => void;
   subtasks?: readonly SubtaskOverviewItem[];
@@ -426,7 +437,7 @@ export function ConversationTimeline(props: TimelineProps) {
     onArtifact={useAction(props.onArtifact)} onSubtask={useAction(props.onSubtask)} />;
 }
 
-const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importRecovery, onEvidence, onDiscuss, onSendReply, onForkAt, forkBusy, active,runId,runStatus,awaitingApproval,awaitingQuestion,submitting,conversationId,onReview,onSummary,onSources,onArtifact,pendingMessage,onMessageSettled,showFollowups,subtasks,onSubtask }: TimelineProps) {
+const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importRecovery, onEvidence, onDiscuss, onSendReply, onForkAt, forkBusy, active,runId,activeRunId,runStatus,awaitingApproval,awaitingQuestion,submitting,conversationId,onReview,onSummary,onSources,onArtifact,pendingMessage,localPreviews,onMessageSettled,showFollowups,subtasks,onSubtask }: TimelineProps) {
   const { t } = useUiLanguage();
   const scope=usePanelQuery<ConversationScope>({queryKey:["scope",conversationId],enabled:!!conversationId,
     queryFn:()=>api(`/api/v2/conversations/threads/${queryString(conversationId!)}/scope`),
@@ -438,6 +449,8 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
   const [openBatches, setOpenBatches] = useState(() => new Set<string>());
   const shown=useRef(new Set<string>());
   const folded=useRef(new Map<string,string>());
+  const settledRendered=useRef(new Map<string,string>());
+  const wasOffTail=useRef(false);
   const items=useMemo(()=>projectConversation(events),[events]);
   const queryClient = useQueryClient();
   const newestVideo = useMemo(() => {
@@ -473,26 +486,60 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
   const candidate=(item:typeof items[number])=>item.event.act === "video_generation_result" ? undefined : item.kind==="activity"
     ? look.think!=="hide"&&detailOpen(item)?item.explanation:undefined
     : item.kind==="message"&&item.role!=="user"&&look.output==="type"?item.text:undefined;
+  const itemAlias = (item: ConversationItem) => {
+    const run = item.event.run_id;
+    const offset = item.event.sourceOffset;
+    if (!run || offset === undefined) return undefined;
+    return `${run}:${item.kind}:${item.role}:${offset}`;
+  };
+  const markSettled = (item: ConversationItem, value: string) => {
+    settledRendered.current.set(item.id, value);
+    const alias = itemAlias(item);
+    if (alias) settledRendered.current.set(alias, value);
+  };
+  // 刚从上方历史切片滑回实时尾部时，已完结的旧思考和旧正文直接定格展示，避免滚动回来整段重播打字机。
+  if (runId && wasOffTail.current) {
+    for (const item of items) {
+      if (item.event.run_id !== runId || !parentEvent(item.event)) continue;
+      if (item.kind === "message" && !item.streaming && item.text) {
+        markSettled(item, item.text);
+      }
+      if (item.explanation && !item.pendingExplanation) {
+        markSettled(item, item.explanation);
+        if (look.think !== "expand") folded.current.set(item.id, item.explanation);
+      }
+    }
+  }
+  wasOffTail.current = !runId && !!activeRunId;
+  const isAlreadyShown = (item: ConversationItem, value: string) => {
+    if (revealed.get(item.id) === value || folded.current.get(item.id) === value || settledRendered.current.get(item.id) === value) {
+      return true;
+    }
+    const alias = itemAlias(item);
+    return !!alias && settledRendered.current.get(alias) === value;
+  };
   // Preserve the playback order of recorded multi-role runs.
   const barrier=reducedMotion ? -1 : items.findIndex(item=>{
     const text=candidate(item);
-    return !isNative(item)&&isLive(item)&&!!text&&revealed.get(item.id)!==text&&folded.current.get(item.id)!==text;
+    return !isNative(item)&&isLive(item)&&!!text&&!isAlreadyShown(item,text);
   });
   const head=items[barrier];
   const headId=head?.id,headText=head&&candidate(head);
-  const rememberRevealed = useCallback((id: string, text: string) => {
+  const rememberRevealed = useCallback((id: string, text: string, alias?: string) => {
+    settledRendered.current.set(id, text);
+    if (alias) settledRendered.current.set(alias, text);
     setRevealed(old => old.get(id) === text ? old : new Map(old).set(id, text));
   }, []);
   const finish=useCallback(()=>{
-    if(headId&&headText!==undefined) rememberRevealed(headId, headText);
-  },[headId,headText,rememberRevealed]);
+    if(headId&&headText!==undefined) rememberRevealed(headId, headText, head ? itemAlias(head) : undefined);
+  },[head,headId,headText,rememberRevealed]);
   const visibleThrough = items.reduce((last, item, index) =>
     shown.current.has(item.id) && !isNative(item) ? Math.max(last, index) : last, barrier);
   const unfinishedThoughts = new Set<string>();
   if (!reducedMotion) {
     for (const item of items) {
       if (item.thoughtOnly && isNative(item) && isLive(item) && candidate(item) &&
-          item.explanation !== revealed.get(item.id) && item.explanation !== folded.current.get(item.id))
+          !isAlreadyShown(item, item.explanation!))
         unfinishedThoughts.add(item.id);
     }
   }
@@ -559,12 +606,15 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
   useLayoutEffect(()=>{
     const liveVisible=visible.filter(isLive);
     shown.current=new Set(liveVisible.filter(item=>!isNative(item)).map(item=>item.id));
-    const visibleIds = new Set(liveVisible.map(item => item.id));
-    for(const id of folded.current.keys())if(!visibleIds.has(id))folded.current.delete(id);
-    for(const item of liveVisible){
+    for(const item of visible){
       if(item.explanation&&(look.think==="hide"||!detailOpen(item)))folded.current.set(item.id,item.explanation);
+      // 已在视口中完整渲染且非流式状态的条目保留记录，防止翻页/滑回实时尾部时再次重播打字动效。
+      if(!isLive(item)){
+        if(item.kind==="message"&&!item.streaming&&item.text)markSettled(item,item.text);
+        if(item.explanation&&!item.pendingExplanation)markSettled(item,item.explanation);
+      }
     }
-  },[items,barrier,look.think,details,nativeRuns]);
+  },[items,barrier,look.think,details,nativeRuns,runId]);
   let latestThought:string|undefined;
   if(active&&runId){
     for(let i=items.length-1;i>=0;i--){
@@ -589,10 +639,10 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
     const legacyRevealing = item.id === headId;
     const text = candidate(item);
     const nativeRevealing = !reducedMotion && isNative(item) && isLive(item) &&
-      !!text && revealed.get(item.id) !== text && folded.current.get(item.id) !== text;
+      !!text && !isAlreadyShown(item, text);
     const revealing = detailsVisible && (legacyRevealing || nativeRevealing);
     const settle = revealing && (!item.pendingExplanation && !item.streaming || legacyRevealing && barrier < items.length - 1);
-    const onRevealed = legacyRevealing ? finish : nativeRevealing && text ? () => rememberRevealed(item.id, text) : undefined;
+    const onRevealed = legacyRevealing ? finish : nativeRevealing && text ? () => rememberRevealed(item.id, text, itemAlias(item)) : undefined;
     const command = e.tool==="run_project_shell" && e.backgroundPending===true && e.state==="running" &&
       typeof e.operationId==="string" ? e.operationId : undefined;
     const running = !!command || inActiveRun && item.kind==="activity" && (item.thoughtOnly ? item.id===latestThought :
@@ -626,7 +676,7 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
         </small>}
         {item.explanation && look.think!=="hide" && <StepDisclosure className="event-explanation" open={open} onOpen={next=>{
           setDisclosure(item.id,next);
-          if (!next) setRevealed(old=>new Map(old).set(item.id,item.explanation!));
+          if (item.explanation) rememberRevealed(item.id, item.explanation, itemAlias(item));
         }} summary={<summary aria-expanded={open}>{t("此前梳理")}</summary>}>
           {present=><div>{detailsVisible && present && <ThoughtBlock text={item.explanation!} revealing={revealing}
             streaming={false} settle={settle} onRevealed={onRevealed}/>}</div>}
@@ -663,6 +713,7 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
       data-live-step={isLive(item)||undefined}
       data-role-summary={item.roleSummary||undefined} aria-label={streaming ? t("正在生成") : undefined} className={`conversation-item ${item.kind}`}>
       {item.kind === "activity" ? <CallDetails open={open} running={running} logTail={!item.thoughtOnly && !!action}
+        leading={running && item.thoughtOnly ? <ModotThinkingEye /> : undefined}
         title={e.act==="tool_prepare" ? t("正在准备工具 · {tool}", {tool: t(toolTitle(String(e.tool || "")) as Parameters<UiTranslator>[0])}) :
           (e.act==="background_wait" || isProviderNotice) && isUiMessage(item.text) ? t(item.text) :
           item.thoughtOnly && item.text==="梳理当前步骤" ? t("思考详情") :
@@ -688,7 +739,7 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
         onEvidence={()=>onEvidence(action,e.run_id??undefined)} onToggle={next=>{
         if(next===open)return;
         setDisclosure(item.id,next);
-        if(item.explanation)setRevealed(old=>new Map(old).set(item.id,item.explanation!));
+        if(item.explanation)rememberRevealed(item.id,item.explanation,itemAlias(item));
       }}>
         {(tail,showThought)=><>
         {detailsVisible && showThought && item.explanation && look.think!=='hide' && <ThoughtBlock text={item.explanation}
@@ -720,6 +771,7 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
             text={item.text}
             conversationId={conversationId}
             attachments={e.attachments}
+            localPreviews={localPreviews}
             reducedMotion={reducedMotion||preferences.interfaceMode==="minimal"}
             handoffSubmittedAt={
               recentSubmission.current &&
@@ -890,9 +942,9 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
     if (!segment.role) return renderGroup(segment.groups[0]);
     const run = first.event.run_id;
     const success = !!run && ["success","completed"].includes(outcomes.get(run) ?? "");
-    const process = success && !waitingRuns.has(run!) && !(active&&run===runId) && first.role==="executor" && parentEvent(first.event)
+    const process = success && !waitingRuns.has(run!) && !(active&&run===runId) && run!==activeRunId && first.role==="executor" && parentEvent(first.event)
       ? completedProcess(segment.groups,item=>!item.streaming &&
-        (look.output!=="type" || reducedMotion || !isLive(item) || revealed.get(item.id)===item.text))
+        (look.output!=="type" || reducedMotion || !isLive(item) || isAlreadyShown(item, item.text)))
       : undefined;
     const renderProcess = (steps: StepGroup[], id: string, duration: string | undefined, completed: boolean) => {
       const readingStep=steps.some(group=>openBatches.has(group.id)||group.items.some(item=>disclosureOpen(item.id,false)));
@@ -954,7 +1006,7 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
         renderGroup(segment.groups[reply]),
         ...segment.groups.slice(end).map(group=>renderGroup(group)),
       ];
-    } else if (run && segment.role==="executor" && parentEvent(first.event) && !(active && (!runId || run===runId)) && !waitingRuns.has(run)) {
+    } else if (run && segment.role==="executor" && parentEvent(first.event) && !(active && (!runId || run===runId)) && run!==activeRunId && !waitingRuns.has(run)) {
       // The final say/end can be outside the reading window. Fold known
       // execution steps in place without treating the slice as a successful run.
       rows = renderProcessRows(segment.groups);
@@ -992,7 +1044,7 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
     {segments.map(renderSegment)}
     {showFollowups && conversationId && <QueuedFollowups key={conversationId} owner={conversationId} items={visible}/>}
     {pendingMessage && !published && !settled &&
-      <PendingMessageBubble key={pendingMessage.id} message={pendingMessage} conversationId={conversationId}/>}
+      <PendingMessageBubble key={pendingMessage.id} message={pendingMessage} conversationId={conversationId} localPreviews={localPreviews}/>}
     {waitingState && <AgentWaitingPresence {...waitingState}/>}
   </div></MessageArtifacts></AnswerCitations>;
 });

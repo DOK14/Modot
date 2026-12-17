@@ -1,8 +1,7 @@
-import {useEffect, useLayoutEffect, useRef, useState} from "react";
+import {useEffect, useRef, useState} from "react";
 import {useApplicationSettings} from "./ApplicationSettings";
 import {CodeBlock} from "./CodeBlock";
-import {ImageViewport} from "./ImageViewport";
-import {captureDialogReturn} from "./useDialogFocus";
+import {FloatingImageDialog, ImageViewport} from "./ImageViewport";
 import {useUiLanguage} from "./UiLanguage";
 
 const maxSourceLength = 8000;
@@ -64,7 +63,6 @@ export function MermaidDiagram({source}:{source:string}) {
   const {theme} = useApplicationSettings();
   const diagramTheme = theme === "light" ? "neutral" : "dark";
   const anchor = useRef<HTMLDivElement>(null);
-  const dialog = useRef<HTMLDialogElement>(null);
   const [zoom, setZoom] = useState(false);
   const [near, setNear] = useState(false);
   const [result, setResult] = useState<{source:string; image?:Awaited<ReturnType<typeof renderFlowchart>>}>();
@@ -90,16 +88,6 @@ export function MermaidDiagram({source}:{source:string}) {
   const current = result?.source === source ? result : undefined;
   const image = allowed ? current?.image : undefined;
   const expanded = !!image && zoom;
-  useLayoutEffect(() => {
-    const element = dialog.current;
-    if (!expanded || !element) return;
-    const restore = captureDialogReturn();
-    element.showModal();
-    return () => {
-      if (element.open) element.close();
-      restore();
-    };
-  }, [expanded]);
   if (!allowed || current && !image) return <div className="message-flowchart" data-state="source">
     <p role="status">{t("流程图无法显示，已保留源码。")}</p>
     <CodeBlock text={source} language="mermaid"/>
@@ -110,11 +98,13 @@ export function MermaidDiagram({source}:{source:string}) {
       <img src={image.url} alt={t("流程图")} width={image.width} height={image.height}
         onError={() => {setZoom(false); setResult({source});}}/>
     </button> : <p role="status">{t("正在渲染流程图…")}</p>}
-    {image && expanded && <dialog className="conversation-image-dialog image-reader-dialog message-flowchart-dialog"
-      ref={dialog} aria-label={t("流程图")} onCancel={event => event.stopPropagation()} onClose={() => setZoom(false)}>
-      <header><strong>{t("流程图")}</strong><button type="button" onClick={() => dialog.current?.close()}>{t("关闭")}</button></header>
-      <ImageViewport src={image.url} name={t("流程图")}/>
-    </dialog>}
+    {image && expanded && <FloatingImageDialog
+      className="conversation-image-dialog image-reader-dialog message-flowchart-dialog"
+      label={t("流程图")}
+      onClose={() => setZoom(false)}
+    >
+      <ImageViewport src={image.url} name={t("流程图")} variant="floating" allowPopout={false} onClose={() => setZoom(false)}/>
+    </FloatingImageDialog>}
     <details>
       <summary>{t("查看 Mermaid 源码")}</summary>
       <CodeBlock text={source} language="mermaid"/>

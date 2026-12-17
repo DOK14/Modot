@@ -1,5 +1,6 @@
 /* 工作间沿用应用外壳的顶部菜单和左侧图标栏，右栏承载主会话，底部留给运行与调试。 */
-.application-shell[data-workroom-open=true]>.application-titlebar {position:relative;z-index:var(--z-sticky);gap:12px;padding-inline-start:15px;background:var(--bg-surface);border-bottom:1px solid var(--border-hairline)}
+.application-shell[data-workroom-open=true]>.application-titlebar {position:relative;z-index:var(--z-dropdown);gap:12px;padding-inline-start:15px;background:var(--bg-surface);border-bottom:1px solid var(--border-hairline)}
+.application-shell[data-workroom-open=true]>.application-titlebar:has(.application-menu-items) {z-index:var(--z-overlay)}
 .application-titlebar .workroom-brand {display:flex;align-items:center;gap:8px;padding:3px;font-size:var(--text-lg);font-weight:600;color:var(--fg-default)}
 .workroom-brand b {display:grid;place-items:center;width:24px;height:24px;border-radius:var(--radius-sm);background:var(--accent-solid);color:var(--fg-on-accent);font:700 15px/1 var(--font-sans)}
 .workroom-window-title {min-width:0;overflow:hidden;text-overflow:ellipsis;padding-inline-start:13px;border-inline-start:1px solid var(--border-hairline);color:var(--fg-muted);white-space:nowrap}
@@ -58,7 +59,7 @@
 .workroom-save svg,.workroom-tree-title button svg,.workroom-file-options svg {width:15px;height:15px}
 .workroom-file-options {position:relative}
 .workroom-file-options summary {list-style:none;display:flex;padding:4px}
-.workroom-file-options>div {position:absolute;right:0;top:100%;display:grid;width:max-content;max-width:220px;padding:6px;border:1px solid var(--app-line);border-radius:var(--radius-md);background:var(--app-panel)}
+.workroom-file-options>div {position:absolute;right:0;top:100%;z-index:var(--z-dropdown);display:grid;width:max-content;max-width:220px;padding:6px;border:1px solid var(--app-line);border-radius:var(--radius-md);background:var(--app-panel)}
 .workroom-edit-tools .workroom-edit-actions {padding:0;background:none;border:0}
 .workroom-workspace .workroom-text-editor :is(.cm-editor,.cm-gutters,.cm-scroller) {background-color:var(--room-paper);border-color:var(--app-line)}
 .workroom-workspace .workroom-text-editor .cm-scroller {
@@ -134,12 +135,14 @@
 .workroom-input-host .composer-toolbar #go {margin-left:auto;width:30px;height:30px;border-radius:var(--radius-full);background:var(--accent-solid);color:var(--fg-on-accent)}
 .workroom-input-host .composer-toolbar #go:hover:not(:disabled) {background:var(--accent-hover)}
 .workroom-input-host .composer-toolbar #stop {color:var(--app-muted)}
-.workroom-input-host .composer-feedback {order:-1;display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px;font-size:var(--text-2xs);color:var(--app-muted)}
-.workroom-input-host .composer-feedback-main {display:flex;gap:4px;flex-wrap:wrap}
+.workroom-input-host .composer-feedback {order:-1;display:flex;align-items:center;flex-wrap:nowrap;justify-content:space-between;gap:6px;min-width:0;min-height:20px;font-size:var(--text-2xs);color:var(--app-muted)}
+.workroom-input-host .composer-feedback-main {display:flex;align-items:center;flex:1 1 auto;gap:6px;min-width:0;flex-wrap:nowrap}
+.workroom-input-host .composer-feedback-main:has(.composer-send-feedback[role=alert]) {flex-wrap:wrap}
+.workroom-input-host .composer-send-feedback:not([role=alert]) {flex:0 10 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .workroom-input-host .composer-send-feedback[data-notice] {min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .workroom-input-host .composer-feedback:not(:has(.composer-run-status[data-state],.composer-latest)):has(#composer-feedback:empty) {display:none}
 .workroom-input-host .cmain:has(textarea:placeholder-shown) #composer-feedback:not([data-notice]) {display:none}
-.workroom-input-host :is(.composer-model-popover,.composer-permissions-menu,.context-popover) {position:absolute;z-index:var(--z-sticky);inset:auto 0 43px auto;box-sizing:border-box;display:grid;gap:var(--space-1);width:100%;max-height:min(50vh,390px);overflow:auto;padding:var(--space-2);border:1px solid var(--border-hairline);border-radius:var(--radius-xl);background:var(--bg-surface-raised);box-shadow:var(--shadow-lg)}
+.workroom-input-host :is(.composer-model-popover,.composer-permissions-menu,.context-popover) {position:absolute;z-index:var(--z-dropdown);inset:auto 0 43px auto;box-sizing:border-box;display:grid;gap:var(--space-1);width:100%;max-height:min(50vh,390px);overflow:auto;padding:var(--space-2);border:1px solid var(--border-hairline);border-radius:var(--radius-xl);background:var(--bg-surface-raised);box-shadow:var(--shadow-lg)}
 .workroom-input-host .cring circle {fill:none;stroke:var(--app-line);stroke-width:2}
 .workroom-input-host .cring .cring-fg {stroke:var(--room-active);transform:rotate(-90deg);transform-origin:center}
 .workroom-input-host .context-popover {font-size:var(--text-xs)}

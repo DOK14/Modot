@@ -391,6 +391,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   const {
     attachments, attachmentBusy, scopeBusy, selectedAttachmentIds,
     pendingUploads, localPreviews, importFiles, cancelPendingUpload,
+    readAttachmentSelection, restoreAttachmentSelection,
     addAttachmentSelection, discardAttachmentSelection, upsertAttachmentCache, removeComposerAttachment,
   } = useConversationAttachments(selected, projectBusy || executionBusy, isSubmitting, fail, {
     visible: conversationVisible,
@@ -433,7 +434,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     return true;
   }
 
-  async function uploadNewChatFiles(owner: string, conversationId: string): Promise<string[]> {
+  async function uploadNewChatFiles(owner: string, conversationId: string, selectUploaded = true): Promise<string[]> {
     const old = newChatFilesRef.current;
     if (owner !== conversationId && old[owner]?.length) {
       const next = { ...old, [conversationId]: [...(old[conversationId] ?? []), ...old[owner]] };
@@ -448,13 +449,18 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
           if (!item) throw Error(t("附件导入失败"));
           uploadedIds.push(item.id);
           upsertAttachmentCache(conversationId, item);
-          addAttachmentSelection(conversationId, item.id, true);
+          if (selectUploaded) addAttachmentSelection(conversationId, item.id, true);
           removeNewChatFile(entry.id, conversationId);
           dismiss("md-paste-" + entry.id);
         } catch (error) {
           throw Error(entry.file.name + "：" + (error instanceof Error ? error.message : String(error)));
         }
       }
+    } catch (error) {
+      if (!selectUploaded && uploadedIds.length) {
+        for (const uploadedId of uploadedIds) addAttachmentSelection(conversationId, uploadedId, true);
+      }
+      throw error;
     } finally {
       if (uploadedIds.length) void queryClient.invalidateQueries({ queryKey: ["scope", conversationId] });
     }
@@ -547,7 +553,11 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   }, [answerRunId, executionRun?.runId, refetchExecution]);
   const runIdForOverview = thread?.runtime?.run_id || "";
   const currentNativeRuns = useMemo(() => recordedNativeRuns(history.data?.events ?? [], executionRun), [history.data?.events, executionRun]);
-  const pastNativeRuns = useMemo(() => recordedNativeRuns(historyBefore ? visibleHistory?.events ?? [] : []), [historyBefore, visibleHistory?.events]);
+  const pastNativeRuns = useMemo(() => {
+    const runs = recordedNativeRuns(historyBefore ? visibleHistory?.events ?? [] : [], executionRun);
+    if (runIdForOverview && currentNativeRuns.has(runIdForOverview)) runs.add(runIdForOverview);
+    return runs;
+  }, [historyBefore, visibleHistory?.events, executionRun, runIdForOverview, currentNativeRuns]);
   const nativeRun = currentNativeRuns.has(runIdForOverview);
   const nativeEnd = nativeRun ? history.data?.events.filter(event =>
     event.act === "end" && event.run_id === runIdForOverview && parentEvent(event) && (!event.role || event.role === "executor")).at(-1) : undefined;
@@ -620,7 +630,12 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       selected, selectionRef, currentScope, destination, composer: composerDrafts, defaultExecution: newExecution, sendComposerMessage,
       getBlockedReason: getNewChatBlockedReason, destinationError: setupDestinationError, firstSendBlocked,
       setError, fail, refreshConversations: conversations.refetch, showConversation,
-      focusNewConversation: focusReader, uploadNewChatFiles, discardAttachmentSelection,
+      focusNewConversation: focusReader, uploadNewChatFiles,
+      readNewChatFiles: owner => newChatFilesRef.current[owner] ?? [],
+      restoreUploadedAttachments: (owner, ids) => {
+        for (const uploadedId of ids) addAttachmentSelection(owner, uploadedId, true);
+      },
+      discardAttachmentSelection,
     });
   // 统一核对会话是否可发送、运行收尾和资料范围。
   function sendReason(text:string){
@@ -642,29 +657,44 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     if(!selected||sendReason(replyText))return;
     const id = selected, text = replyText;
     const githubPage = conversationDock?.expanded ? conversationDock.captureGitHubPage?.() : undefined;
+    const localFilesForSend = [...(newChatFilesRef.current[id] ?? [])];
+    const selectedEntriesForSend = readAttachmentSelection(id);
+    const initialAttachmentIds = selectedEntriesForSend.map(entry => entry.id);
+    const attachmentList = queryClient.getQueryData<typeof attachments.data>(["attachments", id]) ?? attachments.data;
+    const resolvedAttachments = initialAttachmentIds.flatMap(attachmentId =>
+      attachmentList?.attachments.find(item => item.id === attachmentId && item.permission === "read") ?? []);
     let outgoing: ReturnType<typeof presentMessage> | undefined;
     let clearedDraft = false;
+    let clearedSelections = false;
+    let newlyUploadedIds: string[] = [];
     setBusy(true,id);
     setError('',id);
     try {
-      let scopeRevision = currentScope.data?.revision;
-      let attachmentsForSend = selectedAttachmentIds;
-      if (newChatFilesRef.current[id]?.length) {
-        // 重试新会话留下的附件。任一项仍失败时，本次问题留在原草稿。
-        const uploaded = await uploadNewChatFiles(id, id);
-        scopeRevision = (await api<ConversationScope>(`${base}/threads/${encodeURIComponent(id)}/scope`)).revision;
-        attachmentsForSend = [...new Set([...attachmentsForSend, ...uploaded])];
-      }
-      const attachmentList = queryClient.getQueryData<typeof attachments.data>(["attachments", id]);
-      outgoing = presentMessage(id, text, attachmentsForSend.flatMap(attachmentId =>
-        attachmentList?.attachments.find(item => item.id === attachmentId && item.permission === "read") ?? []));
-      // 确认发送瞬间清空输入框，让内容顺滑「离开输入框」；若发送失败会在 catch 里无损恢复原文。
+      outgoing = presentMessage(
+        id,
+        text,
+        resolvedAttachments.length ? resolvedAttachments : undefined,
+        localFilesForSend.length ? localFilesForSend : undefined,
+      );
+      // 确认发送瞬间把正文与已选附件同步移出输入栏，和暂态气泡一起飞出；若后续失败在 catch 里无损恢复。
       if (replyText === draft && text) {
         clearedDraft = true;
         setDrafts((old) => (old[id] === text ? { ...old, [id]: "" } : old));
       }
+      if (initialAttachmentIds.length) {
+        clearedSelections = true;
+        discardAttachmentSelection(id, initialAttachmentIds);
+      }
       // 运行中插话沿用原来的阅读位置。已在底部时，滚动组件会继续跟随新消息。
       if (!thread?.runtime?.active || nativeEnd) historyNavigation.toLatest();
+      let scopeRevision = currentScope.data?.revision;
+      let attachmentsForSend = initialAttachmentIds;
+      if (localFilesForSend.length) {
+        // 重试新会话留下的附件。任一项仍失败时，本次问题和附件都恢复到原草稿。
+        newlyUploadedIds = await uploadNewChatFiles(id, id, false);
+        scopeRevision = (await api<ConversationScope>(`${base}/threads/${encodeURIComponent(id)}/scope`)).revision;
+        attachmentsForSend = [...new Set([...attachmentsForSend, ...newlyUploadedIds])];
+      }
       const runId = await sendExistingReply({
         owner: id, text, operationId: outgoing.id, scopeRevision,
         attachmentIds: attachmentsForSend, githubPage, answerRunId, active: thread?.runtime?.active,
@@ -682,6 +712,10 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     } catch (e) {
       if (outgoing) settleMessage(id,outgoing.id);
       if (clearedDraft && outgoing) restoreFailedSendDraft(id, outgoing.id, text);
+      if (clearedSelections && selectedEntriesForSend.length) restoreAttachmentSelection(id, selectedEntriesForSend);
+      if (newlyUploadedIds.length) {
+        for (const uploadedId of newlyUploadedIds) addAttachmentSelection(id, uploadedId, true);
+      }
       fail(e,id);await conversations.refetch();
     } finally {
       setBusy(false,id);
@@ -1190,7 +1224,8 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       pending={pendingUploads} localPreviews={localPreviews}
       busy={busy||scopeBusy} onRemove={id=>{dismiss("md-paste-"+id);void removeComposerAttachment(id);}}
       onCancelPending={cancelPendingUpload}/>}
-    {selected && <LocalFileChips files={newChatFiles[selected] ?? []} busy={busy}
+    {selected && <LocalFileChips files={(newChatFiles[selected] ?? []).filter(entry =>
+      !pendingMessage?.localFiles?.some(pendingEntry => pendingEntry.id === entry.id))} busy={busy}
       onRemove={id => removeNewChatFile(id, selected)}/>}
     <form className="cmain" onSubmit={e=>{e.preventDefault();if(!composing.current)send();}} onDragOver={e=>{if(e.dataTransfer.types.includes('Files'))e.preventDefault();}} onDrop={e=>{if(e.dataTransfer.files.length){e.preventDefault();void importFiles(Array.from(e.dataTransfer.files));}}}>
 
@@ -1304,7 +1339,8 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     feed:!selected ? <><input ref={newChatFilePick} type="file" multiple hidden onChange={e=>{const files=Array.from(e.target.files||[]);e.target.value='';addNewChatFiles(files);}}/><NewConversationHome key={inputOwner} draft={setup} text={draft} projects={projects.data?.projects ?? []} heading={readerHeading}
             blockedReason={setupDestinationError || newChatBlockedReason} busy={busy && creatingChat.current} error={error} pendingMessage={pendingMessage}
             onNewProject={openProjectCreation} sendBlocked={firstSendBlocked}
-            attachments={<LocalFileChips files={newChatFiles[inputOwner] ?? []} busy={busy && creatingChat.current} onRemove={id => removeNewChatFile(id)}/>}
+            attachments={<LocalFileChips files={(newChatFiles[inputOwner] ?? []).filter(entry =>
+              !pendingMessage?.localFiles?.some(pendingEntry => pendingEntry.id === entry.id))} busy={busy && creatingChat.current} onRemove={id => removeNewChatFile(id)}/>}
             onFiles={files => addNewChatFiles(files)}
             onPasteText={(pasted, range, html) => tryConvertMarkdownPaste(pasted, range, "", draft, html)}
             addMenu={<ComposerAddMenu owner="" allowFiles={true} active={!settingsVisible && chatActive} disabled={busy || !!setup.attempt} attachmentsBusy={false} existingAttachments={[]} onPickFiles={accept => {
@@ -1325,11 +1361,13 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
             <ConversationTimeline key={selected} events={visibleHistory?.events || []} nativeRuns={historyBefore ? pastNativeRuns : currentNativeRuns}
               importRecovery={importRecovery}
               active={!historyBefore&&!!thread?.runtime?.active&&!nativeEnd} runId={historyBefore?undefined:thread?.runtime?.run_id}
+              activeRunId={thread?.runtime?.active&&!nativeEnd?thread.runtime.run_id:undefined}
               runStatus={historyBefore?undefined:thread?.runtime?.state}
               awaitingApproval={!!pendingApproval}
               awaitingQuestion={!!question}
               submitting={busy}
               pendingMessage={conversationVisible && !historyBefore ? pendingMessage : undefined}
+              localPreviews={localPreviews}
               showFollowups={conversationVisible && !historyBefore}
               onMessageSettled={settleMessage}
               onSummary={historyBefore?undefined:onHandoffPresentation}

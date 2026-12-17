@@ -1453,6 +1453,7 @@ export const english = {
   "无法显示这张图片。请关闭后重新打开。": "Could not display this image. Close and reopen to retry.",
   "滚轮缩放，放大后可拖动，双击或点「浮窗查看」查看大图。": "Scroll to zoom, drag to pan, double-click or click Lightbox for a larger view.",
   "滚轮缩放，放大后可拖动，双击切换适应窗口 / 100%。": "Scroll to zoom, drag to pan, double-click to toggle Fit / 100%.",
+  "滚轮缩放，放大后可拖动，双击切换 100%，点空白处或按 Esc 关闭": "Scroll to zoom, drag to pan, double-click for 100%, click outside or press Esc to close.",
   "浮窗查看原图": "Image lightbox",
   "原图预览": "Image preview",
   "已移动或失效目录 ({count})": "Moved or missing folders ({count})",
