@@ -31,12 +31,31 @@ import time
 import uuid
 import zlib
 
+try:
+    from . import desktop_ocr as _OCR
+except ImportError:
+    import desktop_ocr as _OCR
+try:
+    from . import desktop_coop as _COOP
+except ImportError:
+    import desktop_coop as _COOP
+try:
+    from . import desktop_cursor as _CURSOR
+except ImportError:
+    import desktop_cursor as _CURSOR
+
+_VISUAL_ONLY_NOTICE = (
+    "画面与 OCR 仅反映当前窗口的可见表面文字；标有 [贴边可能截断] 的行紧贴窗口边缘可能缺失前后字，请明确标注不完整而不要自行补全；"
+    "表情包、图片、直播卡片、短视频和文件压缩包若未实际点开查看，只能说明它们出现在画面中，不能当作已读取内容。"
+)
+
 
 IS_WINDOWS = sys.platform == "win32"
 
 # ─────────────────────────── Windows 常量与结构体 ───────────────────────────
 
 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+GW_HWNDPREV = 3
 GW_OWNER = 4
 GWL_STYLE = -16
 ES_READONLY = 0x0800
@@ -69,6 +88,7 @@ WDA_EXCLUDEFROMCAPTURE = 0x00000011
 LWA_COLORKEY = 0x00000001
 LWA_ALPHA = 0x00000002
 PW_RENDERFULLCONTENT = 2
+DWMWA_EXTENDED_FRAME_BOUNDS = 9
 DWMWA_CLOAKED = 14
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 TOKEN_QUERY = 0x0008
@@ -238,6 +258,8 @@ if IS_WINDOWS:
     _user32.PrintWindow.argtypes = [wt.HWND, wt.HDC, wt.UINT]
     _user32.PrintWindow.restype = wt.BOOL
     _user32.GetCursorPos.argtypes = [ctypes.POINTER(wt.POINT)]
+    _user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+    _user32.SetCursorPos.restype = wt.BOOL
     _user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
     _user32.GetAsyncKeyState.restype = ctypes.c_short
     _user32.SendInput.argtypes = [wt.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
@@ -254,7 +276,8 @@ if IS_WINDOWS:
     _gdi32.SelectObject.restype = wt.HGDIOBJ
     _gdi32.DeleteObject.argtypes = [wt.HGDIOBJ]
     _gdi32.DeleteDC.argtypes = [wt.HDC]
-    _gdi32.GetDIBits.argtypes = [wt.HDC, wt.HBITMAP, wt.UINT, wt.UINT, ctypes.c_void_p, ctypes.POINTER(BITMAPINFO), wt.UINT]
+    _gdi32.GetDIBits.argtypes = [wt.HDC, wt.HBITMAP, wt.UINT, wt.UINT, ctypes.c_void_p, ctypes.c_void_p, wt.UINT]
+    _gdi32.GetDIBits.restype = ctypes.c_int
     _kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
     _kernel32.OpenProcess.restype = wt.HANDLE
     _kernel32.CloseHandle.argtypes = [wt.HANDLE]
@@ -279,6 +302,9 @@ if IS_WINDOWS:
     _user32.GetAncestor.restype = wt.HWND
     _user32.SetWindowDisplayAffinity.argtypes = [wt.HWND, wt.DWORD]
     _user32.SetWindowDisplayAffinity.restype = wt.BOOL
+    if hasattr(_user32, "SetProcessDpiAwarenessContext"):
+        _user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        _user32.SetProcessDpiAwarenessContext.restype = wt.BOOL
 
 
 # ─────────────────────────── COM 虚表调用辅助 ───────────────────────────
@@ -523,6 +549,73 @@ def _wake_chromium_uia(hwnd: int, render_hwnd: int = 0) -> None:
                 pass
 
 
+def _window_visible_frame(hwnd: int) -> tuple[int, int, int, int]:
+    """返回窗口在 DWM 下的真实可见边框 (left, top, right, bottom)，既排除透明阴影又不漏真实标题条。"""
+    if IS_WINDOWS and _dwmapi is not None:
+        try:
+            rc = wt.RECT()
+            hr = _dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(rc), ctypes.sizeof(rc))
+            if hr == 0 and rc.right > rc.left and rc.bottom > rc.top:
+                return (int(rc.left), int(rc.top), int(rc.right), int(rc.bottom))
+        except Exception:
+            pass
+    wr = _window_rect(hwnd)
+    return (wr[0], wr[1], wr[0] + wr[2], wr[1] + wr[3])
+
+
+def _find_occluding_window_in_zorder(hwnd: int, abs_x: int, abs_y: int) -> int:
+    """沿 Z 序向上核查位于 hwnd 之上的真实可见顶层窗口，防止 Electron/自绘窗上沿边框绕过单点 WindowFromPoint。"""
+    if not IS_WINDOWS or not hwnd:
+        return 0
+    try:
+        cur_raw = _user32.GetWindow(int(hwnd), GW_HWNDPREV)
+    except Exception:
+        return 0
+    if not isinstance(cur_raw, int) or cur_raw <= 0:
+        return 0
+    cur = cur_raw
+    visited = 0
+    while cur and visited < 64:
+        visited += 1
+        if cur != int(hwnd):
+            try:
+                vis = _user32.IsWindowVisible(cur)
+                iconic = _user32.IsIconic(cur)
+                if isinstance(vis, int) and vis and not (isinstance(iconic, int) and iconic):
+                    ex = _user32.GetWindowLongW(cur, GWL_EXSTYLE)
+                    if not (isinstance(ex, int) and (ex & WS_EX_TRANSPARENT)):
+                        cls = _window_class(cur)
+                        if not (cls.startswith("ModotCoopHud_") or cls.startswith("ModotSimFocusOverlay_")):
+                            if not _window_is_cloaked(cur):
+                                fl, ft, fr, fb = _window_visible_frame(cur)
+                                if (fr - fl) > 4 and (fb - ft) > 4:
+                                    if (fl - 2) <= abs_x <= (fr + 2) and (ft - 2) <= abs_y <= (fb + 2):
+                                        return int(cur)
+            except Exception:
+                pass
+        try:
+            nxt_raw = _user32.GetWindow(cur, GW_HWNDPREV)
+        except Exception:
+            break
+        if not isinstance(nxt_raw, int) or nxt_raw <= 0 or nxt_raw == cur:
+            break
+        cur = nxt_raw
+    return 0
+
+
+def _choose_ocr_scale(orig_w: int, orig_h: int, *, is_region: bool = False) -> float:
+    """按裁剪/窗口尺寸选择本地 OCR 放大倍率：小字窄列（如 QQ/微信会话列表）自动 2.6-2.8x 叠加对比度锐化。"""
+    w = int(orig_w or 0)
+    h = int(orig_h or 0)
+    dim = max(w, h)
+    small_side = min(w, h) if (w > 0 and h > 0) else dim
+    if is_region and dim > 0 and (small_side < 420 or dim < 750):
+        return 2.8
+    if is_region or (dim > 0 and dim < 1200):
+        return 2.0
+    return 1.8
+
+
 def _point_belongs_to_hwnd(hwnd: int, px: int, py: int) -> bool:
     h_at = int(_user32.WindowFromPoint(wt.POINT(int(px), int(py))) or 0)
     if not h_at:
@@ -557,6 +650,102 @@ def _is_rect_visible_for_hwnd(
         (x + w - dx, y + h - dy),
     )
     return all(_point_belongs_to_hwnd(hwnd, px, py) for px, py in corners)
+
+
+if IS_WINDOWS:
+    class _WNDCLASSW(ctypes.Structure):
+        _fields_ = [
+            ("style", wt.UINT),
+            ("lpfnWndProc", ctypes.c_void_p),
+            ("cbClsExtra", ctypes.c_int),
+            ("cbWndExtra", ctypes.c_int),
+            ("hInstance", wt.HINSTANCE),
+            ("hIcon", wt.HICON),
+            ("hCursor", wt.HANDLE),
+            ("hbrBackground", wt.HBRUSH),
+            ("lpszMenuName", wt.LPCWSTR),
+            ("lpszClassName", wt.LPCWSTR),
+        ]
+
+    class _PAINTSTRUCT(ctypes.Structure):
+        _fields_ = [
+            ("hdc", wt.HDC),
+            ("fErase", wt.BOOL),
+            ("rcPaint", wt.RECT),
+            ("fRestore", wt.BOOL),
+            ("fIncUpdate", wt.BOOL),
+            ("rgbReserved", ctypes.c_byte * 32),
+        ]
+
+    class _MONITORINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wt.DWORD),
+            ("rcMonitor", wt.RECT),
+            ("rcWork", wt.RECT),
+            ("dwFlags", wt.DWORD),
+        ]
+
+
+_WIN32_OVERLAY_API_READY = False
+
+
+def _init_win32_overlay_api() -> None:
+    global _WIN32_OVERLAY_API_READY
+    if _WIN32_OVERLAY_API_READY or not IS_WINDOWS:
+        return
+    _WIN32_OVERLAY_API_READY = True
+    _user32.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+    _user32.DefWindowProcW.restype = ctypes.c_ssize_t
+    _user32.RegisterClassW.argtypes = [ctypes.c_void_p]
+    _user32.CreateWindowExW.argtypes = [
+        wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wt.HWND, wt.HMENU, wt.HINSTANCE, wt.LPVOID,
+    ]
+    _user32.CreateWindowExW.restype = wt.HWND
+    _user32.SetLayeredWindowAttributes.argtypes = [wt.HWND, wt.COLORREF, ctypes.c_ubyte, wt.DWORD]
+    _user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT]
+    _user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+    _user32.InvalidateRect.argtypes = [wt.HWND, ctypes.c_void_p, wt.BOOL]
+    _user32.UpdateWindow.argtypes = [wt.HWND]
+    _user32.UpdateWindow.restype = wt.BOOL
+    _user32.MonitorFromPoint.argtypes = [wt.POINT, wt.DWORD]
+    _user32.MonitorFromPoint.restype = wt.HMONITOR
+    _user32.GetMonitorInfoW.argtypes = [wt.HMONITOR, ctypes.POINTER(_MONITORINFO)]
+    _user32.GetMonitorInfoW.restype = wt.BOOL
+    if hasattr(_user32, "GetDpiForWindow"):
+        _user32.GetDpiForWindow.argtypes = [wt.HWND]
+        _user32.GetDpiForWindow.restype = wt.UINT
+    _user32.GetClientRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+    _user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+    _user32.PostThreadMessageW.argtypes = [wt.DWORD, wt.UINT, wt.WPARAM, wt.LPARAM]
+    _user32.BeginPaint.argtypes = [wt.HWND, ctypes.POINTER(_PAINTSTRUCT)]
+    _user32.BeginPaint.restype = wt.HDC
+    _user32.EndPaint.argtypes = [wt.HWND, ctypes.POINTER(_PAINTSTRUCT)]
+    _user32.FillRect.argtypes = [wt.HDC, ctypes.POINTER(wt.RECT), wt.HBRUSH]
+    _user32.DrawTextW.argtypes = [wt.HDC, wt.LPCWSTR, ctypes.c_int, ctypes.POINTER(wt.RECT), wt.UINT]
+    _user32.SetTimer.argtypes = [wt.HWND, ctypes.c_size_t, wt.UINT, ctypes.c_void_p]
+    _user32.KillTimer.argtypes = [wt.HWND, ctypes.c_size_t]
+    _user32.DestroyWindow.argtypes = [wt.HWND]
+    _gdi32.CreateSolidBrush.argtypes = [wt.COLORREF]
+    _gdi32.CreateSolidBrush.restype = wt.HBRUSH
+    _gdi32.CreatePen.argtypes = [ctypes.c_int, ctypes.c_int, wt.COLORREF]
+    _gdi32.CreatePen.restype = wt.HPEN
+    _gdi32.GetStockObject.argtypes = [ctypes.c_int]
+    _gdi32.GetStockObject.restype = wt.HGDIOBJ
+    _gdi32.Rectangle.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    _gdi32.RoundRect.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    _gdi32.Ellipse.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    _gdi32.Polygon.argtypes = [wt.HDC, ctypes.POINTER(wt.POINT), ctypes.c_int]
+    _gdi32.SetBkMode.argtypes = [wt.HDC, ctypes.c_int]
+    _gdi32.SetTextColor.argtypes = [wt.HDC, wt.COLORREF]
+    _gdi32.CreateFontW.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, wt.LPCWSTR,
+    ]
+    _gdi32.CreateFontW.restype = wt.HFONT
+    _kernel32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
+    _kernel32.GetModuleHandleW.restype = wt.HMODULE
 
 
 class _Win32FocusOverlay:
@@ -595,74 +784,8 @@ class _Win32FocusOverlay:
         return bool(self._hwnd)
 
     def _run_loop(self) -> None:
-        class _WNDCLASSW(ctypes.Structure):
-            _fields_ = [
-                ("style", wt.UINT),
-                ("lpfnWndProc", ctypes.c_void_p),
-                ("cbClsExtra", ctypes.c_int),
-                ("cbWndExtra", ctypes.c_int),
-                ("hInstance", wt.HINSTANCE),
-                ("hIcon", wt.HICON),
-                ("hCursor", wt.HANDLE),
-                ("hbrBackground", wt.HBRUSH),
-                ("lpszMenuName", wt.LPCWSTR),
-                ("lpszClassName", wt.LPCWSTR),
-            ]
-
-        class _PAINTSTRUCT(ctypes.Structure):
-            _fields_ = [
-                ("hdc", wt.HDC),
-                ("fErase", wt.BOOL),
-                ("rcPaint", wt.RECT),
-                ("fRestore", wt.BOOL),
-                ("fIncUpdate", wt.BOOL),
-                ("rgbReserved", ctypes.c_byte * 32),
-            ]
-
+        _init_win32_overlay_api()
         WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
-        _user32.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
-        _user32.DefWindowProcW.restype = ctypes.c_ssize_t
-        _user32.RegisterClassW.argtypes = [ctypes.c_void_p]
-        _user32.CreateWindowExW.argtypes = [
-            wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD,
-            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-            wt.HWND, wt.HMENU, wt.HINSTANCE, wt.LPVOID,
-        ]
-        _user32.CreateWindowExW.restype = wt.HWND
-        _user32.SetLayeredWindowAttributes.argtypes = [wt.HWND, wt.COLORREF, ctypes.c_ubyte, wt.DWORD]
-        _user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT]
-        _user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
-        _user32.InvalidateRect.argtypes = [wt.HWND, ctypes.c_void_p, wt.BOOL]
-        _user32.GetClientRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
-        _user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
-        _user32.PostThreadMessageW.argtypes = [wt.DWORD, wt.UINT, wt.WPARAM, wt.LPARAM]
-        _user32.BeginPaint.argtypes = [wt.HWND, ctypes.POINTER(_PAINTSTRUCT)]
-        _user32.BeginPaint.restype = wt.HDC
-        _user32.EndPaint.argtypes = [wt.HWND, ctypes.POINTER(_PAINTSTRUCT)]
-        _user32.FillRect.argtypes = [wt.HDC, ctypes.POINTER(wt.RECT), wt.HBRUSH]
-        _user32.DrawTextW.argtypes = [wt.HDC, wt.LPCWSTR, ctypes.c_int, ctypes.POINTER(wt.RECT), wt.UINT]
-        _user32.SetTimer.argtypes = [wt.HWND, ctypes.c_size_t, wt.UINT, ctypes.c_void_p]
-        _user32.KillTimer.argtypes = [wt.HWND, ctypes.c_size_t]
-        _user32.DestroyWindow.argtypes = [wt.HWND]
-        _gdi32.CreateSolidBrush.argtypes = [wt.COLORREF]
-        _gdi32.CreateSolidBrush.restype = wt.HBRUSH
-        _gdi32.CreatePen.argtypes = [ctypes.c_int, ctypes.c_int, wt.COLORREF]
-        _gdi32.CreatePen.restype = wt.HPEN
-        _gdi32.GetStockObject.argtypes = [ctypes.c_int]
-        _gdi32.GetStockObject.restype = wt.HGDIOBJ
-        _gdi32.Rectangle.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
-        _gdi32.RoundRect.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
-        _gdi32.Ellipse.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
-        _gdi32.Polygon.argtypes = [wt.HDC, ctypes.POINTER(wt.POINT), ctypes.c_int]
-        _gdi32.SetBkMode.argtypes = [wt.HDC, ctypes.c_int]
-        _gdi32.SetTextColor.argtypes = [wt.HDC, wt.COLORREF]
-        _gdi32.CreateFontW.argtypes = [
-            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-            wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, wt.LPCWSTR,
-        ]
-        _gdi32.CreateFontW.restype = wt.HFONT
-        _kernel32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
-        _kernel32.GetModuleHandleW.restype = wt.HMODULE
 
         def _sync_window(ohwnd: int) -> None:
             with self._lock:
@@ -736,14 +859,33 @@ class _Win32FocusOverlay:
                 if stage == "executed":
                     stage = "acted"
                 is_en = str(st.get("locale") or os.environ.get("MODOT_UI_LOCALE") or "").lower().startswith("en")
-                # Windows COLORREF 是 0x00BBGGRR：#FF7A1A -> 0x001A7AFF, #14A37F -> 0x007FA314
-                accent = 0x007FA314 if stage == "verified" else 0x001A7AFF
-                if is_en:
-                    stage_txt = {"preparing": "Preparing", "acted": "Executed", "verified": "Verified"}.get(stage, "Inspecting")
+                # Windows COLORREF 是 0x00BBGGRR：#FF7A1A -> 0x001A7AFF, #14A37F -> 0x007FA314, #FFB020 -> 0x0020B0FF
+                if stage in {"verified", "yielding"}:
+                    accent = 0x007FA314
+                elif stage == "notice":
+                    accent = 0x0020B0FF
                 else:
-                    stage_txt = {"preparing": "准备操作", "acted": "已执行", "verified": "已确认结果"}.get(stage, "正在查看")
+                    accent = 0x001A7AFF
+                if is_en:
+                    stage_txt = {
+                        "preparing": "Preparing",
+                        "notice": "Borrowing input",
+                        "yielding": "Yielded to you",
+                        "borrowing": "Flash-borrowing",
+                        "acted": "Executed",
+                        "verified": "Verified",
+                    }.get(stage, "Inspecting")
+                else:
+                    stage_txt = {
+                        "preparing": "准备操作",
+                        "notice": "即将借用键鼠",
+                        "yielding": "已让出键鼠",
+                        "borrowing": "闪借操作中",
+                        "acted": "已执行",
+                        "verified": "已确认结果",
+                    }.get(stage, "正在查看")
                 lbl = str(st.get("label") or "").strip()
-                badge = f"Modot · {stage_txt}" + (f" · {lbl[:24]}" if lbl else "")
+                badge = f"Modot · {stage_txt}" + (f" · {lbl[:36]}" if lbl else "")
 
                 pen = _gdi32.CreatePen(0, 3, accent)
                 null_brush = _gdi32.GetStockObject(5)  # NULL_BRUSH
@@ -791,7 +933,7 @@ class _Win32FocusOverlay:
                             _gdi32.DeleteObject(obj)
 
                 # 阶段状态胶囊标签（右上角或指针旁）
-                pill_w = min(cw - 20, max(120, len(badge) * 11 + 22))
+                pill_w = min(cw - 16, max(120, len(badge) * 12 + 28))
                 pill_h = 26
                 if rel_pt:
                     tx = max(8, min(cw - pill_w - 8, int(rel_pt[0]) + 22))
@@ -959,23 +1101,441 @@ class _Win32FocusOverlay:
         self._tid = 0
 
 
+def _compute_cursor_hud_rect(
+    cursor_xy: tuple[int, int] | None,
+    width: int,
+    height: int,
+    work_rect: tuple[int, int, int, int],
+    *,
+    scale: float = 1.0,
+) -> tuple[int, int, int, int]:
+    """计算贴在真实鼠标光标正下方的状态胶囊矩形（DPI 自适应；靠近底边或任务栏自动翻到光标正上方）。"""
+    wl, wt_, wr, wb = work_rect
+    ww = max(1, int(wr) - int(wl))
+    wh = max(1, int(wb) - int(wt_))
+    s = max(1.0, float(scale or 1.0))
+    margin = max(8, int(round(8 * s)))
+    w = max(1, min(int(width), max(1, ww - margin * 2)))
+    h = max(1, min(int(height), max(1, wh - margin * 2)))
+    if cursor_xy is None:
+        x = int(wl) + max(margin, (ww - w) // 2)
+        y = int(wt_) + max(margin, int(round(18 * s)))
+        return (x, y, w, h)
+    px, py = int(cursor_xy[0]), int(cursor_xy[1])
+    # 水平居中、紧贴真实光标箭头正下方（预留 ~32dp 避开标准箭头本体，既不压光标又在视线正中）
+    below_gap = int(round(32 * s))
+    above_gap = int(round(14 * s))
+    x = px - (w // 2)
+    y = py + below_gap
+    if y + h > int(wb) - margin:
+        y_above = py - h - above_gap
+        if y_above >= int(wt_) + margin:
+            y = y_above
+        else:
+            y = int(wb) - h - margin
+    x = max(int(wl) + margin, min(int(wr) - w - margin, x))
+    y = max(int(wt_) + margin, min(int(wb) - h - margin, y))
+    return (x, y, w, h)
+
+
+class _Win32CoopHud:
+    """附在真实鼠标光标正下方的原生透明穿透实时状态小胶囊（DPI 自适应、60 FPS 贴身跟随、0 抢焦点、0 挡点击、不进截图与 OCR）。
+
+    统一解决两个关键体验问题：
+        1. 用户视觉焦点天然在真实光标上，所有状态（后台查看/切前台倒计时/正在使用键鼠/已还给你/已用完归还）
+           统一贴在真实光标正下方，不再把提示丢在目标窗口角落里；
+        2. 感知各显示器真实缩放比例与任务栏工作区（rcWork），高分屏字清晰不裁切、触底自动翻到光标正上方。
+    """
+
+    COLORKEY = 0x00FF00FF  # RGB(255, 0, 255)
+    MSG_UPDATE = 0x0400 + 82
+    TIMER_ID = 2
+    _HIGH_PRIORITY_STAGES = frozenset({"notice", "borrowing", "yielding", "released"})
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._state: dict | None = None
+        self._thread: threading.Thread | None = None
+        self._ready = threading.Event()
+        self._hwnd = 0
+        self._tid = 0
+
+    @staticmethod
+    def _disabled() -> bool:
+        return (
+            (not IS_WINDOWS)
+            or os.environ.get("HARNESS_START_HIDDEN") == "1"
+            or os.environ.get("MODOT_DISABLE_DESKTOP_OVERLAY") == "1"
+        )
+
+    def _ensure_started(self) -> bool:
+        if self._disabled():
+            return False
+        if self._hwnd and _user32.IsWindow(self._hwnd):
+            return True
+        if self._thread is None or not self._thread.is_alive():
+            self._ready.clear()
+            self._thread = threading.Thread(target=self._run_loop, name="modot-coop-hud", daemon=True)
+            self._thread.start()
+            self._ready.wait(1.5)
+        return bool(self._hwnd and _user32.IsWindow(self._hwnd))
+
+    @staticmethod
+    def _query_dpi_scale(ohwnd: int) -> float:
+        try:
+            if ohwnd and hasattr(_user32, "GetDpiForWindow"):
+                dpi = int(_user32.GetDpiForWindow(ohwnd) or 0)
+                if 72 <= dpi <= 480:
+                    return max(1.0, dpi / 96.0)
+        except Exception:
+            pass
+        return 1.0
+
+    @staticmethod
+    def _work_area_for_point(px: int | None, py: int | None) -> tuple[int, int, int, int]:
+        if px is not None and py is not None:
+            try:
+                hmon = _user32.MonitorFromPoint(wt.POINT(int(px), int(py)), 2)  # MONITOR_DEFAULTTONEAREST
+                if hmon:
+                    mi = _MONITORINFO()
+                    mi.cbSize = ctypes.sizeof(_MONITORINFO)
+                    if _user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                        rc = mi.rcWork
+                        if (rc.right - rc.left) >= 200 and (rc.bottom - rc.top) >= 200:
+                            return (int(rc.left), int(rc.top), int(rc.right), int(rc.bottom))
+            except Exception:
+                pass
+        vx = int(_user32.GetSystemMetrics(76) or 0)  # SM_XVIRTUALSCREEN
+        vy = int(_user32.GetSystemMetrics(77) or 0)  # SM_YVIRTUALSCREEN
+        vw = max(800, int(_user32.GetSystemMetrics(78) or _user32.GetSystemMetrics(0) or 1280))
+        vh = max(600, int(_user32.GetSystemMetrics(79) or _user32.GetSystemMetrics(1) or 720))
+        return (vx, vy, vx + vw, vy + vh)
+
+    @staticmethod
+    def _measure_text_width(label: str, font_px: int, scale: float) -> int:
+        if not label:
+            return 0
+        try:
+            hdc = _user32.GetDC(0)
+            if hdc:
+                font = _gdi32.CreateFontW(font_px, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, "Microsoft YaHei UI")
+                old = _gdi32.SelectObject(hdc, font) if font else None
+                try:
+                    rc = wt.RECT(0, 0, 0, 0)
+                    # DT_CALCRECT(0x0400) | DT_SINGLELINE(0x0020) | DT_NOPREFIX(0x0800)
+                    _user32.DrawTextW(hdc, label, -1, ctypes.byref(rc), 0x0400 | 0x0020 | 0x0800)
+                    if rc.right > 0:
+                        return int(rc.right)
+                finally:
+                    if old:
+                        _gdi32.SelectObject(hdc, old)
+                    if font:
+                        _gdi32.DeleteObject(font)
+                    _user32.ReleaseDC(0, hdc)
+        except Exception:
+            pass
+        return int(round(sum((14 if ord(ch) > 127 else 8) for ch in label) * scale))
+
+    def _run_loop(self) -> None:
+        _init_win32_overlay_api()
+        WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+        last_paint_sig = [""]
+        last_pos = [None]  # (x, y, w, h)
+        last_z_tick = [0.0]
+        text_width_cache = [("", 0, 0)]  # (label, font_px, measured_px)
+
+        def _sync_window(ohwnd: int, force_repaint: bool = False) -> None:
+            with self._lock:
+                st = dict(self._state) if self._state else None
+            if not st or time.monotonic() > float(st.get("expiresAt") or 0):
+                with self._lock:
+                    self._state = None
+                if last_pos[0] is not None:
+                    last_pos[0] = None
+                    last_paint_sig[0] = ""
+                    _user32.ShowWindow(ohwnd, 0)
+                return
+
+            scale = self._query_dpi_scale(ohwnd)
+            label = str(st.get("label") or "")
+            stage = str(st.get("stage") or "notice")
+            progress = st.get("progress")
+            font_px = -max(11, int(round(11.5 * scale)))
+            if text_width_cache[0][0] == label and text_width_cache[0][1] == font_px:
+                tw = text_width_cache[0][2]
+            else:
+                tw = self._measure_text_width(label, font_px, scale)
+                text_width_cache[0] = (label, font_px, tw)
+
+            pad_l = int(round(10 * scale))
+            dot_d = max(6, int(round(7 * scale)))
+            dot_gap = int(round(7 * scale))
+            pad_r = int(round(11 * scale))
+            raw_w = pad_l + dot_d + dot_gap + tw + pad_r
+            w = max(int(round(108 * scale)), min(int(round(360 * scale)), raw_w))
+            h = int(round((29 if stage == "notice" else 26) * scale))
+
+            # 读取实时物理鼠标坐标，水平居中贴在真实光标正下方；触底或靠近任务栏自动翻到光标正上方
+            pt = wt.POINT()
+            has_pt = bool(_user32.GetCursorPos(ctypes.byref(pt)))
+            cursor_xy = (int(pt.x), int(pt.y)) if has_pt else None
+            work_rect = self._work_area_for_point(pt.x if has_pt else None, pt.y if has_pt else None)
+            x, y, w, h = _compute_cursor_hud_rect(cursor_xy, w, h, work_rect, scale=scale)
+
+            pos = (x, y, w, h)
+            pct_sig = "" if progress is None else str(int(round(float(progress) * 40)))
+            paint_sig = f"{stage}|{label}|{pct_sig}|{w}|{h}|{font_px}"
+            now_m = time.monotonic()
+            need_move = (pos != last_pos[0]) or (now_m - last_z_tick[0] >= 0.22)
+            need_paint = force_repaint or (paint_sig != last_paint_sig[0]) or (last_pos[0] is None)
+            if need_move or force_repaint:
+                last_pos[0] = pos
+                last_z_tick[0] = now_m
+                # HWND_TOPMOST = -1, SWP_NOACTIVATE(0x0010) | SWP_SHOWWINDOW(0x0040)
+                _user32.SetWindowPos(ohwnd, wt.HWND(-1), x, y, w, h, 0x0010 | 0x0040)
+            if need_paint:
+                last_paint_sig[0] = paint_sig
+                _user32.InvalidateRect(ohwnd, None, True)
+                _user32.UpdateWindow(ohwnd)
+
+        def _paint(ohwnd: int) -> None:
+            ps = _PAINTSTRUCT()
+            hdc = _user32.BeginPaint(ohwnd, ctypes.byref(ps))
+            if not hdc:
+                return
+            try:
+                rc = wt.RECT()
+                _user32.GetClientRect(ohwnd, ctypes.byref(rc))
+                cw, ch = max(1, rc.right - rc.left), max(1, rc.bottom - rc.top)
+                bg_key = _gdi32.CreateSolidBrush(self.COLORKEY)
+                _user32.FillRect(hdc, ctypes.byref(rc), bg_key)
+                _gdi32.DeleteObject(bg_key)
+
+                with self._lock:
+                    st = dict(self._state) if self._state else None
+                if not st:
+                    return
+                scale = self._query_dpi_scale(ohwnd)
+                stage = str(st.get("stage") or "notice")
+                label = str(st.get("label") or "").strip()
+                progress = st.get("progress")
+                # Windows COLORREF 0x00BBGGRR:
+                # Amber #FFB020 -> 0x0020B0FF | Orange #FF7A1A -> 0x001A7AFF
+                # Emerald #18B88C -> 0x008CB818 | Slate-Blue #6B9EFF -> 0x00FF9E6B
+                if stage == "notice":
+                    accent = 0x0020B0FF
+                    dot_color = 0x0020B0FF
+                elif stage == "borrowing":
+                    accent = 0x001A7AFF
+                    dot_color = 0x001A7AFF
+                elif stage == "background":
+                    accent = 0x00FF9E6B
+                    dot_color = 0x00FF9E6B
+                else:
+                    accent = 0x008CB818
+                    dot_color = 0x008CB818
+
+                border_w = max(1, int(round(1.5 * scale)))
+                inset = border_w
+                corner = int(round(13 * scale))
+                pill_br = _gdi32.CreateSolidBrush(0x0018191A)
+                pill_pen = _gdi32.CreatePen(0, border_w, accent)
+                old_br = _gdi32.SelectObject(hdc, pill_br)
+                old_pen = _gdi32.SelectObject(hdc, pill_pen)
+                _gdi32.RoundRect(hdc, inset, inset, cw - inset, ch - inset, corner, corner)
+
+                bar_h = max(2, int(round(2.5 * scale))) if stage == "notice" else 0
+                bar_gap = int(round(2 * scale)) if stage == "notice" else 0
+                content_bottom = ch - inset - (bar_h + bar_gap if stage == "notice" else 0)
+
+                # 状态圆点
+                pad_l = int(round(10 * scale))
+                dot_d = max(6, int(round(7 * scale)))
+                dot_r = dot_d // 2
+                dot_cx = pad_l + dot_r
+                cy = (inset + content_bottom) // 2
+                dot_br = _gdi32.CreateSolidBrush(dot_color)
+                dot_pen = _gdi32.CreatePen(0, 1, dot_color)
+                _gdi32.SelectObject(hdc, dot_br)
+                _gdi32.SelectObject(hdc, dot_pen)
+                _gdi32.Ellipse(hdc, dot_cx - dot_r, cy - dot_r, dot_cx + dot_r, cy + dot_r)
+
+                # 预告阶段底部倒计时进度条
+                bar_br = None
+                if stage == "notice" and isinstance(progress, (int, float)):
+                    ratio = max(0.0, min(1.0, float(progress)))
+                    bar_inset = pad_l
+                    bar_total = max(1, cw - bar_inset * 2)
+                    bar_w = int(round(bar_total * ratio))
+                    if bar_w > 0:
+                        bar_br = _gdi32.CreateSolidBrush(accent)
+                        bar_y1 = ch - inset - bar_gap
+                        bar_y0 = max(inset + 2, bar_y1 - bar_h)
+                        brc = wt.RECT(bar_inset, bar_y0, bar_inset + bar_w, bar_y1)
+                        _user32.FillRect(hdc, ctypes.byref(brc), bar_br)
+
+                font_px = -max(11, int(round(11.5 * scale)))
+                font = _gdi32.CreateFontW(font_px, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, "Microsoft YaHei UI")
+                old_font = _gdi32.SelectObject(hdc, font)
+                _gdi32.SetBkMode(hdc, 1)
+                _gdi32.SetTextColor(hdc, 0x00F5F8FA)
+                text_x = pad_l + dot_d + int(round(7 * scale))
+                pad_r = int(round(11 * scale))
+                trc = wt.RECT(text_x, inset, cw - pad_r, content_bottom)
+                # DT_SINGLELINE(0x20) | DT_VCENTER(0x04) | DT_END_ELLIPSIS(0x8000) | DT_NOPREFIX(0x0800)
+                _user32.DrawTextW(hdc, label, -1, ctypes.byref(trc), 0x00000024 | 0x00008000 | 0x00000800)
+
+                _gdi32.SelectObject(hdc, old_font)
+                _gdi32.SelectObject(hdc, old_pen)
+                _gdi32.SelectObject(hdc, old_br)
+                for obj in (font, dot_br, dot_pen, pill_br, pill_pen, bar_br):
+                    if obj:
+                        _gdi32.DeleteObject(obj)
+            finally:
+                _user32.EndPaint(ohwnd, ctypes.byref(ps))
+
+        def wndproc(ohwnd, msg, wp, lp):
+            if msg == 0x0084:  # WM_NCHITTEST -> HTTRANSPARENT
+                return -1
+            if msg == 0x0021:  # WM_MOUSEACTIVATE -> MA_NOACTIVATE
+                return 3
+            if msg == 0x000F:  # WM_PAINT
+                _paint(ohwnd)
+                return 0
+            if msg == self.MSG_UPDATE:
+                _sync_window(ohwnd, force_repaint=True)
+                return 0
+            if msg == 0x0113:  # WM_TIMER (60 FPS cursor follow)
+                _sync_window(ohwnd, force_repaint=False)
+                return 0
+            if msg == 0x0002:
+                _user32.PostQuitMessage(0)
+                return 0
+            return _user32.DefWindowProcW(ohwnd, msg, wp, lp)
+
+        cb = WNDPROC(wndproc)
+        hinst = _kernel32.GetModuleHandleW(None)
+        cls = f"ModotCoopHud_{os.getpid()}"
+        wc = _WNDCLASSW(0, ctypes.cast(cb, ctypes.c_void_p), 0, 0, hinst, None, None, None, None, cls)
+        _user32.RegisterClassW(ctypes.byref(wc))
+        ex_style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST
+        ohwnd = _user32.CreateWindowExW(ex_style, cls, "", 0x80000000, 0, 0, 1, 1, None, None, hinst, None)
+        if not ohwnd:
+            self._ready.set()
+            return
+        _user32.SetLayeredWindowAttributes(ohwnd, self.COLORKEY, 255, LWA_COLORKEY)
+        # Modot 只用单窗 PrintWindow(target_hwnd) 抓目标应用，天然不包含兄弟置顶浮层；
+        # 不再给光标文字胶囊加 WDA_EXCLUDEFROMCAPTURE，避免在 NVIDIA Overlay / 混合显卡 / 采集显示下整条隐身。
+        _user32.SetTimer(ohwnd, self.TIMER_ID, 16, None)
+        self._hwnd = int(ohwnd)
+        self._tid = int(_kernel32.GetCurrentThreadId())
+        self._ready.set()
+        msg = wt.MSG()
+        while _user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            _user32.TranslateMessage(ctypes.byref(msg))
+            _user32.DispatchMessageW(ctypes.byref(msg))
+        self._hwnd = 0
+
+    def show(self, stage: str, label: str, *, progress: float | None = None, ttl_sec: float = 14.0) -> None:
+        if self._disabled():
+            return
+        with self._lock:
+            self._state = dict(
+                stage=str(stage or "notice"),
+                label=str(label or "")[:96],
+                progress=(float(progress) if progress is not None else None),
+                expiresAt=time.monotonic() + max(0.4, min(float(ttl_sec), 30.0)),
+            )
+        if self._ensure_started():
+            try:
+                _user32.PostMessageW(self._hwnd, self.MSG_UPDATE, 0, 0)
+            except Exception:
+                pass
+
+    def show_background(self, label: str, *, ttl_sec: float = 2.4) -> None:
+        """在后台读屏/后台滚轮等未占键鼠步骤时，于真实光标正下方展示轻提示；绝不覆盖更高优先级的键鼠占用/归还态。"""
+        if self._disabled():
+            return
+        now_m = time.monotonic()
+        with self._lock:
+            cur = self._state
+            if cur and now_m < float(cur.get("expiresAt") or 0) and str(cur.get("stage") or "") in self._HIGH_PRIORITY_STAGES:
+                return
+            self._state = dict(
+                stage="background",
+                label=str(label or "")[:96],
+                progress=None,
+                expiresAt=now_m + max(0.4, min(float(ttl_sec), 30.0)),
+            )
+        if self._ensure_started():
+            try:
+                _user32.PostMessageW(self._hwnd, self.MSG_UPDATE, 0, 0)
+            except Exception:
+                pass
+
+    def clear_background(self) -> None:
+        """仅清除后台查看/后台滚动轻提示，保留短暂的「已归还键鼠」确认条自然消失。"""
+        changed = False
+        with self._lock:
+            if self._state and str(self._state.get("stage") or "") == "background":
+                self._state = None
+                changed = True
+        if changed and self._hwnd:
+            try:
+                _user32.PostMessageW(self._hwnd, self.MSG_UPDATE, 0, 0)
+            except Exception:
+                pass
+
+    def clear(self) -> None:
+        with self._lock:
+            self._state = None
+        if self._hwnd:
+            try:
+                _user32.PostMessageW(self._hwnd, self.MSG_UPDATE, 0, 0)
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        self.clear()
+        if self._hwnd:
+            try:
+                _user32.PostMessageW(self._hwnd, 0x0010, 0, 0)
+            except Exception:
+                pass
+        if self._tid:
+            try:
+                _user32.PostThreadMessageW(self._tid, WM_QUIT, 0, 0)
+            except Exception:
+                pass
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=0.6)
+        self._hwnd = 0
+        self._tid = 0
+
+
 # ─────────────────────────── 核心执行器 ───────────────────────────
 
 class DesktopHelperEngine:
     """运行在独立子进程内的原生 COM UIA + 单窗抓图 + 真键鼠物理刹车执行引擎。"""
 
     def __init__(self) -> None:
-        self._uia_ptr = 0
-        self._walker_ptr = 0
-        self._snapshots: dict[str, dict] = {}
-        self._snap_seq = 0
-        self._overlay = _Win32FocusOverlay()
-        self._self_elevated = bool(_is_process_elevated(None))
         if IS_WINDOWS:
             try:
                 _user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
             except Exception:
                 pass
+        self._uia_ptr = 0
+        self._walker_ptr = 0
+        self._snapshots: dict[str, dict] = {}
+        self._snap_seq = 0
+        self._overlay = _Win32FocusOverlay()
+        self._hud = _Win32CoopHud()
+        self._cursor = _CURSOR.ModotSystemCursor()
+        self._ocr = _OCR.WindowsOcrWorker()
+        self._coop = _COOP.CooperativeInputController()
+        self._bg_wheel_supported_keys: set[tuple[int, str, str]] = set()
+        self._self_elevated = bool(_is_process_elevated(None))
+        if IS_WINDOWS:
             _ole32.CoInitializeEx(None, 0)  # COINIT_MULTITHREADED
             uia = ctypes.c_void_p()
             hr = _ole32.CoCreateInstance(
@@ -993,7 +1553,19 @@ class DesktopHelperEngine:
 
     def close(self) -> None:
         try:
+            self._ocr.close()
+        except Exception:
+            pass
+        try:
             self._overlay.close()
+        except Exception:
+            pass
+        try:
+            self._hud.close()
+        except Exception:
+            pass
+        try:
+            self._cursor.close()
         except Exception:
             pass
         _com_release(self._walker_ptr)
@@ -1186,6 +1758,7 @@ class DesktopHelperEngine:
         text_meta: dict | None = None,
         stop_at_document: bool = False,
         found_documents: list[int] | None = None,
+        skip_offscreen_controls: bool = False,
     ) -> list[dict]:
         """广度优先遍历原生 COM ControlViewWalker，提取精简控件清单（支持网页 Document 子树独立预算与完整正文提取）。"""
         if not self._walker_ptr or not root_ptr:
@@ -1215,8 +1788,14 @@ class DesktopHelperEngine:
                             _vtbl_call(cur_ptr, 1, wt.ULONG, [])
                             found_documents.append(cur_ptr)
                             descend = False
+                        ib = info.get("bounds") or [0, 0, 0, 0]
+                        is_hidden_node = bool(info.get("offscreen")) or (
+                            skip_offscreen_controls
+                            and info["role"] not in {"Window", "Document"}
+                            and (ib[2] <= 0 or ib[3] <= 0)
+                        )
                         if text_collector is not None and info["role"] in _TEXT_ROLES:
-                            if info.get("offscreen"):
+                            if is_hidden_node:
                                 if (full_name.strip() or full_val.strip()) and text_meta is not None:
                                     text_meta["offscreenTextSkipped"] = True
                             else:
@@ -1232,6 +1811,8 @@ class DesktopHelperEngine:
                                         text_collector.append(raw_piece)
                         keep = True
                         if skip_empty_containers and info["role"] in _CONTAINER_ROLES and not info.get("patterns") and not info.get("name"):
+                            keep = False
+                        if keep and skip_offscreen_controls and is_hidden_node and info["role"] not in {"Window", "Document"}:
                             keep = False
                         if keep:
                             out.append(info)
@@ -1329,7 +1910,14 @@ class DesktopHelperEngine:
         return fallback
 
     # -------- 3. 单窗离线截屏（绝不抓主桌面整屏） --------
-    def _capture_single_window_png(self, hwnd: int, crop_bounds: list[int] | None = None) -> dict:
+    def _capture_single_window_png(
+        self,
+        hwnd: int,
+        crop_bounds: list[int] | None = None,
+        *,
+        zoom_scale: float | None = None,
+        include_raw_png: bool = False,
+    ) -> dict:
         if not _user32.IsWindow(hwnd):
             return dict(ok=False, errorCode="window_closed", error="目标窗口已关闭")
         if _user32.IsIconic(hwnd):
@@ -1367,12 +1955,14 @@ class DesktopHelperEngine:
 
         # 如传了窗口内相对裁剪区域，严格钳制在单窗边界内
         out_w, out_h = w, h
+        crop_x, crop_y = 0, 0
         if isinstance(crop_bounds, (list, tuple)) and len(crop_bounds) == 4:
             cx, cy, cw, ch = [int(v) for v in crop_bounds]
             x0 = max(0, min(w - 1, cx))
             y0 = max(0, min(h - 1, cy))
             x1 = max(x0 + 1, min(w, x0 + max(1, cw)))
             y1 = max(y0 + 1, min(h, y0 + max(1, ch)))
+            crop_x, crop_y = x0, y0
             out_w, out_h = x1 - x0, y1 - y0
             cropped = bytearray(out_w * out_h * 4)
             src_stride = w * 4
@@ -1383,23 +1973,87 @@ class DesktopHelperEngine:
                 cropped[d_off:d_off + dst_stride] = bgra[s_off:s_off + dst_stride]
             bgra = bytes(cropped)
 
-        png_bytes = _encode_bgra_to_png(bgra, out_w, out_h)
-        digest = hashlib.sha256(png_bytes).hexdigest()
-        return dict(
+        orig_png = _encode_bgra_to_png(bgra, out_w, out_h)
+        frame_hash = _OCR.compute_frame_hash(orig_png)
+
+        # 局部小字放大：仅当调用方显式指定 zoom_scale > 1 时放大返回图像（保持默认裁剪 1:1 像素尺寸不变）；
+        # 本地 OCR 识别内部仍会对小区域自动 2x 放大并换算回 1:1 窗口坐标。
+        eff_zoom = float(zoom_scale) if zoom_scale is not None else 1.0
+        display_png = orig_png
+        applied_scale = 1.0
+        disp_w, disp_h = out_w, out_h
+        if eff_zoom > 1.05:
+            display_png, applied_scale, scaled_w, scaled_h = _OCR.upscale_png(orig_png, eff_zoom)
+            if scaled_w > 0 and scaled_h > 0:
+                disp_w, disp_h = scaled_w, scaled_h
+
+        digest = hashlib.sha256(display_png).hexdigest()
+        payload = dict(
             ok=True,
-            width=out_w,
-            height=out_h,
-            bytes=len(png_bytes),
+            width=disp_w,
+            height=disp_h,
+            origWidth=out_w,
+            origHeight=out_h,
+            appliedScale=round(applied_scale, 2),
+            cropOrigin=[crop_x, crop_y],
+            windowBounds=dict(x=w_rect[0], y=w_rect[1], w=w, h=h),
+            frameHash=frame_hash,
+            bytes=len(display_png),
             hash=digest,
             mime="image/png",
             format="PNG",
-            data_url="data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii"),
+            data_url="data:image/png;base64," + base64.b64encode(display_png).decode("ascii"),
+        )
+        if include_raw_png:
+            payload["_orig_png"] = orig_png
+        return payload
+
+    def capture_monitor_frame(self, *, hwnd: int, max_width: int = 784) -> dict:
+        """面向独立置顶悬浮小窗的低开销实时单窗采样（不走 UIA、不进模型上下文）。"""
+        if not IS_WINDOWS:
+            return dict(ok=False, errorCode="unsupported_os", error="仅支持 Windows")
+        fg = int(_user32.GetForegroundWindow() or 0)
+        state = _window_state(hwnd, fg)
+        if state in {"closed", "minimized"}:
+            return dict(ok=False, errorCode=f"window_{state}", windowState=state, error="目标窗口已关闭或最小化")
+        cap = self._capture_single_window_png(hwnd, None, zoom_scale=1.0, include_raw_png=True)
+        if not cap.get("ok"):
+            return cap
+        orig_png = cap.pop("_orig_png", b"")
+        mime = "image/png"
+        encoded_bytes = orig_png
+        out_w, out_h = cap["origWidth"], cap["origHeight"]
+        try:
+            from io import BytesIO
+            from PIL import Image
+            with Image.open(BytesIO(orig_png)) as img:
+                if img.width > max_width:
+                    nh = max(1, int(round(img.height * (max_width / img.width))))
+                    img = img.resize((max_width, nh), Image.Resampling.BILINEAR)
+                out_w, out_h = img.size
+                buf = BytesIO()
+                img.convert("RGB").save(buf, format="JPEG", quality=80)
+                encoded_bytes = buf.getvalue()
+                mime = "image/jpeg"
+        except Exception:
+            pass
+        return dict(
+            ok=True,
+            mime=mime,
+            width=out_w,
+            height=out_h,
+            windowBounds=cap["windowBounds"],
+            windowState=state,
+            title=_window_title(hwnd),
+            version=hashlib.sha1(encoded_bytes).hexdigest()[:12],
+            dataUrl=f"data:{mime};base64," + base64.b64encode(encoded_bytes).decode("ascii"),
         )
 
     # -------- 4. 观测窗口 --------
     def observe_window(self, *, hwnd: int, capture: str = "none", crop_bounds=None,
                        element_id: str | None = None, max_nodes: int = 160,
-                       text_offset: int = 0, max_text_chars: int = 6000) -> dict:
+                       text_offset: int = 0, max_text_chars: int = 6000,
+                       ocr: str = "auto", zoom_scale: float | None = None) -> dict:
         if not IS_WINDOWS:
             return dict(ok=False, errorCode="unsupported_os", error="桌面助手仅支持 Windows")
         t0 = time.monotonic()
@@ -1429,6 +2083,8 @@ class DesktopHelperEngine:
                 elevated=elevated,
                 error="目标窗口处于最小化状态，无法读取完整控件或实时画面。",
             )
+
+        self._show_background_hud(hwnd, "后台操作中", title=title, ttl_sec=6.0)
 
         controls: list[dict] = []
         doc_texts: list[str] = []
@@ -1461,6 +2117,7 @@ class DesktopHelperEngine:
                                 visited_multiplier=24,
                                 text_collector=doc_texts,
                                 text_meta=text_meta,
+                                skip_offscreen_controls=is_chromium,
                             )
                         finally:
                             _com_release(doc_ptr)
@@ -1488,6 +2145,7 @@ class DesktopHelperEngine:
                         text_meta=text_meta if collect_outer_text else None,
                         stop_at_document=is_chromium and not doc_controls,
                         found_documents=found_docs if (is_chromium and not doc_controls) else None,
+                        skip_offscreen_controls=is_chromium,
                     )
                     controls.extend(outer_controls)
                     # 若 Chromium 未暴露独立 Chrome_RenderWidgetHostHWND，但在外层树里遇到了 Document 节点，给它单独预算深挖
@@ -1508,6 +2166,7 @@ class DesktopHelperEngine:
                                 visited_multiplier=24,
                                 text_collector=doc_texts,
                                 text_meta=text_meta,
+                                skip_offscreen_controls=is_chromium,
                             )
                             doc_controls.extend(sub)
                             if len(doc_controls) >= doc_budget:
@@ -1549,22 +2208,27 @@ class DesktopHelperEngine:
 
         self._snap_seq += 1
         snap_ver = f"sv_{self._snap_seq:04d}"
-        self._snapshots[snap_ver] = dict(hwnd=hwnd, controls={c["elementId"]: c for c in controls})
-        if len(self._snapshots) > 24:
-            oldest = sorted(self._snapshots.keys())[0]
-            self._snapshots.pop(oldest, None)
 
         image = None
         capture_error = None
-        if capture in {"window", "region"}:
-            crop = crop_bounds
+        ocr_mode = str(ocr or "auto").strip().lower()
+        want_image = capture in {"window", "region"}
+        want_ocr_only = (not want_image) and (ocr_mode == "always")
+        cap = None
+        crop = crop_bounds
+        if want_image or want_ocr_only:
             if capture == "region" and not crop and element_id:
                 hit = next((c for c in controls if c["elementId"] == element_id), None)
                 if hit and hit.get("bounds"):
                     b = hit["bounds"]
                     crop = [b[0] - w_rect[0], b[1] - w_rect[1], b[2], b[3]]
-            cap = self._capture_single_window_png(hwnd, crop if capture == "region" else None)
-            if cap.get("ok"):
+            cap = self._capture_single_window_png(
+                hwnd,
+                crop if capture == "region" else None,
+                zoom_scale=zoom_scale if want_image else 1.0,
+                include_raw_png=True,
+            )
+            if cap.get("ok") and want_image:
                 image = dict(
                     name=f"{title[:40] or 'window'}_{snap_ver}.png",
                     bytes=cap["bytes"],
@@ -1576,8 +2240,58 @@ class DesktopHelperEngine:
                     data_url=cap["data_url"],
                     source=dict(kind="desktop-capture", targetId=f"win:{hwnd:x}", captureMode=capture, crop=crop),
                 )
-            else:
+            elif not cap.get("ok"):
                 capture_error = cap.get("error") or cap.get("errorCode")
+
+        # 对自绘窗口（UIA 控件稀少/无正文）或局部区域抓图默认自动运行 Windows 本地 OCR
+        ocr_lines: list[dict] = []
+        ocr_meta: dict = {}
+        sparse_uia = (len(controls) <= 12) or (not content_text_full)
+        should_run_ocr = (
+            cap is not None
+            and cap.get("ok")
+            and ocr_mode != "off"
+            and (ocr_mode == "always" or capture == "region" or sparse_uia)
+        )
+        orig_png = cap.pop("_orig_png", b"") if isinstance(cap, dict) else b""
+        if should_run_ocr and orig_png:
+            crop_origin = tuple(cap.get("cropOrigin") or [0, 0])
+            ocr_scale = float(zoom_scale) if zoom_scale is not None else _choose_ocr_scale(
+                cap.get("origWidth", 0), cap.get("origHeight", 0), is_region=(capture == "region"),
+            )
+            ocr_res = self._ocr.recognize_png(orig_png, offset_xy=crop_origin, scale=ocr_scale)
+            if ocr_res.get("ok"):
+                ocr_lines = ocr_res.get("lines") or []
+                ocr_full = _OCR.format_ocr_lines_text(ocr_lines)
+                ocr_meta = {
+                    "ocrLang": ocr_res.get("lang", ""),
+                    "ocrElapsedMs": ocr_res.get("elapsedMs", 0),
+                    "ocrLineCount": len(ocr_lines),
+                    "ocrClippedCount": sum(1 for ln in ocr_lines if ln.get("clipped")),
+                    "ocrLines": [
+                        {
+                            **{k: ln[k] for k in ("id", "text", "bounds", "center")},
+                            **({"clipped": True, "clippedEdges": ln["clippedEdges"]} if ln.get("clipped") else {}),
+                        }
+                        for ln in ocr_lines[:200]
+                    ],
+                    **({"ocrText": ocr_full[:text_lim]} if ocr_full else {}),
+                }
+            else:
+                ocr_meta = {"ocrError": ocr_res.get("error", "ocr_failed")}
+
+        self._snapshots[snap_ver] = dict(
+            hwnd=hwnd,
+            controls={c["elementId"]: c for c in controls},
+            windowBounds=list(w_rect),
+            windowSize=[w_rect[2], w_rect[3]],
+            frameHash=(cap.get("frameHash") if isinstance(cap, dict) and cap.get("ok") else ""),
+            ocrLines=ocr_lines,
+            capturedAt=time.monotonic(),
+        )
+        if len(self._snapshots) > 24:
+            oldest = sorted(self._snapshots.keys())[0]
+            self._snapshots.pop(oldest, None)
 
         return dict(
             ok=True,
@@ -1611,7 +2325,11 @@ class DesktopHelperEngine:
                 "contentTextSource": content_text_source,
                 **({"contentTextTruncatedReasons": trunc_reasons} if trunc_reasons else {}),
             } if content_text_full else {}),
+            **ocr_meta,
+            **({"visualOnlyNotice": _VISUAL_ONLY_NOTICE} if (image or ocr_lines) and sparse_uia else {}),
+            **({"chromiumHiddenControlNotice": "Chromium/Electron 控件树可能包含未弹出的隐藏菜单节点（如发送方式提示），操作前请以当前画面可见内容为准。"} if is_chromium else {}),
             **({"image": image} if image else {}),
+            **({"appliedZoomScale": cap["appliedScale"]} if isinstance(cap, dict) and cap.get("appliedScale", 1.0) > 1.05 else {}),
             **({"captureError": capture_error} if capture_error else {}),
         )
 
@@ -1636,6 +2354,8 @@ class DesktopHelperEngine:
                 elevated=True,
                 error="目标窗口以管理员权限运行，当前普通权限助手受 Windows UIPI 隔离限制；经用户同意后可通过原生 UAC 拉起临时高权限助手。",
             )
+
+        self._show_background_hud(hwnd, "后台操作中", ttl_sec=6.0)
 
         snap_el = None
         if snapshot_version and element_id:
@@ -1675,6 +2395,12 @@ class DesktopHelperEngine:
             _com_release(cand_root)
 
         if not target_ptr:
+            if (action or "").strip().lower() == "scroll":
+                return self._scroll_background_wheel_verified(
+                    hwnd,
+                    direction=str(value or "down"),
+                    region_bounds=None,
+                )
             return dict(ok=False, errorCode="element_not_found", inputOccupied=False, error="未在当前窗口找到目标控件，请先重新观测")
 
         w_rect = _window_rect(hwnd)
@@ -1706,6 +2432,12 @@ class DesktopHelperEngine:
                 pat_id, ctypes.byref(pat_iid), ctypes.byref(pat_ptr),
             )
             if hr_p != 0 or not pat_ptr.value:
+                if action_l == "scroll":
+                    return self._scroll_background_wheel_verified(
+                        hwnd,
+                        direction=str(value or "down"),
+                        el_bounds=el_bounds,
+                    )
                 return dict(
                     ok=False,
                     errorCode="control_not_actionable",
@@ -1809,14 +2541,410 @@ class DesktopHelperEngine:
             _com_release(root_ptr)
 
     # -------- 6. 真实键鼠输入通道 --------
+    def _get_coop(self) -> _COOP.CooperativeInputController:
+        coop = getattr(self, "_coop", None)
+        if coop is None:
+            coop = _COOP.CooperativeInputController()
+            self._coop = coop
+        return coop
+
+    def _show_background_hud(self, hwnd: int | None, verb: str = "后台操作中", *, title: str = "", ttl_sec: float = 6.0) -> None:
+        hud = getattr(self, "_hud", None)
+        if hud is not None:
+            try:
+                t = str(title or (_window_title(hwnd) if hwnd else "") or "").strip()
+                t_short = t[:10].strip()
+                lbl = f"{t_short} {verb}" if t_short else verb
+                hud.show_background(lbl, ttl_sec=ttl_sec)
+            except Exception:
+                pass
+        cur = getattr(self, "_cursor", None)
+        if cur is not None:
+            try:
+                # 进入 Computer Use 即常驻后台态光学眼指针，直到整轮结束（clear_focus）自动还原
+                cur.set_background(ttl_sec=_CURSOR._SESSION_WATCHDOG_TTL_SEC)
+            except Exception:
+                pass
+
+    def _emit_coop_status(
+        self,
+        hwnd: int | None,
+        status_path: str,
+        stage: str,
+        label: str,
+        *,
+        pointer_xy: list[int] | None = None,
+        relative_to_window: bool = True,
+        progress: float | None = None,
+        ttl_sec: float | None = None,
+    ) -> None:
+        owner_map = {
+            "notice": "pending",
+            "borrowing": "modot",
+            "yielding": "user",
+            "released": "user",
+        }
+        if status_path:
+            if stage == "cleared":
+                _COOP.write_coop_status(status_path, None)
+            else:
+                payload = dict(
+                    stage=stage,
+                    label=str(label or "")[:100],
+                    inputOwner=owner_map.get(stage, "user"),
+                    targetId=(f"win:{int(hwnd):x}" if hwnd else ""),
+                )
+                if progress is not None:
+                    payload["progress"] = round(max(0.0, min(1.0, float(progress))), 3)
+                if ttl_sec is not None:
+                    payload["expiresAt"] = time.time() + max(0.3, float(ttl_sec))
+                _COOP.write_coop_status(status_path, payload)
+        cur = getattr(self, "_cursor", None)
+        if cur is not None:
+            try:
+                if stage == "cleared":
+                    if getattr(cur, "_session_active", False):
+                        cur.set_stage("background", ttl_sec=_CURSOR._SESSION_WATCHDOG_TTL_SEC)
+                    else:
+                        cur.restore()
+                else:
+                    cur.set_stage(stage, progress=progress, ttl_sec=float(ttl_sec or 14.0))
+            except Exception:
+                pass
+        hud = getattr(self, "_hud", None)
+        if hud is not None:
+            try:
+                if stage == "cleared":
+                    hud.clear()
+                else:
+                    hud.show(stage, str(label or "")[:96], progress=progress, ttl_sec=float(ttl_sec or 14.0))
+            except Exception:
+                pass
+        # 键鼠归属与倒计时提示统一由同步系统指针 + 贴身跟随真实光标的 _Win32CoopHud 呈现，清除旧窗口角落浮层避免视觉分散
+        ov = getattr(self, "_overlay", None)
+        if ov is not None:
+            try:
+                ov.clear()
+            except Exception:
+                pass
+
+    def _emit_coop_released(
+        self,
+        hwnd: int | None,
+        status_path: str,
+        *,
+        cancelled: bool = False,
+        focus_restored: bool = False,
+    ) -> None:
+        if cancelled:
+            lbl = "已停止 · 键鼠归你"
+        elif focus_restored:
+            lbl = "已完成 · 已还原前台"
+        else:
+            lbl = "已完成 · 键鼠已归还"
+        self._emit_coop_status(
+            hwnd,
+            status_path,
+            "released",
+            lbl,
+            ttl_sec=_COOP.RELEASED_BANNER_TTL_SEC,
+        )
+
+    _SELF_MONITOR_TITLES = frozenset({
+        "Modot · 桌面监看",
+        "Modot · Desktop monitor",
+        "Modot · 浏览器监看",
+        "Modot · Browser monitor",
+    })
+
+    def _dodge_self_monitor_window(self, mon_hwnd: int, avoid_x: int, avoid_y: int) -> bool:
+        """若挡住点击目标的是 Modot 自己的置顶监看小窗，立刻把它平稳挪去对角角落，绝不自挡点击。"""
+        if not IS_WINDOWS or not mon_hwnd:
+            return False
+        try:
+            mrect = _window_rect(mon_hwnd)
+            mw, mh = max(120, mrect[2]), max(80, mrect[3])
+            vx = int(_user32.GetSystemMetrics(76) or 0)
+            vy = int(_user32.GetSystemMetrics(77) or 0)
+            vw = max(800, int(_user32.GetSystemMetrics(78) or _user32.GetSystemMetrics(0) or 1280))
+            vh = max(600, int(_user32.GetSystemMetrics(79) or _user32.GetSystemMetrics(1) or 720))
+            # 优先右下 -> 左下 -> 右上 -> 左上，选一个完全不包含 (avoid_x, avoid_y) 且最远的角落
+            corners = [
+                (vx + vw - mw - 24, vy + vh - mh - 64),
+                (vx + 24, vy + vh - mh - 64),
+                (vx + vw - mw - 24, vy + 24),
+                (vx + 24, vy + 24),
+            ]
+            best = None
+            best_dist = -1
+            for cx, cy in corners:
+                contains = (cx <= avoid_x <= cx + mw) and (cy <= avoid_y <= cy + mh)
+                if contains:
+                    continue
+                dist = (cx + mw // 2 - avoid_x) ** 2 + (cy + mh // 2 - avoid_y) ** 2
+                if dist > best_dist:
+                    best_dist = dist
+                    best = (cx, cy)
+            if best is None:
+                return False
+            # SWP_NOACTIVATE(0x0010) | SWP_NOSIZE(0x0001) | SWP_NOZORDER(0x0004)
+            ok = bool(_user32.SetWindowPos(mon_hwnd, wt.HWND(0), int(best[0]), int(best[1]), 0, 0, 0x0010 | 0x0001 | 0x0004))
+            if ok:
+                time.sleep(0.025)
+            return ok
+        except Exception:
+            return False
+
+    def _check_point_occlusion(self, hwnd: int | None, abs_x: int, abs_y: int) -> dict | None:
+        """点前硬核验：综合 WindowFromPoint（中心+紧邻四点）与 Z 序可见边框核查目标落点是否真正暴露给 hwnd；若是自家监看小窗则自动让位，其余遮挡直接拒点且 0 碰鼠标。"""
+        if not IS_WINDOWS or not hwnd:
+            return None
+        if _user32.IsIconic(hwnd):
+            return dict(
+                ok=False,
+                status="window_minimized",
+                errorCode="window_minimized",
+                occluded=True,
+                inputOccupied=False,
+                pointerXY=[int(abs_x), int(abs_y)],
+                error="目标窗口已最小化，未借用鼠标也未执行点击。",
+            )
+        ax, ay = int(abs_x), int(abs_y)
+        wr = _window_rect(int(hwnd))
+        probe_pts = [(ax, ay)]
+        if wr[2] > 12 and wr[3] > 12:
+            for dx, dy in ((-3, -3), (3, -3), (-3, 3), (3, 3)):
+                nx = max(wr[0] + 1, min(wr[0] + wr[2] - 2, ax + dx))
+                ny = max(wr[1] + 1, min(wr[1] + wr[3] - 2, ay + dy))
+                if (nx, ny) not in probe_pts:
+                    probe_pts.append((nx, ny))
+
+        def _detect_occluder() -> tuple[int, str]:
+            # 1. 先检查 Z 序上方的真实可见窗口（防 Electron/自绘窗上沿边框绕过单点 WindowFromPoint）
+            z_occ = _find_occluding_window_in_zorder(int(hwnd), ax, ay)
+            if z_occ:
+                return z_occ, _window_title(z_occ)
+            # 2. 再检查中心点与紧邻四点的命中归属
+            for px, py in probe_pts:
+                if not _point_belongs_to_hwnd(int(hwnd), px, py):
+                    h_at = int(_user32.WindowFromPoint(wt.POINT(px, py)) or 0)
+                    root_at = int(_user32.GetAncestor(h_at, GA_ROOT) or h_at) if h_at else 0
+                    if root_at and root_at != int(hwnd):
+                        return root_at, _window_title(root_at)
+                    return h_at, (_window_title(h_at) if h_at else "")
+            return 0, ""
+
+        occ_hwnd, occ_title = _detect_occluder()
+        if not occ_hwnd:
+            return None
+        # 如果挡住落点的是 Modot 自己的置顶监看小窗，立刻把它挪去远离目标点的角落再复核
+        if occ_title in self._SELF_MONITOR_TITLES:
+            if self._dodge_self_monitor_window(occ_hwnd, ax, ay):
+                occ_hwnd, occ_title = _detect_occluder()
+                if not occ_hwnd:
+                    return None
+        occ_label = occ_title or "其他前置窗口"
+        return dict(
+            ok=False,
+            status="target_occluded",
+            errorCode="target_occluded",
+            occluded=True,
+            occludedBy=occ_title,
+            inputOccupied=False,
+            pointerXY=[ax, ay],
+            error=(
+                f"目标点击位置 ({ax}, {ay}) 当前被窗口「{occ_label}」遮挡，"
+                "未借用鼠标也未执行点击。请先露出目标窗口对应区域后再试，切勿宣称已点到。"
+            ),
+        )
+
+    def _scroll_background_wheel_verified(
+        self,
+        hwnd: int,
+        *,
+        direction: str = "down",
+        delta: int | None = None,
+        region_bounds: list[int] | None = None,
+        el_bounds: list[int] | None = None,
+        settle_ms: int = 220,
+    ) -> dict:
+        """自绘窗口 UIA ScrollPattern 不可用时的纯后台滚轮兜底：不移动光标、不抢焦点，且以像素变动+OCR 核验是否真翻页。"""
+        if not IS_WINDOWS or not hwnd or not _user32.IsWindow(hwnd):
+            return dict(ok=False, errorCode="window_closed", inputOccupied=False, error="目标窗口已关闭")
+        if _user32.IsIconic(hwnd):
+            return dict(ok=False, errorCode="window_minimized", inputOccupied=False, error="目标窗口已最小化，无法滚动")
+        w_rect = _window_rect(hwnd)
+        w, h = w_rect[2], w_rect[3]
+        if w <= 0 or h <= 0:
+            return dict(ok=False, errorCode="empty_window_size", inputOccupied=False, error="目标窗口尺寸为空")
+
+        dir_l = str(direction or "down").strip().lower()
+        if dir_l not in {"up", "down"}:
+            return dict(
+                ok=False,
+                errorCode="control_not_actionable",
+                inputOccupied=False,
+                detail=f"控件未暴露横向 {dir_l} UIA 滚动模式，未静默使用真实键鼠。",
+            )
+        mag = abs(int(delta)) if delta else 480
+        signed_delta = mag if dir_l == "up" else -mag
+
+        if isinstance(region_bounds, (list, tuple)) and len(region_bounds) == 4:
+            rx, ry, rw, rh = [int(v) for v in region_bounds]
+            abs_x = w_rect[0] + max(4, min(w - 4, rx + max(1, rw) // 2))
+            abs_y = w_rect[1] + max(4, min(h - 4, ry + max(1, rh) // 2))
+            crop = [rx, ry, rw, rh]
+        elif isinstance(el_bounds, (list, tuple)) and len(el_bounds) == 4 and el_bounds[2] > 4 and el_bounds[3] > 4:
+            abs_x = int(el_bounds[0]) + int(el_bounds[2]) // 2
+            abs_y = int(el_bounds[1]) + int(el_bounds[3]) // 2
+            crop = None
+        else:
+            abs_x = w_rect[0] + w // 2
+            abs_y = w_rect[1] + h // 2
+            crop = None
+
+        before_cap = self._capture_single_window_png(hwnd, crop, zoom_scale=1.0, include_raw_png=True)
+        if not before_cap.get("ok"):
+            return dict(ok=False, errorCode="scroll_verify_capture_failed", inputOccupied=False,
+                        error=f"后台滚轮前抓帧失败：{before_cap.get('error')}")
+        before_png = before_cap.pop("_orig_png", b"")
+        before_hash = str(before_cap.get("frameHash") or "")
+
+        sent = _COOP.send_background_wheel(hwnd, abs_x, abs_y, signed_delta, user32=_user32)
+        if not sent:
+            return dict(
+                ok=False,
+                errorCode="scroll_no_effect",
+                inputOccupied=False,
+                scrollMethod="background_wheel",
+                screenChanged=False,
+                error="纯后台滚轮消息发送失败，未触碰鼠标。",
+            )
+        time.sleep(max(0.05, min(1.0, float(settle_ms) / 1000.0)))
+
+        after_cap = self._capture_single_window_png(hwnd, crop, zoom_scale=1.0, include_raw_png=True)
+        if not after_cap.get("ok"):
+            return dict(ok=False, errorCode="scroll_verify_capture_failed", inputOccupied=False,
+                        error=f"后台滚轮后抓帧失败：{after_cap.get('error')}")
+        after_png = after_cap.pop("_orig_png", b"")
+        after_hash = str(after_cap.get("frameHash") or "")
+        hash_dist = _OCR.frame_hash_distance(after_hash, before_hash)
+        pixel_ratio = _OCR.compute_pixel_change_ratio(before_png, after_png)
+        is_chromium_win = _is_chromium_window(_window_class(hwnd), "")
+        if is_chromium_win:
+            # QQ/Electron 等 Chromium 窗口易受未读红点或光标闪烁干扰，需要更明显的位移才确认后台滚轮生效
+            changed = (hash_dist >= 3) or (pixel_ratio >= 0.015)
+        else:
+            changed = (hash_dist > 1) or (pixel_ratio >= 0.0012)
+        if not changed:
+            return dict(
+                ok=False,
+                status="scroll_no_effect",
+                errorCode="scroll_no_effect",
+                inputOccupied=False,
+                scrollMethod="background_wheel",
+                screenChanged=False,
+                frameHashDistance=hash_dist,
+                pixelChangeRatio=round(pixel_ratio, 5),
+                error="已尝试纯后台滚轮（未动鼠标），但目标窗口画面未发生变化（可能已触顶/触底，或该控件不响应后台滚轮），请勿宣称已翻页。",
+            )
+
+        bg_supported = getattr(self, "_bg_wheel_supported_keys", None)
+        if isinstance(bg_supported, set):
+            bucket = self._scroll_region_bucket(crop, w)
+            bg_supported.add((int(hwnd), bucket, dir_l))
+
+        ocr_extra: dict = {}
+        ocr_worker = getattr(self, "_ocr", None)
+        if ocr_worker is not None and after_png:
+            crop_origin = tuple(after_cap.get("cropOrigin") or [0, 0])
+            ocr_scale = _choose_ocr_scale(
+                after_cap.get("origWidth", w), after_cap.get("origHeight", h), is_region=(crop is not None),
+            )
+            ocr_res = ocr_worker.recognize_png(after_png, offset_xy=crop_origin, scale=ocr_scale)
+            if ocr_res.get("ok"):
+                ocr_lines = ocr_res.get("lines") or []
+                ocr_text = _OCR.format_ocr_lines_text(ocr_lines)
+                ocr_extra = {
+                    "ocrLineCount": len(ocr_lines),
+                    "ocrClippedCount": sum(1 for ln in ocr_lines if ln.get("clipped")),
+                    "ocrLines": [
+                        {
+                            **{k: ln[k] for k in ("id", "text", "bounds", "center")},
+                            **({"clipped": True, "clippedEdges": ln["clippedEdges"]} if ln.get("clipped") else {}),
+                        }
+                        for ln in ocr_lines[:200]
+                    ],
+                    **({"ocrText": ocr_text[:6000]} if ocr_text else {}),
+                }
+        return dict(
+            ok=True,
+            status="scrolled_background_wheel",
+            inputOccupied=False,
+            focusStolenByApp=False,
+            scrollMethod="background_wheel",
+            direction=dir_l,
+            screenChanged=True,
+            frameHashDistance=hash_dist,
+            pixelChangeRatio=round(pixel_ratio, 5),
+            title=_window_title(hwnd),
+            windowBounds=dict(x=w_rect[0], y=w_rect[1], w=w, h=h),
+            pointerXY=[abs_x, abs_y],
+            visualOnlyNotice=_VISUAL_ONLY_NOTICE,
+            **ocr_extra,
+        )
+
+    def _check_snapshot_size_guard(self, hwnd: int | None, snapshot_version: str) -> dict | None:
+        """若传入了 snapshot_version 且目标窗口尺寸已经变化，立即作废旧坐标点击。"""
+        if not hwnd or not snapshot_version:
+            return None
+        snaps = getattr(self, "_snapshots", None) or {}
+        snap = snaps.get(snapshot_version)
+        if not snap or snap.get("hwnd") != hwnd:
+            return None
+        snap_size = snap.get("windowSize")
+        if not isinstance(snap_size, list) or len(snap_size) != 2:
+            return None
+        w_rect = _window_rect(hwnd)
+        cur_w, cur_h = w_rect[2], w_rect[3]
+        if abs(cur_w - int(snap_size[0])) > 4 or abs(cur_h - int(snap_size[1])) > 4:
+            return dict(
+                ok=False,
+                errorCode="window_resized",
+                staleSnapshot=True,
+                inputOccupied=False,
+                previousSize=snap_size,
+                currentSize=[cur_w, cur_h],
+                windowBounds=dict(x=w_rect[0], y=w_rect[1], w=cur_w, h=cur_h),
+                error=(
+                    f"目标窗口尺寸已由 {snap_size[0]}x{snap_size[1]} 变为 {cur_w}x{cur_h}，"
+                    "旧快照坐标已作废，未执行点击。请重新 desktop_observe 或改用 click_text 按文字点击。"
+                ),
+            )
+        return None
+
     def act_input(self, *, hwnd: int | None, steps: list[dict], relative_to_window: bool = True,
-                  check_active_user_input: bool = True, enable_physical_brake: bool = True) -> dict:
-        """执行真实系统键鼠动作序列（仅在用户/权限显式放行后调用）。
+                  check_active_user_input: bool = True, enable_physical_brake: bool = True,
+                  snapshot_version: str = "", anchor_text: str = "", region_bounds: list[int] | None = None,
+                  restore_cursor: bool = False, restore_focus: bool = False,
+                  cooperative: bool = False, auto_foreground: bool = False, check_occlusion: bool = False,
+                  emit_release: bool = True,
+                  notice_ms: int | None = None,
+                  idle_wait_ms: int = _COOP.DEFAULT_MOUSE_IDLE_MS,
+                  typing_idle_ms: int = _COOP.DEFAULT_TYPING_IDLE_MS,
+                  max_wait_ms: int = _COOP.DEFAULT_MAX_WAIT_MS,
+                  max_yields: int = _COOP.DEFAULT_MAX_YIELDS,
+                  status_path: str = "") -> dict:
+        """执行真实系统键鼠动作序列（支持切前台倒计时预告、全程键鼠归属提示、1ms 零拔河让路与稳定操控）。
 
         特性：
-            - 文字输入使用 `KEYEVENTF_UNICODE`，完整支持中文且 0 污染系统剪贴板；
-            - 启动前检测物理鼠标按键与修饰键，若用户正按住拖动则退让返回 `user_input_active`；
-            - 运行中只忽略本次动作的回送，用户移动、点击或按键即停手。
+            - 窗口尺寸护栏：传 `snapshot_version` 时先核对当前窗口宽高，尺寸变化即作废旧点击；
+            - 点前文字锚定：传 `anchor_text` 时先抓实时帧做本地 OCR 复核位置，漂移则追随实时坐标，消失则拒点；
+            - 预告先行 + 稳定接管（`cooperative=True, auto_foreground=True`）：需要切前台或首次借用键鼠前，
+              在屏幕顶部居中展示 1.5s 实时倒计时条（动鼠暂缓、按 Esc 立刻取消且绝不切窗）；倒计时结束后再礼貌
+              将目标窗切至前台并二次校验遮挡，连招期间不再反复闪切焦点；
+            - 全程键鼠归属提示：操作中明示「Modot 正在使用键鼠」，让出时明示「键鼠已还给你」，完成后短暂提示
+              「Modot 已用完并归还键鼠」并自动隐去。
         """
         if not IS_WINDOWS:
             return dict(ok=False, errorCode="unsupported_os", error="仅支持 Windows")
@@ -1829,212 +2957,511 @@ class DesktopHelperEngine:
                 return dict(ok=False, errorCode="elevated_target", inputOccupied=False,
                             error="目标窗口为管理员权限，需经用户同意并通过原生 UAC 提权助手后再输入。")
 
-        if check_active_user_input:
+        resized_err = self._check_snapshot_size_guard(hwnd, snapshot_version)
+        if resized_err is not None:
+            return resized_err
+
+        effective_steps = [dict(s) if isinstance(s, dict) else s for s in (steps or [])]
+        coop = self._get_coop() if cooperative else None
+        target_title = _window_title(hwnd) if (cooperative and hwnd) else ""
+        needs_fg_initially = bool(cooperative and auto_foreground and hwnd and int(_user32.GetForegroundWindow() or 0) != int(hwnd))
+        first_notice_ms = 0
+        if cooperative and coop is not None:
+            if notice_ms is not None:
+                first_notice_ms = max(0, int(notice_ms))
+            elif needs_fg_initially or coop.needs_pre_notice():
+                first_notice_ms = _COOP.DEFAULT_NOTICE_MS
+
+        # 若非协作模式，保留原有的毫秒级按住检测（兼顾既有单元测试语义）
+        if not cooperative and check_active_user_input:
             for vk in (0x01, 0x02, 0x10, 0x11, 0x12):  # LBUTTON, RBUTTON, SHIFT, CTRL, ALT
                 if _user32.GetAsyncKeyState(vk) & 0x8000:
                     return dict(ok=False, status="user_input_active", inputOccupied=False,
                                 error="检测到用户正在按住鼠标或快捷键，已推迟键鼠接管，请松手后重试。")
 
-        w_rect = _window_rect(hwnd) if (hwnd and relative_to_window) else [0, 0, 0, 0]
+        start_idx = 0
+        yield_count = 0
+        total_wait_ms = 0
+        total_borrow_ms = 0
+        noticed_any = False
+        cursor_restored_any = False
+        focus_restored_any = False
+        anchor_verified: dict | None = None
+        required_idle_ms = max(0, int(idle_wait_ms))
+        overall_deadline = time.monotonic() + max(0.5, float(max_wait_ms) / 1000.0)
+        attempt = 0
 
-        def _xy(step: dict, kx: str = "x", ky: str = "y") -> tuple[int, int]:
-            return int(w_rect[0] + int(step[kx])), int(w_rect[1] + int(step[ky]))
+        def _clear_coop_state() -> None:
+            self._emit_coop_status(hwnd, status_path, "cleared", "")
 
-        abort_ev = threading.Event()
-        abort_reason = ""
-        # Windows 可能把用户的鼠标和 Esc 也标成注入事件。
-        # 只忽略本次 SendInput 在 dwExtraInfo 中带回的标记。
-        input_tag = (uuid.uuid4().int & 0xFFFFFFFF) or 1
+        def _check_steps_occlusion(from_idx: int) -> dict | None:
+            if not check_occlusion or not hwnd:
+                return None
+            wr = _window_rect(hwnd) if relative_to_window else [0, 0, 0, 0]
+            for st in effective_steps[from_idx:]:
+                if not isinstance(st, dict):
+                    continue
+                sk = str(st.get("action") or st.get("type") or "").lower()
+                if sk in {"click", "click_at", "double_click", "right_click"} and st.get("x") is not None and st.get("y") is not None:
+                    ax = int(wr[0] + int(st["x"]))
+                    ay = int(wr[1] + int(st["y"]))
+                    occ = self._check_point_occlusion(hwnd, ax, ay)
+                    if occ is not None:
+                        return occ
+                elif sk == "drag":
+                    if "from_x" in st and "from_y" in st:
+                        ax, ay = int(wr[0] + int(st["from_x"])), int(wr[1] + int(st["from_y"]))
+                    elif isinstance(st.get("from"), list) and len(st["from"]) == 2:
+                        ax, ay = int(wr[0] + int(st["from"][0])), int(wr[1] + int(st["from"][1]))
+                    else:
+                        continue
+                    occ = self._check_point_occlusion(hwnd, ax, ay)
+                    if occ is not None:
+                        return occ
+            return None
 
-        def stop(reason: str) -> None:
-            nonlocal abort_reason
-            if not abort_ev.is_set():
-                abort_reason = reason
-                abort_ev.set()
+        # 若明确禁止自动切前台（如非协作或手动关闭 auto_foreground），动手前即直接拦截被遮挡目标
+        if not anchor_text and not auto_foreground:
+            pre_occ = _check_steps_occlusion(0)
+            if pre_occ is not None:
+                return pre_occ
 
-        def send_mouse(x: int, y: int, flags: int, wheel: int = 0) -> None:
-            if abort_ev.is_set() and not (flags & (MOUSEEVENTF_LEFTUP | MOUSEEVENTF_RIGHTUP)):
-                return
-            vx = _user32.GetSystemMetrics(76)  # SM_XVIRTUALSCREEN
-            vy = _user32.GetSystemMetrics(77)  # SM_YVIRTUALSCREEN
-            vw = max(1, _user32.GetSystemMetrics(78))  # SM_CXVIRTUALSCREEN
-            vh = max(1, _user32.GetSystemMetrics(79))  # SM_CYVIRTUALSCREEN
-            nx = int(round((x - vx) * 65535.0 / max(1, vw - 1)))
-            ny = int(round((y - vy) * 65535.0 / max(1, vh - 1)))
-            inp = INPUT()
-            inp.type = INPUT_MOUSE
-            flags |= MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
-            inp.u.mi = MOUSEINPUT(nx, ny, wheel & 0xFFFFFFFF, flags, 0, input_tag)
-            if not _user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT)):
-                stop("input_failed")
+        while True:
+            if cooperative and coop is not None and check_active_user_input:
+                will_take_fg = bool(auto_foreground and hwnd and int(_user32.GetForegroundWindow() or 0) != int(hwnd))
+                rem_wait_ms = max(50, int((overall_deadline - time.monotonic()) * 1000))
+                slot = coop.wait_for_slot(
+                    required_idle_ms=required_idle_ms,
+                    notice_ms=(first_notice_ms if attempt == 0 else 0),
+                    max_wait_ms=rem_wait_ms,
+                    on_progress=lambda stg, lbl, prog: self._emit_coop_status(hwnd, status_path, stg, lbl, progress=prog),
+                    target_title=target_title,
+                    will_take_foreground=will_take_fg,
+                )
+                total_wait_ms += int(slot.get("waitedMs") or 0)
+                noticed_any = noticed_any or bool(slot.get("noticed"))
+                if not slot.get("ok"):
+                    reason = str(slot.get("reason") or "user_busy_timeout")
+                    self._emit_coop_released(hwnd, status_path, cancelled=(reason == "physical_key_esc"))
+                    err_msg = (
+                        "用户按下 Esc 取消了键鼠借用，后续操作已停止。"
+                        if reason == "physical_key_esc"
+                        else "检测到用户持续在操作键鼠或菜单，已礼貌让出控制权，稍后空闲时可重试。"
+                    )
+                    return dict(
+                        ok=False,
+                        status="reclaimed_by_user",
+                        errorCode="reclaimed_by_user",
+                        reclaimedByUser=True,
+                        reason=reason,
+                        inputOccupied=False,
+                        cooperativeMode=True,
+                        yieldCount=yield_count,
+                        idleWaitMs=total_wait_ms,
+                        borrowDurationMs=total_borrow_ms,
+                        noticed=noticed_any,
+                        completedStepIndex=start_idx,
+                        totalSteps=len(effective_steps),
+                        error=err_msg,
+                    )
+                if hwnd and not _user32.IsWindow(hwnd):
+                    _clear_coop_state()
+                    return dict(ok=False, errorCode="window_closed", error="目标窗口已关闭")
+                resized_err = self._check_snapshot_size_guard(hwnd, snapshot_version)
+                if resized_err is not None:
+                    _clear_coop_state()
+                    return resized_err
 
-        def send_key(vk: int, scan: int = 0, *, up: bool = False) -> bool:
-            inp = INPUT()
-            inp.type = INPUT_KEYBOARD
-            flags = KEYEVENTF_UNICODE if not vk else 0
-            if up:
-                flags |= KEYEVENTF_KEYUP
-            inp.u.ki = KEYBDINPUT(vk, scan, flags, 0, input_tag)
-            # 系统键盘发往前台窗口。每次按下前复查，切窗后只允许释放已经按下的键。
-            if not up:
-                if abort_ev.is_set():
-                    return False
-                if hwnd and _user32.GetForegroundWindow() != hwnd:
-                    stop("target_focus_lost")
-                    return False
-            if not _user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT)):
-                stop("input_failed")
-                return False
-            return True
+            attempt += 1
+            fg_before = int(_user32.GetForegroundWindow() or 0) if (restore_focus or cooperative or auto_foreground) else 0
+            if cooperative:
+                t_short = target_title[:10].strip()
+                self._emit_coop_status(
+                    hwnd,
+                    status_path,
+                    "borrowing",
+                    f"{t_short} 前台操作中" if t_short else "前台操作中",
+                )
 
-        hook_thread = None
-        hook_tid = [0]
-        hook_ready = threading.Event()
+            # 预告结束且确认用户空闲后，若目标窗不在前台且允许自动切前台，再礼貌切至前台并短暂等合成稳定
+            if cooperative and auto_foreground and hwnd and fg_before != hwnd:
+                _COOP.activate_window_briefly(hwnd, user32=_user32, kernel32=_kernel32)
+                settle_end = time.monotonic() + 0.15
+                while time.monotonic() < settle_end:
+                    if coop is not None and coop.is_escape_pressed():
+                        self._emit_coop_released(hwnd, status_path, cancelled=True)
+                        return dict(
+                            ok=False,
+                            status="reclaimed_by_user",
+                            errorCode="reclaimed_by_user",
+                            reclaimedByUser=True,
+                            reason="physical_key_esc",
+                            inputOccupied=False,
+                            cooperativeMode=True,
+                            yieldCount=yield_count,
+                            idleWaitMs=total_wait_ms,
+                            borrowDurationMs=total_borrow_ms,
+                            noticed=noticed_any,
+                            completedStepIndex=start_idx,
+                            totalSteps=len(effective_steps),
+                            error="用户按下 Esc 取消了操作，键鼠已交还给你。",
+                        )
+                    time.sleep(0.015)
 
-        if enable_physical_brake:
-            def _hook_loop():
-                hook_tid[0] = _kernel32.GetCurrentThreadId()
-                HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wt.WPARAM, wt.LPARAM)
-
-                def _mouse_cb(nCode, wParam, lParam):
-                    if nCode >= 0 and lParam:
-                        st = ctypes.cast(lParam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
-                        if st.dwExtraInfo != input_tag:
-                            if wParam in (WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN):
-                                stop("physical_mouse_click")
-                            elif wParam == WM_MOUSEMOVE:
-                                stop("physical_mouse_move")
-                    return _user32.CallNextHookEx(None, nCode, wParam, lParam)
-
-                def _kb_cb(nCode, wParam, lParam):
-                    if nCode >= 0 and lParam:
-                        st = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
-                        if st.dwExtraInfo != input_tag and wParam in (WM_KEYDOWN, WM_SYSKEYDOWN):
-                            stop("physical_key_esc" if st.vkCode == 0x1B else "physical_key_press")
-                    return _user32.CallNextHookEx(None, nCode, wParam, lParam)
-
-                m_proc = HOOKPROC(_mouse_cb)
-                k_proc = HOOKPROC(_kb_cb)
-                hm = _user32.SetWindowsHookExW(WH_MOUSE_LL, m_proc, None, 0)
-                hk = _user32.SetWindowsHookExW(WH_KEYBOARD_LL, k_proc, None, 0)
-                hook_ready.set()
-                msg = wt.MSG()
-                while _user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-                    _user32.TranslateMessage(ctypes.byref(msg))
-                    _user32.DispatchMessageW(ctypes.byref(msg))
-                if hm:
-                    _user32.UnhookWindowsHookEx(hm)
-                if hk:
-                    _user32.UnhookWindowsHookEx(hk)
-
-            hook_thread = threading.Thread(target=_hook_loop, daemon=True)
-            hook_thread.start()
-            hook_ready.wait(1.0)
-
-        held_vks: list[int] = []
-        held_mouse_up: int | None = None
-        completed = 0
-        try:
-            for idx, step in enumerate(steps or []):
-                if abort_ev.is_set():
-                    break
-                kind = str(step.get("action") or step.get("type") or "").lower()
-                if kind == "move":
-                    x, y = _xy(step)
-                    send_mouse(x, y, MOUSEEVENTF_MOVE)
-                elif kind in {"click", "click_at", "double_click", "right_click"}:
-                    x, y = _xy(step)
-                    down, up = (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP) if kind == "right_click" else (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
-                    count = 2 if kind == "double_click" else 1
-                    send_mouse(x, y, MOUSEEVENTF_MOVE)
-                    for _ in range(count):
-                        if abort_ev.is_set():
+            # 首次进入（或协作让路后重试锚定点击）核对点前实时文字，避免列表滚动后错点
+            if hwnd and anchor_text and effective_steps and start_idx == 0:
+                cap = self._capture_single_window_png(hwnd, region_bounds, zoom_scale=1.0, include_raw_png=True)
+                if not cap.get("ok"):
+                    _clear_coop_state()
+                    return cap
+                orig_png = cap.pop("_orig_png", b"")
+                crop_origin = tuple(cap.get("cropOrigin") or [0, 0])
+                ocr_scale = _choose_ocr_scale(
+                    cap.get("origWidth", 0), cap.get("origHeight", 0), is_region=(region_bounds is not None),
+                )
+                ocr_res = self._ocr.recognize_png(orig_png, offset_xy=crop_origin, scale=ocr_scale)
+                if not ocr_res.get("ok"):
+                    _clear_coop_state()
+                    return dict(ok=False, errorCode="ocr_unavailable", inputOccupied=False,
+                                error=f"点前实时文字核对失败：{ocr_res.get('error')}")
+                hits = _OCR.match_ocr_targets(ocr_res.get("lines") or [], anchor_text, region_bounds=region_bounds)
+                if not hits:
+                    _clear_coop_state()
+                    return dict(
+                        ok=False,
+                        errorCode="stale_snapshot",
+                        staleSnapshot=True,
+                        inputOccupied=False,
+                        visibleSample=[ln["text"] for ln in (ocr_res.get("lines") or [])[:16]],
+                        error=f"点前复核发现当前画面已无文字「{anchor_text}」，旧坐标已作废，未执行点击。",
+                    )
+                best = hits[0]
+                anchor_verified = best
+                if relative_to_window:
+                    for step in effective_steps:
+                        if isinstance(step, dict) and str(step.get("action") or step.get("type") or "").lower() in {"click", "click_at", "double_click", "right_click"}:
+                            step["x"], step["y"] = int(best["center"][0]), int(best["center"][1])
                             break
-                        held_mouse_up = up
-                        send_mouse(x, y, down)
-                        abort_ev.wait(0.02)
-                        send_mouse(x, y, up)
-                        held_mouse_up = None
-                elif kind == "drag":
-                    x1, y1 = _xy(step, "from_x", "from_y") if "from_x" in step else (w_rect[0] + int(step["from"][0]), w_rect[1] + int(step["from"][1]))
-                    x2, y2 = _xy(step, "to_x", "to_y") if "to_x" in step else (w_rect[0] + int(step["to"][0]), w_rect[1] + int(step["to"][1]))
-                    send_mouse(x1, y1, MOUSEEVENTF_MOVE)
-                    if abort_ev.is_set():
-                        break
-                    held_mouse_up = MOUSEEVENTF_LEFTUP
-                    send_mouse(x1, y1, MOUSEEVENTF_LEFTDOWN)
-                    segs = max(4, min(20, int(step.get("steps") or 8)))
-                    for s_i in range(1, segs + 1):
-                        if abort_ev.is_set():
-                            break
-                        ix = int(x1 + (x2 - x1) * s_i / segs)
-                        iy = int(y1 + (y2 - y1) * s_i / segs)
-                        send_mouse(ix, iy, MOUSEEVENTF_MOVE)
-                        abort_ev.wait(0.015)
-                    if abort_ev.is_set():
-                        break
-                    send_mouse(x2, y2, MOUSEEVENTF_LEFTUP)
-                    held_mouse_up = None
-                elif kind == "scroll_at":
-                    x, y = _xy(step)
-                    delta = int(step.get("delta") or -120)
-                    send_mouse(x, y, MOUSEEVENTF_MOVE)
-                    send_mouse(x, y, MOUSEEVENTF_WHEEL, wheel=delta)
-                elif kind == "type_text":
-                    for ch in str(step.get("text") or ""):
-                        vk, scan = (0x0D, 0) if ch == "\n" else (0, ord(ch))
-                        if not send_key(vk, scan):
-                            break
-                        send_key(vk, scan, up=True)
-                elif kind == "keypress":
-                    combo = [tok.strip().lower() for tok in str(step.get("key") or step.get("keys") or "").split("+") if tok.strip()]
-                    vks = [VK_MAP[k] for k in combo if k in VK_MAP]
-                    if not vks:
-                        return dict(ok=False, errorCode="unknown_key", completedStepIndex=completed,
-                                    error=f"未识别按键：{step.get('key') or step.get('keys')}")
-                    for vk in vks:
-                        if not send_key(vk):
-                            break
-                        held_vks.append(vk)
-                    abort_ev.wait(0.02)
-                    while held_vks:
-                        send_key(held_vks.pop(), up=True)
-                elif kind == "wait_ms":
-                    ms = max(0, min(5000, int(step.get("ms") or 100)))
-                    abort_ev.wait(ms / 1000.0)
-                else:
-                    return dict(ok=False, errorCode="unsupported_input_step", completedStepIndex=completed,
-                                error=f"不支持的键鼠动作：{kind}")
+
+            # 真正下发 SendInput 前再次硬核验遮挡：即便切前台后仍被置顶弹窗遮挡，也绝不盲点
+            live_occ = _check_steps_occlusion(start_idx)
+            if live_occ is not None:
+                _clear_coop_state()
+                return live_occ
+
+            orig_cursor = wt.POINT()
+            has_orig_cursor = bool(restore_cursor and _user32.GetCursorPos(ctypes.byref(orig_cursor)))
+            w_rect = _window_rect(hwnd) if (hwnd and relative_to_window) else [0, 0, 0, 0]
+
+            # 协作模式下若首步就是键盘输入且目标尚未在前台，确认空闲后短时切焦给目标窗
+            if cooperative and hwnd and start_idx < len(effective_steps):
+                first_k = str((effective_steps[start_idx] or {}).get("action") or (effective_steps[start_idx] or {}).get("type") or "").lower()
+                if first_k in {"type_text", "keypress"} and int(_user32.GetForegroundWindow() or 0) != hwnd:
+                    _COOP.activate_window_briefly(hwnd, user32=_user32, kernel32=_kernel32)
+
+            def _xy(step: dict, kx: str = "x", ky: str = "y") -> tuple[int, int]:
+                return int(w_rect[0] + int(step[kx])), int(w_rect[1] + int(step[ky]))
+
+            abort_ev = threading.Event()
+            abort_reason = ""
+            # Windows 可能把用户的鼠标和 Esc 也标成注入事件。
+            # 只忽略本次 SendInput 在 dwExtraInfo 中带回的标记。
+            input_tag = (uuid.uuid4().int & 0xFFFFFFFF) or 1
+            sent_any = False
+
+            def stop(reason: str) -> None:
+                nonlocal abort_reason
                 if not abort_ev.is_set():
-                    completed = idx + 1
-        finally:
-            # 无论是否被物理中断，必须释放所有可能仍处于按下状态的虚拟键鼠，杜绝卡键
-            if held_mouse_up is not None:
-                pt = wt.POINT()
-                _user32.GetCursorPos(ctypes.byref(pt))
-                send_mouse(pt.x, pt.y, held_mouse_up)
-            for vk in reversed(held_vks):
-                send_key(vk, up=True)
-            if hook_tid[0]:
-                _user32.PostThreadMessageW(hook_tid[0], WM_QUIT, 0, 0)
-            if hook_thread:
-                hook_thread.join(timeout=0.5)
+                    abort_reason = reason
+                    abort_ev.set()
 
-        if abort_reason in {"target_focus_lost", "input_failed"}:
-            ov = getattr(self, "_overlay", None)
-            if ov is not None:
-                ov.clear()
-            return dict(
-                ok=False, status=abort_reason, errorCode=abort_reason,
-                inputOccupied=False, completedStepIndex=completed, totalSteps=len(steps),
-                error=("目标窗口已失去焦点，已停止输入。请核对已输入的内容。"
-                       if abort_reason == "target_focus_lost"
-                       else "Windows 未接受输入，已停止后续操作。请核对已完成的部分。"),
+            def send_mouse(x: int, y: int, flags: int, wheel: int = 0) -> None:
+                nonlocal sent_any
+                if abort_ev.is_set() and not (flags & (MOUSEEVENTF_LEFTUP | MOUSEEVENTF_RIGHTUP)):
+                    return
+                vx = _user32.GetSystemMetrics(76)  # SM_XVIRTUALSCREEN
+                vy = _user32.GetSystemMetrics(77)  # SM_YVIRTUALSCREEN
+                vw = max(1, _user32.GetSystemMetrics(78))  # SM_CXVIRTUALSCREEN
+                vh = max(1, _user32.GetSystemMetrics(79))  # SM_CYVIRTUALSCREEN
+                nx = int(round((x - vx) * 65535.0 / max(1, vw - 1)))
+                ny = int(round((y - vy) * 65535.0 / max(1, vh - 1)))
+                inp = INPUT()
+                inp.type = INPUT_MOUSE
+                flags |= MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
+                inp.u.mi = MOUSEINPUT(nx, ny, wheel & 0xFFFFFFFF, flags, 0, input_tag)
+                sent_any = True
+                if not _user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT)):
+                    stop("input_failed")
+
+            def send_key(vk: int, scan: int = 0, *, up: bool = False) -> bool:
+                nonlocal sent_any
+                inp = INPUT()
+                inp.type = INPUT_KEYBOARD
+                flags = KEYEVENTF_UNICODE if not vk else 0
+                if up:
+                    flags |= KEYEVENTF_KEYUP
+                inp.u.ki = KEYBDINPUT(vk, scan, flags, 0, input_tag)
+                # 系统键盘发往前台窗口。每次按下前复查，切窗后只允许释放已经按下的键。
+                if not up:
+                    if abort_ev.is_set():
+                        return False
+                    if hwnd and _user32.GetForegroundWindow() != hwnd:
+                        stop("target_focus_lost")
+                        return False
+                sent_any = True
+                if not _user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT)):
+                    stop("input_failed")
+                    return False
+                return True
+
+            hook_thread = None
+            hook_tid = [0]
+            hook_ready = threading.Event()
+
+            if enable_physical_brake:
+                def _hook_loop():
+                    hook_tid[0] = _kernel32.GetCurrentThreadId()
+                    HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wt.WPARAM, wt.LPARAM)
+
+                    def _mouse_cb(nCode, wParam, lParam):
+                        if nCode >= 0 and lParam:
+                            st = ctypes.cast(lParam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+                            if st.dwExtraInfo != input_tag:
+                                if wParam in (WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN):
+                                    stop("physical_mouse_click")
+                                elif wParam == WM_MOUSEMOVE:
+                                    stop("physical_mouse_move")
+                        return _user32.CallNextHookEx(None, nCode, wParam, lParam)
+
+                    def _kb_cb(nCode, wParam, lParam):
+                        if nCode >= 0 and lParam:
+                            st = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                            if st.dwExtraInfo != input_tag and wParam in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                                stop("physical_key_esc" if st.vkCode == 0x1B else "physical_key_press")
+                        return _user32.CallNextHookEx(None, nCode, wParam, lParam)
+
+                    m_proc = HOOKPROC(_mouse_cb)
+                    k_proc = HOOKPROC(_kb_cb)
+                    hm = _user32.SetWindowsHookExW(WH_MOUSE_LL, m_proc, None, 0)
+                    hk = _user32.SetWindowsHookExW(WH_KEYBOARD_LL, k_proc, None, 0)
+                    hook_ready.set()
+                    msg = wt.MSG()
+                    while _user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                        _user32.TranslateMessage(ctypes.byref(msg))
+                        _user32.DispatchMessageW(ctypes.byref(msg))
+                    if hm:
+                        _user32.UnhookWindowsHookEx(hm)
+                    if hk:
+                        _user32.UnhookWindowsHookEx(hk)
+
+                hook_thread = threading.Thread(target=_hook_loop, daemon=True)
+                hook_thread.start()
+                hook_ready.wait(1.0)
+
+            held_vks: list[int] = []
+            held_mouse_up: int | None = None
+            completed = start_idx
+            current_idx = start_idx
+            step_mutated = False
+            partial_text_sent = False
+            invalid_step_err: dict | None = None
+            borrow_t0 = time.monotonic()
+
+            try:
+                for idx in range(start_idx, len(effective_steps)):
+                    if abort_ev.is_set():
+                        break
+                    current_idx = idx
+                    step_mutated = False
+                    step = effective_steps[idx]
+                    kind = str(step.get("action") or step.get("type") or "").lower()
+                    if kind == "move":
+                        x, y = _xy(step)
+                        send_mouse(x, y, MOUSEEVENTF_MOVE)
+                    elif kind in {"click", "click_at", "double_click", "right_click"}:
+                        x, y = _xy(step)
+                        down, up = (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP) if kind == "right_click" else (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
+                        count = 2 if kind == "double_click" else 1
+                        send_mouse(x, y, MOUSEEVENTF_MOVE)
+                        for _ in range(count):
+                            if abort_ev.is_set():
+                                break
+                            held_mouse_up = up
+                            step_mutated = True
+                            send_mouse(x, y, down)
+                            abort_ev.wait(0.012 if cooperative else 0.02)
+                            send_mouse(x, y, up)
+                            held_mouse_up = None
+                    elif kind == "drag":
+                        x1, y1 = _xy(step, "from_x", "from_y") if "from_x" in step else (w_rect[0] + int(step["from"][0]), w_rect[1] + int(step["from"][1]))
+                        x2, y2 = _xy(step, "to_x", "to_y") if "to_x" in step else (w_rect[0] + int(step["to"][0]), w_rect[1] + int(step["to"][1]))
+                        send_mouse(x1, y1, MOUSEEVENTF_MOVE)
+                        if abort_ev.is_set():
+                            break
+                        held_mouse_up = MOUSEEVENTF_LEFTUP
+                        step_mutated = True
+                        send_mouse(x1, y1, MOUSEEVENTF_LEFTDOWN)
+                        segs = max(4, min(20, int(step.get("steps") or 8)))
+                        for s_i in range(1, segs + 1):
+                            if abort_ev.is_set():
+                                break
+                            ix = int(x1 + (x2 - x1) * s_i / segs)
+                            iy = int(y1 + (y2 - y1) * s_i / segs)
+                            send_mouse(ix, iy, MOUSEEVENTF_MOVE)
+                            abort_ev.wait(0.015)
+                        if abort_ev.is_set():
+                            break
+                        send_mouse(x2, y2, MOUSEEVENTF_LEFTUP)
+                        held_mouse_up = None
+                    elif kind == "scroll_at":
+                        x, y = _xy(step)
+                        delta = int(step.get("delta") or -120)
+                        send_mouse(x, y, MOUSEEVENTF_MOVE)
+                        if abort_ev.is_set():
+                            break
+                        step_mutated = True
+                        send_mouse(x, y, MOUSEEVENTF_WHEEL, wheel=delta)
+                    elif kind == "type_text":
+                        sent_chars = 0
+                        for ch in str(step.get("text") or ""):
+                            vk, scan = (0x0D, 0) if ch == "\n" else (0, ord(ch))
+                            if not send_key(vk, scan):
+                                break
+                            sent_chars += 1
+                            step_mutated = True
+                            send_key(vk, scan, up=True)
+                        if abort_ev.is_set() and sent_chars > 0:
+                            partial_text_sent = True
+                    elif kind == "keypress":
+                        combo = [tok.strip().lower() for tok in str(step.get("key") or step.get("keys") or "").split("+") if tok.strip()]
+                        vks = [VK_MAP[k] for k in combo if k in VK_MAP]
+                        if not vks:
+                            invalid_step_err = dict(ok=False, errorCode="unknown_key", completedStepIndex=completed,
+                                                    error=f"未识别按键：{step.get('key') or step.get('keys')}")
+                            break
+                        for vk in vks:
+                            if not send_key(vk):
+                                break
+                            step_mutated = True
+                            held_vks.append(vk)
+                        abort_ev.wait(0.015 if cooperative else 0.02)
+                        while held_vks:
+                            send_key(held_vks.pop(), up=True)
+                    elif kind == "wait_ms":
+                        ms = max(0, min(5000, int(step.get("ms") or 100)))
+                        abort_ev.wait(ms / 1000.0)
+                    else:
+                        invalid_step_err = dict(ok=False, errorCode="unsupported_input_step", completedStepIndex=completed,
+                                                error=f"不支持的键鼠动作：{kind}")
+                        break
+                    if not abort_ev.is_set():
+                        completed = idx + 1
+            finally:
+                # 无论是否被物理中断，必须释放所有可能仍处于按下状态的虚拟键鼠，杜绝卡键
+                if held_mouse_up is not None:
+                    pt = wt.POINT()
+                    _user32.GetCursorPos(ctypes.byref(pt))
+                    send_mouse(pt.x, pt.y, held_mouse_up)
+                for vk in reversed(held_vks):
+                    send_key(vk, up=True)
+                if hook_tid[0]:
+                    _user32.PostThreadMessageW(hook_tid[0], WM_QUIT, 0, 0)
+                if hook_thread:
+                    hook_thread.join(timeout=0.5)
+                total_borrow_ms += int(round((time.monotonic() - borrow_t0) * 1000))
+                # 零拔河原则：用户晃动或点击鼠标打断时，绝不把光标反向拽回旧坐标
+                user_moved_mouse = abort_ev.is_set() and abort_reason in {"physical_mouse_move", "physical_mouse_click"}
+                if has_orig_cursor and not user_moved_mouse and (not abort_ev.is_set() or cooperative):
+                    try:
+                        if _user32.SetCursorPos(int(orig_cursor.x), int(orig_cursor.y)):
+                            cursor_restored_any = True
+                    except Exception:
+                        pass
+                # 仅在「原本焦在用户窗口、被本次动作临时切到目标窗」时才安全归还前台焦点
+                if restore_focus and fg_before and fg_before != hwnd:
+                    if _COOP.restore_foreground_window(fg_before, hwnd, user32=_user32, kernel32=_kernel32):
+                        focus_restored_any = True
+                if coop is not None and sent_any and not abort_ev.is_set():
+                    coop.mark_synthetic_input_done()
+
+            if invalid_step_err is not None:
+                _clear_coop_state()
+                return invalid_step_err
+
+            if not abort_ev.is_set():
+                if cooperative and emit_release:
+                    self._emit_coop_released(hwnd, status_path, cancelled=False, focus_restored=focus_restored_any)
+                elif not cooperative:
+                    _clear_coop_state()
+                return dict(
+                    ok=True,
+                    status="completed_by_host_input",
+                    inputOccupied=True,
+                    completedStepIndex=completed,
+                    totalSteps=len(effective_steps),
+                    **({"cursorRestored": True} if (cursor_restored_any or has_orig_cursor) else {}),
+                    **({"focusRestored": True} if focus_restored_any else {}),
+                    **({"cooperativeMode": True, "yieldCount": yield_count, "idleWaitMs": total_wait_ms,
+                        "borrowDurationMs": total_borrow_ms, "noticed": noticed_any} if cooperative else {}),
+                    **({"anchorVerified": anchor_verified} if anchor_verified else {}),
+                )
+
+            if abort_reason in {"target_focus_lost", "input_failed"}:
+                if cooperative and emit_release:
+                    self._emit_coop_released(hwnd, status_path, cancelled=False)
+                else:
+                    _clear_coop_state()
+                return dict(
+                    ok=False, status=abort_reason, errorCode=abort_reason,
+                    inputOccupied=False, completedStepIndex=completed, totalSteps=len(effective_steps),
+                    **({"cooperativeMode": True, "yieldCount": yield_count, "idleWaitMs": total_wait_ms} if cooperative else {}),
+                    error=("目标窗口已失去焦点，已停止输入。请核对已输入的内容。"
+                           if abort_reason == "target_focus_lost"
+                           else "Windows 未接受输入，已停止后续操作。请核对已完成的部分。"),
+                )
+
+            # 协作式让路 + 原地续跑：Esc 永远彻底中止；半句打字中断也不盲目续打；其余动作礼貌等用户空闲后接回
+            can_auto_resume = (
+                cooperative
+                and coop is not None
+                and abort_reason in {"physical_mouse_move", "physical_mouse_click", "physical_key_press"}
+                and not partial_text_sent
+                and yield_count < max(0, int(max_yields))
+                and time.monotonic() < overall_deadline
             )
-        if abort_ev.is_set():
-            ov = getattr(self, "_overlay", None)
-            if ov is not None:
-                ov.clear()
+            if can_auto_resume:
+                start_idx = (current_idx + 1) if step_mutated else current_idx
+                if start_idx >= len(effective_steps):
+                    if emit_release:
+                        self._emit_coop_released(hwnd, status_path, cancelled=False, focus_restored=focus_restored_any)
+                    return dict(
+                        ok=True,
+                        status="completed_by_host_input",
+                        inputOccupied=True,
+                        completedStepIndex=len(effective_steps),
+                        totalSteps=len(effective_steps),
+                        cooperativeMode=True,
+                        yieldCount=yield_count,
+                        idleWaitMs=total_wait_ms,
+                        borrowDurationMs=total_borrow_ms,
+                        noticed=noticed_any,
+                        **({"cursorRestored": True} if cursor_restored_any else {}),
+                        **({"focusRestored": True} if focus_restored_any else {}),
+                        **({"anchorVerified": anchor_verified} if anchor_verified else {}),
+                    )
+                yield_count += 1
+                required_idle_ms = (
+                    max(int(typing_idle_ms), int(idle_wait_ms))
+                    if abort_reason == "physical_key_press"
+                    else max(0, int(idle_wait_ms))
+                )
+                self._emit_coop_status(hwnd, status_path, "yielding", "已让出 · 等你停手")
+                continue
+
+            if cooperative and emit_release:
+                self._emit_coop_released(hwnd, status_path, cancelled=(abort_reason == "physical_key_esc"))
+            else:
+                _clear_coop_state()
             return dict(
                 ok=False,
                 status="reclaimed_by_user",
@@ -2043,15 +3470,696 @@ class DesktopHelperEngine:
                 reason=abort_reason,
                 inputOccupied=False,
                 completedStepIndex=completed,
-                totalSteps=len(steps or []),
+                totalSteps=len(effective_steps),
+                **({"cooperativeMode": True, "yieldCount": yield_count, "idleWaitMs": total_wait_ms,
+                    "borrowDurationMs": total_borrow_ms, "noticed": noticed_any} if cooperative else {}),
                 error="用户已收回键鼠，后续操作已停止。",
             )
+
+    @staticmethod
+    def _scroll_region_bucket(crop: list[int] | None, win_w: int) -> str:
+        """按窗口横向分桶（left/main/full）隔离后台滚轮缓存，避免左栏/右栏互相污染。"""
+        if isinstance(crop, (list, tuple)) and len(crop) == 4 and win_w > 0:
+            cx = int(crop[0]) + max(1, int(crop[2])) / 2.0
+            return "left" if cx < (win_w * 0.35) else "main"
+        return "full"
+
+    # -------- 7. 按当前画面实时文字定位点击（自绘软件防偏移/防错点） --------
+    def act_click_text(
+        self,
+        *,
+        hwnd: int,
+        text: str,
+        action: str = "click_text",
+        type_text: str = "",
+        press_enter: bool = False,
+        select_all: bool = False,
+        region_bounds: list[int] | None = None,
+        occurrence: int | None = None,
+        exact: bool = False,
+        snapshot_version: str = "",
+        restore_cursor: bool = True,
+        restore_focus: bool = False,
+        cooperative: bool = False,
+        auto_foreground: bool = False,
+        check_occlusion: bool = False,
+        verify_visual_change: bool = False,
+        verify_settle_ms: int = 180,
+        notice_ms: int | None = None,
+        idle_wait_ms: int = _COOP.DEFAULT_MOUSE_IDLE_MS,
+        typing_idle_ms: int = _COOP.DEFAULT_TYPING_IDLE_MS,
+        max_wait_ms: int = _COOP.DEFAULT_MAX_WAIT_MS,
+        max_yields: int = _COOP.DEFAULT_MAX_YIELDS,
+        status_path: str = "",
+        check_active_user_input: bool = True,
+        enable_physical_brake: bool = True,
+    ) -> dict:
+        if not IS_WINDOWS:
+            return dict(ok=False, errorCode="unsupported_os", error="仅支持 Windows")
+        query = str(text or "").strip()
+        if not query:
+            return dict(ok=False, errorCode="invalid_arguments", error="click_text 需要指定要点击的当前画面文字 text")
+        if not _user32.IsWindow(hwnd):
+            return dict(ok=False, errorCode="window_closed", error="目标窗口已关闭")
+        if _user32.IsIconic(hwnd):
+            return dict(ok=False, errorCode="window_minimized", error="目标窗口已最小化，无法按画面文字点击")
+
+        resized_err = self._check_snapshot_size_guard(hwnd, snapshot_version)
+        if resized_err is not None:
+            return resized_err
+
+        coop = self._get_coop() if cooperative else None
+        text_to_type = str(type_text or "")
+        has_text_input = bool(text_to_type or press_enter or select_all)
+        target_title = _window_title(hwnd) if cooperative else ""
+        required_idle_ms = max(0, int(idle_wait_ms))
+        overall_deadline = time.monotonic() + max(0.5, float(max_wait_ms) / 1000.0)
+        yield_count = 0
+        total_wait_ms = 0
+        noticed_any = False
+        attempt = 0
+
+        def _locate_live_text() -> tuple[dict | None, dict | None, dict, bytes, dict]:
+            """纯后台抓帧 + OCR 定位目标文字（0 抢焦点、0 碰鼠标）；失败时首项返回错误回执。"""
+            cap_i = self._capture_single_window_png(hwnd, region_bounds, zoom_scale=1.0, include_raw_png=True)
+            if not cap_i.get("ok"):
+                return cap_i, None, {}, b"", {}
+            orig_i = cap_i.pop("_orig_png", b"")
+            crop_origin = tuple(cap_i.get("cropOrigin") or [0, 0])
+            ocr_scale = _choose_ocr_scale(
+                cap_i.get("origWidth", 0), cap_i.get("origHeight", 0), is_region=(region_bounds is not None),
+            )
+            ocr_i = self._ocr.recognize_png(orig_i, offset_xy=crop_origin, scale=ocr_scale)
+            if not ocr_i.get("ok"):
+                return dict(ok=False, errorCode="ocr_unavailable", inputOccupied=False,
+                            error=f"本地 OCR 不可用：{ocr_i.get('error')}"), None, cap_i, orig_i, ocr_i
+            lines_i = ocr_i.get("lines") or []
+            hits_i = _OCR.match_ocr_targets(lines_i, query, region_bounds=region_bounds, exact=exact)
+            if not hits_i:
+                closest = _OCR.suggest_ocr_candidates(lines_i, query, region_bounds=region_bounds, limit=6)
+                return dict(
+                    ok=False,
+                    errorCode="text_not_found",
+                    inputOccupied=False,
+                    ocrElapsedMs=ocr_i.get("elapsedMs", 0),
+                    visibleSample=[ln["text"] for ln in lines_i[:20]],
+                    **({"closestCandidates": closest} if closest else {}),
+                    error=f"当前实时画面未找到文字「{query}」，未执行点击。可改用画面中 OCR 实际识别到的短词（见 closestCandidates/visibleSample）。",
+                ), None, cap_i, orig_i, ocr_i
+            if occurrence is None:
+                if len(hits_i) > 1 and (hits_i[0]["score"] - hits_i[1]["score"] < 8.0):
+                    same_spot = (
+                        abs(hits_i[0]["center"][0] - hits_i[1]["center"][0]) <= 24
+                        and abs(hits_i[0]["center"][1] - hits_i[1]["center"][1]) <= 12
+                    )
+                    if not same_spot:
+                        return dict(
+                            ok=False,
+                            errorCode="text_ambiguous",
+                            inputOccupied=False,
+                            candidates=[
+                                dict(index=i, text=h["text"], matchedText=h["matchedText"], bounds=h["bounds"], center=h["center"])
+                                for i, h in enumerate(hits_i[:8])
+                            ],
+                            error=f"当前画面找到多处「{query}」，请通过 region_bounds 或 occurrence（从 0 开始）明确指定目标。",
+                        ), None, cap_i, orig_i, ocr_i
+                chosen_i = hits_i[0]
+            else:
+                idx_i = int(occurrence)
+                if idx_i < 0 or idx_i >= len(hits_i):
+                    return dict(
+                        ok=False,
+                        errorCode="occurrence_out_of_range",
+                        inputOccupied=False,
+                        candidateCount=len(hits_i),
+                        candidates=[
+                            dict(index=i, text=h["text"], matchedText=h["matchedText"], bounds=h["bounds"], center=h["center"])
+                            for i, h in enumerate(hits_i[:8])
+                        ],
+                        error=f"occurrence={idx_i} 超出范围，当前画面共找到 {len(hits_i)} 处「{query}」。",
+                    ), None, cap_i, orig_i, ocr_i
+                chosen_i = hits_i[idx_i]
+            return None, chosen_i, cap_i, orig_i, ocr_i
+
+        while True:
+            # 阶段 1：先在后台完成抓帧与 OCR 匹配（文字找不到/有歧义时直接返回，绝不白切前台或弹倒计时）
+            loc_err, chosen, cap, orig_png, ocr_res = _locate_live_text()
+            if loc_err is not None:
+                self._emit_coop_status(hwnd, status_path, "cleared", "")
+                return loc_err
+            assert chosen is not None
+
+            cx, cy = int(chosen["center"][0]), int(chosen["center"][1])
+            w_pre = _window_rect(hwnd)
+            # 先探测当前落点是否已直接暴露（若仅被自家监看小窗挡住会自动让位；若未允许自动切前台且仍被遮挡则直接 0 碰鼠标拒点）
+            pre_occ = self._check_point_occlusion(hwnd, w_pre[0] + cx, w_pre[1] + cy) if check_occlusion else None
+            if pre_occ is not None and not (cooperative and auto_foreground):
+                self._emit_coop_status(hwnd, status_path, "cleared", "")
+                return pre_occ
+
+            cur_fg_pre = int(_user32.GetForegroundWindow() or 0) if has_text_input else 0
+            need_fg_now = bool(
+                cooperative
+                and auto_foreground
+                and (pre_occ is not None or (has_text_input and cur_fg_pre != int(hwnd)))
+            )
+            first_notice_ms = 0
+            if cooperative and coop is not None and attempt == 0:
+                if notice_ms is not None:
+                    first_notice_ms = max(0, int(notice_ms))
+                elif need_fg_now or coop.needs_pre_notice():
+                    first_notice_ms = _COOP.DEFAULT_NOTICE_MS
+
+            slot_waited_ms = 0
+            if cooperative and coop is not None and check_active_user_input:
+                rem_wait_ms = max(50, int((overall_deadline - time.monotonic()) * 1000))
+                slot = coop.wait_for_slot(
+                    required_idle_ms=required_idle_ms,
+                    notice_ms=(first_notice_ms if attempt == 0 else 0),
+                    max_wait_ms=rem_wait_ms,
+                    on_progress=lambda stg, lbl, prog: self._emit_coop_status(hwnd, status_path, stg, lbl, progress=prog),
+                    target_title=target_title,
+                    will_take_foreground=need_fg_now,
+                )
+                slot_waited_ms = int(slot.get("waitedMs") or 0)
+                total_wait_ms += slot_waited_ms
+                noticed_any = noticed_any or bool(slot.get("noticed"))
+                if not slot.get("ok"):
+                    reason = str(slot.get("reason") or "user_busy_timeout")
+                    self._emit_coop_released(hwnd, status_path, cancelled=(reason == "physical_key_esc"))
+                    return dict(
+                        ok=False,
+                        status="reclaimed_by_user",
+                        errorCode="reclaimed_by_user",
+                        reclaimedByUser=True,
+                        reason=reason,
+                        inputOccupied=False,
+                        cooperativeMode=True,
+                        yieldCount=yield_count,
+                        idleWaitMs=total_wait_ms,
+                        noticed=noticed_any,
+                        error=("用户按下 Esc 取消了点击。" if reason == "physical_key_esc" else "用户持续操作中，已让出键鼠。"),
+                    )
+                if not _user32.IsWindow(hwnd):
+                    self._emit_coop_status(hwnd, status_path, "cleared", "")
+                    return dict(ok=False, errorCode="window_closed", error="目标窗口已关闭")
+                if _user32.IsIconic(hwnd):
+                    self._emit_coop_status(hwnd, status_path, "cleared", "")
+                    return dict(ok=False, errorCode="window_minimized", error="目标窗口已最小化，无法按画面文字点击")
+                resized_err = self._check_snapshot_size_guard(hwnd, snapshot_version)
+                if resized_err is not None:
+                    self._emit_coop_status(hwnd, status_path, "cleared", "")
+                    return resized_err
+
+            attempt += 1
+            fg_orig = int(_user32.GetForegroundWindow() or 0) if (restore_focus or cooperative or auto_foreground) else 0
+            if cooperative:
+                t_short = target_title[:10].strip()
+                self._emit_coop_status(
+                    hwnd,
+                    status_path,
+                    "borrowing",
+                    f"{t_short} 前台操作中" if t_short else "前台操作中",
+                )
+            brought_fg = False
+            focus_restored = False
+
+            def _restore_user_fg() -> bool:
+                nonlocal focus_restored
+                if restore_focus and fg_orig and fg_orig != int(hwnd):
+                    if _COOP.restore_foreground_window(fg_orig, hwnd, user32=_user32, kernel32=_kernel32):
+                        focus_restored = True
+                return focus_restored
+
+            if need_fg_now and fg_orig != int(hwnd):
+                brought_fg = bool(_COOP.activate_window_briefly(hwnd, user32=_user32, kernel32=_kernel32))
+                settle_end = time.monotonic() + 0.15
+                while time.monotonic() < settle_end:
+                    if coop is not None and coop.is_escape_pressed():
+                        _restore_user_fg()
+                        self._emit_coop_released(hwnd, status_path, cancelled=True, focus_restored=focus_restored)
+                        return dict(
+                            ok=False,
+                            status="reclaimed_by_user",
+                            errorCode="reclaimed_by_user",
+                            reclaimedByUser=True,
+                            reason="physical_key_esc",
+                            inputOccupied=False,
+                            cooperativeMode=True,
+                            yieldCount=yield_count,
+                            idleWaitMs=total_wait_ms,
+                            noticed=noticed_any,
+                            **({"focusRestored": True} if focus_restored else {}),
+                            error="用户按下 Esc 取消了点击，键鼠已交还给你。",
+                        )
+                    time.sleep(0.015)
+
+            # 若倒计时等待或切前台耗时 > 0，动手前再刷新一次实时 OCR 坐标，防止列表滚动偏移
+            if slot_waited_ms >= 250 or brought_fg:
+                loc_err2, chosen2, cap2, orig_png2, ocr_res2 = _locate_live_text()
+                if loc_err2 is not None:
+                    _restore_user_fg()
+                    if cooperative:
+                        self._emit_coop_released(hwnd, status_path, cancelled=False, focus_restored=focus_restored)
+                    else:
+                        self._emit_coop_status(hwnd, status_path, "cleared", "")
+                    return loc_err2
+                assert chosen2 is not None
+                chosen, cap, orig_png, ocr_res = chosen2, cap2, orig_png2, ocr_res2
+                cx, cy = int(chosen["center"][0]), int(chosen["center"][1])
+
+            click_kind = {
+                "click_text": "click_at",
+                "double_click_text": "double_click",
+                "right_click_text": "right_click",
+            }.get(str(action or "").lower(), "click_at")
+            w_pre = _window_rect(hwnd)
+            if check_occlusion:
+                occ_err = self._check_point_occlusion(hwnd, w_pre[0] + cx, w_pre[1] + cy)
+                if occ_err is not None:
+                    _restore_user_fg()
+                    self._emit_coop_status(hwnd, status_path, "cleared", "")
+                    return occ_err
+
+            before_verify_png = b""
+            before_verify_hash = ""
+            if verify_visual_change:
+                if region_bounds is None and orig_png:
+                    before_verify_png = orig_png
+                    before_verify_hash = str(cap.get("frameHash") or _OCR.compute_frame_hash(orig_png))
+                else:
+                    full_before = self._capture_single_window_png(hwnd, None, zoom_scale=1.0, include_raw_png=True)
+                    if full_before.get("ok"):
+                        before_verify_png = full_before.pop("_orig_png", b"")
+                        before_verify_hash = str(full_before.get("frameHash") or "")
+
+            click_steps: list[dict] = [{"action": click_kind, "x": cx, "y": cy}]
+            if has_text_input:
+                click_steps.append({"action": "wait_ms", "ms": 80})
+                if select_all:
+                    click_steps.append({"action": "keypress", "key": "ctrl+a"})
+                if text_to_type:
+                    click_steps.append({"action": "type_text", "text": text_to_type})
+                if press_enter:
+                    click_steps.append({"action": "keypress", "key": "enter"})
+
+            act_kwargs = dict(
+                hwnd=hwnd,
+                steps=click_steps,
+                relative_to_window=True,
+                check_active_user_input=(False if cooperative else check_active_user_input),
+                enable_physical_brake=enable_physical_brake,
+                restore_cursor=restore_cursor,
+            )
+            if check_occlusion:
+                act_kwargs["check_occlusion"] = True
+            if cooperative:
+                act_kwargs.update(
+                    # 前台归还由 act_click_text 统一按 fg_orig（切窗前用户的真实前台）精准归还
+                    restore_focus=False,
+                    cooperative=True,
+                    auto_foreground=False,
+                    emit_release=False,
+                    notice_ms=0,
+                    max_yields=0,
+                    status_path=status_path,
+                )
+            act_res = self.act_input(**act_kwargs)
+            if not act_res.get("ok"):
+                reason = str(act_res.get("reason") or "")
+                # 协作点击中途被用户动鼠/按键打断：不直接盲点旧坐标，而是等用户空闲后重新实时 OCR 定位再点
+                if (
+                    cooperative
+                    and act_res.get("reclaimedByUser")
+                    and reason in {"physical_mouse_move", "physical_mouse_click", "physical_key_press"}
+                    and yield_count < max(0, int(max_yields))
+                    and time.monotonic() < overall_deadline
+                ):
+                    yield_count += 1
+                    required_idle_ms = (
+                        max(int(typing_idle_ms), int(idle_wait_ms))
+                        if reason == "physical_key_press"
+                        else max(0, int(idle_wait_ms))
+                    )
+                    self._emit_coop_status(hwnd, status_path, "yielding", "已让出 · 等你停手")
+                    continue
+                if reason == "physical_key_esc":
+                    _restore_user_fg()
+                if cooperative:
+                    self._emit_coop_released(hwnd, status_path, cancelled=(reason == "physical_key_esc"), focus_restored=focus_restored)
+                else:
+                    self._emit_coop_status(hwnd, status_path, "cleared", "")
+                return act_res
+
+            # 给目标窗口短暂消化点击/输入消息后，自动把用户原本正在使用的前台窗口归还回去（若用户已切去第三窗则绝不打断）
+            if restore_focus and fg_orig and fg_orig != int(hwnd):
+                time.sleep(0.08 if has_text_input else 0.06)
+                _restore_user_fg()
+            if act_res.get("focusRestored"):
+                focus_restored = True
+
+            verify_meta: dict = {}
+            if verify_visual_change and before_verify_png:
+                rem_verify_ms = max(40, int(verify_settle_ms) - (60 if focus_restored else 0))
+                time.sleep(max(0.04, min(0.8, float(rem_verify_ms) / 1000.0)))
+                after_cap = self._capture_single_window_png(hwnd, None, zoom_scale=1.0, include_raw_png=True)
+                if after_cap.get("ok"):
+                    after_png = after_cap.pop("_orig_png", b"")
+                    after_hash = str(after_cap.get("frameHash") or "")
+                    hash_dist = _OCR.frame_hash_distance(after_hash, before_verify_hash)
+                    pixel_ratio = _OCR.compute_pixel_change_ratio(before_verify_png, after_png)
+                    changed = (hash_dist > 1) or (pixel_ratio >= 0.0006)
+                    verify_meta = dict(
+                        screenChanged=changed,
+                        frameHashDistance=hash_dist,
+                        pixelChangeRatio=round(pixel_ratio, 5),
+                    )
+                    if not changed:
+                        if cooperative:
+                            self._emit_coop_released(hwnd, status_path, cancelled=False, focus_restored=focus_restored)
+                        w_rect = _window_rect(hwnd)
+                        bx, by, bw, bh = chosen["bounds"]
+                        dead_out = dict(
+                            act_res,
+                            ok=False,
+                            status="click_no_visual_change",
+                            errorCode="click_no_effect",
+                            liveVerified=False,
+                            broughtToForeground=brought_fg,
+                            targetExposedAtClick=True,
+                            **({"focusRestored": True} if focus_restored else {}),
+                            matchedText=chosen["matchedText"],
+                            lineText=chosen["text"],
+                            relativeBounds=chosen["bounds"],
+                            relativeCenter=[cx, cy],
+                            elementBounds=[w_rect[0] + bx, w_rect[1] + by, bw, bh],
+                            pointerXY=[w_rect[0] + cx, w_rect[1] + cy],
+                            windowBounds=dict(x=w_rect[0], y=w_rect[1], w=w_rect[2], h=w_rect[3]),
+                            ocrElapsedMs=ocr_res.get("elapsedMs", 0),
+                            **verify_meta,
+                            error=(
+                                f"已对「{query}」所在位置执行点击，但目标窗口画面未发生任何变化"
+                                "（可能该项已处于选中态、不可点击，或点击未能命中微信内容区）。请勿宣称已切换成功，请重新观测核实。"
+                            ),
+                        )
+                        if cooperative:
+                            dead_out.update(
+                                cooperativeMode=True,
+                                yieldCount=yield_count + int(act_res.get("yieldCount") or 0),
+                                idleWaitMs=total_wait_ms + int(act_res.get("idleWaitMs") or 0),
+                                noticed=noticed_any or bool(act_res.get("noticed")),
+                            )
+                        return dead_out
+
+            if cooperative:
+                self._emit_coop_released(hwnd, status_path, cancelled=False, focus_restored=focus_restored)
+            w_rect = _window_rect(hwnd)
+            bx, by, bw, bh = chosen["bounds"]
+            out = dict(
+                act_res,
+                status=("clicked_and_typed_live_text" if has_text_input else "clicked_live_text"),
+                liveVerified=True,
+                broughtToForeground=brought_fg,
+                targetExposedAtClick=True,
+                **({"focusRestored": True} if focus_restored else {}),
+                **({"typedText": text_to_type} if text_to_type else {}),
+                **({"pressedEnter": True} if press_enter else {}),
+                **({"selectedAll": True} if select_all else {}),
+                matchedText=chosen["matchedText"],
+                lineText=chosen["text"],
+                relativeBounds=chosen["bounds"],
+                relativeCenter=[cx, cy],
+                elementBounds=[w_rect[0] + bx, w_rect[1] + by, bw, bh],
+                pointerXY=[w_rect[0] + cx, w_rect[1] + cy],
+                windowBounds=dict(x=w_rect[0], y=w_rect[1], w=w_rect[2], h=w_rect[3]),
+                ocrElapsedMs=ocr_res.get("elapsedMs", 0),
+                **verify_meta,
+            )
+            if cooperative:
+                out.update(
+                    cooperativeMode=True,
+                    yieldCount=yield_count + int(act_res.get("yieldCount") or 0),
+                    idleWaitMs=total_wait_ms + int(act_res.get("idleWaitMs") or 0),
+                    noticed=noticed_any or bool(act_res.get("noticed")),
+                )
+            return out
+
+    # -------- 8. 长聊天/自绘列表按页滚动并自动去重拼接 --------
+    def act_scroll_read(
+        self,
+        *,
+        hwnd: int,
+        direction: str = "up",
+        pages: int = 3,
+        region_bounds: list[int] | None = None,
+        wheel_delta: int | None = None,
+        settle_ms: int = 260,
+        restore_cursor: bool = True,
+        restore_focus: bool = False,
+        cooperative: bool = False,
+        auto_foreground: bool = False,
+        try_background_wheel: bool = False,
+        notice_ms: int | None = None,
+        idle_wait_ms: int = _COOP.DEFAULT_MOUSE_IDLE_MS,
+        typing_idle_ms: int = _COOP.DEFAULT_TYPING_IDLE_MS,
+        max_wait_ms: int = _COOP.DEFAULT_MAX_WAIT_MS,
+        max_yields: int = _COOP.DEFAULT_MAX_YIELDS,
+        status_path: str = "",
+        check_active_user_input: bool = True,
+        enable_physical_brake: bool = True,
+    ) -> dict:
+        if not IS_WINDOWS:
+            return dict(ok=False, errorCode="unsupported_os", error="仅支持 Windows")
+        if not _user32.IsWindow(hwnd):
+            return dict(ok=False, errorCode="window_closed", error="目标窗口已关闭")
+        if _user32.IsIconic(hwnd):
+            return dict(ok=False, errorCode="window_minimized", error="目标窗口已最小化，无法滚动读取")
+
+        dir_l = "down" if str(direction or "up").strip().lower() == "down" else "up"
+        max_pages = max(1, min(6, int(pages or 3)))
+        wait_ms = max(80, min(1200, int(settle_ms or 260)))
+        w_rect = _window_rect(hwnd)
+        w, h = w_rect[2], w_rect[3]
+        if w <= 0 or h <= 0:
+            return dict(ok=False, errorCode="empty_window_size", error="目标窗口尺寸为空")
+
+        if isinstance(region_bounds, (list, tuple)) and len(region_bounds) == 4:
+            rx, ry, rw, rh = [int(v) for v in region_bounds]
+            sx = max(4, min(w - 4, rx + max(1, rw) // 2))
+            sy = max(4, min(h - 4, ry + max(1, rh) // 2))
+            crop = [rx, ry, rw, rh]
+        else:
+            sx, sy = w // 2, h // 2
+            crop = None
+
+        mag = abs(int(wheel_delta)) if wheel_delta else 480
+        delta = mag if dir_l == "up" else -mag
+        ocr_scale = _choose_ocr_scale(
+            (crop[2] if crop else w), (crop[3] if crop else h), is_region=(crop is not None),
+        )
+        region_bucket = self._scroll_region_bucket(crop, w)
+        bg_key = (int(hwnd), region_bucket, dir_l)
+        is_chromium_win = _is_chromium_window(_window_class(hwnd), "")
+        bg_supported_keys = getattr(self, "_bg_wheel_supported_keys", None)
+        known_bg_wheel_key = bool(isinstance(bg_supported_keys, set) and bg_key in bg_supported_keys)
+
+        page_texts: list[list[str]] = []
+        prev_hash = ""
+        any_frame_moved = False
+        reached_boundary = False
+        reclaimed = False
+        reclaimed_reason = ""
+        last_cap: dict | None = None
+        bg_wheel_mode: bool | None = None
+        used_host_input = False
+        total_yields = 0
+        total_wait_ms = 0
+        total_borrow_ms = 0
+        noticed_any = False
+        focus_restored_scroll = False
+        fg_orig_scroll = int(_user32.GetForegroundWindow() or 0) if (restore_focus or cooperative) else 0
+        coop = self._get_coop() if cooperative else None
+
+        def _sleep_settle(ms: int) -> bool:
+            """页面滚动后等待渲染稳定（光标与焦点已归还）；仅按 Esc 中止。"""
+            end_at = time.monotonic() + max(0.05, ms / 1000.0)
+            while time.monotonic() < end_at:
+                if coop is not None and coop.is_escape_pressed():
+                    return False
+                time.sleep(0.025)
+            return True
+
+        try:
+            for step_idx in range(max_pages + 1):
+                cap = self._capture_single_window_png(hwnd, crop, zoom_scale=1.0, include_raw_png=True)
+                if not cap.get("ok"):
+                    if not page_texts:
+                        return cap
+                    break
+                last_cap = cap
+                cur_hash = cap.get("frameHash", "")
+                orig_png = cap.pop("_orig_png", b"")
+                if step_idx > 0 and prev_hash and _OCR.frame_hash_distance(cur_hash, prev_hash) <= 2:
+                    reached_boundary = True
+                    break
+                if step_idx > 0:
+                    any_frame_moved = True
+                prev_hash = cur_hash
+                crop_origin = tuple(cap.get("cropOrigin") or [0, 0])
+                ocr_res = self._ocr.recognize_png(orig_png, offset_xy=crop_origin, scale=ocr_scale)
+                if not ocr_res.get("ok"):
+                    if not page_texts:
+                        return dict(ok=False, errorCode="ocr_unavailable", inputOccupied=False,
+                                    error=f"分页读取 OCR 失败：{ocr_res.get('error')}")
+                    break
+                page_texts.append([ln["text"] for ln in (ocr_res.get("lines") or [])])
+
+                if step_idx >= max_pages:
+                    break
+
+                # 第一层：纯后台 WM_MOUSEWHEEL 试探（0 抢鼠标、0 抢焦点，若画面真动了后续全走后台滚轮）
+                if try_background_wheel and bg_wheel_mode is not False:
+                    self._show_background_hud(hwnd, "后台操作中", ttl_sec=6.0)
+                    w_now = _window_rect(hwnd)
+                    sent_bg = _COOP.send_background_wheel(hwnd, w_now[0] + sx, w_now[1] + sy, delta, user32=_user32)
+                    if sent_bg:
+                        if not _sleep_settle(wait_ms):
+                            reclaimed = True
+                            reclaimed_reason = "physical_key_esc"
+                            break
+                        if bg_wheel_mode is True:
+                            continue
+                        probe_cap = self._capture_single_window_png(hwnd, crop, zoom_scale=1.0, include_raw_png=True)
+                        probe_png = probe_cap.pop("_orig_png", b"") if isinstance(probe_cap, dict) else b""
+                        probe_hdist = (
+                            _OCR.frame_hash_distance(probe_cap.get("frameHash", ""), prev_hash)
+                            if probe_cap.get("ok")
+                            else 0
+                        )
+                        probe_pratio = (
+                            _OCR.compute_pixel_change_ratio(orig_png, probe_png)
+                            if probe_cap.get("ok")
+                            else 0.0
+                        )
+                        if is_chromium_win:
+                            # QQ/Electron 等 Chromium 窗口避免未读数字微变误判为滚动生效
+                            probe_changed = bool(probe_cap.get("ok") and (probe_hdist >= 3 or probe_pratio >= 0.015))
+                        else:
+                            probe_changed = bool(probe_cap.get("ok") and (probe_hdist > 1 or probe_pratio >= 0.0012))
+                        if probe_changed:
+                            bg_wheel_mode = True
+                            if isinstance(bg_supported_keys, set):
+                                bg_supported_keys.add(bg_key)
+                            continue
+                        # 该窗口的同一区域与同一方向此前已验证支持纯后台滚轮：本次无画面变动说明已空或触顶/触底，绝不回退抢真鼠标
+                        if known_bg_wheel_key:
+                            bg_wheel_mode = True
+                            reached_boundary = True
+                            break
+                        bg_wheel_mode = False
+                    else:
+                        bg_wheel_mode = False
+
+                # 第二层：协作式闪借滚轮（将 12ms 滚动与 260ms 渲染等待拆分；中途被用户打断自动原地续跑）
+                used_host_input = True
+                if cooperative:
+                    scroll_res = self.act_input(
+                        hwnd=hwnd,
+                        steps=[{"action": "scroll_at", "x": sx, "y": sy, "delta": delta}],
+                        relative_to_window=True,
+                        check_active_user_input=check_active_user_input,
+                        enable_physical_brake=enable_physical_brake,
+                        restore_cursor=restore_cursor,
+                        restore_focus=restore_focus,
+                        cooperative=True,
+                        auto_foreground=auto_foreground,
+                        emit_release=False,
+                        notice_ms=(notice_ms if step_idx == 0 else 0),
+                        idle_wait_ms=idle_wait_ms,
+                        typing_idle_ms=typing_idle_ms,
+                        max_wait_ms=max_wait_ms,
+                        max_yields=max_yields,
+                        status_path=status_path,
+                    )
+                    total_yields += int(scroll_res.get("yieldCount") or 0)
+                    total_wait_ms += int(scroll_res.get("idleWaitMs") or 0)
+                    total_borrow_ms += int(scroll_res.get("borrowDurationMs") or 0)
+                    noticed_any = noticed_any or bool(scroll_res.get("noticed"))
+                    focus_restored_scroll = focus_restored_scroll or bool(scroll_res.get("focusRestored"))
+                    if scroll_res.get("ok"):
+                        if not _sleep_settle(wait_ms):
+                            reclaimed = True
+                            reclaimed_reason = "physical_key_esc"
+                            break
+                else:
+                    scroll_res = self.act_input(
+                        hwnd=hwnd,
+                        steps=[
+                            {"action": "scroll_at", "x": sx, "y": sy, "delta": delta},
+                            {"action": "wait_ms", "ms": wait_ms},
+                        ],
+                        relative_to_window=True,
+                        check_active_user_input=(check_active_user_input and step_idx == 0),
+                        enable_physical_brake=enable_physical_brake,
+                        restore_cursor=restore_cursor,
+                    )
+                if not scroll_res.get("ok"):
+                    if scroll_res.get("reclaimedByUser"):
+                        reclaimed = True
+                        reclaimed_reason = str(scroll_res.get("reason") or "")
+                        break
+                    if not page_texts:
+                        return scroll_res
+                    break
+        finally:
+            if used_host_input and cooperative:
+                if restore_focus and fg_orig_scroll and fg_orig_scroll != int(hwnd) and not focus_restored_scroll:
+                    if _COOP.restore_foreground_window(fg_orig_scroll, hwnd, user32=_user32, kernel32=_kernel32):
+                        focus_restored_scroll = True
+                self._emit_coop_released(
+                    hwnd,
+                    status_path,
+                    cancelled=(reclaimed and reclaimed_reason == "physical_key_esc"),
+                    focus_restored=focus_restored_scroll,
+                )
+            elif status_path:
+                _COOP.write_coop_status(status_path, None)
+
+        stitched = _OCR.stitch_scroll_pages(page_texts, direction=dir_l)
+        if not reached_boundary and stitched["pageSummaries"] and stitched["pageSummaries"][-1]["duplicatePage"]:
+            reached_boundary = True
+        new_pages_after_first = sum(
+            1 for ps in stitched["pageSummaries"][1:] if not ps.get("duplicatePage")
+        )
+        screen_changed = bool(any_frame_moved or new_pages_after_first > 0)
+        scroll_no_effect = bool((not reclaimed) and (not screen_changed))
+        title = _window_title(hwnd)
+        scroll_method = "background_wheel" if (bg_wheel_mode is True and not used_host_input) else "flash_borrow"
         return dict(
-            ok=True,
-            status="completed_by_host_input",
-            inputOccupied=True,
-            completedStepIndex=completed,
-            totalSteps=len(steps or []),
+            ok=not reclaimed,
+            status="reclaimed_by_user" if reclaimed else "scroll_read_completed",
+            **({"errorCode": "reclaimed_by_user", "reclaimedByUser": True, "reason": reclaimed_reason,
+                "error": "用户已收回键鼠，以下为中止前已去重读取的内容。"} if reclaimed else {}),
+            inputOccupied=bool(used_host_input),
+            scrollMethod=scroll_method,
+            screenChanged=screen_changed,
+            **({"scrollNoEffect": True,
+                "scrollNotice": "本次滚动未引起画面变化（可能已触顶/触底，或该子区域未响应滚轮），请勿假定列表已翻页。"}
+               if scroll_no_effect else {}),
+            **({"cooperativeMode": True, "yieldCount": total_yields, "idleWaitMs": total_wait_ms,
+                "borrowDurationMs": total_borrow_ms, "noticed": noticed_any,
+                **({"focusRestored": True} if focus_restored_scroll else {})} if cooperative else {}),
+            title=title,
+            direction=dir_l,
+            pagesProcessed=stitched["pagesProcessed"],
+            totalUniqueLines=stitched["totalUniqueLines"],
+            duplicatePages=stitched["duplicatePages"],
+            reachedBoundary=reached_boundary,
+            pageSummaries=stitched["pageSummaries"],
+            stitchedText=stitched["stitchedText"][:16000],
+            visualOnlyNotice=_VISUAL_ONLY_NOTICE,
+            windowBounds=(last_cap["windowBounds"] if last_cap else dict(x=w_rect[0], y=w_rect[1], w=w, h=h)),
+            pointerXY=[w_rect[0] + sx, w_rect[1] + sy],
         )
 
     def dispatch(self, req: dict) -> dict:
@@ -2064,6 +4172,11 @@ class DesktopHelperEngine:
                 query=str(params.get("query") or ""),
                 include_minimized=bool(params.get("include_minimized", True)),
             )
+        if method == "capture_frame":
+            return self.capture_monitor_frame(
+                hwnd=int(params["hwnd"]),
+                max_width=int(params.get("max_width") or 784),
+            )
         if method == "observe_window":
             return self.observe_window(
                 hwnd=int(params["hwnd"]),
@@ -2073,6 +4186,8 @@ class DesktopHelperEngine:
                 max_nodes=int(params.get("max_nodes") or 160),
                 text_offset=int(params.get("text_offset") or 0),
                 max_text_chars=int(params.get("max_text_chars") or 6000),
+                ocr=str(params.get("ocr") or "auto"),
+                zoom_scale=(float(params["zoom_scale"]) if params.get("zoom_scale") is not None else None),
             )
         if method == "act_uia":
             return self.act_uia(
@@ -2091,6 +4206,69 @@ class DesktopHelperEngine:
                 relative_to_window=bool(params.get("relative_to_window", True)),
                 check_active_user_input=bool(params.get("check_active_user_input", True)),
                 enable_physical_brake=bool(params.get("enable_physical_brake", True)),
+                snapshot_version=str(params.get("snapshot_version") or ""),
+                anchor_text=str(params.get("anchor_text") or ""),
+                region_bounds=params.get("region_bounds"),
+                restore_cursor=bool(params.get("restore_cursor", False)),
+                restore_focus=bool(params.get("restore_focus", False)),
+                cooperative=bool(params.get("cooperative", False)),
+                auto_foreground=bool(params.get("auto_foreground", False)),
+                check_occlusion=bool(params.get("check_occlusion", False)),
+                notice_ms=(int(params["notice_ms"]) if params.get("notice_ms") is not None else None),
+                idle_wait_ms=int(params.get("idle_wait_ms") or _COOP.DEFAULT_MOUSE_IDLE_MS),
+                typing_idle_ms=int(params.get("typing_idle_ms") or _COOP.DEFAULT_TYPING_IDLE_MS),
+                max_wait_ms=int(params.get("max_wait_ms") or _COOP.DEFAULT_MAX_WAIT_MS),
+                max_yields=int(params["max_yields"]) if params.get("max_yields") is not None else _COOP.DEFAULT_MAX_YIELDS,
+                status_path=str(params.get("status_path") or ""),
+            )
+        if method == "act_click_text":
+            return self.act_click_text(
+                hwnd=int(params["hwnd"]),
+                text=str(params.get("text") or ""),
+                action=str(params.get("action") or "click_text"),
+                type_text=str(params.get("type_text") or ""),
+                press_enter=bool(params.get("press_enter", False)),
+                select_all=bool(params.get("select_all", False)),
+                region_bounds=params.get("region_bounds"),
+                occurrence=(int(params["occurrence"]) if params.get("occurrence") is not None else None),
+                exact=bool(params.get("exact", False)),
+                snapshot_version=str(params.get("snapshot_version") or ""),
+                restore_cursor=bool(params.get("restore_cursor", True)),
+                restore_focus=bool(params.get("restore_focus", False)),
+                cooperative=bool(params.get("cooperative", False)),
+                auto_foreground=bool(params.get("auto_foreground", False)),
+                check_occlusion=bool(params.get("check_occlusion", False)),
+                verify_visual_change=bool(params.get("verify_visual_change", False)),
+                notice_ms=(int(params["notice_ms"]) if params.get("notice_ms") is not None else None),
+                idle_wait_ms=int(params.get("idle_wait_ms") or _COOP.DEFAULT_MOUSE_IDLE_MS),
+                typing_idle_ms=int(params.get("typing_idle_ms") or _COOP.DEFAULT_TYPING_IDLE_MS),
+                max_wait_ms=int(params.get("max_wait_ms") or _COOP.DEFAULT_MAX_WAIT_MS),
+                max_yields=int(params["max_yields"]) if params.get("max_yields") is not None else _COOP.DEFAULT_MAX_YIELDS,
+                status_path=str(params.get("status_path") or ""),
+                check_active_user_input=bool(params.get("check_active_user_input", True)),
+                enable_physical_brake=bool(params.get("enable_physical_brake", True)),
+            )
+        if method == "act_scroll_read":
+            return self.act_scroll_read(
+                hwnd=int(params["hwnd"]),
+                direction=str(params.get("direction") or "up"),
+                pages=int(params.get("pages") or 3),
+                region_bounds=params.get("region_bounds"),
+                wheel_delta=(int(params["wheel_delta"]) if params.get("wheel_delta") is not None else None),
+                settle_ms=int(params.get("settle_ms") or 260),
+                restore_cursor=bool(params.get("restore_cursor", True)),
+                restore_focus=bool(params.get("restore_focus", False)),
+                cooperative=bool(params.get("cooperative", False)),
+                auto_foreground=bool(params.get("auto_foreground", False)),
+                try_background_wheel=bool(params.get("try_background_wheel", False)),
+                notice_ms=(int(params["notice_ms"]) if params.get("notice_ms") is not None else None),
+                idle_wait_ms=int(params.get("idle_wait_ms") or _COOP.DEFAULT_MOUSE_IDLE_MS),
+                typing_idle_ms=int(params.get("typing_idle_ms") or _COOP.DEFAULT_TYPING_IDLE_MS),
+                max_wait_ms=int(params.get("max_wait_ms") or _COOP.DEFAULT_MAX_WAIT_MS),
+                max_yields=int(params["max_yields"]) if params.get("max_yields") is not None else _COOP.DEFAULT_MAX_YIELDS,
+                status_path=str(params.get("status_path") or ""),
+                check_active_user_input=bool(params.get("check_active_user_input", True)),
+                enable_physical_brake=bool(params.get("enable_physical_brake", True)),
             )
         if method == "set_focus_overlay":
             return self._overlay.set_focus(
@@ -2104,6 +4282,10 @@ class DesktopHelperEngine:
                 ttl_sec=float(params.get("ttlSec") or 12.0),
             )
         if method == "clear_focus_overlay":
+            if getattr(self, "_hud", None) is not None:
+                self._hud.clear_background()
+            if getattr(self, "_cursor", None) is not None:
+                self._cursor.end_session()
             return self._overlay.clear()
         if method == "get_focus_overlay_state":
             return self._overlay.state()

@@ -1193,6 +1193,11 @@ def _spawn_conversation(d, args, policy, launch_intent, *, stdin=None):
         raise
     agent_gateway.bind(d.name, process)
     run_id = RT.register(d, process.pid, policy=policy)["run_id"]
+    if (launch_intent or {}).get("HARNESS_TRACK_CONVERSATION") == "1":
+        from loop import conversation_recovery, workbench
+        thread = workbench.registry()["threads"].get(d.name, {})
+        if conversation_recovery.ordinary(thread):
+            conversation_recovery.track_run(d, run_id)
     return process, run_id
 
 
@@ -1200,7 +1205,7 @@ def _spawn_conversation(d, args, policy, launch_intent, *, stdin=None):
 def _continue(d: Path, text: str, min_reads=None, min_chars=None,
               max_turns=None, images=None, ctx=None, crew: str = "l0", policy=None, execution_config=None, *,
               user_input=True, steering=False, worker_wake=None, scheduled_start=False, wait_for_launch=True, from_pending=False,
-              attachment_ids=None, github_context=None, handoff_id=None, restart_run=None):
+              attachment_ids=None, github_context=None, handoff_id=None, restart_run=None, allow_paused=False):
     from contextlib import nullcontext
     from loop import execution_policy, workbench
     # The FIFO worker holds the same admission gate across claim, spawn and receipt.
@@ -1222,10 +1227,12 @@ def _continue(d: Path, text: str, min_reads=None, min_chars=None,
         saved = execution_policy.checkpoint_config(d, checkpoint)
         if restart_run:
             from loop import conversation_recovery
-            if not conversation_recovery.eligible(d, restart_run, checkpoint, sys.modules[__name__]):
+            if not conversation_recovery.eligible(
+                d, restart_run, checkpoint, sys.modules[__name__], allow_paused=allow_paused
+            ):
                 return 409, {"code": "not_resumable"}
             execution_config = saved
-            policy = RT.read(d)["policy"]
+            policy = RT.read(d).get("policy") or POLICY
         config = execution_config or {}
         drafting = execution_policy.delegation_draft(config)
         jid = config.get('delegationId')
@@ -1264,6 +1271,12 @@ def _continue(d: Path, text: str, min_reads=None, min_chars=None,
                     if not parallel or target == locks[own_directory]:
                         return 409, {"error": "检出目录正在写入或准备副本，请稍后继续", "code": "writer_busy"}
             try:
+                settled_subtasks = []
+                if restart_run:
+                    from loop import subtasks as _subtasks
+                    settled_subtasks = _subtasks.settle_interrupted_children(
+                        d.name, sys.modules[__name__], parent_run_id=restart_run
+                    )
                 policy = workbench.guard_continuation(d, policy or POLICY, sys.modules[__name__])
                 recovered = reconcile_interrupted_writes(d.name, [p for p in targets if locks[p] in held])
                 from loop import projects, permissions
@@ -1276,6 +1289,10 @@ def _continue(d: Path, text: str, min_reads=None, min_chars=None,
                 launch_intent = permissions.launch_intent(d, original)
                 if restart_run:
                     launch_intent["HARNESS_RESTART_RUN"] = restart_run
+                    if settled_subtasks:
+                        launch_intent["HARNESS_RESTART_INTERRUPTED_SUBTASKS"] = json.dumps(
+                            settled_subtasks, ensure_ascii=False
+                        )
                 if (restart_run or native_message) and not (jid or drafting or scheduled_start):
                     launch_intent["HARNESS_TRACK_CONVERSATION"] = "1"
                 if delegated_input:
@@ -2800,13 +2817,13 @@ def main(argv=None) -> int:
     from loop import conversation_record, imagine_jobs, repository_staging, scheduled_tasks, subtasks
     SCHEDULED_TASKS = scheduled_tasks.Scheduler(sys.modules[__name__])
     SCHEDULED_TASKS.start()
-    threading.Thread(target=subtasks.recover,args=(sys.modules[__name__],),daemon=True).start()
     threading.Thread(target=imagine_jobs.recover, args=(_resolve_sid,), daemon=True).start()
     threading.Thread(target=conversation_record.recover, args=(_resolve_sid,), daemon=True).start()
     threading.Thread(target=repository_staging.recover, name="repository-staging-recovery", daemon=True).start()
     from loop import project_task_view, project_transaction
     def recover_projects(store):
         project_transaction.recover(store)
+        subtasks.recover(sys.modules[__name__])
         conversation_recovery.recover(sys.modules[__name__], tickets)
     threading.Thread(target=recover_projects, args=(project_task_view.store(),),
                      name="project-write-staging-recovery", daemon=True).start()

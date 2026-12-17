@@ -251,7 +251,19 @@ def preserve(session, result, tool):
 def model_message(image, action, run):
     from .provider import Msg
 
-    return Msg("user", [{"type": "text", "text": "（请核对图片「%s」）" % image["name"]},
+    if image.get("historicalAttachment"):
+        stamp = ""
+        if image.get("uploadedAtText"):
+            stamp = f"（上传于 {image['uploadedAtText']}）"
+        elif image.get("lastReadAtText"):
+            stamp = f"（曾于 {image['lastReadAtText']} 读取）"
+        caption = (
+            f"（历史附件图片「{image['name']}」{stamp}——非本条用户消息附带，"
+            "仅反映上传当时的过往状态，相关问题可能已在后续修改中解决，请勿直接当作当前最新界面或代码现状）"
+        )
+    else:
+        caption = "（请核对图片「%s」）" % image["name"]
+    return Msg("user", [{"type": "text", "text": caption},
                         {"type": "image_url", "image_url": {"url": image["data_url"]}}],
                image_action=dict(id=action, run=run, bytes=image.get("bytes"), hash=image.get("hash"), source=image.get("source")))
 

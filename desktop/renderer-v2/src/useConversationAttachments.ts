@@ -130,6 +130,7 @@ export function useConversationAttachments(
   callbacks?: {
     visible?: boolean;
     onClearError?: (owner: string) => void;
+    onUploaded?: (owner: string, item: Attachment) => void;
     onUploadError?: (error: unknown, fileName: string, owner: string) => void;
   },
 ) {
@@ -320,6 +321,7 @@ export function useConversationAttachments(
           addAttachmentSelection(owner, item.id, true);
           anySucceeded = true;
           callbacksRef.current?.onClearError?.(owner);
+          callbacksRef.current?.onUploaded?.(owner, item);
           entry.onUploaded?.(item);
         } catch (error) {
           if (entry.previewUrl) {

@@ -21,7 +21,7 @@ import { BrowserPane, type AgentBrowserTabSummary } from "./BrowserPane";
 import { ConversationSidebar } from "./ConversationSidebar";
 import { ContextInspection } from "./ContextInspection";
 import { ConversationWorkflowSettings, type ConversationWorkflowPane } from "./ConversationWorkflowSettings";
-import { AgentOverviewPane, RelatedChatPane, SideStartPage, SideTabs, SideToolbar, SourcesPane, WorkspaceSidePane, agentReadKey, sideLabels, useSubtaskOverview, type SearchSource, type SideTab, type WebSource } from "./ConversationSideTabs";
+import { AgentOverviewPane, RelatedChatPane, SideStartPage, SideTabs, SideToolbar, SourcesPane, WorkspaceSidePane, sideLabels, useSubtaskOverview, type SearchSource, type SideTab, type WebSource } from "./ConversationSideTabs";
 import { ConversationWorkspace } from "./ConversationWorkspace";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, APIError, loadJSON, queryString, saveJSON, reconcileReceipts } from "./client";
@@ -77,7 +77,6 @@ import { StageProgress } from "./StageProgress";
 import { RoleHeartbeat } from "./RoleHeartbeat";
 import { ComposerPermissions, type PermissionMode } from "./ComposerPermissions";
 import { ComposerFeedback } from "./ComposerRunStatus";
-import { ConversationRecordStatus } from "./ConversationRecord";
 import { EvidenceInspector } from "./EvidenceInspector";
 import { DiscussionDraftDialog } from "./DiscussionContext";
 import { readAtlasActivity, type AtlasActivity } from "./workroomAtlasData";
@@ -158,13 +157,6 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   const newTabButton = useRef<HTMLButtonElement>(null);
   const reviewOpen = visibleTab === "changes";
   const [webSources, setWebSources] = useState<Record<string, WebSource[]>>(() => loadJSON("conversation-web-sources", {}));
-  const [seenSide, setSeenSide] = useState<Record<string, Record<string, string[]>>>(()=>loadJSON("side-read-content-v1",{}));
-  const [displayedChanges,setDisplayedChanges]=useState<{owner:string;run:string;frames:string[]}>();
-  const [displayedAgents,setDisplayedAgents]=useState<{owner:string;keys:string[]}>();
-  const rememberAgents=useCallback((owner:string,keys:string[])=>setDisplayedAgents({owner,keys}),[]);
-  const rememberDisplayedChanges=useCallback((owner:string,run:string,frames:string[])=>{
-    setDisplayedChanges({owner,run,frames});
-  },[]);
   const [agentBrowserTabs, setAgentBrowserTabs] = useState<Record<string, { active?: string; tabs: AgentBrowserTabSummary[] }>>({});
   const removeBrowserTab = useCallback((owner: string, tabId: string) => {
     setAgentBrowserTabs(old => {
@@ -223,8 +215,6 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     });
     showTabFor(owner, "browser");
   }), [selected, showTabFor, removeBrowserTab]);
-  const [sideChatRead, setSideChatRead] = useState<{tab:SideTab;owner:string;cursor:number}>();
-  useEffect(()=>saveJSON("side-read-content-v1",seenSide),[seenSide]);
   useEffect(() => saveJSON("conversation-web-sources", webSources), [webSources]);
   function openConversationDetails() {
     if (!conversationDock) return;
@@ -529,7 +519,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     }
   }, [watchingAtlas, selected, history.data, history.error, onAtlasActivity]);
 
-  const openConversationRecord = useWorkroomFileRequests(
+  useWorkroomFileRequests(
     selected, selectionRef, conversationVisible, history.data?.events, onOpenWorkroomFile,
   );
   const currentRunId = thread?.runtime?.run_id;
@@ -685,8 +675,8 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         clearedSelections = true;
         discardAttachmentSelection(id, initialAttachmentIds);
       }
-      // 运行中插话沿用原来的阅读位置。已在底部时，滚动组件会继续跟随新消息。
-      if (!thread?.runtime?.active || nativeEnd) historyNavigation.toLatest();
+      // 运行中插话沿用原来的阅读位置。已在底部时，滚动组件会继续平滑跟随新消息。
+      if (!thread?.runtime?.active || nativeEnd) historyNavigation.toLatest(false, true);
       let scopeRevision = currentScope.data?.revision;
       let attachmentsForSend = initialAttachmentIds;
       if (localFilesForSend.length) {
@@ -708,6 +698,8 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         setDrafts((old) => ({ ...old, [id]: old[id] === text ? "" : old[id] }));
       }
       if(attachmentsForSend.length)discardAttachmentSelection(id,attachmentsForSend);
+      // 发送请求已成功落盘并清空输入栏，立刻释放提交态，避免用户在后台列表/历史刷新期间粘贴图片被误拒。
+      setBusy(false,id);
       await Promise.all([conversations.refetch(), history.refetch()]);
     } catch (e) {
       if (outgoing) settleMessage(id,outgoing.id);
@@ -1050,72 +1042,24 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   const search = searchSources.error ? [] : searchSources.data?.items ?? [];
   const changeSummary = useRunChanges(selected, runIdForOverview, availableScope?.revision, !!thread?.runtime?.active);
   const web = (webSources[selected] ?? []).filter(item => item.sent || draft.includes("地址：" + item.url + "\n"));
-  // 各来源成功读取后才生成对应已读版本，读取失败不等于内容为空。
-  // 变更帧和侧边聊天还需各自展示回调确认，避免仅打开面板就把未展示内容标成已读。
-  const versions:Record<string,string[]> = {};
-  if (availableScope && (!runIdForOverview || !codeResources.length || changeSummary.isSuccess && !changeSummary.error)) {
-    const summary = changeSummary.error ? undefined : changeSummary.data;
-    versions.changes = [...(summary?.changedFileFrames ?? (summary?.fileCount ? summary.frames : []))].sort();
-  }
-  if(agents.isSuccess&&!agents.error) versions.agents=agents.data.tasks.map(agentReadKey).sort();
-  if (availableScope && searchSources.isSuccess && !searchSources.error) {
-    // Keep the standalone conversation's work folder as context in the Sources panel.
-    const supplied = availableScope.projectId ? resources : resources.filter(resource => resource.kind !== "code");
-    versions.sources = [
-      ...supplied.map(resource => `resource:${resource.id}`),
-      ...web.filter(item => item.sent).map(item => `url:${item.url}`),
-      ...search.map(item => JSON.stringify([item.runId, item.url])),
-    ].sort();
-  }
-  if(conversations.isSuccess&&!conversations.error) {
-    versions.related=[];
-    for(const chat of related) if(typeof chat.eventCursor==="number")versions[`chat:${chat.id}`]=chat.eventCursor>0?[String(chat.eventCursor)]:[];
-  }
-  const relatedSeen = Object.fromEntries(related.map(chat => [chat.id,
-    Math.max(seen[chat.id] ?? 0, Number(seenSide[selected]?.[`chat:${chat.id}`]?.[0] ?? 0)),
-  ]));
-  const versionKey = JSON.stringify(versions);
+  // 打开「来源」或「子 Agent」页签时立即拉齐最新数据，确保看到的是当下最新列表。
   useEffect(() => {
-    if (!selected) return;
-    const values: Record<string, string[]> = JSON.parse(versionKey);
-    setSeenSide(old => {
-      const prior = old[selected]??{};
-      const updates:Record<string,string[]>={};
-      for(const [tab,value] of Object.entries(values)){
-        const relatedTab=tab.startsWith("chat:");
-        const showing=visible&&tab===visibleTab;
-        const ready=showing&&tab!=="changes"&&tab!=="agents"&&(!relatedTab||sideChatRead?.owner===selected&&sideChatRead.tab===tab&&String(sideChatRead.cursor)===value[0]);
-        if(ready||prior[tab]===undefined&&(!relatedTab||prior.related===undefined)){
-          if(JSON.stringify(prior[tab])!==JSON.stringify(value))updates[tab]=value;
-        }else if(tab==="agents"&&showing&&displayedAgents?.owner===selected){
-          const acknowledged=value.filter(item=>prior.agents?.includes(item)||displayedAgents.keys.includes(item));
-          if(JSON.stringify(prior.agents)!==JSON.stringify(acknowledged))updates.agents=acknowledged;
-        }else if(tab==="changes"&&showing&&displayedChanges?.owner===selected&&displayedChanges.run===runIdForOverview){
-          const seen=new Set([...prior[tab]??[],...displayedChanges.frames]);
-          const acknowledged=value.filter(frame=>seen.has(frame));
-          if(JSON.stringify(prior[tab])!==JSON.stringify(acknowledged))updates[tab]=acknowledged;
-        }
-      }
-      if(!Object.keys(updates).length)return old;
-      const next={...old};delete next[selected];
-      return Object.fromEntries([...Object.entries(next),[selected,{...prior,...updates}]].slice(-64));
-    });
-  }, [selected, visible, visibleTab, versionKey, sideChatRead, displayedChanges, displayedAgents, runIdForOverview]);
-  const unreadTabs=new Set(Object.entries(versions).filter(([tab,value])=>{
-        const prior=seenSide[selected]?.[tab];
-        if (tab.startsWith("chat:")) return !!seenSide[selected]?.related && Number(value[0] ?? 0) > (relatedSeen[tab.slice("chat:".length)] ?? 0);
-        return !!prior&&value.some(item=>!prior.includes(item));
-  }).map(([tab])=>tab));
-  const unreadLabels=[...unreadTabs].map(tab=>tab.startsWith("chat:")?related.find(chat=>chat.id===tab.slice(5))?.title:t(sideLabels[tab as keyof typeof sideLabels])).filter(Boolean);
+    if (!conversationVisible || !selected) return;
+    if (visibleTab === "sources") {
+      void searchSources.refetch();
+      void currentScope.refetch();
+    } else if (visibleTab === "agents") {
+      void agents.refetch();
+    }
+  }, [conversationVisible, selected, visibleTab]);
   const bar=<>
     {models.data?.error&&<button className="pill warn" onClick={openSettings}>{t("模型连接异常")}</button>}<span className="spacer"/>
     <SideToolbar key={selected} state={side} disabled={!selected || !!thread?.subtaskOf} trigger={newTabButton}
-      unread={unreadLabels.length?t("未读更新 · {items}",{items:unreadLabels.join("、")}):""}
       projectName={codeResources.length === 1 ? codeResources[0].name : codeResources.length ? thread?.projectName || "多个工作区" : "未关联工作区"}
       summary={changeSummary.data} summaryUnavailable={!!changeSummary.error || !availableScope || !codeResources.length}
       rangeLabel={runIdForOverview ? (thread?.runtime?.active ? "本轮" : "上一轮") : ""}
       agents={agents.error ? undefined : agents.data} currentRun={runIdForOverview} related={related}
-      seen={relatedSeen} sources={resources.length + web.length + search.length} searchCount={search.length}
+      seen={seen} sources={resources.length + web.length + search.length} searchCount={search.length}
       hasWorkspace={!!codeResources.length} hasWorktree={codeResources.some(resource => !!resource.worktreeOf)}
       canSwitchWorkspace={canSwitchWorkspace}
       onOpen={openSideTab} onToggle={toggleSide}
@@ -1167,6 +1111,43 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         document.getElementById("agent-composer")?.focus();
       }}/>};
   const sendFeedback = sendReason(draft);
+  const [resumingRun, setResumingRun] = useState(false);
+  const resumableRun = Boolean(
+    selected &&
+    thread &&
+    !runtime?.active &&
+    !busy &&
+    !thread.archived &&
+    !thread.subtaskOf &&
+    !thread.readonlyEvidence &&
+    !pendingApproval &&
+    !question &&
+    runtime?.run_id &&
+    (runtime.state === "unknown" ||
+      runtime.state === "paused" ||
+      runtime.state === "interrupted" ||
+      nativeEnd?.status === "paused" ||
+      nativeEnd?.status === "interrupted"),
+  );
+  async function resumeInterruptedRun() {
+    if (!selected || resumingRun) return;
+    const owner = selected;
+    setResumingRun(true);
+    setError("", owner);
+    try {
+      await api(`${base}/threads/${encodeURIComponent(owner)}/resume`, {});
+      await Promise.all([
+        conversations.refetch(),
+        history.refetch(),
+        queryClient.invalidateQueries({ queryKey: ["agents", owner] }),
+        queryClient.invalidateQueries({ queryKey: ["subtasks", owner] }),
+      ]);
+    } catch (e) {
+      fail(e, owner);
+    } finally {
+      setResumingRun(false);
+    }
+  }
   const permissionControl = !thread?.scheduledPlanId && !thread?.subtaskOf && <ComposerPermissions key={"permissions:" + inputOwner} policy={permissionMode} readOnly={!!readOnlyPermission}
     sandboxDraft={sandboxDraft}
     count={runtime?.active ? approvals.data?.requests.filter(row=>row.state==="pending" && row.runId===runtime.run_id).length ?? 0 : 0}
@@ -1301,12 +1282,11 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         sendFeedback={sendFeedback} idleHint={sendFeedback === emptyDraftFeedback}
         error={error || history.error?.message}
         onDismissError={error ? () => { setError("", inputOwner); setGlobalError(""); } : undefined}
+        onResumeRun={resumableRun ? () => void resumeInterruptedRun() : undefined}
+        resumingRun={resumingRun}
         notice={history.data?.historyNotice || (thread?.archived ? t("此对话已归档，历史与草稿保留。") : undefined)}
-        onLatest={historyBefore ? () => historyNavigation.toLatest() : scroll.hasNew ? scroll.toLatest : undefined}>
-        {selected && thread && !thread.projectId && !thread.subtaskOf && !thread.readonlyEvidence && !thread.archived &&
-          <ConversationRecordStatus conversationId={selected} visible={conversationVisible}
-            onOpen={openConversationRecord}/>}
-      </ComposerFeedback>
+        onLatest={historyBefore ? () => historyNavigation.toLatest() : scroll.hasNew ? () => scroll.toLatest(true) : undefined}
+      />
       {chosenWorktree && worktreePending && <div className="conversation-worktree-choice">
         {chosenWorktree.reason && <span role="status">{chosenWorktree.reason}</span>}
         {codeResources.some(resource => (resource.worktreeOf || resource.id) === chosenWorktree.resourceId)
@@ -1400,7 +1380,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     </div>}}
     review={<SideTabs state={side} labels={sideLabel} onOpen={openSideTab} onClose={closeSideTab}>
       {visibleTab==="start"&&<div className="side-tab-body"><SideStartPage key={selected} related={related}
-        hasWorkspace={!!codeResources.length} hasAgents={!agents.error&&!!agents.data?.tasks.length} unread={unreadTabs}
+        hasWorkspace={!!codeResources.length} hasAgents={!agents.error&&!!agents.data?.tasks.length}
         onTab={tab=>tab==="changes"?openCodeReview():openSideTab(tab)} onWorkbench={onWorkbench} onWeb={url=>onOpenWeb(selected,url)}/></div>}
       {linkPages.map(page=>{
         const tab:SideTab=`link:${page.id}`;
@@ -1441,14 +1421,13 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
           conversationId={review?.initial?.conversationId || selected} runId={runIdForOverview}
           bookmark={reviewBookmark} onRemember={rememberReview}
           running={!!thread?.runtime?.active} initial={review?.initial} onClose={closeCodeReview}
-          onDisplayedFrames={rememberDisplayedChanges}
           allowCorrections={!thread?.readonlyEvidence&&!thread?.subtaskOf&&(!review?.initial||review.initial.conversationId===selected)}
           onEvidence={inspectReviewEvidence}
           onFeedback={text=>setDrafts(old=>({...old,[selected]:(old[selected]||"")+"\n"+text}))}/>
       </div>}
       {side.tabs.includes("agents") && <div className="side-tab-body" hidden={visibleTab !== "agents"}>
         <AgentOverviewPane key={selected} conversationId={selected} query={agents} currentRun={runIdForOverview}
-          visible={visible&&visibleTab==="agents"} onRead={rememberAgents} focus={agentFocus?.owner===selected?agentFocus:undefined}/>
+          visible={conversationVisible&&visibleTab==="agents"} focus={agentFocus?.owner===selected?agentFocus:undefined}/>
       </div>}
       {side.tabs.includes("sources") && <div className="side-tab-body" hidden={visibleTab !== "sources"}>
         <SourcesPane key={selected} resources={resources} web={web} search={search} currentRun={runIdForOverview}
@@ -1471,7 +1450,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         const chat = related.find(item => item.id === tab.slice(5));
         return <div className="side-tab-body" key={tab} hidden={visibleTab !== tab}>
           {chat ? <ResourceLinkOwner.Provider value={chat.id}>
-            <RelatedChatPane chat={chat} visible={visible&&visibleTab===tab} onRead={cursor=>setSideChatRead(old=>old?.tab===tab&&old.owner===selected&&old.cursor===cursor?old:{tab,owner:selected,cursor})}/>
+            <RelatedChatPane chat={chat} visible={visible&&visibleTab===tab} onRead={cursor=>setSeen(old=>((old[chat.id]??0)>=cursor?old:{...old,[chat.id]:cursor}))}/>
           </ResourceLinkOwner.Provider> : <p>此侧边聊天已不可用。</p>}
         </div>;
       })}

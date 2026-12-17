@@ -18,6 +18,14 @@
   flex:none;min-height:24px;margin-block:-4px;padding:0 4px;font:inherit;white-space:nowrap;
   color:var(--accent-text);
 }
+.restored-legacy .composer-feedback .composer-resume-run{
+  flex:none;box-sizing:border-box;height:20px;line-height:18px;padding:0 9px;border:1px solid var(--accent-border);border-radius:var(--radius-full);
+  background:var(--accent-subtle);color:var(--accent-text);font-size:var(--text-2xs);font-weight:600;
+  white-space:nowrap;cursor:pointer;transition:background-color var(--dur-fast) var(--ease-standard);
+}
+.restored-legacy .composer-feedback .composer-resume-run:hover:enabled{background:var(--accent-subtle-hover)}
+.restored-legacy .composer-feedback .composer-resume-run:disabled{opacity:.55;cursor:default}
+.restored-legacy .composer-feedback .composer-resume-run:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
 .restored-legacy .composer-run-status[data-state]{
   display:inline-flex;align-items:center;flex:0 1 auto;gap:5px;min-width:0;max-width:52%;
   padding:1px 8px;border:1px solid var(--accent-border);border-radius:var(--radius-full);

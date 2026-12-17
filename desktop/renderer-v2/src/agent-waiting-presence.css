@@ -1,23 +1,27 @@
-/* 发送受理与首字节前等待态（对齐助手正文左边界，保持无边框连续流质感） */
+/* 发送受理与首字节前等待态（与 MOSS 活体核心保持同一视觉锚点与光学眼体量） */
 .restored-legacy .agent-waiting {
-  padding: var(--space-2) 0 var(--space-3);
+  margin-block: var(--space-2) var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-lg);
+  border: 1px solid color-mix(in srgb, var(--accent) 18%, var(--border-hairline));
+  background: color-mix(in srgb, var(--accent) 5%, var(--bg-surface));
 }
 .restored-legacy .agent-waiting-row {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: var(--space-3);
   min-height: 28px;
   max-width: 100%;
   font-size: var(--text-sm);
   line-height: 1.5;
-  color: var(--fg-muted);
+  color: var(--fg-default);
 }
 .restored-legacy .agent-waiting-mark {
   position: relative;
   display: grid;
   place-items: center;
-  width: 18px;
-  height: 18px;
+  width: 26px;
+  height: 26px;
   flex: none;
 }
 .restored-legacy .agent-waiting-ring {
@@ -50,15 +54,17 @@
   font-variant-numeric: tabular-nums;
 }
 .restored-legacy .agent-waiting-hint {
-  margin: var(--space-1) 0 0 var(--space-6);
+  margin: var(--space-1) 0 0 var(--space-10);
   font-size: var(--text-xs);
   line-height: 1.5;
   color: var(--fg-subtle);
 }
+html[data-interface-mode="minimal"] .restored-legacy .agent-waiting {
+  border-color: transparent;
+  background: transparent;
+  padding-inline: 0;
+}
 @media (prefers-reduced-motion: no-preference) {
-  .restored-legacy .agent-waiting {
-    animation: agent-waiting-enter var(--dur-base) var(--ease-enter) 50ms both;
-  }
   .restored-legacy .agent-waiting-mark:not([data-stopping]) .agent-waiting-ring {
     animation: agent-waiting-pulse 1.8s ease-in-out infinite;
   }
@@ -75,20 +81,7 @@
     -webkit-background-clip: text;
     background-clip: text;
     -webkit-text-fill-color: transparent;
-    animation: agent-waiting-shimmer 2.4s linear infinite;
-  }
-  .restored-legacy .agent-waiting-hint {
-    animation: agent-waiting-enter var(--dur-slow) var(--ease-enter) both;
-  }
-  @keyframes agent-waiting-enter {
-    from {
-      opacity: 0;
-      transform: translateY(6px);
-    }
-    to {
-      opacity: 1;
-      transform: translateY(0);
-    }
+    animation: agent-waiting-shimmer 2.6s linear infinite;
   }
   @keyframes agent-waiting-pulse {
     0%,

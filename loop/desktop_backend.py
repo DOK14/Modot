@@ -29,6 +29,8 @@ import urllib.error
 import urllib.request
 import uuid
 
+from . import desktop_coop as COOP
+from . import desktop_cursor as CURSOR
 from . import workbench as W
 from .core_runtime import tool_python
 
@@ -248,6 +250,9 @@ class _StdioHelperProcess:
         )
         return self._proc
 
+    def busy(self) -> bool:
+        return bool(self._lock.locked())
+
     def kill(self) -> None:
         proc = self._proc
         self._proc = None
@@ -264,6 +269,8 @@ class _StdioHelperProcess:
                         stream.close()
                     except Exception:
                         pass
+            # 子进程被强杀或意外退出时，由宿主进程兜底瞬时还原系统指针，杜绝残留
+            CURSOR.restore_system_cursors()
 
     def call(self, method: str, params: dict | None = None, *, timeout: float = 15.0, should_stop=None) -> dict:
         with self._lock:
@@ -450,6 +457,23 @@ class HostDesktopBackend(DesktopBackend):
             return dict(ok=False, errorCode="invalid_target")
         return self._dispatch("set_focus_overlay", {"hwnd": hwnd, **payload}, timeout=3.0)
 
+    def capture_monitor_frame(self, target_id: str, *, max_width: int = 784) -> dict:
+        """为实时监看小窗直接抓取单窗画面（进程内纯只读 GDI，跨 HTTP/任务进程可用、不阻塞执行助手）。"""
+        try:
+            hwnd = self._parse_hwnd(target_id)
+        except Exception:
+            return dict(ok=False, errorCode="invalid_target", error="无效的桌面窗口标识")
+        live_res = COOP.capture_window_live_frame(hwnd, max_width=int(max_width or 784))
+        if live_res.get("ok") or live_res.get("errorCode") in {"window_closed", "window_minimized"}:
+            return live_res
+        if self._elevated.active():
+            return self._elevated.call(
+                "capture_frame",
+                {"hwnd": hwnd, "max_width": int(max_width or 784)},
+                timeout=3.0,
+            )
+        return live_res
+
     def observe(self, target_id: str, **kwargs) -> dict:
         hwnd = self._parse_hwnd(target_id)
         use_elev = bool(kwargs.get("use_elevated")) or self._elevated.active()
@@ -463,15 +487,75 @@ class HostDesktopBackend(DesktopBackend):
                 "max_nodes": int(kwargs.get("max_nodes") or 160),
                 "text_offset": int(kwargs.get("text_offset") or 0),
                 "max_text_chars": int(kwargs.get("max_text_chars") or 6000),
+                "ocr": str(kwargs.get("ocr") or "auto"),
+                "zoom_scale": kwargs.get("zoom_scale"),
             },
             use_elevated=use_elev,
-            timeout=float(kwargs.get("timeout") or 12.0),
+            timeout=float(kwargs.get("timeout") or 15.0),
             should_stop=kwargs.get("should_stop"),
         )
 
     def act(self, target_id: str, **kwargs) -> dict:
         hwnd = self._parse_hwnd(target_id)
         use_elev = bool(kwargs.get("use_elevated")) or self._elevated.active()
+        action_l = str(kwargs.get("action") or "").strip().lower()
+        coop_on = bool(kwargs.get("cooperative", True))
+        coop_extra = {
+            "cooperative": coop_on,
+            "auto_foreground": bool(kwargs.get("auto_foreground", coop_on)),
+            "restore_focus": bool(kwargs.get("restore_focus", coop_on)),
+            "check_occlusion": bool(kwargs.get("check_occlusion", True)),
+            "verify_visual_change": bool(kwargs.get("verify_visual_change", True)),
+            "notice_ms": kwargs.get("notice_ms"),
+            "idle_wait_ms": kwargs.get("idle_wait_ms"),
+            "typing_idle_ms": kwargs.get("typing_idle_ms"),
+            "max_wait_ms": kwargs.get("max_wait_ms"),
+            "max_yields": kwargs.get("max_yields"),
+            "status_path": str(kwargs.get("status_path") or ""),
+        }
+        if action_l in {"click_text", "double_click_text", "right_click_text"}:
+            return self._dispatch(
+                "act_click_text",
+                {
+                    "hwnd": hwnd,
+                    "action": action_l,
+                    "text": str(kwargs.get("text") or kwargs.get("anchor_text") or kwargs.get("name") or ""),
+                    "type_text": str(kwargs.get("type_text") or ""),
+                    "press_enter": bool(kwargs.get("press_enter", False)),
+                    "select_all": bool(kwargs.get("select_all", False)),
+                    "region_bounds": kwargs.get("region_bounds"),
+                    "occurrence": kwargs.get("occurrence"),
+                    "exact": bool(kwargs.get("exact", False)),
+                    "snapshot_version": str(kwargs.get("snapshot_version") or ""),
+                    "restore_cursor": bool(kwargs.get("restore_cursor", True)),
+                    "check_active_user_input": bool(kwargs.get("check_active_user_input", True)),
+                    "enable_physical_brake": bool(kwargs.get("enable_physical_brake", True)),
+                    **coop_extra,
+                },
+                use_elevated=use_elev,
+                timeout=float(kwargs.get("timeout") or 30.0),
+                should_stop=kwargs.get("should_stop"),
+            )
+        if action_l == "scroll_read":
+            return self._dispatch(
+                "act_scroll_read",
+                {
+                    "hwnd": hwnd,
+                    "direction": str(kwargs.get("direction") or kwargs.get("value") or "up"),
+                    "pages": int(kwargs.get("pages") or 3),
+                    "region_bounds": kwargs.get("region_bounds"),
+                    "wheel_delta": kwargs.get("delta"),
+                    "settle_ms": int(kwargs.get("settle_ms") or 260),
+                    "restore_cursor": bool(kwargs.get("restore_cursor", True)),
+                    "try_background_wheel": bool(kwargs.get("try_background_wheel", True)),
+                    "check_active_user_input": bool(kwargs.get("check_active_user_input", True)),
+                    "enable_physical_brake": bool(kwargs.get("enable_physical_brake", True)),
+                    **coop_extra,
+                },
+                use_elevated=use_elev,
+                timeout=float(kwargs.get("timeout") or 50.0),
+                should_stop=kwargs.get("should_stop"),
+            )
         if kwargs.get("input_steps"):
             return self._dispatch(
                 "act_input",
@@ -481,9 +565,14 @@ class HostDesktopBackend(DesktopBackend):
                     "relative_to_window": bool(kwargs.get("relative_to_window", True)),
                     "check_active_user_input": bool(kwargs.get("check_active_user_input", True)),
                     "enable_physical_brake": bool(kwargs.get("enable_physical_brake", True)),
+                    "snapshot_version": str(kwargs.get("snapshot_version") or ""),
+                    "anchor_text": str(kwargs.get("anchor_text") or ""),
+                    "region_bounds": kwargs.get("region_bounds"),
+                    "restore_cursor": bool(kwargs.get("restore_cursor", True)),
+                    **coop_extra,
                 },
                 use_elevated=use_elev,
-                timeout=float(kwargs.get("timeout") or 30.0),
+                timeout=float(kwargs.get("timeout") or 45.0),
                 should_stop=kwargs.get("should_stop"),
             )
         return self._dispatch(
@@ -505,6 +594,9 @@ class HostDesktopBackend(DesktopBackend):
     def close(self) -> None:
         self._elevated.close()
         self._helper.kill()
+
+    def shutdown(self) -> None:
+        self.close()
 
 
 # ─────────────────────────── 3. 全局可插拔后端注册表 ───────────────────────────

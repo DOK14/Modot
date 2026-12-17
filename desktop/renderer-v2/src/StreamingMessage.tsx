@@ -53,6 +53,9 @@ export const StreamingMessage = memo(function StreamingMessage({text,streaming,r
   const availableRef = useRef(available);
   const settleRef = useRef(settle);
   const animateRef = useRef(animate);
+  const reasoningRef = useRef(reasoning);
+  const minimalRef = useRef(minimal);
+  const carryRef = useRef(0);
   const runningLoop = useRef(false);
   const frameHandle = useRef<number | null>(null);
   const timerHandle = useRef<number | null>(null);
@@ -62,6 +65,8 @@ export const StreamingMessage = memo(function StreamingMessage({text,streaming,r
   availableRef.current = available;
   settleRef.current = settle;
   animateRef.current = animate;
+  reasoningRef.current = reasoning;
+  minimalRef.current = minimal;
 
   const revealCallback = useRef(onRevealed);
   useLayoutEffect(() => { revealCallback.current = onRevealed; }, [onRevealed]);
@@ -124,16 +129,33 @@ export const StreamingMessage = memo(function StreamingMessage({text,streaming,r
         stop();
         return;
       }
-      const dt = Math.max(8, Math.min(80, now - lastFrameAt.current || 16));
+      const dt = Math.max(8, Math.min(250, now - lastFrameAt.current || 16));
       lastFrameAt.current = now;
       const backlog = limit - cursor.current;
-      // Steady ~1-2 graphemes/frame at normal rate; scales up smoothly on bursts
-      // so fast models drain within ~0.35s without queuing multi-renders per frame.
-      const baseStep = Math.max(1, Math.ceil((backlog / (settleRef.current ? 14 : 22)) * (dt / 16)));
-      const next = advanceByGraphemes(src, cursor.current, limit, baseStep);
+      let step: number;
+      if (!reasoningRef.current && !minimalRef.current && !document.hidden && src.length <= 4000 && backlog <= 600) {
+        // 正式正文采用从容的阅读流速（正常 ~20-30 字/秒起步，常规答复 3-5 秒平滑流完），
+        // 给用户反应与浅读空间；遇到数千字超大块重放或巨型文本时切回快速收敛，避免重排拖慢体验。
+        const ratePerSec = settleRef.current
+          ? 24 + backlog * 0.4
+          : 20 + backlog * 0.3;
+        carryRef.current += (ratePerSec * dt) / 1000;
+        const whole = Math.floor(carryRef.current);
+        if (whole < 1) {
+          schedule();
+          return;
+        }
+        carryRef.current -= whole;
+        step = whole;
+      } else {
+        carryRef.current = 0;
+        step = Math.max(1, Math.ceil((backlog / (settleRef.current ? 14 : 22)) * (dt / 16)));
+      }
+      const next = advanceByGraphemes(src, cursor.current, limit, step);
       cursor.current = next;
       setThrough(next);
       if (next >= limit) {
+        carryRef.current = 0;
         stop();
       } else {
         schedule();
@@ -151,6 +173,7 @@ export const StreamingMessage = memo(function StreamingMessage({text,streaming,r
 
   useEffect(()=>{
     if(!animate){
+      carryRef.current=0;
       cursor.current=available;
       setThrough(available);
     }

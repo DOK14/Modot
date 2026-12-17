@@ -2118,7 +2118,7 @@ def guard_continuation(directory, policy, sv):
             delegations.ensure_send_allowed(thread['id'])
         from .subtasks import ensure_send
 
-        ensure_send(thread["id"], continuation=True)
+        ensure_send(thread["id"], continuation=True, sv=sv)
 
         # 发送问题不占用整个项目。真正执行命令、切分支或保存文件时按实际选中的检出判断。
         if parallel_project_chat(thread):
@@ -2733,6 +2733,7 @@ def conversation_route(method, parts, q, b, sv, *, scheduled_start=False, manage
         "events",
         "live",
         "send",
+        "resume",
         "stop",
         "archive",
         "scope",
@@ -2776,6 +2777,29 @@ def conversation_route(method, parts, q, b, sv, *, scheduled_start=False, manage
                 audit_child(thread["id"])
             return 200, projects.scope(thread["id"])
         return 200, projects.set_scope(thread["id"], b, sv)
+    if parts[-1] == "resume" and method == "POST":
+        if thread.get("archived"):
+            raise Problem("archived_conversation", "此对话已归档，请恢复后继续；历史和草稿保留", 409)
+        if thread.get("subtaskOf"):
+            raise Problem("managed_child", "子任务会话只供审查，请从父任务控制", 403)
+        if thread.get("readonlyEvidence"):
+            raise Problem("readonly_question", "只读证据会话不支持恢复执行", 403)
+        d = sv._resolve_sid(thread["id"])
+        if not d:
+            raise Problem("not_found", "对话目录不存在", 404)
+        checkpoint = read(d / "session.json")
+        current = RT.read(d)
+        target_run = checkpoint.get("run_id") or current.get("run_id")
+        if not target_run:
+            raise Problem("not_resumable", "当前会话没有可恢复的运行记录", 409)
+        code, result = sv._continue(d, "", user_input=False, restart_run=target_run, allow_paused=True)
+        if code != 200:
+            raise Problem(
+                result.get("code") or "not_resumable",
+                result.get("error") or "当前运行状态无法自动续跑，请直接发送新指令继续",
+                code,
+            )
+        return 200, result
     if parts[-1] == "send" and method == "POST":
         if thread.get('archived'):raise Problem('archived_conversation','此对话已归档，请恢复后继续；历史和草稿保留',409)
         from . import projects

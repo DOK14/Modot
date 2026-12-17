@@ -5,6 +5,7 @@ import mimetypes
 import os
 from pathlib import Path
 import stat
+import time
 
 from . import workbench as W
 from .windows_paths import io_path, resolve_path
@@ -104,7 +105,8 @@ def create(path, ident, *, staged):
     item = dict(id=ident, name=resolved.name, file=resolved.name, path=str(resolved.parent),
                 kind="attachment", storage=STORAGE, mime=mime, bytes=info.st_size, fileIdentity=identity,
                 hash=W.digest(json.dumps(identity, sort_keys=True).encode("utf-8")),
-                permission="none" if staged else "read", status="staged" if staged else "ready")
+                permission="none" if staged else "read", status="staged" if staged else "ready",
+                uploadedAt=time.time())
     if ext in FORMATS:
         with io_path(resolved).open("rb") as stream:
             verify(item, opened=stream)

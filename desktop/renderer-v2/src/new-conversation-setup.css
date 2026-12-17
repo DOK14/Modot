@@ -14,6 +14,7 @@
 }
 .restored-legacy .new-conversation-home[data-sending] {
   justify-content:space-between;
+  padding-top:var(--space-6);
 }
 .restored-legacy .new-conversation-center {
   display:flex;
@@ -70,9 +71,10 @@
 }
 .restored-legacy .new-conversation-welcome[data-sending] {
   flex:1 0 auto;
-  justify-content:flex-end;
+  justify-content:flex-start;
   align-items:stretch;
   gap:var(--space-2);
+  padding-top:var(--space-2);
   text-align:start;
 }
 .restored-legacy .new-conversation-return {
@@ -317,12 +319,27 @@
   .restored-legacy .new-conversation-starters {
     animation: home-fade-up var(--dur-base) var(--ease-enter) both;
   }
+  .restored-legacy .new-conversation-welcome[data-sending] .agent-waiting {
+    animation: home-soft-fade var(--dur-base) var(--ease-enter) 60ms both;
+  }
   .restored-legacy .new-conversation-setup { animation-delay: 30ms; }
   .restored-legacy .new-conversation-starters { animation-delay: 60ms; }
   @keyframes home-fade-up {
     from { opacity:0; transform:translateY(6px); }
     to { opacity:1; transform:translateY(0); }
   }
+  @keyframes home-soft-fade {
+    from { opacity:0; }
+    to { opacity:1; }
+  }
+}
+html[data-interface-mode="minimal"] .restored-legacy :is(
+  .new-conversation-hero,
+  .new-conversation-setup,
+  .new-conversation-starters,
+  .new-conversation-welcome[data-sending] .agent-waiting
+) {
+  animation: none;
 }
 
 .conversation-worktree-choice { display:flex; align-items:center; flex-wrap:wrap; gap:4px 8px; padding:4px 11px; color:var(--fg-muted); }

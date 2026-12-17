@@ -281,9 +281,9 @@ export function Message({
   const committedPaint = useRef<DraftPaint>({source:"",ranges:[],now:0});
   const wasStreamed = useRef(false);
   if (streaming) wasStreamed.current = true;
-  // Keep block partition keys intact across streaming -> settled transition so
-  // completed CodeBlocks and text selection never remount or jump.
-  const keepPartitions = streaming || (wasStreamed.current && !!committed.current && text.startsWith(committed.current.source));
+  // Keep block partition array shape intact across streaming -> settled transition so
+  // completed CodeBlocks, headings and text selection never remount or flash.
+  const keepPartitions = streaming || (wasStreamed.current && !!committed.current);
   const live = keepPartitions ? appendMarkdown(committed.current, text, streaming ? markdownSuffix : "") : undefined;
   const paint = recordDraftPaint(committedPaint.current,text,fade,fade?performance.now():0);
   useLayoutEffect(() => {

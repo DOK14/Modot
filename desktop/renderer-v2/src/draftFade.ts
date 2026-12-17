@@ -1,4 +1,4 @@
-export const proseFadeDuration = 240;
+export const proseFadeDuration = 360;
 
 type PaintRange = { start: number; end: number; at: number };
 export type DraftPaint = { source: string; ranges: PaintRange[]; now: number };

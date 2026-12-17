@@ -6,6 +6,7 @@ import { parentEvent, type ConversationItem } from "./conversationProjection";
 import type { EventRow } from "./generated";
 import { ModotThinkingEye } from "./ModotThinkingEye";
 import { useUiLanguage } from "./UiLanguage";
+import type { UiTranslator } from "./uiMessages";
 import "./agent-waiting-presence.css";
 
 export type AgentWaitingPhase =
@@ -22,6 +23,7 @@ export type AgentWaitingState = {
   startedAt: number;
   modelLabel?: string;
   attempt?: number;
+  interjected?: boolean;
 };
 
 type WaitingInput = {
@@ -113,14 +115,29 @@ export function deriveWaitingState({
         : retrySentInFlight && typeof latestRecovery?.attempt === "number" && latestRecovery.attempt > 0
           ? latestRecovery.attempt
           : undefined;
-    const lastStep = runItems.reduce<EventRow | undefined>((previous, item) =>
-      item.role !== "user" ? item.event : previous, undefined);
+    const lastItem = runItems.reduce<ConversationItem | undefined>((previous, item) =>
+      item.role !== "user" ? item : previous, undefined);
+    const lastStep = lastItem?.event;
     if (retrySentInFlight) {
       return { phase: "waiting_model", startedAt: sentAtMs ?? startedAt, modelLabel, attempt };
     }
     if (lastStep) {
       if (sent && sent.seq > lastStep.seq) {
         return { phase: "waiting_model", startedAt: sentAtMs ?? startedAt, modelLabel, attempt };
+      }
+      // 正式总结回复已定稿（streaming 刚变为 false、end 事件尚在落盘途中）时，
+      // 绝不再回到 continuing 等待态，避免已退场的光学眼在正文即将展示完前突然跳出一下。
+      if (
+        lastItem &&
+        lastItem.kind === "message" &&
+        !lastItem.streaming &&
+        lastItem.event.toolPrelude !== true &&
+        lastItem.event.toolPreludeFallback !== true &&
+        lastItem.event.act !== "ask_human" &&
+        lastItem.event.act !== "needs_human" &&
+        lastItem.event.act !== "video_generation_result"
+      ) {
+        return null;
       }
       const stepAtMs =
         typeof lastStep.at === "number" && Number.isFinite(lastStep.at) ? Math.round(lastStep.at * 1000) : undefined;
@@ -145,6 +162,44 @@ export function deriveWaitingState({
   return null;
 }
 
+export function formatWaitingPrimaryCopy(
+  { phase, modelLabel, attempt, interjected }: Pick<AgentWaitingState, "phase" | "modelLabel" | "attempt" | "interjected">,
+  t: UiTranslator,
+): string {
+  if (interjected && phase !== "stopping") {
+    if (phase === "waiting_model" && modelLabel) {
+      return t("已收到插话，等待 {model} 调整…", { model: modelLabel });
+    }
+    return t("已收到插话，正在结合调整…");
+  }
+  switch (phase) {
+    case "creating":
+      return t("Modot 已受理，正在建立会话…");
+    case "sending":
+      return t("Modot 已受理，正在送入本轮…");
+    case "accepted":
+      return t("Modot 已受理，正在启动本轮…");
+    case "preparing":
+      return t("Modot 已受理，正在准备上下文…");
+    case "continuing":
+      return modelLabel
+        ? t("步骤已完成，等待 {model} 继续…", { model: modelLabel })
+        : t("步骤已完成，正在等待模型继续…");
+    case "stopping":
+      return t("正在停止本轮运行…");
+    case "waiting_model":
+    default:
+      if (attempt && attempt > 1) {
+        return modelLabel
+          ? t("已向 {model} 发起第 {n} 次请求，正在等待首段响应…", { model: modelLabel, n: attempt })
+          : t("已发起第 {n} 次请求，正在等待首段响应…", { n: attempt });
+      }
+      return modelLabel
+        ? t("已发送给 {model}，正在等待响应…", { model: modelLabel })
+        : t("已发送给模型，正在等待响应…");
+  }
+}
+
 export function AgentWaitingPresence({
   phase,
   startedAt,
@@ -163,34 +218,7 @@ export function AgentWaitingPresence({
     return () => window.clearInterval(timer);
   }, [startedAt]);
 
-  const primaryCopy = (() => {
-    switch (phase) {
-      case "creating":
-        return t("Modot 已受理，正在建立会话…");
-      case "sending":
-        return t("Modot 已受理，正在送入本轮…");
-      case "accepted":
-        return t("Modot 已受理，正在启动本轮…");
-      case "preparing":
-        return t("Modot 已受理，正在准备上下文…");
-      case "continuing":
-        return modelLabel
-          ? t("步骤已完成，等待 {model} 继续…", { model: modelLabel })
-          : t("步骤已完成，正在等待模型继续…");
-      case "stopping":
-        return t("正在停止本轮运行…");
-      case "waiting_model":
-      default:
-        if (attempt && attempt > 1) {
-          return modelLabel
-            ? t("已向 {model} 发起第 {n} 次请求，正在等待首段响应…", { model: modelLabel, n: attempt })
-            : t("已发起第 {n} 次请求，正在等待首段响应…", { n: attempt });
-        }
-        return modelLabel
-          ? t("已发送给 {model}，正在等待响应…", { model: modelLabel })
-          : t("已发送给模型，正在等待响应…");
-    }
-  })();
+  const primaryCopy = formatWaitingPrimaryCopy({ phase, modelLabel, attempt }, t);
 
   const showSlowHint =
     (phase === "waiting_model" || phase === "continuing") && elapsedSec >= 6;
@@ -210,7 +238,7 @@ export function AgentWaitingPresence({
               <span className="agent-waiting-core" />
             </>
           ) : (
-            <ModotThinkingEye size="sm" />
+            <ModotThinkingEye size="lg" mode="waiting" />
           )}
         </span>
         <span className="agent-waiting-label" data-shimmer={phase !== "stopping" || undefined}>

@@ -1,20 +1,40 @@
-/* Compact floating background-task dock anchored right above the composer. */
+/* 悬浮在输入框正上方的后台任务胶囊与浮层：脱离文档流，绝不挤压正文区或顶动窗口。 */
 .bg-tasks-dock {
-  margin-bottom: var(--space-2);
-  border: 1px solid var(--border-hairline);
-  border-radius: var(--radius-md);
-  background: var(--bg-sidebar);
+  position: absolute;
+  inset-inline-end: 0;
+  bottom: calc(100% + var(--space-2));
+  z-index: var(--z-dropdown);
+  box-sizing: border-box;
+  width: auto;
+  max-width: min(440px, 100%);
+  margin: 0;
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface-raised);
+  box-shadow: var(--shadow-md);
   overflow: hidden;
+}
+.bg-tasks-dock[data-expanded="true"] {
+  inset-inline: 0;
+  max-width: 100%;
+  box-shadow: var(--shadow-lg);
+}
+
+.bg-tasks-dock-bar {
+  display: flex;
+  align-items: center;
+  min-width: 0;
 }
 
 .bg-tasks-dock-header {
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  width: 100%;
+  flex: 1 1 auto;
+  min-width: 0;
   box-sizing: border-box;
-  min-height: var(--control-h-lg);
-  padding: var(--space-1_5) var(--space-3);
+  min-height: 30px;
+  padding: var(--space-1) var(--space-3);
   border: 0;
   border-radius: 0;
   background: transparent;
@@ -29,6 +49,31 @@
   background: var(--bg-hover);
 }
 
+.bg-tasks-monitor-btn {
+  flex: none;
+  margin-inline-end: var(--space-2);
+  padding: var(--space-0_5) var(--space-2);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--fg-secondary);
+  font-size: var(--text-2xs);
+  line-height: 1.4;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard);
+}
+
+.bg-tasks-monitor-btn:hover {
+  background: var(--bg-hover);
+  color: var(--fg-default);
+}
+
+.bg-tasks-monitor-btn[data-active="true"] {
+  border-color: var(--accent-border);
+  background: var(--accent-subtle);
+  color: var(--accent-text);
+}
+
 .bg-tasks-dock-pulse {
   flex: none;
   width: 7px;
@@ -36,22 +81,24 @@
   border-radius: var(--radius-full);
   background: var(--accent);
 }
+.bg-tasks-dock-pulse[data-idle="true"] {
+  background: var(--warning);
+  animation: none;
+}
 
 @media (prefers-reduced-motion: no-preference) {
   .bg-tasks-dock {
-    animation: bg-dock-enter var(--dur-base) var(--ease-enter);
+    animation: bg-dock-soft-fade var(--dur-base) var(--ease-enter) both;
   }
-  .bg-tasks-dock-pulse {
+  .bg-tasks-dock-pulse:not([data-idle="true"]) {
     animation: bg-dock-pulse 1.5s ease-in-out infinite;
   }
-  @keyframes bg-dock-enter {
+  @keyframes bg-dock-soft-fade {
     from {
       opacity: 0;
-      transform: translateY(6px);
     }
     to {
       opacity: 1;
-      transform: translateY(0);
     }
   }
   @keyframes bg-dock-pulse {
