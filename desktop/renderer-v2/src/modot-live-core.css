@@ -1,0 +1,652 @@
+/* 统一执行收揽容器、MOSS 活体锚点与高信息熵时间线层次样式（严格遵守设计系统 token 规范） */
+
+/* 活跃轮次统一收揽块：把当前一轮的探索/命令轨迹与底部常驻 MOSS 光学眼收进同一块沉稳区域 */
+.restored-legacy .modot-run-stage {
+  margin-block: var(--space-2) var(--space-3);
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-hairline);
+  background: color-mix(in srgb, var(--bg-surface) 74%, transparent);
+  overflow: hidden;
+  transition: border-color var(--dur-base) var(--ease-standard), background-color var(--dur-base) var(--ease-standard);
+}
+.restored-legacy .modot-run-stage--exiting {
+  pointer-events: none;
+  transform-origin: center top;
+  will-change: height, opacity, transform;
+}
+.restored-legacy .modot-run-stage-exit-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-height: 40px;
+  padding: var(--space-2) var(--space-3);
+}
+.restored-legacy .modot-run-stage-exit-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-sm);
+  color: var(--fg-muted);
+}
+.restored-legacy .conversation-timeline .role-rail[data-live-turn-rail="true"]:empty {
+  display: none;
+}
+.restored-legacy .modot-run-stage:not([data-has-trail])[data-has-anchor] {
+  border-color: color-mix(in srgb, var(--accent) 18%, var(--border-hairline));
+  background: color-mix(in srgb, var(--accent) 4%, var(--bg-surface));
+}
+.restored-legacy .modot-run-stage[data-interjection-ack="true"] {
+  border-color: color-mix(in srgb, var(--accent) 34%, var(--border-hairline));
+  background: color-mix(in srgb, var(--accent) 7%, var(--bg-surface));
+}
+.restored-legacy .modot-run-stage[data-interjection-glide="true"] {
+  will-change: transform, opacity;
+}
+.restored-legacy .modot-run-stage-trail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0_5);
+  padding: var(--space-1_5) var(--space-2);
+}
+.restored-legacy .modot-run-stage-trail .conversation-item {
+  max-width: none;
+  width: 100%;
+  margin-block: 0;
+  padding: 0;
+}
+.restored-legacy .modot-run-stage-trail [data-live-step="true"] {
+  animation: none;
+}
+.restored-legacy .modot-run-stage-trail :is(
+  .conversation-item.activity details > summary,
+  .tool-step-batch > summary,
+  .exploration-trail-group > summary
+) {
+  box-sizing: border-box;
+  min-height: 28px;
+  padding: var(--space-1) var(--space-2);
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  border-radius: var(--radius-md);
+  flex-wrap: nowrap;
+}
+.restored-legacy .modot-run-stage-trail :is(.tool-step-batch, .exploration-trail-group) > summary > span {
+  flex-wrap: nowrap;
+  overflow: hidden;
+  min-width: 0;
+}
+.restored-legacy .modot-run-stage-trail :is(.tool-step-batch, .exploration-trail-group) > summary > span > * {
+  white-space: nowrap;
+}
+.restored-legacy .modot-run-stage-trail :is(.tool-step-batch, .exploration-trail-group) > summary .step-target-preview {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.restored-legacy .modot-run-stage-trail :is(.tool-step-batch, .exploration-trail-group) > summary .tool-batch-status {
+  flex: none;
+}
+.restored-legacy .modot-run-stage-trail .tool-activity-group,
+.restored-legacy .modot-run-stage-trail .exploration-trail-group {
+  margin-block: 0;
+}
+.restored-legacy .modot-run-stage-trail .tool-call-actions button {
+  min-width: 24px;
+  min-height: 24px;
+  padding: var(--space-0_5);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-subtle);
+  opacity: 0.28;
+  transition: opacity var(--dur-fast) var(--ease-standard), background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
+}
+.restored-legacy .modot-run-stage-trail .conversation-item.activity:is(:hover, :focus-within) .tool-call-actions button {
+  opacity: 1;
+}
+.restored-legacy .modot-run-stage-trail .tool-call-actions button:is(:hover, :focus-visible) {
+  background: var(--conversation-hover);
+  color: var(--fg-default);
+}
+/* 轨迹内的阶段性正文与暂留流式过渡句：留在容器内高亮突出（清晰可读），不跳出成独立大正文 */
+.restored-legacy .modot-run-stage-trail .conversation-item.message {
+  padding: var(--space-0_5) 0;
+}
+.restored-legacy .modot-run-stage-trail .conversation-item.message .turn {
+  margin-block: 0;
+  padding: var(--space-1_5) var(--space-3);
+  border-radius: var(--radius-md);
+  border-inline-start: 2px solid var(--accent-border);
+  background: color-mix(in srgb, var(--accent) 6%, var(--bg-surface));
+}
+.restored-legacy .modot-run-stage-trail .conversation-item.message .msg.agent .body {
+  padding-block: 0;
+  font-size: var(--text-sm);
+  line-height: 1.6;
+  color: var(--fg-default);
+}
+.restored-legacy .modot-run-stage-trail .message-reading[data-streaming="true"] > :is(p, h1, h2, h3, h4):last-child::after,
+.restored-legacy .modot-run-stage-trail .message-reading[data-streaming="true"] > :is(ul, ol):last-child > li:last-child::after {
+  display: none;
+}
+/* 过渡说明附带的思考详情统一使用细折角箭头，消除浏览器原生白三角 ▶ */
+.restored-legacy .conversation-timeline .progress-thought {
+  margin-block: var(--space-0_5) 0;
+}
+.restored-legacy .conversation-timeline .progress-thought > summary {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1_5);
+  list-style: none;
+  cursor: pointer;
+  min-height: 26px;
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-md);
+  color: var(--conversation-process-ink);
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
+}
+.restored-legacy .conversation-timeline .progress-thought > summary::-webkit-details-marker {
+  display: none;
+}
+.restored-legacy .conversation-timeline .progress-thought > summary::before {
+  content: "";
+  display: inline-block;
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin-inline: 2px 3px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform var(--dur-fast) var(--ease-standard);
+}
+.restored-legacy .conversation-timeline .progress-thought[open] > summary::before {
+  transform: rotate(45deg);
+}
+.restored-legacy .conversation-timeline .progress-thought > summary:hover {
+  background-color: var(--conversation-hover);
+  color: var(--fg-secondary);
+}
+/* 轨迹内收拢的图片/搜索/联网事件卡：采用紧凑单条横排缩略图，不再拉出 200px 独立高卡片 */
+.restored-legacy .modot-run-stage-trail .conversation-event-card {
+  margin-block: var(--space-0_5);
+  padding: var(--space-1_5) var(--space-2);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background: color-mix(in srgb, var(--bg-canvas) 48%, transparent);
+  box-shadow: none;
+}
+.restored-legacy .modot-run-stage-trail .conversation-event-card > header {
+  font-size: var(--text-xs);
+  gap: var(--space-1_5);
+}
+.restored-legacy .modot-run-stage-trail .conversation-event-card > header button {
+  min-width: 24px;
+  min-height: 24px;
+  padding: var(--space-0_5);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-subtle);
+  opacity: 0.32;
+  transition: opacity var(--dur-fast) var(--ease-standard), background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
+}
+.restored-legacy .modot-run-stage-trail .conversation-event-card:is(:hover, :focus-within) > header button {
+  opacity: 1;
+}
+.restored-legacy .modot-run-stage-trail .conversation-event-card > header button:is(:hover, :focus-visible) {
+  background: var(--conversation-hover);
+  color: var(--fg-default);
+}
+.restored-legacy .modot-run-stage-trail .conversation-image-preview {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-1);
+}
+.restored-legacy .modot-run-stage-trail .conversation-image-preview p {
+  margin: 0;
+  font-size: var(--text-xs);
+}
+.restored-legacy .modot-run-stage-trail .conversation-image-zoom img {
+  max-height: 52px;
+  border-radius: var(--radius-sm);
+}
+
+/* 轨迹内历史/并行行不叠第二层扫光动效，让视觉焦点只落在底部唯一常驻的 MOSS 光学眼 */
+.restored-legacy .modot-run-stage-trail .conversation-step-label[data-running] {
+  background: none;
+  color: var(--fg-default);
+  -webkit-text-fill-color: currentColor;
+  animation: none;
+}
+
+/* 底部唯一常驻的 MOSS 活体锚点：跨等待 / 思考 / 过渡 / 工具 / 重连全程共用同一 DOM 壳，绝不闪灭或弹跳 */
+.restored-legacy .modot-run-stage .modot-live-anchor {
+  max-width: none;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  transition: background-color var(--dur-base) var(--ease-standard), border-color var(--dur-base) var(--ease-standard);
+}
+.restored-legacy .modot-run-stage[data-has-trail] .modot-live-anchor {
+  border-top: 1px solid var(--border-hairline);
+  background: color-mix(in srgb, var(--accent) 4%, var(--bg-surface));
+}
+.restored-legacy .modot-run-stage .modot-live-anchor[data-modot-live-core="recovery"] {
+  background: color-mix(in srgb, var(--warning) 6%, var(--bg-surface));
+}
+.restored-legacy .modot-live-anchor > details {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  overflow: hidden;
+}
+.restored-legacy .modot-live-anchor > details > summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1_5) var(--space-3);
+  min-height: 40px;
+  padding: var(--space-2) var(--space-3);
+  border-radius: 0;
+  list-style: none;
+}
+.restored-legacy .modot-live-anchor > details > summary::-webkit-details-marker {
+  display: none;
+}
+.restored-legacy .modot-live-anchor > details[data-static-anchor="true"] > summary {
+  cursor: default;
+}
+.restored-legacy .modot-live-anchor > details[data-static-anchor="true"] > summary:hover,
+.restored-legacy .modot-live-anchor > details[data-static-anchor="true"] > summary:active {
+  background-color: transparent;
+}
+.restored-legacy .modot-live-anchor > details[data-static-anchor="true"] > summary::before {
+  display: none;
+}
+.restored-legacy .modot-anchor-eye {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  order: 0;
+}
+.restored-legacy .modot-anchor-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0_5);
+}
+.restored-legacy .modot-anchor-head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-2);
+  min-width: 0;
+}
+.restored-legacy .modot-live-anchor .agent-waiting-label {
+  font-size: var(--text-sm);
+  line-height: 1.45;
+}
+.restored-legacy .modot-live-anchor .agent-waiting-hint {
+  margin: var(--space-0_5) 0 0;
+}
+
+/* 思考态锚点：点击整行展开完整思考正文 */
+.restored-legacy .modot-live-anchor[data-live-thought-core] > details > summary {
+  cursor: pointer;
+}
+.restored-legacy .modot-live-anchor[data-live-thought-core] > details > summary::before {
+  order: 3;
+  margin-inline: 0 var(--space-0_5);
+  opacity: 0.65;
+}
+.restored-legacy .modot-live-anchor[data-live-thought-core] > details > summary .modot-anchor-thought-copy {
+  order: 1;
+}
+.restored-legacy .modot-live-anchor[data-live-thought-core] > details > summary .tool-call-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--fg-default);
+}
+.restored-legacy .modot-live-anchor[data-live-thought-core] > details > summary .tool-call-status {
+  flex: none;
+}
+.restored-legacy .modot-live-anchor[data-live-thought-core] > details > .tool-call-body {
+  margin-inline-start: 0;
+  padding: 0 var(--space-3) var(--space-3);
+  border-inline-start: 0;
+}
+
+/* 保留独立 ModotLiveCore 样式以便兼容复用 */
+.restored-legacy .modot-live-core:not(.modot-live-anchor) {
+  margin-block: var(--space-2) var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-lg);
+  border: 1px solid color-mix(in srgb, var(--accent) 18%, var(--border-hairline));
+  background: color-mix(in srgb, var(--accent) 5%, var(--bg-surface));
+}
+.restored-legacy .modot-live-core:not(.modot-live-anchor)[data-modot-live-core="recovery"] {
+  border-color: color-mix(in srgb, var(--warning) 28%, var(--border-hairline));
+  background: color-mix(in srgb, var(--warning) 6%, var(--bg-surface));
+}
+.restored-legacy .modot-live-core-main {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  min-width: 0;
+}
+.restored-legacy .modot-live-core-eye {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  margin-top: var(--space-0_5);
+}
+.restored-legacy .modot-live-core-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+.restored-legacy .modot-live-core-head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--space-1_5) var(--space-2);
+  min-width: 0;
+}
+.restored-legacy .modot-live-core-title {
+  min-width: 0;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: 1.45;
+  color: var(--fg-default);
+  overflow-wrap: anywhere;
+}
+.restored-legacy .modot-live-core-elapsed {
+  flex: none;
+  font-size: var(--text-xs);
+  color: var(--fg-subtle);
+  font-variant-numeric: tabular-nums;
+}
+.restored-legacy .modot-live-core-sub {
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  color: var(--fg-subtle);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 正常模式双行实时思考流动视窗（固定两行高度 + 顶部柔和淡出，绝不撑跳页面高度） */
+.restored-legacy .modot-live-ticker {
+  order: 4;
+  flex: 1 0 100%;
+  box-sizing: border-box;
+  height: 3em;
+  margin-top: var(--space-0_5);
+  padding-inline-start: var(--space-8);
+  overflow: hidden;
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  color: var(--fg-subtle);
+  pointer-events: none;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, black 38%, black 100%);
+  mask-image: linear-gradient(to bottom, transparent 0%, black 38%, black 100%);
+}
+.restored-legacy .modot-live-ticker-track {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* 高熵思考标题、命令图标、工具目标与探索归并行的视觉层次 */
+.restored-legacy .conversation-timeline .step-headline {
+  color: var(--fg-secondary);
+}
+.restored-legacy .conversation-timeline .step-headline[data-running] {
+  color: var(--fg-default);
+}
+.restored-legacy .conversation-timeline .step-kind-prefix {
+  color: var(--fg-subtle);
+  font-size: var(--text-xs);
+  margin-inline-end: var(--space-1_5);
+}
+.restored-legacy .conversation-timeline .step-target-preview {
+  color: var(--fg-default);
+  font-weight: 500;
+}
+.restored-legacy .conversation-timeline .step-thought-icon,
+.restored-legacy .conversation-timeline .step-command-icon {
+  flex: none;
+  color: var(--fg-subtle);
+  opacity: 0.78;
+}
+.restored-legacy .conversation-timeline .step-command-icon {
+  color: var(--info-text);
+  opacity: 0.85;
+}
+.restored-legacy .conversation-timeline .tool-step-batch > summary[data-tool-category="edit"] .ui-icon {
+  color: var(--accent-text);
+}
+.restored-legacy .conversation-timeline .tool-step-batch > summary[data-tool-category="run"] .ui-icon {
+  color: var(--info-text);
+}
+.restored-legacy .conversation-timeline .exploration-trail-group {
+  margin-block: var(--space-1);
+}
+.restored-legacy .conversation-timeline .exploration-trail-group > summary {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1_5);
+  list-style: none;
+  cursor: pointer;
+  min-height: var(--conversation-control-size);
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-md);
+  color: var(--fg-subtle);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
+}
+.restored-legacy .conversation-timeline .exploration-trail-group > summary::-webkit-details-marker {
+  display: none;
+}
+.restored-legacy .conversation-timeline .exploration-trail-group > summary::before {
+  content: "";
+  display: inline-block;
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin-inline: var(--space-0_5) var(--space-1);
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform var(--dur-fast) var(--ease-standard);
+}
+.restored-legacy .conversation-timeline .exploration-trail-group[open] > summary::before {
+  transform: rotate(45deg);
+}
+.restored-legacy .conversation-timeline .exploration-trail-group > summary:hover {
+  background-color: var(--conversation-hover);
+  color: var(--fg-secondary);
+}
+.restored-legacy .conversation-timeline .exploration-trail-group > summary > span {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-0_5) var(--space-1_5);
+  min-width: 0;
+}
+.restored-legacy .conversation-timeline .exploration-trail-body {
+  margin-inline-start: var(--space-4);
+  padding-inline-start: var(--space-3);
+  border-inline-start: 1px solid var(--conversation-branch-line);
+}
+.restored-legacy .conversation-timeline .conversation-process-metric {
+  color: var(--fg-subtle);
+  font-size: var(--text-xs);
+}
+/* 单轮总折叠器（风格 A：`已执行 26 秒 >`）：极简沉稳单行，展开后保留高亮过渡说明与完整步骤层次 */
+.restored-legacy .conversation-timeline .conversation-process {
+  margin-block: var(--space-1) var(--space-2);
+}
+.restored-legacy .conversation-timeline .conversation-process > summary {
+  width: fit-content;
+  max-width: 100%;
+  min-height: 28px;
+  padding: var(--space-1) var(--space-2);
+  margin-inline-start: calc(var(--space-2) * -1);
+  border-radius: var(--radius-md);
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  color: var(--fg-muted);
+  transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
+}
+.restored-legacy .conversation-timeline .conversation-process > summary:hover {
+  color: var(--fg-default);
+}
+.restored-legacy .conversation-timeline .conversation-process-heading {
+  font-variant-numeric: tabular-nums;
+}
+.restored-legacy .conversation-timeline .conversation-process .tool-batch-status[data-tone="completed"] {
+  color: var(--fg-secondary);
+}
+.restored-legacy .conversation-timeline .conversation-process-chevron {
+  opacity: 0.72;
+}
+.restored-legacy .conversation-timeline .conversation-process-steps .conversation-item.message {
+  padding: var(--space-0_5) 0;
+}
+.restored-legacy .conversation-timeline .conversation-process-steps .conversation-item.message .turn {
+  margin-block: 0;
+  padding: var(--space-1_5) var(--space-3);
+  border-radius: var(--radius-md);
+  border-inline-start: 2px solid var(--border-control);
+  background: color-mix(in srgb, var(--bg-surface) 72%, transparent);
+}
+.restored-legacy .conversation-timeline .conversation-process-steps .conversation-item.message .msg.agent .body {
+  padding-block: 0;
+  font-size: var(--text-xs);
+  line-height: 1.55;
+  color: var(--fg-secondary);
+}
+.restored-legacy .msg.user .body {
+  transform-origin: right bottom;
+}
+.restored-legacy .conversation-timeline .conversation-subtask button {
+  width: fit-content;
+  max-width: min(100%, 460px);
+}
+
+/* 仅保留柔和无位移淡入与底部主锚点文字微光，去除全部入场弹跳与多行竞争闪烁 */
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  .restored-legacy .modot-run-stage:not(.modot-run-stage--exiting) {
+    animation: modot-soft-fade var(--dur-base) var(--ease-enter) both;
+  }
+  .restored-legacy .modot-run-stage-trail > :is(.conversation-item, .conversation-event-card),
+  .restored-legacy .modot-live-ticker,
+  .restored-legacy .conversation-timeline .conversation-item.message[data-live-step="true"] .turn,
+  .restored-legacy .conversation-timeline .conversation-message-meta-row,
+  .restored-legacy .run-change-card,
+  .restored-legacy .running-changes {
+    animation: modot-soft-fade var(--dur-base) var(--ease-enter) both;
+  }
+  .restored-legacy .conversation-timeline [data-tail-head="true"] .conversation-process > summary {
+    animation: modot-soft-fade 420ms var(--ease-enter) 140ms both;
+  }
+  .restored-legacy .conversation-timeline [data-tail-reply="true"] .conversation-item.message .turn {
+    animation: modot-tail-settle 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .restored-legacy:not(.theme-contrast) :is(.modot-live-core-title[data-shimmer], .modot-live-anchor .step-headline[data-running]) {
+    background: linear-gradient(
+      105deg,
+      var(--fg-default) 0%,
+      var(--fg-default) 35%,
+      var(--accent-text) 50%,
+      var(--fg-default) 65%,
+      var(--fg-default) 100%
+    );
+    background-size: 220% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+    animation: modot-live-shimmer 2.6s linear infinite;
+  }
+  @keyframes modot-soft-fade {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+  @keyframes modot-tail-settle {
+    from {
+      opacity: 0.72;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+  @keyframes modot-live-shimmer {
+    0% {
+      background-position: 200% 0;
+    }
+    100% {
+      background-position: -200% 0;
+    }
+  }
+}
+
+/* 极简模式：去底色去边框去微动效，只保留干净静态的光学徽标与高熵文字标题 */
+html[data-interface-mode="minimal"] .restored-legacy :is(
+  .modot-run-stage,
+  .modot-run-stage[data-has-trail] .modot-live-anchor,
+  .modot-live-core
+) {
+  border-color: transparent;
+  background: transparent;
+}
+html[data-interface-mode="minimal"] .restored-legacy .modot-run-stage-trail,
+html[data-interface-mode="minimal"] .restored-legacy .modot-live-anchor > details > summary {
+  padding-inline: 0;
+}
+html[data-interface-mode="minimal"] .restored-legacy :is(.modot-live-core-title[data-shimmer], .step-headline[data-running]) {
+  background: none;
+  color: var(--fg-secondary);
+  -webkit-text-fill-color: currentColor;
+}
+html[data-interface-mode="minimal"] .restored-legacy :is(
+  .modot-run-stage,
+  .modot-run-stage-trail > :is(.conversation-item, .conversation-event-card),
+  .modot-live-ticker,
+  .conversation-timeline [data-tail-head="true"] .conversation-process > summary,
+  .conversation-timeline [data-tail-reply="true"] .conversation-item.message .turn,
+  .conversation-timeline .conversation-item.message[data-live-step="true"] .turn,
+  .conversation-timeline .conversation-message-meta-row,
+  .run-change-card,
+  .running-changes
+) {
+  animation: none;
+}
+
+@media (forced-colors: active) {
+  .restored-legacy :is(.modot-live-core-title[data-shimmer], .step-headline[data-running]) {
+    background: none;
+    color: CanvasText;
+    -webkit-text-fill-color: CanvasText;
+    animation: none;
+  }
+}

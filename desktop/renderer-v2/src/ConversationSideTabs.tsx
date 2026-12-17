@@ -8,6 +8,7 @@ import { api, loadJSON, queryString, saveJSON, wsPath } from "./client";
 import { HistoryControls } from "./HistoryControls";
 import { Message, TerminalPane } from "./Panels";
 import { LineCounts } from "./RunChanges";
+import { summarizeSubtaskTitle } from "./timelineSummaries";
 import { UiIcon } from "./UiIcon";
 import {browserAddress} from "./browserAddress";
 import {useConversationScroll} from "./useConversationScroll";
@@ -21,15 +22,14 @@ export type SideState = { tabs: SideTab[]; active?: SideTab; collapsed: boolean 
 export const emptySideState: SideState = { tabs: [], collapsed: false };
 export const sideLabels = { start:"新标签页", changes: "变更", browser: "浏览器", agents: "子 Agent", sources: "来源", git: "Git 操作", terminal: "终端", environment: "本地环境", handoff: "工作树" } as const;
 
-export function SideStartPage({hasAgents,hasWorkspace,related,unread,onTab,onWeb,onWorkbench}:{
-  hasAgents:boolean;hasWorkspace:boolean;related:Conversation[];unread:ReadonlySet<string>;
+export function SideStartPage({hasAgents,hasWorkspace,related,onTab,onWeb,onWorkbench}:{
+  hasAgents:boolean;hasWorkspace:boolean;related:Conversation[];
   onTab:(tab:SideTab)=>void;onWeb:(url:URL)=>void;onWorkbench:()=>void;
 }) {
   const {t}=useUiLanguage();
   const [address,setAddress]=useState(""),[invalid,setInvalid]=useState(false);
   const shortcut=(tab:SideTab,label:string,icon:Parameters<typeof UiIcon>[0]["name"])=>
-    <button key={tab} type="button" onClick={()=>onTab(tab)}><UiIcon name={icon}/><span>{label}</span>
-      {unread.has(tab)&&<i className="shortcut-unread" aria-label={t("有未读更新")}/>}</button>;
+    <button key={tab} type="button" onClick={()=>onTab(tab)}><UiIcon name={icon}/><span>{label}</span></button>;
   return <section className="side-start" aria-label={t("新标签页")}>
     <div><form onSubmit={e=>{e.preventDefault();const url=browserAddress(address);setInvalid(!url);if(url)onWeb(url);}}>
       <UiIcon name="browser"/><input autoFocus inputMode="url" spellCheck={false} value={address}
@@ -45,7 +45,8 @@ export function SideStartPage({hasAgents,hasWorkspace,related,unread,onTab,onWeb
       {shortcut("browser",t("浏览器"),"browser")}
       {hasAgents&&shortcut("agents",t("子 Agent"),"agents")}
       {related.map(chat=>shortcut(`chat:${chat.id}`,chat.title,"compose"))}
-    </nav></div>
+    </nav>
+    </div>
   </section>;
 }
 // 浏览器摘录先进入会话草稿。`sent` 标明已有提交关联，列表可以区分尚在草稿与已发送的来源。
@@ -73,15 +74,18 @@ export function ConversationSubtasks({tasks, onOpen}: {
   onOpen: (task: SubtaskOverviewItem) => void;
 }) {
   const {t} = useUiLanguage();
-  return <>{tasks.map(task => <div key={task.id} className="conversation-subtask" data-state={task.state}>
-    <button type="button" onClick={() => onOpen(task)}>
-      <UiIcon name="agents"/>
-      <span>{t("子 Agent")}</span>
-      <span className="conversation-subtask-title" title={task.title}>{task.nickname} · {task.title}</span>
-      <small aria-live="polite">{t(states[task.state] ?? "待核对")}</small>
-      <UiIcon name="chevron-right" size="sm" />
-    </button>
-  </div>)}</>;
+  return <>{tasks.map(task => {
+    const summary = summarizeSubtaskTitle(task.title, 22);
+    return <div key={task.id} className="conversation-subtask" data-state={task.state}>
+      <button type="button" title={task.title} onClick={() => onOpen(task)}>
+        <UiIcon name="agents"/>
+        <span>{t("子 Agent")}</span>
+        <span className="conversation-subtask-title">{summary ? `${task.nickname} · ${summary}` : task.nickname}</span>
+        <small aria-live="polite">{t(states[task.state] ?? "待核对")}</small>
+        <UiIcon name="chevron-right" size="sm" />
+      </button>
+    </div>;
+  })}</>;
 }
 
 // 以父会话标识轮询子任务全局概述，供工具栏和详情共用。
@@ -105,9 +109,9 @@ function AgentAvatar({id}:{id:string}) {
 
 // `AgentHome.tsx` 提供当前运行、变更摘要和侧栏状态。
 // 此处只计算展示与导航，将打开审查、定位子任务和读资料交给对应回调。
-export function SideToolbar({ state, disabled, unread, projectName, summary, summaryUnavailable, rangeLabel,
+export function SideToolbar({ state, disabled, projectName, summary, summaryUnavailable, rangeLabel,
   agents, currentRun, related, seen, sources, searchCount, hasWorkspace, hasWorktree, canSwitchWorkspace, onOpen, onAgent, onChanges, onToggle, onAddSource, onReadSources, trigger }: {
-  state: SideState; disabled: boolean; unread: string; projectName: string;
+  state: SideState; disabled: boolean; projectName: string;
   summary?: RunChangeSummary; summaryUnavailable: boolean; rangeLabel: string;
   agents?: SubtaskOverview; currentRun?:string; related: Conversation[]; seen: Record<string, number>; sources: number; searchCount: number;
   hasWorkspace: boolean; hasWorktree: boolean; canSwitchWorkspace: boolean; onOpen: (tab: SideTab) => void; onChanges: (snapshot: boolean) => void;
@@ -143,9 +147,9 @@ export function SideToolbar({ state, disabled, unread, projectName, summary, sum
     <button ref={overviewButton} type="button" aria-label="对话总览" title="对话总览" disabled={disabled}
       aria-expanded={popup === "overview"} onClick={() => show("overview")}><UiIcon name="overview"/></button>
     <button type="button" className="side-toggle" aria-label={state.collapsed || !state.active ? "展开右侧栏" : "收起右侧栏"}
-      title={unread|| (state.collapsed || !state.active ? "展开右侧栏" : "收起右侧栏")} disabled={disabled}
-      aria-description={unread||undefined} aria-expanded={!!state.active && !state.collapsed} onClick={() => choose(onToggle)}>
-      <UiIcon name="right-sidebar"/>{unread && <i className="side-unread" aria-label={unread}/>}
+      title={state.collapsed || !state.active ? "展开右侧栏" : "收起右侧栏"} disabled={disabled}
+      aria-expanded={!!state.active && !state.collapsed} onClick={() => choose(onToggle)}>
+      <UiIcon name="right-sidebar"/>
     </button>
     {popup === "overview" && <div className="side-popup side-overview" aria-label="对话总览内容">
       <header><strong title={projectName}>{projectName}</strong><button className="side-workspace-more" title="工作区操作"
@@ -213,7 +217,7 @@ export function SideTabs({ state, labels, onOpen, onClose, children }: {
 export function AgentOverviewPane({ conversationId, query, currentRun, focus,visible,onRead }: {
   conversationId: string; query: ReturnType<typeof useSubtaskOverview>; currentRun?: string;
   focus?:{id?:string;run?:string;serial:number};
-  visible:boolean;onRead:(owner:string,keys:string[])=>void;
+  visible:boolean;onRead?:(owner:string,keys:string[])=>void;
 }) {
   const storageKey = "subtask-overview-all-" + conversationId;
   const [all, setAll] = useState(() => loadJSON(storageKey, !!query.data?.tasks.length&&!query.data.tasks.some(task=>task.runId===currentRun)));
@@ -226,13 +230,18 @@ export function AgentOverviewPane({ conversationId, query, currentRun, focus,vis
   useEffect(()=>{if(focus){setAll(false);setPinnedRun(focus.run || currentRun);setOpened(focus.id);}},[focus]);
   const detail = query.error ? undefined : query.data?.tasks.find(task => task.id === opened);
   const runId = pinnedRun || currentRun;
+  const allTasks = query.error ? [] : query.data?.tasks ?? [];
+  const hasCurrentRunTasks = !!runId && allTasks.some(task => task.runId === runId);
+  // 若当前轮次没有子 Agent 而历史轮次有，列表自动展示整个对话，避免被 localStorage 锁在空列表且永远消不掉未读红点。
+  const effectiveAll = all || (!pinnedRun && allTasks.length > 0 && !hasCurrentRunTasks);
   const groups = new Map<string, SubtaskOverview["tasks"]>();
-  for (const task of query.error ? [] : query.data?.tasks ?? []) {
-    if (!all && task.runId !== runId) continue;
+  for (const task of allTasks) {
+    if (!effectiveAll && task.runId !== runId) continue;
     groups.set(task.runId, [...groups.get(task.runId) ?? [], task]);
   }
-  const displayed=JSON.stringify((opened?(detail?[detail]:[]):[...groups.values()].flat()).map(agentReadKey).sort());
-  useEffect(()=>{if(visible&&!query.error&&query.isSuccess)onRead(conversationId,JSON.parse(displayed));},
+  // 查看子 Agent 列表时标记当前已加载的全部任务已读（含跨轮残留），单独查看某一个头像详情时仍只标记该任务。
+  const displayed=JSON.stringify((opened?(detail?[detail]:[]):allTasks).map(agentReadKey).sort());
+  useEffect(()=>{if(visible&&onRead&&!query.error&&query.isSuccess)onRead(conversationId,JSON.parse(displayed));},
     [visible,query.error,query.isSuccess,conversationId,displayed,onRead]);
   // 从详情退回前次列表滚动位置，把键盘焦点还给触发项。
   function back() {
@@ -248,7 +257,7 @@ export function AgentOverviewPane({ conversationId, query, currentRun, focus,vis
       : query.isPending ? <p role="status">正在读取子 Agent 概述…</p> : <>
         <div ref={list} hidden={!!opened}>
           <header><h2>子 Agent</h2>
-            <select aria-label="子 Agent 范围" value={all ? "all" : pinnedRun && pinnedRun !== currentRun ? "past" : "current"}
+            <select aria-label="子 Agent 范围" value={effectiveAll ? "all" : pinnedRun && pinnedRun !== currentRun ? "past" : "current"}
               onChange={event => {setAll(event.target.value === "all"); setPinnedRun(undefined);}}>
               <option value="current">当前轮次</option><option value="all">整个对话</option>
               {pinnedRun && pinnedRun !== currentRun && <option value="past">刚才查看的轮次</option>}
@@ -256,7 +265,7 @@ export function AgentOverviewPane({ conversationId, query, currentRun, focus,vis
           </header>
           {!groups.size && <p>这个范围还没有委派子 Agent。</p>}
           {[...groups].map(([run, tasks]) => <section key={run} className="side-round">
-            {all && <h3>{run === currentRun ? "当前轮次" : "历史轮次"} {tasks[0].created ? new Date(tasks[0].created * 1000).toLocaleString() : ""}</h3>}
+            {effectiveAll && <h3>{run === currentRun ? "当前轮次" : "历史轮次"} {tasks[0].created ? new Date(tasks[0].created * 1000).toLocaleString() : ""}</h3>}
             {[true, false].map(active => {
               const items = tasks.filter(task => activeStates.has(task.state) === active);
               return items.length > 0 && <div key={String(active)}><h4>{active ? "进行中与待核对" : "已结束"} · {items.length}</h4>
@@ -287,9 +296,10 @@ export function SourcesPane({ resources, web, search, currentRun, focusedRun, on
   resources: ProjectResource[]; web: WebSource[]; search: SearchSource[]; currentRun?: string; focusedRun?: string; onAdd: () => void;
 }) {
   const [choice, setChoice] = useState<{requested?: string; range: string}>();
-  const range = choice?.requested === focusedRun ? choice?.range ?? focusedRun : focusedRun;
-  const viewedRun = range && range !== "all" && range !== "current" ? range : currentRun;
   const runs = [...new Set(search.map(source => source.runId))];
+  const fallbackRange = !focusedRun && runs.length > 0 && (!currentRun || !runs.includes(currentRun)) ? "all" : focusedRun;
+  const range = choice?.requested === focusedRun ? choice?.range ?? fallbackRange : fallbackRange;
+  const viewedRun = range && range !== "all" && range !== "current" ? range : currentRun;
   return <section className="side-content" aria-label="来源汇总">
     <header><h2>来源</h2><button onClick={onAdd}>添加附件</button></header>
     {!resources.length && !web.length && !search.length && <p>当前对话暂无来源记录。</p>}

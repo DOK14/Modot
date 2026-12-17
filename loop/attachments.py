@@ -8,6 +8,7 @@ from io import BytesIO
 import os
 from pathlib import Path
 from subprocess import TimeoutExpired
+import time
 import uuid
 import warnings
 import re
@@ -178,6 +179,7 @@ def _import_file(ident, body):
         "bytes": len(data),
         "hash": W.digest(data),
         "status": "ready",
+        "uploadedAt": time.time(),
     }
     root = import_directory(ident, item["id"])
     existing = t.get("attachments", {}).get(item["id"])
@@ -304,7 +306,7 @@ def _stream_file(ident, thread, body, action):
     item = dict(id=rid, name=path.name, file=path.name, path=str(directory), kind="attachment",
                 storage=attachment_references.STREAMED_COPY, mime=mime, bytes=completed["bytes"],
                 hash=completed["hash"], fileIdentity=attachment_references.file_identity(completed["stat"]),
-                status="staged", permission="none")
+                status="staged", permission="none", uploadedAt=time.time())
     if mime.startswith("image/"):
         item.update(image_evidence.streamed_image_metadata(item))
     else:
@@ -385,6 +387,7 @@ def _save_copy(ident, source_id):
                 storage=attachment_references.STREAMED_COPY, mime=mime, bytes=saved["bytes"],
                 hash=saved["hash"], fileIdentity=attachment_references.file_identity(saved["stat"]),
                 status="ready", permission="read", copiedFrom=source_id,
+                uploadedAt=source.get("uploadedAt") or time.time(),
             )
 
             def publish(registry):
@@ -499,7 +502,8 @@ def _finish_stream(ident, body):
     item = dict(id=rid, name=path.name, file=path.name, path=str(directory), kind="attachment",
                 storage=attachment_references.STREAMED_COPY, mime=mime, bytes=completed["bytes"],
                 hash=completed["hash"], fileIdentity=attachment_references.file_identity(completed["stat"]),
-                status="ready" if ready else "staged", permission="read" if ready else "none")
+                status="ready" if ready else "staged", permission="read" if ready else "none",
+                uploadedAt=time.time())
     if mime.startswith("image/"):
         item.update(image_evidence.streamed_image_metadata(item))
     else:

@@ -2,7 +2,25 @@
 // 主要引用方包括 `AgentHome.tsx`。
 import { useUiLanguage } from "./UiLanguage";
 import { isUiMessage, type UiTranslator } from "./uiMessages";
-import {batchSummary, batchTitle, groupConversationSteps, readableProcess, timelineToolStatus, toolTitle, type ToolStatus} from "./toolActivityGroups";
+import {batchSummary, groupConversationSteps, readableProcess, timelineToolStatus, toolTitle, type ToolStatus} from "./toolActivityGroups";
+import {
+  deriveLiveCoreActivity,
+  extractThoughtHeadline,
+  formatShellCommandLabel,
+  isProvisionalPreludeMessage,
+  partitionActiveStageTrail,
+  partitionExplorationTrail,
+  summarizeExplorationCluster,
+  summarizeToolBatch,
+} from "./timelineSummaries";
+import {
+  LiveThoughtTicker,
+  ModotLiveAnchor,
+  SmoothRunStage,
+  ThoughtHeadlineLabel,
+  type LiveAnchorMode,
+  type SmoothStageExitSnapshot,
+} from "./ModotLiveCore";
 import {Fragment,memo,useContext,useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState,type ReactNode} from "react";
 import {createPortal} from "react-dom";
 import {UiIcon} from "./UiIcon";
@@ -29,7 +47,7 @@ import {ModotThinkingEye} from "./ModotThinkingEye";
 import {QueuedFollowups} from "./QueuedFollowups";
 import {InputBudgetDetails} from "./InputBudgetDetails";
 import {ConversationSubtasks} from "./ConversationSideTabs";
-import {AgentWaitingPresence, deriveWaitingState} from "./AgentWaitingPresence";
+import {deriveWaitingState, formatWaitingPrimaryCopy} from "./AgentWaitingPresence";
 import {DesktopReceiptCard, hasInteractiveDesktopCard, isPureDesktopBatch} from "./DesktopActivityCards";
 
 // 思考正文由运行投影传入；跟随其局部滚动，展开期间保留读者的位置。
@@ -131,8 +149,8 @@ function LiveElapsed({startedAt, prefix}: {startedAt?: number; prefix?: string})
 }
 
 // 协调同一工具记录的展开和输出定位，把原证据跳转留给上层。
-function CallDetails({open, onToggle, leading, title, status, liveTimer, running, evidence, onEvidence, control, logTail, children}: {
-  open: boolean; onToggle: (open: boolean) => void; leading?: ReactNode; title: string; status: ToolStatus; liveTimer?: ReactNode; running: boolean;
+function CallDetails({open, onToggle, leading, title, titleContent, summaryExtra, status, liveTimer, running, evidence, onEvidence, control, logTail, children}: {
+  open: boolean; onToggle: (open: boolean) => void; leading?: ReactNode; title: string; titleContent?: ReactNode; summaryExtra?: ReactNode; status: ToolStatus; liveTimer?: ReactNode; running: boolean;
   evidence?: string; onEvidence: () => void; control?:ReactNode;
   logTail: boolean;
   children: (tail: HTMLSpanElement | null, showThought:boolean) => ReactNode;
@@ -141,13 +159,14 @@ function CallDetails({open, onToggle, leading, title, status, liveTimer, running
   return <StepDisclosure className="step-disclosure" open={open} onOpen={onToggle}
     summary={<summary aria-expanded={open}>
       {leading}
-      <span className="tool-call-title" title={title}><span className="conversation-step-label" data-running={running||undefined}>{title}</span></span>
+      <span className="tool-call-title" title={title}>{titleContent ?? <span className="conversation-step-label" data-running={running||undefined}>{title}</span>}</span>
       <span className="tool-call-actions">
         <span ref={logTail ? setTail : undefined}/>
         {control}
         {evidence && <CallIcon label={evidence} icon="search" activate={onEvidence}/>}
       </span>
       {(status.label || liveTimer) && <small className="tool-call-status" data-tone={status.tone}>{status.label}{status.label && liveTimer ? " · " : ""}{liveTimer}</small>}
+      {summaryExtra}
     </summary>}>
     {present=><div className="tool-call-body">{children(tail,present)}</div>}
   </StepDisclosure>;
@@ -293,21 +312,28 @@ function completedProcess(groups: StepGroup[], ready: (item: ConversationItem) =
   let end = reply+1;
   while (groups[end]?.items[0].thoughtOnly) end++;
   if (end>reply+1 || groups.slice(start,reply).some(group=>group.items.some(item=>
-    item.kind==="activity" || item.event.toolPrelude===true)))
+    item.kind==="activity" || item.event.toolPrelude===true || item.event.toolPreludeFallback===true)))
     return {start,reply,end};
 }
 
-function processDuration(start: EventRow | undefined, end: EventRow | undefined, t: UiTranslator) {
-  if (typeof start?.at!=="number" || typeof end?.at!=="number") return;
-  const seconds = Math.floor(end.at-start.at);
-  if (!Number.isFinite(seconds) || seconds<0) return;
-  const hours = Math.floor(seconds/3600);
-  const minutes = Math.floor(seconds/60)%60;
-  return [hours && t("{n} 小时",{n:hours}), minutes && t("{n} 分",{n:minutes}), t("{n} 秒",{n:seconds%60})].filter(Boolean).join(" ");
+function formatDurationSeconds(startAt: unknown, endAt: unknown, t: UiTranslator) {
+  if (typeof startAt !== "number" || typeof endAt !== "number") return;
+  const raw = endAt - startAt;
+  if (!Number.isFinite(raw) || raw < 0.4) return;
+  const seconds = Math.max(1, Math.round(raw));
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor(seconds / 60) % 60;
+  const rem = seconds % 60;
+  return [hours && t("{n} 小时", { n: hours }), minutes && t("{n} 分", { n: minutes }), (rem || (!hours && !minutes)) && t("{n} 秒", { n: rem })].filter(Boolean).join(" ");
 }
 
-const SEND_MOTION_MS = 280;
-const SEND_MOTION_EASE = "cubic-bezier(0.16, 1, 0.3, 1)";
+function processDuration(start: EventRow | undefined, end: EventRow | undefined, t: UiTranslator, fallbackEndAt?: number) {
+  const endAt = typeof fallbackEndAt === "number" ? fallbackEndAt : typeof end?.at === "number" ? end.at : undefined;
+  return formatDurationSeconds(start?.at, endAt, t);
+}
+
+const SEND_MOTION_MS = 340;
+const SEND_MOTION_EASE = "cubic-bezier(0.22, 1, 0.36, 1)";
 
 /** 让刚发出的用户气泡从输入区顺滑浮入正文流；若在途中从暂态切到正式事件，按已过时间无缝接续不卡顿。 */
 function animateUserBubbleLiftoff(node: HTMLElement | null, submittedAt: number | undefined, reducedMotion: boolean) {
@@ -316,7 +342,7 @@ function animateUserBubbleLiftoff(node: HTMLElement | null, submittedAt: number 
   if (elapsed >= SEND_MOTION_MS) return;
   const animation = node.animate(
     [
-      { transform: "translate3d(0, 18px, 0) scale(0.975)", opacity: 0 },
+      { transform: "translate3d(0, 28px, 0) scale(0.98)", opacity: 0 },
       { transform: "translate3d(0, 0, 0) scale(1)", opacity: 1 },
     ],
     { duration: SEND_MOTION_MS, easing: SEND_MOTION_EASE },
@@ -443,10 +469,13 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
     queryFn:()=>api(`/api/v2/conversations/threads/${queryString(conversationId!)}/scope`),
     refetchInterval:3000,refetchIntervalInBackground:true});
   const {display:look,reducedMotion,preferences}=useApplicationSettings();
+  const minimalMode = reducedMotion || preferences.interfaceMode === "minimal";
   const openedAt=useRef(Date.now());
   const [revealed,setRevealed]=useState<Map<string,string>>(()=>new Map());
   const [details,setDetails]=useState<{defaultLook:string;values:Map<string,boolean>}>(()=>({defaultLook:look.think,values:new Map()}));
   const [openBatches, setOpenBatches] = useState(() => new Set<string>());
+  const [openExplorations, setOpenExplorations] = useState(() => new Set<string>());
+  const [pinnedTopIds, setPinnedTopIds] = useState(() => new Set<string>());
   const shown=useRef(new Set<string>());
   const folded=useRef(new Map<string,string>());
   const settledRendered=useRef(new Map<string,string>());
@@ -478,9 +507,19 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
     nativeRuns.has(item.event.run_id) && ["user","executor"].includes(item.role);
   const disclosureOpen=(id:string,defaultOpen:boolean)=>
     (details.defaultLook===look.think?details.values.get(id):undefined)??defaultOpen;
-  const setDisclosure=(id:string,open:boolean)=>setDetails(old=>({
-    defaultLook:look.think,values:new Map(old.defaultLook===look.think?old.values:[]).set(id,open),
-  }));
+  const setDisclosure=(id:string,open:boolean,pinTop=false)=>{
+    setDetails(old=>({
+      defaultLook:look.think,values:new Map(old.defaultLook===look.think?old.values:[]).set(id,open),
+    }));
+    if (pinTop || !open) {
+      setPinnedTopIds(old => {
+        const has = old.has(id);
+        if (open && pinTop && !has) return new Set(old).add(id);
+        if (!open && has) { const next = new Set(old); next.delete(id); return next; }
+        return old;
+      });
+    }
+  };
   const detailOpen=(item:ConversationItem)=>disclosureOpen(item.id,
     !!item.thoughtOnly && look.think==="expand");
   const candidate=(item:typeof items[number])=>item.event.act === "video_generation_result" ? undefined : item.kind==="activity"
@@ -561,6 +600,13 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
   const visible = items.filter((item, index) => bodyLimits.get(item.id) !== 0 &&
     (barrier < 0 || item.event.act === "video_generation_result" || isNative(item) || index <= visibleThrough));
   const lastActiveRun=useRef<string>(undefined);
+  // 记录已在正式总结正文冒头时完成原地折叠的 runId 与工作截止时间，避免 end 落盘时二次重折或时长跳变。
+  const foldedRuns = useRef(new Set<string>());
+  const workingEndAt = useRef(new Map<string, number>());
+  // 记录用户运行中插话时已完成收拢的前序片段首项 ID 与已触发过丝滑下移的插话标记，避免 pending -> published 二次重播。
+  const interjectionFoldedIds = useRef(new Set<string>());
+  const seenInterjectionTokens = useRef(new Set<string>());
+  const interjectionSeqRef = useRef(0);
   // 记住最近一次刚提交的暂态消息，用于：①正式气泡接续未播完的入场动效；②等待计时器在切到 runId 时不归零。
   const recentSubmission = useRef<{ id: string; text: string; runId?: string; submittedAt: number } | null>(null);
   const runWaitAnchors = useRef(new Map<string, number>());
@@ -627,7 +673,11 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
   const progressTitles = new Map(visible.filter(item => item.event.toolPrelude === true &&
     item.event.toolPreludeFallback !== true && typeof item.event.turn === "number")
     .map(item => [activityStep(item),titleText(item.text)]));
-  function renderItem(item: ConversationItem, detailsVisible = true) {
+  function renderItem(
+    item: ConversationItem,
+    detailsVisible = true,
+    itemOptions?: { suppressProgressThought?: boolean; insideDrawer?: boolean },
+  ) {
     const e = item.event;
     if(item.thoughtOnly && look.think==='hide')return null;
     const inActiveRun = !!active && !!runId && e.run_id === runId;
@@ -638,7 +688,12 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
     const open = detailOpen(item);
     const legacyRevealing = item.id === headId;
     const text = candidate(item);
-    const nativeRevealing = !reducedMotion && isNative(item) && isLive(item) &&
+    const interruptedDraft =
+      item.kind === "message" &&
+      !item.streaming &&
+      (e.act === "agent_message_chunk" ||
+        (!active && e.run_id === runId && ["paused", "failed", "interrupted", "cancelled", "stopped"].includes(runStatus ?? "")));
+    const nativeRevealing = !reducedMotion && !interruptedDraft && isNative(item) && isLive(item) &&
       !!text && !isAlreadyShown(item, text);
     const revealing = detailsVisible && (legacyRevealing || nativeRevealing);
     const settle = revealing && (!item.pendingExplanation && !item.streaming || legacyRevealing && barrier < items.length - 1);
@@ -703,22 +758,51 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
       return undefined;
     })();
     const isLiveMessage = item.kind === "message" && !!item.streaming && inActiveRun;
+    const isToolPrelude = e.toolPrelude === true || e.toolPreludeFallback === true;
     const canStartChat = item.kind === "message" && item.role !== "user" &&
-      !isLiveMessage && e.toolPreludeFallback !== true;
+      !isLiveMessage && !isToolPrelude;
     const canForkHere = canStartChat && !!onForkAt && typeof e.sourceOffset === "number";
+    // 流式输出尚未落定时不提前挂时间戳与操作栏，避免半句话下面悬着时间戳。
+    const showMessageMeta = !isToolPrelude && !isLiveMessage &&
+      ((item.role !== "user" && typeof e.t === "string") || canStartChat || action);
+    const isLiveThoughtCore = running && !!item.thoughtOnly;
+    const thoughtBaseLabel = item.thoughtOnly && item.text === "梳理当前步骤"
+      ? t("思考详情")
+      : item.thoughtOnly && isUiMessage(item.text)
+        ? t(item.text)
+        : item.text;
+    const thoughtTitleAttr = item.thoughtOnly
+      ? extractThoughtHeadline(item.explanation, { live: running, maxChars: 64 }) || thoughtBaseLabel
+      : "";
+    const shellCmd = e.tool === "run_project_shell" ? formatShellCommandLabel(item) : "";
+    const resolvedTitle = e.act==="tool_prepare" ? t("正在准备工具 · {tool}", {tool: t(toolTitle(String(e.tool || "")) as Parameters<UiTranslator>[0])}) :
+      (e.act==="background_wait" || isProviderNotice) && isUiMessage(item.text) ? t(item.text) :
+      item.thoughtOnly ? thoughtTitleAttr :
+      shellCmd ? t("运行命令：{cmd}", { cmd: shellCmd }) :
+      typeof e.tool === "string" && titleText(item.text)===progressTitles.get(activityStep(item))
+        ? t(toolTitle(e.tool) as Parameters<UiTranslator>[0]) : item.text;
     return <article key={item.id} data-conversation-item-id={item.id} data-role={item.role} data-history-run={e.run_id} data-history-offset={e.sourceOffset}
       data-tool-prelude={e.toolPrelude===true||undefined}
       data-generated-tool-prelude={e.toolPreludeFallback===true||undefined}
       data-activity-kind={e.tool==="download_project_file"?"download":e.tool==="run_project_shell"?"command":undefined}
       data-live-step={isLive(item)||undefined}
+      data-live-thought-core={isLiveThoughtCore||undefined}
       data-role-summary={item.roleSummary||undefined} aria-label={streaming ? t("正在生成") : undefined} className={`conversation-item ${item.kind}`}>
       {item.kind === "activity" ? <CallDetails open={open} running={running} logTail={!item.thoughtOnly && !!action}
-        leading={running && item.thoughtOnly ? <ModotThinkingEye /> : undefined}
-        title={e.act==="tool_prepare" ? t("正在准备工具 · {tool}", {tool: t(toolTitle(String(e.tool || "")) as Parameters<UiTranslator>[0])}) :
-          (e.act==="background_wait" || isProviderNotice) && isUiMessage(item.text) ? t(item.text) :
-          item.thoughtOnly && item.text==="梳理当前步骤" ? t("思考详情") :
-          typeof e.tool === "string" && titleText(item.text)===progressTitles.get(activityStep(item))
-            ? t(toolTitle(e.tool) as Parameters<UiTranslator>[0]) : item.text}
+        leading={isLiveThoughtCore
+          ? <ModotThinkingEye size="lg" mode="thinking" />
+          : item.thoughtOnly
+            ? <UiIcon name="sparkles" size="sm" className="step-thought-icon" />
+            : e.tool === "run_project_shell"
+              ? <UiIcon name="terminal" size="sm" className="step-command-icon" />
+              : undefined}
+        title={resolvedTitle}
+        titleContent={item.thoughtOnly
+          ? <ThoughtHeadlineLabel baseLabel={thoughtBaseLabel} explanation={item.explanation} running={running} prefix={running ? t("正在思考") : undefined} />
+          : undefined}
+        summaryExtra={isLiveThoughtCore && !open && !minimalMode && item.explanation
+          ? <LiveThoughtTicker explanation={item.explanation} enabled={true} />
+          : undefined}
         control={command&&conversationId?<StopProjectCommand conversationId={conversationId} operationId={command}/>:undefined}
         status={{
           label: [
@@ -738,7 +822,7 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
         evidence={!item.thoughtOnly && e.act !== "tool_prepare" ? action ? t("审查这次调用") : e.run_id ? t("查看本轮证据") : undefined : undefined}
         onEvidence={()=>onEvidence(action,e.run_id??undefined)} onToggle={next=>{
         if(next===open)return;
-        setDisclosure(item.id,next);
+        setDisclosure(item.id,next,!itemOptions?.insideDrawer);
         if(item.explanation)rememberRevealed(item.id,item.explanation,itemAlias(item));
       }}>
         {(tail,showThought)=><>
@@ -799,7 +883,7 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
         {item.kind === "error" && (e.act === "context_blocked" && e.inputBudget
           ? <InputBudgetDetails budget={e.inputBudget}/>
           : <p>{t("这一步遇到问题，后续结果请继续核对。")}</p>)}
-        {((item.role !== "user" && typeof e.t === "string") || canStartChat || action) && (
+        {showMessageMeta && (
           <div className="conversation-message-meta-row">
             <div className="conversation-message-footer">
               {item.role !== "user" && typeof e.t === "string" && <span className="ts">{e.t}</span>}
@@ -815,10 +899,13 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
             </div>}
           </div>
         )}
-        {look.think!=="hide" && item.progressThought?.explanation && <StepDisclosure
+        {!itemOptions?.suppressProgressThought && look.think!=="hide" && item.progressThought?.explanation && <StepDisclosure
           className="progress-thought" open={disclosureOpen(item.progressThought.id, look.think==="expand")}
-          onOpen={value=>setDisclosure(item.progressThought!.id,value)}
-          summary={<summary>{t("思考详情")}</summary>}>
+          onOpen={value=>setDisclosure(item.progressThought!.id,value,!itemOptions?.insideDrawer)}
+          summary={<summary aria-expanded={disclosureOpen(item.progressThought.id, look.think==="expand")}>
+            <UiIcon name="sparkles" size="sm" className="step-thought-icon" />
+            <ThoughtHeadlineLabel baseLabel={t("思考详情")} explanation={item.progressThought.explanation} running={false} />
+          </summary>}>
           {present=>present&&<ThoughtBlock text={item.progressThought!.explanation!}
             revealing={false} streaming={false} settle={true}/>}
         </StepDisclosure>}
@@ -867,15 +954,24 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
   // when a user message or a different role interrupts the same run.
   const laterScopes = new Set<string>();
   const subtaskAnchors = new Map<string,string>();
+  const preInterjectionSegmentKeys = new Set<string>();
+  let seenLaterUserMessage = false;
   for (let i=segments.length-1;i>=0;i--) {
     const segment=segments[i];
-    if (!segment.scope) continue;
+    const firstItem = segment.groups[0].items[0];
+    const event = firstItem.event;
+    if (!segment.scope) {
+      if (firstItem.role === "user" && parentEvent(event)) seenLaterUserMessage = true;
+      continue;
+    }
     if (laterScopes.has(segment.scope)) segment.key += ":"+segments[i+1].groups[0].items[0].id;
     laterScopes.add(segment.scope);
-    const event = segment.groups[0].items[0].event;
     const run = event.run_id;
-    if (run && segment.role === "executor" && parentEvent(event) && subtasksByRun.has(run) && !subtaskAnchors.has(run))
-      subtaskAnchors.set(run, segment.key);
+    if (run && segment.role === "executor" && parentEvent(event)) {
+      if (seenLaterUserMessage && run === activeRunId) preInterjectionSegmentKeys.add(segment.key);
+      if (subtasksByRun.has(run) && !subtaskAnchors.has(run))
+        subtaskAnchors.set(run, segment.key);
+    }
   }
   // 共用同一批次的过程容器，并在可核对的轮次位置附上变更卡。
   function ownsImportRecovery(group: StepGroup) {
@@ -899,9 +995,18 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
     }
     return map;
   }, [events]);
-  function renderGroup(group: StepGroup, detailsVisible = true, withCard = true) {
+  function renderGroup(
+    group: StepGroup,
+    detailsVisible = true,
+    withCard = true,
+    groupOptions?: { foldedProgressThoughtOwners?: ReadonlySet<string>; insideDrawer?: boolean },
+  ) {
     const first = group.items[0];
     const card=withCard?renderCard(group):null;
+    const itemOpts = (item: ConversationItem) => ({
+      suppressProgressThought: !!groupOptions?.foldedProgressThoughtOwners?.has(item.id),
+      insideDrawer: groupOptions?.insideDrawer,
+    });
     if (isPureDesktopBatch(group.items)) {
       return <Fragment key={group.id}>
         <DesktopReceiptCard
@@ -909,34 +1014,190 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
           conversationId={conversationId}
           active={!!active && first.event.run_id === runId}
           targetTitles={desktopTitlesByTarget}
-          renderThought={item => renderItem(item, detailsVisible)}
+          renderThought={item => renderItem(item, detailsVisible, itemOpts(item))}
           onEvidence={onEvidence}
           onSendReply={onSendReply}
         />
         {card}
       </Fragment>;
     }
-    if (!group.batch) return <Fragment key={first.id}>{renderItem(first,detailsVisible)}{card}</Fragment>;
+    if (!group.batch) return <Fragment key={first.id}>{renderItem(first,detailsVisible,itemOpts(first))}{card}</Fragment>;
     const calls=group.items.filter(item=>item.kind==="activity");
-    if (calls.length<=1) return <Fragment key={group.id}>{renderItem(calls[0]??first,detailsVisible)}{card}</Fragment>;
+    if (calls.length<=1) {
+      const only = calls[0] ?? first;
+      return <Fragment key={group.id}>{renderItem(only,detailsVisible,itemOpts(only))}{card}</Fragment>;
+    }
     const open = openBatches.has(group.id);
     const summary = batchSummary(calls, !!active && first.event.run_id === runId,t);
-    const title = batchTitle(calls,t);
+    const batchInfo = summarizeToolBatch(calls, t);
     const count = t("{n} 步", {n:calls.length});
     const block=<StepDisclosure className="tool-activity-group tool-step-batch" key={group.id} open={open} live={isLive(first)}
       onOpen={expanded=>{
         setOpenBatches(old=>{const next=new Set(old); if(expanded)next.add(group.id);else next.delete(group.id);return next;});
+        if (!groupOptions?.insideDrawer || !expanded) {
+          setPinnedTopIds(old => {
+            const has = old.has(group.id);
+            if (expanded && !groupOptions?.insideDrawer && !has) return new Set(old).add(group.id);
+            if (!expanded && has) { const next = new Set(old); next.delete(group.id); return next; }
+            return old;
+          });
+        }
       }}
-      summary={<summary aria-expanded={open} data-conversation-item-id={group.id+":summary"} data-history-run={first.event.run_id} data-history-offset={first.event.sourceOffset}><span><UiIcon name="activity"/><span className="conversation-step-label" data-running={!!summary.running&&!open||undefined}>{title}</span>
+      summary={<summary aria-expanded={open} data-tool-category={batchInfo.category} data-conversation-item-id={group.id+":summary"} data-history-run={first.event.run_id} data-history-offset={first.event.sourceOffset}><span><UiIcon name={batchInfo.icon} size="sm"/><span className="conversation-step-label" data-running={!!summary.running&&!open||undefined}>{batchInfo.title}</span>
+        {batchInfo.targetPreview && <span className="step-target-preview">{batchInfo.targetPreview}</span>}
         {count && <span className="tool-batch-status">{" · "}{count}</span>}
         {summary.statuses.map(status => <span key={status.label} className="tool-batch-status" data-tone={status.tone}>{" · "}{status.label}</span>)}
       </span></summary>}>
       {present=><ol>{calls.map(item => <li key={item.id}>
-        {renderItem(item, detailsVisible && present)}
+        {renderItem(item, detailsVisible && present, { insideDrawer: groupOptions?.insideDrawer })}
       </li>)}</ol>}
     </StepDisclosure>;
     return <Fragment key={group.id}>{block}{card}</Fragment>;
   }
+  function renderGroupList(
+    groupList: StepGroup[],
+    detailsVisible = true,
+    withCard = true,
+    options?: { compactActive?: boolean },
+  ) {
+    const activeStagePartition = options?.compactActive
+      ? partitionActiveStageTrail(groupList, {
+          maxVisibleActions: 2,
+          expandAllThoughts: look.think === "expand",
+          keepOpenIds: pinnedTopIds,
+        })
+      : null;
+    const entries = activeStagePartition
+      ? activeStagePartition.entries
+      : partitionExplorationTrail(groupList, {
+          allowThoughtFold: look.think !== "expand",
+          keepRecent: 3,
+          minFoldCount: 2,
+        });
+    const foldedProgressThoughtOwners = activeStagePartition?.foldedProgressThoughtOwners;
+    return entries.map(entry => {
+      if (entry.kind === "group") {
+        return renderGroup(entry.group, detailsVisible, withCard, { foldedProgressThoughtOwners });
+      }
+      const cluster = summarizeExplorationCluster(entry.groups, t, {
+        showStepCountTitle: options?.compactActive === true,
+      });
+      const readingInner = entry.groups.some(
+        group => openBatches.has(group.id) || group.items.some(item => disclosureOpen(item.id, false)),
+      );
+      const open = openExplorations.has(entry.id) || readingInner;
+      const first = entry.groups[0].items[0];
+      return <Fragment key={entry.id}>
+        <StepDisclosure
+          className="exploration-trail-group"
+          open={open}
+          onOpen={expanded => {
+            setOpenExplorations(old => {
+              const next = new Set(old);
+              if (expanded) next.add(entry.id);
+              else next.delete(entry.id);
+              return next;
+            });
+          }}
+          summary={
+            <summary
+              aria-expanded={open}
+              data-exploration-trail
+              data-conversation-item-id={entry.id}
+              data-history-run={first.event.run_id}
+              data-history-offset={first.event.sourceOffset}
+            >
+              <span>
+                <UiIcon name="overview" size="sm" />
+                <span>{cluster.title}</span>
+                {cluster.targetPreview && <span className="step-target-preview">{cluster.targetPreview}</span>}
+                {cluster.meta && <span className="tool-batch-status">{" · "}{cluster.meta}</span>}
+              </span>
+            </summary>
+          }
+        >
+          {present => (
+            <div className="exploration-trail-body">
+              {present
+                ? entry.groups.map(group => renderGroup(group, detailsVisible && present, false, { insideDrawer: true }))
+                : entry.groups.flatMap(group =>
+                    group.items
+                      .filter(item => item.kind === "activity")
+                      .map(item => (
+                        <span
+                          hidden
+                          key={item.id}
+                          data-conversation-item-id={item.id}
+                          data-event-card={item.event.eventCard || undefined}
+                        />
+                      )),
+                  )}
+            </div>
+          )}
+        </StepDisclosure>
+        {withCard && entry.groups.map(renderCard)}
+      </Fragment>;
+    });
+  }
+  // 单轮任务总折叠器（风格 A：`已执行 26 秒 >` / `执行过程 >` / `插话前步骤 >`），以一轮任务为单位收拢该轮思考、工具与过渡说明。
+  function renderProcess(steps: StepGroup[], id: string, run: string | null | undefined, duration?: string, shouldFoldOnMount = false, customHeading?: string) {
+    const cleanSteps = steps.filter(group => !isTransientToolPrepareGroup(group));
+    if (!cleanSteps.length) return null;
+    const readingStep = cleanSteps.some(group => openBatches.has(group.id) || group.items.some(item => disclosureOpen(item.id, false)));
+    const open = disclosureOpen(id, look.think === "expand" || readingStep);
+    const actionItems = cleanSteps.flatMap(group => group.items).filter(item =>
+      item.kind === "activity" && item.event.act === "action");
+    const succeeded = actionItems.filter(item =>
+      item.event.state === "completed" || item.event.state === "done" || item.event.state === "success").length;
+    const failed = actionItems.filter(item =>
+      item.event.state === "failed" && item.event.checkState !== "cancelled").length;
+    const heading = customHeading ?? (duration ? t("已执行 {duration}", { duration }) : t("执行过程"));
+    return <Fragment key={id}><StepDisclosure className="conversation-process" open={open} foldOnMount={shouldFoldOnMount}
+        onOpen={value => setDisclosure(id, value)} summary={<summary aria-expanded={open} data-conversation-item-id={id} data-history-run={run ?? undefined} data-history-offset={cleanSteps[0].items[0].event.sourceOffset}>
+          <span className="conversation-process-heading">{heading}</span>
+          {succeeded > 0 && <span className="tool-batch-status" data-tone="completed">· {t("{n} 步成功", { n: succeeded })}</span>}
+          {failed > 0 && <span className="tool-batch-status" data-tone="failed">· {t("{n} 步失败", { n: failed })}</span>}
+          <UiIcon name="chevron-right" size="sm" className="conversation-process-chevron" />
+        </summary>}>
+        {present => <div className="conversation-process-steps">{present ? renderGroupList(cleanSteps, true, false) :
+          cleanSteps.flatMap(group => group.items.filter(item => item.kind === "activity").map(item =>
+            <span hidden key={item.id} data-conversation-item-id={item.id} data-event-card={item.event.eventCard || undefined}/>))}</div>}
+      </StepDisclosure>{cleanSteps.map(renderCard)}</Fragment>;
+  }
+  function renderProcessRows(
+    stepGroups: StepGroup[],
+    options: { processKey: string; run?: string | null; duration?: string; foldOnMount: boolean; heading?: string },
+  ) {
+    // 单轮任务内，正式总结正文前的思考、工具调用、图片/搜索卡与阶段性过渡说明统一收拢到本轮总折叠器；
+    // 待审批、交互式桌面操作、运行中命令及非过渡正文保持外露。
+    const blocks: { steps: StepGroup[]; following?: StepGroup }[] = [];
+    let steps: StepGroup[] = [];
+    for (const group of stepGroups) {
+      const canFold = !hasInteractiveDesktopCard(group.items) && group.items.every(item =>
+        (item.kind === "activity" || item.event.toolPrelude === true || item.event.toolPreludeFallback === true) &&
+        item.event.state !== "waiting_approval" &&
+        !(item.event.tool === "run_project_shell" && item.event.backgroundPending === true && item.event.state === "running"));
+      if (canFold) steps.push(group);
+      else {
+        blocks.push({ steps, following: group });
+        steps = [];
+      }
+    }
+    if (steps.length) blocks.push({ steps });
+    const foldedBlocks = blocks.filter(block => block.steps.length);
+    const lastSteps = foldedBlocks.at(-1);
+    const duration = foldedBlocks.length === 1 ? options.duration : undefined;
+    const rows: ReactNode[] = [];
+    for (const block of blocks) {
+      if (block.steps.length) {
+        const id = block === lastSteps ? options.processKey : options.processKey + ":" + block.following!.id;
+        rows.push(renderProcess(block.steps, id, options.run, duration, options.foldOnMount, options.heading));
+      }
+      if (block.following) rows.push(renderGroup(block.following));
+    }
+    return rows;
+  }
+  const foldedPreInterjectionIds: string[] = [];
   function renderSegment(segment: typeof segments[number]) {
     const first = segment.groups[0].items[0];
     if (!segment.role) return renderGroup(segment.groups[0]);
@@ -946,71 +1207,82 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
       ? completedProcess(segment.groups,item=>!item.streaming &&
         (look.output!=="type" || reducedMotion || !isLive(item) || isAlreadyShown(item, item.text)))
       : undefined;
-    const renderProcess = (steps: StepGroup[], id: string, duration: string | undefined, completed: boolean) => {
-      const readingStep=steps.some(group=>openBatches.has(group.id)||group.items.some(item=>disclosureOpen(item.id,false)));
-      const open = disclosureOpen(id,!completed&&(look.think==="expand"||readingStep));
-      const failed=steps.flatMap(group=>group.items).filter(item=>
-        item.event.state==="failed" && item.event.checkState!=="cancelled").length;
-      const networking = steps.flatMap(group=>group.items).filter(item=>item.event.observedNetwork).length;
-      return <Fragment key={id}><StepDisclosure className="conversation-process" open={open} foldOnMount={run===runId&&lastActiveRun.current===run}
-          onOpen={value=>setDisclosure(id,value)} summary={<summary aria-expanded={open} data-conversation-item-id={id} data-history-run={run} data-history-offset={steps[0].items[0].event.sourceOffset}><span>{t("执行过程")}</span>
-            {duration && <span className="conversation-process-duration">· {t("用时 {duration}",{duration})}</span>}
-            {failed>0 && <span className="tool-batch-status" data-tone="failed">· {t("{n} 步失败",{n:failed})}</span>}
-            {networking>0 && <span className="tool-batch-status">· {t("{n} 项联网动作",{n:networking})}</span>}
-            <UiIcon name="chevron-right" size="sm" className="conversation-process-chevron" />
-          </summary>}>
-          {present=><div className="conversation-process-steps">{present ? steps.map(group=>renderGroup(group,true,false)) :
-            steps.flatMap(group=>group.items.filter(item=>item.kind==="activity").map(item=>
-              <span hidden key={item.id} data-conversation-item-id={item.id} data-event-card={item.event.eventCard || undefined}/>))}</div>}
-        </StepDisclosure>{steps.map(renderCard)}</Fragment>;
-    };
     const processKey = segment.key+":process";
-    function renderProcessRows(groups: StepGroup[], hasCompleteRun = false) {
-      // 完成答复发布后，把已标记的中途进度和工具步骤收进同一个过程。
-      const blocks: {steps:StepGroup[]; following?:StepGroup}[] = [];
-      let steps: StepGroup[] = [];
-      for (const group of groups) {
-        const canFold = !hasInteractiveDesktopCard(group.items) && group.items.every(item =>
-          (item.kind==="activity" || item.event.toolPreludeFallback===true ||
-            hasCompleteRun && item.event.toolPrelude===true) &&
-          item.event.state!=="waiting_approval" &&
-          !(item.event.tool==="run_project_shell" && item.event.backgroundPending===true && item.event.state==="running"));
-        if (canFold) steps.push(group);
-        else {
-          blocks.push({steps,following:group});
-          steps=[];
-        }
-      }
-      if (steps.length) blocks.push({steps});
-      const foldedBlocks = blocks.filter(block=>block.steps.length);
-      const lastSteps = foldedBlocks.at(-1);
-      const duration = hasCompleteRun && foldedBlocks.length===1 && run
-        ? processDuration(starts.get(run),ends.get(run),t) : undefined;
-      const rows: ReactNode[] = [];
-      for (const block of blocks) {
-        if (block.steps.length) {
-          const id = block===lastSteps ? processKey : processKey+":"+block.following!.id;
-          rows.push(renderProcess(block.steps,id,duration,hasCompleteRun));
-        }
-        if (block.following) rows.push(renderGroup(block.following));
-      }
-      return rows;
-    }
+    const foldOnComplete = !!run && run === runId && lastActiveRun.current === run && !foldedRuns.current.has(run);
     let rows;
     if (process) {
       const {start,reply,end} = process;
       const steps = [...segment.groups.slice(start,reply),...segment.groups.slice(reply+1,end)];
+      const replyAt = segment.groups[reply]?.items[0]?.event.at;
+      const duration = run
+        ? processDuration(starts.get(run), ends.get(run), t, workingEndAt.current.get(run) ?? (typeof replyAt === "number" ? replyAt : undefined))
+        : undefined;
       rows = [
         ...segment.groups.slice(0,start).map(group=>renderGroup(group)),
-        ...renderProcessRows(steps,true),
+        ...renderProcessRows(steps, { processKey, run, duration, foldOnMount: foldOnComplete }),
         renderGroup(segment.groups[reply]),
         ...segment.groups.slice(end).map(group=>renderGroup(group)),
       ];
     } else if (run && segment.role==="executor" && parentEvent(first.event) && !(active && (!runId || run===runId)) && run!==activeRunId && !waitingRuns.has(run)) {
       // The final say/end can be outside the reading window. Fold known
       // execution steps in place without treating the slice as a successful run.
-      rows = renderProcessRows(segment.groups);
-    } else rows = segment.groups.map(group=>renderGroup(group));
+      rows = renderProcessRows(segment.groups, { processKey, run, duration: undefined, foldOnMount: foldOnComplete });
+    } else if (run && segment.role === "executor" && parentEvent(first.event) && run === activeRunId) {
+      // 上滑进入历史切片（historyBefore != 0）或运行中穿插其他片段时，正在执行的轮次仍保持统一收揽舞台，绝不退化回松散旧样式。
+      const segGroups = segment.groups;
+      const hasWorking = segGroups.some(isStageWorkingGroup);
+      const belongs = (group: StepGroup) =>
+        isStageWorkingGroup(group) || (hasWorking && isProvisionalStageMessage(group));
+      let tailStart = segGroups.length;
+      while (tailStart > 0 && !belongs(segGroups[tailStart - 1])) tailStart--;
+      let stageStart = tailStart;
+      while (stageStart > 0 && belongs(segGroups[stageStart - 1])) stageStart--;
+      const before = segGroups.slice(0, stageStart);
+      const inStage = segGroups
+        .slice(stageStart, tailStart)
+        .filter(group => !isOrphanGeneratedFallback(group) && !isTransientToolPrepareGroup(group));
+      const after = segGroups.slice(tailStart);
+      const sliceHasFormalReply = after.some(group =>
+        group.items.some(
+          item =>
+            item.kind === "message" &&
+            item.event.toolPrelude !== true &&
+            !(hasWorking && isProvisionalPreludeMessage(item)),
+        ),
+      );
+      const isPreInterjectionSlice = preInterjectionSegmentKeys.has(segment.key);
+      if (isPreInterjectionSlice && inStage.length > 0) {
+        foldedPreInterjectionIds.push(first.id);
+      }
+      rows = [
+        ...renderGroupList(before),
+        ...(inStage.length > 0
+          ? sliceHasFormalReply
+            ? renderProcessRows(inStage, { processKey, run, duration: undefined, foldOnMount: false })
+            : isPreInterjectionSlice
+              ? renderProcessRows(inStage, {
+                  processKey: first.id + ":interjection-process",
+                  run,
+                  duration: undefined,
+                  foldOnMount: !interjectionFoldedIds.current.has(first.id),
+                  heading: t("插话前步骤"),
+                })
+            : [
+                <section
+                  key={segment.key + ":active-slice-stage"}
+                  className="modot-run-stage"
+                  data-modot-run-stage
+                  data-has-trail
+                >
+                  <div className="modot-run-stage-trail">
+                    {renderGroupList(inStage, true, true, { compactActive: true })}
+                  </div>
+                </section>,
+              ]
+          : []),
+        ...renderGroupList(after),
+      ];
+    } else rows = renderGroupList(segment.groups);
     // A child's status belongs to the dispatching round and stays outside the foldout.
     const delegated = run && subtaskAnchors.get(run) === segment.key ? subtasksByRun.get(run) : undefined;
     // Keep the original receipt mounted when the completed run folds its tool steps.
@@ -1022,10 +1294,118 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
       {delegated && onSubtask && <ConversationSubtasks tasks={delegated} onOpen={onSubtask}/>}
     </div>;
   }
+  // 活跃轮次内全部中间活动（含查看图片/网页搜索/联网/桌面操作/待审批卡片与过渡说明）均统一收拢在单一容器内，
+  // 绝不被图片卡或桌面卡劈成上下两段、把前序步骤甩出容器外。
+  const isStageWorkingGroup = (group: StepGroup) =>
+    group.items.every(item => {
+      const e = item.event;
+      if (item.kind === "error") return false;
+      if (item.kind === "message") {
+        return e.toolPrelude === true || e.toolPreludeFallback === true;
+      }
+      return item.kind === "activity";
+    });
+  const isOrphanGeneratedFallback = (group: StepGroup) =>
+    group.items.every(item => item.kind === "message" && item.event.toolPreludeFallback === true);
+  // `tool_prepare` 已由底部常驻 MOSS 活体锚点实时承载，不在上方轨迹里多塞一条旋即消失的瞬态行导致跳动。
+  const isTransientToolPrepareGroup = (group: StepGroup) =>
+    group.items.every(item => item.kind === "activity" && item.event.act === "tool_prepare");
+  const isProvisionalStageMessage = (group: StepGroup) =>
+    group.items.length === 1 && isProvisionalPreludeMessage(group.items[0]);
+
+  const isActiveRun = !!active && !!runId && !outcomes.has(runId);
+  const lastSegment = segments.at(-1);
+  const activeExecutorSegment =
+    isActiveRun &&
+    lastSegment &&
+    lastSegment.role === "executor" &&
+    parentEvent(lastSegment.groups[0].items[0].event) &&
+    lastSegment.groups[0].items[0].event.run_id === runId
+      ? lastSegment
+      : undefined;
+
+  let beforeStageGroups: StepGroup[] = [];
+  let stageGroups: StepGroup[] = [];
+  let afterStageGroups: StepGroup[] = [];
+  let liveThoughtItem: ConversationItem | undefined;
+  let hasPriorWorkingSteps = false;
+
+  if (activeExecutorSegment) {
+    const segGroups = activeExecutorSegment.groups;
+    hasPriorWorkingSteps = segGroups.some(isStageWorkingGroup);
+    const belongsInStage = (group: StepGroup) =>
+      isStageWorkingGroup(group) || (hasPriorWorkingSteps && isProvisionalStageMessage(group));
+    let tailStart = segGroups.length;
+    while (tailStart > 0 && !belongsInStage(segGroups[tailStart - 1])) tailStart--;
+    let stageStart = tailStart;
+    while (stageStart > 0 && belongsInStage(segGroups[stageStart - 1])) stageStart--;
+    beforeStageGroups = segGroups.slice(0, stageStart);
+    const rawStage = segGroups.slice(stageStart, tailStart);
+    afterStageGroups = segGroups.slice(tailStart);
+
+    // 若末尾是正在流式生成的思考条，直接升格进底部唯一常驻的 MOSS 活体锚点，不在上方轨迹重复渲染。
+    if (look.think !== "hide" && latestThought && rawStage.length > 0) {
+      const lastGroup = rawStage[rawStage.length - 1];
+      if (lastGroup.items.length === 1 && lastGroup.items[0].thoughtOnly && lastGroup.items[0].id === latestThought) {
+        liveThoughtItem = lastGroup.items[0];
+        stageGroups = rawStage.slice(0, -1);
+      } else {
+        stageGroups = rawStage;
+      }
+    } else {
+      stageGroups = rawStage;
+    }
+    // 剔除挂在命令前、不含工具调用的孤立生成过渡句以及已由底部锚点承接的瞬态 tool_prepare 行，避免高度反复跳动。
+    stageGroups = stageGroups.filter(
+      group => !isOrphanGeneratedFallback(group) && !isTransientToolPrepareGroup(group),
+    );
+  }
+
   const recentPendingRun =
     !!submitting &&
     !!recentSubmission.current?.runId &&
     !outcomes.has(recentSubmission.current.runId);
+  const activeRunItems = useMemo(
+    () => (isActiveRun ? visible.filter(item => item.event.run_id === runId && parentEvent(item.event)) : []),
+    [isActiveRun, runId, visible],
+  );
+  const isFormalReplyMessage = (item: ConversationItem) =>
+    item.kind === "message" &&
+    item.role !== "user" &&
+    item.event.toolPrelude !== true &&
+    item.event.toolPreludeFallback !== true &&
+    item.event.act !== "ask_human" &&
+    item.event.act !== "needs_human" &&
+    item.event.act !== "video_generation_result" &&
+    !(item.streaming && hasPriorWorkingSteps && isProvisionalPreludeMessage(item));
+  // 覆盖「流式吐出正式正文」到「say 定稿但 end 尚未落盘」的完整区间，
+  // 避免 say 落定瞬间 item.streaming 变 false 后重新卡出已该退场的 MOSS 光学眼与过程展开。
+  const hasFormalTailReply = afterStageGroups.some(group => group.items.some(isFormalReplyMessage));
+  // 正式总结性正文刚吐出时，立即把本轮前置思考流与工具步骤收进单一总折叠器，不再等整轮结束后才二次塌陷。
+  const foldStageIntoProcess =
+    !!activeExecutorSegment &&
+    hasFormalTailReply &&
+    !awaitingApproval &&
+    !awaitingQuestion &&
+    stageGroups.length > 0;
+
+  if (foldStageIntoProcess && runId && !workingEndAt.current.has(runId)) {
+    const firstReplyAt = afterStageGroups[0]?.items[0]?.event.at;
+    workingEndAt.current.set(
+      runId,
+      typeof firstReplyAt === "number" && Number.isFinite(firstReplyAt) ? firstReplyAt : Date.now() / 1000,
+    );
+  }
+  useLayoutEffect(() => {
+    if (!isActiveRun || !runId) return;
+    if (foldStageIntoProcess) {
+      foldedRuns.current.add(runId);
+    } else if (!hasFormalTailReply) {
+      foldedRuns.current.delete(runId);
+      workingEndAt.current.delete(runId);
+    }
+  }, [isActiveRun, runId, foldStageIntoProcess, hasFormalTailReply]);
+
   const waitingState = deriveWaitingState({
     events,
     items: visible,
@@ -1039,12 +1419,359 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
     pendingActive: (!!pendingMessage && !settled) || recentPendingRun,
     anchorStartedAt: (runId ? runWaitAnchors.current.get(runId) : undefined) ?? pendingMessage?.submittedAt ?? (recentPendingRun ? recentSubmission.current?.submittedAt : undefined),
   });
+  const liveCoreActivity = useMemo(() => {
+    if (!isActiveRun || awaitingApproval || awaitingQuestion || waitingState || liveThoughtItem || hasFormalTailReply) {
+      return null;
+    }
+    return deriveLiveCoreActivity(activeRunItems, t, runWaitAnchors.current.get(runId!), {
+      holdProvisionalPrelude: hasPriorWorkingSteps,
+    });
+  }, [isActiveRun, awaitingApproval, awaitingQuestion, waitingState, liveThoughtItem, hasFormalTailReply, activeRunItems, t, runId, hasPriorWorkingSteps]);
+
+  const hasPendingBubble = !!pendingMessage && !published && !settled;
+  // 运行中且尚未吐出正式总结正文时，用户插话直接插在前序步骤与光学眼锚点之间，避免暂态气泡在底部闪现后再瞬移到上方。
+  const pendingInterjectsStage =
+    hasPendingBubble && !!activeExecutorSegment && !hasFormalTailReply;
+  const isMidRunInterjectionAtTail =
+    isActiveRun &&
+    !!lastSegment &&
+    !lastSegment.role &&
+    lastSegment.groups[0]?.items[0]?.role === "user" &&
+    parentEvent(lastSegment.groups[0].items[0].event) &&
+    lastSegment.groups[0].items[0].event.run_id === runId &&
+    segments.some(
+      seg =>
+        seg !== lastSegment &&
+        seg.role === "executor" &&
+        parentEvent(seg.groups[0].items[0].event) &&
+        seg.groups[0].items[0].event.run_id === runId,
+    );
+  const justInterjected = pendingInterjectsStage || isMidRunInterjectionAtTail;
+  const interjectionToken = (() => {
+    if (pendingInterjectsStage && pendingMessage) return `pending:${pendingMessage.id}`;
+    if (isMidRunInterjectionAtTail && lastSegment) {
+      const userItem = lastSegment.groups[0].items[0];
+      const recent = recentSubmission.current;
+      if (
+        recent &&
+        seenInterjectionTokens.current.has(`pending:${recent.id}`) &&
+        (recent.runId === userItem.event.run_id ||
+          (userItem.text === recent.text &&
+            typeof userItem.event.at === "number" &&
+            userItem.event.at * 1000 >= recent.submittedAt - 15_000))
+      ) {
+        return `pending:${recent.id}`;
+      }
+      return `seg:${userItem.id}`;
+    }
+    return null;
+  })();
+  if (interjectionToken && !seenInterjectionTokens.current.has(interjectionToken)) {
+    seenInterjectionTokens.current.add(interjectionToken);
+    interjectionSeqRef.current += 1;
+  }
+  const interjectionSeq = interjectionSeqRef.current;
+
+  const foldStageForInterjection =
+    pendingInterjectsStage &&
+    !awaitingApproval &&
+    !awaitingQuestion &&
+    stageGroups.length > 0;
+  if (foldStageForInterjection && activeExecutorSegment) {
+    foldedPreInterjectionIds.push(activeExecutorSegment.groups[0].items[0].id);
+  }
+  useLayoutEffect(() => {
+    for (const id of foldedPreInterjectionIds) {
+      interjectionFoldedIds.current.add(id);
+    }
+  });
+
+  const liveAnchor: LiveAnchorMode | null = (() => {
+    if (waitingState && waitingState.phase === "stopping") {
+      return { kind: "waiting", waiting: waitingState };
+    }
+    // 用户刚在活跃阶段插话时，光学眼立即切入沉稳的「已收到插话」响应态，不再继续挂着插话前的旧思考条。
+    if (pendingInterjectsStage && !awaitingApproval && !awaitingQuestion) {
+      if (waitingState) {
+        return { kind: "waiting", waiting: { ...waitingState, interjected: true } };
+      }
+      return {
+        kind: "activity",
+        activity: {
+          eyeMode: "thinking",
+          title: t("已收到插话，正在结合调整…"),
+          startedAt: pendingMessage?.submittedAt ?? Date.now(),
+        },
+      };
+    }
+    if (liveThoughtItem && !awaitingApproval && !awaitingQuestion && !hasFormalTailReply) {
+      const thought = liveThoughtItem;
+      const open = detailOpen(thought);
+      const legacyRevealing = thought.id === headId;
+      const text = candidate(thought);
+      const nativeRevealing = !reducedMotion && isNative(thought) && isLive(thought) &&
+        !!text && !isAlreadyShown(thought, text);
+      const revealing = legacyRevealing || nativeRevealing;
+      const settle = revealing && (!thought.pendingExplanation && !thought.streaming || legacyRevealing && barrier < items.length - 1);
+      const onRevealed = legacyRevealing
+        ? finish
+        : nativeRevealing && text
+          ? () => rememberRevealed(thought.id, text, itemAlias(thought))
+          : undefined;
+      const baseLabel = thought.text === "梳理当前步骤"
+        ? t("思考详情")
+        : isUiMessage(thought.text)
+          ? t(thought.text)
+          : thought.text;
+      const titleAttr = extractThoughtHeadline(thought.explanation, { live: true, maxChars: 64 }) || baseLabel;
+      const startedAt = typeof thought.event.at === "number"
+        ? Math.round(thought.event.at * 1000)
+        : runWaitAnchors.current.get(runId!) ?? Date.now();
+      return {
+        kind: "thought",
+        item: thought,
+        baseLabel,
+        titleAttr,
+        open,
+        startedAt,
+        onToggle: next => {
+          if (next === open) return;
+          setDisclosure(thought.id, next, true);
+          if (thought.explanation) rememberRevealed(thought.id, thought.explanation, itemAlias(thought));
+        },
+        renderBody: showThought =>
+          showThought && thought.explanation && look.think !== "hide" ? (
+            <ThoughtBlock
+              text={thought.explanation}
+              revealing={revealing}
+              streaming={!!thought.pendingExplanation}
+              settle={settle}
+              onRevealed={onRevealed}
+            />
+          ) : null,
+      };
+    }
+    if (waitingState && (!hasFormalTailReply || waitingState.phase === "stopping")) {
+      return {
+        kind: "waiting",
+        waiting: justInterjected ? { ...waitingState, interjected: true } : waitingState,
+      };
+    }
+    if (liveCoreActivity) return { kind: "activity", activity: liveCoreActivity };
+    // 只要本轮仍在活跃运行且尚未进入最终正式正文/审批/提问，底部 MOSS 锚点永不断档或消失。
+    if (isActiveRun && !awaitingApproval && !awaitingQuestion && !hasFormalTailReply) {
+      return {
+        kind: "activity",
+        activity: {
+          eyeMode: "thinking",
+          title: justInterjected
+            ? t("已收到插话，正在结合调整…")
+            : look.think === "hide"
+              ? t("正在执行本轮任务…")
+              : t("正在衔接下一步操作…"),
+          startedAt: runWaitAnchors.current.get(runId!) ?? Date.now(),
+        },
+      };
+    }
+    return null;
+  })();
+
+  const wrapActiveReplyFiles = (content: ReactNode) =>
+    conversationId && runId ? (
+      <ReplyFileContext conversationId={conversationId} run={runId} revision={scope.error ? undefined : scope.data?.revision}>
+        {content}
+      </ReplyFileContext>
+    ) : (
+      content
+    );
+  const activeDelegated =
+    activeExecutorSegment && runId && subtaskAnchors.get(runId) === activeExecutorSegment.key
+      ? subtasksByRun.get(runId)
+      : undefined;
+  const activeImportRecovery =
+    activeExecutorSegment && importRecovery && activeExecutorSegment.groups.some(ownsImportRecovery)
+      ? importRecovery.panel
+      : null;
+  const hasStageTrail = !foldStageIntoProcess && !foldStageForInterjection && stageGroups.length > 0;
+  const showActiveStage = hasStageTrail || liveAnchor !== null;
+  const activeProcessDuration =
+    foldStageIntoProcess && runId
+      ? formatDurationSeconds(starts.get(runId)?.at, workingEndAt.current.get(runId), t)
+      : undefined;
+
+  const lastSegmentRun = lastSegment?.groups[0]?.items[0]?.event.run_id;
+  // 正在运行或刚在本会话落盘的末尾执行段，与 SmoothRunStage 共享固定三段槽位：
+  // 上段「前序步骤与单轮总折叠器」→ 中段「SmoothRunStage（活跃或 620ms 原位呼气收束溶出）」→ 下段「正式总结正文与变更卡」。
+  // 这样正式正文出现或本轮结束时，光学眼就在正文正上方优雅溶出、不会 0ms 卡没，也不会展开 600px 闪动或把正文重播一遍。
+  const tailExecutorSegment =
+    lastSegment &&
+    lastSegment.role === "executor" &&
+    parentEvent(lastSegment.groups[0].items[0].event) &&
+    !!lastSegmentRun &&
+    (lastSegment === activeExecutorSegment ||
+      (!hasPendingBubble && lastSegmentRun === runId && lastActiveRun.current === lastSegmentRun))
+      ? lastSegment
+      : undefined;
+
+  const leadingSegments = tailExecutorSegment ? segments.slice(0, -1) : segments;
+
+  let tailHeadRows: ReactNode[] = [];
+  let tailReplyRows: ReactNode[] = [];
+  let tailImportRecovery: ReactNode = null;
+  let tailDelegated: SubtaskOverviewItem[] | undefined;
+
+  if (tailExecutorSegment) {
+    if (tailExecutorSegment === activeExecutorSegment) {
+      if (beforeStageGroups.length > 0) {
+        tailHeadRows.push(...renderGroupList(beforeStageGroups));
+      }
+      if (foldStageIntoProcess) {
+        tailHeadRows.push(
+          ...renderProcessRows(stageGroups, {
+            processKey: tailExecutorSegment.key + ":process",
+            run: runId,
+            duration: activeProcessDuration,
+            foldOnMount: false,
+          }),
+        );
+      } else if (foldStageForInterjection) {
+        const activeFirstId = tailExecutorSegment.groups[0].items[0].id;
+        tailHeadRows.push(
+          ...renderProcessRows(stageGroups, {
+            processKey: activeFirstId + ":interjection-process",
+            run: runId,
+            duration: undefined,
+            foldOnMount: !interjectionFoldedIds.current.has(activeFirstId),
+            heading: t("插话前步骤"),
+          }),
+        );
+      }
+      if (afterStageGroups.length > 0) {
+        tailReplyRows.push(...renderGroupList(afterStageGroups));
+      }
+      tailImportRecovery = activeImportRecovery;
+      tailDelegated = activeDelegated;
+    } else {
+      const seg = tailExecutorSegment;
+      const run = lastSegmentRun!;
+      const processKey = seg.key + ":process";
+      const success = ["success", "completed"].includes(outcomes.get(run) ?? "");
+      const processReady = success && !waitingRuns.has(run) && run !== activeRunId
+        ? completedProcess(seg.groups, item => !item.streaming &&
+            (look.output !== "type" || reducedMotion || !isLive(item) || isAlreadyShown(item, item.text)))
+        : undefined;
+      const processAny = !waitingRuns.has(run) && run !== activeRunId
+        ? completedProcess(seg.groups, () => true)
+        : undefined;
+      const foldNow = processReady ?? (foldedRuns.current.has(run) ? processAny : undefined);
+      // 无论正文是否仍在平滑流完、也无论本轮是否包含工具步骤，正式正文始终固定留在 modot-tail-reply 槽位，
+      // 绝不在 end 落盘与 onRevealed 之间在 tailHeadRows / tailReplyRows 之间来回搬家导致卸载重挂闪屏。
+      let trailingFormalIdx = -1;
+      for (let gi = seg.groups.length - 1; gi >= 0; gi--) {
+        if (seg.groups[gi].items.some(isFormalReplyMessage)) {
+          trailingFormalIdx = gi;
+          break;
+        }
+      }
+      if (foldNow) {
+        const { start, reply, end } = foldNow;
+        const steps = [...seg.groups.slice(start, reply), ...seg.groups.slice(reply + 1, end)];
+        const replyAt = seg.groups[reply]?.items[0]?.event.at;
+        const duration = processDuration(
+          starts.get(run),
+          ends.get(run),
+          t,
+          workingEndAt.current.get(run) ?? (typeof replyAt === "number" ? replyAt : undefined),
+        );
+        tailHeadRows = [
+          ...seg.groups.slice(0, start).map(group => renderGroup(group)),
+          ...renderProcessRows(steps, { processKey, run, duration, foldOnMount: false }),
+        ];
+        tailReplyRows = [
+          renderGroup(seg.groups[reply]),
+          ...seg.groups.slice(end).map(group => renderGroup(group)),
+        ];
+      } else if (processAny) {
+        const { reply, end } = processAny;
+        tailHeadRows = renderGroupList(seg.groups.slice(0, reply));
+        tailReplyRows = [
+          renderGroup(seg.groups[reply]),
+          ...seg.groups.slice(end).map(group => renderGroup(group)),
+        ];
+      } else if (trailingFormalIdx >= 0) {
+        if (trailingFormalIdx > 0) {
+          tailHeadRows = run !== activeRunId && !waitingRuns.has(run)
+            ? renderProcessRows(seg.groups.slice(0, trailingFormalIdx), { processKey, run, duration: undefined, foldOnMount: false })
+            : renderGroupList(seg.groups.slice(0, trailingFormalIdx));
+        }
+        tailReplyRows = seg.groups.slice(trailingFormalIdx).map(group => renderGroup(group));
+      } else if (run !== activeRunId && !waitingRuns.has(run)) {
+        tailHeadRows = renderProcessRows(seg.groups, { processKey, run, duration: undefined, foldOnMount: false });
+      } else {
+        tailReplyRows = renderGroupList(seg.groups);
+      }
+      tailImportRecovery = importRecovery && seg.groups.some(ownsImportRecovery) ? importRecovery.panel : null;
+      tailDelegated = subtaskAnchors.get(run) === seg.key ? subtasksByRun.get(run) : undefined;
+    }
+  }
+
+  const stageExitSnapshot: SmoothStageExitSnapshot | undefined = liveAnchor
+    ? liveAnchor.kind === "thought"
+      ? { eyeMode: "thinking", title: liveAnchor.titleAttr || liveAnchor.baseLabel }
+      : liveAnchor.kind === "waiting"
+        ? {
+            eyeMode: liveAnchor.waiting.phase === "stopping" ? "recovery" : "waiting",
+            title: formatWaitingPrimaryCopy(liveAnchor.waiting, t),
+          }
+        : { eyeMode: liveAnchor.activity.eyeMode, title: liveAnchor.activity.title }
+    : undefined;
+
   return <AnswerCitations conversationId={conversationId} accessVersion={scope.error?undefined:scope.data?.revision}>
     <MessageArtifacts conversationId={conversationId} open={onArtifact}><div className="conversation-timeline">
-    {segments.map(renderSegment)}
-    {showFollowups && conversationId && <QueuedFollowups key={conversationId} owner={conversationId} items={visible}/>}
-    {pendingMessage && !published && !settled &&
+    {leadingSegments.map(renderSegment)}
+    {hasPendingBubble && !tailExecutorSegment &&
       <PendingMessageBubble key={pendingMessage.id} message={pendingMessage} conversationId={conversationId} localPreviews={localPreviews}/>}
-    {waitingState && <AgentWaitingPresence {...waitingState}/>}
+    {pendingInterjectsStage && tailExecutorSegment && tailHeadRows.length > 0 && (
+      <div className="role-rail" data-rail-role="executor" data-pre-interjection-rail="true">
+        <div className="modot-tail-head" data-tail-head="true">
+          {wrapActiveReplyFiles(tailHeadRows)}
+        </div>
+      </div>
+    )}
+    {pendingInterjectsStage && pendingMessage &&
+      <PendingMessageBubble key={pendingMessage.id} message={pendingMessage} conversationId={conversationId} localPreviews={localPreviews}/>}
+    <div className="role-rail" data-rail-role="executor" data-live-turn-rail="true">
+      {!pendingInterjectsStage && tailExecutorSegment && tailHeadRows.length > 0 && (
+        <div className="modot-tail-head" data-tail-head="true">
+          {wrapActiveReplyFiles(tailHeadRows)}
+        </div>
+      )}
+      <SmoothRunStage
+        visible={showActiveStage}
+        hasTrail={hasStageTrail}
+        hasAnchor={liveAnchor !== null}
+        minimal={minimalMode}
+        glideSeq={interjectionSeq}
+        interjectionAck={justInterjected}
+        exitSnapshot={stageExitSnapshot}
+      >
+        {hasStageTrail && (
+          <div className="modot-run-stage-trail">
+            {wrapActiveReplyFiles(renderGroupList(stageGroups, true, true, { compactActive: true }))}
+          </div>
+        )}
+        {liveAnchor && <ModotLiveAnchor mode={liveAnchor} minimal={minimalMode} pulseKey={interjectionSeq} />}
+      </SmoothRunStage>
+      {tailExecutorSegment && (tailReplyRows.length > 0 || !!tailImportRecovery || !!(tailDelegated && onSubtask)) && (
+        <div className="modot-tail-reply" data-tail-reply="true">
+          {wrapActiveReplyFiles(tailReplyRows)}
+          {tailImportRecovery}
+          {tailDelegated && onSubtask && <ConversationSubtasks tasks={tailDelegated} onOpen={onSubtask}/>}
+        </div>
+      )}
+    </div>
+    {hasPendingBubble && !!tailExecutorSegment && !pendingInterjectsStage &&
+      <PendingMessageBubble key={pendingMessage.id} message={pendingMessage} conversationId={conversationId} localPreviews={localPreviews}/>}
+    {showFollowups && conversationId && <QueuedFollowups key={conversationId} owner={conversationId} items={visible}/>}
   </div></MessageArtifacts></AnswerCitations>;
 });

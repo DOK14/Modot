@@ -572,6 +572,10 @@ class ExecutorCore:
                 '用户指明现有外部窗口且要求不借鼠标时，直接瞄准该目标窗口操作（切勿转去观测最小化的 Modot 自身或悄悄改用真键鼠坐标）；若外部浏览器只暴露外层工具栏而读不到网页行（documentFound=false 或无对应行），请如实说明已看到该窗口但暂未拿到可直接点击的网页行。'
                 '若要在 Modot 内置浏览器打开网页（即便当前 0 个标签），直接调 desktop_open_page(url) 创建独立隔离页（不继承外部 Chrome 登录；需登录时用 desktop_request_input(mode="human_step") 请用户在该标签登录后继续），已有标签用 desktop_act(action="navigate")。'
                 '点开邮件或详情页后，必须再次 desktop_observe 并核对 pageText/contentText 真实正文，不得只凭列表标题或一次点击回执声称已读完；'
+                '面对微信、Qt 或自绘画布等缺乏标准控件树的窗口：优先用 desktop_observe(capture="window"/"region", ocr="auto") 获取带像素框的本地 OCR 文本（字小时用 capture="region" 自动放大），'
+                '点击列表项或按钮优先用 desktop_act(action="click_text", text="...", region_bounds=...) 按当前实时画面文字定位，避免记旧坐标点错行；'
+                '坐标点击务必传 snapshot_version 以便窗口变尺寸时自动作废旧坐标；查看长聊天/长列表优先用 desktop_act(action="scroll_read", direction="up"/"down", pages=3, region_bounds=...) 自动翻页去重拼接，不要靠单张截图猜全文；'
+                '画面中看到的表情包、直播卡片、短视频或文件压缩包若未实际点开，必须如实说明仅看到它们存在而未打开核验。'
                 '标准界面优先 capture="none"，自绘画布/纯视觉按需 capture="region"/"window"；管理员窗口用 elevated_uac 提权，外部写盘须传 may_write_disk=true 与 save_destination 且不得声称可回滚。'
             )
         if self.worker_options:

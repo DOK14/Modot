@@ -1,6 +1,7 @@
 import { useUiLanguage } from "./UiLanguage";
 import type { PermissionMode } from "./ComposerPermissions";
-import { useRef, type ReactNode, type RefObject } from "react";
+import { useLayoutEffect, useRef, type ReactNode, type RefObject } from "react";
+import { useApplicationSettings } from "./ApplicationSettings";
 import type { Project } from "./generated";
 import { groupSidebarConversations } from "./conversationSidebarGroups";
 import { UiIcon, type UiIconName } from "./UiIcon";
@@ -99,9 +100,45 @@ export function NewConversationHome({ draft, text, projects, heading, blockedRea
   children?: ReactNode;
 }) {
   const { t } = useUiLanguage();
+  const { reducedMotion, preferences } = useApplicationSettings();
+  const skipMotion = reducedMotion || preferences.interfaceMode === "minimal";
   const composing = useRef(false);
   const plainPasteUntil = useRef(0);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const formRef = useRef<HTMLFormElement>(null);
+  const lastFormTop = useRef<number | null>(null);
+  const wasSending = useRef(!!pendingMessage);
+
+  // 发送首条消息时，输入框从首页居中平滑滑落到底部，避免欢迎态到会话态硬切跳变。
+  useLayoutEffect(() => {
+    const form = formRef.current;
+    if (!form) return;
+    const nextTop = form.getBoundingClientRect().top;
+    const sending = !!pendingMessage;
+    const prevTop = lastFormTop.current;
+    const prevSending = wasSending.current;
+    lastFormTop.current = nextTop;
+    wasSending.current = sending;
+    if (
+      skipMotion ||
+      !sending ||
+      prevSending ||
+      prevTop === null ||
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    ) {
+      return;
+    }
+    const deltaY = prevTop - nextTop;
+    if (Math.abs(deltaY) < 6) return;
+    const anim = form.animate(
+      [
+        { transform: `translate3d(0, ${deltaY}px, 0)` },
+        { transform: "translate3d(0, 0, 0)" },
+      ],
+      { duration: 300, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+    );
+    return () => anim.cancel();
+  }, [pendingMessage, skipMotion]);
   const settings = draft.attempt?.body ?? draft;
   const project = projects.find(item => item.id === settings.projectId);
   const roots = newChatWorktreeRoots(project);
@@ -148,7 +185,7 @@ export function NewConversationHome({ draft, text, projects, heading, blockedRea
           />
         )}
       </div>
-      <form className="new-conversation-setup" aria-label={t("开始新会话")} aria-busy={busy}
+      <form ref={formRef} className="new-conversation-setup" aria-label={t("开始新会话")} aria-busy={busy}
         onCompositionStart={() => { composing.current = true; }}
         onCompositionEnd={() => { composing.current = false; }}
         onSubmit={event => {

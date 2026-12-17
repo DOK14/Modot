@@ -22,12 +22,15 @@ type HistoryWindow = HistoryPage & {
   sourceChanged?: boolean;
   backlog?: boolean;
   cacheBytes?: number;
+  hasOlder?: boolean;
 };
 // Shared by the live tail and the scrolling window. Unchanged event objects cost one encoding.
 const byteLengths = new WeakMap<EventRow, number>();
 const encoder = new TextEncoder();
-export const historyEventLimit = 2000;
-export const historyByteLimit = 4 * 1024 * 1024;
+export const historyEventLimit = 25000;
+export const historyByteLimit = 24 * 1024 * 1024;
+const initialTurnTarget = 4;
+const initialEventBudget = 2500;
 
 export function eventBytes(event: EventRow) {
   const cached = byteLengths.get(event);
@@ -37,7 +40,7 @@ export function eventBytes(event: EventRow) {
   return bytes;
 }
 
-// 缓存只保留有界的最近窗口；窗口裁剪不等于原始历史被删除，完整旧记录仍沿后端游标读取。
+// 缓存保留宽裕的连续窗口，支持整条长会话无限上滑追加而绝不裁断活跃尾部；仅极端超长日志才裁剪最旧前缀。
 function boundEvents(events: EventRow[]) {
   let bytes = 0;
   const kept: EventRow[] = [];
@@ -47,7 +50,8 @@ function boundEvents(events: EventRow[]) {
     kept.push(event);
     bytes += size;
   }
-  return { events: kept.reverse(), cacheBytes: bytes };
+  const trimmed = kept.length < events.length;
+  return { events: kept.reverse(), cacheBytes: bytes, trimmed };
 }
 // 处理当前事件增量、较旧分页和会话切换；按会话及数据代次保存历史游标。
 export function useThreadHistory(
@@ -79,26 +83,40 @@ export function useThreadHistory(
           old.total===page.total && old.gap===page.gap && old.historyNotice===page.historyNotice && !old.sourceChanged && !old.backlog)
         return old;
       let events = old && !changed ? [...old.events, ...page.events] : page.events;
-      let hasMore = page.has_more;
-      // A long streamed role can fill the last page by itself. Keep loading
-      // backwards until the latest user turn is present in the main feed.
+      let hasOlder = old && !changed ? (old.hasOlder ?? ((old.events[0]?.sourceOffset ?? 0) > 0)) : page.has_more;
+      // 首次进入或日志源重建时，至少向前回补最近几轮完整对话，避免只截出半轮思考而反复翻页。
       if (!old || changed) {
-        const run = [...events].reverse().find(e => e.run_id)?.run_id;
-        while (run && !events.some(e => e.act === "user" && e.run_id === run)
-          && hasMore && events.length < historyEventLimit) {
+        const latestRun = [...events].reverse().find(e => e.run_id)?.run_id;
+        let userTurns = events.reduce((count, e) => count + (e.act === "user" ? 1 : 0), 0);
+        while (
+          hasOlder &&
+          events.length < historyEventLimit &&
+          ((latestRun && !events.some(e => e.act === "user" && e.run_id === latestRun)) ||
+            (userTurns < initialTurnTarget && events.length < initialEventBudget))
+        ) {
           const first = events[0]?.sourceOffset;
-          if (typeof first !== "number" || first <= 0) break;
+          if (typeof first !== "number" || first <= 0) {
+            hasOlder = false;
+            break;
+          }
           const older = await api<HistoryPage>(endpoint + "?tail=1&limit=500&before_offset=" +
             first + "&generation=" + queryString(page.generation));
-          if (!older.events.length) break;
+          if (!older.events.length) {
+            hasOlder = false;
+            break;
+          }
           events = [...older.events, ...events];
-          hasMore = older.has_more;
+          userTurns += older.events.reduce((count, e) => count + (e.act === "user" ? 1 : 0), 0);
+          hasOlder = older.has_more;
         }
       }
-      let value: HistoryWindow = {
+      const bounded = boundEvents(events);
+      const value: HistoryWindow = {
         ...page,
-        events,
-        has_more: hasMore,
+        events: bounded.events,
+        cacheBytes: bounded.cacheBytes,
+        has_more: hasOlder || bounded.trimmed,
+        hasOlder: hasOlder || bounded.trimmed,
         sourceChanged: changed,
         backlog: !!old && !changed && page.has_more,
         historyNotice: changed
@@ -106,7 +124,6 @@ export function useThreadHistory(
             (page.historyNotice || "")
           : page.historyNotice,
       };
-      value = { ...value, ...boundEvents(value.events) };
       historyCache.current.delete(threadId);
       historyCache.current.set(threadId, value);
       while (
@@ -116,7 +133,7 @@ export function useThreadHistory(
             (sum, item) => sum + (item.cacheBytes || 0),
             0,
           ) >
-            8 * 1024 * 1024)
+            32 * 1024 * 1024)
       )
         historyCache.current.delete(historyCache.current.keys().next().value!);
       return value;
@@ -174,14 +191,36 @@ export function useThreadHistory(
       visible && !!base && !!threadId && !!historyBefore && !!history.data?.generation,
   });
   const visibleHistory = historyBefore ? past.data : history.data;
-  function retainTailPrefix(rows:EventRow[], source:string) {
+  function retainTailPrefix(rows:EventRow[], source:string, olderHasMore?:boolean) {
     const live=historyCache.current.get(threadId);
-    if(!live || live.generation!==source || !live.events.length)return;
-    const seam=rows.findIndex(row=>row.sourceOffset===live.events[0].sourceOffset);
-    if(seam<=0)return;
-    const next={...live,...boundEvents([...rows.slice(0,seam),...live.events])};
-    historyCache.current.set(threadId,next);
+    if(!live || live.generation!==source || !live.events.length)return false;
+    const firstLiveOffset = live.events[0].sourceOffset;
+    const prefix = typeof firstLiveOffset === "number"
+      ? rows.filter(row => typeof row.sourceOffset === "number" && row.sourceOffset < firstLiveOffset)
+      : [];
+    if (!prefix.length) {
+      if (olderHasMore === false && live.hasOlder) {
+        const updated: HistoryWindow = { ...live, has_more: false, hasOlder: false };
+        historyCache.current.set(threadId, updated);
+        client.setQueryData(["history", base, threadId], updated);
+      }
+      return true;
+    }
+    const merged = [...prefix, ...live.events];
+    const bounded = boundEvents(merged);
+    // 若超长会话已触达内存硬上限并把刚追加的旧前缀裁回去了，改由调用方回退到有界阅读切片。
+    if (bounded.trimmed && bounded.events[0]?.sourceOffset === firstLiveOffset) return false;
+    const hasOlder = (olderHasMore ?? ((bounded.events[0]?.sourceOffset ?? 0) > 0)) || bounded.trimmed;
+    const next: HistoryWindow = {
+      ...live,
+      events: bounded.events,
+      cacheBytes: bounded.cacheBytes,
+      has_more: hasOlder,
+      hasOlder,
+    };
+    historyCache.current.set(threadId, next);
     client.setQueryData(["history",base,threadId],next);
+    return true;
   }
   return {
     history,

@@ -105,13 +105,13 @@ export function useConversationHistoryNavigation(
     }
   }, [request, round, historyBefore, reader.past.error]);
 
-  function toLatest(cancelJump = false) {
+  function toLatest(cancelJump = false, smooth = false) {
     if (cancelJump) setRoundJump(undefined);
     if (historyBefore) {
       latestRequested.current = true;
       reader.setHistoryBefore(0);
     } else {
-      scroll.toLatest();
+      scroll.toLatest(smooth);
     }
   }
 

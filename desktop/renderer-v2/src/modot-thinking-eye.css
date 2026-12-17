@@ -1,18 +1,35 @@
-/* 基于 Modot 品牌徽标的光学思考核心（HAL 9000 / MOSS 风格），仅在允许动效时运转 */
+/* 基于 Modot 品牌徽标的精密光学核心（HAL 9000 / MOSS 风格）：恒速无跳帧旋转 + 果冻弹性呼吸 + 柔和状态过渡 */
 .modot-thinking-eye {
+  --eye-accent: var(--accent);
   position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex: none;
-  width: 18px;
-  height: 18px;
+  width: 20px;
+  height: 20px;
   line-height: 0;
   vertical-align: middle;
 }
 .modot-thinking-eye--sm {
   width: 17px;
   height: 17px;
+}
+.modot-thinking-eye--lg {
+  width: 26px;
+  height: 26px;
+}
+.modot-thinking-eye[data-eye-mode="recovery"] {
+  --eye-accent: var(--warning);
+}
+.modot-eye-jelly {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  transform-origin: center center;
+  will-change: transform;
 }
 .modot-thinking-eye-svg {
   display: block;
@@ -21,49 +38,109 @@
   overflow: visible;
 }
 .modot-eye-shell {
-  fill: var(--accent);
+  fill: var(--eye-accent);
+  transition: fill var(--dur-slow) var(--ease-standard);
 }
 .modot-eye-scan {
-  stroke: var(--accent);
-  opacity: 0.72;
+  stroke: var(--eye-accent);
+  opacity: 0.68;
   transform-origin: 32px 32px;
+  transition: opacity var(--dur-slow) var(--ease-standard), stroke var(--dur-slow) var(--ease-standard);
+}
+.modot-eye-reticle {
+  stroke: var(--eye-accent);
+  opacity: 0.3;
+  transform-origin: 32px 32px;
+  transition: opacity var(--dur-slow) var(--ease-standard), stroke var(--dur-slow) var(--ease-standard);
 }
 .modot-eye-halo {
-  fill: var(--accent);
-  opacity: 0.24;
+  fill: var(--eye-accent);
+  opacity: 0.22;
   transform-origin: 32px 32px;
+  transition: fill var(--dur-slow) var(--ease-standard);
 }
-.modot-eye-glint {
-  fill: var(--accent);
-  opacity: 0.65;
+.modot-eye-gaze {
+  transform-origin: 32px 32px;
 }
 .modot-eye-shutter {
   transform-origin: 32px 32px;
 }
+.modot-eye-glass {
+  pointer-events: none;
+}
+.modot-eye-pulse-ring {
+  stroke: var(--eye-accent);
+  opacity: 0;
+  transform-origin: 32px 32px;
+  pointer-events: none;
+}
 
 @media (prefers-reduced-motion: no-preference) {
   .modot-thinking-eye-svg {
-    animation: modot-eye-chassis-glow 2.8s ease-in-out infinite;
+    animation: modot-eye-chassis-glow 3.6s ease-in-out infinite;
   }
+  .modot-thinking-eye--lg .modot-thinking-eye-svg {
+    animation: modot-eye-chassis-glow-lg 3.4s ease-in-out infinite;
+  }
+  /* 保持跨模式恒定转速，仅柔和渐变亮度与光晕，彻底消除切换模式时 CSS 改周期导致的旋转角度跳帧 */
   .modot-eye-scan {
-    animation: modot-eye-scan-spin 3.2s linear infinite;
+    animation: modot-eye-scan-spin 3.8s linear infinite;
+  }
+  .modot-eye-reticle {
+    animation: modot-eye-reticle-counter 6.8s linear infinite;
   }
   .modot-eye-gaze {
-    animation: modot-eye-gaze-sweep 4.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    animation: modot-eye-gaze-sweep 6.8s cubic-bezier(0.37, 0, 0.63, 1) infinite;
   }
   .modot-eye-shutter {
-    animation: modot-eye-shutter-blink 4.8s ease-in-out infinite;
+    animation: modot-eye-shutter-jelly 5.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
   }
   .modot-eye-halo {
-    animation: modot-eye-halo-pulse 2.2s ease-in-out infinite;
+    animation: modot-eye-halo-pulse 3s ease-in-out infinite;
   }
+
+  /* 各工作态通过柔和的光学透明度与内环亮起平滑过渡，零动画重置卡顿 */
+  .modot-thinking-eye[data-eye-mode="scanning"] .modot-eye-scan {
+    opacity: 0.92;
+  }
+  .modot-thinking-eye[data-eye-mode="scanning"] .modot-eye-reticle {
+    opacity: 0.52;
+  }
+  .modot-thinking-eye[data-eye-mode="editing"] .modot-eye-scan {
+    opacity: 0.88;
+  }
+  .modot-thinking-eye[data-eye-mode="editing"] .modot-eye-reticle {
+    opacity: 0.46;
+  }
+  .modot-thinking-eye[data-eye-mode="running"] .modot-eye-scan {
+    opacity: 0.96;
+  }
+  .modot-thinking-eye[data-eye-mode="running"] .modot-eye-reticle {
+    opacity: 0.6;
+  }
+  .modot-thinking-eye[data-eye-mode="recovery"] .modot-eye-scan {
+    opacity: 0.84;
+  }
+  .modot-thinking-eye[data-eye-mode="recovery"] .modot-eye-reticle {
+    opacity: 0.42;
+  }
+
   @keyframes modot-eye-chassis-glow {
     0%,
     100% {
       filter: drop-shadow(0 0 0 transparent);
     }
     50% {
-      filter: drop-shadow(0 0 4px color-mix(in srgb, var(--accent) 55%, transparent));
+      filter: drop-shadow(0 0 4px color-mix(in srgb, var(--eye-accent) 44%, transparent));
+    }
+  }
+  @keyframes modot-eye-chassis-glow-lg {
+    0%,
+    100% {
+      filter: drop-shadow(0 0 1.5px color-mix(in srgb, var(--eye-accent) 24%, transparent));
+    }
+    50% {
+      filter: drop-shadow(0 0 7px color-mix(in srgb, var(--eye-accent) 50%, transparent));
     }
   }
   @keyframes modot-eye-scan-spin {
@@ -74,50 +151,85 @@
       transform: rotate(360deg);
     }
   }
+  @keyframes modot-eye-reticle-counter {
+    from {
+      transform: rotate(360deg);
+    }
+    to {
+      transform: rotate(0deg);
+    }
+  }
+  /* 丝滑流体微扫视：起止平滑无顿挫，在玻璃罩后方自然漂移与停驻 */
   @keyframes modot-eye-gaze-sweep {
     0%,
     14%,
     100% {
-      transform: translate(0, 0);
+      transform: translate3d(0, 0, 0);
     }
-    28%,
+    24%,
     38% {
-      transform: translate(3.2px, -1.6px);
+      transform: translate3d(2.4px, -1.1px, 0);
     }
-    54%,
+    50%,
     64% {
-      transform: translate(-3.2px, -0.8px);
+      transform: translate3d(-2.3px, -0.5px, 0);
     }
-    78%,
-    86% {
-      transform: translate(1.4px, 2.2px);
+    76%,
+    88% {
+      transform: translate3d(0.9px, 1.6px, 0);
     }
   }
-  @keyframes modot-eye-shutter-blink {
+  /* 柔和果冻弹性呼吸与克制瞬眨：带回弹过冲，触感轻盈灵动 */
+  @keyframes modot-eye-shutter-jelly {
     0%,
     68%,
-    82%,
     100% {
-      transform: scale(0.96);
+      transform: scale(0.98, 0.98);
     }
     34% {
-      transform: scale(1.06);
+      transform: scale(1.045, 1.03);
     }
-    74% {
-      transform: scale(1.05, 0.16);
+    72% {
+      transform: scale(1.06, 0.95);
+    }
+    76% {
+      transform: scale(1.08, 0.24);
+    }
+    81% {
+      transform: scale(0.94, 1.08);
+    }
+    86% {
+      transform: scale(1.02, 0.98);
+    }
+    91% {
+      transform: scale(0.99, 1.01);
     }
   }
   @keyframes modot-eye-halo-pulse {
     0%,
     100% {
-      opacity: 0.18;
-      transform: scale(0.92);
+      opacity: 0.16;
+      transform: scale(0.93);
     }
     50% {
-      opacity: 0.5;
+      opacity: 0.44;
       transform: scale(1.1);
     }
   }
+}
+
+html[data-interface-mode="minimal"] .modot-thinking-eye-svg {
+  filter: none;
+}
+html[data-interface-mode="minimal"] :is(
+  .modot-thinking-eye-svg,
+  .modot-eye-scan,
+  .modot-eye-reticle,
+  .modot-eye-gaze,
+  .modot-eye-shutter,
+  .modot-eye-halo
+) {
+  animation: none;
 }
 
 @media (forced-colors: active) {
@@ -128,7 +240,8 @@
   .modot-eye-shell {
     fill: Highlight;
   }
-  .modot-eye-scan {
+  .modot-eye-scan,
+  .modot-eye-reticle {
     stroke: Highlight;
   }
 }

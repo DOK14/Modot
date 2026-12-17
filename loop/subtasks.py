@@ -355,16 +355,21 @@ def task_scoped(row):
     return (row.get('worker') or {}).get('lifetime') in ('manual', 'wake')
 
 
-def ensure_send(ident, *, continuation=False):
+def ensure_send(ident, *, continuation=False, sv=None):
     thread = projects.conversation(ident)
     if thread.get("subtaskOf"):
         if _launching.get() != thread["subtaskOf"]["taskId"]:
             raise W.Problem("managed_child", "子任务由父任务推进；此会话仅供审查", 403)
         validate_child(ident)
-    elif any(r["state"] in ACTIVE and not (continuation and task_scoped(r)) for r in listing(ident)):
+        return []
+    settled = []
+    if continuation and sv is not None:
+        settled = settle_interrupted_children(ident, sv)
+    if any(r["state"] in ACTIVE and not (continuation and task_scoped(r)) for r in listing(ident)):
         raise W.Problem(
             "children_pending", "上轮子任务仍活动或待核对，请先停止或核对", 409
         )
+    return settled
 
 
 class AdmissionConflict(W.Problem):
@@ -773,6 +778,39 @@ def reconcile(row, sv):
         row.update(state="unknown", reason=reason)
         save(row)
     return row
+
+
+def settle_interrupted_children(parent, sv, *, parent_run_id=None, reason=None):
+    """收束因父进程退出而残留的已死 unknown 普通子任务，避免永久卡死自动续跑与手动发送。
+
+    已正常结束的子任务通过 reconcile 保留原终态和成果；子进程仍存活的继续保留 active/unknown 保护并发。
+    """
+    if sv is None or not (W.home() / "subtasks" / parent).is_dir():
+        return []
+    settled = []
+    with W._lock, FileLock(directory(parent) / "queue.lock"):
+        for row in listing(parent):
+            if row.get("worker") or row["state"] not in ACTIVE:
+                continue
+            if parent_run_id is not None and row["parentRunId"] != parent_run_id:
+                continue
+            row = reconcile(row, sv)
+            if row["state"] != "unknown":
+                continue
+            child_dir = sv._resolve_sid(row["childId"])
+            if child_dir and W.RT.status(child_dir)["active"]:
+                continue
+            note = reason or "应用退出导致子任务中断，已核实进程退出；不自动重放，由父任务按需继续或重新派发"
+            row = _finish_locked(row, "cancelled", note)
+            settled.append(
+                dict(
+                    id=row["id"],
+                    nickname=row.get("nickname") or row["id"][:6],
+                    kind=row.get("kind", "read"),
+                    goal=row.get("goal", "")[:240],
+                )
+            )
+    return settled
 
 
 def recover(sv):

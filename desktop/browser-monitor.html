@@ -16,9 +16,13 @@
   button svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round }
   #fold[aria-expanded="false"] svg { transform: rotate(180deg) }
   main { height: calc(100vh - 70px); background: #0d0c0b; display: grid; place-items: center; overflow: hidden; position: relative }
-  #picture { width: 100%; height: 100%; position: absolute; object-fit: contain }
+  #stage { position: relative; max-width: 100%; max-height: 100%; display: flex; align-items: center; justify-content: center; line-height: 0 }
+  #picture { display: block; max-width: 100%; max-height: calc(100vh - 70px); width: auto; height: auto; object-fit: contain }
   #picture:not([src]) { display: none }
-  #waiting { color: #bbb4ab }
+  #overlay { position: absolute; inset: 0; pointer-events: none }
+  #focus-box { position: absolute; display: none; border: 2px solid #ff7a1a; border-radius: 4px; background: rgba(255, 122, 26, 0.14); transition: left 140ms ease, top 140ms ease, width 140ms ease, height 140ms ease }
+  #focus-dot { position: absolute; display: none; width: 12px; height: 12px; margin-left: -6px; margin-top: -6px; border-radius: 999px; border: 2px solid #ffffff; background: #ff7a1a; box-shadow: 0 0 0 3px rgba(255, 122, 26, 0.32); transition: left 140ms ease, top 140ms ease }
+  #waiting { position: absolute; color: #bbb4ab }
   footer { height: 28px; padding: 0 12px; font-size: 12px; display: flex; gap: 7px; align-items: center; color: #c5bfb9 }
   #site { white-space: nowrap; text-overflow: ellipsis; overflow: hidden }
   footer::before { content: ""; width: 6px; height: 6px; background: #ff9448; border-radius: 50%; flex: none }
@@ -29,6 +33,15 @@
   <button id="fold"><svg viewBox="0 0 16 16"><path d="M3 10l5-5 5 5"/></svg></button>
   <button id="close"><svg viewBox="0 0 16 16"><path d="M3 3l10 10M13 3L3 13"/></svg></button>
 </header>
-<main><span id="waiting"></span><img id="picture" alt=""></main>
+<main>
+  <span id="waiting"></span>
+  <div id="stage">
+    <img id="picture" alt="">
+    <div id="overlay" aria-hidden="true">
+      <span id="focus-box"></span>
+      <span id="focus-dot"></span>
+    </div>
+  </div>
+</main>
 <footer><span id="site"></span><span id="caption"></span></footer>
 </html>

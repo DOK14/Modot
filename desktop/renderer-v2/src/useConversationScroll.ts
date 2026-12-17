@@ -48,11 +48,70 @@ export function useConversationScroll(
   const viewportActions = useRef<{ restore: () => void; rememberPosition: (top: number) => void } | null>(null);
   const pendingRestore = useRef<number | null>(null);
   const ownerChanged=useRef(false);
+  const smoothGlide = useRef<{ raf: number; lastAt: number } | null>(null);
+  const smoothUntil = useRef(0);
   const suspended = useRef(paused);
   suspended.current = paused;
   const liveView = useRef(live);
   liveView.current = live;
   const [hasNew, setHasNew] = useState(false);
+
+  function cancelGlide() {
+    if (smoothGlide.current) {
+      window.cancelAnimationFrame(smoothGlide.current.raf);
+      smoothGlide.current = null;
+    }
+  }
+
+  function allowSmoothScroll() {
+    if (typeof window === "undefined" || typeof document === "undefined") return false;
+    if (document.hidden) return false;
+    if (document.documentElement.dataset.interfaceMode === "minimal") return false;
+    return !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  }
+
+  function glideToBottom(el: HTMLElement) {
+    const target = Math.max(0, el.scrollHeight - el.clientHeight);
+    const diff = target - el.scrollTop;
+    if (!allowSmoothScroll() || diff <= 1.5 || diff > Math.max(420, el.clientHeight * 1.4)) {
+      cancelGlide();
+      el.scrollTop = el.scrollHeight;
+      followedTop.current = el.scrollTop;
+      return;
+    }
+    if (smoothGlide.current) return;
+    const step = (now: number) => {
+      const active = smoothGlide.current;
+      if (!active) return;
+      if (!following.current || suspended.current || !liveView.current || el.offsetParent === null) {
+        cancelGlide();
+        return;
+      }
+      const currentTarget = Math.max(0, el.scrollHeight - el.clientHeight);
+      const remaining = currentTarget - el.scrollTop;
+      if (remaining <= 1) {
+        el.scrollTop = currentTarget;
+        followedTop.current = el.scrollTop;
+        cancelGlide();
+        return;
+      }
+      const dt = Math.max(8, Math.min(320, now - active.lastAt));
+      active.lastAt = now;
+      const alpha = 1 - Math.exp(-dt / 75);
+      const nextTop = Math.min(currentTarget, el.scrollTop + Math.max(1.5, remaining * alpha));
+      el.scrollTop = nextTop;
+      followedTop.current = el.scrollTop;
+      if (currentTarget - el.scrollTop <= 1) {
+        el.scrollTop = currentTarget;
+        followedTop.current = el.scrollTop;
+        cancelGlide();
+        return;
+      }
+      active.raf = window.requestAnimationFrame(step);
+    };
+    const now = performance.now();
+    smoothGlide.current = { raf: window.requestAnimationFrame(step), lastAt: now };
+  }
   // 挂载位置改变时即使视口尺寸相同，浏览器也可能丢弃滚动位置。
   const viewportMoved = useCallback(() => {
     viewport.current = null;
@@ -77,14 +136,33 @@ export function useConversationScroll(
   function followOutput(el:HTMLElement) {
     if (!liveView.current) return;
     // 重新挂载和改变栏宽都可能重置 scrollTop，不能用上个布局的位置判断用户滚动。
-    updateViewport(el);
-    const prior=followedTop.current;
+    const viewportChanged = updateViewport(el);
+    const prior = followedTop.current;
+    const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+    const exitingStage =
+      !!el.querySelector('[data-modot-run-stage-exiting="true"]') ||
+      performance.now() - Number(el.dataset.modotStageCollapsedAt || 0) < 220;
     // A resize or streaming mutation can run before the next scroll event.
-    if (prior !== null && el.scrollTop < prior - 2 && el.scrollHeight - el.clientHeight >= prior - 2) {
+    // Ignore minor height clamps caused by an active SmoothRunStage dissolve directly above live prose.
+    if (!exitingStage && prior !== null && el.scrollTop < prior - 2 && maxScroll >= prior - 2) {
+      cancelGlide();
       following.current = false;
       viewportActions.current?.rememberPosition(el.scrollTop);
       return;
     }
+    const target = maxScroll;
+    const diff = target - el.scrollTop;
+    const preferSmooth =
+      !viewportChanged &&
+      !ownerChanged.current &&
+      allowSmoothScroll() &&
+      diff > 1.5 &&
+      (performance.now() < smoothUntil.current || diff <= 360);
+    if (preferSmooth) {
+      glideToBottom(el);
+      return;
+    }
+    cancelGlide();
     el.scrollTop=el.scrollHeight;
     followedTop.current=el.scrollTop;
   }
@@ -95,6 +173,8 @@ export function useConversationScroll(
     following.current=position?.following??true;
     navigating.current=false;
     followedTop.current=null;
+    cancelGlide();
+    smoothUntil.current = 0;
     pendingRestore.current=position&&!position.following?position.top:null;
     ownerChanged.current=true;setHasNew(false);
     let anchor:{node:HTMLElement; offset:number}|undefined;
@@ -133,9 +213,24 @@ export function useConversationScroll(
       // this loading state as the user's new reading position.
       if(pendingRestore.current!==null)return;
       const top = el.scrollTop;
+      const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+      if (following.current && followedTop.current !== null && maxScroll < followedTop.current) {
+        // 顶部折叠或光学眼溶出导致内容回缩时，浏览器自动钳制 scrollTop；同步基线，不误判为用户上翻。
+        followedTop.current = maxScroll;
+      }
+      const exitingStage =
+        !!el.querySelector('[data-modot-run-stage-exiting="true"]') ||
+        performance.now() - Number(el.dataset.modotStageCollapsedAt || 0) < 220;
+      if (smoothGlide.current && followedTop.current !== null && top < followedTop.current - 2 && !exitingStage) {
+        cancelGlide();
+      }
       // A programmatic scroll event can arrive after streamed text has grown again.
-      const stillAtFollowedTop = following.current && top === followedTop.current;
-      following.current = liveView.current && !navigating.current && (stillAtFollowedTop || el.scrollHeight - top - el.clientHeight < 32);
+      const glidingProgrammatically =
+        !!smoothGlide.current && followedTop.current !== null && (Math.abs(top - followedTop.current) <= 4 || exitingStage);
+      const stillAtFollowedTop =
+        following.current &&
+        ((followedTop.current !== null && Math.abs(top - followedTop.current) <= 2) || glidingProgrammatically);
+      following.current = liveView.current && !navigating.current && (stillAtFollowedTop || maxScroll - top < 32);
       rememberPosition(top);
       if (following.current) setHasNew(false);
     }
@@ -171,21 +266,29 @@ export function useConversationScroll(
     mutation.observe(el, { childList: true });
     watchChildren();
     if(!following.current)rememberAnchor();
-    const releaseRestore=()=>{pendingRestore.current=null;navigating.current=false;};
+    const releaseRestore=()=>{cancelGlide();pendingRestore.current=null;navigating.current=false;};
     const onWheel=(event:WheelEvent)=>{
       if(scrollingThought(event))return;
       releaseRestore();
       if(event.deltaY<0){following.current=false;followedTop.current=null;}
     };
+    const onKeyDown = (event: KeyboardEvent) => {
+      releaseRestore();
+      if (["ArrowUp", "PageUp", "Home"].includes(event.key)) {
+        following.current = false;
+        followedTop.current = null;
+      }
+    };
     el.addEventListener("scroll", onScroll, { passive: true });
-    el.addEventListener('wheel',onWheel,{passive:true});el.addEventListener('touchstart',releaseRestore,{passive:true});el.addEventListener('keydown',releaseRestore);
+    el.addEventListener('wheel',onWheel,{passive:true});el.addEventListener('touchstart',releaseRestore,{passive:true});el.addEventListener('keydown',onKeyDown);
     el.addEventListener('pointerdown',releaseRestore,{passive:true});
     return () => {
+      cancelGlide();
       viewportActions.current = null;
       el.removeEventListener("scroll", onScroll);
       el.removeEventListener('wheel', onWheel);
       el.removeEventListener('touchstart', releaseRestore);
-      el.removeEventListener('keydown', releaseRestore);
+      el.removeEventListener('keydown', onKeyDown);
       el.removeEventListener('pointerdown', releaseRestore);
       layout.disconnect();
       resize.disconnect();
@@ -203,15 +306,25 @@ export function useConversationScroll(
     if (!following.current || selecting) setHasNew(true);
   }, [owner, revision, element]);
   return { hasNew, viewportMoved, jumpTo:(top:number,smooth:boolean)=>{
+    cancelGlide();
     pendingRestore.current=null;navigating.current=true;following.current=false;
     element.current?.scrollTo({top,behavior:smooth?"smooth":"instant"});
-  // 用户显式返回最新时恢复跟随，刷新当前视口的锚点。
-  }, toLatest: () => {
+  // 用户显式返回最新或发送新消息时恢复跟随；正常模式下可平滑滚底，极简/减弱动效则即刻定位。
+  }, toLatest: (smooth = false) => {
     const el = element.current;
     pendingRestore.current=null;
     navigating.current=false;
-    if (el) {el.scrollTop = el.scrollHeight;followedTop.current=el.scrollTop;}
     following.current = true;
     setHasNew(false);
+    if (!el) return;
+    if (smooth && allowSmoothScroll()) {
+      smoothUntil.current = performance.now() + 480;
+      glideToBottom(el);
+    } else {
+      cancelGlide();
+      smoothUntil.current = 0;
+      el.scrollTop = el.scrollHeight;
+      followedTop.current=el.scrollTop;
+    }
   }};
 }

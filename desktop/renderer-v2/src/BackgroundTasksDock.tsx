@@ -5,6 +5,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, queryString } from "./client";
 import { parentEvent } from "./conversationProjection";
 import type { EventRow, SubtaskOverviewItem } from "./generated";
+import { summarizeSubtaskTitle } from "./timelineSummaries";
 import { toolTitle } from "./toolActivityGroups";
 import { Badge, Button, UiIcon, useToast, type SemanticTone, type UiIconName } from "./ui";
 import { useUiLanguage } from "./UiLanguage";
@@ -30,6 +31,8 @@ type DesktopFocusState = {
   title?: string;
   stage?: string;
   label?: string;
+  inputOwner?: string;
+  noticeProgress?: number;
   overlayVisibility?: string;
   windowState?: string;
   targetBounds?: number[] | { x?: number; y?: number; w?: number; h?: number } | null;
@@ -64,6 +67,7 @@ type BackgroundItem = {
   kind: "subagent" | "command" | "network" | "desktop" | "wait";
   icon: UiIconName;
   title: string;
+  fullTitle?: string;
   detail?: string;
   statusLabel: UiMessage;
   tone: SemanticTone;
@@ -132,6 +136,14 @@ function desktopFocusStageMeta(stage: string | undefined): { label: UiMessage; t
       return { label: "正在查看", tone: "neutral" };
     case "preparing":
       return { label: "准备操作", tone: "accent" };
+    case "notice":
+      return { label: "即将接管键鼠", tone: "warning" };
+    case "borrowing":
+      return { label: "Modot 正在使用键鼠", tone: "warning" };
+    case "yielding":
+      return { label: "键鼠已还给你", tone: "success" };
+    case "released":
+      return { label: "已归还键鼠", tone: "success" };
     case "acted":
     case "executed":
       return { label: "已执行", tone: "accent" };
@@ -142,16 +154,32 @@ function desktopFocusStageMeta(stage: string | undefined): { label: UiMessage; t
   }
 }
 
-function desktopFocusVisibilityMeta(vis: string | undefined): { label: UiMessage; tone: SemanticTone } | undefined {
+function desktopInputOwnershipPill(focus: DesktopFocusState | null): { label: UiMessage; tone: SemanticTone } | undefined {
+  if (!focus) return undefined;
+  switch (focus.stage) {
+    case "notice":
+      return { label: "即将接管键鼠", tone: "warning" };
+    case "borrowing":
+      return { label: "Modot 正在使用键鼠", tone: "warning" };
+    case "yielding":
+      return { label: "键鼠已还给你", tone: "success" };
+    case "released":
+      return { label: "已归还键鼠", tone: "success" };
+    default:
+      return undefined;
+  }
+}
+
+function desktopFocusVisibilityMeta(vis: string | undefined, liveFrame = false): { label: UiMessage; tone: SemanticTone } | undefined {
   switch (vis) {
     case "minimized":
       return { label: "窗口已最小化", tone: "warning" };
     case "occluded":
-      return { label: "窗口在后台 · 上次画面", tone: "warning" };
+      return { label: liveFrame ? "窗口在后台 · 实时画面" : "窗口在后台 · 上次画面", tone: liveFrame ? "accent" : "warning" };
     case "background_tab":
       return { label: "后台标签页 · 上次画面", tone: "warning" };
     case "visible":
-      return { label: "模拟焦点已标注", tone: "success" };
+      return { label: liveFrame ? "实时画面" : "模拟焦点已标注", tone: "success" };
     default:
       return undefined;
   }
@@ -249,12 +277,14 @@ function collectBackgroundTasks(
         : task.state === "stopping" || task.state === "queued"
           ? "warning"
           : "neutral";
+    const shortGoal = summarizeSubtaskTitle(task.title, 20);
     items.push({
       id: "subtask:" + task.id,
       kind: "subagent",
       icon: "agents",
-      title: `${task.nickname} · ${task.title}`,
-      detail: task.summary || undefined,
+      title: shortGoal ? `${task.nickname} · ${shortGoal}` : task.nickname,
+      fullTitle: `${task.nickname} · ${task.title}`,
+      detail: task.summary ? summarizeSubtaskTitle(task.summary, 36) : undefined,
       statusLabel: subtaskStateLabels[task.state] ?? "待核对",
       tone,
       subtask: task,
@@ -434,7 +464,8 @@ export function BackgroundTasksDock({
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const syncedWaitIds = useRef(new Set<string>());
-  const [expanded, setExpanded] = useState(true);
+  const [userExpanded, setUserExpanded] = useState<boolean | null>(null);
+  const [monitorVisible, setMonitorVisible] = useState(false);
   const [stoppingOps, setStoppingOps] = useState<Record<string, boolean>>({});
   const [resumingOps, setResumingOps] = useState<Record<string, boolean>>({});
   const [nowSec, setNowSec] = useState(() => Date.now() / 1000);
@@ -447,7 +478,10 @@ export function BackgroundTasksDock({
     queryKey: ["desktop-waits", conversationId],
     queryFn: () => api(`/api/v2/desktop/waits?conversationId=${queryString(conversationId)}`),
     enabled: !!conversationId && (active || hasDesktopActivity),
-    refetchInterval: active ? 1200 : false,
+    refetchInterval: query => {
+      if (!active) return false;
+      return hasDesktopActivity || query.state.data?.focus?.active ? 450 : 1200;
+    },
   });
 
   const tasks = useMemo(
@@ -480,32 +514,108 @@ export function BackgroundTasksDock({
     rawFocus && rawFocus.active && rawFocus.stage !== "cleared" && (active || hasRunningDesktopWait)
       ? rawFocus
       : null;
+  const isExternalWindowFocus = Boolean(liveFocus?.targetId?.startsWith("win:"));
 
-  // 仅当目标被遮挡、在后台标签页或最小化且后端存有上次画面时，拉取局部预览图把标记画在预览内部
+  // 将外部 Windows 桌面操控态同步到独立置顶悬浮监看小窗（「小窗视奸」），不再把残缺快照硬顶在输入框上方
+  useEffect(() => {
+    const bridge = typeof window !== "undefined" ? window.workbench?.desktopMonitor : undefined;
+    if (!bridge) return;
+    let cancelled = false;
+    void bridge({
+      operation: "sync",
+      conversationId,
+      runId: runId || "",
+      focus: isExternalWindowFocus ? liveFocus : null,
+      active: Boolean(isExternalWindowFocus && (active || hasRunningDesktopWait)),
+    })
+      .then(st => {
+        if (!cancelled) setMonitorVisible(Boolean(st?.visible));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    active,
+    conversationId,
+    hasRunningDesktopWait,
+    isExternalWindowFocus,
+    liveFocus?.active,
+    liveFocus?.label,
+    liveFocus?.overlayVisibility,
+    liveFocus?.previewVersion,
+    liveFocus?.stage,
+    liveFocus?.targetId,
+    liveFocus?.title,
+    liveFocus?.updatedAt,
+    liveFocus?.windowState,
+    runId,
+  ]);
+
+  useEffect(() => () => {
+    if (typeof window !== "undefined") {
+      void window.workbench?.desktopMonitor?.({ operation: "stop" }).catch(() => {});
+    }
+  }, []);
+
+  // 普通 desktop_observe / 模拟焦点保持单行安静胶囊，绝不突然自动弹开顶起界面；
+  // 仅在真正需要人工接手或等待权限批准时才自动展开。
+  const needsImmediatePanel =
+    tasks.some(item => !!item.desktopWait?.isHumanStep || item.statusLabel === "等待批准");
+  const expanded = userExpanded ?? needsImmediatePanel;
+
+  // 当用户展开抽屉、且独立悬浮小窗未打开时：外部桌面窗口直接拉实时画面流，内置标签页保留上次画面兜底
   const wantsFocusPreview =
     !!liveFocus &&
-    !!liveFocus.hasPreview &&
-    liveFocus.overlayVisibility !== "visible";
+    !monitorVisible &&
+    (isExternalWindowFocus
+      ? liveFocus.overlayVisibility !== "minimized"
+      : !!liveFocus.hasPreview && liveFocus.overlayVisibility !== "visible");
 
-  const focusPreviewQuery = useQuery<{ ok: boolean; dataUrl?: string; version?: string }>({
-    queryKey: ["desktop-focus-preview", conversationId, liveFocus?.previewVersion || ""],
+  const focusPreviewQuery = useQuery<{ ok: boolean; live?: boolean; dataUrl?: string; version?: string; windowBounds?: DesktopFocusState["targetBounds"] }>({
+    queryKey: isExternalWindowFocus
+      ? ["desktop-focus-live-preview", conversationId, liveFocus?.targetId || ""]
+      : ["desktop-focus-preview", conversationId, liveFocus?.previewVersion || ""],
     queryFn: () =>
-      api(
-        `/api/v2/desktop/preview?conversationId=${queryString(conversationId)}&v=${queryString(liveFocus?.previewVersion || "")}`,
-      ),
-    enabled: !!conversationId && wantsFocusPreview,
-    staleTime: 10000,
+      isExternalWindowFocus
+        ? api(`/api/v2/desktop/monitor-frame?conversationId=${queryString(conversationId)}&live=1`)
+        : api(
+            `/api/v2/desktop/preview?conversationId=${queryString(conversationId)}&v=${queryString(liveFocus?.previewVersion || "")}`,
+          ),
+    enabled: !!conversationId && expanded && wantsFocusPreview,
+    refetchInterval: isExternalWindowFocus && expanded && wantsFocusPreview ? 400 : false,
+    placeholderData: previous => previous,
+    staleTime: isExternalWindowFocus ? 0 : 10000,
     retry: false,
   });
 
   useEffect(() => {
-    if (!tasks.length && !liveFocus) return;
+    if (!tasks.length && !liveFocus) {
+      setUserExpanded(null);
+      return;
+    }
     setNowSec(Date.now() / 1000);
     const id = window.setInterval(() => setNowSec(Date.now() / 1000), 1000);
     return () => window.clearInterval(id);
   }, [tasks.length, liveFocus]);
 
   if (!tasks.length && !liveFocus) return null;
+
+  async function toggleDesktopMonitor() {
+    if (!liveFocus || !isExternalWindowFocus || typeof window === "undefined") return;
+    const bridge = window.workbench?.desktopMonitor;
+    if (!bridge) return;
+    try {
+      const st = await bridge({
+        operation: "toggle",
+        conversationId,
+        runId: runId || "",
+        focus: liveFocus,
+        active: true,
+      });
+      setMonitorVisible(Boolean(st?.visible));
+    } catch {}
+  }
 
   async function resumeDesktopWait(opId: string) {
     if (resumingOps[opId]) return;
@@ -569,11 +679,75 @@ export function BackgroundTasksDock({
     }
   }
 
+  async function cancelSubtask(task: SubtaskOverviewItem) {
+    const opKey = "subtask:" + task.id;
+    if (stoppingOps[opKey]) return;
+    setStoppingOps(old => ({ ...old, [opKey]: true }));
+    try {
+      await api(
+        `/api/v2/conversations/threads/${queryString(conversationId)}/subtasks/${queryString(task.id)}/cancel`,
+        {},
+      );
+      toast({
+        id: `cancel-subtask:${task.id}`,
+        title: t(task.state === "unknown" ? "已结束待核对子任务" : "已请求停止子任务"),
+        tone: "info",
+        durationMs: 2400,
+      });
+      void Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["agents", conversationId] }),
+        queryClient.invalidateQueries({ queryKey: ["subtasks", conversationId] }),
+        queryClient.invalidateQueries({ queryKey: ["conversations"] }),
+      ]);
+    } catch (failure) {
+      toast({
+        id: `cancel-subtask-err:${task.id}`,
+        title: t("停止子任务失败"),
+        description: failure instanceof Error ? failure.message : String(failure),
+        tone: "danger",
+        durationMs: 3600,
+      });
+    } finally {
+      setStoppingOps(old => ({ ...old, [opKey]: false }));
+    }
+  }
+
   const primary = tasks[0];
+  const unknownCount = tasks.filter(item => item.subtask?.state === "unknown").length;
+  const runningCount = tasks.length - unknownCount;
+  const headerBadgeTone: SemanticTone = runningCount > 0 ? "accent" : unknownCount > 0 ? "warning" : "accent";
+  const headerBadgeLabel =
+    runningCount > 0 && unknownCount > 0
+      ? t("{running} 项运行中 · {unknown} 项待核对", { running: runningCount, unknown: unknownCount })
+      : runningCount > 0
+        ? t("{n} 项运行中", { n: runningCount })
+        : unknownCount > 0
+          ? t("{n} 项待核对", { n: unknownCount })
+          : t("模拟焦点");
   const focusStage = liveFocus ? desktopFocusStageMeta(liveFocus.stage) : undefined;
-  const focusVis = liveFocus ? desktopFocusVisibilityMeta(liveFocus.overlayVisibility) : undefined;
-  const focusOverlay = liveFocus ? computePreviewOverlay(liveFocus) : {};
-  const previewTitle = primary?.title || liveFocus?.title || liveFocus?.targetId || t("模拟焦点");
+  const ownershipPill = desktopInputOwnershipPill(liveFocus);
+  const focusLiveFrame = Boolean(isExternalWindowFocus && focusPreviewQuery.data?.ok && focusPreviewQuery.data.live);
+  const focusVis = liveFocus ? desktopFocusVisibilityMeta(liveFocus.overlayVisibility, focusLiveFrame) : undefined;
+  const focusOverlay = liveFocus
+    ? computePreviewOverlay(
+        focusPreviewQuery.data?.windowBounds
+          ? { ...liveFocus, targetBounds: focusPreviewQuery.data.windowBounds }
+          : liveFocus,
+      )
+    : {};
+  const allSubagents = tasks.length > 1 && tasks.every(item => item.kind === "subagent" && item.subtask);
+  const previewTitle = ownershipPill && liveFocus?.label
+    ? liveFocus.label
+    : tasks.length
+      ? allSubagents
+        ? tasks.map(item => item.subtask!.nickname).join("、")
+        : tasks.map(item => item.title).join(" · ")
+      : liveFocus?.title || liveFocus?.targetId || t("模拟焦点");
+  const previewTooltip = ownershipPill && liveFocus?.label
+    ? liveFocus.label
+    : tasks.length
+      ? tasks.map(item => item.fullTitle || item.title).join(" · ")
+      : liveFocus?.title || liveFocus?.targetId || t("模拟焦点");
 
   return (
     <section
@@ -581,27 +755,40 @@ export function BackgroundTasksDock({
       aria-label={t("后台任务")}
       data-expanded={expanded || undefined}
     >
-      <button
-        type="button"
-        className="bg-tasks-dock-header"
-        aria-expanded={expanded}
-        onClick={() => setExpanded(v => !v)}
-      >
-        <span className="bg-tasks-dock-pulse" aria-hidden="true" />
-        <strong className="bg-tasks-dock-title">{t("后台任务")}</strong>
-        <Badge tone="accent">
-          {tasks.length > 0 ? t("{n} 项运行中", { n: tasks.length }) : t("模拟焦点")}
-        </Badge>
-        {!expanded && (
-          <span className="bg-tasks-dock-preview" title={previewTitle}>
-            {previewTitle}
-            {primary?.startedAt ? ` · ${formatElapsed(nowSec - primary.startedAt)}` : ""}
+      <div className="bg-tasks-dock-bar">
+        <button
+          type="button"
+          className="bg-tasks-dock-header"
+          aria-expanded={expanded}
+          onClick={() => setUserExpanded(!expanded)}
+        >
+          <span className="bg-tasks-dock-pulse" data-idle={runningCount === 0 && !liveFocus ? "true" : undefined} aria-hidden="true" />
+          <strong className="bg-tasks-dock-title">{t("后台任务")}</strong>
+          <Badge tone={ownershipPill ? ownershipPill.tone : headerBadgeTone}>
+            {ownershipPill ? t(ownershipPill.label) : headerBadgeLabel}
+          </Badge>
+          {!expanded && (
+            <span className="bg-tasks-dock-preview" title={previewTooltip}>
+              {previewTitle}
+              {primary?.startedAt ? ` · ${formatElapsed(nowSec - primary.startedAt)}` : ""}
+            </span>
+          )}
+          <span className="bg-tasks-dock-toggle" aria-hidden="true">
+            <UiIcon name={expanded ? "chevron-down" : "chevron-up"} size="sm" />
           </span>
+        </button>
+        {isExternalWindowFocus && (
+          <button
+            type="button"
+            className="bg-tasks-monitor-btn"
+            data-active={monitorVisible ? "true" : undefined}
+            aria-pressed={monitorVisible}
+            onClick={() => void toggleDesktopMonitor()}
+          >
+            {t(monitorVisible ? "隐藏小窗" : "小窗监看")}
+          </button>
         )}
-        <span className="bg-tasks-dock-toggle" aria-hidden="true">
-          <UiIcon name={expanded ? "chevron-down" : "chevron-up"} size="sm" />
-        </span>
-      </button>
+      </div>
       {expanded && liveFocus && (
         <div
           className="bg-tasks-focus-card"
@@ -671,7 +858,7 @@ export function BackgroundTasksDock({
                 <UiIcon name={item.icon} size="sm" />
               </span>
               <div className="bg-tasks-dock-info">
-                <span className="bg-tasks-dock-name" title={item.title}>{item.title}</span>
+                <span className="bg-tasks-dock-name" title={item.fullTitle || item.title}>{item.title}</span>
                 {item.detail && <small className="bg-tasks-dock-detail">{item.detail}</small>}
               </div>
               {item.startedAt !== undefined && (
@@ -696,6 +883,17 @@ export function BackgroundTasksDock({
                 {item.subtask && onOpenSubtask && (
                   <Button variant="ghost" size="sm" onClick={() => onOpenSubtask(item.subtask!)}>
                     {t("查看")}
+                  </Button>
+                )}
+                {item.subtask && (
+                  <Button
+                    variant={item.subtask.state === "unknown" ? "ghost" : "danger"}
+                    size="sm"
+                    disabled={!!stoppingOps["subtask:" + item.subtask.id]}
+                    loading={!!stoppingOps["subtask:" + item.subtask.id]}
+                    onClick={() => void cancelSubtask(item.subtask!)}
+                  >
+                    {t(item.subtask.state === "unknown" ? "结束待核对" : "停止")}
                   </Button>
                 )}
                 {item.actionId && onInspectEvidence && (

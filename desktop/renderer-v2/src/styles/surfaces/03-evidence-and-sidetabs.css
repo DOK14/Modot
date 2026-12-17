@@ -290,7 +290,6 @@
 .restored-legacy .side-toolbar > button:is([aria-pressed="true"],[aria-expanded="true"]) {background:var(--bg-selected);border-color:var(--accent-border);color:var(--accent-text);}
 .restored-legacy .side-toolbar .side-toggle {position:relative;margin-inline-start:6px;}
 .restored-legacy .side-toolbar .side-toggle::before {content:"";position:absolute;inset-inline-start:-5px;inset-block:5px;border-inline-start:1px solid var(--border-hairline);}
-.restored-legacy .side-unread {position:absolute;right:2px;top:2px;width:7px;height:7px;border-radius:var(--radius-full);background:var(--accent-solid);}
 .restored-legacy .side-start {display:grid;place-items:center;flex:1;min-width:0;padding:clamp(16px,5%,40px);background:var(--bg-canvas);}
 .side-start > div {width:min(100%,30rem);min-width:0;}
 .restored-legacy .side-start form {display:flex;gap:8px;align-items:center;padding:5px 6px 5px 14px;border:1px solid var(--border-control);border-radius:var(--radius-xl);background:var(--bg-surface-raised);box-shadow:var(--shadow-sm);transition:border-color var(--dur-fast) var(--ease-standard),box-shadow var(--dur-fast) var(--ease-standard);}
@@ -303,7 +302,6 @@
 .restored-legacy .side-start nav button {position:relative;display:flex;gap:8px;align-items:center;min-width:0;text-align:start;padding:11px 12px;border-radius:var(--radius-lg);background:var(--bg-surface);border:1px solid var(--border-hairline);color:var(--fg-default);box-shadow:var(--shadow-xs);transition:background-color var(--dur-fast) var(--ease-standard),border-color var(--dur-fast) var(--ease-standard),box-shadow var(--dur-fast) var(--ease-standard),transform var(--dur-fast) var(--ease-standard);}
 .side-start nav button svg {flex:none;color:var(--accent-text);}
 .side-start nav button span {overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-weight:500;}
-.side-start .shortcut-unread {width:7px;height:7px;border-radius:var(--radius-full);background:var(--accent-solid);margin-inline-start:auto;flex:none;}
 .restored-legacy .side-start nav button:hover {background:var(--bg-surface-raised);border-color:var(--accent-border);box-shadow:var(--shadow-sm);transform:translateY(-1px);}
 .conversation-timeline details[data-folding] {box-sizing:border-box;overflow:clip;}
 .conversation-timeline details[data-expanded=false] > summary::before {transform:rotate(-45deg);}
@@ -359,7 +357,6 @@
 @keyframes conversation-unread-in {from{opacity:0;}to{opacity:1;}}
 :is(.application-menu-items,.side-popup,.running-change-popover,.history-rail-preview,.conversation-image-dialog[open]) {animation:conversation-pop-in 135ms ease-out;}
 [data-history-landed="true"] {animation:conversation-result-arrival 700ms ease-out;}
-.restored-legacy .side-unread {animation:conversation-unread-in 135ms ease-out;}
 :is(.conversation-sidebar-toggle,.side-toggle,.conversation-side-tabs > nav button,.side-agent-row,.side-agent-icons button,.run-change-files button) {transition:background-color 135ms ease-out;}
 .restored-legacy .composer-toolbar :is(#go,#stop) {transition:transform 100ms ease-out,opacity 100ms ease-out;}
 .restored-legacy .composer-toolbar :is(#go,#stop):active:not(:disabled) {transform:scale(.95);}

@@ -252,6 +252,11 @@ module.exports = function install({
     return request(data);
   });
   const languages = require('./workroom-language.cjs')(request, dataRoot, { attachOwnedChild });
+  const desktopMonitor = require('./desktop-monitor.cjs')({ getWindow, displayLanguage, request });
+  ipcMain.handle('workbench:desktop-monitor', (event, body) => {
+    origin(event);
+    return desktopMonitor.command(body);
+  });
   ipcMain.handle('workbench:language', (event, command) => {
     origin(event);
     return languages.run(event.sender, command);
@@ -710,5 +715,11 @@ module.exports = function install({
     if(url.username||url.password||url.hash||!(url.protocol==='https:'||(url.protocol==='http:'&&['127.0.0.1','localhost','[::1]'].includes(url.hostname))))throw Error('Invalid sign-in URL');
     return shell.openExternal(url.href);
   });
-  return { request, closeLanguages:languages.close };
+  return {
+    request,
+    closeLanguages: () => {
+      try { desktopMonitor.close(); } catch {}
+      return languages.close();
+    },
+  };
 };

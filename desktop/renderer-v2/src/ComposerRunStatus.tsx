@@ -243,13 +243,15 @@ export function formatStatusSummary(status: Status, elapsedSec: number | undefin
   return parts.join(" · ");
 }
 
-export function ComposerFeedback({ runtime, end, events, runtimeReadFailed, awaitingApproval, sendFeedback, idleHint, error, onDismissError, notice, onLatest, children }: RunFacts & {
+export function ComposerFeedback({ runtime, end, events, runtimeReadFailed, awaitingApproval, sendFeedback, idleHint, error, onDismissError, notice, onLatest, onResumeRun, resumingRun, children }: RunFacts & {
   sendFeedback: string;
   idleHint: boolean;
   error?: string;
   onDismissError?: () => void;
   notice?: string;
   onLatest?: () => void;
+  onResumeRun?: () => void;
+  resumingRun?: boolean;
   children?: ReactNode;
 }) {
   const { t } = useUiLanguage();
@@ -282,6 +284,16 @@ export function ComposerFeedback({ runtime, end, events, runtimeReadFailed, awai
           <span>{statusText}</span>
         </>}
       </span>
+      {onResumeRun && (
+        <button
+          type="button"
+          className="composer-resume-run"
+          disabled={!!resumingRun}
+          onClick={onResumeRun}
+        >
+          {t(resumingRun ? "正在恢复…" : "继续原任务")}
+        </button>
+      )}
       <span id="composer-feedback" className="composer-send-feedback" role={error ? "alert" : "status"}
         data-notice={!!message||undefined} title={message}>{message || (status && idleHint ? "" : sendFeedback)}</span>
       {error && onDismissError && (

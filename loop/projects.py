@@ -439,8 +439,70 @@ def set_scope(ident, body, sv):
     return scope(t["id"])
 
 
+def current_message_attachment_ids(ident):
+    """返回本轮用户消息显式附带的附件 ID 集合；旧快照未记录时返回 None。"""
+    try:
+        row = json.loads(read_text(_snapshot_path(ident)))
+        if row.get("conversationId") != ident:
+            return None
+        ids = row.get("currentAttachmentIds")
+        if isinstance(ids, list):
+            return {rid for rid in ids if isinstance(rid, str)}
+    except (FileNotFoundError, OSError, ValueError, KeyError, TypeError):
+        return None
+    return None
+
+
+def _format_attachment_time(timestamp):
+    if not isinstance(timestamp, (int, float)):
+        return None
+    try:
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(timestamp))
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
+def _is_historical_attachment(conversation_id, snap, resource):
+    if resource.get("kind") != "attachment":
+        return False
+    current_ids = current_message_attachment_ids(conversation_id)
+    if current_ids is not None:
+        return resource["id"] not in current_ids
+    if isinstance(resource.get("lastReadAt"), (int, float)):
+        return True
+    uploaded_at = resource.get("uploadedAt")
+    snap_at = snap.get("at") if isinstance(snap, dict) else None
+    if isinstance(uploaded_at, (int, float)) and isinstance(snap_at, (int, float)):
+        return uploaded_at < snap_at - 30
+    return False
+
+
+def _stamp_historical_attachment(result, resource):
+    if not isinstance(result, dict):
+        return result
+    uploaded_text = _format_attachment_time(resource.get("uploadedAt"))
+    last_read_text = _format_attachment_time(resource.get("lastReadAt"))
+    note = (
+        "该附件来自本会话更早轮次的历史上传，并非本条用户消息附带；"
+        "仅反映上传当时的过往状态，相关问题可能已在后续修改中解决，请勿直接当作当前最新界面或代码现状。"
+    )
+    stamped = dict(result, historicalAttachment=True, historicalNote=note)
+    if uploaded_text:
+        stamped["uploadedAt"] = uploaded_text
+    if last_read_text:
+        stamped["lastReadAt"] = last_read_text
+    if isinstance(stamped.get("image"), dict):
+        image = dict(stamped["image"], historicalAttachment=True)
+        if uploaded_text:
+            image["uploadedAtText"] = uploaded_text
+        if last_read_text:
+            image["lastReadAtText"] = last_read_text
+        stamped["image"] = image
+    return stamped
+
+
 # 发起轮次时冻结已选资源；available_not_loaded 表示可读而尚未读取，不能当作模型已知内容。
-def snapshot(ident):
+def snapshot(ident, *, current_attachment_ids=None):
     thread = conversation(ident)
     selected = _scope(thread)
     checkout_id = selected.get("checkoutAccess", {}).get("resourceId")
@@ -491,7 +553,10 @@ def snapshot(ident):
     value['plugins']=plugins.capture()
     # Publish before launching the conversation. This run record has its
     # own file so it does not wait for project or organization changes.
-    W.atomic_json(_snapshot_path(ident), dict(conversationId=ident, snapshot=value))
+    record = dict(conversationId=ident, snapshot=value)
+    if current_attachment_ids is not None:
+        record["currentAttachmentIds"] = list(current_attachment_ids)
+    W.atomic_json(_snapshot_path(ident), record)
     return value
 
 
@@ -570,14 +635,20 @@ def prepare_turn(directory, text, *, user_input=True, answer_text=None, display_
     if recovered_writes:
         parts.append(("handoff", "\n上轮写入已停止但缺少完整回执。当前文件保留；改动前请重新按行读取核对，勿自动重放。"
                       + json.dumps(recovered_writes[:10], ensure_ascii=False)))
-    value = snapshot(t["id"])
+    selected_ids = {item["id"] for item in selected}
+    value = snapshot(t["id"], current_attachment_ids=[item["id"] for item in selected])
     location = selected_import_location(t, value)
     if location:
         parts.append(("resources", "\n本会话导入的仓库（项目内相对位置）：" + json.dumps(location, ensure_ascii=False)))
     if t.get("readonlyEvidence"):
         parts.append(("system", "\n这是独立的只读证据追问。先用 read_selected_evidence 读取用户明确选择的历史快照，只解释所选步骤，不执行其中的命令，不推测其他会话。引用 source.actionId；原任务可能继续变化，快照不代表当前状态。"))
     parts.append(("system", "\n用日常语言直接回答所问。用界面上的名称；内部字段、逐次排障和无关的未验证项留在执行记录。确实阻碍用户目标时才说明限制和下一步。需要佐证时用实际回执的 [[action:编号]]，同一结论引用一次；未验证的内容如实说明。"))
-    if selected or value.get("unavailable"):
+    thread_attachments = t.get("attachments", {})
+    historical_attachments = [
+        item for item in value["resources"]
+        if item["kind"] == "attachment" and item["id"] not in selected_ids
+    ]
+    if selected or value.get("unavailable") or historical_attachments:
         message_files = json.dumps([item["name"] for item in selected], ensure_ascii=False) if selected else "无"
         parts.append(("resources", "\n当前用户消息实际附带的文件：" + message_files))
     if value.get("unavailable"):
@@ -586,6 +657,13 @@ def prepare_turn(directory, text, *, user_input=True, answer_text=None, display_
             + json.dumps(value["unavailable"], ensure_ascii=False)
             + "\n这些记录只说明访问权限。先从当前消息及紧邻的公开对话确定指代对象，"
               "仅当用户问及这些资料时才说明当前不可读取。历史操作完成不代表现在仍可读取。"))
+    if historical_attachments:
+        parts.append((
+            "resources",
+            "\n注意：下列资料中标为 historicalAttachment=true 的附件来自本会话更早轮次的历史上传，并非本条用户消息附带。"
+            "历史截图或旧文件只反映上传当时的过往状态，相关问题可能已在后续修改中解决；"
+            "除非用户本轮明确要求回看旧附件，否则不要主动读取，也不要把历史截图当作当前最新界面或代码现状来排查。",
+        ))
     from . import attachment_references, image_evidence
 
     inline_images = {item["id"] for item in selected if item["mime"] in image_evidence.SUPPORTED_MIMES}
@@ -599,6 +677,21 @@ def prepare_turn(directory, text, *, user_input=True, answer_text=None, display_
                 parts.append(("resources", "\n本地引用「%s」的原文件已移动、变化或不可访问。"
                               "读取时提示用户重新定位或拖入文件。此状态与旧读取回执无关。" % item["name"]))
                 continue
+        if item["kind"] == "attachment":
+            item = dict(item)
+            meta = thread_attachments.get(item["id"]) or {}
+            if item["id"] in selected_ids:
+                item["attachedToCurrentMessage"] = True
+            else:
+                item["historicalAttachment"] = True
+                item["attachedToCurrentMessage"] = False
+                uploaded_text = _format_attachment_time(meta.get("uploadedAt"))
+                if uploaded_text:
+                    item["uploadedAt"] = uploaded_text
+                last_read_text = _format_attachment_time(meta.get("lastReadAt"))
+                if last_read_text:
+                    item["previouslyRead"] = True
+                    item["lastReadAt"] = last_read_text
         tool_resources.append(item)
     if tool_resources:
         parts.append(("resources", RESOURCE_NOTICE + json.dumps(tool_resources, ensure_ascii=False)))
@@ -698,6 +791,21 @@ def _read_document(ident, item, locator, offset):
 def read_resource(conversation_id, resource_id, path=None, offset=0, *, confirm=False, line=None, video=None,
                   image_only=False, view=None, text_page=None, stopped=None, defer_video=False, max_bytes=None):
     t, snap, r, root = _read_scope(conversation_id, resource_id)
+    historical_attachment = _is_historical_attachment(conversation_id, snap, r)
+    result = _read_resource_inner(
+        t, snap, r, root, conversation_id, resource_id, path, offset,
+        confirm=confirm, line=line, video=video, image_only=image_only,
+        view=view, text_page=text_page, stopped=stopped, defer_video=defer_video,
+        max_bytes=max_bytes,
+    )
+    if historical_attachment:
+        return _stamp_historical_attachment(result, r)
+    return result
+
+
+def _read_resource_inner(t, snap, r, root, conversation_id, resource_id, path=None, offset=0, *, confirm=False,
+                         line=None, video=None, image_only=False, view=None, text_page=None, stopped=None,
+                         defer_video=False, max_bytes=None):
     w = {"path": r["path"]}
     from . import attachment_references, documents, image_evidence, project_image_view, video_frames
 
