@@ -21,6 +21,7 @@ def close_response(response):
         return
     for target in (
         lambda: response.fp.raw._sock,
+        lambda: response.fp.fp.raw._sock,  # urllib HTTPError wraps the HTTPResponse
         lambda: response.fp._sock,
         lambda: response.sock,
     ):
@@ -215,9 +216,10 @@ class Recovery:
         if network and self.network_since is None:
             self.network_since = now
 
-        # 纯断网（尚未触发过任何上游/流中断恢复期限）才允许无限等待网络恢复；
-        # 一旦本调用已进入有界恢复窗口（self.deadline 已设定），切到 network 绝不清零原期限。
-        pure_offline_wait = network and self.wait_for_network and self.deadline is None
+        # A peer can drop every POST before sending headers. Keep network backoff, but
+        # only wait indefinitely while no body was sent and no recovery window opened.
+        pure_offline_wait = (network and self.wait_for_network and self.deadline is None
+                             and not extra.get('requestSent'))
         if pure_offline_wait:
             seconds = getattr(self.provider, 'network_recovery_seconds', None)
             if seconds is not None:

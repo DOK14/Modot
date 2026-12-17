@@ -278,8 +278,8 @@ def transport_failure(error, *, progress=None, first_limit=None):
             err = ProviderError('请求已发送，等待首段响应期间连接断开', kind='no_first_chunk')
             err.stage = 'awaiting_first_chunk'
         else:
-            err = ProviderError('模型连接中断或超时', kind='network')
-            err.stage = 'connecting'
+            err = ProviderError('请求已发送，等待首段响应期间连接断开', kind='network')
+            err.stage = 'awaiting_first_chunk'
     else:
         err = ProviderError('模型连接中断或超时', kind='network')
         err.stage = 'connecting'
@@ -402,12 +402,8 @@ def _read_http_error_body(error, limit, *, should_stop=None, timeout=5.0):
     try:
         while not done.is_set():
             if should_stop is not None and should_stop():
-                cancelled.set()
-                close_response(error)
                 raise Interrupted("收到停止请求，放弃读取错误响应")
             if deadline is not None and time.monotonic() >= deadline:
-                cancelled.set()
-                close_response(error)
                 break
             done.wait(0.05)
     finally:
@@ -445,9 +441,13 @@ def _http_failure(error, *, native_video=False, api_key="", should_stop=None, bo
                     upstream_detail = _safe_upstream_detail(raw, api_key=api_key)
             else:
                 upstream_detail = _safe_upstream_detail(raw, api_key=api_key)
-        except Interrupted:
-            close_response(error)
-            raise
+        except ProviderError as deadline:
+            # The caller's explicit deadline elapsed while reading the error body.
+            # Keep the HTTP facts and let the caller finalize this attempt as usual.
+            deadline.status = error.code
+            deadline.stage = 'http_error'
+            deadline.request_sent = True
+            return deadline
         except (ValueError,AttributeError,OSError):pass
     base_msg = '模型接口 HTTP %s' % error.code
     if upstream_detail:
@@ -1793,7 +1793,6 @@ class OpenAICompatProvider(Provider):
             cancelled.set()
             if response:
                 close_response(response[0])
-            progress.close_connection()
             progress.close_connection()
 
     def chat_stream(self, messages: list[Msg], tools: list[dict],

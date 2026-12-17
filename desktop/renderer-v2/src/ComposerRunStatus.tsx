@@ -119,6 +119,19 @@ function providerStatus(
     );
   }
 
+  // Once another POST has been sent, show its own wait clock, not the previous backoff.
+  if (!end && latestSent && latestSent.seq > latestLiveOutputSeq &&
+      (!latestWait || latestSent.seq > latestWait.seq) &&
+      !(latestSent.requestId && settled.has(latestSent.requestId))) {
+    return {
+      kind: "running",
+      label: "等待首段响应",
+      modelName: latestSent.modelName,
+      attempt: latestSent.attempt,
+      startedAtMs: latestSent.atMs,
+    };
+  }
+
   // A receipt only settles its own request. A delayed waiting record cannot reopen it.
   if (latestWait) {
     const terminal = settled.get(latestWait.requestId);
@@ -162,15 +175,6 @@ function providerStatus(
     }
   }
 
-  if (!end && latestSent && latestSent.seq > latestLiveOutputSeq) {
-    return {
-      kind: "running",
-      label: "等待首段响应",
-      modelName: latestSent.modelName,
-      attempt: latestSent.attempt,
-      startedAtMs: latestSent.atMs,
-    };
-  }
 }
 
 function waitingForBackground(events: EventRow[] | undefined, runId: string): Status | undefined {
