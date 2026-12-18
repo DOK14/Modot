@@ -89,6 +89,7 @@
 .workroom-chat-drawer button:hover:not(:disabled) {background:var(--app-hover)}
 .workroom-chat-unbound {overflow:auto;min-height:0;flex:1;overscroll-behavior:contain}
 .workroom-conversation-feed {
+  overflow-anchor: none;
   --reading-width:100%;
   --reading-gutter:5px;
   flex:1;
@@ -134,7 +135,7 @@
 .workroom-input-host .composer-toolbar #mset b {min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
 .workroom-input-host .composer-toolbar #go {margin-left:auto;width:30px;height:30px;border-radius:var(--radius-full);background:var(--accent-solid);color:var(--fg-on-accent)}
 .workroom-input-host .composer-toolbar #go:hover:not(:disabled) {background:var(--accent-hover)}
-.workroom-input-host .composer-toolbar #stop {color:var(--app-muted)}
+.workroom-input-host .composer-toolbar #stop {margin-left:auto;width:30px;height:30px;border-radius:var(--radius-full);background:var(--danger);color:var(--fg-on-accent)}
 .workroom-input-host .composer-feedback {order:-1;display:flex;align-items:center;flex-wrap:nowrap;justify-content:space-between;gap:6px;min-width:0;min-height:20px;font-size:var(--text-2xs);color:var(--app-muted)}
 .workroom-input-host .composer-feedback-main {display:flex;align-items:center;flex:1 1 auto;gap:6px;min-width:0;flex-wrap:nowrap}
 .workroom-input-host .composer-feedback-main:has(.composer-send-feedback[role=alert]) {flex-wrap:wrap}

@@ -35,7 +35,7 @@ export function useProjectWorkroomBinding(
   const queryClient = useQueryClient();
   const [selection, setSelection] = useState(() => loadJSON<string>("workroom-selection", "follow"));
   const [roots, setRoots] = useState(() => loadJSON<Record<string, string>>("workroom-project-roots", {}));
-  const [opened, setOpened] = useState<{ key: string; value: WorkroomOpened }>();
+  const [opened, setOpened] = useState<{ key: string; targetKey: string; value: WorkroomOpened }>();
   const [error, setError] = useState("");
   const [retry, setRetry] = useState(0);
   useEffect(() => { saveJSON("workroom-selection", selection); }, [selection]);
@@ -74,7 +74,6 @@ export function useProjectWorkroomBinding(
   }, [visible, liveChat?.conversationId, liveChat?.scopeRevision, queryClient]);
 
   const rootPreferenceKey = sourceKey + ":" + JSON.stringify(context?.importLocation ?? null);
-  const requestScopeMatches = !bindingRequest?.scopeRevision || bindingRequest.scopeRevision === context?.scopeRevision;
   const matchRequestedRoot = (rootsList: WorkroomContext["roots"] | undefined) => {
     if (!rootsList || !bindingRequest) return undefined;
     if (bindingRequest.checkoutPath) {
@@ -95,13 +94,21 @@ export function useProjectWorkroomBinding(
         : undefined)
     );
   };
+  const requestedMatch = matchRequestedRoot(context?.roots);
+  // 已经核验并打开过同一检出目录后，若仅因会话粘贴/增删附件导致 scopeRevision 递增（目录与资源未变），
+  // 保持当前检出绑定不闪退，后台立即用最新 scopeRevision 重新向后端核验。
+  const requestScopeMatches = !bindingRequest?.scopeRevision
+    || bindingRequest.scopeRevision === context?.scopeRevision
+    || (!!opened && !!requestedMatch
+      && opened.value.resourceId === requestedMatch.resourceId
+      && sameCheckoutPath(opened.value.path, requestedMatch.path));
   const selectedRoot = bindingRequest
     ? (bindingRequest.conversationId
         ? (requestScopeMatches && context?.conversationId === bindingRequest.conversationId
-            ? matchRequestedRoot(context?.roots)
+            ? requestedMatch
             : undefined)
         : (requestScopeMatches && context?.project?.id === bindingRequest.projectId
-            ? matchRequestedRoot(context?.roots)
+            ? requestedMatch
             : undefined))
     : context?.roots.find(root => root.originResourceId === roots[rootPreferenceKey]) ||
       context?.roots.find(root => root.resourceId === context.importLocation?.resourceId) ||
@@ -115,18 +122,22 @@ export function useProjectWorkroomBinding(
   const bindingContext = chatRoot ? liveChat : context;
   const bindingSource = chatRoot ? chatSource : source;
   const locationUnavailable = !!bindingRequest && !!context && !root;
+  const targetKey = JSON.stringify(bindingSource) + ":" + (root?.resourceId || "") + ":" + normalizeCheckoutPath(root?.path);
   const key = JSON.stringify(bindingSource) + ":" + (bindingContext?.scopeRevision || "") + ":" + (root?.resourceId || "");
   useEffect(() => {
     let live = true;
     if (!visible || !bindingContext || bindingContext.status !== "ready" || !root || opened?.key === key && !error) return;
     setError("");
     api<WorkroomOpened>("/api/v2/workroom/open", { ...bindingSource, resourceId: root.resourceId, scopeRevision: bindingContext.scopeRevision })
-      .then(value => { if (live) setOpened({ key, value }); })
+      .then(value => { if (live) setOpened({ key, targetKey, value }); })
       .catch(reason => { if (live) setError(reason instanceof Error ? reason.message : String(reason)); });
     return () => { live = false; };
-  }, [key, visible, retry]);
-  const readyBinding = !view.error && !error && context?.status === "ready" && opened?.key === key &&
-    opened.value.resourceId === root?.resourceId && bindingContext ? { opened: opened.value, context: bindingContext } : undefined;
+  }, [key, targetKey, visible, retry]);
+  const sameVerifiedTarget = !!opened && opened.targetKey === targetKey
+    && opened.value.resourceId === root?.resourceId
+    && sameCheckoutPath(opened.value.path, root?.path);
+  const readyBinding = !view.error && !error && context?.status === "ready" && (opened?.key === key || sameVerifiedTarget) &&
+    opened && opened.value.resourceId === root?.resourceId && bindingContext ? { opened: opened.value, context: bindingContext } : undefined;
 
   function selectProject(value: string) {
     onClearBindingRequest();

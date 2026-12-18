@@ -29,6 +29,9 @@ TITLES = {
     "start_application": "启动本地预览",
     "start_python_debug": "启动 Python 调试",
     "publish_artifact": "保存成果",
+    "export_artifact_to_project": "导出成果到项目",
+    "cancel_video_generation": "取消视频生成任务",
+    "read_session_usage": "读取会话 Token 与费用拆解",
 }
 REPEATABLE = {"read_action_evidence", "read_conversation_dialogue", "read_memory_tree",
               "list_plugin_catalog", "list_installed_plugins", "list_plugins"}

@@ -544,6 +544,8 @@ class HostDesktopBackend(DesktopBackend):
                     "direction": str(kwargs.get("direction") or kwargs.get("value") or "up"),
                     "pages": int(kwargs.get("pages") or 3),
                     "region_bounds": kwargs.get("region_bounds"),
+                    "element_id": str(kwargs.get("element_id") or ""),
+                    "snapshot_version": str(kwargs.get("snapshot_version") or ""),
                     "wheel_delta": kwargs.get("delta"),
                     "settle_ms": int(kwargs.get("settle_ms") or 260),
                     "restore_cursor": bool(kwargs.get("restore_cursor", True)),

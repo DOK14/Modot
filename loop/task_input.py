@@ -13,6 +13,23 @@ def requirements_hash(material):
     return hashlib.sha256(json.dumps(semantic, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
+_PURE_RESUME_PHRASES = frozenset({
+    "继续", "继续吧", "继续原任务", "接着做", "接着", "continue", "resume", "go on",
+})
+
+
+def is_substantive_resume_input(text, entries=()):
+    """判断 resume 时用户是否带入了实质性新表述（非单纯“继续”口令、且与末条不完全重复）。"""
+    if not isinstance(text, str):
+        return False
+    clean = text.strip()
+    if not clean or clean.lower() in _PURE_RESUME_PHRASES:
+        return False
+    if entries and str(entries[-1].get("text") or "").strip() == clean:
+        return False
+    return True
+
+
 def effective(previous, binding, original, incoming, checkpoint):
     """Persist user requirements and answers separately from compressed chat."""
     from . import evidence
@@ -21,9 +38,15 @@ def effective(previous, binding, original, incoming, checkpoint):
     if not entries:
         entries.append(dict(kind="goal", text=evidence.redact(original)))
     if incoming and binding["kind"] not in {"new", "resume"}:
-        entry = dict(kind=binding["kind"], text=evidence.redact(incoming))
+        redacted = evidence.redact(incoming)
+        entry = dict(kind=binding["kind"], text=redacted)
         if checkpoint.get("waitQuestion"):
             entry["question"] = evidence.redact(checkpoint["waitQuestion"])
+        # 对极短追加指令（如“补进去”），严格保持用户原话不改写，仅附上一条客观的上一轮答复摘录作上下文锚点。
+        prev_final = checkpoint.get("final")
+        if (binding["kind"] == "amend" and len(redacted.strip()) <= 24
+                and isinstance(prev_final, str) and prev_final.strip()):
+            entry["afterReply"] = _clip_middle(evidence.redact(prev_final.strip()), 90)
         entries.append(entry)
     material = dict(taskId=binding["id"], revision=binding["revision"], entries=entries)
     # 同一逻辑任务保留已整理要求；新增输入另标 normalizationPending，恢复本身不生成新要求。
@@ -72,9 +95,15 @@ def restore_user_goals(checkpoint):
 
 
 def effective_text(material):
-    history = "\n\n".join("[" + entry["kind"] + "]\n" +
-        ("待答问题：" + str(entry["question"]) + "\n" if entry.get("question") else "") + entry["text"]
-        for entry in material["entries"])
+    def _format_entry(entry):
+        prefix = ""
+        if entry.get("question"):
+            prefix += "待答问题：" + str(entry["question"]) + "\n"
+        if entry.get("afterReply"):
+            prefix += "（紧接上一条答复：「" + str(entry["afterReply"]) + "」）\n"
+        return "[" + entry["kind"] + "]\n" + prefix + entry["text"]
+
+    history = "\n\n".join(_format_entry(entry) for entry in material["entries"])
     # 当前有效/撤销要求先于历史来源展示，待整理的新输入也保留，避免旧计划重新变成当前指令。
     if material.get("requirements"):
         active = "\n".join(i["id"] + ": " + i["text"] for i in material["requirements"] if i["status"] == "active")
@@ -121,7 +150,9 @@ def _logged_start(directory, logical_run, messages):
         ref = json.loads(row[0]).get('goalSource', {}).get('record', {}) if row else {}
     if 'offset' not in ref:
         return None
-    rows, _, _ = event_index.page(directory/'events.jsonl', after_position=ref['offset']-1, limit=128)
+    rows, _, _ = event_index.page(
+        directory/'events.jsonl', after_position=ref['offset']-1, limit=128, background_verify=False
+    )
     if (not rows or rows[0].get('sourceOffset') != ref['offset'] or
             rows[0].get('run_id') != logical_run or rows[0].get('act') != 'user'):
         return None
@@ -204,7 +235,7 @@ def _previous_public_input(directory, run_id, seq):
     cursor = (dict(after=seq - 1, before=seq + 1, limit=1)
               if type(seq) is int and seq > 0 else dict(tail=True, limit=256))
     try:
-        rows, _, _ = event_index.page(directory / "events.jsonl", **cursor)
+        rows, _, _ = event_index.page(directory / "events.jsonl", background_verify=False, **cursor)
     except OSError:
         return ""
     for row in reversed(rows):
@@ -246,7 +277,12 @@ def previous_public_exchange(checkpoint, directory):
     final = redact(final)
     if len(final) > 2000:
         final = final[:800] + "\n[…]\n" + final[-1200:]
-    return json.dumps({"上一条用户原话": user[:500], "上一轮公开答复": final}, ensure_ascii=False), bindings
+    payload = {"上一条用户原话": user[:500]}
+    model = str(checkpoint.get("model") or "").strip()
+    if model:
+        payload["回复模型"] = model
+    payload["上一轮公开答复"] = final
+    return json.dumps(payload, ensure_ascii=False), bindings
 
 
 def recent_public_dialogue(checkpoint, directory, *, exclude_run_ids=None, exclude_task_id=None,
@@ -274,7 +310,7 @@ def recent_public_dialogue(checkpoint, directory, *, exclude_run_ids=None, exclu
         for _ in range(max_pages):
             try:
                 rows, _, _ = event_index.page(
-                    events_path, tail=True, limit=400, before_position=before_pos
+                    events_path, tail=True, limit=400, before_position=before_pos, background_verify=False
                 )
             except OSError:
                 break
@@ -302,13 +338,13 @@ def recent_public_dialogue(checkpoint, directory, *, exclude_run_ids=None, exclu
         if row.get("agent_id") or row.get("childId"):
             continue
         act = row.get("act")
-        if act not in {"user", "say", "ask_human", "end", "task_input"}:
+        if act not in {"user", "say", "ask_human", "end", "task_input", "llm", "model_request_sent"}:
             continue
         bucket = runs.get(rid)
         if bucket is None:
             bucket = {
                 "runId": rid, "taskId": "", "user": "", "reply": "",
-                "status": "", "why": "", "question": "",
+                "status": "", "why": "", "question": "", "model": "", "replyTime": "",
             }
             runs[rid] = bucket
             order.append(rid)
@@ -316,6 +352,14 @@ def recent_public_dialogue(checkpoint, directory, *, exclude_run_ids=None, exclu
             tid = row.get("id")
             if isinstance(tid, str) and tid:
                 bucket["taskId"] = tid
+        elif act == "llm":
+            m = str(row.get("model") or "").strip()
+            if m:
+                bucket["model"] = m
+        elif act == "model_request_sent":
+            m = str(row.get("modelName") or "").strip()
+            if m and not bucket["model"]:
+                bucket["model"] = m
         elif act == "user" and public_turn(row, 1):
             text = dialogue_source(row)[0].strip()
             if text:
@@ -325,6 +369,12 @@ def recent_public_dialogue(checkpoint, directory, *, exclude_run_ids=None, exclu
             if text:
                 bucket["reply"] = text
                 bucket["replyEvent"] = row
+                m = str(row.get("model") or "").strip()
+                if m:
+                    bucket["model"] = m
+                t_val = str(row.get("t") or "").strip()
+                if t_val:
+                    bucket["replyTime"] = t_val
         elif act == "ask_human":
             q = redact(str(row.get("question") or "")).strip()
             if q:
@@ -348,10 +398,12 @@ def recent_public_dialogue(checkpoint, directory, *, exclude_run_ids=None, exclu
         if bucket is None:
             bucket = {
                 "runId": cp_rid, "taskId": cp_task.get("id") or "", "user": "", "reply": "",
-                "status": "", "why": "", "question": "",
+                "status": "", "why": "", "question": "", "model": "", "replyTime": "",
             }
             runs[cp_rid] = bucket
             order.append(cp_rid)
+        if not bucket.get("model") and isinstance(cp.get("model"), str) and cp["model"].strip():
+            bucket["model"] = cp["model"].strip()
         if not bucket["taskId"] and cp_task.get("id"):
             bucket["taskId"] = str(cp_task["id"])
         if not bucket["user"] and directory is not None:
@@ -385,6 +437,10 @@ def recent_public_dialogue(checkpoint, directory, *, exclude_run_ids=None, exclu
             entry["user"] = _clip_middle(bucket["user"], 600, head_ratio=0.6)
         if bucket["status"] and bucket["status"] != "success":
             entry["status"] = bucket["status"]
+        if bucket.get("model"):
+            entry["model"] = bucket["model"]
+        if bucket.get("replyTime"):
+            entry["replyTime"] = bucket["replyTime"]
         # 每条公开内容各自对应当时的请求。只保留来源和日志位置，后续每次发包再查授权。
         bindings = cp_task.get("readBindings") if bucket["runId"] == cp_rid else None
         requests = {}
@@ -434,10 +490,16 @@ def render_recent_dialogue(entries, live_bindings, *, directory=None, max_chars=
         if entry.get("user"):
             item["用户"] = entry["user"]
         if entry.get("reply") and readable(entry, "reply", reply_bindings):
+            if entry.get("model"):
+                item["回复模型"] = entry["model"]
+            if entry.get("replyTime"):
+                item["回复时间"] = entry["replyTime"]
             item["答复"] = entry["reply"]
         if entry.get("question") and readable(entry, "question", reply_bindings):
             item["待答问题"] = entry["question"]
         if entry.get("status") and "答复" not in item:
+            if entry.get("model"):
+                item["回复模型"] = entry["model"]
             item["状态"] = entry["status"]
             # B3：end.why 可能包含旧模型对已撤权资料的提问摘要，必须与答复/待答问题同受读权限闸门约束。
             if entry.get("why") and readable(entry, "why", reply_bindings):

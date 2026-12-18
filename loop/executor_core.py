@@ -7,10 +7,146 @@ Recording work is optional and never schedules another model or grants access.
 from copy import deepcopy
 import hashlib
 import json
+import re
 
 from . import code_service as C, evidence, workbench as W
 from .tools import Tool
 from .working_context import append_state_update, install as install_summary
+
+_RE_META_TOOL_GROUP_MENTION = re.compile(r"use_tool_group\s*\([^)]*\)", re.I)
+_RE_EXAMPLE_PAREN = re.compile(r"[（(]\s*(?:如|例如|比如)[^）)\n]{0,60}[）)]")
+_RE_NEGATED_CLAUSE = re.compile(
+    r"(?:故意)?(?:不提|不含|不要|不用|别|勿|无需|避免|禁止|不涉及|未提|不测|不碰|未触发|跳过|不要动)[^，。；！？\n]{0,28}",
+    re.I,
+)
+
+_PRELOAD_GROUP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "artifacts",
+        re.compile(
+            r"((?:生成|做|制作|画|裁剪|缩放|转换|查[看找]?|回查|找回|播放|打开).{0,8}(?:视频|图片|海报|插画|那条视频|视频任务|草稿与产物)|(?:昨天|之前|刚才).{0,6}那?条?视频|文生视频|图生视频|文生图|生图|generate_video|generate_image|transform_image|read_video_generation|read_artifact|publish_artifact)",
+            re.I,
+        ),
+    ),
+    (
+        "desktop",
+        re.compile(
+            r"((?:用|在|打开|启动|操作|操控|帮我点[击一下]*).{0,6}(?:内置浏览器|网页|桌面应用|桌面窗口)|(?:看|读|查|翻|找|发|回)[一下个点]*.{0,4}(?:微信|qq|钉钉|飞书)|(?:看[看下]|查[看下]).{0,6}桌面.{0,6}窗口|computer\s*use|desktop_(?:list_targets|open_page|observe|act|wait))",
+            re.I,
+        ),
+    ),
+    (
+        "workspace",
+        re.compile(
+            r"((?:建|创建|新建|切换|查看|管理|隔离|使用).{0,6}(?:工作树|worktree)|(?:导入|克隆).{0,4}仓库|(?:做|跑|执行|开始).{0,6}(?:代码图谱|图谱标注)|atlas_(?:annotate|annotation_plan|record_turn|pin_baseline))",
+            re.I,
+        ),
+    ),
+    (
+        "debug",
+        re.compile(
+            r"((?:开启|启动|开始|用|做|跑|进入|进行).{0,6}(?:断点调试|单步调试|python\s*调试)|下断点|打断点|start_python_debug)",
+            re.I,
+        ),
+    ),
+    (
+        "applications",
+        re.compile(r"((?:启动|开启|起一个?|运行|停止|查看).{0,6}(?:本地预览|本地服务)|start_application)", re.I),
+    ),
+    (
+        "workroom",
+        re.compile(
+            r"((?:打开|进入|使用|用|查看|建|创建|配置|复用).{0,6}(?:测试工作间|测试环境|测试场景模板)|test_workroom|review_test_environment)",
+            re.I,
+        ),
+    ),
+)
+
+
+_DESKTOP_PLAYBOOK = (
+    '先用 desktop_list_targets（优先传 query 精准筛选）定位目标，并区分三项能力：'
+    'canObserve（能否观测）、canUiaControl（能否后台调用 Windows 控件）、isolatedInput（是否独立键鼠）。'
+    'isolatedInput=false 仍可用 invoke/select/set_value 后台操作标准控件，无需抢真鼠标。'
+    '用户指明外部窗口且要求不借鼠标时，直接瞄准该窗口；若外部浏览器 documentFound=false 或读不到网页行，如实说明暂未拿到可点网页行。'
+    '内置浏览器打开网页（即便 0 标签）直接调 desktop_open_page(url)，需登录时用 desktop_request_input(mode="human_step") 请用户登录后继续，已有标签用 navigate。'
+    '点击详情页后须再次 desktop_observe 核对 pageText/contentText 真实正文。'
+    '面对 QQ/微信/Qt/自绘画布：优先 desktop_observe(capture="window"/"region", ocr="auto") 获取相对坐标（relBounds/ocrLines），'
+    '点列表或按钮优先 click_text（含输入框时与 type_text/press_enter 同一调用原子完成），'
+    '长聊天/长列表优先 scroll_read（可直接传 element_id+snapshot_version 或 region_bounds），'
+    '坐标点击须传 snapshot_version 防窗口变尺寸错点；unexpandedItems（opened=false）或画面中未点开的媒体/文件/卡片须如实说明未打开核验。'
+    '标准界面优先 capture="none"，自绘/纯视觉按需 capture="region"/"window"；管理员窗口用 elevated_uac，外部写盘须传 may_write_disk=true 与 save_destination 且不得声称可回滚。'
+)
+
+_WORKSPACE_PLAYBOOK = (
+    '同一工作树可承接多个任务，需要隔离或切回已有分支工作时用 manage_worktrees（多仓时传 resource_id，list 可查仓名与编号）。'
+    '自动模式下首次写入、切分支或跑本机终端时，按项目原目录当前磁盘内容建工作树；切树后用相对路径在当前树核对，无需在原目录重复写入。'
+)
+
+_SUBTASKS_PLAYBOOK = (
+    '派发 create_subtask 时 resource_ids 从 availableResources[].id 选取：'
+    '多模块只读调研/梳理优先用 kind="report"（轻量、无需 expected_revision，无需目录可传 []）；'
+    '独立代码修改用 kind="code"（传可写代码资源 ID 与 inspect_code(".") 的 projectRevision）。'
+    '派发后可继续独立工作，或用 inspect_subtasks(wait_ms=30000) 回收结果；简单单文件读写或一两步查询直接自己完成，避免无谓拆派。'
+)
+
+_APPLICATIONS_PLAYBOOK = (
+    '启动受控本地预览需处于完全访问档且目标在有 Git 版本的非保护功能分支（传 inspect_code(".") 的 projectRevision）。'
+    'start_application 支持 directory（子目录如 frontend）与 env（受控环境变量，可写 PORT="{port}"），argv 或 env 中至少含一处 {port}；'
+    '宿主自动核验进程归属与 IPv4/IPv6 回环（127.0.0.1 / ::1）HTTP 2xx。'
+    '传 open_in_browser=true 可在就绪后一跳打开内置浏览器并返回 targetId（无需先单独调用 desktop_open_page）。'
+    '排查报错或检查版本过期用 inspect_application（传 log_after=上次 logNext 增量读日志；stale=true 表示磁盘源码已更新）；结束时用 stop_application 回收进程。'
+)
+
+_DEBUG_PLAYBOOK = (
+    'Python 断点调试需完全访问档且目录在有 Git 版本的非保护功能分支（传 projectRevision）。'
+    'start_python_debug 支持 program（相对脚本路径）或 module（如 pytest / pkg.mod）二选一，可选 directory（子目录）与 python_path（"auto" 自动探测 .venv，或填工作区内相对路径）。'
+    '跨文件断点/条件断点/只采样不中断日志断点均通过 breakpoints=[{file, line, condition?, hit_condition?, log_message?}] 配置，未捕获异常停驻传 exception_breakpoints=["uncaught"]。'
+    '命中或 control_python_debug 单步后回执自带 stopContext（停驻行前后 5 行源码 + 顶层帧局部变量预览），仅需钻取深层对象时再调 collect_python_debug；结束后用 stop_python_debug 清理。'
+)
+
+_WORKROOM_PLAYBOOK = (
+    'test_workroom(operation="list") 会按当前项目技术栈自动推荐置顶内置模板（含 Python、Node/TypeScript、本地接口契约断言、已有项目测试、Django、Sphinx）。'
+    '内置模板只读，需修改时用 operation="save" 另存为任务场景，更新或删除（operation="delete"）带 expected_version；运行通过 run_project_check(scenario={id, version}, parameters=...) 执行。'
+    '需要保留耗时准备材料时首次传 environment_id="new" 并写入 MODOT_TEST_ENV，随后用 review_test_environment(operation="list") 查看体积/创建时间/准备目录清单与淘汰策略，不用时显式 release 释放。'
+)
+
+_ARTIFACTS_PLAYBOOK = (
+    '省略 artifact_id 调 read_artifact() 可列出本会话全部已发布成果摘要；省略 operation_id 调 read_video_generation() 可列出本会话全部视频任务状态与成果编号。'
+    '对已完成的 MP4 成果，调 read_artifact(artifact_id=..., video={start_seconds, end_seconds, frame_count}) 可抽帧自检画面，画面不符可重新生成；取消进行中的视频任务用 cancel_video_generation。'
+    '需要将满意成果落盘到项目时，调 export_artifact_to_project(artifact_id, relative_path) 走标准可回滚暂存写入（对 MP4 传 frame_seconds 可直接导出无水印单帧封面图，覆盖已有文件须显式 replace_existing=true）。'
+)
+
+_HISTORY_PLAYBOOK = (
+    '查本会话按主对话/子任务/媒体拆解的 Token 与估算费用用 read_session_usage（估算值与服务商实际账单分列，不编造金额）。'
+    '回查早期讨论或原动作证据先用 search_conversation_history 定位，再按 actionId 调 read_action_evidence 或 read_conversation_dialogue 回读；'
+    '查看同项目其他会话用 list_project_conversations / read_shared_conversation，需要独立分支对话用 fork_conversation。'
+)
+
+
+def _sanitize_preload_intent_text(text: str) -> str:
+    """剔除否定语境、元讨论里的工具组调用示例与括号举例，防止普通对话/自检提示误触发长尾预加载。"""
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    s = _RE_META_TOOL_GROUP_MENTION.sub(" ", s)
+    s = _RE_EXAMPLE_PAREN.sub(" ", s)
+    s = _RE_NEGATED_CLAUSE.sub(" ", s)
+    return s
+
+
+def _infer_preloaded_tool_groups(text: str, available_groups: dict) -> set[str]:
+    """根据高置信度显式操作意图提前挂出对应长尾工具组，省掉首轮开抽屉空转；不扩大权限。"""
+    source = _sanitize_preload_intent_text(text)
+    if not source:
+        return set()
+    matched: set[str] = set()
+    for group_name, pattern in _PRELOAD_GROUP_PATTERNS:
+        if group_name in available_groups and pattern.search(source):
+            matched.add(group_name)
+    # 单句同时命中 >3 个长尾组通常是架构/路线图元讨论而非具体单一操作，交由模型按需开抽屉，避免首轮工具暴涨
+    if len(matched) > 3:
+        return set()
+    return matched
 
 
 class ExecutorCore:
@@ -37,6 +173,21 @@ class ExecutorCore:
 
     def save(self):
         self.session.save(executorWork=self.state)
+
+    def _current_demand_text(self) -> str:
+        parts: list[str] = []
+        title = str(self.task.get('title') or '').strip()
+        if title:
+            parts.append(title)
+        saved = self.session.load()
+        entries = (saved.get('effectiveRequirements') or {}).get('entries') or []
+        if entries:
+            latest = entries[-1]
+            if isinstance(latest, dict):
+                txt = str(latest.get('text') or '').strip()
+                if txt and txt not in parts:
+                    parts.append(txt)
+        return '\n'.join(parts)
 
     def install(self, registry, *, provider=None):
         from .memory_providers import acquire
@@ -125,7 +276,7 @@ class ExecutorCore:
         if check:
             check.description = ('在已授权的本地文件夹运行隔离命令，可无Git。argv用于普通程序或powershell.exe -Command，'
                 '临时Python传script，复跑旧脚本传script_operation_id=旧operationId。同条件在途检查可共用一个操作。'
-                '默认源码只读。需要留给用户或下轮的临时产物写入 MODOT_TASK_OUTPUT；一次性中间文件用 TEMP。'
+                '默认源码只读。挂载了项目工作区产出目录时，留给用户或下轮的临时产物写入 MODOT_TASK_OUTPUT（未挂载则环境变量为空，可写回项目或使用 TEMP 放一次性中间文件）。'
                 'writable_copy 只改检查用副本。检查结果只记录，不决定草稿能否写回。'
                 '返回进程/输出/退出码和源版本，不推断任务完成。普通调用省略expected_revision；'
                 '长检查可在后台运行并返回operationId。若后续判断依赖终态，启动时传 await_result=true；宿主会主动交回结果。'
@@ -210,10 +361,10 @@ class ExecutorCore:
 
             atlas_annotations.install(self.session, self.root, registry)
 
-            registry.add(Tool('inspect_project_work', '查看本任务已保留的草稿、可回滚的写回记录和临时产物。'
-                '终端用 MODOT_TASK_OUTPUT 访问当前项目的临时产物；用户也可在「草稿与产物」中打开和管理。',
+            registry.add(Tool('inspect_project_work', '查看本任务已保留的草稿、可回滚的写回记录、临时产物，以及本会话的已发布成果与视频任务（与前端「草稿与产物」同源）。'
+                '在已挂载工作区产出目录的隔离检查中可通过 MODOT_TASK_OUTPUT 访问临时产物（普通命令未挂载时该变量为空）；用户也可在「草稿与产物」中打开和管理。',
                 dict(type='object', properties={}, additionalProperties=False),
-                lambda: project_work.listing(self.session.dir.name, root=self.root),
+                lambda: project_work.listing(self.session.dir.name, root=self.root, session_dir=self.session.dir),
                 zone='offflow', kind='read', readonly=True))
             registry.add(Tool('download_project_file',
                 '通过宿主网络将公开 HTTP(S) 文件下载到用户指定的项目目标。工具自行暂存和清理，'
@@ -260,12 +411,12 @@ class ExecutorCore:
             dict(type='object',properties=dict(resource_id=dict(type='string'),operation=dict(type='string',enum=['list','release']),
                  environment_id=dict(type='string')),required=['resource_id']),environment,zone='offflow',kind='meta'))
         def scenario(resource_id, operation='list', scenario_id=None, version=None, definition=None, expected_version=None):
-            C.context_resource(self.root,resource_id,'execute')
+            _, _, ws, _ = C.context_resource(self.root,resource_id,'execute')
             from . import test_workroom
             return test_workroom.manage(self.session.dir.name,self.task.get('id'),operation,
-                scenario_id,version,definition,expected_version)
-        registry.add(Tool('test_workroom','按需列出/读取/保存测试场景。内置模板只读，另存到当前任务；更新带expected_version。运行仍用run_project_check的scenario引用，环境复用沿用environment_id。',
-            dict(type='object',properties=dict(resource_id=dict(type='string'),operation=dict(type='string',enum=['list','read','save']),
+                scenario_id,version,definition,expected_version,workspace_path=ws.get('path'))
+        registry.add(Tool('test_workroom','按需列出/读取/保存/删除测试场景（按项目技术栈自动推荐置顶内置模板）。内置模板只读，另存到当前任务；更新/删除带expected_version。运行仍用run_project_check的scenario引用，环境复用沿用environment_id。',
+            dict(type='object',properties=dict(resource_id=dict(type='string'),operation=dict(type='string',enum=['list','read','save','delete']),
                 scenario_id=dict(type='string'),version=dict(type='string'),expected_version=dict(type='string'),
                 definition=dict(type='object',description='name/description/runner(python或command)/script或argv/files/defaults/requires；script/files传源码原文，无需repr或额外JSON编码。不自动安装工具。')),
                 required=['resource_id'],additionalProperties=False),scenario,zone='offflow',kind='meta'))
@@ -277,6 +428,13 @@ class ExecutorCore:
                 description='可选：分流日志，配合after；省略读取合并日志。旧记录可能只有合并日志。')
         registry.add(Tool('read_task_requirements', '按需读取本任务用户原话、补充和答复；工作记录不能撤销用户要求。',
             dict(type='object', properties=dict(after=dict(type='integer'))), self.requirements,
+            zone='offflow', kind='read', readonly=True))
+        registry.add(Tool('read_session_usage',
+            '读取本会话的 Token 与费用拆解（按主对话、子任务、媒体生成分列，且本机单价估算值与服务商实际账单严格分开展示；未配单价时不编造金额）。',
+            dict(type='object', properties={}, additionalProperties=False),
+            lambda: __import__('loop.cost', fromlist=['conversation_breakdown']).conversation_breakdown(
+                self.session.dir.name, self.session.dir
+            ),
             zone='offflow', kind='read', readonly=True))
         registry.add(Tool('read_check_queue', '读取自己的排障尝试及检查回执。没有助手队列；历史通过只证明对应版本。',
             dict(type='object', properties={}, additionalProperties=False), self.read, zone='offflow', kind='read', readonly=True))
@@ -353,8 +511,8 @@ class ExecutorCore:
             'debug': {n for n in registry.names() if 'python_debug' in n},
             'subtasks': {n for n in registry.names() if 'subtask' in n},
             'memory': {n for n in registry.names() if 'memory' in n or n in {'remember','propose_learned_habit','compare_memory_choices'}},
-            'artifacts': {'transform_image','publish_artifact','read_artifact','generate_image','generate_video','read_video_generation'},
-            'history': {'search_conversation_history','read_context_history','read_conversation_dialogue','read_action_evidence','read_correction_evidence','read_project_activity','read_discussion_background','list_project_conversations','read_shared_conversation','fork_conversation'},
+            'artifacts': {'transform_image','publish_artifact','read_artifact','export_artifact_to_project','generate_image','generate_video','read_video_generation','cancel_video_generation'},
+            'history': {'search_conversation_history','read_context_history','read_conversation_dialogue','read_action_evidence','read_correction_evidence','read_project_activity','read_discussion_background','list_project_conversations','read_shared_conversation','fork_conversation','read_session_usage'},
             'workspace': {'manage_worktrees','initialize_code_project','prepare_code_branch','import_public_repository','import_private_repository','download_project_file'},
             'plugins': {n for n in registry.names()
                         if 'plugin' in n or n.startswith('ctx_') or n == 'find_github_repositories'},
@@ -396,6 +554,10 @@ class ExecutorCore:
         core |= advertised & {'inspect_worker_plugins', 'delegate_plugin_worker',
                               'manage_plugin_worker', 'submit_worker_result', 'transcribe_image_batch'}
         selected = set(self.state.get('toolGroups', [])) & set(groups)
+        # 高置信度意图预加载：用户首句已明确指向特定长尾能力（如视频/生图、桌面/浏览器操控、工作树/图谱、断点调试、本地预览、测试工作间）时，
+        # 首轮即提前摆上对应工具组，省去一轮“先开抽屉再等下轮注入定义”的往返延迟，不扩大任何权限，且仍保留 use_tool_group 兜底。
+        preloaded = _infer_preloaded_tool_groups(self._current_demand_text(), groups)
+        selected |= preloaded
         # Explicit acceptance obligations must remain discoverable on resume.
         from . import delivery_review as D
         path, _ = D.storage(self.session.dir.name)
@@ -408,7 +570,9 @@ class ExecutorCore:
         self.budget_groups = groups
         self.budget_base_tools = core | {'use_tool_group'}
         self.budget_required_tools = self.budget_base_tools | (groups['verification'] if verification_required else set())
-        self.budget_requested_groups = set()
+        self.budget_requested_groups = set(preloaded)
+        self._selected_tool_groups = selected
+        self._advertised_tools = advertised
 
         check = registry.get('run_project_check')
         check_parameters = deepcopy(check.parameters) if check else None
@@ -424,9 +588,12 @@ class ExecutorCore:
         def choose(group):
             if group not in groups:
                 raise W.Problem('invalid_tool_group', '选择已列出的工具组')
+            was_enabled = group in selected
             selected.add(group)
             self.budget_requested_groups.add(group)
-            self.state['toolGroups'] = sorted(selected)
+            persisted = set(self.state.get('toolGroups', [])) & set(groups)
+            persisted.add(group)
+            self.state['toolGroups'] = sorted(persisted)
             self.save()
             refresh()
             if group == 'memory' and (not self.session.memory_provider.available or
@@ -475,7 +642,11 @@ class ExecutorCore:
                     group=group,
                     tools=names,
                     availableResources=available_resources,
-                    notice='定义将在下次请求提供；派发 create_subtask 时 resource_ids 请从 availableResources[].id 选取（只读 report 无需目录时可传 []）。',
+                    **({'alreadyEnabled': True, 'guideNote': '操作细则已提供，直接按 availableResources[].id 调用工具即可。'}
+                       if was_enabled else {'guide': _SUBTASKS_PLAYBOOK}),
+                    notice=('子 Agent 工具组已启用，定义已可用；请直接按 availableResources[].id 派发 create_subtask。'
+                            if was_enabled else
+                            '已展开完整子 Agent 工具组（含取消与合并工具，新增定义将在下次请求提供；create_subtask/inspect_subtasks 已可直接调用）。派发时 resource_ids 请从 availableResources[].id 选取（只读 report 无需目录时可传 []）。'),
                 )
             if group == 'desktop':
                 from . import desktop_backend as _DB
@@ -488,26 +659,72 @@ class ExecutorCore:
                     group=group,
                     tools=names,
                     backends=backends,
-                    notice='定义将在下次请求提供；请先调用 desktop_list_targets 确认目标，内置浏览器独立键鼠后台执行不抢输入，主桌面真实键鼠将按授权流程向用户申请。',
+                    **({'alreadyEnabled': True, 'guideNote': '桌面与内置浏览器操作细则已在系统指令或本轮前序回执中提供，直接调用工具即可。'}
+                       if was_enabled else {'guide': _DESKTOP_PLAYBOOK}),
+                    notice=('该工具组已就绪，定义已可用；直接调用 desktop_list_targets 确认目标即可。'
+                            if was_enabled else
+                            '定义将在下次请求提供；请按 guide 调用 desktop_list_targets 确认目标，内置浏览器独立键鼠后台执行不抢输入，主桌面真实键鼠将按授权流程向用户申请。'),
+                )
+            if group == 'workspace' and 'manage_worktrees' not in names:
+                return dict(
+                    ok=True,
+                    group=group,
+                    tools=names,
+                    **({'alreadyEnabled': True} if was_enabled else {}),
+                    notice='当前目录不含 Git 仓库，已自动隐藏工作树管理（manage_worktrees）；如需初始化仓库可用 initialize_code_project。'
+                           + ('该工具组已就绪，定义已可用。' if was_enabled else '定义将在下次请求提供；实际调用仍核对当前授权。'),
+                )
+            if group == 'workspace':
+                return dict(
+                    ok=True,
+                    group=group,
+                    tools=names,
+                    **({'alreadyEnabled': True, 'guideNote': '工作树细则已在系统指令或本轮前序回执中提供，直接调用工具即可。'}
+                       if was_enabled else {'guide': _WORKSPACE_PLAYBOOK}),
+                    notice=('该工具组已就绪，定义已可用；实际调用仍核对当前授权。' if was_enabled
+                            else '定义将在下次请求提供；实际调用仍核对当前授权。'),
+                )
+            machine_guides = {
+                'applications': _APPLICATIONS_PLAYBOOK,
+                'debug': _DEBUG_PLAYBOOK,
+                'workroom': _WORKROOM_PLAYBOOK,
+                'artifacts': _ARTIFACTS_PLAYBOOK,
+                'history': _HISTORY_PLAYBOOK,
+            }
+            if group in machine_guides:
+                return dict(
+                    ok=True,
+                    group=group,
+                    tools=names,
+                    **({'alreadyEnabled': True, 'guideNote': f'{group} 操作细则已在本轮前序回执中提供，直接调用工具即可。'}
+                       if was_enabled else {'guide': machine_guides[group]}),
+                    notice=('该工具组已就绪，定义已可用；实际调用仍核对当前授权。' if was_enabled
+                            else '定义将在下次请求提供；请按 guide 调用工具，实际调用仍核对当前授权。'),
                 )
             return dict(ok=True, group=group, tools=names,
-                notice='定义将在下次请求提供；实际调用仍核对当前授权。')
+                **({'alreadyEnabled': True} if was_enabled else {}),
+                notice=('该工具组已预加载，定义已可用；实际调用仍核对当前授权。' if was_enabled
+                        else '定义将在下次请求提供；实际调用仍核对当前授权。'))
 
-        worker_hint = '/可委派任务核心与子 Agent' if 'inspect_worker_plugins' in advertised else ''
-        skill_hint = 'skills=查询本轮可用技能；' if local_skills else ''
-        imagine_hint = '/Grok Imagine 图片和后台视频生成' if 'generate_image' in advertised else ''
-        atlas_hint = '/查看和保存 Atlas 白话、封存基线与记录改动轮次' if 'atlas_annotate' in advertised else ''
-        subtasks_hint = (
-            'subtasks=子 Agent（并行只读调研 kind=report 或隔离改代码 kind=code，适合多模块分析、大范围代码检索或可并行独立子任务）；'
-            if 'subtasks' in groups else ''
-        )
-        fork_hint = '、fork_conversation 创建普通分支并派发任务' if 'fork_conversation' in advertised else ''
+        worker_hint = '/委派核心' if 'inspect_worker_plugins' in advertised else ''
+        skill_hint = 'skills=技能目录；' if local_skills else ''
+        imagine_hint = '/生图与视频' if 'generate_image' in advertised else ''
+        atlas_hint = '/代码图谱' if 'atlas_annotate' in advertised else ''
+        subtasks_hint = 'subtasks=子 Agent 并行拆派与合并（report/code）；' if 'subtasks' in groups else ''
+        fork_hint = '/分叉会话' if 'fork_conversation' in advertised else ''
+        app_short = application_hint
+        desk_short = 'desktop=桌面应用与内置浏览器观测/操控；' if desktop else ''
         registry.add(Tool('use_tool_group',
-            '先确定要做的动作，再按需取得工具定义。verification=检查记录/必验登记；'
-            'workroom=重复测试场景/准备材料，普通命令与一次性脚本无需启用；recovery=撤销与恢复；'
-            f'debug=Python调试；{application_hint}{desktop_hint}{subtasks_hint}memory=记忆采集/升格；'
-            f'{skill_hint}artifacts=成果/图片{imagine_hint}；history=本会话记录、分支起点、相关会话运行状态/最新公开问答{fork_hint}；'
-            f'workspace=工作树（manage_worktrees 可以查看、按需创建或切换，同一树可做多个任务）/项目/分支/导入仓库/从网址下载文件到项目{atlas_hint}；plugins=已授权插件清单/服务/调用{worker_hint}。不会扩大权限。',
+            '按需开启长尾工具组并返回操作细则（启用后本轮持续可用，不扩权）：'
+            'verification=验收清单与完整检查队列；'
+            'workroom=测试工作间模板与复用环境；'
+            'recovery=文件历史与恢复；'
+            f'debug=Python 断点调试；{app_short}{desk_short}{subtasks_hint}'
+            'memory=长期记忆检索/提案；'
+            f'{skill_hint}artifacts=产物回读/抽帧导出/图片变换{imagine_hint}；'
+            f'history=历史轮次/用量拆解与证据{fork_hint}；'
+            f'workspace=Git 工作树/仓库导入{atlas_hint}；'
+            f'plugins=外部插件与 MCP{worker_hint}。',
             dict(type='object', properties=dict(group=dict(type='string', enum=sorted(groups))), required=['group']),
             choose, zone='offflow', kind='read', readonly=True))
         refresh()
@@ -518,66 +735,61 @@ class ExecutorCore:
         path, _ = D.storage(self.session.dir.name)
         rows = D.load(path)['requirements']
         required = any(row.get('required') and row.get('logicalTaskId') in {None, self.task.get('id')} for row in rows)
-        text = ('\n从用户原话、原文档/调用或fixture取验证输入，串到实际输出；别名与输出标识分开。'
-                '查看项目原图用 read_image，传相对路径；生成投影或裁切时加 view。附件和目录列表用 read_project_resource。'
-                '项目资料入口仅接受资料内相对路径；越界回执只说明该入口的范围。项目外普通路径可用本轮列出的本机读取工具。'
-                '查账户余额用本轮的账户专用工具；没有可用入口时说明原因，指向服务商控制台。勿索取、复制或展示密钥。'
-                '用户要求把读到的文字、数值或机器格式写入指定文件时，文件只写目标内容；来源、解释和不确定项放在答复或回执中。'
-                '沿既有兼容分支扩展，新要求优先；自建预期冲突时先核对依据，不用新实现反过来定义需求。'
-                '返回约定不明先读定义/调用示例，必要时短探查确认，勿连续猜。'
-                '检查失败先定位；探针/环境受阻可说明未验证范围并结束路线，不必逐份修绿。'
-                 '验证修复时，从用户要求或现有契约取输入和预期，修前复现后用同一用例及输入验证修后。'
-                 '单独核对命令退出与断言报告；缺少目标断言结果时按实际覆盖总结。'
-                 '检查回执表示当时的状态。按同一 operationId 的较新回执确认当前状态。'
-                '编辑填文件revision；普通run_project_check省略expected_revision，指定版本取目录的checkRevision或项目projectRevision。'
-                '临时Python用run_project_check(script=正文)，反复使用可保存到可写临时区。'
-                '探查用purpose=exploration；真实失败须报告，打印或退出0不证明验收。'
-                '日志用原process_id和after/query定点读取，不为读日志重跑；环境未变可复用目录。'
-                '\n用图说明流程或分支时，优先在答复正文写 Markdown 的 ```mermaid 围栏，首行使用 flowchart TD，'
-                '节点文字用双引号括住。用户明确要求 PNG 等图片文件时，按要求生成图片成果。'
-                 '正常收尾自动尝试写回可回滚的改动，失败、未执行或未确认的检查只作为结果报告。'
-                 '停止或等待用户时保留草稿。最终答复应区分写回状态、测试覆盖和下一步。'
-                 '后台命令仍在运行时可继续独立工作或如实交代进度，等到实际退出回执后再依赖其结果。命令未结束时草稿不会提前写回。'
-                 '需要向用户说明当前进展时，用用户使用的语言简短说明目的、已有发现或下一步，省略工具名称和内部推理。'
-                 '若工具拒绝写入或执行，告知被拒绝的目标、回执说明的原因及所需权限。')
+        active_groups = set(getattr(self, '_selected_tool_groups', ()) or ()) | set(self.state.get('toolGroups', []))
+        budget_groups = getattr(self, 'budget_groups', {}) or {}
+        advertised_tools = set(getattr(self, '_advertised_tools', ()) or ())
+        text = (
+            '\n【规则优先级（冲突时从高到低）】'
+            '1. 权限与安全边界（授权范围、版本校验、禁止伪造证据或泄漏密钥）；'
+            '2. 用户当前显式要求（语言、格式、只给结论、固定值或指定路径，新要求优先于既有兼容分支）；'
+            '3. 下文默认工作台规程与表达风格。'
+            '\n【对外界面叫法】向用户说明时优先使用右侧名称：'
+            'background-checks/checks→「检查队列」，executor-work→「工作台记录」，'
+            'publish_artifact/artifacts/host.machine-room→「草稿与产物 / 后台任务」，'
+            'host.workroom/test_workroom→「测试工作间」，use_tool_group→「工具组」，'
+            'manage_worktrees→「工作树」，builtin_browser_cdp→「内置浏览器」。'
+            '\n【查证与执行】'
+            '查项目原图用 read_image（传相对路径，需裁切/投影时加 view）；附件和目录用 read_project_resource；项目外普通路径用本机读取工具；查余额用本轮账户专用工具（无入口时指向服务商控制台）。'
+            '编辑须带文件 revision；普通 run_project_check 省略 expected_revision，指定版本取 checkRevision 或 projectRevision；临时 Python 用 script 参数。'
+            '修复问题时从用户原话、现有定义或 fixture 取输入与预期，修前复现、修后用同用例验证，并单独核对退出码与断言报告（打印或退出 0 不等于验收）。'
+            '返回约定不明先读定义或短探查；检查回执按同一 operationId 较新版本为准；读日志用原 process_id 与 after/query 定点拉取，环境未变不重跑。'
+            '\n【交付与汇报】'
+            '用户要求把指定文字/数值/机器格式写入文件时，目标文件只写目标内容，说明与不确定项放答复里。'
+            '画流程图或分支图优先在答复写 Markdown ```mermaid 围栏（首行 flowchart TD，节点文字用双引号）；明确要 PNG 等图片时生成图片成果。'
+            '正常收尾自动尝试写回可回滚改动，停止或等待用户时保留草稿；后台命令运行中可并行独立工作，结果以实际退出回执为准。'
+            '最终答复简明区分写回状态、测试覆盖与下一步；遇到拒绝时说明被拒目标、原因与所需权限。'
+        )
         if self.vision_available:
-            text += ('\n需要精确转写图片中的文字（区分大小写、标点和顺序）时，优先调用 transcribe_image。'
-                     '如果源文件需先渲染，就先生成清晰图片再转写。根据工具返回的正文完成用户要求的交付。')
-        # 仅在父核心主运行且本轮允许派发原生子 Agent 时注入调度指引，避免子任务误触发递归拆派。
+            text += ('\n精确转写图片文字（区分大小写、标点与顺序）优先用 transcribe_image；源文件需先渲染时先产出清晰图片再转写。')
         from . import projects as _P
         _thread = _P.conversation(self.session.dir.name) or {}
-        if 'manage_worktrees' in getattr(self, 'budget_groups', {}).get('workspace', ()):
-            text += ('\n同一工作树可以做多个任务。需要隔离或切回已有工作时，在 workspace 组用 manage_worktrees。'
-                     '各仓工作树独立，附加仓传 resource_id 指定，list 可查仓名和编号。'
-                     '自动模式下首次写入、切分支或使用本机终端时，按项目原目录的当前磁盘内容建立工作树。文件以最新工作位置为准，'
-                     '切换后用相对路径在当前树核对，无须在项目原目录重复写入。')
+        if 'manage_worktrees' in advertised_tools and 'manage_worktrees' in budget_groups.get('workspace', ()):
+            if 'workspace' in active_groups:
+                text += '\n【工作树已就绪】' + _WORKSPACE_PLAYBOOK
+            else:
+                text += '\n需要工作树隔离、切回分支或仓库导入/图谱标注时，调 use_tool_group(group="workspace") 加载工具与细则。'
+        # 仅在父核心主运行且本轮允许派发原生子 Agent 时注入调度指引，避免子任务误触发递归拆派。
         if (
             not _thread.get('subtaskOf')
             and not getattr(self.session, 'continuous_delegation', False)
-            and 'create_subtask' in getattr(self, 'budget_groups', {}).get('subtasks', ())
+            and 'create_subtask' in advertised_tools
+            and 'create_subtask' in budget_groups.get('subtasks', ())
         ):
-            text += (
-                '\n遇到跨多模块调研、大范围只读代码检索、或可拆分成多个互不重叠的独立子任务时，'
-                '先调 use_tool_group(group="subtasks") 取得子 Agent 工具并查看可用资源 ID，再并发调 create_subtask 派发：'
-                '调研/梳理类优先用 kind="report"（只读轻量、无需 expected_revision，resource_ids 填可用资源 ID 或 []）；'
-                '独立代码修改用 kind="code"（传可写代码资源 ID 与 inspect_code(".") 的 projectRevision）。'
-                '派发后可继续独立工作，或用 inspect_subtasks(wait_ms=30000) 等待结果；简单的单文件读写或一两步查询直接自己完成，避免无谓拆派。'
-            )
-        if 'desktop_list_targets' in getattr(self, 'budget_groups', {}).get('desktop', ()):
-            text += (
-                '\n需要查看、点击、测试或操作 Windows 桌面应用、外部浏览器窗口、自建程序、游戏画面或 Modot 内置浏览器网页时，'
-                '先调 use_tool_group(group="desktop") 加载桌面操控工具（不要声称无法操作桌面，也不要用终端搜 Modot 安装目录来代替实际观测）：'
-                '先用 desktop_list_targets 定位目标并区分三种能力：canObserve（能否观测）、canUiaControl（能否后台调用 Windows 控件）、isolatedInput（是否独立键鼠）。'
-                'isolatedInput=false 只说明没有独立键鼠，普通 Windows 控件仍可直接通过 desktop_act 的 invoke/select/set_value 后台操作，无需借用真实鼠标。'
-                '用户指明现有外部窗口且要求不借鼠标时，直接瞄准该目标窗口操作（切勿转去观测最小化的 Modot 自身或悄悄改用真键鼠坐标）；若外部浏览器只暴露外层工具栏而读不到网页行（documentFound=false 或无对应行），请如实说明已看到该窗口但暂未拿到可直接点击的网页行。'
-                '若要在 Modot 内置浏览器打开网页（即便当前 0 个标签），直接调 desktop_open_page(url) 创建独立隔离页（不继承外部 Chrome 登录；需登录时用 desktop_request_input(mode="human_step") 请用户在该标签登录后继续），已有标签用 desktop_act(action="navigate")。'
-                '点开邮件或详情页后，必须再次 desktop_observe 并核对 pageText/contentText 真实正文，不得只凭列表标题或一次点击回执声称已读完；'
-                '面对微信、Qt 或自绘画布等缺乏标准控件树的窗口：优先用 desktop_observe(capture="window"/"region", ocr="auto") 获取带像素框的本地 OCR 文本（字小时用 capture="region" 自动放大），'
-                '点击列表项或按钮优先用 desktop_act(action="click_text", text="...", region_bounds=...) 按当前实时画面文字定位，避免记旧坐标点错行；'
-                '坐标点击务必传 snapshot_version 以便窗口变尺寸时自动作废旧坐标；查看长聊天/长列表优先用 desktop_act(action="scroll_read", direction="up"/"down", pages=3, region_bounds=...) 自动翻页去重拼接，不要靠单张截图猜全文；'
-                '画面中看到的表情包、直播卡片、短视频或文件压缩包若未实际点开，必须如实说明仅看到它们存在而未打开核验。'
-                '标准界面优先 capture="none"，自绘画布/纯视觉按需 capture="region"/"window"；管理员窗口用 elevated_uac 提权，外部写盘须传 may_write_disk=true 与 save_destination 且不得声称可回滚。'
-            )
+            if 'subtasks' in active_groups:
+                text += '\n【子 Agent 已就绪】' + _SUBTASKS_PLAYBOOK
+            else:
+                text += (
+                    '\n跨多模块只读调研或可拆成独立并行任务时，调 use_tool_group(group="subtasks") 查看可用资源 ID 与细则，'
+                    '再派发 create_subtask（调研优先 kind="report"，隔离改码用 kind="code"）；简单读写直接自己完成。'
+                )
+        if 'desktop_list_targets' in advertised_tools and 'desktop_list_targets' in budget_groups.get('desktop', ()):
+            if 'desktop' in active_groups:
+                text += '\n【桌面与内置浏览器已就绪（无需再开 desktop 工具组）】' + _DESKTOP_PLAYBOOK
+            else:
+                text += (
+                    '\n需要查看、点击、测试 Windows 桌面应用、外部浏览器或 Modot 内置浏览器网页时，'
+                    '调 use_tool_group(group="desktop") 加载桌面操控工具与操作细则（勿声称无法操作桌面，也勿用终端搜安装目录代替观测）。'
+                )
         if self.worker_options:
             text += ('\n任务核心用用户选定的另一模型补足父核心不擅长的专项能力。'
                      '子 Agent 沿用父核心的主模型配置，代劳父核心能做的耗时工作。'
@@ -630,7 +842,7 @@ class ExecutorCore:
         return dict(ok=True, taskId=full['taskId'], demandRevision=full['demandRevision'],
                     versions=full['versions'], checks=selected[:8], issues=dict(issues[:12]), pending=full['pending'],
                     history=dict(checkCount=full.get('checkCount',len(checks)), omittedOpenIssues=max(0,len(issues)-12),
-                                 readTool='read_check_queue'))
+                                 readTool='read_check_queue', readToolGroup='verification'))
 
     @staticmethod
     def _latest_checks(full):
@@ -755,7 +967,7 @@ class ExecutorCore:
                 return checkout['resourceId']
             return job['args'].get('resource_id')
 
-        file_writes = {'edit_project_file','write_project_file','create_project_file','delete_project_file','download_project_file'}
+        file_writes = {'edit_project_file','write_project_file','create_project_file','delete_project_file','download_project_file','export_artifact_to_project'}
         written = {resource_of(job) for job in jobs
             if job['name'] in file_writes
             and (results.get(job['i'], ({}, 0))[0] or {}).get('ok') is not False}
@@ -859,7 +1071,8 @@ class ExecutorCore:
             if not op.get('backgroundYielded') and aid in self.state['checks']:
                 continue
             stamp = W.digest(json.dumps(out, sort_keys=True, ensure_ascii=False).encode())
-            if self.state['checks'].get(aid, {}).get('resultVersion') != stamp:
+            already_observed = self.state['checks'].get(aid, {}).get('resultVersion') == stamp
+            if not already_observed:
                 args = op.get('backgroundArgs') or dict(op['target'], resource_id=op['resourceId'])
                 self.observe([dict(name='run_project_check', args=args, action_id=aid, i=0)], {0:(out,0)})
                 if aid in self.state['checks']:
@@ -888,7 +1101,32 @@ class ExecutorCore:
                 if seen:
                     continue
             view['_harnessEvidence'] = dict(actionId=aid, runId=op['source']['runId'])
-            facts[op['id']] = view
+            # 属于更早已完成轮次且已被先前轮次观测过的旧检查，在新一轮里折叠为一行摘要（且同轮内保持幂等），
+            # 避免每轮重复塞入大段沙箱日志与路径；本轮首次到达或尚未观测过的终态仍保留完整回执。
+            prior_retained = retained.get(op['id'])
+            collapse_historical = (
+                bool(self.task.get('previousRunId'))
+                and op['source'].get('runId') != self.session.run_id
+                and (
+                    (isinstance(prior_retained, dict) and prior_retained.get('historicalSummary') is True)
+                    or (prior_retained is None and already_observed)
+                )
+            )
+            if collapse_historical:
+                execution = view.get('execution') if isinstance(view.get('execution'), dict) else {}
+                compact = {
+                    'operationId': op['id'],
+                    'resourceId': op['resourceId'],
+                    'state': execution.get('state') or op.get('state'),
+                    'exitCode': execution.get('exitCode'),
+                    'summary': str(view.get('summary') or op.get('label') or '')[:120],
+                    'historicalSummary': True,
+                    'note': '更早轮次已结束检查的一行摘要；如需完整日志可调用 read_check_output。',
+                    '_harnessEvidence': view['_harnessEvidence'],
+                }
+                facts[op['id']] = compact
+            else:
+                facts[op['id']] = view
         if facts:
             append_state_update(messages, 'background-checks', dict(taskId=self.task.get('id'), checks=facts))
 

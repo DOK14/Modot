@@ -5,15 +5,19 @@ import { useEffect, useId, useRef } from "react";
 import type { OpticalEyeMode } from "./timelineSummaries";
 import "./modot-thinking-eye.css";
 
+export type EyeChoreographyPhase = "ingesting" | "digesting" | "expelling";
+
 export function ModotThinkingEye({
   size = "md",
   mode = "thinking",
   pulseKey,
+  choreographyPhase,
   className,
 }: {
   size?: "sm" | "md" | "lg";
   mode?: OpticalEyeMode;
   pulseKey?: number;
+  choreographyPhase?: EyeChoreographyPhase;
   className?: string;
 }) {
   const uid = useId().replace(/:/g, "");
@@ -26,6 +30,7 @@ export function ModotThinkingEye({
   const pulseRingRef = useRef<SVGCircleElement>(null);
   const prevMode = useRef<OpticalEyeMode | null>(null);
   const prevPulseKey = useRef<number>(pulseKey ?? 0);
+  const prevPhase = useRef<EyeChoreographyPhase | undefined>(undefined);
 
   // 状态切换（等待 / 思考 / 扫描 / 编辑 / 运行 / 恢复）时触发柔和的果冻弹性微冲量，
   // 让光学核心的形态衔接自然灵动，不生硬卡顿。
@@ -35,6 +40,7 @@ export function ModotThinkingEye({
     const node = jellyRef.current;
     if (
       !node ||
+      choreographyPhase ||
       previous === null ||
       previous === mode ||
       document.documentElement.dataset.interfaceMode === "minimal" ||
@@ -53,14 +59,109 @@ export function ModotThinkingEye({
       { duration: 460, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
     );
     return () => anim.cancel();
-  }, [mode]);
+  }, [mode, choreographyPhase]);
 
-  // 收到用户插话时触发柔和的接收回波脉冲：光瞳轻度收束响应 + 细暖光环向外扩散，直观反馈「已听见并准备调整」。
+  // 插话三拍活体编排：吞入（张合+内收光环）→ 消化（两拍果冻咀嚼脉动）→ 排出（轻弹回冲+外扩光环）。
+  useEffect(() => {
+    const previous = prevPhase.current;
+    prevPhase.current = choreographyPhase;
+    if (
+      !choreographyPhase ||
+      choreographyPhase === previous ||
+      document.documentElement.dataset.interfaceMode === "minimal" ||
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    ) {
+      return;
+    }
+    const animations: Animation[] = [];
+    const node = jellyRef.current;
+    const ring = pulseRingRef.current;
+
+    if (choreographyPhase === "ingesting") {
+      if (node) {
+        animations.push(
+          node.animate(
+            [
+              { transform: "scale(1, 1)" },
+              { transform: "scale(1.22, 0.85)", offset: 0.34 },
+              { transform: "scale(0.84, 1.18)", offset: 0.72 },
+              { transform: "scale(1.04, 0.96)", offset: 0.9 },
+              { transform: "scale(1, 1)" },
+            ],
+            { duration: 460, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+          ),
+        );
+      }
+      if (ring) {
+        // 光环向内收缩吸入镜头中心，呼应气泡被光学眼「吃进去」。
+        animations.push(
+          ring.animate(
+            [
+              { transform: "scale(1.56)", opacity: 0 },
+              { transform: "scale(1.16)", opacity: 0.88, offset: 0.34 },
+              { transform: "scale(0.58)", opacity: 0 },
+            ],
+            { duration: 460, easing: "cubic-bezier(0.32, 0, 0.2, 1)" },
+          ),
+        );
+      }
+    } else if (choreographyPhase === "digesting") {
+      if (node) {
+        // 两拍从容的果冻咀嚼呼吸，传达「正在吸收消化」。
+        animations.push(
+          node.animate(
+            [
+              { transform: "scale(1, 1)" },
+              { transform: "scale(1.14, 0.88)", offset: 0.22 },
+              { transform: "scale(0.89, 1.12)", offset: 0.46 },
+              { transform: "scale(1.1, 0.91)", offset: 0.7 },
+              { transform: "scale(0.95, 1.05)", offset: 0.88 },
+              { transform: "scale(1, 1)" },
+            ],
+            { duration: 620, easing: "cubic-bezier(0.37, 0, 0.63, 1)" },
+          ),
+        );
+      }
+    } else if (choreographyPhase === "expelling") {
+      if (node) {
+        // 吐出旧段与定锚插话瞬间做柔和的向上推离与回弹。
+        animations.push(
+          node.animate(
+            [
+              { transform: "scale(0.88, 1.14)" },
+              { transform: "scale(1.15, 0.87)", offset: 0.32 },
+              { transform: "scale(0.96, 1.04)", offset: 0.68 },
+              { transform: "scale(1, 1)" },
+            ],
+            { duration: 480, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+          ),
+        );
+      }
+      if (ring) {
+        animations.push(
+          ring.animate(
+            [
+              { transform: "scale(0.82)", opacity: 0.18 },
+              { transform: "scale(1.1)", opacity: 0.85, offset: 0.26 },
+              { transform: "scale(1.52)", opacity: 0 },
+            ],
+            { duration: 520, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+          ),
+        );
+      }
+    }
+    return () => {
+      for (const anim of animations) anim.cancel();
+    };
+  }, [choreographyPhase]);
+
+  // 收到非编排场景插话（如正文阶段/无前置舞台）时触发轻柔的接收回波脉冲。
   useEffect(() => {
     const nextPulse = pulseKey ?? 0;
     const prevPulse = prevPulseKey.current;
     prevPulseKey.current = nextPulse;
     if (
+      choreographyPhase ||
       nextPulse <= 0 ||
       nextPulse === prevPulse ||
       document.documentElement.dataset.interfaceMode === "minimal" ||
@@ -107,24 +208,25 @@ export function ModotThinkingEye({
       className={`modot-thinking-eye modot-thinking-eye--${size}${className ? ` ${className}` : ""}`}
       data-modot-thinking-eye
       data-eye-mode={mode}
+      data-eye-phase={choreographyPhase}
       aria-hidden="true"
     >
       <span className="modot-eye-jelly" ref={jellyRef}>
         <svg className="modot-thinking-eye-svg" viewBox="0 0 64 64" width="100%" height="100%" focusable="false">
           <defs>
-            <radialGradient id={lensGradId} cx="42%" cy="34%" r="68%">
-              <stop offset="0%" stopColor="#262230" />
-              <stop offset="56%" stopColor="#13121A" />
-              <stop offset="100%" stopColor="#08080D" />
+            <radialGradient id={lensGradId} cx="40%" cy="30%" r="72%">
+              <stop offset="0%" stopColor="#322C42" />
+              <stop offset="52%" stopColor="#12111B" />
+              <stop offset="100%" stopColor="#050509" />
             </radialGradient>
-            <radialGradient id={irisGradId} cx="44%" cy="40%" r="58%">
+            <radialGradient id={irisGradId} cx="38%" cy="34%" r="64%">
               <stop offset="0%" stopColor="#FFFFFF" />
-              <stop offset="78%" stopColor="#FAF8F6" />
-              <stop offset="100%" stopColor="#EDE8E3" />
+              <stop offset="68%" stopColor="#FBF9F6" />
+              <stop offset="100%" stopColor="#DFD7CE" />
             </radialGradient>
-            <linearGradient id={glassGradId} x1="18%" y1="14%" x2="72%" y2="74%">
-              <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.44" />
-              <stop offset="48%" stopColor="#FFFFFF" stopOpacity="0.08" />
+            <linearGradient id={glassGradId} x1="16%" y1="12%" x2="74%" y2="76%">
+              <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.58" />
+              <stop offset="46%" stopColor="#FFFFFF" stopOpacity="0.14" />
               <stop offset="100%" stopColor="#FFFFFF" stopOpacity="0" />
             </linearGradient>
             <clipPath id={clipId}>
@@ -161,42 +263,58 @@ export function ModotThinkingEye({
           />
 
           <g clipPath={`url(#${clipId})`}>
-            {/* 恒速精密扫描弧：跨状态不改周期，避免角度瞬移跳帧 */}
+            {/* 恒速精密扫描弧：适度加粗提亮，在 26px 尺寸下仍清晰可见精密光学转动 */}
             <circle
               className="modot-eye-scan"
               cx="32"
               cy="32"
-              r="19.6"
+              r="19.3"
               fill="none"
-              strokeWidth="1.7"
+              strokeWidth="2.4"
               strokeLinecap="round"
-              strokeDasharray="19 21 7 25 14 37"
+              strokeDasharray="21 20 8 24 15 34"
             />
             {/* 反向慢旋内刻度细环，营造光学仪器景深 */}
             <circle
               className="modot-eye-reticle"
               cx="32"
               cy="32"
-              r="15.8"
+              r="15.3"
               fill="none"
-              strokeWidth="1"
+              strokeWidth="1.35"
               strokeLinecap="round"
-              strokeDasharray="4 14 11 18 5 24"
+              strokeDasharray="5 13 11 16 6 22"
             />
 
-            {/* 纯净无斑点的白色光学瞳孔核心：在玻璃罩后方柔和巡视与果冻呼吸 */}
+            {/* 纯净无橙点的珍珠白光学瞳孔核心：精修比例并搭配清晰光晕与微扫视，在玻璃罩后方灵动有神 */}
             <g className="modot-eye-gaze">
               <g className="modot-eye-shutter">
-                <circle className="modot-eye-halo" cx="32" cy="32" r="14.4" />
-                <circle className="modot-eye-iris" cx="32" cy="32" r="11" fill={`url(#${irisGradId})`} />
+                <circle className="modot-eye-halo" cx="32" cy="32" r="13.4" />
+                <circle className="modot-eye-iris" cx="32" cy="32" r="9.4" fill={`url(#${irisGradId})`} />
+                <circle
+                  cx="29"
+                  cy="28.6"
+                  r="2.4"
+                  fill="#FFFFFF"
+                  fillOpacity="0.92"
+                />
               </g>
             </g>
 
-            {/* 固定在镜头玻璃表面的上弧反光：光瞳在玻璃后方转动，建立真实 3D 光学质感 */}
+            {/* 固定在镜头玻璃表面的上弧反光与下缘微回光：光瞳在玻璃后方转动，建立真实 3D 光学质感 */}
             <path
               className="modot-eye-glass"
-              d="M15.5 24.5 A19 19 0 0 1 44.5 16.5 A22 22 0 0 0 18.5 28.5 Z"
+              d="M14.5 24.5 A19.5 19.5 0 0 1 45.5 15.8 A22 22 0 0 0 18.2 29 Z"
               fill={`url(#${glassGradId})`}
+            />
+            <path
+              className="modot-eye-glass"
+              d="M36 49.5 A18 18 0 0 0 49.2 37.5"
+              fill="none"
+              stroke="#FFFFFF"
+              strokeOpacity="0.22"
+              strokeWidth="1.5"
+              strokeLinecap="round"
             />
           </g>
           {/* 收到插话时向外扩散的柔和接收光环，默认完全透明不占视觉 */}

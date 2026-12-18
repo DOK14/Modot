@@ -48,9 +48,16 @@
 .legacy-conversation .conversation-message-footer {
   display:flex;
   align-items:center;
+  flex-wrap:wrap;
+  gap:6px;
   min-width:0;
   color:var(--fg-subtle);
   font-size:var(--text-2xs);
+}
+.legacy-conversation .conversation-message-footer > :not(:first-child)::before {
+  content:"·";
+  margin-inline-end:6px;
+  opacity:.6;
 }
 .legacy-conversation .conversation-message-footer .ts {
   margin-top:0;

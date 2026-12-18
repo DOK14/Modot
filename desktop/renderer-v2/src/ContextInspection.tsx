@@ -22,6 +22,226 @@ const resourceKinds = new Map([
   ["attachment", "附件"],
 ]);
 
+interface UsageBucket {
+  calls: number;
+  promptTokens: number;
+  completionTokens: number;
+  reasoningTokens?: number;
+  cacheHitTokens: number;
+  totalTokens: number;
+  missingUsageCalls: number;
+  estimatedCost: number | null;
+  unpricedCalls: number;
+  unpricedModels?: string[];
+  summaryCalls?: number;
+  summaryTokens?: number;
+  byModel?: Array<{
+    model: string;
+    calls: number;
+    promptTokens: number;
+    completionTokens: number;
+    reasoningTokens?: number;
+    cacheHitTokens: number;
+    totalTokens: number;
+    estimatedCost: number | null;
+    currency: string;
+    unpricedCalls: number;
+  }>;
+}
+
+interface SessionUsageResponse {
+  ok: boolean;
+  conversationId: string;
+  main: UsageBucket;
+  subtasks: UsageBucket & {
+    count: number;
+    items: Array<{
+      childId: string;
+      kind: string;
+      state: string;
+      goal: string;
+      calls: number;
+      totalTokens: number;
+      estimatedCost: number | null;
+    }>;
+  };
+  media: {
+    totalItems: number;
+    videoCount: number;
+    videoCountsByState: Record<string, number>;
+    completedVideoSeconds: number;
+    imageCount: number;
+    estimatedCost: null;
+    billingNote: string;
+  };
+  totals: {
+    llmCalls: number;
+    promptTokens: number;
+    completionTokens: number;
+    reasoningTokens?: number;
+    cacheHitTokens: number;
+    totalTokens: number;
+    missingUsageCalls: number;
+    mediaItems: number;
+  };
+  costEstimate: {
+    currency: string;
+    estimatedTotal: number | null;
+    mainEstimated: number | null;
+    subtasksEstimated: number | null;
+    mediaEstimated: null;
+    pricedCalls: number;
+    unpricedCalls: number;
+    unpricedModels: string[];
+    isPartial: boolean;
+    priceFileConfigured: boolean;
+    priceFilePath?: string;
+    priceConfigHint?: string;
+    disclaimer: string;
+  };
+  actualBilling: {
+    available: boolean;
+    source: string;
+    note: string;
+  };
+}
+
+function formatMoney(amount: number | null | undefined, currency: string): string {
+  if (amount === null || amount === undefined) return "未配单价";
+  const prefix = currency === "USD" ? "$" : `${currency} `;
+  return `${prefix}${amount.toFixed(amount < 0.01 ? 6 : 4)}`;
+}
+
+function SessionUsageBreakdown({ conversationId, enabled }: { conversationId: string; enabled: boolean }) {
+  const usageQuery = useQuery<SessionUsageResponse>({
+    queryKey: ["session-usage-breakdown", conversationId],
+    enabled,
+    retry: false,
+    queryFn: () => api<SessionUsageResponse>(`/api/v2/conversations/threads/${queryString(conversationId)}/usage`),
+  });
+  const u = usageQuery.data;
+  const currency = u?.costEstimate.currency || "USD";
+
+  return (
+    <details className="context-inspection-usage" data-usage-breakdown>
+      <summary>
+        Token 与费用拆解
+        {u && (
+          <span className="context-inspection-usage-summary-meta">
+            {u.totals.totalTokens.toLocaleString()} token
+            {u.media.totalItems > 0 ? ` · 媒体 ${u.media.totalItems} 项` : ""}
+          </span>
+        )}
+      </summary>
+      {usageQuery.isFetching && !u && <p role="status">正在统计本会话 Token 与媒体开销…</p>}
+      {usageQuery.isError && <p role="alert">暂无法读取用量统计：{usageQuery.error.message}</p>}
+      {u && (
+        <div className="context-inspection-usage-body">
+          <table className="context-inspection-usage-table">
+            <thead>
+              <tr>
+                <th>来源</th>
+                <th>次数 / 项数</th>
+                <th>输入</th>
+                <th>输出</th>
+                <th>缓存命中</th>
+                <th>本机估算</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>
+                  主对话
+                  {!!u.main.summaryCalls && <small className="context-usage-sub">（含整理 {u.main.summaryCalls} 次）</small>}
+                </td>
+                <td>{u.main.calls} 次</td>
+                <td>{u.main.promptTokens.toLocaleString()}</td>
+                <td>
+                  {u.main.completionTokens.toLocaleString()}
+                  {!!u.main.reasoningTokens && <small className="context-usage-sub">（含思考 +{u.main.reasoningTokens.toLocaleString()}）</small>}
+                </td>
+                <td>{u.main.cacheHitTokens.toLocaleString()}</td>
+                <td>{formatMoney(u.costEstimate.mainEstimated, currency)}</td>
+              </tr>
+              <tr>
+                <td>子任务</td>
+                <td>{u.subtasks.count} 个 / {u.subtasks.calls} 次</td>
+                <td>{u.subtasks.promptTokens.toLocaleString()}</td>
+                <td>
+                  {u.subtasks.completionTokens.toLocaleString()}
+                  {!!u.subtasks.reasoningTokens && <small className="context-usage-sub">（含思考 +{u.subtasks.reasoningTokens.toLocaleString()}）</small>}
+                </td>
+                <td>{u.subtasks.cacheHitTokens.toLocaleString()}</td>
+                <td>{u.subtasks.calls ? formatMoney(u.costEstimate.subtasksEstimated, currency) : "—"}</td>
+              </tr>
+              <tr>
+                <td>媒体生成</td>
+                <td>视频 {u.media.videoCount} · 图片 {u.media.imageCount}</td>
+                <td>—</td>
+                <td>{u.media.completedVideoSeconds > 0 ? `${u.media.completedVideoSeconds}s 成片` : "—"}</td>
+                <td>—</td>
+                <td>按次/按秒（看实账）</td>
+              </tr>
+            </tbody>
+          </table>
+
+          <div className="context-inspection-billing-split">
+            <div className="context-inspection-billing-card" data-billing-kind="estimate">
+              <h4>本机估算费用</h4>
+              <strong>
+                {u.costEstimate.estimatedTotal !== null
+                  ? formatMoney(u.costEstimate.estimatedTotal, currency)
+                  : "未配单价（不估算金额）"}
+              </strong>
+              {u.costEstimate.isPartial && (
+                <p className="context-usage-note">
+                  部分未计入：
+                  {u.costEstimate.unpricedCalls > 0 && `未配单价 ${u.costEstimate.unpricedCalls} 次`}
+                  {u.totals.missingUsageCalls > 0 && ` · 无 usage ${u.totals.missingUsageCalls} 次`}
+                  {u.media.totalItems > 0 && ` · 媒体 ${u.media.totalItems} 项`}
+                </p>
+              )}
+              {!!u.costEstimate.unpricedModels.length && (
+                <p className="context-usage-note">
+                  未配单价模型：{u.costEstimate.unpricedModels.join("、")}
+                </p>
+              )}
+              {!u.costEstimate.priceFileConfigured && u.costEstimate.priceFilePath && (
+                <p className="context-usage-note">
+                  配置路径：<code>{u.costEstimate.priceFilePath}</code>（或运行 <code>bin/cost.py set</code>）
+                </p>
+              )}
+              <p className="context-usage-note">{u.costEstimate.disclaimer}</p>
+            </div>
+            <div className="context-inspection-billing-card" data-billing-kind="actual">
+              <h4>服务商实际账单</h4>
+              <strong>以服务商控制台为准</strong>
+              <p className="context-usage-note">{u.actualBilling.note}</p>
+              {u.media.totalItems > 0 && <p className="context-usage-note">{u.media.billingNote}</p>}
+            </div>
+          </div>
+
+          {!!u.main.byModel?.length && (
+            <div className="context-inspection-usage-models">
+              <h5>主对话按模型分布</h5>
+              <ul>
+                {u.main.byModel.map(row => (
+                  <li key={row.model}>
+                    <code>{row.model}</code> · {row.calls} 次 · 入 {row.promptTokens.toLocaleString()} / 出 {row.completionTokens.toLocaleString()}
+                    {!!row.reasoningTokens && ` / 思考 ${row.reasoningTokens.toLocaleString()}`}
+                    {row.cacheHitTokens > 0 && `（缓存命中 ${row.cacheHitTokens.toLocaleString()}）`}
+                    {" · "}总计 {row.totalTokens.toLocaleString()} · {formatMoney(row.estimatedCost, row.currency)}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      )}
+    </details>
+  );
+}
+
 // `context_inspection.py` 同时提供请求列表与整理记录，两个偏移各自翻页；快照 ID 为空时由后端选择默认请求。
 function readContextView(conversationId: string, snapshotId: string, offset: number, checkpointOffset: number) {
   return api<ContextView>(
@@ -501,6 +721,7 @@ export function ContextInspection({
       {ready && !snapshot && <p role="status">尚无可核对的请求快照。</p>}
       {snapshot && <RequestSnapshot key={JSON.stringify([conversationId, snapshot.id, snapshot.requestVersion, snapshot.checkpointId])}
         snapshot={snapshot} conversationId={conversationId}/>}
+      <SessionUsageBreakdown conversationId={conversationId} enabled={open}/>
       <details>
         <summary>上下文整理记录 · {data?.totalCheckpoints ?? 0}</summary>
         {ready && !data.checkpoints?.length && <p>这一页没有保留的整理记录。</p>}

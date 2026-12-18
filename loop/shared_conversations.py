@@ -137,7 +137,7 @@ def create(source_id, sv, body=None, *, title=None):
     expected_generation = payload.get("generation")
     path = _directory(source_id) / "events.jsonl"
     if position is None:
-        rows, _, meta = event_index.page(path, tail=True, limit=1)
+        rows, _, meta = event_index.page(path, tail=True, limit=1, background_verify=False)
         if meta.get("catchingUp"):
             raise W.Problem("history_indexing", "历史正在建立索引，请稍后再创建分支", 425)
         last = rows[-1] if rows else {}
@@ -146,7 +146,7 @@ def create(source_id, sv, body=None, *, title=None):
             raise W.Problem("invalid_cursor", "分支起点位置无效")
         if expected_generation is not None and not isinstance(expected_generation, str):
             raise W.Problem("invalid_cursor", "分支版本标识无效")
-        rows, _, meta = event_index.page(path, after_position=position - 1, limit=1)
+        rows, _, meta = event_index.page(path, after_position=position - 1, limit=1, background_verify=False)
         if meta.get("catchingUp"):
             raise W.Problem("history_indexing", "历史正在建立索引，请稍后再创建分支", 425)
         if expected_generation is not None and expected_generation != meta["generation"]:
@@ -301,7 +301,7 @@ def _run_task(directory, status, events):
     # 长任务的开头可能已经翻出最近几页，按记录的序号只取这一条。
     seq = status.get("taskInputSeq")
     if event is None and seq:
-        rows, _, _ = event_index.page(directory / "events.jsonl", after=seq - 1, limit=1)
+        rows, _, _ = event_index.page(directory / "events.jsonl", after=seq - 1, limit=1, background_verify=False)
         if rows and rows[0]["seq"] == seq and rows[0].get("act") == "task_input" and _main_event(rows[0], run):
             event = rows[0]
     if not event or event.get("selection") in ("aside", "unresolved", "pending") or not event.get("title"):
@@ -371,9 +371,9 @@ def read(reader_id, conversation_id=None, *, before=None, generation=None, posit
     # Bound work even for a thread containing thousands of non-public tool events.
     for _ in range(4):
         if position is None:
-            rows, _, meta = event_index.page(path, tail=True, limit=96, before_position=before)
+            rows, _, meta = event_index.page(path, tail=True, limit=96, before_position=before, background_verify=False)
         else:
-            rows, _, meta = event_index.page(path, after_position=position-1, limit=1)
+            rows, _, meta = event_index.page(path, after_position=position-1, limit=1, background_verify=False)
         if ((origin and origin["before"] and origin["generation"] != meta["generation"])
                 or generation is not None and generation != meta["generation"]):
             raise W.Problem("history_changed", "源记录已变化，请重新定位", 409)

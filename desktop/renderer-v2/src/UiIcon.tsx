@@ -45,6 +45,7 @@ import {
   PanelLeft,
   PanelRight,
   Paperclip,
+  Play,
   Plus,
   RotateCw,
   Save,
@@ -83,6 +84,7 @@ const iconMap = {
   gear: Settings,
   send: ArrowUp,
   stop: Square,
+  play: Play,
   plus: Plus,
   activity: Activity,
   extensions: Blocks,
@@ -150,7 +152,7 @@ export function UiIcon({
 }) {
   const Icon = iconMap[name];
   const spec = sizeSpecs[size];
-  const filled = name === "stop";
+  const filled = name === "stop" || name === "play";
   return (
     <Icon
       size={spec.px}

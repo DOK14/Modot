@@ -12,7 +12,21 @@ type DispatchReceipt = {
   response?: {messageText?: string; error?: string; out?: {runId?: string; error?: string; code?: string}};
 };
 
-function FollowupRow({owner, id, items}: {owner: string; id: string; items: readonly ConversationItem[]}) {
+function FollowupRow({
+  owner,
+  id,
+  items,
+  suppressedByPending,
+  onRunId,
+  onReleasePending,
+}: {
+  owner: string;
+  id: string;
+  items: readonly ConversationItem[];
+  suppressedByPending?: boolean;
+  onRunId?: (followupId: string, runId: string) => void;
+  onReleasePending?: (followupId: string) => void;
+}) {
   const {t} = useUiLanguage();
   const query = useQuery({
     queryKey: ["followup-receipt", owner, id],
@@ -32,8 +46,22 @@ function FollowupRow({owner, id, items}: {owner: string; id: string; items: read
   const run = op?.response?.out?.runId;
   const shown = op?.state === "completed" && !!run && items.some(item =>
     item.role === "user" && parentEvent(item.event) && item.event.run_id === run);
+  const failedOrUnknown =
+    query.isError ||
+    (!!op && op.state !== "queued" && op.state !== "processing" && op.state !== "completed") ||
+    (op?.state === "completed" && !run);
   useEffect(() => { if (shown) trackFollowup(owner, id, false); }, [owner, id, shown]);
-  if (shown) return null;
+  useEffect(() => {
+    if (suppressedByPending && op?.state === "completed" && run) {
+      onRunId?.(id, run);
+    }
+  }, [suppressedByPending, op?.state, run, id, onRunId]);
+  useEffect(() => {
+    if (suppressedByPending && failedOrUnknown) {
+      onReleasePending?.(id);
+    }
+  }, [suppressedByPending, failedOrUnknown, id, onReleasePending]);
+  if (shown || (suppressedByPending && !failedOrUnknown)) return null;
   const waiting = !op || op.state === "queued" || op.state === "processing";
   const status = op?.state === "completed" ? t("已启动") :
     op?.state === "unknown" || query.isError ? t("派发结果待核对") :
@@ -55,7 +83,19 @@ function FollowupRow({owner, id, items}: {owner: string; id: string; items: read
   </article>;
 }
 
-export function QueuedFollowups({owner, items}: {owner: string; items: readonly ConversationItem[]}) {
+export function QueuedFollowups({
+  owner,
+  items,
+  ownedFollowupId,
+  onFollowupRunId,
+  onReleasePending,
+}: {
+  owner: string;
+  items: readonly ConversationItem[];
+  ownedFollowupId?: string;
+  onFollowupRunId?: (followupId: string, runId: string) => void;
+  onReleasePending?: (followupId: string) => void;
+}) {
   const [ids, setIds] = useState(() => followupIds(owner));
   useEffect(() => {
     const update = () => setIds(followupIds(owner));
@@ -71,5 +111,17 @@ export function QueuedFollowups({owner, items}: {owner: string; items: readonly 
       window.removeEventListener("storage", storageChanged);
     };
   }, [owner]);
-  return <>{ids.map(id => <FollowupRow key={id} owner={owner} id={id} items={items}/>)}</>;
+  return <>
+    {ids.map(id => (
+      <FollowupRow
+        key={id}
+        owner={owner}
+        id={id}
+        items={items}
+        suppressedByPending={!!ownedFollowupId && ownedFollowupId === id}
+        onRunId={onFollowupRunId}
+        onReleasePending={onReleasePending}
+      />
+    ))}
+  </>;
 }

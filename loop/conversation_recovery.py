@@ -61,7 +61,10 @@ def candidates(runs):
 def before_shutdown(server):
     # Stopping background jobs can revoke their pending approvals. Remember
     # that the user still had a decision to make before that cleanup begins.
-    for ticket in candidates(server.RUNS):
+    runs = getattr(server, "RUNS", None)
+    if not runs:
+        return
+    for ticket in candidates(runs):
         if permissions.waiting_for_run(ticket.stem, recovering=True):
             ticket.unlink(missing_ok=True)
 
@@ -171,7 +174,7 @@ def resume_context(session, state, messages, bindings, root, withheld, unconfirm
     run = state["run_id"]
     session.task_handoff = TaskHandoff(root, task["id"], run, session.run_id)
     writes = list(visible_writes(state.get("interruptedWrites", []), task.get("readBindings"), bindings))
-    if state.get("status") == "paused":
+    if state.get("status") in {"paused", "interrupted"}:
         note = ("上次任务已暂停，现在按用户要求继续原任务。沿用原要求和已有回执。"
                 "已成功的动作不要重复执行，结果不确定的先核对实际状态。")
     else:

@@ -1,11 +1,27 @@
-// 管理当前会话的草稿、独立的临时产物和已写回的版本。
-import { useState } from "react";
+// 管理当前会话的草稿、独立的临时产物、已写回的版本与会话成果/视频任务。
+import { useEffect, useState } from "react";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ConversationFileLink } from "./ResourceLinks";
 import { useUiLanguage } from "./UiLanguage";
 import { api } from "./client";
+import type { Artifact, ArtifactRead } from "./generated";
 import { RetainedDialog } from "./RetainedDialog";
 import { Badge, Button, InlineAlert, UiIcon } from "./ui";
+
+type VideoJobRow = {
+  operationId: string;
+  title: string;
+  state: "queued" | "submitting" | "polling" | "completed" | "failed" | "unknown";
+  background?: boolean;
+  params?: { duration?: number; aspect_ratio?: string; resolution?: string; generate_audio?: boolean };
+  updatedAt?: number;
+  prompt?: string;
+  code?: string;
+  detail?: string;
+  artifact?: { id: string; versionId: string; bytes?: number; mime?: string; ref?: string };
+};
+type ArtifactsResponse = { artifacts: Artifact[]; videoJobs?: VideoJobRow[] };
+type MediaFilter = "all" | "video" | "image" | "other";
 
 type Change = {
   id: string; taskId: string; projectPath: string; branch?: string; paths: string[];
@@ -28,6 +44,250 @@ const done = { writeback: "已写回，可回滚。", discard: "草稿已丢弃�
 
 type FileScope = { conversationId:string; scopeRevision?:string; runId?:string; active?:boolean };
 type FilePage = {files:{resourceId:string;resourceName:string;path:string;runId:string;updated:number;changeId:string;fileIndex:number}[];hasMore:boolean};
+
+function formatVideoParams(params?: VideoJobRow["params"]) {
+  if (!params) return "";
+  const parts: string[] = [];
+  if (typeof params.duration === "number") parts.push(`${params.duration} 秒`);
+  if (params.resolution) parts.push(params.resolution);
+  if (params.aspect_ratio) parts.push(params.aspect_ratio);
+  if (params.generate_audio === true) parts.push("含音频");
+  else if (params.generate_audio === false) parts.push("静音");
+  return parts.join(" · ");
+}
+
+function InlineWorkVideo({ conversationId, artifactId, versionId, title }: {
+  conversationId: string;
+  artifactId: string;
+  versionId: string;
+  title: string;
+}) {
+  const { t } = useUiLanguage();
+  const [url, setUrl] = useState("");
+  const [err, setErr] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    let objUrl = "";
+    setUrl("");
+    setErr("");
+    window.workbench.artifactVideo({ conversationId, artifactId, versionId }).then(bytes => {
+      if (!active) return;
+      objUrl = URL.createObjectURL(new Blob([bytes], { type: "video/mp4" }));
+      setUrl(objUrl);
+    }).catch((reason: unknown) => {
+      if (active) setErr(reason instanceof Error ? reason.message : String(reason));
+    });
+    return () => {
+      active = false;
+      if (objUrl) URL.revokeObjectURL(objUrl);
+    };
+  }, [conversationId, artifactId, versionId]);
+
+  if (err) return <p className="project-panel-muted" role="alert">{err}</p>;
+  if (!url) return <p className="project-panel-muted" role="status">{t("正在加载视频…")}</p>;
+  return <video className="project-work-video" aria-label={title} src={url} controls playsInline preload="metadata" />;
+}
+
+function InlineWorkPreview({ conversationId, artifactId, versionId, title }: {
+  conversationId: string;
+  artifactId: string;
+  versionId: string;
+  title: string;
+}) {
+  const { t } = useUiLanguage();
+  const preview = useQuery({
+    queryKey: ["project-work-artifact-preview", conversationId, artifactId, versionId],
+    queryFn: () => api<ArtifactRead>(
+      `/api/v2/conversations/threads/${encodeURIComponent(conversationId)}/artifacts/${encodeURIComponent(artifactId)}/versions/${encodeURIComponent(versionId)}?offset=0`,
+    ),
+    retry: false,
+  });
+  if (preview.isPending) return <p className="project-panel-muted">{t("正在读取…")}</p>;
+  if (preview.error) return <p className="project-panel-muted" role="alert">{preview.error.message}</p>;
+  if (preview.data?.dataUrl) {
+    return <img className="project-work-image" alt={title} src={preview.data.dataUrl} />;
+  }
+  return <pre className="project-work-text-preview">{preview.data?.text || ""}</pre>;
+}
+
+function SessionArtifactsSection({ conversationId, open, onNotice, onFailure }: {
+  conversationId: string;
+  open: boolean;
+  onNotice: (text: string) => void;
+  onFailure: (text: string) => void;
+}) {
+  const { t } = useUiLanguage();
+  const [filter, setFilter] = useState<MediaFilter>("all");
+  const [expandedId, setExpandedId] = useState<string>("");
+  const [exporting, setExporting] = useState<string>("");
+  const artifactsPath = "/api/v2/conversations/threads/" + encodeURIComponent(conversationId) + "/artifacts";
+  const query = useQuery({
+    queryKey: ["artifacts", conversationId],
+    queryFn: () => api<ArtifactsResponse>(artifactsPath),
+    enabled: open,
+    refetchInterval: open ? 3000 : false,
+    retry: false,
+  });
+
+  const artifacts = query.data?.artifacts ?? [];
+  const videoJobs = query.data?.videoJobs ?? [];
+  const jobByArtifactId = new Map<string, VideoJobRow>();
+  const orphanJobs: VideoJobRow[] = [];
+  const artifactIds = new Set(artifacts.map(a => a.id));
+  for (const job of videoJobs) {
+    if (job.state === "completed" && job.artifact?.id && artifactIds.has(job.artifact.id)) {
+      jobByArtifactId.set(job.artifact.id, job);
+    } else {
+      orphanJobs.push(job);
+    }
+  }
+
+  const classifyArtifact = (a: Artifact): Exclude<MediaFilter, "all"> => {
+    const mime = a.versions.at(-1)?.mime || "";
+    if (mime.startsWith("video/")) return "video";
+    if (mime.startsWith("image/")) return "image";
+    return "other";
+  };
+
+  const visibleJobs = filter === "all" || filter === "video" ? orphanJobs : [];
+  const visibleArtifacts = artifacts.filter(a => filter === "all" || classifyArtifact(a) === filter);
+  const totalCount = orphanJobs.length + artifacts.length;
+
+  async function downloadVersion(artifactId: string, versionId: string) {
+    const key = artifactId + ":" + versionId;
+    setExporting(key);
+    onFailure("");
+    onNotice("");
+    try {
+      const res = await window.workbench.exportOutput({ conversationId, artifactId, versionId });
+      if (res.cancelled) onNotice(t("已取消导出"));
+      else if (res.path) onNotice(t("已导出到 {path}", { path: res.path }));
+    } catch (error) {
+      onFailure(error instanceof Error ? error.message : String(error));
+    } finally {
+      setExporting("");
+    }
+  }
+
+  const jobBadge = (state: VideoJobRow["state"]): { label: string; tone: "accent" | "warning" | "danger" | "neutral" | "success" } => {
+    if (state === "queued" || state === "submitting" || state === "polling") return { label: "生成中", tone: "accent" };
+    if (state === "completed") return { label: "已完成", tone: "success" };
+    if (state === "unknown") return { label: "状态待核对", tone: "warning" };
+    return { label: "生成失败", tone: "danger" };
+  };
+
+  return (
+    <section aria-label={t("会话成果与视频任务")}>
+      <div className="project-work-section-head">
+        <h3>{t("会话成果与视频任务")}</h3>
+        {totalCount > 1 && (
+          <div className="project-work-filters" role="group" aria-label={t("按类型筛选")}>
+            {(["all", "video", "image", "other"] as const).map(kind => (
+              <button
+                key={kind}
+                type="button"
+                className="project-work-filter"
+                aria-pressed={filter === kind}
+                onClick={() => setFilter(kind)}
+              >
+                {kind === "all" ? t("全部") : kind === "video" ? t("视频") : kind === "image" ? t("图片") : t("文档/其他")}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+      {query.error && <InlineAlert tone="danger" title={query.error.message} />}
+      {!totalCount && !query.error ? (
+        <p className="project-panel-muted">{t(query.isPending ? "正在读取…" : "暂无会话成果或视频任务")}</p>
+      ) : (
+        <ul className="project-work-media-list">
+          {visibleJobs.map(job => {
+            const badge = jobBadge(job.state);
+            const meta = formatVideoParams(job.params);
+            return (
+              <li key={"job:" + job.operationId}>
+                <div className="project-work-head">
+                  <div className="project-work-location" title={job.title}>{job.title}</div>
+                  <Badge tone={badge.tone}>{badge.label}</Badge>
+                </div>
+                <small>
+                  {[meta, `编号 ${job.operationId.slice(0, 8)}`, job.updatedAt ? new Date(job.updatedAt * 1000).toLocaleString() : ""]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </small>
+                {job.prompt && <p className="project-work-media-note">{job.prompt}</p>}
+                {job.detail && <p className="project-work-media-note">{job.detail}</p>}
+              </li>
+            );
+          })}
+          {visibleArtifacts.map(item => {
+            const latest = item.versions.at(-1);
+            if (!latest) return null;
+            const linkedJob = jobByArtifactId.get(item.id);
+            const mediaKind = classifyArtifact(item);
+            const metaParts = [
+              mediaKind === "video" ? formatVideoParams(linkedJob?.params) || "MP4 视频" : mediaKind === "image" ? "图片" : latest.mime,
+              typeof latest.bytes === "number" ? `${(latest.bytes / 1024).toFixed(latest.bytes > 1024 * 1024 ? 0 : 1)} KB` : "",
+              latest.created ? new Date(latest.created * 1000).toLocaleString() : "",
+            ].filter(Boolean);
+            const isExpanded = expandedId === item.id;
+            const readable = item.permission === "read" && latest.state === "ready";
+            const exportKey = item.id + ":" + latest.id;
+            return (
+              <li key={"artifact:" + item.id}>
+                <div className="project-work-head">
+                  <div className="project-work-location" title={item.title}>{item.title}</div>
+                  <Badge tone={readable ? "success" : "warning"}>
+                    {item.permission !== "read" ? "已撤权" : latest.state === "ready" ? "可用" : latest.state}
+                  </Badge>
+                </div>
+                <small>{metaParts.join(" · ")}</small>
+                {linkedJob?.prompt && <p className="project-work-media-note">{linkedJob.prompt}</p>}
+                {readable && (
+                  <div className="project-work-actions">
+                    <Button
+                      variant={isExpanded ? "secondary" : "primary"}
+                      size="sm"
+                      onClick={() => setExpandedId(old => (old === item.id ? "" : item.id))}
+                    >
+                      {mediaKind === "video" ? (isExpanded ? "收起播放" : "播放视频") : (isExpanded ? "收起预览" : "预览")}
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      loading={exporting === exportKey}
+                      onClick={() => void downloadVersion(item.id, latest.id)}
+                    >
+                      {t("下载")}
+                    </Button>
+                  </div>
+                )}
+                {isExpanded && readable && (
+                  mediaKind === "video" ? (
+                    <InlineWorkVideo
+                      conversationId={conversationId}
+                      artifactId={item.id}
+                      versionId={latest.id}
+                      title={item.title}
+                    />
+                  ) : (
+                    <InlineWorkPreview
+                      conversationId={conversationId}
+                      artifactId={item.id}
+                      versionId={latest.id}
+                      title={item.title}
+                    />
+                  )
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
+  );
+}
 
 // 只在打开面板时按页取文件。变更记录不属于临时产物，不提供清理动作。
 function ConversationFiles({conversationId,scopeRevision,runId,active,url,onOpened}:FileScope & {url:string;onOpened:()=>void}) {
@@ -155,6 +415,14 @@ export function ProjectWork({ conversationId, open: controlledOpen, onOpenChange
             </Button>
           </div>
         </div>}
+        {open && (
+          <SessionArtifactsSection
+            conversationId={conversationId}
+            open={open}
+            onNotice={setNotice}
+            onFailure={setFailure}
+          />
+        )}
         {open && <ConversationFiles conversationId={conversationId} url={path+"/files"}
           scopeRevision={scopeRevision} runId={runId} active={active} onOpened={()=>{setOpen(false);setChoice(undefined);}}/>}
         {query.data && <>

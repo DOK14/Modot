@@ -162,6 +162,69 @@ def append_snapshot(messages,value):
     return True
 
 
+def _collect_machine_room(session):
+    """汇总本会话非空的机房在途资源（视频任务、会话成果、运行中预览、活跃调试器）；全空时返回空字典，不占用常规对话上下文。"""
+    from . import artifacts, debugging, imagine_jobs, previews, workbench as W
+
+    ident = session.dir.name
+    room = {}
+    vjobs = imagine_jobs.machine_room_entries(ident, session.dir, limit=8)
+    if vjobs:
+        room["videoJobs"] = vjobs
+    try:
+        arts = [
+            {
+                "id": a["id"],
+                "title": a["title"],
+                "mime": a["mime"],
+                **({"ref": a["ref"]} if a.get("ref") else {"permission": a["permission"]}),
+            }
+            for a in artifacts.list_session_artifacts(ident, limit=12)
+            if a.get("state") == "ready"
+        ]
+    except (OSError, W.Problem, KeyError):
+        arts = []
+    if arts:
+        room["artifacts"] = arts
+    try:
+        active_previews = [
+            {"id": p["id"], "state": p.get("state"), "url": p.get("url")}
+            for p in previews.list_previews(ident).get("previews", [])
+            if p.get("state") in {"ready", "not_ready", "unknown"}
+        ][:6]
+    except (OSError, W.Problem, KeyError):
+        active_previews = []
+    if active_previews:
+        room["previews"] = active_previews
+    try:
+        active_debuggers = []
+        ddir = debugging.directory(ident)
+        if ddir.is_dir():
+            for path in ddir.glob("*.json"):
+                did = path.stem
+                dbg = W._debuggers.get(did)
+                if dbg is not None and dbg.p.poll() is None:
+                    rec = debugging.load(ident, did)
+                    active_debuggers.append({
+                        "id": did,
+                        "state": rec.get("state", "running"),
+                        "program": rec.get("program"),
+                    })
+    except (OSError, W.Problem, KeyError):
+        active_debuggers = []
+    if active_debuggers:
+        room["debuggers"] = active_debuggers[:4]
+    try:
+        from . import verification_workspace
+
+        workroom_envs = verification_workspace.machine_room_environments(ident, limit=4)
+    except (OSError, W.Problem, KeyError):
+        workroom_envs = []
+    if workroom_envs:
+        room["workroomEnvs"] = workroom_envs
+    return room
+
+
 def refresh(core,messages):
     """Read current owning modules only. Environment data comes from receipts."""
     from . import projects, permissions, plugins, workbench as W
@@ -182,7 +245,7 @@ def refresh(core,messages):
         sandbox = permissions._sandbox_ceiling(frozen, live)
         return dict(mode=permissions._ceiling(frozen,live),revision=live['revision'],
             stopped=bool(frozen.get('stopped')), sandboxMode=sandbox,
-            projectShell='appcontainer-project-overlay',
+            projectShell='host-full-access' if sandbox == 'danger-full-access' else 'appcontainer-project-overlay',
             projectChecks=dict(defaultSourceMode='readonly',automaticWriteback=False))
     registry.register('host.workspace',lambda:resources,source='projects.scope')
     registry.register('host.permissions',permission,source='permissions')
@@ -194,6 +257,19 @@ def refresh(core,messages):
         for rid,row in sorted(core.state.get('environmentObservations',{}).items())
         if rid in allowed and workspaces.get(row.get('sourceWorkspaceId'),{}).get('path')==allowed[rid]],
         source='last-command-receipt')
+    configured_model = str(getattr(session, 'configured_model', '') or '').strip()
+    if configured_model:
+        registry.register(
+            'host.active-model',
+            lambda m=configured_model: dict(
+                configuredModel=m,
+                note='仅反映 Modot 宿主当前配置的请求模型标识；实际响应权重与计费以服务商路由及账单为准。',
+            ),
+            source='host-config',
+        )
+    room_snapshot = _collect_machine_room(session)
+    if room_snapshot:
+        registry.register('host.machine-room', lambda snap=room_snapshot: snap, source='host-machine-room')
     try:
         for plugin in plugins.grants(session.dir.name):
             if any(plugin.get(k) for k in ('skillsEnabled','remoteEnabled','hooksEnabled')):

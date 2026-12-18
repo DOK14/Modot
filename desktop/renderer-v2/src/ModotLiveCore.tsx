@@ -4,7 +4,7 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { formatWaitingPrimaryCopy, type AgentWaitingState } from "./AgentWaitingPresence";
 import type { ConversationItem } from "./conversationProjection";
-import { ModotThinkingEye } from "./ModotThinkingEye";
+import { ModotThinkingEye, type EyeChoreographyPhase } from "./ModotThinkingEye";
 import { StepDisclosure } from "./StepDisclosure";
 import {
   extractThoughtHeadline,
@@ -190,6 +190,8 @@ export function SmoothRunStage({
   minimal,
   glideSeq = 0,
   interjectionAck = false,
+  interjectionPhase,
+  freshEnter = false,
   exitSnapshot,
   children,
 }: {
@@ -199,14 +201,18 @@ export function SmoothRunStage({
   minimal: boolean;
   glideSeq?: number;
   interjectionAck?: boolean;
+  interjectionPhase?: EyeChoreographyPhase;
+  freshEnter?: boolean;
   exitSnapshot?: SmoothStageExitSnapshot;
   children: ReactNode;
 }) {
   const ref = useRef<HTMLElement>(null);
+  const innerRef = useRef<HTMLDivElement>(null);
   const prevHeight = useRef(0);
   const lastAnchorTopRef = useRef<number | null>(null);
   const prevGlideSeqRef = useRef(glideSeq);
   const animRef = useRef<Animation | null>(null);
+  const animStateRef = useRef<{ kind: "height" | "glide" | "exit"; targetHeight: number } | null>(null);
   const timerRef = useRef<number>(0);
   const exitingRef = useRef(false);
   const [retained, setRetained] = useState(visible);
@@ -215,6 +221,14 @@ export function SmoothRunStage({
   if (visible) {
     if (exitSnapshot) snapshotRef.current = exitSnapshot;
     if (!retained) setRetained(true);
+  }
+
+  function measureNaturalHeight(el: HTMLElement): number {
+    const innerEl = innerRef.current;
+    if (!innerEl) return el.getBoundingClientRect().height;
+    const cs = getComputedStyle(el);
+    const borderY = (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0);
+    return innerEl.getBoundingClientRect().height + borderY;
   }
 
   useEffect(() => {
@@ -230,6 +244,7 @@ export function SmoothRunStage({
     sampleAnchor();
     const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(sampleAnchor) : null;
     observer?.observe(el);
+    if (innerRef.current) observer?.observe(innerRef.current);
     const feed = el.closest("#feed") as HTMLElement | null;
     feed?.addEventListener("scroll", sampleAnchor, { passive: true });
     return () => {
@@ -249,6 +264,7 @@ export function SmoothRunStage({
         window.clearTimeout(timerRef.current);
         animRef.current?.cancel();
         animRef.current = null;
+        animStateRef.current = null;
         exitingRef.current = false;
         prevHeight.current = 0;
         setRetained(false);
@@ -257,6 +273,7 @@ export function SmoothRunStage({
       if (exitingRef.current) return;
       const rect = el.getBoundingClientRect();
       const from = Math.max(prevHeight.current, rect.height);
+      const exitNatural = measureNaturalHeight(el);
       const feed = el.closest("#feed") as HTMLElement | null;
       const feedRect = feed?.getBoundingClientRect();
       const offscreen =
@@ -265,6 +282,7 @@ export function SmoothRunStage({
         (!!feed && feed.scrollHeight - feed.clientHeight > 240 && rect.top < (feedRect ? feedRect.top + 160 : 160));
       animRef.current?.cancel();
       animRef.current = null;
+      animStateRef.current = null;
       if (from < 2 || offscreen) {
         if (feed) feed.dataset.modotStageCollapsedAt = String(performance.now());
         prevHeight.current = 0;
@@ -287,11 +305,14 @@ export function SmoothRunStage({
         window.clearTimeout(timerRef.current);
         timerRef.current = 0;
         animRef.current = null;
+        animStateRef.current = null;
         exitingRef.current = false;
         prevHeight.current = 0;
         snapshotRef.current = undefined;
         setRetained(false);
       };
+      // 若退场前容器包含较高桌面卡/轨迹，前段立刻收束至退场光学眼自身高度，杜绝留出大片黑色空框。
+      const midHeight = Math.min(from, Math.max(exitNatural, 44));
       const anim = el.animate(
         [
           {
@@ -303,9 +324,9 @@ export function SmoothRunStage({
             marginBottom: cs.marginBottom,
           },
           {
-            offset: 0.35,
-            height: `${from}px`,
-            opacity: 0.72,
+            offset: 0.32,
+            height: `${midHeight}px`,
+            opacity: 0.76,
             transform: "scale(0.992)",
             marginTop: cs.marginTop,
             marginBottom: cs.marginBottom,
@@ -314,16 +335,17 @@ export function SmoothRunStage({
             offset: 1,
             height: "0px",
             opacity: 0,
-            transform: "scale(0.976)",
+            transform: "scale(0.978)",
             marginTop: "0px",
             marginBottom: "0px",
             borderTopWidth: "0px",
             borderBottomWidth: "0px",
           },
         ],
-        { duration: 620, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "both" },
+        { duration: 540, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "both" },
       );
       animRef.current = anim;
+      animStateRef.current = { kind: "exit", targetHeight: 0 };
       if (feed) {
         onFeedScroll = () => {
           if (animRef.current !== anim) return;
@@ -346,7 +368,7 @@ export function SmoothRunStage({
           anim.cancel();
           finishExit();
         }
-      }, 760);
+      }, 680);
       void anim.finished.then(
         () => {
           if (animRef.current === anim) finishExit();
@@ -360,6 +382,7 @@ export function SmoothRunStage({
       window.clearTimeout(timerRef.current);
       animRef.current?.cancel();
       animRef.current = null;
+      animStateRef.current = null;
       exitingRef.current = false;
       prevGlideSeqRef.current = glideSeq;
       prevHeight.current = el.getBoundingClientRect().height;
@@ -371,24 +394,40 @@ export function SmoothRunStage({
     const wasExiting = exitingRef.current;
     const glideTriggered = glideSeq > prevGlideSeqRef.current;
     prevGlideSeqRef.current = glideSeq;
+
+    // 测量内部自然目标高度，无需先打断正在播出的 WAAPI 高度或插话让位动画。
+    const naturalTo = measureNaturalHeight(el);
+    const activeAnim = animRef.current;
+    const activeState = animStateRef.current;
+
+    if (!wasExiting && !glideTriggered && activeAnim && activeState) {
+      if (activeState.kind === "glide" && Math.abs(naturalTo - activeState.targetHeight) < 6) {
+        return;
+      }
+      if (activeState.kind === "height" && Math.abs(naturalTo - activeState.targetHeight) < 3) {
+        return;
+      }
+    }
+
     window.clearTimeout(timerRef.current);
     timerRef.current = 0;
     exitingRef.current = false;
     el.style.opacity = "";
     el.style.height = "";
-    const from = animRef.current ? el.getBoundingClientRect().height : prevHeight.current;
+    const from = activeAnim ? el.getBoundingClientRect().height : prevHeight.current;
     const fromOpacity = wasExiting ? Number(getComputedStyle(el).opacity) || 0 : 1;
-    animRef.current?.cancel();
+    activeAnim?.cancel();
     animRef.current = null;
+    animStateRef.current = null;
     delete el.dataset.interjectionGlide;
-    const to = el.getBoundingClientRect().height;
+    const to = measureNaturalHeight(el);
     const anchorEl = el.querySelector<HTMLElement>("[data-modot-live-anchor]") ?? el;
     const nextTop = anchorEl.getBoundingClientRect().top;
     const prevTop = lastAnchorTopRef.current;
     prevHeight.current = to;
     lastAnchorTopRef.current = nextTop;
 
-    // 用户运行中插话时，让光学眼舞台顺着新气泡平滑下移 280ms（FLIP），而非原地硬闪跳变。
+    // 用户运行中插话时，让光学眼舞台顺着新气泡平滑单向向下让位，不再被高频重渲染中途掐断。
     if (glideTriggered && to > 0) {
       const feed = el.closest("#feed") as HTMLElement | null;
       const feedRect = feed?.getBoundingClientRect();
@@ -397,21 +436,24 @@ export function SmoothRunStage({
         rect.bottom <= (feedRect ? feedRect.top : 0) ||
         rect.top >= (feedRect ? feedRect.bottom : window.innerHeight);
       if (!offscreen) {
+        // 仅做轻柔单向向下让位，避免与上方插话前步骤折叠的向上收缩互相拉扯产生回弹晃动。
         const rawDy = prevTop !== null ? prevTop - nextTop : -14;
-        const dy = Math.abs(rawDy) < 6 ? -12 : Math.max(-140, Math.min(140, rawDy));
+        const dy = rawDy < -6 ? Math.max(-36, rawDy) : -12;
         el.dataset.interjectionGlide = "true";
         const anim = el.animate(
           [
-            { transform: `translate3d(0, ${dy}px, 0)`, opacity: 0.9 },
+            { transform: `translate3d(0, ${dy}px, 0)`, opacity: 0.88 },
             { transform: "translate3d(0, 0, 0)", opacity: 1 },
           ],
           { duration: 280, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
         );
         animRef.current = anim;
+        animStateRef.current = { kind: "glide", targetHeight: to };
         void anim.finished.then(
           () => {
             if (animRef.current === anim) {
               animRef.current = null;
+              animStateRef.current = null;
               delete el.dataset.interjectionGlide;
               prevHeight.current = el.getBoundingClientRect().height;
               const liveAnchorEl = el.querySelector<HTMLElement>("[data-modot-live-anchor]") ?? el;
@@ -419,6 +461,10 @@ export function SmoothRunStage({
             }
           },
           () => {
+            if (animRef.current === anim) {
+              animRef.current = null;
+              animStateRef.current = null;
+            }
             delete el.dataset.interjectionGlide;
           },
         );
@@ -426,7 +472,7 @@ export function SmoothRunStage({
       return;
     }
 
-    // 子节点 StepDisclosure 展开/折叠自带 180ms 动画，此处让位避免双重动画叠架。
+    // 子节点 StepDisclosure 展开/折叠自带动画，此处让位避免双重动画叠架。
     if (!wasExiting && el.querySelector("details[data-folding]")) return;
     if (wasExiting && to > 0) {
       const anim = el.animate(
@@ -434,13 +480,15 @@ export function SmoothRunStage({
           { height: `${from}px`, opacity: fromOpacity, transform: "scale(0.985)" },
           { height: `${to}px`, opacity: 1, transform: "scale(1)" },
         ],
-        { duration: 240, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+        { duration: 260, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
       );
       animRef.current = anim;
+      animStateRef.current = { kind: "height", targetHeight: to };
       void anim.finished.then(
         () => {
           if (animRef.current === anim) {
             animRef.current = null;
+            animStateRef.current = null;
             prevHeight.current = el.getBoundingClientRect().height;
             const liveAnchorEl = el.querySelector<HTMLElement>("[data-modot-live-anchor]") ?? el;
             lastAnchorTopRef.current = liveAnchorEl.getBoundingClientRect().top;
@@ -450,16 +498,18 @@ export function SmoothRunStage({
       );
       return;
     }
-    if (from > 0 && to > 0 && Math.abs(to - from) >= 4) {
+    if (from > 0 && to > 0 && Math.abs(to - from) >= 3) {
       const anim = el.animate(
         [{ height: `${from}px` }, { height: `${to}px` }],
-        { duration: 220, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+        { duration: 260, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
       );
       animRef.current = anim;
+      animStateRef.current = { kind: "height", targetHeight: to };
       void anim.finished.then(
         () => {
           if (animRef.current === anim) {
             animRef.current = null;
+            animStateRef.current = null;
             prevHeight.current = el.getBoundingClientRect().height;
             const liveAnchorEl = el.querySelector<HTMLElement>("[data-modot-live-anchor]") ?? el;
             lastAnchorTopRef.current = liveAnchorEl.getBoundingClientRect().top;
@@ -475,6 +525,7 @@ export function SmoothRunStage({
     timerRef.current = 0;
     animRef.current?.cancel();
     animRef.current = null;
+    animStateRef.current = null;
     exitingRef.current = false;
   }, []);
 
@@ -491,18 +542,22 @@ export function SmoothRunStage({
       data-has-trail={!exiting && hasTrail ? "true" : undefined}
       data-has-anchor={exiting ? "true" : hasAnchor ? "true" : undefined}
       data-interjection-ack={!exiting && interjectionAck ? "true" : undefined}
+      data-interjection-phase={!exiting ? interjectionPhase : undefined}
+      data-fresh-enter={!exiting && freshEnter ? "true" : undefined}
       aria-hidden={exiting || undefined}
     >
-      {exiting && ghost ? (
-        <div className="modot-run-stage-exit-row">
-          <span className="modot-anchor-eye" aria-hidden="true">
-            <ModotThinkingEye size="lg" mode={ghost.eyeMode} />
-          </span>
-          <span className="modot-run-stage-exit-title">{ghost.title}</span>
-        </div>
-      ) : (
-        children
-      )}
+      <div ref={innerRef} className="modot-run-stage-inner">
+        {exiting && ghost ? (
+          <div className="modot-run-stage-exit-row">
+            <span className="modot-anchor-eye" aria-hidden="true">
+              <ModotThinkingEye size="lg" mode={ghost.eyeMode} />
+            </span>
+            <span className="modot-run-stage-exit-title">{ghost.title}</span>
+          </div>
+        ) : (
+          children
+        )}
+      </div>
     </section>
   );
 }
@@ -515,10 +570,12 @@ export function ModotLiveAnchor({
   mode,
   minimal,
   pulseKey,
+  choreographyPhase,
 }: {
   mode: LiveAnchorMode;
   minimal: boolean;
   pulseKey?: number;
+  choreographyPhase?: EyeChoreographyPhase;
 }) {
   const { t } = useUiLanguage();
   const startedAt =
@@ -585,10 +642,10 @@ export function ModotLiveAnchor({
     }
     const anim = node.animate(
       [
-        { opacity: 0.32, transform: "translate3d(0, 4px, 0)" },
+        { opacity: 0.45, transform: "translate3d(0, 3px, 0)" },
         { opacity: 1, transform: "translate3d(0, 0, 0)" },
       ],
-      { duration: 240, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+      { duration: 220, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
     );
     return () => anim.cancel();
   }, [transitionKey, minimal]);
@@ -622,68 +679,69 @@ export function ModotLiveAnchor({
               data-stopping={isWaiting && mode.waiting.phase === "stopping" ? "true" : undefined}
               aria-hidden="true"
             >
-              <ModotThinkingEye size="lg" mode={eyeMode} pulseKey={pulseKey} />
+              <ModotThinkingEye size="lg" mode={eyeMode} pulseKey={pulseKey} choreographyPhase={choreographyPhase} />
             </span>
-            {isThought && (
-              <>
-                <div className="modot-anchor-copy modot-anchor-thought-copy" ref={copyRef}>
+            <div
+              className={isThought ? "modot-anchor-copy modot-anchor-thought-copy" : "modot-anchor-copy"}
+              ref={copyRef}
+            >
+              {isThought && (
+                <div className="modot-anchor-head">
+                  <span className="tool-call-title" title={mode.titleAttr}>
+                    <ThoughtHeadlineLabel
+                      baseLabel={mode.baseLabel}
+                      explanation={mode.item.explanation}
+                      running={true}
+                      prefix={t("正在思考")}
+                    />
+                  </span>
+                  {elapsedSec >= 1 && (
+                    <small className="tool-call-status">
+                      <span className="tool-call-elapsed">{formatCompactElapsed(elapsedSec)}</span>
+                    </small>
+                  )}
+                </div>
+              )}
+              {isWaiting && (
+                <>
                   <div className="modot-anchor-head">
-                    <span className="tool-call-title" title={mode.titleAttr}>
-                      <ThoughtHeadlineLabel
-                        baseLabel={mode.baseLabel}
-                        explanation={mode.item.explanation}
-                        running={true}
-                        prefix={t("正在思考")}
-                      />
+                    <span
+                      className="agent-waiting-label"
+                      data-shimmer={mode.waiting.phase !== "stopping" || undefined}
+                    >
+                      {waitingCopy}
                     </span>
                     {elapsedSec >= 1 && (
-                      <small className="tool-call-status">
-                        <span className="tool-call-elapsed">{formatCompactElapsed(elapsedSec)}</span>
-                      </small>
+                      <span className="agent-waiting-elapsed">{t("{n} 秒", { n: elapsedSec })}</span>
                     )}
                   </div>
-                </div>
-                {!mode.open && !minimal && mode.item.explanation && (
-                  <LiveThoughtTicker explanation={mode.item.explanation} enabled={true} />
-                )}
-              </>
-            )}
-            {isWaiting && (
-              <div className="modot-anchor-copy" ref={copyRef}>
-                <div className="modot-anchor-head">
-                  <span
-                    className="agent-waiting-label"
-                    data-shimmer={mode.waiting.phase !== "stopping" || undefined}
-                  >
-                    {waitingCopy}
-                  </span>
-                  {elapsedSec >= 1 && (
-                    <span className="agent-waiting-elapsed">{t("{n} 秒", { n: elapsedSec })}</span>
+                  {showSlowHint && (
+                    <p className="agent-waiting-hint">
+                      {t("思考或长上下文模型首次响应可能需要几秒，Modot 正在持续等待…")}
+                    </p>
                   )}
-                </div>
-                {showSlowHint && (
-                  <p className="agent-waiting-hint">
-                    {t("思考或长上下文模型首次响应可能需要几秒，Modot 正在持续等待…")}
-                  </p>
-                )}
-              </div>
-            )}
-            {isActivity && (
-              <div className="modot-anchor-copy" ref={copyRef}>
-                <div className="modot-anchor-head">
-                  <span className="modot-live-core-title" data-shimmer={!minimal || undefined}>
-                    {mode.activity.title}
-                  </span>
-                  {elapsedSec >= 1 && (
-                    <span className="modot-live-core-elapsed">{t("{n} 秒", { n: elapsedSec })}</span>
-                  )}
-                </div>
-                {!minimal && mode.activity.ticker && (
-                  <div className="modot-live-core-sub" title={mode.activity.ticker}>
-                    {mode.activity.ticker}
+                </>
+              )}
+              {isActivity && (
+                <>
+                  <div className="modot-anchor-head">
+                    <span className="modot-live-core-title" data-shimmer={!minimal || undefined}>
+                      {mode.activity.title}
+                    </span>
+                    {elapsedSec >= 1 && (
+                      <span className="modot-live-core-elapsed">{t("{n} 秒", { n: elapsedSec })}</span>
+                    )}
                   </div>
-                )}
-              </div>
+                  {!minimal && mode.activity.ticker && (
+                    <div className="modot-live-core-sub" title={mode.activity.ticker}>
+                      {mode.activity.ticker}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+            {isThought && !mode.open && !minimal && mode.item.explanation && (
+              <LiveThoughtTicker explanation={mode.item.explanation} enabled={true} />
             )}
           </summary>
         }

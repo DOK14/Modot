@@ -134,12 +134,93 @@ def restore(scope, environment_id=None, *, busy=True):
     if failure:raise failure
 
 
+def _format_bytes(size):
+    size = max(0, int(size or 0))
+    if size >= 1024 * 1024:
+        return f"{size / (1024 * 1024):.1f} MiB"
+    if size >= 1024:
+        return f"{size / 1024:.1f} KiB"
+    return f"{size} B"
+
+
+def _prepared_summary(base, *, limit=20):
+    """只读查看 MODOT_TEST_ENV 顶层条目（不深层递归、不跟随符号链接），让保留环境不再是黑盒。"""
+    if not base:
+        return [], 0
+    env_dir = Path(base) / "environment"
+    if not env_dir.is_dir():
+        return [], 0
+    entries = []
+    total_count = 0
+    try:
+        for child in sorted(env_dir.iterdir(), key=lambda p: p.name.casefold()):
+            if child.is_symlink():
+                continue
+            total_count += 1
+            if len(entries) >= limit:
+                continue
+            try:
+                st = child.lstat()
+                if child.is_dir():
+                    entries.append(dict(name=child.name, kind="dir"))
+                else:
+                    entries.append(dict(name=child.name, kind="file", bytes=st.st_size))
+            except OSError:
+                entries.append(dict(name=child.name, kind="unknown"))
+    except OSError:
+        return [], 0
+    return entries, total_count
+
+
+def _format_local_ts(ts):
+    if isinstance(ts, (int, float)) and ts > 0:
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+    return None
+
+
+def machine_room_environments(ident, *, limit=4):
+    """为 runtime-facts 汇总本会话非空的保留测试环境摘要（只读，不触发 restore 锁定）。"""
+    seen = {}
+    with _lock:
+        for row in _leases:
+            scope = row.get("scope") or ()
+            eid = row.get("environmentId")
+            if eid and len(scope) >= 1 and scope[0] == ident:
+                seen[eid] = dict(row)
+    leases_dir = W.home() / "verification-leases"
+    if leases_dir.is_dir():
+        for path in leases_dir.glob("*.json"):
+            try:
+                row = json.loads(io_path(path).read_text(encoding="utf8"))
+                scope = row.get("scope") or ()
+                eid = row.get("environmentId")
+                if eid and eid not in seen and len(scope) >= 1 and scope[0] == ident and row.get("clean"):
+                    seen[eid] = row
+            except (OSError, ValueError):
+                continue
+    out = []
+    for eid, row in list(seen.items())[: max(1, int(limit))]:
+        entries, count = _prepared_summary(row.get("base"), limit=5)
+        item = {
+            "environmentId": eid,
+            "busy": bool(row.get("busy")),
+            "bytesHuman": _format_bytes(row.get("bytes", 0)),
+            "preparedEntryCount": count,
+        }
+        if entries:
+            item["preparedSample"] = [e["name"] for e in entries[:5]]
+        if row.get("lastRevision"):
+            item["lastSourceRevision"] = str(row["lastRevision"])[:24]
+        out.append(item)
+    return out
+
+
 def record(lease):
     if not lease.get("journal"):
         root = W.home() / "verification-leases"
         io_path(root).mkdir(exist_ok=True)
         lease["journal"] = root / (lease["base"].name + ".json")
-    fields=('base','name','scope','busy','bytes','pid','identity','childPid','childIdentity','environmentId')
+    fields=('base','name','scope','busy','bytes','pid','identity','childPid','childIdentity','environmentId','createdAt')
     if task_scope(lease['scope']):
         fields+=('clean','cacheVersion')
     # 完整复用元数据只在干净交接时持久化；busy/未清理记录不携带可直接相信的源码副本证明。
@@ -345,7 +426,7 @@ def checkout(scope, environment_id=None):
         directory = W.home() / "verification-leases"
         base, name = lifecycle.allocate("lease", directory)
         lease = dict(scope=scope, busy=True, reused=False, base=base, name=name, profile=None,
-                     pid=os.getpid(), identity=W.RT.identity(os.getpid()), cacheVersion=1)
+                     pid=os.getpid(), identity=W.RT.identity(os.getpid()), cacheVersion=1, createdAt=time.time())
         if environment_id == "new":
             lease["environmentId"] = uuid.uuid4().hex
         journal = directory / (base.name + ".json")
@@ -390,11 +471,38 @@ def environments(scope, environment_id=None, *, remove=False):
             rows[0]["busy"] = True
         else:
             from . import evidence
-            return dict(ok=True, environments=[evidence.redact(dict(
-                environmentId=row["environmentId"], busy=row["busy"], bytes=row.get("bytes", 0),
-                lastCommand=row.get("lastCommand"), lastSourceRevision=row.get("lastRevision"),
-                preparationDirectory="MODOT_TEST_ENV", lastIsolation="appcontainer-task-copy",
-            )) for row in rows])
+            items = []
+            for row in rows:
+                entries, entry_count = _prepared_summary(row.get("base"))
+                entry = dict(
+                    environmentId=row["environmentId"],
+                    busy=row["busy"],
+                    bytes=row.get("bytes", 0),
+                    bytesHuman=_format_bytes(row.get("bytes", 0)),
+                    lastCommand=row.get("lastCommand"),
+                    lastSourceRevision=row.get("lastRevision"),
+                    preparationDirectory="MODOT_TEST_ENV",
+                    preparedEntries=entries,
+                    preparedEntryCount=entry_count,
+                    lastIsolation="appcontainer-task-copy",
+                )
+                if row.get("createdAt") is not None:
+                    entry["createdAt"] = row["createdAt"]
+                    if local_ts := _format_local_ts(row["createdAt"]):
+                        entry["createdAtLocal"] = local_ts
+                if row.get("retainedAt") is not None:
+                    entry["retainedAt"] = row["retainedAt"]
+                    if local_ts := _format_local_ts(row["retainedAt"]):
+                        entry["retainedAtLocal"] = local_ts
+                items.append(evidence.redact(entry))
+            return dict(
+                ok=True,
+                environments=items,
+                retentionPolicy=(
+                    f"单会话最多保留 {MAX_LEASES} 个空闲测试环境、累计上限 {MAX_RETAINED_BYTES // (1024 * 1024)} MiB；"
+                    "超限时自动按最久未用淘汰空闲环境，释放后不可恢复。"
+                ),
+            )
     discard(rows[0])
     return dict(ok=True, released=environment_id)
 

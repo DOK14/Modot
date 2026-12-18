@@ -70,6 +70,32 @@ def decode(request, source):
         result = dict(ok=True, durationSeconds=duration, codec=codec.name)
         if query is None:
             return result
+        if query.get("clean_frame"):
+            seconds = float(query["start_seconds"])
+            if duration is not None and seconds > duration + 0.001:
+                return dict(ok=False, code="video_range_outside", error=f"请求时间超出视频时长（{duration:.3f} 秒）")
+            frame, timestamp = frame_at(container, stream, seconds, origin)
+            if frame.width * frame.height > MAX_PIXELS:
+                raise ValueError("视频帧尺寸超出抽帧范围")
+            picture = frame.to_image()
+            rotation = getattr(frame, "rotation", 0)
+            if rotation:
+                picture = picture.rotate(rotation, expand=True)
+            picture.thumbnail((1920, 1080), Image.Resampling.LANCZOS)
+            out_fmt = "PNG" if str(query.get("output_format") or "").upper() == "PNG" else "JPEG"
+            output = BytesIO()
+            if out_fmt == "PNG":
+                picture.save(output, "PNG")
+            else:
+                picture.convert("RGB").save(output, "JPEG", quality=92)
+            return dict(
+                result,
+                frames=[dict(requestedSeconds=round(seconds, 3), timestampSeconds=round(timestamp, 3))],
+                width=picture.width,
+                height=picture.height,
+                format=out_fmt,
+                image=base64.b64encode(output.getvalue()).decode("ascii"),
+            )
         start, end, count = query["start_seconds"], query["end_seconds"], query["frame_count"]
         if duration is not None and end > duration + 0.001:
             return dict(ok=False, code="video_range_outside", error=f"请求时间超出视频时长（{duration:.3f} 秒）")

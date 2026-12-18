@@ -3,6 +3,7 @@
 import json
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import stat
 
 from . import workbench as W
@@ -73,6 +74,46 @@ def builtins():
     return {
         'python': validate(dict(name='Python对象与文件', description='修改输入和断言；from modot_testkit import case。',
             script='from modot_testkit import case\ncase.equal(params.get("value", 4), 4, "示例断言，请按任务修改")')),
+        'node': validate(dict(name='Node / TypeScript 项目测试', requires=['Node.js 与项目测试依赖'],
+            defaults={'cmd': ['npm', 'test'], 'cwd': '.', 'expected_exit': 0},
+            description='适用于前端或全栈仓库（支持 vitest/jest/tsc/npm test）。可通过 params.cwd 指向子目录（如 frontend），params.cmd 替换为定向测试命令。',
+            script=(
+                'from pathlib import Path\n'
+                'from modot_testkit import case\n'
+                'cmd = params.get("cmd") or ["npm", "test"]\n'
+                'rel = str(params.get("cwd") or ".").strip() or "."\n'
+                'cwd = Path.cwd() if rel == "." else (Path.cwd() / rel)\n'
+                'if not cwd.is_dir():\n'
+                '    case.blocked(f"测试子目录不存在: {rel}")\n'
+                'expected = int(params.get("expected_exit", 0))\n'
+                'res = case.command(cmd, cwd=str(cwd), expected_exit=expected)\n'
+                'case.equal(res.returncode, expected, f"Node/TS 命令退出码: {cmd[0]}")'
+            ))),
+        'http_contract': validate(dict(name='本地接口契约断言', requires=['可访问的本机回环 HTTP 服务'],
+            defaults={'url': 'http://127.0.0.1:8000/health', 'expected_status': 200, 'contains': '', 'timeout': 5},
+            description='对已运行的本地回环服务（127.0.0.1 / localhost / [::1]）发起 HTTP GET，核对状态码与正文片段。可按需改成 POST 或 JSON 字段断言。',
+            script=(
+                'import urllib.error, urllib.parse, urllib.request\n'
+                'from modot_testkit import case\n'
+                'url = str(params.get("url") or "")\n'
+                'host = (urllib.parse.urlsplit(url).hostname or "").lower()\n'
+                'if host not in {"127.0.0.1", "localhost", "::1"}:\n'
+                '    case.blocked("接口契约模板仅访问本机回环地址（127.0.0.1 / localhost / ::1）")\n'
+                'timeout = max(1, min(30, int(params.get("timeout", 5))))\n'
+                'try:\n'
+                '    with urllib.request.urlopen(url, timeout=timeout) as resp:\n'
+                '        status = resp.status\n'
+                '        body = resp.read(65536).decode("utf-8", "replace")\n'
+                'except urllib.error.HTTPError as err:\n'
+                '    status = err.code\n'
+                '    body = err.read(65536).decode("utf-8", "replace")\n'
+                'except OSError as err:\n'
+                '    case.blocked(f"无法连接本地服务 {url}: {err}")\n'
+                'case.equal(status, int(params.get("expected_status", 200)), "HTTP 状态码")\n'
+                'needle = str(params.get("contains") or "")\n'
+                'if needle:\n'
+                '    case.check(needle in body, f"响应包含预期片段: {needle[:60]}")'
+            ))),
         'command': validate(dict(name='已有项目测试', runner='command', argv=['python','-m','unittest','discover'],
             description='使用仓库已有测试入口。修改argv即可，保留真实退出码和原日志。')),
         'django': validate(dict(name='Django既有测试入口', requires=['Django及目标仓库测试依赖'], defaults={'tests':[]},
@@ -83,6 +124,33 @@ def builtins():
             files={'docs/index.rst':'Example\n=======\n\nA normal document.\n'},
             script='from modot_testkit import case\ncase.sphinx({"index.rst": case.read("docs/index.rst")}, builder=params.get("builder", "html"))')),
     }
+
+
+def _detect_stacks(workspace_path):
+    """快速探测项目顶层技术栈（不递归遍历、零副作用），用于按项目技术栈动态置顶内置模板。"""
+    if not workspace_path:
+        return []
+    root = Path(workspace_path)
+    if not root.is_dir():
+        return []
+    stacks = []
+    has_node = any(
+        (root / rel).is_file()
+        for rel in ('package.json', 'tsconfig.json', 'frontend/package.json', 'web/package.json', 'desktop/package.json')
+    )
+    if has_node:
+        stacks.append('node')
+    has_python = any(
+        (root / rel).is_file()
+        for rel in ('pyproject.toml', 'setup.py', 'pytest.ini', 'requirements.txt')
+    ) or any(root.glob('*.py'))
+    if has_python:
+        stacks.append('python')
+    if (root / 'manage.py').is_file() or (root / 'tests' / 'runtests.py').is_file():
+        stacks.append('django')
+    if (root / 'docs' / 'conf.py').is_file() or (root / 'conf.py').is_file():
+        stacks.append('sphinx')
+    return stacks
 
 
 def _root(ident, task):
@@ -102,16 +170,34 @@ def _version(value):
 
 # `executor_core.py` 的工具入口和 `workbench.py` 的 HTTP 路由传入会话和逻辑任务身份。
 # 这里读写场景版本，实际隔离检查由 `code_service.py` 启动。
-def manage(ident, task, operation='list', scenario_id=None, version=None, definition=None, expected_version=None):
+def manage(ident, task, operation='list', scenario_id=None, version=None, definition=None, expected_version=None, *, workspace_path=None):
     root = _root(ident, task)
     if operation == 'list':
-        items = [dict(id='builtin:'+key, version=_version(v), name=v['name'], description=v['description'],
-                      runner=v['runner'], requires=v['requires'], source='builtin') for key,v in builtins().items()]
+        detected = _detect_stacks(workspace_path)
+        recommended_keys = set(detected)
+        if 'node' in recommended_keys or 'python' in recommended_keys:
+            recommended_keys.add('http_contract')
+        builtin_items = []
+        for idx, (key, v) in enumerate(builtins().items()):
+            rec = key in recommended_keys
+            entry = dict(id='builtin:'+key, version=_version(v), name=v['name'], description=v['description'],
+                         runner=v['runner'], requires=v['requires'], source='builtin')
+            if rec:
+                entry['recommended'] = True
+            builtin_items.append((0 if rec else 1, idx, entry))
+        builtin_items.sort(key=lambda item: (item[0], item[1]))
+        items = [entry for _, _, entry in builtin_items]
         if root.exists():
             for path in sorted(root.glob('*/head.json')):
                 row = json.loads(read_text(path))
                 items.append({k:row[k] for k in ('id','version','name','description','runner','requires','source')})
-        return dict(ok=True, scenarios=items, notice='按需读取所选场景；通过run_project_check(scenario={id,version})运行。')
+        result = dict(ok=True, scenarios=items, notice='按需读取所选场景；通过run_project_check(scenario={id,version})运行。')
+        if workspace_path is not None:
+            result['detectedStacks'] = detected
+            result['recommendedIds'] = [entry['id'] for entry in items if entry.get('recommended')]
+            if not detected:
+                result['stackNotice'] = '当前目录未探测到 Node/Python/Django/Sphinx 特征文件，已按默认顺序展示内置模板。'
+        return result
     if operation == 'read':
         if isinstance(scenario_id,str) and scenario_id.startswith('builtin:'):
             value = builtins().get(scenario_id[8:])
@@ -132,7 +218,24 @@ def manage(ident, task, operation='list', scenario_id=None, version=None, defini
         row=json.loads(read_text(file))
         if _version(row['definition']) != version:raise W.Problem('scenario_changed','保留材料已变化',409)
         return dict(ok=True,**row,helpers=GUIDE)
-    if operation != 'save':raise W.Problem('scenario_arguments','操作为list/read/save')
+    if operation == 'delete':
+        if isinstance(scenario_id, str) and scenario_id.startswith('builtin:'):
+            raise W.Problem('scenario_arguments', '内置模板只读，不可删除')
+        if not isinstance(scenario_id, str) or not re.fullmatch('[0-9a-f]{32}', scenario_id):
+            raise W.Problem('scenario_missing', '场景不属于当前任务', 404)
+        if not root.exists():
+            raise W.Problem('scenario_missing', '场景不存在', 404)
+        with FileLock(root / 'store.lock'):
+            folder = root / scenario_id
+            head = folder / 'head.json'
+            if not head.is_file():
+                raise W.Problem('scenario_missing', '场景不存在或已删除', 404)
+            prior = json.loads(read_text(head))
+            if expected_version is not None and expected_version != prior['version']:
+                raise W.Problem('revision_conflict', '场景版本已变化，请读取后再删除', 409)
+            shutil.rmtree(folder)
+        return dict(ok=True, deleted=scenario_id, version=prior['version'], name=prior.get('name', ''))
+    if operation != 'save':raise W.Problem('scenario_arguments','操作为list/read/save/delete')
     value=validate(definition)
     import uuid
     ident_scene=scenario_id or uuid.uuid4().hex

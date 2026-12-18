@@ -363,6 +363,14 @@ def authorize(ident, metadata):
     if source.get("kind") == "desktop-capture":
         # 桌面/内置浏览器单窗抓图属于本会话工具瞬时采样证据，按会话归属留痕，不绑定项目磁盘文件。
         return
+    if source.get("kind") == "artifact-video-frames":
+        from . import artifacts as _A
+
+        aid = source.get("artifactId")
+        if not aid:
+            raise W.Problem("resource_denied", "视频成果抽帧缺少成果编号", 403)
+        _A.artifact(ident, aid)
+        return
     rid = source.get("resourceId")
     scope = projects.scope(ident)
     resource = next((item for item in scope["resources"] if item["id"] == rid), None)

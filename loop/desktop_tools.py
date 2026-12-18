@@ -52,16 +52,60 @@ DESKTOP_TOOL_NAMES = frozenset({
     "desktop_wait", "desktop_request_input",
 })
 
-# 硬底线敏感窗口标题/进程特征（凭据管理器、密码库、私钥管理），避免 auto 档自动放行
+# 硬底线敏感窗口标题/进程特征（凭据管理器、密码库、私钥/钱包、隐私窗口），避免空查询暴露或 auto 档自动放行
 _SENSITIVE_WINDOW_HINTS = (
     "credential manager", "凭据管理器", "1password", "bitwarden",
     "keepass", "lastpass", "windows 安全中心", "user account control",
+    "keychain", "authenticator", "密码管理", "密码库", "metamask",
+    "ledger live", "trezor", "inprivate", "incognito", "无痕浏览", "隐私浏览",
 )
+
+_REDACTED_SENSITIVE_TITLE = "[已隐藏敏感窗口标题]"
 
 
 def _is_sensitive_window(title: str, app_name: str = "") -> bool:
     blob = f"{title or ''} {app_name or ''}".lower()
     return any(hint in blob for hint in _SENSITIVE_WINDOW_HINTS)
+
+
+def _trim_empty_query_targets(targets: list[dict], query: str = "") -> tuple[list[dict], bool]:
+    """当 `desktop_list_targets(query="")` 无关键字枚举时，收敛后台/最小化宿主机窗口的隐私暴露面。
+
+    - 始终保留前景窗口、显式 `query` 匹配结果与内置浏览器标签页的完整信息；
+    - 空查询时，移除后台/最小化宿主机窗口的本机完整路径 `processExe` 与 `pid`（保留 `appName` 与 `targetId`），
+      并对命中的敏感窗口脱敏标题，对超长后台标题做截断，避免一次性把用户本机全盘隐私送进云端上下文。
+    """
+    has_query = bool(str(query or "").strip())
+    out: list[dict] = []
+    trimmed = False
+    for raw in targets or []:
+        if not isinstance(raw, dict):
+            continue
+        item = dict(raw)
+        title = str(item.get("title") or "")
+        app_name = str(item.get("appName") or "")
+        is_sensitive = _is_sensitive_window(title, app_name)
+        if is_sensitive:
+            item["sensitiveWindow"] = True
+        if has_query or item.get("backend") != "host_desktop":
+            out.append(item)
+            continue
+        if is_sensitive:
+            item["title"] = _REDACTED_SENSITIVE_TITLE
+            item["sensitiveRedacted"] = True
+            item.pop("processExe", None)
+            item.pop("pid", None)
+            item.pop("ambiguityGroup", None)
+            trimmed = True
+        elif item.get("state") in {"visible_background", "minimized"}:
+            item.pop("processExe", None)
+            item.pop("pid", None)
+            if len(title) > 60:
+                item["title"] = title[:57].rstrip() + "..."
+                item["titleTrimmed"] = True
+            trimmed = True
+        out.append(item)
+    return out, trimmed
 
 
 def _path_inside_project(session_id: str, dest_path: str, fallback_root: Path | None = None) -> bool:
@@ -816,8 +860,11 @@ def event_meta(tool_name: str, args: dict | None, result: dict | None) -> dict |
         meta["targetCount"] = int(r.get("targetCount") or len(targets))
         if isinstance(r.get("backends"), list):
             meta["backends"] = r["backends"][:8]
-        ambiguous = [t for t in targets if isinstance(t, dict) and t.get("ambiguityGroup")]
-        if ambiguous:
+        # 仅在模型按明确关键词检索特定目标（query 非空）且命中多个同名窗口时才暴露消歧候选；
+        # 空 query 的全局只读盘点由模型自行筛选，避免因本机常驻多开窗口（如双 Modot/浏览器）误弹交互选择卡。
+        query = str(a.get("query") or "").strip() if isinstance(a, dict) else ""
+        ambiguous = [t for t in targets if isinstance(t, dict) and t.get("ambiguityGroup")] if query else []
+        if len(ambiguous) > 1:
             meta["ambiguousTargets"] = [
                 {
                     "targetId": t.get("targetId"),
@@ -1050,15 +1097,16 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                     items = backend.list_targets(query=query)
             backend_caps.append(cap_row)
             targets.extend(items)
-        # 跨后端（如两个同名内置浏览器标签或桌面窗口）统一补齐 ambiguityGroup，便于模型与前端消歧
+        targets, privacy_trimmed = _trim_empty_query_targets(targets, query=query)
+        # 跨后端（如两个同名内置浏览器标签或桌面窗口）统一补齐 ambiguityGroup，便于模型与前端消歧（跳过脱敏占位标题）
         title_counts: dict[str, int] = {}
         for item in targets:
-            if isinstance(item, dict):
+            if isinstance(item, dict) and not item.get("sensitiveRedacted"):
                 key = str(item.get("title") or "").strip().lower()
                 if key:
                     title_counts[key] = title_counts.get(key, 0) + 1
         for item in targets:
-            if isinstance(item, dict):
+            if isinstance(item, dict) and not item.get("sensitiveRedacted"):
                 key = str(item.get("title") or "").strip().lower()
                 if key and title_counts.get(key, 0) > 1 and not item.get("ambiguityGroup"):
                     item["ambiguityGroup"] = hashlib.sha1(key.encode("utf-8")).hexdigest()[:8]
@@ -1070,6 +1118,9 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
             targetCount=len(targets),
             targets=targets,
         )
+        if privacy_trimmed:
+            res["privacyTrimmed"] = True
+            res["queryHint"] = "空查询已自动隐藏后台窗口的本机路径与敏感标题；如需定位特定应用或查看完整标题，请传入 query（如 query='微信'）。"
         if builtin_error:
             res["builtinBrowserError"] = builtin_error
         return res
@@ -1330,7 +1381,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
         res.setdefault("isolatedInput", bool(backend.isolated_input))
         if highlight_label:
             res["highlightLabel"] = highlight_label
-        if res.get("reclaimedByUser") or res.get("errorCode") in {"target_focus_lost", "window_closed", "window_minimized"}:
+        if res.get("reclaimedByUser") or res.get("errorCode") in {"target_focus_lost", "target_not_focused", "window_closed", "window_minimized"}:
             clear_focus(session.dir)
         elif res.get("ok"):
             done_stage = str(res.get("focusStage") or ("verified" if res.get("valueMatched") is True else "acted"))
@@ -1472,7 +1523,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
     tools = [
         Tool(
             "desktop_list_targets",
-            "需要查找或核对桌面窗口、Modot 内置浏览器标签页以及可用执行通道时调用。返回每个目标的 targetId、标题、进程、状态、是否管理员权限及是否自带独立键鼠。",
+            "需要查找或核对桌面窗口、Modot 内置浏览器标签页以及可用执行通道时调用。优先传 query 按应用名或窗口标题精准筛选；空查询时自动隐藏后台窗口的本机路径与敏感标题以降低隐私暴露。",
             dict(
                 type="object",
                 properties=dict(
@@ -1508,9 +1559,9 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
         ),
         Tool(
             "desktop_observe",
-            "观测目标窗口或内置浏览器标签页的控件树（UIA/DOM）、可读正文（pageText/contentText）与状态；"
-            "默认 capture=none 省上下文，遇到自绘画布、微信聊天窗口或小字界面时可传 capture=region/window 获取单窗/局部放大画面并自动附带 Windows 本地 OCR 逐行文字与像素框（ocrLines/ocrText，绝不截整屏）。"
-            "仅凭截图与 OCR 看到的表情包、直播卡片、短视频和文件压缩包只能说明可见，未点开前不得声称已读完内容。",
+            "观测目标窗口或内置浏览器标签页的去重控件树（UIA/DOM）、可读正文（pageText/contentText）与状态；"
+            "默认 capture=none 省上下文，遇到自绘画布、微信/QQ 聊天窗口或小字界面时可传 capture=region/window 获取单窗/局部放大画面并自动附带 Windows 本地 OCR 逐行文字与像素框（ocrLines/ocrText，绝不截整屏）。"
+            "画面中未点开的压缩包、文档、表情包、直播/链接卡片会被结构化标出在 unexpandedItems（opened=false），未点开前不得声称已读完内部内容。",
             dict(
                 type="object",
                 properties=dict(
@@ -1559,7 +1610,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                     press_enter=dict(type="boolean", description="可选：配合 click_text + type_text 使用，输入完成后是否立即按回车"),
                     select_all=dict(type="boolean", description="可选：配合 click_text + type_text 使用，输入前是否先 Ctrl+A 清空原内容"),
                     anchor_text=dict(type="string", description="可选：坐标点击前用实时 OCR 核对当前画面上必须存在的文字，防止列表滚动点错行"),
-                    region_bounds=dict(type="array", items=dict(type="integer"), minItems=4, maxItems=4, description="可选：限定 click_text 查找区域或 scroll_read 滚动读取区域 [x, y, w, h]（相对窗口左上角）"),
+                    region_bounds=dict(type="array", items=dict(type="integer"), minItems=4, maxItems=4, description="可选：限定 click_text 查找区域或 scroll_read 滚动读取区域 [x, y, w, h]（相对窗口左上角；scroll_read 也可直接传 element_id + snapshot_version 自动定位容器）"),
                     occurrence=dict(type="integer", minimum=0, description="可选：当画面出现多处相同文字时，指定点击第几处（从 0 开始）"),
                     exact=dict(type="boolean", description="可选：click_text 是否要求精确匹配整行/整词，默认 false"),
                     pages=dict(type="integer", minimum=1, maximum=6, description="可选：scroll_read 最多滚动翻页次数（1-6，默认 3），自动去重重叠行并检测边界"),

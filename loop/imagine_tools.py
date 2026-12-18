@@ -63,7 +63,12 @@ def install(registry, session, provider):
                                            resolution=dict(type='string', enum=list(imagine.VIDEO_RESOLUTIONS)),
                                            generate_audio=dict(type='boolean'))),
                       generate_video, zone='offflow', kind='output'))
-    registry.add(Tool('read_video_generation', '用户查询当前会话的视频任务时，按回执里的 operationId 查看状态或已保存的成果。',
-                      dict(type='object', required=['operation_id'], additionalProperties=False,
+    registry.add(Tool('read_video_generation', '查看当前会话的视频生成任务状态与已保存成果。'
+                      '省略 operation_id 时列出本会话全部视频任务（排队中/已完成/失败/待核对）及对应成果编号；传入 operation_id 时查看单条详情。',
+                      dict(type='object', required=[], additionalProperties=False,
                            properties=dict(operation_id=string)),
                       agent_gateway.adapter('imagine-video-status'), zone='offflow', kind='read', readonly=True))
+    registry.add(Tool('cancel_video_generation', '取消本会话排队中或轮询中的视频生成任务（停止后续轮询与发布；不会删除已完成的视频成果）。',
+                      dict(type='object', required=['operation_id'], additionalProperties=False,
+                           properties=dict(operation_id=string)),
+                      agent_gateway.adapter('imagine-video-cancel'), zone='offflow', kind='lifecycle'))

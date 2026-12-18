@@ -125,7 +125,10 @@ def annotation_plan(session, root, resource_id, *, include_tests=True, symbol_sc
     except ValueError as error:
         raise W.Problem("atlas_arguments", str(error)) from error
     native_atlas._recheck(auth)
-    return {"ok": True, "revision": after.revision, **plan}
+    out = {"ok": True, "revision": after.revision, **plan}
+    if not after.files:
+        out["notice"] = "当前目录未包含可索引的源码文件（如非代码/纯文档目录），暂无可标注的图谱项。"
+    return out
 
 
 def turn_owner(conversation_id, resource_id, checkout):

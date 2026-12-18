@@ -12,7 +12,7 @@ type Slice = {
   // 一次读取可能够排好几屏，后续同向滚动接着消费这页，避免反复请求同一批事件。
   remaining?: { direction: Direction; page: HistoryPage };
 };
-type Anchor = { owner: string; rows: {id:string; offset?:string; top:number}[] };
+type Anchor = { owner: string; firstOffset?: number; rows: {id:string; offset?:string; top:number}[] };
 const messagesPerPage = 120;
 const continuousTurnBatch = 3;
 const continuousEventBatch = 1600;
@@ -122,8 +122,7 @@ export function useThreadReader(
     setFailure(undefined);
   }, [owner, id]);
 
-  // 追加旧页或调整可见窗口前，记录视区中的稳定行和位置，供布局完成后恢复。
-  function saveAnchor(node: HTMLElement) {
+  function saveAnchor(node: HTMLElement, firstOffset?: number) {
     const viewport = node.getBoundingClientRect();
     const rows: Anchor["rows"] = [];
     for (const item of node.querySelectorAll<HTMLElement>("[data-conversation-item-id]")) {
@@ -134,12 +133,16 @@ export function useThreadReader(
       rows.push({id:item.dataset.conversationItemId!,offset:item.dataset.historyOffset,top:bounds.top-viewport.top});
       if (rows.length===4) break;
     }
-    anchor.current = rows.length ? {owner:id,rows} : null;
+    anchor.current = rows.length ? {owner:id, firstOffset, rows} : null;
   }
 
   useLayoutEffect(() => {
     const node = feed.current, saved = anchor.current;
     if (!node || saved?.owner !== id || !visibleHistory) return;
+    const currentFirst = visibleHistory.events[0]?.sourceOffset;
+    // 仅在顶部前缀真正发生变化（前置拼接或切片切换）时才恢复滚动锚点；
+    // 底部 120ms 实时轮询只追加尾事件，不应误触发顶部 scrollTop 重算导致画面跳动。
+    if (saved.firstOffset !== undefined && currentFirst === saved.firstOffset) return;
     anchor.current = null;
     for (const item of saved.rows) {
       let row = node.querySelector<HTMLElement>('[data-conversation-item-id="' + CSS.escape(item.id) + '"]');
@@ -161,7 +164,7 @@ export function useThreadReader(
     const node = feed.current;
     if (!node || !visibleHistory || cursor === undefined || active.current || paging) return;
     if (!older && read && !canReadNewer && cursor === liveLast) {
-      saveAnchor(node);
+      saveAnchor(node, first);
       resumeTail();
       return;
     }
@@ -196,6 +199,12 @@ export function useThreadReader(
           page = { ...tail, events, has_more: (events[0].sourceOffset ?? 0) > 0 };
         } else {
           page = await api<HistoryPage>(base + "/threads/" + queryString(id) + "/events?" + params);
+          if (!page.events.length && page.catchingUp) {
+            // 大日志刚触发后台前缀核验时短等后复查一次，避免把暂态空页误判为历史起点。
+            await new Promise(resolve => window.setTimeout(resolve, 140));
+            if (current.current !== owner || active.current !== ticket) return;
+            page = await api<HistoryPage>(base + "/threads/" + queryString(id) + "/events?" + params);
+          }
         }
         if (current.current !== owner || active.current !== ticket) return;
         if (readingDirection.current && readingDirection.current!==direction) {
@@ -225,9 +234,13 @@ export function useThreadReader(
       // 正常会话向上翻阅时，直接把更早几轮完整对话前置拼接进连续实时流：
       // 绝不裁断底部的活跃运行舞台、MOSS 光学眼与实时流式输出，彻底消除硬翻页割裂感。
       if (continuousLive) {
-        saveAnchor(node);
+        if (!available.length && page.catchingUp) return;
+        saveAnchor(node, first);
         const prepended = state.retainTailPrefix(available, visibleHistory.generation, page.has_more);
-        if (prepended) return;
+        if (prepended) {
+          if (!available.length) anchor.current = null;
+          return;
+        }
       }
 
       let additionBudget = messagesPerPage;
@@ -240,7 +253,7 @@ export function useThreadReader(
       const remaining = added.length < available.length ? {direction, page: {...page, events:available}} : undefined;
       const hasMore = page.has_more || !!remaining;
       const rows = older ? [...added, ...visibleHistory.events] : [...visibleHistory.events, ...added];
-      saveAnchor(node);
+      saveAnchor(node, first);
       const windowFor = (source: EventRow[], start: boolean) => bounded(source, start, undefined, folded);
       let events = windowFor(rows, older);
       const pinned = Number(anchor.current?.rows[0]?.offset);
@@ -305,7 +318,7 @@ export function useThreadReader(
     const down = () => { dragging = true; readingDirection.current = undefined; };
     const up = () => { dragging = false; };
     const onScroll = () => {
-      if (anchor.current?.owner === id) saveAnchor(node);
+      if (anchor.current?.owner === id) saveAnchor(node, anchor.current.firstOffset);
       if (dragging && node.scrollTop !== previous) readingDirection.current = node.scrollTop < previous ? "older" : "newer";
       previous = node.scrollTop;
       check();

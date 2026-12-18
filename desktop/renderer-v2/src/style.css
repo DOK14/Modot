@@ -464,6 +464,7 @@ h4 {
   padding: 12px;
   flex: 1;
   overflow: auto;
+  overflow-anchor: none;
   min-height: 80px;
 }
 .empty-chat {

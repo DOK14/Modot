@@ -28,7 +28,7 @@ def _path(directory, operation_id):
 
 
 def _source_thread(ident):
-    thread = W.registry()["threads"].get(ident)
+    thread = (W.registry().get("threads") or {}).get(ident)
     if not thread or not thread.get("projectless") or thread.get("deletionPending"):
         raise W.Problem("not_found", "原会话已不可用", 404)
     return thread
@@ -53,6 +53,12 @@ def _receipt(row):
         "ok": True, "operationId": row["operationId"], "state": row["state"],
         "title": row["title"], "background": row["state"] not in _TERMINAL,
     }
+    if isinstance(row.get("params"), dict):
+        receipt["params"] = row["params"]
+    if row.get("updatedAt") is not None:
+        receipt["updatedAt"] = row["updatedAt"]
+        if isinstance(row["updatedAt"], (int, float)) and row["updatedAt"] > 0:
+            receipt["updatedAtLocal"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row["updatedAt"]))
     for field in ("code", "detail", "artifact"):
         if row.get(field) is not None:
             receipt[field] = row[field]
@@ -129,6 +135,89 @@ def job_status(ident, directory, operation_id):
     if not (row := _read(_path(directory, operation_id), ident)):
         raise W.Problem("not_found", "本会话没有这项视频生成", 404)
     return _receipt(row)
+
+
+def _is_cancelled(path, ident):
+    try:
+        latest = _read(path, ident)
+    except W.Problem:
+        return False
+    return bool(latest and latest.get("code") == "cancelled" and latest.get("state") == "failed")
+
+
+def cancel_job(ident, directory, operation_id):
+    """取消排队中或轮询中的视频生成任务（已完成的成果不会删除）。"""
+    _source_thread(ident)
+    if not isinstance(operation_id, str) or not _OPERATION_ID.fullmatch(operation_id):
+        raise W.Problem("invalid_operation", "视频生成编号无效")
+    path = _path(directory, operation_id)
+    with FileLock(path.with_suffix(".enqueue.lock")):
+        row = _read(path, ident)
+        if not row:
+            raise W.Problem("not_found", "本会话没有这项视频生成", 404)
+        if row["state"] in _TERMINAL:
+            return dict(_receipt(row), cancelled=False, note="任务已处于终态，未重复取消。")
+        _finish(
+            path,
+            row,
+            "failed",
+            code="cancelled",
+            detail="已取消本地视频轮询任务；若上游已开始计费生成，实际计费仍以服务商账单为准。",
+        )
+    return dict(_receipt(row), cancelled=True)
+
+
+def list_jobs(ident, directory, *, limit=30):
+    """列出当前会话内所有已登记的视频生成任务（按更新时间倒序），避免跨轮或换模型后失联。"""
+    _source_thread(ident)
+    jobs_dir = io_path(_path(directory, "").parent)
+    if not jobs_dir.is_dir():
+        return {"ok": True, "count": 0, "jobs": []}
+    rows = []
+    for entry in jobs_dir.glob("*.json"):
+        if not _OPERATION_ID.fullmatch(entry.stem):
+            continue
+        try:
+            row = _read(_path(directory, entry.stem), ident)
+        except W.Problem:
+            continue
+        if not row:
+            continue
+        item = _receipt(row)
+        item.pop("ok", None)
+        if isinstance(row.get("prompt"), str) and row["prompt"].strip():
+            item["prompt"] = row["prompt"].strip()[:160]
+        if isinstance(row.get("source"), dict) and row["source"].get("runId"):
+            item["sourceRunId"] = row["source"]["runId"]
+        rows.append(item)
+    rows.sort(key=lambda r: float(r.get("updatedAt") or 0), reverse=True)
+    return {"ok": True, "count": len(rows), "jobs": rows[: max(1, int(limit))]}
+
+
+def machine_room_entries(ident, directory, *, limit=8):
+    """为 runtime-facts 生成极简机房视频任务索引条目（空时返回空列表）。"""
+    try:
+        listed = list_jobs(ident, directory, limit=limit)["jobs"]
+    except (OSError, W.Problem, KeyError):
+        return []
+    entries = []
+    for row in listed:
+        entry = {
+            "operationId": row["operationId"],
+            "title": row["title"],
+            "state": row["state"],
+        }
+        if isinstance(row.get("params"), dict):
+            compact = {k: v for k, v in row["params"].items() if v is not None}
+            if compact:
+                entry["params"] = compact
+        if isinstance(row.get("artifact"), dict) and row["artifact"].get("ref"):
+            entry["artifactId"] = row["artifact"].get("id")
+            entry["artifactRef"] = row["artifact"]["ref"]
+        if row.get("detail") and row["state"] in {"failed", "unknown"}:
+            entry["detail"] = str(row["detail"])[:120]
+        entries.append(entry)
+    return entries
 
 
 def _finish(path, row, state, *, code=None, detail=None, artifact=None):
@@ -220,18 +309,22 @@ def _submit(path, row, conn):
 def _collect(path, row, ident, conn):
     partial = path.with_suffix(".mp4.part")
     while not _closing.is_set():
+        if _is_cancelled(path, ident):
+            return
         try:
             _source_thread(ident)
             result = grok_imagine.poll_video(conn, row["requestId"])
+            if _is_cancelled(path, ident):
+                return
             status = result["status"]
             if status == "done":
                 with io_path(partial).open("wb") as handle:
                     _transfer(
                         row, grok_imagine.download_video, result["url"], handle,
-                        cancelled=_closing.is_set,
+                        cancelled=lambda: _closing.is_set() or _is_cancelled(path, ident),
                         max_bytes=artifacts.ARTIFACT_TOTAL_BYTES,
                     )
-                if _closing.is_set():
+                if _closing.is_set() or _is_cancelled(path, ident):
                     return
                 output = artifacts.publish(
                     ident, {"title": row["title"]}, dict(row["source"], operationId=row["operationId"]),
@@ -271,6 +364,8 @@ def _continue(path, row, ident):
         return
     conn = grok_imagine.connection(binding=row["connection"])
     if row["state"] == "queued":
+        if _is_cancelled(path, ident):
+            return
         _submit(path, row, conn)
     if row["state"] == "polling":
         _collect(path, row, ident, conn)

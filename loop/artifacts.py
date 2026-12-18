@@ -306,9 +306,42 @@ def tool_publish(root, body):
     return {"ok": False, "error": "此工具无权写入当前会话成果"}
 
 
+def list_session_artifacts(ident, *, limit=20):
+    """列出本会话内所有已发布的成果摘要（供模型与 runtime-facts 快速找回，不泄露撤销项内容）。"""
+    items = []
+    for aid, value in projects.conversation(ident).get("artifacts", {}).items():
+        versions = value.get("versions") or []
+        latest = versions[-1] if versions else {}
+        vid = latest.get("id")
+        updated_ts = (
+            latest.get("created")
+            or latest.get("createdAt")
+            or value.get("created")
+            or value.get("createdAt")
+        )
+        entry = {
+            "id": aid,
+            "title": value.get("title") or aid,
+            "permission": value.get("permission", "read"),
+            "versionCount": len(versions),
+            "latestVersionId": vid,
+            "state": latest.get("state"),
+            "mime": latest.get("mime"),
+            "bytes": latest.get("bytes"),
+            "updatedAt": updated_ts,
+        }
+        if isinstance(updated_ts, (int, float)) and updated_ts > 0:
+            entry["updatedAtLocal"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(updated_ts))
+        if vid and latest.get("state") == "ready" and value.get("permission", "read") == "read":
+            entry["ref"] = f"retained-output:{aid}/{vid}"
+        items.append(entry)
+    items.sort(key=lambda r: float(r.get("updatedAt") or 0), reverse=True)
+    return items[: max(1, int(limit))]
+
+
 # `tools.current_call` 提供实际工具会话。
 # 先核对 `root` 与会话工作区，再按成果和版本读回；有子任务时还经 `subtasks.py` 核验归属。
-def tool_read(root, aid, vid=None, offset=0):
+def tool_read(root, aid=None, vid=None, offset=0, video=None):
     from .tools import current_call
 
     context = current_call()
@@ -327,9 +360,21 @@ def tool_read(root, aid, vid=None, offset=0):
         from .subtasks import validate_child
 
         validate_child(thread["id"])
+        if aid is None or (isinstance(aid, str) and not aid.strip()):
+            listed = list_session_artifacts(thread["id"], limit=50)
+            return {"ok": True, "count": len(listed), "artifacts": listed}
         item = artifact(thread["id"], aid)
         vid = vid or item["versions"][-1]["id"]
         value = read_version(thread["id"], aid, vid)
+        if value["version"]["mime"] == "video/mp4":
+            from . import video_frames
+
+            target_file = path_for(thread["id"], aid, value["version"])
+            return video_frames.read_artifact(
+                thread["id"], aid, value["title"], value["version"], target_file, video=video
+            )
+        if video is not None:
+            raise W.Problem("invalid_video_range", "video 抽帧参数仅适用于 MP4 视频成果")
         if value["version"]["mime"].startswith("image/"):
             return {
                 "ok": True,
@@ -342,9 +387,6 @@ def tool_read(root, aid, vid=None, offset=0):
                     "source": {"artifactId": aid},
                 },
             }
-        if value["version"]["mime"] == "video/mp4":
-            return {"ok": True, "id": aid, "version": value["version"],
-                    "url": f"retained-output:{aid}/{vid}"}
         if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
             raise W.Problem("invalid_cursor", "文字偏移无效")
         text = value["text"]
@@ -360,8 +402,147 @@ def tool_read(root, aid, vid=None, offset=0):
         return {"ok": False, "code": error.code, "error": error.message}
 
 
+def tool_export_to_project(
+    root,
+    artifact_id,
+    relative_path,
+    version_id=None,
+    resource_id=None,
+    replace_existing=False,
+    frame_seconds=None,
+):
+    """在标准写入与可回滚暂存护栏下，将已就绪会话成果（或 MP4 成果的指定封面帧）导出到项目路径。"""
+    from . import code_service, permissions, project_download, project_task_view, video_frames
+    from .tools import current_call, current_stop
+
+    context = current_call()
+    if not context:
+        return {"ok": False, "code": "identity_required", "error": "导出成果必须关联实际会话动作"}
+    if type(replace_existing) is not bool:
+        return {"ok": False, "code": "invalid_arguments", "error": "replace_existing 须为布尔值"}
+    if not isinstance(relative_path, str) or not relative_path.strip():
+        return {"ok": False, "code": "invalid_arguments", "error": "请提供有效的项目相对目标路径"}
+    try:
+        ident = context["sessionId"]
+        data = W.registry()
+        thread = data["threads"].get(ident)
+        if (
+            not thread
+            or not thread.get("projectless")
+            or not project_download.accepts_thread(thread)
+            or Path(data["workspaces"][thread["workspaceId"]]["path"]).resolve()
+            != Path(root).resolve()
+        ):
+            raise W.Problem("export_scope", "当前会话无权导出成果到项目", 403)
+        item = artifact(ident, artifact_id)
+        vid = version_id or item["versions"][-1]["id"]
+        checked = read_version(ident, artifact_id, vid)
+        version = checked["version"]
+        src_file = path_for(ident, artifact_id, version)
+
+        rid = resource_id
+        if not rid:
+            writable = [
+                r["id"]
+                for r in projects.scope(ident).get("resources", [])
+                if r.get("kind") == "code" and r.get("permission") == "read" and r.get("write")
+            ]
+            if len(writable) == 1:
+                rid = writable[0]
+            else:
+                raise W.Problem("resource_required", "当前会话存在多个或零个可写代码资源，请显式传入 resource_id")
+
+        extracted_frame = None
+        if frame_seconds is not None:
+            if version["mime"] != "video/mp4":
+                raise W.Problem("invalid_video_range", "frame_seconds 仅适用于 MP4 视频成果")
+            out_fmt = "PNG" if Path(relative_path).suffix.lower() == ".png" else "JPEG"
+            extracted_frame = video_frames.extract_artifact_frame(
+                src_file, version, frame_seconds, output_format=out_fmt
+            )
+
+        with project_task_view.action_gate(rid):
+            thread, resource, ws, owner = code_service.context_resource(root, rid, "write")
+            if not owner.get("nativeExecutor") or owner.get("role") != "executor":
+                raise W.Problem("export_scope", "导出成果需要当前会话的执行写入权限", 403)
+            view = project_task_view.for_action(root, thread, resource, ws, owner, "write", force_stage=True)
+            if view is None:
+                raise W.Problem("export_scope", "当前运行没有项目暂存区", 403)
+            try:
+                name = view.normalize(relative_path)
+            except PermissionError as err:
+                raise W.Problem("export_destination_denied", "目标路径受保护，未导出成果", 403) from err
+            try:
+                previous = view.download_base(name)
+            except FileNotFoundError as err:
+                raise W.Problem("export_directory_missing", "目标父目录不存在，请先在项目中建立目录或修改路径", 404) from err
+            if previous is not None and not replace_existing:
+                raise W.Problem("export_file_exists", "目标文件已存在；覆盖已有文件须显式传 replace_existing=true", 409)
+
+            perm_rev = permissions.profile(ident)["revision"]
+            stop = current_stop()
+
+            def live():
+                if (stop and stop()) or permissions.profile(ident)["revision"] != perm_rev:
+                    raise W.Problem("approval_revoked", "导出已停止或权限已变化，项目原件未改动", 403)
+                view.guard()
+                code_service.context_resource(root, rid, "write", register_workspace=False)
+
+            permissions.authorize(
+                dict(
+                    kind="export-artifact",
+                    artifactId=artifact_id,
+                    versionId=vid,
+                    destination=name,
+                    resourceId=rid,
+                    replaceExisting=replace_existing,
+                    **({"frameSeconds": float(frame_seconds)} if frame_seconds is not None else {}),
+                ),
+                validate_live=live,
+            )
+            live()
+            if extracted_frame is not None:
+                payload_bytes = extracted_frame["data"]
+                expected_sha = W.digest(payload_bytes)
+                view.download_space(len(payload_bytes), 0, view.download_backup_bytes(name))
+                size, digest = view.receive_file(name, previous, [payload_bytes], live, expected_sha)
+            else:
+                expected_sha = version["hash"]
+                view.download_space(version["bytes"], 0, view.download_backup_bytes(name))
+
+                def _file_chunks():
+                    with io_path(src_file).open("rb") as handle:
+                        while block := handle.read(256 * 1024):
+                            live()
+                            yield block
+
+                size, digest = view.receive_file(name, previous, _file_chunks(), live, expected_sha)
+            out = dict(
+                ok=True,
+                state="staged",
+                staged=True,
+                resourceId=rid,
+                path=name,
+                bytes=size,
+                sha256=digest,
+                sourceArtifact=dict(id=artifact_id, versionId=vid, mime=version["mime"]),
+                projectRevision=view.revision(),
+                note="已写入本轮可回滚暂存区，正常收尾时写回项目目录。",
+            )
+            if extracted_frame is not None:
+                out["extractedFrame"] = dict(
+                    format=extracted_frame["format"],
+                    width=extracted_frame["width"],
+                    height=extracted_frame["height"],
+                    frames=extracted_frame["frames"],
+                )
+            return out
+    except W.Problem as error:
+        return {"ok": False, "code": error.code, "error": error.message}
+
+
 # 按会话处理列出、发布、版本预览、比较和授权。预览偏移以字符计，比较结果按行数和字符上限截断。
-def route(ident, parts, method, query, body):
+def route(ident, parts, method, query, body, sv=None):
     if not parts:
         if method == "POST":
             return 200, publish(
@@ -384,7 +565,16 @@ def route(ident, parts, method, query, body):
                     ],
                 )
             )
-        return 200, {"artifacts": values}
+        video_jobs = []
+        if sv is not None and hasattr(sv, "_resolve_sid"):
+            directory = sv._resolve_sid(ident)
+            if directory is not None:
+                from . import imagine_jobs
+                try:
+                    video_jobs = imagine_jobs.list_jobs(ident, directory, limit=30)["jobs"]
+                except (OSError, W.Problem):
+                    video_jobs = []
+        return 200, {"artifacts": values, "videoJobs": video_jobs}
     aid = parts[0]
     if len(parts) == 3 and parts[1] == "versions" and method == "GET":
         download = (query.get("download") or [""])[0] == "1"

@@ -122,10 +122,15 @@ export function useNewConversationCreation({
     const owner = setupKey(route.entry);
     const requested = destination.read(owner) ?? destination.setup;
     const firstText = readDraft(owner);
+    const stagedFiles = [...readNewChatFiles(owner)];
+    const shouldSendFirst = sendFirst && Boolean(firstText.trim() || stagedFiles.length > 0);
+    const firstFileTitle = stagedFiles[0]?.file.name
+      ? Array.from(stagedFiles[0].file.name).slice(0, 60).join("")
+      : "";
     const attempt: CreationAttempt = requested.attempt ?? {
       id: crypto.randomUUID(),
       body: {
-        title: Array.from(firstText.trim().split(/\r?\n/, 1)[0]).slice(0, 60).join("") || requested.title.trim() || t("新对话"),
+        title: Array.from(firstText.trim().split(/\r?\n/, 1)[0]).slice(0, 60).join("") || requested.title.trim() || firstFileTitle || t("新对话"),
         projectId: requested.projectId,
         workFolder: !requested.projectId,
         ...(requested.projectId && { worktreeMode: requested.worktreeResourceId ? "manual" : requested.worktreeMode ?? "auto" }),
@@ -134,11 +139,13 @@ export function useNewConversationCreation({
       },
       worktreeResourceId: requested.projectId ? requested.worktreeResourceId : undefined,
       worktreeSource: requested.worktreeSource,
-      firstMessage: sendFirst && firstText.trim() ? firstText : undefined,
+      firstMessage: shouldSendFirst ? firstText : undefined,
+      sendFirst: shouldSendFirst || undefined,
     };
-    const initialLocalFiles = attempt.firstMessage ? [...readNewChatFiles(owner)] : [];
-    const outgoing = attempt.firstMessage
-      ? presentMessage(owner, attempt.firstMessage, undefined, initialLocalFiles.length ? initialLocalFiles : undefined)
+    const wantsFirstSend = Boolean(attempt.sendFirst || attempt.firstMessage);
+    const initialLocalFiles = wantsFirstSend ? stagedFiles : [];
+    const outgoing = wantsFirstSend
+      ? presentMessage(owner, attempt.firstMessage ?? "", undefined, initialLocalFiles.length ? initialLocalFiles : undefined)
       : undefined;
     let pendingOwner = owner;
     creatingChat.current = true;
@@ -209,14 +216,22 @@ export function useNewConversationCreation({
         fail(failure, record.id);
       }
       // 建档和导入可以部分完成；首条消息等附件和工作范围都确认再发送。
-      if (attachmentsReady && next && attempt.firstMessage && outgoing && (!choice || scope)) {
+      const firstMessageText = attempt.firstMessage ?? "";
+      if (
+        attachmentsReady &&
+        next &&
+        wantsFirstSend &&
+        outgoing &&
+        (!choice || scope) &&
+        (Boolean(firstMessageText.trim()) || uploadedAttachmentIds.length > 0)
+      ) {
         try {
           scope = await api<ConversationScope>(threadRoute + "/scope");
           if (scope.projectId !== record.projectId ||
               attempt.body.workFolder && !scope.resources.some(resource => resource.kind === "code" && resource.permission === "read" && resource.write))
             throw Error("会话工作目录待核对，消息已保存在草稿。");
           const result = await sendComposerMessage(
-            record.id, attempt.firstMessage, next, scope.revision, attempt.id + "-first-message",
+            record.id, firstMessageText, next, scope.revision, attempt.id + "-first-message",
             uploadedAttachmentIds.length ? uploadedAttachmentIds : undefined,
           );
           settleMessage(record.id, outgoing.id, result.runId);

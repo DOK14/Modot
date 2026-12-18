@@ -43,6 +43,138 @@ _GIT_CHANGES_CACHE_MAX = 4
 _git_changes_cache = OrderedDict()
 _git_changes_lock = threading.RLock()
 MAX_PROCESS_OUTPUT = 32 * 1024 * 1024
+def _windows_fallback_encodings(explicit_encoding: str | None = None) -> tuple[str, ...]:
+    """返回子进程管道输出的非 UTF-8 回退编码顺序（Windows 优先本机 OEM 代码页，如 cp936）。"""
+    ordered: list[str] = []
+    if explicit_encoding and explicit_encoding.lower().replace("_", "-") not in {"utf-8", "utf8", "auto"}:
+        ordered.append(explicit_encoding)
+    if os.name == "nt":
+        try:
+            import ctypes
+            oem = int(ctypes.WinDLL("kernel32").GetOEMCP())
+            if oem > 0:
+                ordered.append(f"cp{oem}")
+        except Exception:
+            pass
+        ordered.extend(("gbk", "cp936", "mbcs"))
+    try:
+        import locale
+        pref = locale.getpreferredencoding(False) or ""
+        if pref and pref.lower().replace("_", "-") not in {"utf-8", "utf8"}:
+            ordered.append(pref)
+    except Exception:
+        pass
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for enc in ordered:
+        key = enc.lower().replace("_", "-")
+        if key not in seen:
+            seen.add(key)
+            deduped.append(enc)
+    return tuple(deduped)
+
+
+class _AdaptiveStreamDecoder:
+    """流式子进程输出自适应解码器：严格 UTF-8 优先，非法 UTF-8 字节自动按行回退本机 OEM/GBK 代码页。"""
+
+    _LINE_BUFFER_LIMIT = 4096
+
+    def __init__(self, preferred_encoding: str | None = None):
+        self._fallbacks = _windows_fallback_encodings(preferred_encoding)
+        self._pending = bytearray()
+        self._line_encoding: str | None = None
+
+    def _decode_segment(
+        self,
+        seg: bytes,
+        *,
+        final: bool,
+        locked_encoding: str | None = None,
+    ) -> tuple[str, bytes, str | None]:
+        if not seg:
+            return "", b"", locked_encoding
+        candidates: list[str] = []
+        if locked_encoding:
+            candidates.append(locked_encoding)
+        if "utf-8" not in candidates:
+            candidates.append("utf-8")
+        for enc in self._fallbacks:
+            if enc not in candidates:
+                candidates.append(enc)
+        for enc in candidates:
+            try:
+                return seg.decode(enc, errors="strict"), b"", enc
+            except UnicodeDecodeError as exc:
+                max_tail = 3 if enc == "utf-8" else 2
+                if (
+                    not final
+                    and exc.end == len(seg)
+                    and len(seg) - exc.start <= max_tail
+                    and (
+                        "unexpected end of data" in exc.reason
+                        or "incomplete multibyte sequence" in exc.reason
+                    )
+                ):
+                    try:
+                        return seg[: exc.start].decode(enc, errors="strict"), seg[exc.start :], enc
+                    except UnicodeDecodeError:
+                        continue
+            except LookupError:
+                continue
+        best_text: str | None = None
+        best_bad: int | None = None
+        for enc in candidates:
+            try:
+                text = seg.decode(enc, errors="replace")
+            except LookupError:
+                continue
+            bad = text.count("\ufffd")
+            if best_bad is None or bad < best_bad:
+                best_bad = bad
+                best_text = text
+                if bad == 0:
+                    break
+        return (
+            best_text if best_text is not None else seg.decode("utf-8", errors="replace"),
+            b"",
+            locked_encoding,
+        )
+
+    def decode(self, chunk: bytes, final: bool = False) -> str:
+        if not chunk and not self._pending:
+            return ""
+        buf = bytes(self._pending) + chunk
+        self._pending.clear()
+        parts: list[str] = []
+        lines = buf.splitlines(keepends=True)
+        last_index = len(lines) - 1
+        for idx, line in enumerate(lines):
+            ended = line.endswith((b"\n", b"\r"))
+            is_tail = (idx == last_index) and not final and not ended
+            if is_tail:
+                if line.isascii():
+                    parts.append(line.decode("ascii"))
+                    continue
+                if len(line) < self._LINE_BUFFER_LIMIT:
+                    # 尚未收到行尾的非 ASCII 片段先暂存，避免单个 GBK 双字节字（如“默”\xc4\xac）被误判为 2 字节 UTF-8。
+                    self._pending.extend(line)
+                    continue
+            text, rem, used = self._decode_segment(
+                line,
+                final=not is_tail,
+                locked_encoding=self._line_encoding,
+            )
+            if text:
+                parts.append(text)
+            if rem:
+                self._pending.extend(rem)
+            if ended or final:
+                self._line_encoding = None
+            elif used and used != "utf-8":
+                self._line_encoding = used
+        return "".join(parts)
+
+
 _output_lock = threading.Lock()
 IGNORE = {
     ".git",
@@ -1231,7 +1363,7 @@ def launch(w, argv, kind="check", rows=24, cols=100, on_finished=None, *,
            expected_revision=None, pinned_revision=None, stage_material=None, retain_output=None,
            populate_workspace=None, workspace_scope=None, environment_id=None, readonly_source=False,
            separate_output=False, host_grant=None, working_directory='.', capture_host_revision=True, project_view=None,
-           include_project_record=False):
+           include_project_record=False, extra_env=None):
     if (
         not isinstance(argv, list)
         or not argv
@@ -1282,6 +1414,26 @@ def launch(w, argv, kind="check", rows=24, cols=100, on_finished=None, *,
         # 默认 cmd 每次等待输入时发出 OSC 133 提示符标记。保留原提示符，不猜命令文本或耗时。
         env["PROMPT"] = "$E]133;A$E\\" + (env.get("PROMPT") or "$P$G")
     control = directory / (ident + ".owner.json")
+    effective_cwd = w["path"]
+    if working_directory not in (None, "", ".") and not managed:
+        cwd_path = file_path(w, working_directory)
+        if not cwd_path.is_dir():
+            raise Problem("invalid_directory", "所选子目录不存在或不是目录", 400)
+        effective_cwd = str(cwd_path)
+    safe_extra_env = {}
+    if extra_env is not None:
+        if not isinstance(extra_env, dict):
+            raise Problem("invalid_env", "环境变量须为键值对象", 400)
+        for ek, ev in extra_env.items():
+            if (
+                not isinstance(ek, str)
+                or not isinstance(ev, str)
+                or ek.upper().startswith("HARNESS_")
+                or "\0" in ek
+                or "\0" in ev
+            ):
+                raise Problem("invalid_env", "环境变量包含无效或受保护键名", 400)
+            safe_extra_env[ek] = ev
     if owned:
         atomic_json(
             control,
@@ -1291,7 +1443,8 @@ def launch(w, argv, kind="check", rows=24, cols=100, on_finished=None, *,
                 hostGrant=host_grant, sessionId=permissions.call_session(),
                 runId=(source or {}).get("runId"), actionId=(source or {}).get("actionId"),
                 argv=argv,
-                cwd=w["path"],
+                cwd=effective_cwd,
+                **({"extraEnv": safe_extra_env} if safe_extra_env else {}),
                 tty=kind == "terminal",
                 terminalJob="Local\\ModotTerminal-" + ident if interactive else None,
                 nonce=uuid.uuid4().hex,
@@ -1348,10 +1501,15 @@ def launch(w, argv, kind="check", rows=24, cols=100, on_finished=None, *,
                                  **(safe_executor.check_options() if kind == 'check' else {}),
                                 **material_hooks)
     else:
+        # Windows 托管命令由 owned-process.py 控制器先读 HARNESS_DATA 核对权限，随后在 member() 启动用户命令前剥离 HARNESS_*；
+        # 非托管直接 Popen 路径在此直接剥离 HARNESS_*。
+        host_env = env if owned else {k: v for k, v in env.items() if not k.upper().startswith("HARNESS_")}
+        if not owned and safe_extra_env:
+            host_env.update(safe_extra_env)
         p = subprocess.Popen(
             command,
-            cwd=w["path"],
-            env=env,
+            cwd=effective_cwd,
+            env=host_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
@@ -1433,8 +1591,8 @@ def launch(w, argv, kind="check", rows=24, cols=100, on_finished=None, *,
             else:
                 def drain(stream, label=None):
                     guard = PrivateKeyFilter()
-                    encoding = getattr(p, 'execution_environment', {}).get('outputEncoding', 'utf-8')
-                    decoder = codecs.getincrementaldecoder(encoding)(errors='replace')
+                    encoding = getattr(p, 'execution_environment', {}).get('outputEncoding')
+                    decoder = _AdaptiveStreamDecoder(encoding)
                     while True:
                         b = stream.read1(16384)
                         if not b:break
@@ -1708,6 +1866,7 @@ class Debugger:
             "launch",
             "attach",
             "setBreakpoints",
+            "setExceptionBreakpoints",
             "configurationDone",
             "threads",
             "stackTrace",
@@ -1723,15 +1882,30 @@ class Debugger:
         }:
             raise Problem("invalid_debug_command", "不支持的调试命令")
         if command == "launch":
-            program = file_path(self.workspace, args.get("program", ""))
-            if not program.is_file():
-                raise Problem("not_found", "请选择 Python 程序", 404)
-            args = dict(
-                args,
-                program=str(program),
-                cwd=self.workspace["path"],
-                console="internalConsole",
-            )
+            launch_cwd = self.workspace["path"]
+            if args.get("cwd"):
+                resolved_cwd = file_path(self.workspace, args["cwd"])
+                if not resolved_cwd.is_dir():
+                    raise Problem("invalid_directory", "所选调试工作目录不存在", 400)
+                launch_cwd = str(resolved_cwd)
+            launch_args = dict(args, cwd=launch_cwd, console="internalConsole")
+            if args.get("module"):
+                mod = str(args["module"]).strip()
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*", mod):
+                    raise Problem("invalid_program", "Python 模块名无效")
+                launch_args["module"] = mod
+                launch_args.pop("program", None)
+            else:
+                program = file_path(self.workspace, args.get("program", ""))
+                if not program.is_file():
+                    raise Problem("not_found", "请选择 Python 程序", 404)
+                launch_args["program"] = str(program)
+            if args.get("python"):
+                py_target = file_path(self.workspace, args["python"])
+                if not py_target.is_file() or not py_target.stem.lower().startswith("python"):
+                    raise Problem("invalid_python", "所选虚拟环境 Python 不可用", 400)
+                launch_args["python"] = str(py_target)
+            args = launch_args
         if command == "variables":
             args = dict(
                 args,
@@ -2565,16 +2739,25 @@ def conversation_route(method, parts, q, b, sv, *, scheduled_start=False, manage
         state=read(Path(directory)/'session.json') if directory else {}
         task=(state.get('taskInput') or {}).get('id')
         if not task:raise Problem('scenario_scope','当前会话还没有任务场景',409)
-        if method == 'GET':return 200,test_workroom.manage(thread['id'],task)
+        ws_path = registry()["workspaces"].get(thread.get("workspaceId"), {}).get("path")
+        if method == 'GET':return 200,test_workroom.manage(thread['id'],task,workspace_path=ws_path)
         if method == 'POST':
             if thread.get('readonlyEvidence'):raise Problem('readonly_evidence','历史审查不可保存场景',403)
             if set(b)-{'operation','scenario_id','version','definition','expected_version','_request_id'}:raise Problem('scenario_arguments','未声明的场景参数')
-            return 200,test_workroom.manage(thread['id'],task,**{k:v for k,v in b.items() if k!='_request_id'})
+            return 200,test_workroom.manage(thread['id'],task,**{k:v for k,v in b.items() if k!='_request_id'},workspace_path=ws_path)
+    if len(parts) == 4 and parts[3] == "usage" and method == "GET":
+        from . import cost, projects
+
+        projects.conversation(parts[2])
+        directory = sv._resolve_sid(parts[2])
+        if directory is None:
+            raise Problem("not_found", "会话运行目录不存在", 404)
+        return 200, cost.conversation_breakdown(parts[2], directory, include_by_run=True)
     if len(parts) >= 4 and parts[3] == "artifacts":
         from . import artifacts, projects
 
         projects.conversation(parts[2])
-        return artifacts.route(parts[2], parts[4:], method, q, b)
+        return artifacts.route(parts[2], parts[4:], method, q, b, sv)
     if len(parts) >= 4 and parts[3] == "progress":
         from . import progress
 
@@ -2810,8 +2993,13 @@ def conversation_route(method, parts, q, b, sv, *, scheduled_start=False, manage
         if thread.get("readonlyEvidence"):
             b = dict(b, crew="l0", policy="readonly")
 
-        if not str(b.get("text", "")).strip():
-            raise Problem("invalid_command", "请输入对话内容")
+        selected_attachments = []
+        if "attachmentIds" in b:
+            from .attachments import message_attachments
+
+            selected_attachments = message_attachments(thread["id"], b["attachmentIds"])
+        if not str(b.get("text", "")).strip() and not selected_attachments and not b.get("images"):
+            raise Problem("invalid_command", "请输入对话内容或添加附件")
         if (
             b.get("expectedScopeRevision") is not None
             and b["expectedScopeRevision"] != projects.scope(thread["id"])["revision"]
@@ -2819,10 +3007,6 @@ def conversation_route(method, parts, q, b, sv, *, scheduled_start=False, manage
             raise Problem(
                 "scope_changed", "资料范围已变化，请查看当前范围后重新发送", 409
             )
-        if "attachmentIds" in b:
-            from .attachments import message_attachments
-
-            message_attachments(thread["id"], b["attachmentIds"])
         if "githubPage" in b:
             from . import github_workroom
 
@@ -3359,7 +3543,8 @@ def _workspace_thread_send(w, thread, d, workspace_threads, b, sv, *, conversati
     from .private_keys import text as protect_text
     text = protect_text(str(b.get("text", ""))).strip()
     b = dict(b, text=text)
-    if not text:
+    has_attachments = bool(conversation and b.get("attachmentIds")) or bool(b.get("images"))
+    if not text and not has_attachments:
         raise Problem("invalid_command", "请输入任务要求")
     readonly = thread["kind"] != "implementation"
     from .protocol import validate_command

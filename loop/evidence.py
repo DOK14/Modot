@@ -372,7 +372,7 @@ def _merge(db, row, position, source_ref):
 
 
 @contextmanager
-def projection(root):
+def projection(root, *, full_catchup=False):
     path = root / "evidence.sqlite3"
     with FileLock(path.with_suffix(".lock")):
         db = sqlite3.connect(path, timeout=5)
@@ -446,7 +446,7 @@ def projection(root):
             if stat:
                 with p.open("rb") as stream:
                     stream.seek(state["offset"])
-                    while scanned < 4 * 1024 * 1024:
+                    while full_catchup or scanned < 4 * 1024 * 1024:
                         line = stream.readline(MAX_LINE + 1)
                         if not line:
                             break
@@ -711,7 +711,9 @@ def check_history_scope(ident, root, value, allowed=None, *, scopes=None, archiv
     # Their output is not automatically exposed by this new capability.
     safe_metadata = {"inspect_subtasks", "inspect_delivery", "record_delivery_evidence",
                      "publish_artifact", "read_artifact",
-                     "record_delegation_progress"}
+                     "record_delegation_progress",
+                     "generate_video", "read_video_generation", "cancel_video_generation",
+                     "generate_image", "read_session_usage"}
     if allowed is None:
         allowed = projects.receipt_resources(ident, reader_id)
     if scopes is None:

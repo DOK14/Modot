@@ -140,11 +140,13 @@ export function useConversationScroll(
     const prior = followedTop.current;
     const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
     const exitingStage =
-      !!el.querySelector('[data-modot-run-stage-exiting="true"]') ||
-      performance.now() - Number(el.dataset.modotStageCollapsedAt || 0) < 220;
+      !!el.querySelector('[data-modot-run-stage-exiting="true"], [data-interjection-phase], details[data-folding]') ||
+      performance.now() - Number(el.dataset.modotStageCollapsedAt || 0) < 260;
+    const minorCollapseShift =
+      exitingStage && prior !== null && prior - el.scrollTop <= 120;
     // A resize or streaming mutation can run before the next scroll event.
     // Ignore minor height clamps caused by an active SmoothRunStage dissolve directly above live prose.
-    if (!exitingStage && prior !== null && el.scrollTop < prior - 2 && maxScroll >= prior - 2) {
+    if (!minorCollapseShift && prior !== null && el.scrollTop < prior - 2 && maxScroll >= prior - 2) {
       cancelGlide();
       following.current = false;
       viewportActions.current?.rememberPosition(el.scrollTop);
@@ -219,14 +221,16 @@ export function useConversationScroll(
         followedTop.current = maxScroll;
       }
       const exitingStage =
-        !!el.querySelector('[data-modot-run-stage-exiting="true"]') ||
-        performance.now() - Number(el.dataset.modotStageCollapsedAt || 0) < 220;
-      if (smoothGlide.current && followedTop.current !== null && top < followedTop.current - 2 && !exitingStage) {
+        !!el.querySelector('[data-modot-run-stage-exiting="true"], [data-interjection-phase], details[data-folding]') ||
+        performance.now() - Number(el.dataset.modotStageCollapsedAt || 0) < 260;
+      const minorCollapseShift =
+        exitingStage && followedTop.current !== null && followedTop.current - top <= 120;
+      if (smoothGlide.current && followedTop.current !== null && top < followedTop.current - 2 && !minorCollapseShift) {
         cancelGlide();
       }
       // A programmatic scroll event can arrive after streamed text has grown again.
       const glidingProgrammatically =
-        !!smoothGlide.current && followedTop.current !== null && (Math.abs(top - followedTop.current) <= 4 || exitingStage);
+        !!smoothGlide.current && followedTop.current !== null && (Math.abs(top - followedTop.current) <= 4 || minorCollapseShift);
       const stillAtFollowedTop =
         following.current &&
         ((followedTop.current !== null && Math.abs(top - followedTop.current) <= 2) || glidingProgrammatically);

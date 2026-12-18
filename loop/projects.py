@@ -651,6 +651,10 @@ def prepare_turn(directory, text, *, user_input=True, answer_text=None, display_
     if selected or value.get("unavailable") or historical_attachments:
         message_files = json.dumps([item["name"] for item in selected], ensure_ascii=False) if selected else "无"
         parts.append(("resources", "\n当前用户消息实际附带的文件：" + message_files))
+        if not str(original or "").strip() and selected:
+            preview_block = _pure_attachment_text_preview(thread_attachments, selected)
+            if preview_block:
+                parts.append(("resources", "\n" + protect_text(preview_block)))
     if value.get("unavailable"):
         parts.append(("resources", "。消息中出现的网址只是文本。"
             + "\n以下是会话已有资料的访问状态（授权已撤销）："
@@ -714,6 +718,33 @@ def prepare_turn(directory, text, *, user_input=True, answer_text=None, display_
         },
     )
     return text
+
+
+def _pure_attachment_text_preview(thread_attachments, selected, *, max_chars=400):
+    """纯附件消息附带可读文本/Markdown 时提供前 400 字客观原话预览（不落盘到 events.jsonl，严格遵循实时读权限）。"""
+    snippets = []
+    for item in selected[:2]:
+        if item.get("mime") not in ("text/markdown", "text/plain"):
+            continue
+        meta = thread_attachments.get(item.get("id")) or {}
+        if meta.get("permission") != "read" or meta.get("status") != "ready":
+            continue
+        raw_preview = meta.get("preview")
+        if not isinstance(raw_preview, str) or not raw_preview.strip():
+            continue
+        excerpt = raw_preview.strip()[:max_chars]
+        suffix = "…" if len(raw_preview.strip()) > max_chars else ""
+        snippets.append(f"附件「{item['name']}」前 {len(excerpt)} 字原文预览（完整内容请用 read_project_resource 读取）：\n{excerpt}{suffix}")
+    return "\n\n".join(snippets)
+
+
+def attachment_selection_preview(directory, selected, *, max_chars=400):
+    """供 task_selection 在首轮读取纯附件文本的前 400 字客观预览，避免盲选路由。"""
+    t = W.registry()["threads"].get(Path(directory).name)
+    if not t or not selected:
+        return ""
+    from .private_keys import text as protect_text
+    return protect_text(_pure_attachment_text_preview(t.get("attachments", {}), selected, max_chars=max_chars))
 
 
 def display_input(directory, prepared, *, with_parts=False, with_attachments=False):

@@ -596,21 +596,38 @@ def create(parent, body, sv, schedule=True, *, worker=None, validate_live=lambda
             )
             if status != 200:
                 raise W.Problem("child_create_failed", "子会话未建立", status)
+            parent_session = W.read(Path(d) / "session.json")
+            parent_goal = ""
+            req_entries = (parent_session.get("effectiveRequirements") or {}).get("entries") or []
+            goal_lines = [
+                str(entry.get("text") or "").strip()
+                for entry in req_entries
+                if isinstance(entry, dict) and str(entry.get("text") or "").strip()
+            ]
+            if goal_lines:
+                parent_goal = "\n".join(goal_lines)[:8000]
+            if not parent_goal:
+                title = str((parent_session.get("taskInput") or {}).get("title") or "").strip()
+                if title:
+                    parent_goal = title[:8000]
+            if not parent_goal:
+                for m in reversed(parent_session.get("msgs", [])):
+                    if m.get("role") != "user":
+                        continue
+                    content = str(m.get("content", "")).strip()
+                    if not content or content.startswith("[context-update:"):
+                        continue
+                    spans = m.get("context_spans") or []
+                    if spans and all(isinstance(s, (list, tuple)) and s and s[0] == "runtimeUpdate" for s in spans):
+                        continue
+                    parent_goal = content[:8000]
+                    break
             row = dict(
                 id=ident,
                 nickname=nickname(ident, used_names),
                 parentId=parent,
                 parentRunId=source["runId"],
-                parentGoal=next(
-                    (
-                        str(m.get("content", ""))[:8000]
-                        for m in reversed(
-                            W.read(Path(d) / "session.json").get("msgs", [])
-                        )
-                        if m.get("role") == "user"
-                    ),
-                    "本轮父目标以原会话动作记录为准",
-                ),
+                parentGoal=parent_goal or "本轮父目标以原会话动作记录为准",
                 source=source,
                 parentPid=owner.get("pid"),
                 parentIdentity=owner.get("identity"),
