@@ -1,0 +1,166 @@
+/* 跨会话协同：目标会话来源横幅、长交接气泡折叠与源会话可点击跳转卡片 */
+.relayed-origin-banner {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-width: 78%;
+  font-size: var(--text-xs);
+  color: var(--fg-muted);
+  line-height: 1.4;
+}
+.relayed-origin-banner.is-standalone {
+  margin-bottom: var(--space-3);
+  padding: 6px 12px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  max-width: 100%;
+}
+.relayed-origin-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--fg-default);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--fg-default) 32%, transparent);
+  text-underline-offset: 2px;
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.relayed-origin-link:hover {
+  color: var(--accent-text);
+  text-decoration-color: var(--accent-text);
+}
+.relayed-origin-project {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  color: var(--fg-secondary);
+  font-size: var(--text-2xs);
+}
+.user-bubble-collapsible.is-collapsed {
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.user-bubble-expand-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 6px;
+  padding: 2px 8px;
+  border: 1px solid color-mix(in srgb, var(--fg-user-bubble) 26%, transparent);
+  border-radius: var(--radius-full);
+  background: color-mix(in srgb, var(--bg-canvas) 24%, transparent);
+  color: var(--fg-user-bubble);
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+.user-bubble-expand-btn:hover {
+  background: color-mix(in srgb, var(--bg-canvas) 40%, transparent);
+}
+.cross-conversation-cards {
+  display: grid;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+}
+.cross-conversation-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  width: 100%;
+  padding: 10px 14px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  color: var(--fg-default);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color var(--dur-fast) var(--ease-standard), background var(--dur-fast) var(--ease-standard);
+}
+.cross-conversation-card:hover {
+  border-color: var(--accent-border);
+  background: var(--bg-surface-raised);
+}
+.cross-conversation-card-main {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+.cross-conversation-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.cross-conversation-card-title {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--fg-default);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 420px;
+}
+.cross-conversation-card-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-sidebar);
+  color: var(--fg-secondary);
+  font-size: var(--text-2xs);
+  white-space: nowrap;
+}
+.cross-conversation-card-badge[data-cross="true"] {
+  border-color: var(--accent-border);
+  background: var(--accent-subtle);
+  color: var(--accent-text);
+}
+.cross-conversation-card-preview {
+  font-size: var(--text-xs);
+  color: var(--fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cross-conversation-card-side {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+  color: var(--fg-muted);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+.cross-conversation-card-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-full);
+  background: var(--fg-subtle);
+}
+.cross-conversation-card[data-live="true"] .cross-conversation-card-dot {
+  background: var(--accent);
+}
+.cross-conversation-card[data-live="true"] .cross-conversation-card-status {
+  color: var(--accent-text);
+  font-weight: 500;
+}

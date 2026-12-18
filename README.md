@@ -25,7 +25,7 @@
   <a href="#架构与二次开发">架构与扩展</a>
 </p>
 
-[下载 Modot 1.1.0 · Windows x64](https://github.com/lq755467102-art/Modot/releases/download/v1.1.0/Modot-1.1.0-x64-Setup.exe) · [SHA256](https://github.com/lq755467102-art/Modot/releases/download/v1.1.0/SHA256SUMS.txt) · [发布与对应源码](https://github.com/lq755467102-art/Modot/releases/tag/v1.1.0)
+[下载 Modot 1.1.1 · Windows x64](https://github.com/lq755467102-art/Modot/releases/download/v1.1.1/Modot-1.1.1-x64-Setup.exe) · [SHA256](https://github.com/lq755467102-art/Modot/releases/download/v1.1.1/SHA256SUMS.txt) · [发布与对应源码](https://github.com/lq755467102-art/Modot/releases/tag/v1.1.1)
 
 <br />
 
@@ -137,7 +137,7 @@ Modot 不绑定任何单一模型或云端套餐，采用 **「主核心 + 专�
 
 ### Windows x64 安装
 
-下载并运行 [Modot 1.1.0 安装包](https://github.com/lq755467102-art/Modot/releases/download/v1.1.0/Modot-1.1.0-x64-Setup.exe)。覆盖升级前关闭 Modot，安装后可以继续使用原有项目、会话和设置。需要核对文件或从源码运行时，见 [安装说明](docs/install.md)。
+下载并运行 [Modot 1.1.1 安装包](https://github.com/lq755467102-art/Modot/releases/download/v1.1.1/Modot-1.1.1-x64-Setup.exe)。覆盖升级前关闭 Modot，安装后可以继续使用原有项目、会话和设置。需要核对文件或从源码运行时，见 [安装说明](docs/install.md)。
 
 ### 3 步上手
 

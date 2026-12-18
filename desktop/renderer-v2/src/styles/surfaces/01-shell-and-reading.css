@@ -61,6 +61,7 @@
 }
 .legacy-conversation .conversation-message-footer .ts {
   margin-top:0;
+  font-size:inherit;
   line-height:1;
 }
 .legacy-conversation .conversation-message-side {
@@ -72,7 +73,7 @@
   border-radius:var(--radius-md);
   background:transparent;
   box-shadow:none;
-  opacity:.76;
+  opacity:.84;
   pointer-events:auto;
 }
 .legacy-conversation .conversation-item:is(:hover,:focus-within) .conversation-message-side,
@@ -82,8 +83,8 @@
 .legacy-conversation .conversation-message-side button {
   display:grid;
   place-items:center;
-  inline-size:24px;
-  block-size:24px;
+  inline-size:26px;
+  block-size:26px;
   margin:0;
   padding:0;
   border:0;
@@ -115,7 +116,7 @@
   outline:2px solid var(--accent);
   outline-offset:-2px;
 }
-.legacy-conversation .conversation-message-side svg { width:14px; height:14px; }
+.legacy-conversation .conversation-message-side svg { width:15px; height:15px; }
 @media(hover:none) { .legacy-conversation .conversation-message-side { opacity:1; } }
 .fork-origin {
   margin:var(--space-2) 0 var(--space-3);
@@ -382,24 +383,58 @@
 .restored-legacy .conversation-item .msg.user { margin-right:0; }
 .restored-legacy .conversation-item .body.md {
   font-size:var(--fs,14px);
-  line-height:1.72;
+  line-height:1.88;
 }
 .restored-legacy .conversation-item .body.md .message-reading > p {
-  margin:0 0 calc(8em / 7);
+  margin:0 0 1em;
   padding-block-end:0;
 }
 .restored-legacy .conversation-item .body.md .message-reading > p:last-child {
   margin-block-end:0;
 }
+.restored-legacy .conversation-item .body.md .message-reading :is(ul, ol) {
+  margin:0 0 0.95em;
+  padding-bottom:0;
+  padding-left:1.5em;
+}
+.restored-legacy .conversation-item .body.md .message-reading > :is(ul, ol):last-child {
+  margin-bottom:0;
+}
+.restored-legacy .conversation-item .body.md .message-reading li {
+  margin:0.48em 0;
+}
+.restored-legacy .conversation-item .body.md .message-reading li > :is(ul, ol) {
+  margin-top:0.44em;
+  margin-bottom:0.35em;
+}
+.restored-legacy .conversation-item .body.md .message-reading li > p {
+  margin:0;
+  padding-bottom:0.35em;
+}
+.restored-legacy .conversation-item .body.md .message-reading li > p:last-child {
+  padding-bottom:0;
+}
+.restored-legacy .conversation-item .msg.user {
+  flex-direction:column;
+  align-items:flex-end;
+  gap:var(--space-1_5);
+}
 .restored-legacy .conversation-item .msg.user .body {
   width:auto;
   max-width:72%;
   padding:10px 14px;
-  border:1px solid var(--border-hairline);
+  line-height:1.72;
+  border:1px solid var(--border-user-bubble);
   border-radius:var(--radius-xl);
-  background:var(--bg-hover);
-  color:var(--fg-default);
+  background:var(--bg-user-bubble);
+  color:var(--fg-user-bubble);
   transform-origin:bottom right;
+}
+.restored-legacy .conversation-item .msg.user .body :not(pre) > code,
+.legacy-conversation[data-theme="dark"] .msg.user .body :not(pre) > code {
+  color:var(--fg-user-bubble);
+  background:color-mix(in srgb, var(--bg-canvas) 36%, transparent);
+  border-color:color-mix(in srgb, var(--fg-user-bubble) 22%, transparent);
 }
 .conversation-item[data-followup-receipt] .msg.user { flex-direction:column;align-items:flex-end;gap:.25em; }
 .conversation-item[data-followup-receipt] .msg.user .body { white-space:pre-wrap;overflow-wrap:anywhere; }

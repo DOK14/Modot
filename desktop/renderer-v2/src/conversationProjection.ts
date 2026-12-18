@@ -90,6 +90,7 @@ export function projectConversation(events: EventRow[]): ConversationItem[] {
   const explanations = new Map<string, number>();
   const thoughtTurns = new Map<string, unknown>();
   const streams = new Map<string, { turn: unknown; parts: number[] }>();
+  const continuedStreams = new Map<string, number[]>();
   const closedReplies = new Map<string, Map<number, number[]>>();
   const contextPreparation = new Map<string, number>();
   const preparingTools = new Map<string, ConversationItem>();
@@ -121,6 +122,12 @@ export function projectConversation(events: EventRow[]): ConversationItem[] {
   function closeText(scope: string) {
     const index = streams.get(scope)?.parts.at(-1);
     if (index !== undefined) items[index] = {...items[index], streaming:false};
+  }
+  function closeContinued(scope: string) {
+    const parts = continuedStreams.get(scope);
+    if (!parts) return;
+    for (const index of parts) items[index] = {...items[index], streaming:false};
+    continuedStreams.delete(scope);
   }
   function appendablePart(scope: string, turn: unknown) {
     const stream = streams.get(scope);
@@ -183,10 +190,20 @@ export function projectConversation(events: EventRow[]): ConversationItem[] {
       });
       continue;
     }
+    if (e.act === "model_output_continued") {
+      // 上游断流或长度续写会把上一轮流式正文交由下一轮确认/续写；保留其槽位，待最终 say 原位收束去重。
+      const stream = streams.get(scope);
+      if (stream && (e.turn === undefined || stream.turn === e.turn) && stream.parts.length) {
+        const prior = continuedStreams.get(scope) ?? [];
+        continuedStreams.set(scope, [...prior, ...stream.parts]);
+        streams.delete(scope);
+      }
+      continue;
+    }
     if (e.act === 'provider_stream_interrupted') {
       preparingTools.delete(scope);
       const draft = streams.get(scope);
-      closeThought(scope, '本次响应中断'); closeText(scope); streams.delete(scope); thoughtTurns.delete(scope);
+      closeThought(scope, '本次响应中断'); closeText(scope); closeContinued(scope); streams.delete(scope); thoughtTurns.delete(scope);
       if (typeof e.turn === "number") closedReplies.get(scope)?.delete(e.turn);
       else closedReplies.delete(scope);
       const key = `${scope}:interrupted:${typeof e.turn === "number" ? e.turn : "live"}`;
@@ -338,6 +355,7 @@ export function projectConversation(events: EventRow[]): ConversationItem[] {
         e.state==="waiting_human"?"等待你的决定":undefined;
       closeThought(scope,label);
       retainReply(scope);
+      closeContinued(scope);
       thoughtTurns.delete(scope);
       const preparation=contextPreparation.get(scope);
       if(preparation!==undefined)removed.add(preparation);
@@ -419,7 +437,33 @@ export function projectConversation(events: EventRow[]): ConversationItem[] {
       // An explicit turn and matching text keep the update attached to its original reply.
       const closedText = !current && closed ? closed.map(index => items[index].text).join("").trim() : "";
       const late = !current && closed && (text.startsWith(closedText) || completeStreamText(e, closedText));
-      const parts = current ?? (late ? closed : undefined) ?? [];
+      const continued = e.act === "say" && e.toolPrelude !== true ? continuedStreams.get(scope) : undefined;
+      let continuedText = "";
+      let parts = current ?? (late ? closed : undefined) ?? [];
+      let rawCurrentStreamed = "";
+      let replaceWithCanonical = false;
+      if (continued && continued.length) {
+        continuedStreams.delete(scope);
+        continuedText = continued.map(index => items[index].text).join("");
+        if (parts.length) {
+          rawCurrentStreamed = parts.map(index => items[index].text).join("");
+          for (const index of continued) removed.add(index);
+          for (const index of parts.slice(0, -1)) removed.add(index);
+          parts = [parts.at(-1)!];
+          replaceWithCanonical = true;
+        } else {
+          const lastContinued = continued.at(-1)!;
+          const uninterrupted = items.slice(lastContinued + 1).every(item =>
+            item.thoughtOnly && `${eventOwner(item.event)}:${item.role}` === scope);
+          if (uninterrupted) {
+            for (const index of continued.slice(0, -1)) removed.add(index);
+            parts = [lastContinued];
+            replaceWithCanonical = true;
+          } else {
+            for (const index of continued) removed.add(index);
+          }
+        }
+      }
       const last = parts.at(-1);
       if (last !== undefined && text) {
         if(e.toolPrelude===true)for(const index of parts.slice(0,-1)) {
@@ -428,14 +472,17 @@ export function projectConversation(events: EventRow[]): ConversationItem[] {
             event:{...part.event,toolPrelude:true,toolPreludeFallback:e.toolPreludeFallback}};
         }
         const streamed = parts.map(index=>items[index].text).join("");
-        const restored = completeStreamText(e, restartPrefix ? joinRestart(restartPrefix, streamed) : streamed);
+        const combinedStreamed = continuedText
+          ? (rawCurrentStreamed ? joinRestart(continuedText, rawCurrentStreamed) : continuedText)
+          : streamed;
+        const restored = completeStreamText(e, restartPrefix ? joinRestart(restartPrefix, combinedStreamed) : combinedStreamed);
         const canonical = restored ?? text;
         const suffix = canonical.startsWith(streamed) ? canonical.slice(streamed.length) : "";
-        const finalText = parts.length === 1 ? canonical : items[last].text + suffix;
+        const finalText = replaceWithCanonical || parts.length === 1 ? canonical : items[last].text + suffix;
         items[last] = {...extendReply(last, scope, finalText),
           event:restored ? {...e, truncated:false} : e, streaming:false, roleSummary:summary};
         const visibleSuffix = streamed.trimEnd();
-        if (parts.length > 1 && !canonical.startsWith(streamed) && visibleSuffix &&
+        if (!replaceWithCanonical && parts.length > 1 && !canonical.startsWith(streamed) && visibleSuffix &&
             canonical.length > visibleSuffix.length && canonical.endsWith(visibleSuffix)) {
           // A history page can begin in the middle of the reply.
           const first = parts[0];
@@ -448,8 +495,10 @@ export function projectConversation(events: EventRow[]): ConversationItem[] {
       // 新用户输入结束所有旧回复的展示态，后续内容不能再拼进上一轮未关闭的文本或思考。
       if (e.act === "user") {
         for (const key of streams.keys()) closeText(key);
+        for (const key of [...continuedStreams.keys()]) closeContinued(key);
         for (const key of explanations.keys()) closeThought(key);
         streams.clear();
+        continuedStreams.clear();
         closedReplies.clear();
         thoughtTurns.clear();
       } else if (!late && (!open || current)) {
@@ -520,6 +569,7 @@ export function projectConversation(events: EventRow[]): ConversationItem[] {
       }
       for (const key of explanations.keys()) if (belongsToOwner(key)) closeThought(key);
       for (const key of streams.keys()) if (belongsToOwner(key)) retainReply(key);
+      for (const key of [...continuedStreams.keys()]) if (belongsToOwner(key)) closeContinued(key);
     }
     if (e.error) {
       // 同轮上游故障已由 provider_recovery(failed/exhausted) 结构化呈现时，不再在下方重复渲染第二块原始 ProviderError 报错条。

@@ -1000,7 +1000,8 @@ def _dispatch_pending(d, rec):
                     req.get("max_turns"), images=req.get("images"), ctx=req.get("ctx"),
                     policy=req.get("policy"), execution_config=req.get("execution_config"),
                     user_input=not req.get("internal_grant_resume"), steering=kind == "interrupt", from_pending=True,
-                    attachment_ids=req.get("attachment_ids"), github_context=req.get("github_context"))
+                    attachment_ids=req.get("attachment_ids"), github_context=req.get("github_context"),
+                    relayed_from=req.get("relayed_from"))
         else:
             code, out = 400, {"error": "不认识的待办类型：%s" % kind}
         result = {"ok": code == 200, "code": code, "out": out,
@@ -1205,7 +1206,8 @@ def _spawn_conversation(d, args, policy, launch_intent, *, stdin=None):
 def _continue(d: Path, text: str, min_reads=None, min_chars=None,
               max_turns=None, images=None, ctx=None, crew: str = "l0", policy=None, execution_config=None, *,
               user_input=True, steering=False, worker_wake=None, scheduled_start=False, wait_for_launch=True, from_pending=False,
-              attachment_ids=None, github_context=None, handoff_id=None, restart_run=None, allow_paused=False):
+              attachment_ids=None, github_context=None, handoff_id=None, restart_run=None, allow_paused=False,
+              relayed_from=None):
     from contextlib import nullcontext
     from loop import execution_policy, workbench
     # The FIFO worker holds the same admission gate across claim, spawn and receipt.
@@ -1301,6 +1303,8 @@ def _continue(d: Path, text: str, min_reads=None, min_chars=None,
                     launch_intent["HARNESS_TASK_INPUT_KIND"] = delegated_input
                 if github_context:
                     launch_intent["HARNESS_GITHUB_WORKROOM_PAGE"] = json.dumps(github_context, ensure_ascii=False)
+                if isinstance(relayed_from, dict):
+                    launch_intent["HARNESS_RELAYED_FROM"] = json.dumps(relayed_from, ensure_ascii=False)
                 if scheduled_start:
                     launch_intent["HARNESS_SCHEDULE_NEW_TASK"] = "1"
                 kind = None

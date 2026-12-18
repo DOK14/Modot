@@ -841,7 +841,7 @@ export function Settings({
                 size="sm"
                 disabled={zoom.pending !== undefined}
                 onClick={() => {
-                  onChange({ ...preferences, interfaceMode: "normal", theme: "system", fontSize: 14, codeSize: 12, readingWidth: "standard", compact: false });
+                  onChange({ ...preferences, interfaceMode: "normal", theme: "system", fontSize: 15, codeSize: 13, readingWidth: "standard", compact: false });
                   if (zoom.setting && zoom.setting.percent !== zoom.setting.defaultPercent) {
                     zoom.change(zoom.setting.defaultPercent);
                   }

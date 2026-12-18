@@ -271,6 +271,10 @@ const actionLabels: Record<string,string> = {
   desktop_act: "执行桌面或页面操作",
   desktop_wait: "等待桌面操作完成",
   desktop_request_input: "请求人工接手或提权",
+  fork_conversation: "新建协同会话并交接任务",
+  send_to_conversation: "向协同会话发送消息",
+  list_project_conversations: "查看相关会话进度",
+  read_shared_conversation: "读取相关会话公开问答",
 };
 export function toolTitle(tool: string | null | undefined) {
   return tool && Object.hasOwn(actionLabels,tool) ? actionLabels[tool] : "工具操作";

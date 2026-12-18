@@ -78,25 +78,32 @@
 @media (prefers-reduced-motion: no-preference) {
   .modot-thinking-eye-svg {
     animation: modot-eye-chassis-glow 3.6s ease-in-out infinite;
+    animation-delay: var(--eye-phase-delay, 0s);
   }
   .modot-thinking-eye--lg .modot-thinking-eye-svg {
     animation: modot-eye-chassis-glow-lg 3.4s ease-in-out infinite;
+    animation-delay: var(--eye-phase-delay, 0s);
   }
-  /* 保持跨模式恒定转速，仅柔和渐变亮度与光晕，彻底消除切换模式时 CSS 改周期导致的旋转角度跳帧 */
+  /* 保持跨模式恒定转速并同步全局相位，彻底消除切会话或切模式导致的旋转归零与跳帧 */
   .modot-eye-scan {
     animation: modot-eye-scan-spin 3.4s linear infinite;
+    animation-delay: var(--eye-phase-delay, 0s);
   }
   .modot-eye-reticle {
     animation: modot-eye-reticle-counter 5.8s linear infinite;
+    animation-delay: var(--eye-phase-delay, 0s);
   }
   .modot-eye-gaze {
     animation: modot-eye-gaze-sweep 4.6s cubic-bezier(0.32, 0, 0.2, 1) infinite;
+    animation-delay: var(--eye-phase-delay, 0s);
   }
   .modot-eye-shutter {
     animation: modot-eye-shutter-jelly 4.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+    animation-delay: var(--eye-phase-delay, 0s);
   }
   .modot-eye-halo {
     animation: modot-eye-halo-pulse 2.6s ease-in-out infinite;
+    animation-delay: var(--eye-phase-delay, 0s);
   }
 
   /* 各工作态通过柔和的光学透明度与内环亮起平滑过渡，零动画重置卡顿 */

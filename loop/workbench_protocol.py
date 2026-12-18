@@ -162,6 +162,8 @@ obj(
     outputHash=NULL_S,
 )
 obj('ForkSource','conversationId title before seq generation',conversationId=S,title=S,before=N,seq=N,generation=S,projectId=NULL_S)
+obj('HandoffSource','conversationId title',conversationId=S,title=S,projectId=NULL_S,projectName=NULL_S,mode=S,at=N)
+obj('RelayedFrom','conversationId title',conversationId=S,title=S,projectId=NULL_S,projectName=NULL_S,mode=S,at=N)
 obj('DiscussionSource','conversationId title hash snapshotHash contextMode',conversationId=S,title=S,hash=S,snapshotHash=S,contextMode=S,at=N)
 obj('DiscussionBackground','text nextOffset source notice historical totalChars',text=S,nextOffset={'type':['number','null']},source=ref('DiscussionSource'),notice=S,historical=B,totalChars=N)
 obj(
@@ -182,7 +184,7 @@ obj(
     readonlyEvidence=B,
     questionOf=ref("EvidenceQuestionSource"),
     subtaskOf=ref('SubtaskOrigin'),
-    forkOf=ref("ForkSource"),discussionOf=ref("DiscussionSource"),eventCursor={"type":["number","null"]},
+    forkOf=ref("ForkSource"),handoffFrom=ref("HandoffSource"),discussionOf=ref("DiscussionSource"),eventCursor={"type":["number","null"]},
 )
 obj('PluginSkill','name description path hash',name=S,description=S,path=S,hash=S,modelInvocable=B,userInvocable=B,unsupported=array(S))
 obj('PluginServer','name transport supported reason displayURL',name=S,transport=S,supported=B,reason=S,displayURL=S,url=NULL_S,connected=B,githubAppConfigured=B,githubAccountConnected=B)
@@ -394,6 +396,7 @@ obj(
     run_id=NULL_S,
     action_id=NULL_S,
     attachments=array(ref("MessageAttachment")),
+    relayedFrom=ref("RelayedFrom"),
 )
 obj(
     "ArtifactSource",

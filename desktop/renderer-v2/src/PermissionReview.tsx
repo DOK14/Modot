@@ -118,6 +118,20 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
        note?: string;
      }
    : undefined;
+ const conversationAction = (kind === "conversation-create" || kind === "conversation-relay")
+   ? detail.data?.action as {
+       kind: string;
+       handoffMode?: string;
+       crossProject?: boolean;
+       sourceTitle?: string;
+       sourceProjectName?: string | null;
+       targetTitle?: string;
+       targetProjectName?: string | null;
+       deliveryMode?: string;
+       taskPreview?: string;
+       messagePreview?: string;
+     }
+   : undefined;
  const sessionScope = checked ? detail.data?.sessionScope : undefined;
  const heading: UiMessage = media
    ? (media.kind === 'generate-image' ? "批准这次 Grok 图片生成" : "批准这次 Grok 视频生成")
@@ -131,6 +145,11 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
    : kind === 'desktop-elevated-uac' ? "批准通过 Windows UAC 临时提权"
    : kind === 'desktop-act' ? "批准操作桌面窗口或内置浏览器"
    : kind === 'desktop-read' ? "批准读取桌面窗口与控件信息"
+   : conversationAction ? (
+       kind === 'conversation-create'
+         ? (conversationAction.crossProject ? "批准跨项目新建协同会话" : "批准新建协同会话")
+         : (conversationAction.crossProject ? "批准跨项目发送协同消息" : "批准向其他会话发送协同消息")
+     )
    : hostShell ? "批准在宿主终端运行命令"
    : scope?.ssh ? "核对这次私库导入"
    : "等待你的安全批准";
@@ -149,6 +168,7 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
   {kind === "desktop-host-input" && <p>{t("执行期间请保持双手离开键鼠；移动鼠标或按 Esc 可随时立即刹车并收回控制权。")}</p>}
   {kind === "desktop-inplace-save" && <p>{t("外部应用直写将绕过沙箱草稿，无法由 Modot 回滚。如只需测试，可点拒绝并让它另存到测试目录。")}</p>}
   {kind === "desktop-elevated-uac" && <p>{t("将通过 Windows 原生 UAC 临时拉起高权限操作助手，仅作用于本轮任务，结束后自动退出。")}</p>}
+  {conversationAction?.crossProject && <p>{t("此操作将跨项目创建或驱动另一个项目的会话。即使当前处于完全访问权限，跨项目协同仍需你亲自确认。")}</p>}
   {media ? <dl className="repository-approval-scope">
     <dt>{t("发送给 Grok 的提示词")}</dt><dd style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',maxHeight:220,overflow:'auto'}}>{media.prompt}</dd>
     <dd>{[media.model, media.resolution, media.duration && t("{count} 秒", {count:media.duration})].filter(Boolean).join(" · ")}</dd>
@@ -192,6 +212,26 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
     </>}
     {desktopAction.reason && <>
       <dt>{t("提权原因")}</dt><dd>{desktopAction.reason}</dd>
+    </>}
+  </dl> : conversationAction ? <dl className="repository-approval-scope">
+    <dt>{t("目标项目")}</dt>
+    <dd>{conversationAction.targetProjectName || t("普通会话（无项目）")}</dd>
+    {conversationAction.targetTitle && <>
+      <dt>{t("目标会话")}</dt><dd>{conversationAction.targetTitle}</dd>
+    </>}
+    <dt>{t("协同方式")}</dt>
+    <dd>{t(
+      kind === "conversation-relay"
+        ? "跨会话跟进消息"
+        : conversationAction.handoffMode === "fork"
+          ? "同项目冻结分支"
+          : "轻量交接（干净上下文）",
+    )}</dd>
+    {(conversationAction.taskPreview || conversationAction.messagePreview) && <>
+      <dt>{t(kind === "conversation-relay" ? "发送消息内容" : "交接任务内容")}</dt>
+      <dd style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',maxHeight:180,overflow:'auto'}}>
+        {conversationAction.taskPreview || conversationAction.messagePreview}
+      </dd>
     </>}
   </dl> : detail.data && <pre style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',maxHeight:220,overflow:'auto'}}>{JSON.stringify(detail.data.action,null,2)}</pre>}
   {row.state==='pending' && <>

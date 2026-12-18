@@ -31,7 +31,7 @@ import {StreamingMessage} from "./StreamingMessage";
 import {AnswerCitations} from "./AnswerCitation";
 import { Message } from "./Panels";
 import { parentEvent, projectConversation, roleLabel, type ConversationItem } from "./conversationProjection";
-import type { EventRow,ConversationScope,EvidenceOutput,MessageAttachment,SubtaskOverviewItem } from "./generated";
+import type { Conversation, EventRow,ConversationScope,EvidenceOutput,MessageAttachment,RelayedFrom,SubtaskOverviewItem } from "./generated";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import type {RunChangeSummary} from "./generated";
 import {ReplyFiles} from "./Message";
@@ -51,6 +51,7 @@ import {InputBudgetDetails} from "./InputBudgetDetails";
 import {ConversationSubtasks} from "./ConversationSideTabs";
 import {deriveWaitingState, formatWaitingPrimaryCopy} from "./AgentWaitingPresence";
 import {DesktopReceiptCard, hasInteractiveDesktopCard, isPureDesktopBatch} from "./DesktopActivityCards";
+import "./cross-conversation.css";
 
 // 思考正文由运行投影传入；跟随其局部滚动，展开期间保留读者的位置。
 interface RunTokenUsage {
@@ -610,6 +611,119 @@ export function PendingMessageBubble({message,conversationId,localPreviews,expel
   </article>;
 }
 
+type CrossConversationCardInfo = {
+  kind: string;
+  conversationId: string;
+  title: string;
+  projectId?: string | null;
+  projectName?: string | null;
+  mode?: string;
+  crossProject?: boolean;
+  started?: boolean;
+  queued?: boolean;
+  runId?: string | null;
+  preview?: string;
+};
+
+function parseCrossConversationCard(raw: unknown): CrossConversationCardInfo | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.conversationId !== "string" || !r.conversationId.trim() || typeof r.title !== "string" || !r.title.trim()) {
+    return null;
+  }
+  return {
+    kind: typeof r.kind === "string" ? r.kind : "create",
+    conversationId: r.conversationId,
+    title: r.title,
+    projectId: typeof r.projectId === "string" ? r.projectId : null,
+    projectName: typeof r.projectName === "string" ? r.projectName : null,
+    mode: typeof r.mode === "string" ? r.mode : undefined,
+    crossProject: r.crossProject === true,
+    started: r.started === true,
+    queued: r.queued === true,
+    runId: typeof r.runId === "string" ? r.runId : null,
+    preview: typeof r.preview === "string" ? r.preview : "",
+  };
+}
+
+function CrossConversationCards({
+  cards,
+  conversations,
+  onOpen,
+}: {
+  cards: readonly CrossConversationCardInfo[];
+  conversations?: readonly Conversation[];
+  onOpen: (id: string) => void;
+}) {
+  const { t } = useUiLanguage();
+  const byId = useMemo(() => {
+    const map = new Map<string, Conversation>();
+    for (const row of conversations ?? []) map.set(row.id, row);
+    return map;
+  }, [conversations]);
+  return (
+    <div className="cross-conversation-cards" role="group" aria-label={t("打开协同会话")}>
+      {cards.map(card => {
+        const live = byId.get(card.conversationId);
+        const title = live?.title || card.title;
+        const projectName = live?.projectName ?? card.projectName ?? null;
+        const active = !!live?.runtime?.active;
+        const state = live?.runtime?.state;
+        const statusText: UiMessage = active
+          ? state === "waiting_approval"
+            ? "等待批准"
+            : "进行中"
+          : state === "needs_human"
+            ? "等待回复"
+            : state === "completed" || state === "success"
+              ? "已完成"
+              : state === "failed"
+                ? "失败"
+                : state === "paused"
+                  ? "已暂停"
+                  : card.queued
+                    ? "排队中"
+                    : card.started
+                      ? "已完成"
+                      : "未启动";
+        const modeLabel: UiMessage =
+          card.mode === "fork" ? "分支会话" : card.kind === "relay" ? "协同跟进" : "轻量交接";
+        return (
+          <button
+            key={`${card.kind}:${card.conversationId}`}
+            type="button"
+            className="cross-conversation-card"
+            data-live={active ? "true" : undefined}
+            onClick={() => onOpen(card.conversationId)}
+            title={title}
+          >
+            <div className="cross-conversation-card-main">
+              <div className="cross-conversation-card-head">
+                <UiIcon name={card.mode === "fork" ? "branch" : "compose"} size="sm" />
+                <span className="cross-conversation-card-title">{title}</span>
+                {card.crossProject && (
+                  <span className="cross-conversation-card-badge" data-cross="true">
+                    {t("跨项目")}{projectName ? ` · ${projectName}` : ""}
+                  </span>
+                )}
+                {!card.crossProject && (
+                  <span className="cross-conversation-card-badge">{t(modeLabel)}</span>
+                )}
+              </div>
+              {card.preview && <span className="cross-conversation-card-preview">{card.preview}</span>}
+            </div>
+            <span className="cross-conversation-card-side">
+              <span className="cross-conversation-card-dot" aria-hidden="true" />
+              <span className="cross-conversation-card-status">{t(statusText)}</span>
+              <UiIcon name="chevron-right" size="sm" />
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 /** 正式落盘的用户消息体：若承接自刚发出的暂态气泡或光学眼排出拍且动效仍在途中，按剩余时间无缝续播。 */
 function UserMessageBody({
   text,
@@ -619,6 +733,7 @@ function UserMessageBody({
   handoffSubmittedAt,
   expelAt,
   reducedMotion,
+  collapsible,
 }: {
   text: string;
   conversationId?: string;
@@ -627,8 +742,12 @@ function UserMessageBody({
   handoffSubmittedAt?: number;
   expelAt?: number;
   reducedMotion: boolean;
+  collapsible?: boolean;
 }) {
+  const { t } = useUiLanguage();
   const body = useRef<HTMLDivElement>(null);
+  const longRelayed = !!collapsible && (text.length > 220 || text.split("\n").length > 4);
+  const [expanded, setExpanded] = useState(false);
   useLayoutEffect(
     () =>
       typeof expelAt === "number"
@@ -641,7 +760,20 @@ function UserMessageBody({
       {conversationId && !!attachments?.length && (
         <MessageAttachments conversationId={conversationId} items={attachments} localPreviews={localPreviews} />
       )}
-      {text.trim() && <Message text={text} />}
+      {text.trim() && (
+        <div className={longRelayed && !expanded ? "user-bubble-collapsible is-collapsed" : "user-bubble-collapsible"}>
+          <Message text={text} />
+        </div>
+      )}
+      {longRelayed && (
+        <button
+          type="button"
+          className="user-bubble-expand-btn"
+          onClick={() => setExpanded(prev => !prev)}
+        >
+          {t(expanded ? "收起" : "显示更多")}
+        </button>
+      )}
     </div>
   );
 }
@@ -659,6 +791,7 @@ type TimelineProps = {
   runId?: string;
   activeRunId?: string;
   runStatus?: string;
+  historyLoading?: boolean;
   awaitingApproval?: boolean;
   awaitingQuestion?: boolean;
   submitting?: boolean;
@@ -673,6 +806,8 @@ type TimelineProps = {
   onMessageSettled?: (owner: string, messageId: string, runId?: string, followupId?: string) => void;
   subtasks?: readonly SubtaskOverviewItem[];
   onSubtask?: (task: SubtaskOverviewItem) => void;
+  conversations?: readonly Conversation[];
+  onOpenConversation?: (id: string) => void;
 };
 
 // 输入草稿时宿主会重建操作回调。保持按钮引用稳定，点击时仍读本次提交的会话和草稿。
@@ -690,25 +825,85 @@ export function ConversationTimeline(props: TimelineProps) {
     onEvidence={useAction(props.onEvidence)} onDiscuss={useAction(props.onDiscuss)}
     onSendReply={useAction(props.onSendReply)} onForkAt={useAction(props.onForkAt)}
     onReview={useAction(props.onReview)} onSources={useAction(props.onSources)}
-    onArtifact={useAction(props.onArtifact)} onSubtask={useAction(props.onSubtask)} />;
+    onArtifact={useAction(props.onArtifact)} onSubtask={useAction(props.onSubtask)}
+    onOpenConversation={useAction(props.onOpenConversation)} />;
 }
 
-const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importRecovery, onEvidence, onDiscuss, onSendReply, onForkAt, forkBusy, active,runId,activeRunId,runStatus,awaitingApproval,awaitingQuestion,submitting,conversationId,onReview,onSummary,onSources,onArtifact,pendingMessage,localPreviews,onMessageSettled,showFollowups,subtasks,onSubtask }: TimelineProps) {
+// 切换会话后再切回时，保留最近 16 条会话的已呈现记录、折叠状态与运行计时锚点，
+// 避免光学眼重置、计时归零或已输出正文重播打字机动画。
+type TimelineSessionCache = {
+  settledRendered: Map<string, string>;
+  foldedRuns: Set<string>;
+  workingEndAt: Map<string, number>;
+  runWaitAnchors: Map<string, number>;
+  details: { defaultLook: string; values: Map<string, boolean> };
+  openBatches: Set<string>;
+  openExplorations: Set<string>;
+  lastActiveRun?: string;
+};
+const timelineSessionCache = new Map<string, TimelineSessionCache>();
+
+function getTimelineSessionCache(conversationId: string | undefined, defaultLook: string): TimelineSessionCache | null {
+  if (!conversationId) return null;
+  const existing = timelineSessionCache.get(conversationId);
+  if (existing) {
+    timelineSessionCache.delete(conversationId);
+    timelineSessionCache.set(conversationId, existing);
+    return existing;
+  }
+  const fresh: TimelineSessionCache = {
+    settledRendered: new Map(),
+    foldedRuns: new Set(),
+    workingEndAt: new Map(),
+    runWaitAnchors: new Map(),
+    details: { defaultLook, values: new Map() },
+    openBatches: new Set(),
+    openExplorations: new Set(),
+  };
+  timelineSessionCache.set(conversationId, fresh);
+  while (timelineSessionCache.size > 16) {
+    const oldest = timelineSessionCache.keys().next().value;
+    if (oldest !== undefined) timelineSessionCache.delete(oldest);
+    else break;
+  }
+  return fresh;
+}
+
+const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importRecovery, onEvidence, onDiscuss, onSendReply, onForkAt, forkBusy, active,runId,activeRunId,runStatus,historyLoading,awaitingApproval,awaitingQuestion,submitting,conversationId,onReview,onSummary,onSources,onArtifact,pendingMessage,localPreviews,onMessageSettled,showFollowups,subtasks,onSubtask,conversations,onOpenConversation }: TimelineProps) {
   const { t } = useUiLanguage();
   const scope=usePanelQuery<ConversationScope>({queryKey:["scope",conversationId],enabled:!!conversationId,
     queryFn:()=>api(`/api/v2/conversations/threads/${queryString(conversationId!)}/scope`),
     refetchInterval:3000,refetchIntervalInBackground:true});
   const {display:look,reducedMotion,preferences}=useApplicationSettings();
   const minimalMode = reducedMotion || preferences.interfaceMode === "minimal";
+  const sessionCacheRef = useRef<TimelineSessionCache | null>(null);
+  if (sessionCacheRef.current === null && conversationId) {
+    sessionCacheRef.current = getTimelineSessionCache(conversationId, look.think);
+  }
+  const sessionCache = sessionCacheRef.current;
   const openedAt=useRef(Date.now());
+  const mountedRunId = useRef<string | undefined>(active && runId && events.length > 0 && !pendingMessage ? runId : undefined);
   const [revealed,setRevealed]=useState<Map<string,string>>(()=>new Map());
-  const [details,setDetails]=useState<{defaultLook:string;values:Map<string,boolean>}>(()=>({defaultLook:look.think,values:new Map()}));
-  const [openBatches, setOpenBatches] = useState(() => new Set<string>());
-  const [openExplorations, setOpenExplorations] = useState(() => new Set<string>());
+  const [details,setDetails]=useState<{defaultLook:string;values:Map<string,boolean>}>(()=>
+    sessionCache ? { defaultLook: sessionCache.details.defaultLook, values: new Map(sessionCache.details.values) } : {defaultLook:look.think,values:new Map()});
+  const [openBatches, setOpenBatches] = useState(() => new Set<string>(sessionCache?.openBatches));
+  const [openExplorations, setOpenExplorations] = useState(() => new Set<string>(sessionCache?.openExplorations));
   const [pinnedTopIds, setPinnedTopIds] = useState(() => new Set<string>());
   const shown=useRef(new Set<string>());
   const folded=useRef(new Map<string,string>());
-  const settledRendered=useRef(new Map<string,string>());
+  const settledRendered=useRef(sessionCache?.settledRendered ?? new Map<string,string>());
+  useEffect(() => {
+    if (!sessionCache) return;
+    sessionCache.details = { defaultLook: details.defaultLook, values: new Map(details.values) };
+  }, [sessionCache, details]);
+  useEffect(() => {
+    if (!sessionCache) return;
+    sessionCache.openBatches = new Set(openBatches);
+  }, [sessionCache, openBatches]);
+  useEffect(() => {
+    if (!sessionCache) return;
+    sessionCache.openExplorations = new Set(openExplorations);
+  }, [sessionCache, openExplorations]);
   const wasOffTail=useRef(false);
   const items=useMemo(()=>projectConversation(events),[events]);
   const queryClient = useQueryClient();
@@ -729,6 +924,21 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
     }
     return grouped;
   }, [subtasks]);
+  const conversationCardsByRun = useMemo(() => {
+    const grouped = new Map<string, CrossConversationCardInfo[]>();
+    for (const ev of events) {
+      if (ev.act !== "action" || !ev.run_id || !parentEvent(ev)) continue;
+      const impact = ev.impact as Record<string, unknown> | undefined;
+      const card = parseCrossConversationCard(impact?.conversationCard);
+      if (!card) continue;
+      const list = grouped.get(ev.run_id) ?? [];
+      const existingIdx = list.findIndex(item => item.conversationId === card.conversationId);
+      if (existingIdx >= 0) list[existingIdx] = card;
+      else list.push(card);
+      grouped.set(ev.run_id, list);
+    }
+    return grouped;
+  }, [events]);
   const historicalCrews=useMemo(()=>new Set(events.filter(e=>parentEvent(e)&&
     (e.role==="planner"||e.role==="reviewer")).map(e=>e.run_id)),[events]);
   const isLive=(item:ConversationItem)=>!!runId && item.event.run_id === runId && parentEvent(item.event) &&
@@ -765,6 +975,11 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
     settledRendered.current.set(item.id, value);
     const alias = itemAlias(item);
     if (alias) settledRendered.current.set(alias, value);
+    while (settledRendered.current.size > 600) {
+      const oldest = settledRendered.current.keys().next().value;
+      if (oldest !== undefined) settledRendered.current.delete(oldest);
+      else break;
+    }
   };
   // 刚从上方历史切片滑回实时尾部时，已完结的旧思考和旧正文直接定格展示，避免滚动回来整段重播打字机。
   if (runId && wasOffTail.current) {
@@ -829,10 +1044,10 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
   }
   const visible = items.filter((item, index) => bodyLimits.get(item.id) !== 0 &&
     (barrier < 0 || item.event.act === "video_generation_result" || isNative(item) || index <= visibleThrough));
-  const lastActiveRun=useRef<string>(undefined);
+  const lastActiveRun=useRef<string | undefined>(sessionCache?.lastActiveRun);
   // 记录已在正式总结正文冒头时完成原地折叠的 runId 与工作截止时间，避免 end 落盘时二次重折或时长跳变。
-  const foldedRuns = useRef(new Set<string>());
-  const workingEndAt = useRef(new Map<string, number>());
+  const foldedRuns = useRef(sessionCache?.foldedRuns ?? new Set<string>());
+  const workingEndAt = useRef(sessionCache?.workingEndAt ?? new Map<string, number>());
   // 记录用户运行中插话时已完成收拢的前序片段首项 ID 与已触发过丝滑下移的插话标记，避免 pending -> published 二次重播。
   const interjectionFoldedIds = useRef(new Set<string>());
   const seenInterjectionTokens = useRef(new Set<string>());
@@ -854,7 +1069,7 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
   }, [conversationId, clearChoreographyTimers]);
   // 记住最近一次刚提交的暂态消息，用于：①正式气泡接续未播完的入场动效；②等待计时器在切到 runId 时不归零；③跨轮插话衔接文案。
   const recentSubmission = useRef<{ id: string; text: string; runId?: string; mode?: RunningSendMode; submittedAt: number } | null>(null);
-  const runWaitAnchors = useRef(new Map<string, number>());
+  const runWaitAnchors = useRef(sessionCache?.runWaitAnchors ?? new Map<string, number>());
   if (pendingMessage) {
     recentSubmission.current = {
       id: pendingMessage.id,
@@ -881,8 +1096,11 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
     }
   }
   useLayoutEffect(()=>{
-    if(active&&runId)lastActiveRun.current=runId;
-  },[active,runId]);
+    if(active&&runId){
+      lastActiveRun.current=runId;
+      if (sessionCache) sessionCache.lastActiveRun = runId;
+    }
+  },[active,runId,sessionCache]);
   const publishedUserItem = pendingMessage
     ? visible.find(item => item.role==="user" && parentEvent(item.event) &&
         (pendingMessage.runId ? item.event.run_id===pendingMessage.runId :
@@ -1134,11 +1352,34 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
       </CallDetails> : <>
         {item.role==='user'?<div className="msg user">
           <span className="sr-only">{label}</span>
+          {(() => {
+            const relayed = e.relayedFrom as RelayedFrom | undefined;
+            if (!relayed?.conversationId || !relayed.title) return null;
+            const isRelay = relayed.mode === "relay";
+            const suffix = t(isRelay ? "发来" : "发起");
+            return (
+              <div className="relayed-origin-banner">
+                <UiIcon name={relayed.mode === "fork" ? "branch" : "compose"} size="sm" />
+                <span>{t(isRelay ? "由 Modot 从" : "由 Modot 交接自")}</span>
+                <button
+                  type="button"
+                  className="relayed-origin-link"
+                  onClick={() => onOpenConversation?.(relayed.conversationId)}
+                  title={relayed.title}
+                >
+                  {relayed.title}
+                </button>
+                {relayed.projectName && <span className="relayed-origin-project">{relayed.projectName}</span>}
+                {suffix && <span>{suffix}</span>}
+              </div>
+            );
+          })()}
           <UserMessageBody
             text={item.text}
             conversationId={conversationId}
             attachments={e.attachments}
             localPreviews={localPreviews}
+            collapsible={!!(e.relayedFrom as RelayedFrom | undefined)?.conversationId}
             reducedMotion={reducedMotion||preferences.interfaceMode==="minimal"}
             expelAt={(() => {
               if (!parentEvent(e) || typeof e.at !== "number") return undefined;
@@ -1308,6 +1549,7 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
   // when a user message or a different role interrupts the same run.
   const laterScopes = new Set<string>();
   const subtaskAnchors = new Map<string,string>();
+  const conversationCardAnchors = new Map<string,string>();
   const preInterjectionSegmentKeys = new Set<string>();
   let seenLaterUserMessage = false;
   for (let i=segments.length-1;i>=0;i--) {
@@ -1325,6 +1567,8 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
       if (seenLaterUserMessage && run === activeRunId) preInterjectionSegmentKeys.add(segment.key);
       if (subtasksByRun.has(run) && !subtaskAnchors.has(run))
         subtaskAnchors.set(run, segment.key);
+      if (conversationCardsByRun.has(run) && !conversationCardAnchors.has(run))
+        conversationCardAnchors.set(run, segment.key);
     }
   }
   // 共用同一批次的过程容器，并在可核对的轮次位置附上变更卡。
@@ -1827,6 +2071,7 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
     } else rows = renderGroupList(segment.groups);
     // A child's status belongs to the dispatching round and stays outside the foldout.
     const delegated = run && subtaskAnchors.get(run) === segment.key ? subtasksByRun.get(run) : undefined;
+    const crossCards = run && conversationCardAnchors.get(run) === segment.key ? conversationCardsByRun.get(run) : undefined;
     // Keep the original receipt mounted when the completed run folds its tool steps.
     const expelledAtForSeg =
       segment.role === "executor" && parentEvent(first.event)
@@ -1845,6 +2090,7 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
         : rows}
       {importRecovery && segment.groups.some(ownsImportRecovery) && importRecovery.panel}
       {delegated && onSubtask && <ConversationSubtasks tasks={delegated} onOpen={onSubtask}/>}
+      {crossCards && onOpenConversation && <CrossConversationCards cards={crossCards} conversations={conversations} onOpen={onOpenConversation}/>}
     </ExpelledStepsSlot>;
   }
   // 活跃轮次内全部中间活动（含查看图片/网页搜索/联网/桌面操作/待审批卡片与过渡说明）均统一收拢在单一容器内，
@@ -1880,6 +2126,13 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
   const effectiveActive = !!active || !!bridgedStartingRunId;
   const effectiveRunId = (!!active && !!runId && !outcomes.has(runId)) ? runId : (bridgedStartingRunId ?? runId);
   const isActiveRun = effectiveActive && !!effectiveRunId && !outcomes.has(effectiveRunId);
+  const suppressPreloadStage = !!historyLoading && !pendingMessage && !submitting;
+  if (isActiveRun && effectiveRunId && !runWaitAnchors.current.has(effectiveRunId)) {
+    const startedAtSec = starts.get(effectiveRunId)?.at;
+    if (typeof startedAtSec === "number" && Number.isFinite(startedAtSec)) {
+      runWaitAnchors.current.set(effectiveRunId, Math.round(startedAtSec * 1000));
+    }
+  }
   const lastSegment = segments.at(-1);
   const activeExecutorSegment =
     isActiveRun &&
@@ -1973,19 +2226,21 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
     }
   }, [isActiveRun, runId, foldStageIntoProcess, hasFormalTailReply]);
 
-  const waitingState = deriveWaitingState({
-    events,
-    items: visible,
-    active: effectiveActive,
-    runId: effectiveRunId,
-    runStatus: bridgedStartingRunId ? "running" : runStatus,
-    hasOutcome: !!effectiveRunId && outcomes.has(effectiveRunId),
-    awaitingApproval,
-    awaitingQuestion,
-    pendingSubmittedAt: pendingMessage?.submittedAt ?? (recentPendingRun ? recentSubmission.current?.submittedAt : undefined),
-    pendingActive: (!!pendingMessage && !settled) || recentPendingRun,
-    anchorStartedAt: (effectiveRunId ? runWaitAnchors.current.get(effectiveRunId) : undefined) ?? pendingMessage?.submittedAt ?? (recentPendingRun ? recentSubmission.current?.submittedAt : undefined),
-  });
+  const waitingState = suppressPreloadStage
+    ? null
+    : deriveWaitingState({
+        events,
+        items: visible,
+        active: effectiveActive,
+        runId: effectiveRunId,
+        runStatus: bridgedStartingRunId ? "running" : runStatus,
+        hasOutcome: !!effectiveRunId && outcomes.has(effectiveRunId),
+        awaitingApproval,
+        awaitingQuestion,
+        pendingSubmittedAt: pendingMessage?.submittedAt ?? (recentPendingRun ? recentSubmission.current?.submittedAt : undefined),
+        pendingActive: (!!pendingMessage && !settled) || recentPendingRun,
+        anchorStartedAt: (effectiveRunId ? runWaitAnchors.current.get(effectiveRunId) : undefined) ?? pendingMessage?.submittedAt ?? (recentPendingRun ? recentSubmission.current?.submittedAt : undefined),
+      });
   const liveCoreActivity = useMemo(() => {
     if (!isActiveRun || awaitingApproval || awaitingQuestion || waitingState || liveThoughtItem || hasFormalTailReply) {
       return null;
@@ -2171,6 +2426,7 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
     : "";
 
   const liveAnchor: LiveAnchorMode | null = (() => {
+    if (suppressPreloadStage) return null;
     // 吞入拍与消化拍：光学眼始终留在舞台，吞入插话并在核心内做两拍消化反馈，绝不消失或跳切。
     if ((isIngesting || canStartChoreography) && (choreography || pendingMessage)) {
       return {
@@ -2297,6 +2553,10 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
     activeExecutorSegment && runId && subtaskAnchors.get(runId) === activeExecutorSegment.key
       ? subtasksByRun.get(runId)
       : undefined;
+  const activeCrossCards =
+    activeExecutorSegment && runId && conversationCardAnchors.get(runId) === activeExecutorSegment.key
+      ? conversationCardsByRun.get(runId)
+      : undefined;
   const activeImportRecovery =
     activeExecutorSegment && importRecovery && activeExecutorSegment.groups.some(ownsImportRecovery)
       ? importRecovery.panel
@@ -2355,6 +2615,7 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
   let tailReplyRows: ReactNode[] = [];
   let tailImportRecovery: ReactNode = null;
   let tailDelegated: SubtaskOverviewItem[] | undefined;
+  let tailCrossCards: CrossConversationCardInfo[] | undefined;
 
   if (tailExecutorSegment) {
     if (tailExecutorSegment === activeExecutorSegment) {
@@ -2388,6 +2649,7 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
       }
       tailImportRecovery = activeImportRecovery;
       tailDelegated = activeDelegated;
+      tailCrossCards = activeCrossCards;
     } else {
       const seg = tailExecutorSegment;
       const run = lastSegmentRun!;
@@ -2449,6 +2711,7 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
       }
       tailImportRecovery = importRecovery && seg.groups.some(ownsImportRecovery) ? importRecovery.panel : null;
       tailDelegated = subtaskAnchors.get(run) === seg.key ? subtasksByRun.get(run) : undefined;
+      tailCrossCards = conversationCardAnchors.get(run) === seg.key ? conversationCardsByRun.get(run) : undefined;
     }
   }
 
@@ -2514,6 +2777,7 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
           !!pendingMessage &&
           Date.now() - pendingMessage.submittedAt < 360
         }
+        resumedMount={!!mountedRunId.current && effectiveRunId === mountedRunId.current}
         exitSnapshot={stageExitSnapshot}
       >
         {hasStageTrail && (
@@ -2540,11 +2804,12 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
           </div>
         </div>
       )}
-      {tailExecutorSegment && (tailReplyRows.length > 0 || !!tailImportRecovery || !!(tailDelegated && onSubtask)) && (
+      {tailExecutorSegment && (tailReplyRows.length > 0 || !!tailImportRecovery || !!(tailDelegated && onSubtask) || !!(tailCrossCards && onOpenConversation)) && (
         <div className="modot-tail-reply" data-tail-reply="true">
           {wrapActiveReplyFiles(tailReplyRows)}
           {tailImportRecovery}
           {tailDelegated && onSubtask && <ConversationSubtasks tasks={tailDelegated} onOpen={onSubtask}/>}
+          {tailCrossCards && onOpenConversation && <CrossConversationCards cards={tailCrossCards} conversations={conversations} onOpen={onOpenConversation}/>}
         </div>
       )}
     </div>

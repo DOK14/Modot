@@ -84,6 +84,37 @@
   color:var(--accent-text);
   text-decoration:none;
 }
+/* Web hyperlinks stay clearly distinct from neutral file pills and ice-blue inline variables */
+.message-reading a.message-resource-link[data-link-kind="web"]:any-link {
+  display:inline;
+  margin-inline:0;
+  padding:0 1px;
+  border:0;
+  border-radius:var(--radius-sm);
+  background:transparent;
+  box-shadow:none;
+  color:var(--accent-text);
+  font-size:inherit;
+  font-weight:500;
+  line-height:inherit;
+  text-decoration:underline;
+  text-underline-offset:3px;
+  text-decoration-thickness:1px;
+  text-decoration-color:color-mix(in srgb, var(--accent-text) 45%, transparent);
+}
+.message-reading a.message-resource-link[data-link-kind="web"]:hover {
+  background:var(--accent-subtle);
+  color:var(--accent-text);
+  text-decoration-color:var(--accent-text);
+}
+.message-web-link-icon {
+  display:inline-block;
+  width:12px;
+  height:12px;
+  margin-inline-start:3px;
+  vertical-align:-0.12em;
+  opacity:.82;
+}
 .message-reading a.message-resource-link:focus-visible {
   outline:2px solid var(--accent);
   outline-offset:2px;
@@ -105,15 +136,52 @@
   font-weight:600;
   line-height:1;
 }
-.message-file-icon[data-language="typescript"],
-.message-file-icon[data-language="typescriptreact"] { background:var(--info-subtle);color:var(--info-text); }
-.message-file-icon[data-language="javascript"],
-.message-file-icon[data-language="javascriptreact"] { background:var(--warning-subtle);color:var(--warning-text); }
-.message-file-icon[data-language="python"] { background:var(--success-subtle);color:var(--success-text); }
-.message-file-icon[data-language="markdown"],
-.message-file-icon[data-language="json"],
-.message-file-icon[data-language="css"],
-.message-file-icon[data-language="scss"] { background:var(--accent-subtle);color:var(--accent-text); }
+.message-file-icon:is(
+  [data-language="typescript"],
+  [data-language="typescriptreact"],
+  [data-language="c"],
+  [data-language="cpp"],
+  [data-language="csharp"],
+  [data-language="go"],
+  [data-language="kotlin"],
+  [data-language="php"],
+  [data-language="sql"],
+  [data-language="dart"],
+  [data-language="lua"],
+  [data-language="image"]
+) { background:var(--info-subtle);color:var(--info-text); }
+.message-file-icon:is(
+  [data-language="javascript"],
+  [data-language="javascriptreact"],
+  [data-language="java"],
+  [data-language="archive"]
+) { background:var(--warning-subtle);color:var(--warning-text); }
+.message-file-icon:is(
+  [data-language="python"],
+  [data-language="shellscript"],
+  [data-language="powershell"],
+  [data-language="vue"],
+  [data-language="csv"]
+) { background:var(--success-subtle);color:var(--success-text); }
+.message-file-icon:is(
+  [data-language="markdown"],
+  [data-language="json"],
+  [data-language="jsonc"],
+  [data-language="css"],
+  [data-language="scss"],
+  [data-language="less"],
+  [data-language="html"],
+  [data-language="xml"],
+  [data-language="rust"],
+  [data-language="svelte"],
+  [data-language="video"],
+  [data-language="audio"]
+) { background:var(--accent-subtle);color:var(--accent-text); }
+.message-file-icon:is(
+  [data-language="ruby"],
+  [data-language="pdf"],
+  [data-language="swift"]
+) { background:var(--danger-subtle);color:var(--danger-text); }
 .message-file-icon[data-symbol]::before {
   content:attr(data-symbol);
   color:inherit;

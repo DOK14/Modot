@@ -1,9 +1,12 @@
 // 基于 Modot 品牌徽标（橙色方圆壳 + 深黑精密镜头 + 纯净明亮光瞳）的动态光学核心，
 // 融合 HAL 9000 / MOSS 镜头景深、固定玻璃弧面反光、恒速精密刻度环与状态切换果冻弹性过渡；
 // 在减弱动效或极简模式下自动静止，不产生额外负担。
-import { useEffect, useId, useRef } from "react";
+import { useEffect, useId, useRef, type CSSProperties } from "react";
 import type { OpticalEyeMode } from "./timelineSummaries";
 import "./modot-thinking-eye.css";
+
+// 全局单调相位起点：切走并切回运行中会话时，光学眼从同一旋转与呼吸相位无缝衔接，绝不归零重演。
+const EYE_CLOCK_ORIGIN = typeof performance !== "undefined" ? performance.now() : Date.now();
 
 export type EyeChoreographyPhase = "ingesting" | "digesting" | "expelling";
 
@@ -31,6 +34,11 @@ export function ModotThinkingEye({
   const prevMode = useRef<OpticalEyeMode | null>(null);
   const prevPulseKey = useRef<number>(pulseKey ?? 0);
   const prevPhase = useRef<EyeChoreographyPhase | undefined>(undefined);
+  const phaseDelayRef = useRef<string | null>(null);
+  if (phaseDelayRef.current === null) {
+    const elapsedSec = ((typeof performance !== "undefined" ? performance.now() : Date.now()) - EYE_CLOCK_ORIGIN) / 1000;
+    phaseDelayRef.current = `${(-Math.max(0, elapsedSec)).toFixed(3)}s`;
+  }
 
   // 状态切换（等待 / 思考 / 扫描 / 编辑 / 运行 / 恢复）时触发柔和的果冻弹性微冲量，
   // 让光学核心的形态衔接自然灵动，不生硬卡顿。
@@ -206,6 +214,7 @@ export function ModotThinkingEye({
   return (
     <span
       className={`modot-thinking-eye modot-thinking-eye--${size}${className ? ` ${className}` : ""}`}
+      style={{ "--eye-phase-delay": phaseDelayRef.current } as CSSProperties}
       data-modot-thinking-eye
       data-eye-mode={mode}
       data-eye-phase={choreographyPhase}

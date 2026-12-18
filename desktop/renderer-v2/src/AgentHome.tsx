@@ -1458,8 +1458,27 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
               focusReader(setupRoute.returnTo);
             } : undefined}>{recoverDrafts}</NewConversationHome></> : <div className={`conversation-reading think-${look.think} output-${look.output}`}>
             {thread?.forkOf && <ForkOrigin key={"origin:"+selected} chat={thread} onOpen={showConversation}/>}
+            {thread?.handoffFrom && !(visibleHistory?.events?.some(ev => ev.act === "user" && !!ev.relayedFrom)) && (
+              <div className="relayed-origin-banner is-standalone">
+                <UiIcon name="compose" size="sm" />
+                <span>{t("由 Modot 交接自")}</span>
+                <button
+                  type="button"
+                  className="relayed-origin-link"
+                  onClick={() => showConversation(thread.handoffFrom!.conversationId)}
+                  title={thread.handoffFrom.title}
+                >
+                  {thread.handoffFrom.title}
+                </button>
+                {thread.handoffFrom.projectName && (
+                  <span className="relayed-origin-project">{thread.handoffFrom.projectName}</span>
+                )}
+                {t("发起") && <span>{t("发起")}</span>}
+              </div>
+            )}
             <HistoryControls state={historyState}/>
             <ConversationTimeline key={selected} events={visibleHistory?.events || []} nativeRuns={historyBefore ? pastNativeRuns : currentNativeRuns}
+              historyLoading={!visibleHistory && history.isPending}
               importRecovery={importRecovery}
               active={!historyBefore&&!!thread?.runtime?.active&&!nativeEnd} runId={historyBefore?undefined:thread?.runtime?.run_id}
               activeRunId={thread?.runtime?.active&&!nativeEnd?thread.runtime.run_id:undefined}
@@ -1475,6 +1494,8 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
               conversationId={selected} onReview={openCodeReview}
               subtasks={agents.error ? undefined : agents.data?.tasks}
               onSubtask={task=>openAgent(task.id,task.runId)}
+              conversations={conversations.data?.threads}
+              onOpenConversation={showConversation}
               onSources={run=>{setSourceFocus({owner:selected,run});openSideTab("sources");}}
               onArtifact={(id,version,imageLabel,artifactLabel)=>{
                 if (imageLabel) {

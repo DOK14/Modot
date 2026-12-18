@@ -94,6 +94,7 @@ def validate_call(ident, body, receipt_id=None):
         "imagine-video-cancel": "cancel_video_generation",
         "subtask-create": "create_subtask",
         "conversation-fork": "fork_conversation",
+        "conversation-relay": "send_to_conversation",
         "subtask-status": "inspect_subtasks",
         "subtask-cancel": "cancel_subtask",
         "worker-discover": "inspect_worker_plugins",
@@ -232,6 +233,12 @@ def dispatch(ident, body, validate_live=lambda: None, server=None):
             if server is None:
                 raise W.Problem("host_required", "分支会话需要运行中的宿主", 503)
             return shared_conversations.assign(ident, body["args"], server, validate_live)
+        if operation == "conversation-relay":
+            from . import shared_conversations
+
+            if server is None:
+                raise W.Problem("host_required", "跨会话发送消息需要运行中的宿主", 503)
+            return shared_conversations.relay(ident, body["args"], server, validate_live)
         if operation.startswith("subtask-"):
             from . import subtasks
 

@@ -2659,6 +2659,72 @@
         }
       }
     },
+    "HandoffSource": {
+      "type": "object",
+      "required": [
+        "conversationId",
+        "title"
+      ],
+      "properties": {
+        "conversationId": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "projectId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "projectName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mode": {
+          "type": "string"
+        },
+        "at": {
+          "type": "number"
+        }
+      }
+    },
+    "RelayedFrom": {
+      "type": "object",
+      "required": [
+        "conversationId",
+        "title"
+      ],
+      "properties": {
+        "conversationId": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "projectId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "projectName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mode": {
+          "type": "string"
+        },
+        "at": {
+          "type": "number"
+        }
+      }
+    },
     "DiscussionSource": {
       "type": "object",
       "required": [
@@ -2785,6 +2851,9 @@
         },
         "forkOf": {
           "$ref": "#/$defs/ForkSource"
+        },
+        "handoffFrom": {
+          "$ref": "#/$defs/HandoffSource"
         },
         "discussionOf": {
           "$ref": "#/$defs/DiscussionSource"
@@ -4539,6 +4608,9 @@
           "items": {
             "$ref": "#/$defs/MessageAttachment"
           }
+        },
+        "relayedFrom": {
+          "$ref": "#/$defs/RelayedFrom"
         }
       },
       "additionalProperties": true
