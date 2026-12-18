@@ -77,6 +77,7 @@ contextBridge.exposeInMainWorld(
     },
     linkedFileAction: selection => ipcRenderer.invoke("workbench:linked-file-action",selection),
     openProjectOutput: selection => ipcRenderer.invoke("workbench:open-project-output",selection),
+    revealLocation: selection => ipcRenderer.invoke("workbench:reveal-location",selection),
     openIDE: (workspaceId, path, line) =>
       ipcRenderer.invoke("workbench:open-ide", { workspaceId, path, line }),
     exportOutput: (selection) =>

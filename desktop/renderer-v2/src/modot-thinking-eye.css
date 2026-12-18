@@ -10,6 +10,20 @@
   height: 20px;
   line-height: 0;
   vertical-align: middle;
+  isolation: isolate;
+}
+.modot-thinking-eye::before {
+  content: "";
+  position: absolute;
+  inset: -3px;
+  border-radius: var(--radius-md);
+  background: radial-gradient(circle, color-mix(in srgb, var(--eye-accent) 52%, transparent) 0%, transparent 72%);
+  opacity: 0.28;
+  pointer-events: none;
+}
+.modot-thinking-eye--lg::before {
+  inset: -4px;
+  border-radius: var(--radius-lg);
 }
 .modot-thinking-eye--sm {
   width: 17px;
@@ -23,6 +37,7 @@
   --eye-accent: var(--warning);
 }
 .modot-eye-jelly {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -76,13 +91,13 @@
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .modot-thinking-eye-svg {
+  /* 仅用底层伪元素透明度呼吸，避免对 SVG 本体做逐帧 filter: drop-shadow 重栅格化导致的 1px 抖动 */
+  .modot-thinking-eye::before {
     animation: modot-eye-chassis-glow 3.6s ease-in-out infinite;
     animation-delay: var(--eye-phase-delay, 0s);
   }
-  .modot-thinking-eye--lg .modot-thinking-eye-svg {
-    animation: modot-eye-chassis-glow-lg 3.4s ease-in-out infinite;
-    animation-delay: var(--eye-phase-delay, 0s);
+  .modot-thinking-eye--lg::before {
+    animation-duration: 3.4s;
   }
   /* 保持跨模式恒定转速并同步全局相位，彻底消除切会话或切模式导致的旋转归零与跳帧 */
   .modot-eye-scan {
@@ -142,19 +157,10 @@
   @keyframes modot-eye-chassis-glow {
     0%,
     100% {
-      filter: drop-shadow(0 0 0 transparent);
+      opacity: 0.22;
     }
     50% {
-      filter: drop-shadow(0 0 4px color-mix(in srgb, var(--eye-accent) 44%, transparent));
-    }
-  }
-  @keyframes modot-eye-chassis-glow-lg {
-    0%,
-    100% {
-      filter: drop-shadow(0 0 1.5px color-mix(in srgb, var(--eye-accent) 24%, transparent));
-    }
-    50% {
-      filter: drop-shadow(0 0 7px color-mix(in srgb, var(--eye-accent) 50%, transparent));
+      opacity: 0.88;
     }
   }
   @keyframes modot-eye-scan-spin {
@@ -236,11 +242,11 @@
   }
 }
 
-html[data-interface-mode="minimal"] .modot-thinking-eye-svg {
-  filter: none;
+html[data-interface-mode="minimal"] .modot-thinking-eye::before {
+  display: none;
 }
 html[data-interface-mode="minimal"] :is(
-  .modot-thinking-eye-svg,
+  .modot-thinking-eye::before,
   .modot-eye-scan,
   .modot-eye-reticle,
   .modot-eye-gaze,
@@ -251,9 +257,8 @@ html[data-interface-mode="minimal"] :is(
 }
 
 @media (forced-colors: active) {
-  .modot-thinking-eye-svg {
-    filter: none;
-    animation: none;
+  .modot-thinking-eye::before {
+    display: none;
   }
   .modot-eye-shell {
     fill: Highlight;

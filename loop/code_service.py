@@ -1772,6 +1772,8 @@ def _invoke_read(root, operation, resource_id, thread, ws, args, *, project_view
         view = project_task_view.lookup(thread["id"], resource_id)
         result = _search_code(dict(ws, projectView=view) if view else ws, args, stopped)
         context_resource(root, resource_id, register_workspace=False)
+        if isinstance(result, dict):
+            result["resourceId"] = resource_id
         return result
     if operation == "output":
         process = W.process_record(args["process_id"])

@@ -270,13 +270,12 @@ export function formatStatusSummary(status: Status, elapsedSec: number | undefin
   return parts.join(" · ");
 }
 
-export function ComposerFeedback({ runtime, end, events, runtimeReadFailed, awaitingApproval, interjectionHandoff, sendFeedback, idleHint, error, onDismissError, notice, onLatest, canResumeRun, resumingRun, children }: RunFacts & {
+export function ComposerFeedback({ runtime, end, events, runtimeReadFailed, awaitingApproval, interjectionHandoff, sendFeedback, idleHint, error, onDismissError, notice, canResumeRun, resumingRun, children }: RunFacts & {
   sendFeedback: string;
   idleHint: boolean;
   error?: string;
   onDismissError?: () => void;
   notice?: string;
-  onLatest?: () => void;
   canResumeRun?: boolean;
   resumingRun?: boolean;
   children?: ReactNode;
@@ -285,7 +284,13 @@ export function ComposerFeedback({ runtime, end, events, runtimeReadFailed, awai
   // The draft can change on every keystroke. Recheck the event window only when its inputs change.
   const status = useMemo(() => presentRunStatus({ runtime, end, events, runtimeReadFailed, awaitingApproval, interjectionHandoff }),
     [runtime, end, events, runtimeReadFailed, awaitingApproval, interjectionHandoff]);
-  const liveStartedAtMs = runtime?.active && !end ? status?.startedAtMs : undefined;
+  // 常规运行、等待首段响应及瞬态过渡（状态暂未确认/正在停止/等待后台结果）已由光学眼与后台任务条承接，
+  // 浮层提示条仅在真正需要关注的失败、重连、限流、暂停/中断或人工批准时显示。
+  const transientWaiting = status?.kind === "waiting" && (
+    status.label === unconfirmed.label || status.label === "正在停止" || status.label === "等待后台结果"
+  );
+  const visibleStatus = status && status.kind !== "running" && !transientWaiting ? status : undefined;
+  const liveStartedAtMs = runtime?.active && !end ? visibleStatus?.startedAtMs : undefined;
   const [elapsedSec, setElapsedSec] = useState<number | undefined>(() =>
     liveStartedAtMs !== undefined ? Math.max(0, Math.floor((Date.now() - liveStartedAtMs) / 1000)) : undefined,
   );
@@ -299,25 +304,25 @@ export function ComposerFeedback({ runtime, end, events, runtimeReadFailed, awai
     const timer = window.setInterval(sync, 1000);
     return () => window.clearInterval(timer);
   }, [liveStartedAtMs]);
-  const statusText = status ? formatStatusSummary(status, elapsedSec, t) : undefined;
-  const statusDetail = status?.kind === "failed" && status.detail ? status.detail : undefined;
+  const statusText = visibleStatus ? formatStatusSummary(visibleStatus, elapsedSec, t) : undefined;
+  const statusDetail = visibleStatus?.kind === "failed" && visibleStatus.detail ? visibleStatus.detail : undefined;
   const message = error || notice;
   const resumeHint = canResumeRun
     ? t(resumingRun ? "正在恢复…" : "点击 ▶ 继续原任务，或输入新消息")
     : "";
-  const feedbackText = message || (statusDetail && idleHint ? statusDetail : (resumeHint && idleHint ? resumeHint : (status && idleHint ? "" : sendFeedback)));
+  const nonIdleFeedback = idleHint ? "" : sendFeedback;
+  const feedbackText = message || (statusDetail && idleHint ? statusDetail : (resumeHint && idleHint ? resumeHint : nonIdleFeedback));
+  if (!visibleStatus && !feedbackText && !error && !children) return null;
   return <div className="composer-feedback">
     <div className="composer-feedback-main">
-      <span className="composer-run-status" role="status" aria-label={t("本轮运行状态")} data-state={status?.kind} title={statusDetail ? `${statusText} — ${statusDetail}` : statusText}>
-        {status && <>
-          <span className="composer-run-mark" aria-hidden="true">
-            {status.kind === "reconnecting" && <UiIcon name="reload" />}
-          </span>
-          <span>{statusText}</span>
-        </>}
-      </span>
-      <span id="composer-feedback" className="composer-send-feedback" role={error ? "alert" : "status"}
-        data-notice={!!message||undefined} title={message || resumeHint || undefined}>{feedbackText}</span>
+      {visibleStatus && <span className="composer-run-status" role="status" aria-label={t("本轮运行状态")} data-state={visibleStatus.kind} title={statusDetail ? `${statusText} — ${statusDetail}` : statusText}>
+        <span className="composer-run-mark" aria-hidden="true">
+          {visibleStatus.kind === "reconnecting" && <UiIcon name="reload" />}
+        </span>
+        <span>{statusText}</span>
+      </span>}
+      {feedbackText && <span id="composer-feedback" className="composer-send-feedback" role={error ? "alert" : "status"}
+        data-notice={!!message||undefined} title={message || resumeHint || undefined}>{feedbackText}</span>}
       {error && onDismissError && (
         <button type="button" className="composer-error-dismiss" aria-label={t("关闭提示")} title={t("关闭提示")} onClick={onDismissError}>
           <UiIcon name="close" size="sm" />
@@ -325,8 +330,5 @@ export function ComposerFeedback({ runtime, end, events, runtimeReadFailed, awai
       )}
       {children}
     </div>
-    {onLatest
-      ? <button type="button" className="composer-latest" onClick={onLatest} aria-label={t("有新内容，返回底部")} title={t("有新内容，返回底部")}>{t("返回底部")}</button>
-      : <small className="composer-key-hint">{t("Enter 发送 · Shift+Enter 换行")}</small>}
   </div>;
 }

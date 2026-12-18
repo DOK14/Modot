@@ -30,6 +30,27 @@ declare global {
       }>;
       onBrowserAgentOpened?: (callback: (info: { conversationId?: string | null; tabId: string; url?: string; title?: string; loadFailed?: boolean; updateOnly?: boolean; closed?: boolean }) => void) => () => void;
       openProjectOutput: (selection: {conversationId: string; id: string}) => Promise<void>;
+      revealLocation?: (selection: {
+        target:
+          | "work-root"
+          | "projects-root"
+          | "sessions-root"
+          | "conversations-root"
+          | "data-root"
+          | "project-source"
+          | "project-sessions"
+          | "conversation-folder"
+          | "conversation-work-folder"
+          | "conversation-worktree"
+          | "conversation-assets"
+          | "conversation-artifact"
+          | "conversation-transcript"
+          | "conversation-diagnostics";
+        projectId?: string;
+        conversationId?: string;
+        worktreeId?: string;
+        artifactId?: string;
+      }) => Promise<{ ok: boolean; path: string; label?: string }>;
       linkedFileAction: (selection: Pick<LinkedWorkroomFile, "conversationId" | "resourceId" | "scopeRevision" | "path" | "absolutePath"> & {
         action:"open" | "choose" | "reveal" | "save"; line?:number;
       }) => Promise<{cancelled?:boolean;path?:string}>;

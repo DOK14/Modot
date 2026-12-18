@@ -61,7 +61,7 @@ export function useConversationSideTabs(
     if (tab.startsWith("link:")) onCloseLinkPage(tab.slice(5));
     updateSide(state => {
       const tabs = state.tabs.filter(item => item !== tab);
-      if (!tabs.length && tab !== "start") return { tabs: ["start"], active: "start", collapsed: false };
+      if (!tabs.length) return { tabs: [], active: undefined, collapsed: true };
       return { ...state, tabs, active: state.active === tab ? tabs.at(-1) : state.active };
     });
   }

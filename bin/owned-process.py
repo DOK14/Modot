@@ -28,6 +28,71 @@ def _terminal_interrupt(signum, frame):
     return
 
 
+def _env_value(env, name, default=""):
+    target = name.upper()
+    for key, value in env.items():
+        if key.upper() == target and isinstance(value, str):
+            return value
+    return default
+
+
+def _windows_pathext(env):
+    raw = _env_value(env, "PATHEXT", ".COM;.EXE;.BAT;.CMD")
+    exts = []
+    for item in raw.split(";"):
+        cleaned = item.strip().lower()
+        if cleaned.startswith(".") and cleaned not in exts:
+            exts.append(cleaned)
+    for fallback in (".com", ".exe", ".bat", ".cmd"):
+        if fallback not in exts:
+            exts.append(fallback)
+    return tuple(exts)
+
+
+def _resolve_windows_argv(argv, cwd, env):
+    """在 Windows 下按 PATHEXT + PATH 解析 .cmd/.bat/.exe/.com 包装器，避免裸命令触发 WinError 2。"""
+    if os.name != "nt" or not isinstance(argv, list) or not argv:
+        return argv
+    exe = argv[0]
+    if not isinstance(exe, str) or not exe.strip():
+        return argv
+    pathext = _windows_pathext(env)
+    suffix = Path(exe).suffix.lower()
+    if any(sep in exe for sep in ("\\", "/", ":")):
+        candidate = Path(exe) if Path(exe).is_absolute() else Path(cwd) / exe
+        try:
+            if suffix not in pathext:
+                for ext in pathext:
+                    shim = candidate.with_name(candidate.name + ext)
+                    if shim.is_file():
+                        return [str(shim), *argv[1:]]
+            if candidate.is_file():
+                return [str(candidate), *argv[1:]]
+        except OSError:
+            pass
+        return argv
+    raw_path = _env_value(env, "PATH")
+    for entry in raw_path.split(os.pathsep):
+        cleaned = entry.strip().strip('"')
+        # 裸命令不隐式搜索当前目录，避免不可信项目根目录的同名 .cmd 劫持 PATH 工具。
+        if not cleaned or cleaned in {".", ".\\", "./"}:
+            continue
+        folder = Path(cleaned)
+        try:
+            if suffix in pathext:
+                cand = folder / exe
+                if cand.is_file():
+                    return [str(cand), *argv[1:]]
+            else:
+                for ext in pathext:
+                    cand = folder / (exe + ext)
+                    if cand.is_file():
+                        return [str(cand), *argv[1:]]
+        except OSError:
+            continue
+    return argv
+
+
 def member(config):
     if sys.stdin.buffer.read(1) != b"G":
         return 125
@@ -61,7 +126,13 @@ def member(config):
         for k, v in (cfg.get("extraEnv") or {}).items():
             if isinstance(k, str) and isinstance(v, str) and not k.upper().startswith("HARNESS_"):
                 child_env[k] = v
-        return subprocess.Popen(cfg["argv"], cwd=cfg["cwd"], stdin=console, env=child_env).wait()
+        resolved_argv = _resolve_windows_argv(cfg["argv"], cfg["cwd"], child_env)
+        try:
+            return subprocess.Popen(resolved_argv, cwd=cfg["cwd"], stdin=console, env=child_env).wait()
+        except FileNotFoundError:
+            cmd_name = cfg["argv"][0] if cfg.get("argv") else ""
+            print(f"找不到可执行命令：{cmd_name}（请确认已安装且在 PATH 中，或提供完整路径）", file=sys.stderr, flush=True)
+            return 127
     finally:
         if hasattr(console, "close"):
             console.close()

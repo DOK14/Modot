@@ -551,11 +551,23 @@ def describe(name: str, args: dict) -> str:
         return (prefix + title) if title else ("创建分支会话并派发任务" if a.get("mode") == "fork" else "新建协同会话并交接任务")
     if name == "send_to_conversation":
         return "向协同会话发送消息"
+    if name == "create_scheduled_task":
+        title = str(a.get("title") or "").strip()[:48]
+        return ("申请创建定时任务：" + title) if title else "申请创建定时任务"
+    if name == "toggle_scheduled_task":
+        return "申请启用定时任务" if a.get("enabled") is True else "申请暂停定时任务"
+    if name == "delete_scheduled_task":
+        return "申请删除定时任务与会话" if a.get("delete_conversation", True) else "申请删除定时任务"
     descriptions = {
         "create_subtask": "派发隔离子任务", "inspect_subtasks": "核对子任务进展",
         "read_project_activity": "查看项目动态",
         "fork_conversation": "新建协同会话并交接任务",
         "send_to_conversation": "向协同会话发送消息",
+        "list_scheduled_tasks": "查看定时任务计划与记录",
+        "create_scheduled_task": "申请创建定时任务",
+        "run_scheduled_task_now": "申请立即运行定时任务",
+        "toggle_scheduled_task": "申请切换定时任务状态",
+        "delete_scheduled_task": "申请删除定时任务",
         "list_project_conversations": "查看相关会话进度",
         "read_shared_conversation": "读取相关会话公开问答",
         "cancel_subtask": "请求停止子任务", "read_correction_evidence": "读取纠正意见的历史证据",

@@ -1,5 +1,7 @@
 import {createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode} from "react";
-import {imageArtifact, useArtifactImage, useArtifactList} from "./artifactImages";
+import {useQuery} from "@tanstack/react-query";
+import {imageArtifact, useArtifactImage} from "./artifactImages";
+import {api, queryString} from "./client";
 import {FileTypeIcon} from "./FileTypeIcon";
 import type {Artifact} from "./generated";
 import type {RetainedOutputReference} from "./resourceOpeners";
@@ -12,6 +14,7 @@ type Owner = {
   artifacts?:Artifact[];
   failed:boolean;
   load:()=>void;
+  refresh:()=>void;
   open?:OpenArtifact;
 };
 export type OpenArtifact = (id:string, versionId:string, imageLabel?:string, artifactLabel?:string)=>void;
@@ -20,14 +23,25 @@ const MessageArtifactOwner = createContext<Owner | undefined>(undefined);
 export function MessageArtifacts({conversationId, open, children}:{
   conversationId?:string; open?:Owner["open"]; children:ReactNode;
 }) {
-  const [requested, setRequested] = useState<string>();
-  const load = useCallback(() => setRequested(conversationId), [conversationId]);
-  const enabled = !!conversationId && requested === conversationId;
-  const list = useArtifactList(conversationId, enabled);
+  const [polling, setPolling] = useState<string>();
+  const load = useCallback(() => setPolling(conversationId), [conversationId]);
+  const list = useQuery<{artifacts:Artifact[]}>({
+    queryKey: ["artifacts", conversationId],
+    queryFn: () => api("/api/v2/conversations/threads/" + queryString(conversationId ?? "") + "/artifacts"),
+    enabled: !!conversationId,
+    retry: false,
+    staleTime: 10_000,
+    refetchInterval: polling === conversationId ? 2000 : false,
+  });
+  const refetchRef = useRef(list.refetch);
+  refetchRef.current = list.refetch;
+  const refresh = useCallback(() => {
+    if (conversationId) void refetchRef.current();
+  }, [conversationId]);
   const artifacts = list.error ? undefined : list.data?.artifacts;
   const failed = !!list.error;
-  const owner = useMemo(() => conversationId ? {conversationId, artifacts, failed, load, open} : undefined,
-    [conversationId, artifacts, failed, load, open]);
+  const owner = useMemo(() => conversationId ? {conversationId, artifacts, failed, load, refresh, open} : undefined,
+    [conversationId, artifacts, failed, load, refresh, open]);
   return <MessageArtifactOwner.Provider value={owner}>{children}</MessageArtifactOwner.Provider>;
 }
 
@@ -289,4 +303,189 @@ function RetainedOutput({owner, reference, label, alt, interactive=true}:Props &
     </button> : <>{figure}<span>{label || name}</span></>}
     {status && <small role="status">{status}</small>}
   </span>;
+}
+
+export type RunPublishedArtifactHint = {
+  versionId: string;
+  title?: string;
+  format?: string;
+};
+
+function formatArtifactBytes(bytes: number | undefined): string {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatToExtension(format?: string): string {
+  const f = (format || "").trim().toLowerCase();
+  if (f === "markdown" || f === "md") return ".md";
+  if (f === "html") return ".html";
+  if (f === "json") return ".json";
+  if (f === "csv") return ".csv";
+  if (f === "svg") return ".svg";
+  if (f === "text" || f === "txt") return ".txt";
+  return ".md";
+}
+
+/** 自动挂在正文末尾的本轮已发布产物卡：同时合并当前事件页与后端 /artifacts 的 source.runId，翻看早期轮次也不漏卡片。 */
+export function RunPublishedArtifacts({
+  runId,
+  items,
+  replyText,
+}: {
+  runId?: string;
+  items: readonly RunPublishedArtifactHint[];
+  replyText?: string;
+}) {
+  const owner = useContext(MessageArtifactOwner);
+  const { t } = useUiLanguage();
+  const { toast } = useToast();
+  const [locatingId, setLocatingId] = useState<string>("");
+
+  const mergedHints = useMemo(() => {
+    const seen = new Set<string>();
+    const combined: RunPublishedArtifactHint[] = [];
+    for (const hint of items) {
+      if (!hint.versionId || seen.has(hint.versionId)) continue;
+      seen.add(hint.versionId);
+      combined.push(hint);
+    }
+    if (runId && owner?.artifacts) {
+      for (const art of owner.artifacts) {
+        if (art.permission !== "read") continue;
+        for (const ver of art.versions) {
+          if (ver.state !== "ready" || ver.source?.runId !== runId || seen.has(ver.id)) continue;
+          seen.add(ver.id);
+          combined.push({ versionId: ver.id, title: ver.title || art.title });
+        }
+      }
+    }
+    return combined;
+  }, [items, runId, owner?.artifacts]);
+
+  const hasItems = mergedHints.length > 0;
+  const missingVersionsKey = useMemo(() => {
+    if (!items.length || !owner) return "";
+    const known = new Set<string>();
+    for (const art of owner.artifacts ?? []) {
+      for (const ver of art.versions) known.add(ver.id);
+    }
+    return items.filter(hint => !known.has(hint.versionId)).map(hint => hint.versionId).join(",");
+  }, [items, owner]);
+  const lastRefetchedKey = useRef<string>("");
+  useEffect(() => {
+    if (!owner || !missingVersionsKey) return;
+    if (owner.artifacts && lastRefetchedKey.current !== missingVersionsKey) {
+      lastRefetchedKey.current = missingVersionsKey;
+      owner.refresh();
+    }
+  }, [owner, missingVersionsKey]);
+
+  if (!hasItems || !owner) return null;
+
+  const resolved = mergedHints
+    .map(hint => {
+      let matchedArtifact: Artifact | undefined;
+      let matchedVersion: Artifact["versions"][number] | undefined;
+      for (const art of owner.artifacts ?? []) {
+        const ver = art.versions.find(v => v.id === hint.versionId);
+        if (ver) {
+          matchedArtifact = art;
+          matchedVersion = ver;
+          break;
+        }
+      }
+      if (matchedArtifact && matchedArtifact.permission !== "read") return null;
+      if (matchedVersion && matchedVersion.state !== "ready") return null;
+      // 若正文里已经通过内联 artifact: 链接渲染过同一产物，避免重复展示。
+      if (replyText) {
+        if (replyText.includes(hint.versionId)) return null;
+        if (matchedArtifact && replyText.includes(matchedArtifact.id)) return null;
+      }
+      const title = matchedVersion?.title ?? matchedArtifact?.title ?? hint.title ?? t("成果");
+      const ext = matchedVersion?.extension ?? formatToExtension(hint.format);
+      const fileName = title.endsWith(ext) ? title : title + ext;
+      const mime = matchedVersion?.mime;
+      const bytes = matchedVersion?.bytes;
+      const isImage = imageArtifact(matchedVersion);
+      return {
+        versionId: hint.versionId,
+        artifactId: matchedArtifact?.id,
+        title,
+        fileName,
+        meta: [mime || hint.format || "", formatArtifactBytes(bytes)].filter(Boolean).join(" · "),
+        isImage,
+      };
+    })
+    .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+
+  if (!resolved.length) return null;
+
+  async function handleReveal(artifactId: string, versionId: string) {
+    const revealer = window.workbench?.revealLocation;
+    if (!revealer || !owner || locatingId) return;
+    setLocatingId(versionId);
+    try {
+      await revealer({
+        target: "conversation-artifact",
+        conversationId: owner.conversationId,
+        artifactId,
+      });
+    } catch (reason) {
+      toast({
+        id: `reveal-err:${versionId}`,
+        title: reason instanceof Error ? reason.message : String(reason),
+        tone: "danger",
+        durationMs: 3600,
+      });
+    } finally {
+      setLocatingId("");
+    }
+  }
+
+  return (
+    <div className="run-published-artifacts" aria-label={t("已发布产物")}>
+      {resolved.map(entry => (
+        <div key={entry.versionId} className="run-published-artifact-card">
+          <button
+            type="button"
+            className="run-published-artifact-main"
+            disabled={!entry.artifactId || !owner.open}
+            onClick={() => {
+              if (!entry.artifactId || !owner.open) return;
+              owner.open(
+                entry.artifactId,
+                entry.versionId,
+                entry.isImage ? entry.title : undefined,
+                entry.title,
+              );
+            }}
+          >
+            <span className="run-published-artifact-icon" aria-hidden="true">
+              <FileTypeIcon path={entry.fileName} filled />
+            </span>
+            <span className="run-published-artifact-copy">
+              <strong>{entry.title}</strong>
+              {entry.meta && <small>{entry.meta}</small>}
+            </span>
+            <span className="run-published-artifact-cta">{t("打开预览")}</span>
+          </button>
+          {entry.artifactId && typeof window.workbench?.revealLocation === "function" && (
+            <button
+              type="button"
+              className="run-published-artifact-export"
+              disabled={locatingId === entry.versionId}
+              title={t("定位文件")}
+              aria-label={t("定位文件")}
+              onClick={() => void handleReveal(entry.artifactId!, entry.versionId)}
+            >
+              <UiIcon name="folder" size="sm" />
+            </button>
+          )}
+        </div>
+      ))}
+    </div>
+  );
 }

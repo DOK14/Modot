@@ -29,11 +29,13 @@
 .plugin-page-content .plugin-management {max-width:1100px;margin:0 auto;}
 @media(forced-colors:active){.application-shell,.surface-navigation{background:Canvas!important;color:CanvasText!important}.application-titlebar{color:CanvasText!important}}
 /* A shared conversation header leaves the sidebar free to reach the top. */
-.restored-legacy .conversation-header {display:flex;align-items:center;gap:10px;flex:0 0 46px;min-width:0;border-bottom:1px solid var(--app-divider);background:var(--panel);}
-.restored-legacy .conversation-header #feedcap {flex:1;min-width:0;flex-wrap:nowrap;padding:8px 16px;border:0;background:transparent;}
-.restored-legacy .conversation-header #feedcap h1 {flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:var(--text-md);}
+.restored-legacy .conversation-header {display:flex;align-items:center;gap:8px;flex:0 0 46px;min-width:0;border-bottom:1px solid var(--app-divider);background:var(--panel);}
+.restored-legacy .conversation-header #feedcap {flex:1;min-width:0;overflow:hidden;flex-wrap:nowrap;gap:6px;padding:8px 12px;border:0;background:transparent;}
+.restored-legacy .conversation-header #feedcap h1 {flex:1 1 56px;min-width:32px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:var(--text-md);}
 .restored-legacy .conversation-header #feedcap button {flex-shrink:0;}
-.restored-legacy .conversation-header .bar {flex:none;min-height:0;padding:0 14px 0 0;border:0;background:transparent;}
+.restored-legacy .shell.has-code-review .conversation-header #feedcap .conversation-checkout-trigger {flex-shrink:1;max-width:116px;}
+.restored-legacy .shell.has-code-review .conversation-header .project-activity-trigger {margin-inline-start:0;padding:0 var(--space-1_5);}
+.restored-legacy .conversation-header .bar {flex:none;min-height:0;padding:0 10px 0 0;border:0;background:transparent;}
 .restored-legacy .conversation-header .bar .spacer {display:none;}
 .restored-legacy .agent-sidebar-list #newchat {display:flex;align-items:center;gap:9px;min-height:max(38px,var(--conversation-control-size));font-size:var(--text-md);}
 .application-titlebar {font-size:var(--text-xs);}
@@ -292,17 +294,7 @@
   .restored-legacy[data-history-rail="true"] .agent-dialogue > :is(.dialogue-reading,.legacy-composer,#cresize) {--dialogue-rail-offset:0px;}
 }
 @media(pointer:coarse){.restored-legacy .agent-dialogue > :is(.dialogue-reading,.legacy-composer,#cresize){--history-rail-width:44px;}.restored-legacy .history-rail-marks button{min-height:44px;}}
-@media(max-width:1050px){
-  .restored-legacy[data-sidebar-hidden="false"] .shell.has-code-review {grid-template-columns:minmax(155px,min(var(--leftw),25%)) 5px minmax(220px,1fr) 5px minmax(250px,min(var(--rightw,42%),72vw));}
-  .restored-legacy[data-sidebar-hidden="false"] .shell.has-code-review > .agent-sidebar {display:flex;}
-  .restored-legacy[data-sidebar-hidden="false"] .shell.has-code-review > #splitter {display:block;}
-}
-@media(max-width:780px) {
-  .restored-legacy .shell {position:relative;grid-template-columns:minmax(0,1fr)!important;}
-  .restored-legacy .shell.has-code-review {grid-template-columns:minmax(0,1fr) minmax(240px,43%)!important;}
-  .restored-legacy .shell > .agent-sidebar {display:none!important;}
-  .restored-legacy .shell > .splitter {display:none!important;}
-}
+/* Responsive shell overrides live in 03-evidence-and-sidetabs.css right after the 5-track shell grid rules. */
 .application-titlebar {gap:6px;padding-inline-start:8px;}
 .application-titlebar > .conversation-sidebar-toggle {display:grid;place-items:center;padding:4px 7px;}
 .application-menu {position:relative;}

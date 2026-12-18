@@ -628,8 +628,19 @@ def resolve(role: str = "main") -> dict:
     role = str(role) if str(role) in ROLES else "main"
     pre = ROLES[role] + "_"
     d = load()
-    pid = d.get(role) or ""
+    override_pid = os.environ.get("HARNESS_MAIN_PROFILE_ID", "").strip() if role == "main" else ""
+    pid = override_pid or (d.get(role) or "")
     prof = next((x for x in d["profiles"] if x.get("id") == pid), None)
+    if override_pid and prof is None:
+        return {
+            "base_url": "",
+            "api_key": "",
+            "model": "",
+            "name": "",
+            "source": "profile_missing",
+            "overridden": [],
+            "profileId": override_pid,
+        }
     out = {
         "base_url": "",
         "api_key": "",
@@ -655,8 +666,8 @@ def resolve(role: str = "main") -> dict:
         cv = cred.get(pre + env_name, "")
         # ★ 三个来源**逐字段**比，不整份覆盖：实测常见的是"档案里有 key 和端点、
         #   环境里只临时指定了 model"。整份覆盖会把这三种信息一起丢掉。
-        if role == "vision" and prof:
-            # The selected visual connection keeps its endpoint, model and credential together.
+        if (role == "vision" or override_pid) and prof:
+            # The selected visual or scheduled-task connection keeps its endpoint, model and credential together.
             out[field] = pv
             if pv:
                 srcs[field] = "models"
@@ -706,9 +717,12 @@ def resolve(role: str = "main") -> dict:
     elif cred.get(pre + "REASONING"):
         out["reasoningSource"] = "credentials"
     # 整体来源按 **key** 算：没有 key，端点和模型名再齐也用不了。
-    out["source"] = srcs.get("api_key") or (
-        next(iter(srcs.values())) if srcs else "none"
-    )
+    if override_pid and prof:
+        out["source"] = "profile_override"
+    else:
+        out["source"] = srcs.get("api_key") or (
+            next(iter(srcs.values())) if srcs else "none"
+        )
     return out
 
 

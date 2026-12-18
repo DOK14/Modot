@@ -42,7 +42,7 @@ import { InlineCodeChanges,type ReviewLocation } from "./InlineCodeChanges";
 import { RunChangeCard, runChangesKey, runFileLocation } from "./RunChanges";
 import type { ActionReview } from "./ActionFileReview";
 import { ConversationImageCard } from "./ConversationImageCard";
-import { MessageArtifacts, type OpenArtifact } from "./MessageArtifact";
+import { MessageArtifacts, RunPublishedArtifacts, type OpenArtifact, type RunPublishedArtifactHint } from "./MessageArtifact";
 import {StepDisclosure} from "./StepDisclosure";
 import {LocalFileChips, MessageAttachments} from "./ComposerInputs";
 import {ModotThinkingEye} from "./ModotThinkingEye";
@@ -475,12 +475,15 @@ function processDuration(start: EventRow | undefined, end: EventRow | undefined,
 }
 
 const SEND_MOTION_MS = 340;
+const STAGE_ENTRANCE_DELAY_MS = SEND_MOTION_MS + 520;
+const STAGE_EXIT_FALLBACK_MS = 1040;
+const TRANSIENT_BRIDGE_HOLD_MS = 480;
 const SEND_MOTION_EASE = "cubic-bezier(0.22, 1, 0.36, 1)";
-const INGEST_BEAT_MS = 460;
-const DIGEST_BEAT_MS = 620;
-const EXPEL_STEPS_MS = 460;
-const EXPEL_BUBBLE_MS = 460;
-const EXPEL_BUBBLE_DELAY_MS = 80;
+const INGEST_BEAT_MS = 760;
+const DIGEST_BEAT_MS = 1240;
+const EXPEL_STEPS_MS = 560;
+const EXPEL_BUBBLE_MS = 560;
+const EXPEL_BUBBLE_DELAY_MS = 0;
 const EXPEL_TOTAL_MS = EXPEL_BUBBLE_MS + EXPEL_BUBBLE_DELAY_MS;
 
 /** 让刚发出的用户气泡从输入区顺滑浮入正文流；若在途中从暂态切到正式事件，按已过时间无缝接续不卡顿。 */
@@ -1263,8 +1266,8 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
     const canStartChat = item.kind === "message" && item.role !== "user" &&
       !isLiveMessage && !isToolPrelude;
     const canForkHere = canStartChat && !!onForkAt && typeof e.sourceOffset === "number";
-    // 流式输出尚未落定时不提前挂时间戳与操作栏，避免半句话下面悬着时间戳。
-    const showMessageMeta = !isToolPrelude && !isLiveMessage &&
+    // 流式输出或打字机补播尚未落定时不提前挂时间戳与操作栏，避免半句话下面悬着时间戳与 token。
+    const showMessageMeta = !isToolPrelude && !isLiveMessage && !revealing &&
       ((item.role !== "user" && typeof e.t === "string") || canStartChat || action);
     const isLiveThoughtCore = running && !!item.thoughtOnly;
     const thoughtBaseLabel = item.thoughtOnly && item.text === "梳理当前步骤"
@@ -1459,6 +1462,9 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
         {item.streaming && !active && e.run_id===runId && ["failed","interrupted","cancelled","stopped"].includes(runStatus??"") &&
           <small>{t("执行已停止，保留已收到的内容。")}</small>}
         {e.act === "say" && e.truncated === true && <small>{t("原记录只保留了部分正文。")}</small>}
+        {item.kind !== "error" && item.role !== "user" && e.run_id && tokenAnchorByRun.get(e.run_id) === item.id && (
+          <RunPublishedArtifacts runId={e.run_id} items={publishedArtifactsByRun.get(e.run_id) ?? []} replyText={item.text} />
+        )}
         {item.kind !== "error" && showMessageMeta && (
           <div className="conversation-message-meta-row">
             <div className="conversation-message-footer">
@@ -1692,6 +1698,42 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
     }
     return map;
   }, [events, runUsageQuery.data]);
+  const publishedArtifactsByRun = useMemo(() => {
+    const metaByAction = new Map<string, { title?: string; format?: string }>();
+    const map = new Map<string, RunPublishedArtifactHint[]>();
+    const seenByRun = new Map<string, Set<string>>();
+    for (const ev of events) {
+      if (!ev.run_id || !parentEvent(ev)) continue;
+      if (ev.tool !== "publish_artifact") continue;
+      const aid = typeof ev.action_id === "string" ? ev.action_id : "";
+      if (aid && ev.args && typeof ev.args === "object") {
+        const args = ev.args as Record<string, unknown>;
+        const title = typeof args.title === "string" && args.title.trim() ? args.title.trim() : undefined;
+        const format = typeof args.format === "string" && args.format.trim() ? args.format.trim() : undefined;
+        if (title || format) metaByAction.set(aid, { title, format });
+      }
+      if (ev.act === "action" && ev.state === "completed") {
+        const impact = ev.impact && typeof ev.impact === "object" ? (ev.impact as Record<string, unknown>) : undefined;
+        const ver = impact?.version && typeof impact.version === "object"
+          ? (impact.version as Record<string, unknown>)
+          : undefined;
+        const versionId = typeof ver?.id === "string" ? ver.id.trim() : "";
+        if (!versionId) continue;
+        let seen = seenByRun.get(ev.run_id);
+        if (!seen) {
+          seen = new Set();
+          seenByRun.set(ev.run_id, seen);
+        }
+        if (seen.has(versionId)) continue;
+        seen.add(versionId);
+        const meta = aid ? metaByAction.get(aid) : undefined;
+        const list = map.get(ev.run_id) ?? [];
+        list.push({ versionId, title: meta?.title, format: meta?.format });
+        map.set(ev.run_id, list);
+      }
+    }
+    return map;
+  }, [events]);
   const tokenAnchorByRun = useMemo(() => {
     const replyAnchor = new Map<string, string>();
     const errorAnchor = new Map<string, string>();
@@ -2400,10 +2442,14 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
   }
   const interjectionSeq = interjectionSeqRef.current;
 
-  // 吞入拍与消化拍期间不提前把「插话前步骤」折到上方，待「排出拍」才从光学眼顶部平滑吐出。
+  // 仅在吞入拍把旧步骤留给光学眼吸收；进入消化拍即刻原位收拢成单行「插话前步骤 >」，绝不抽空文档流制造半屏黑洞。
+  const isIngestPhase = isIngesting || canStartChoreography;
   const foldStageForInterjection =
-    !isHoldingInEye &&
-    (pendingInterjectsStage || (isExpelling && !!activeExecutorSegment && activeExecutorSegment.groups[0]?.items[0]?.id === choreography?.preFirstItemId)) &&
+    !isIngestPhase &&
+    (pendingInterjectsStage ||
+      ((isDigesting || isExpelling) &&
+        !!activeExecutorSegment &&
+        activeExecutorSegment.groups[0]?.items[0]?.id === choreography?.preFirstItemId)) &&
     !awaitingApproval &&
     !awaitingQuestion &&
     stageGroups.length > 0;
@@ -2425,10 +2471,22 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
       ).slice(0, 48)
     : "";
 
-  const liveAnchor: LiveAnchorMode | null = (() => {
+  // 锁定每条思考的首次起始时间与兜底衔接锚点，杜绝流式 chunk 更新 `event.at` 把秒数反复归零，
+  // 或兜底态误用整轮起始时间突然蹦出「41 秒」。
+  const thoughtStartAnchorsRef = useRef(new Map<string, number>());
+  const bridgeAnchorRef = useRef<{ runKey: string; startedAt: number } | null>(null);
+  const lastSubstantiveAnchorRef = useRef<{
+    runId: string;
+    frozenActivity: { eyeMode: SmoothStageExitSnapshot["eyeMode"]; title: string; ticker?: string; startedAt: number };
+    heldAt: number;
+  } | null>(null);
+  const [, setBridgeTick] = useState(0);
+
+  let isFallbackBridgeAnchor = false;
+  const rawLiveAnchor: LiveAnchorMode | null = (() => {
     if (suppressPreloadStage) return null;
-    // 吞入拍与消化拍：光学眼始终留在舞台，吞入插话并在核心内做两拍消化反馈，绝不消失或跳切。
-    if ((isIngesting || canStartChoreography) && (choreography || pendingMessage)) {
+    // 吞入拍与消化拍：光学眼始终留在舞台，吞入插话并在核心内做清晰消化反馈，绝不消失或跳切。
+    if (isIngestPhase && (choreography || pendingMessage)) {
       return {
         kind: "activity",
         activity: {
@@ -2489,9 +2547,18 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
           ? t(thought.text)
           : thought.text;
       const titleAttr = extractThoughtHeadline(thought.explanation, { live: true, maxChars: 64 }) || baseLabel;
-      const startedAt = typeof thought.event.at === "number"
-        ? Math.round(thought.event.at * 1000)
-        : runWaitAnchors.current.get(runId!) ?? Date.now();
+      let startedAt = thoughtStartAnchorsRef.current.get(thought.id);
+      if (startedAt === undefined) {
+        startedAt = typeof thought.event.at === "number"
+          ? Math.round(thought.event.at * 1000)
+          : Date.now();
+        thoughtStartAnchorsRef.current.set(thought.id, startedAt);
+        while (thoughtStartAnchorsRef.current.size > 64) {
+          const oldest = thoughtStartAnchorsRef.current.keys().next().value;
+          if (oldest !== undefined) thoughtStartAnchorsRef.current.delete(oldest);
+          else break;
+        }
+      }
       return {
         kind: "thought",
         item: thought,
@@ -2525,6 +2592,11 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
     if (liveCoreActivity) return { kind: "activity", activity: liveCoreActivity };
     // 只要本轮仍在活跃运行且尚未进入最终正式正文/审批/提问，底部 MOSS 锚点永不断档或消失。
     if (isActiveRun && !awaitingApproval && !awaitingQuestion && !hasFormalTailReply) {
+      isFallbackBridgeAnchor = true;
+      const bridgeKey = `${effectiveRunId || ""}:bridge`;
+      if (!bridgeAnchorRef.current || bridgeAnchorRef.current.runKey !== bridgeKey) {
+        bridgeAnchorRef.current = { runKey: bridgeKey, startedAt: Date.now() };
+      }
       return {
         kind: "activity",
         activity: {
@@ -2534,12 +2606,84 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
             : look.think === "hide"
               ? t("正在执行本轮任务…")
               : t("正在衔接下一步操作…"),
-          startedAt: runWaitAnchors.current.get(runId!) ?? Date.now(),
+          startedAt: bridgeAnchorRef.current.startedAt,
         },
       };
     }
     return null;
   })();
+
+  if (!isFallbackBridgeAnchor) {
+    bridgeAnchorRef.current = null;
+  }
+
+  // 对毫秒级瞬态过渡态（衔接下一步 / 步骤已完成 / 正在准备工具）做 480ms 防抖保持，
+  // 彻底消除 1 秒内连闪 4 次文案与退场前 1 帧突然闪成「正在衔接下一步操作…」的问题。
+  const toolPreparePrefix = t("正在准备工具 · {tool}", { tool: "" });
+  const isTransientBridge =
+    !!rawLiveAnchor &&
+    (isFallbackBridgeAnchor ||
+      (rawLiveAnchor.kind === "waiting" && rawLiveAnchor.waiting.phase === "continuing") ||
+      (rawLiveAnchor.kind === "activity" &&
+        (rawLiveAnchor.activity.title === t("正在衔接下一步操作…") ||
+          rawLiveAnchor.activity.title === t("正在准备工具参数…") ||
+          rawLiveAnchor.activity.title.startsWith(toolPreparePrefix))));
+
+  if (rawLiveAnchor && !isTransientBridge) {
+    const frozenActivity =
+      rawLiveAnchor.kind === "thought"
+        ? {
+            eyeMode: "thinking" as const,
+            title: t("正在思考"),
+            ticker:
+              extractThoughtHeadline(rawLiveAnchor.item.explanation, { live: true, maxChars: 72 }) ||
+              rawLiveAnchor.titleAttr ||
+              t("正在整理思路…"),
+            startedAt: rawLiveAnchor.startedAt,
+          }
+        : rawLiveAnchor.kind === "waiting"
+          ? {
+              eyeMode: (rawLiveAnchor.waiting.phase === "stopping" ? "recovery" : "waiting") as SmoothStageExitSnapshot["eyeMode"],
+              title: formatWaitingPrimaryCopy(rawLiveAnchor.waiting, t),
+              ticker: t("正在等待模型返回下一步…"),
+              startedAt: rawLiveAnchor.waiting.startedAt,
+            }
+          : {
+              eyeMode: rawLiveAnchor.activity.eyeMode,
+              title: rawLiveAnchor.activity.title,
+              ticker: rawLiveAnchor.activity.ticker,
+              startedAt: rawLiveAnchor.activity.startedAt,
+            };
+    lastSubstantiveAnchorRef.current = {
+      runId: effectiveRunId || "",
+      frozenActivity,
+      heldAt: Date.now(),
+    };
+  } else if (!rawLiveAnchor && !isActiveRun) {
+    lastSubstantiveAnchorRef.current = null;
+  }
+
+  const heldSubstantive =
+    isTransientBridge &&
+    lastSubstantiveAnchorRef.current &&
+    lastSubstantiveAnchorRef.current.runId === (effectiveRunId || "")
+      ? lastSubstantiveAnchorRef.current
+      : null;
+  const bridgeHoldRemainingMs = heldSubstantive
+    ? Math.max(0, heldSubstantive.heldAt + TRANSIENT_BRIDGE_HOLD_MS - Date.now())
+    : 0;
+  const holdingTransientBridge = bridgeHoldRemainingMs > 0;
+
+  useEffect(() => {
+    if (!holdingTransientBridge) return;
+    const id = window.setTimeout(() => setBridgeTick(n => n + 1), bridgeHoldRemainingMs + 20);
+    return () => window.clearTimeout(id);
+  }, [holdingTransientBridge, bridgeHoldRemainingMs, heldSubstantive?.heldAt]);
+
+  const liveAnchor: LiveAnchorMode | null =
+    holdingTransientBridge && heldSubstantive
+      ? { kind: "activity", activity: heldSubstantive.frozenActivity }
+      : rawLiveAnchor;
 
   const wrapActiveReplyFiles = (content: ReactNode) =>
     conversationId && runId ? (
@@ -2567,16 +2711,95 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
     !foldStageForInterjection &&
     !pendingInterjectsAfterReply &&
     stageGroups.length > 0;
-  const showActiveStage = hasStageTrail || liveAnchor !== null;
+  const isResumedRun = !!mountedRunId.current && effectiveRunId === mountedRunId.current;
+  // 新一轮请求发出时，先等用户气泡完成离地并落地（340ms + 60ms 呼吸），再柔和浮现光学眼，避免气泡还在飞光学眼就抢先出来。
+  const freshTurnSubmittedAt =
+    !minimalMode &&
+    !reducedMotion &&
+    !choreography &&
+    !isPendingInterjection &&
+    !hasStageTrail &&
+    !isResumedRun
+      ? (pendingMessage?.submittedAt ??
+         (recentSubmission.current &&
+          recentSubmission.current.mode !== "interrupt_now" &&
+          recentSubmission.current.mode !== "steer" &&
+          Date.now() - recentSubmission.current.submittedAt < 1200
+           ? recentSubmission.current.submittedAt
+           : undefined))
+      : undefined;
+  const [, setEntranceTick] = useState(0);
+  const stageEntranceRemainingMs =
+    typeof freshTurnSubmittedAt === "number"
+      ? Math.max(0, freshTurnSubmittedAt + STAGE_ENTRANCE_DELAY_MS - Date.now())
+      : 0;
+  const stageEntranceHeld = stageEntranceRemainingMs > 0;
+  useEffect(() => {
+    if (!stageEntranceHeld) return;
+    const id = window.setTimeout(() => setEntranceTick(n => n + 1), stageEntranceRemainingMs + 16);
+    return () => window.clearTimeout(id);
+  }, [stageEntranceHeld, stageEntranceRemainingMs, freshTurnSubmittedAt]);
+
+  const showActiveStage = !stageEntranceHeld && (hasStageTrail || liveAnchor !== null);
   const activeProcessDuration =
     foldStageIntoProcess && runId
       ? formatDurationSeconds(starts.get(runId)?.at, workingEndAt.current.get(runId), t)
       : undefined;
 
   const lastSegmentRun = lastSegment?.groups[0]?.items[0]?.event.run_id;
+  // 光学眼退场衔接门禁：当活体舞台从可见切为退场溶出时，同步暂缓正式正文挂载，
+  // 等光学眼彻底消散（onExitComplete）后再让正文柔和浮现并流式输出，杜绝残影与正文重叠抢戏。
+  const stageLifecycleKey = effectiveRunId || lastSegmentRun || "";
+  const lastShownStageKeyRef = useRef<string>("");
+  const stageExitDoneKeyRef = useRef<string>("");
+  const [, setStageExitEpoch] = useState(0);
+  if (showActiveStage && stageLifecycleKey) {
+    lastShownStageKeyRef.current = stageLifecycleKey;
+    if (stageExitDoneKeyRef.current === stageLifecycleKey) {
+      stageExitDoneKeyRef.current = "";
+    }
+  }
+  const stageHoldingReply =
+    !minimalMode &&
+    !reducedMotion &&
+    !showActiveStage &&
+    !stageEntranceHeld &&
+    !!stageLifecycleKey &&
+    lastShownStageKeyRef.current === stageLifecycleKey &&
+    stageExitDoneKeyRef.current !== stageLifecycleKey;
+  const handleStageExitComplete = useCallback(() => {
+    const key = lastShownStageKeyRef.current;
+    if (!key || stageExitDoneKeyRef.current === key) return;
+    stageExitDoneKeyRef.current = key;
+    setStageExitEpoch(n => n + 1);
+  }, []);
+  useEffect(() => {
+    if (!stageHoldingReply) return;
+    const id = window.setTimeout(handleStageExitComplete, STAGE_EXIT_FALLBACK_MS);
+    return () => window.clearTimeout(id);
+  }, [stageHoldingReply, handleStageExitComplete]);
+
+  // 保留活跃舞台在插话跨轮瞬间最近一次有效 token 计数，避免新轮首次回报前 22px 行高突然塌掉再弹起。
+  const lastLiveUsageRef = useRef<{ convId: string; usage: RunTokenUsage } | null>(null);
+  if (!showActiveStage && !stageHoldingReply) {
+    lastLiveUsageRef.current = null;
+  } else if (lastLiveUsageRef.current && lastLiveUsageRef.current.convId !== (conversationId || "")) {
+    lastLiveUsageRef.current = null;
+  }
+  const currentRunUsage = (effectiveRunId || activeRunId) ? usageByRun.get((effectiveRunId || activeRunId)!) : undefined;
+  if (showActiveStage && currentRunUsage && currentRunUsage.grandTotalTokens > 0) {
+    lastLiveUsageRef.current = { convId: conversationId || "", usage: currentRunUsage };
+  }
+  const displayedLiveUsage =
+    currentRunUsage && currentRunUsage.grandTotalTokens > 0
+      ? currentRunUsage
+      : justInterjected && lastLiveUsageRef.current?.convId === (conversationId || "")
+        ? lastLiveUsageRef.current.usage
+        : undefined;
+
   // 正在运行或刚在本会话落盘的末尾执行段，与 SmoothRunStage 共享固定三段槽位：
-  // 上段「前序步骤与单轮总折叠器」→ 中段「SmoothRunStage（活跃或 620ms 原位呼气收束溶出）」→ 下段「正式总结正文与变更卡」。
-  // 这样正式正文出现或本轮结束时，光学眼就在正文正上方优雅溶出、不会 0ms 卡没，也不会展开 600px 闪动或把正文重播一遍。
+  // 上段「前序步骤与单轮总折叠器」→ 中段「SmoothRunStage（活跃或 880ms 原位呼气收束溶出）」→ 下段「正式总结正文与变更卡」。
+  // 这样正式正文出现或本轮结束时，光学眼就在原地优雅溶出，等退场完全结束后再一并浮现折叠条与正文。
   const tailExecutorSegment =
     !pendingInterjectsAfterReply &&
     lastSegment &&
@@ -2589,14 +2812,12 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
       : undefined;
 
   const rawLeadingSegments = tailExecutorSegment ? segments.slice(0, -1) : segments;
-  // 吞入拍与消化拍期间，即使后端已提前落盘旧轮 end:paused 或新轮 user，也暂由光学眼消化持有，
-  // 等到「排出拍（expelling）」再由光学眼上方一次性平滑吐出「插话前步骤」与用户插话气泡。
+  // 吞入拍与消化拍期间仅暂由光学眼持有刚提交的插话气泡，保留前序「插话前步骤 >」在原位可见，绝不抽空历史造成半屏黑洞。
   const leadingSegments =
     isHoldingInEye && choreography
       ? rawLeadingSegments.filter(seg => {
           const first = seg.groups[0]?.items[0];
           if (!first) return true;
-          if (choreography.preFirstItemId && first.id === choreography.preFirstItemId) return false;
           if (
             !seg.role &&
             first.role === "user" &&
@@ -2717,24 +2938,40 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
 
   const stageExitSnapshot: SmoothStageExitSnapshot | undefined = liveAnchor
     ? liveAnchor.kind === "thought"
-      ? { eyeMode: "thinking", title: liveAnchor.titleAttr || liveAnchor.baseLabel }
+      ? {
+          eyeMode: "thinking",
+          title: t("正在思考"),
+          detail:
+            extractThoughtHeadline(liveAnchor.item.explanation, { live: true, maxChars: 72 }) ||
+            liveAnchor.titleAttr ||
+            t("正在整理思路…"),
+          showDetail: !liveAnchor.open,
+        }
       : liveAnchor.kind === "waiting"
         ? {
             eyeMode: liveAnchor.waiting.phase === "stopping" ? "recovery" : "waiting",
             title: formatWaitingPrimaryCopy(liveAnchor.waiting, t),
+            detail: t("正在等待模型返回下一步…"),
+            showDetail: true,
           }
-        : { eyeMode: liveAnchor.activity.eyeMode, title: liveAnchor.activity.title }
+        : {
+            eyeMode: liveAnchor.activity.eyeMode,
+            title: liveAnchor.activity.title,
+            detail: liveAnchor.activity.ticker || t("正在执行当前步骤并等待返回…"),
+            showDetail: true,
+          }
     : undefined;
 
   const preInterjectionExpelledAt =
     isExpelling && typeof choreography?.expelledAt === "number" ? choreography.expelledAt : undefined;
   const showPreInterjectionRail =
-    !isHoldingInEye &&
+    !isIngestPhase &&
     (pendingInterjectsStage || foldStageForInterjection) &&
     !!tailExecutorSegment &&
     tailHeadRows.length > 0;
   const showPendingAboveStage =
     !isHoldingInEye && hasPendingBubble && (!tailExecutorSegment || pendingInterjectsStage);
+  const holdTailHeadForExit = stageHoldingReply && beforeStageGroups.length === 0;
 
   return <AnswerCitations conversationId={conversationId} accessVersion={scope.error?undefined:scope.data?.revision}>
     <MessageArtifacts conversationId={conversationId} open={onArtifact}><div className="conversation-timeline">
@@ -2757,7 +2994,7 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
         expelAt={isExpelling && choreography?.token === pendingMessage.id ? choreography.expelledAt : undefined}/>}
     <div className="role-rail" data-rail-role="executor" data-live-turn-rail="true"
       data-history-run={activeRunId || lastSegmentRun || undefined}>
-      {!showPreInterjectionRail && !isHoldingInEye && tailExecutorSegment && tailHeadRows.length > 0 && (
+      {!showPreInterjectionRail && !isIngestPhase && !holdTailHeadForExit && tailExecutorSegment && tailHeadRows.length > 0 && (
         <div className="modot-tail-head" data-tail-head="true">
           {wrapActiveReplyFiles(tailHeadRows)}
         </div>
@@ -2771,14 +3008,12 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
         interjectionAck={justInterjected}
         interjectionPhase={choreoPhase}
         freshEnter={
-          !choreography &&
-          !isPendingInterjection &&
-          !hasStageTrail &&
-          !!pendingMessage &&
-          Date.now() - pendingMessage.submittedAt < 360
+          typeof freshTurnSubmittedAt === "number" &&
+          Date.now() - freshTurnSubmittedAt < STAGE_ENTRANCE_DELAY_MS + 680
         }
-        resumedMount={!!mountedRunId.current && effectiveRunId === mountedRunId.current}
+        resumedMount={isResumedRun}
         exitSnapshot={stageExitSnapshot}
+        onExitComplete={handleStageExitComplete}
       >
         {hasStageTrail && (
           <div
@@ -2797,6 +3032,24 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
           />
         )}
       </SmoothRunStage>
+      {showActiveStage && displayedLiveUsage && (
+        <div
+          className="modot-live-usage"
+          data-live-run-tokens={displayedLiveUsage.grandTotalTokens}
+          title={formatRunUsageTooltip(displayedLiveUsage)}
+          aria-live="off"
+        >
+          <span className="modot-live-usage-dot" aria-hidden="true" />
+          <span className="modot-live-usage-value">
+            {formatCompactTokens(displayedLiveUsage.grandTotalTokens)} tokens
+          </span>
+          {displayedLiveUsage.calls > 0 && (
+            <span className="modot-live-usage-calls">
+              · {t("{n} 次调用", { n: displayedLiveUsage.calls })}
+            </span>
+          )}
+        </div>
+      )}
       {isIngesting && choreography && (
         <div className="modot-ingest-portal" aria-hidden="true">
           <div className="modot-ingest-bubble" data-interjection-ingest="true">
@@ -2804,7 +3057,7 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
           </div>
         </div>
       )}
-      {tailExecutorSegment && (tailReplyRows.length > 0 || !!tailImportRecovery || !!(tailDelegated && onSubtask) || !!(tailCrossCards && onOpenConversation)) && (
+      {!stageHoldingReply && tailExecutorSegment && (tailReplyRows.length > 0 || !!tailImportRecovery || !!(tailDelegated && onSubtask) || !!(tailCrossCards && onOpenConversation)) && (
         <div className="modot-tail-reply" data-tail-reply="true">
           {wrapActiveReplyFiles(tailReplyRows)}
           {tailImportRecovery}

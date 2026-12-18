@@ -49,3 +49,145 @@
   flex-wrap: wrap;
   gap: 8px;
 }
+.restored-legacy .composer-approval.composer-approval-schedule {
+  max-height: min(calc(100vh - 236px), 540px);
+  overflow: hidden;
+  padding: 12px 15px;
+}
+.schedule-approval-head {
+  flex: none;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+.schedule-approval-head strong {
+  font-size: var(--text-md);
+  color: var(--fg-default);
+}
+.schedule-approval-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-control);
+  background: var(--bg-surface);
+  color: var(--fg-muted);
+  font-size: var(--text-2xs);
+  font-weight: 500;
+}
+.schedule-approval-badge.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+.schedule-approval-badge.is-danger {
+  background: var(--danger-subtle);
+  border-color: var(--danger-border);
+  color: var(--danger-text);
+}
+.schedule-approval-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  color: var(--fg-default);
+}
+.schedule-approval-sub {
+  flex: none;
+  margin: 4px 0 8px;
+  color: var(--fg-muted);
+  font-size: var(--text-xs);
+  line-height: 1.4;
+}
+.schedule-approval-grid {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow: auto;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 14px;
+  margin: 0 0 9px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+}
+.schedule-approval-item {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.schedule-approval-item.is-full {
+  grid-column: 1 / -1;
+}
+.schedule-approval-item dt {
+  margin: 0;
+  color: var(--fg-muted);
+  font-size: var(--text-2xs);
+  font-weight: 500;
+}
+.schedule-approval-item dd {
+  margin: 0;
+  color: var(--fg-default);
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.schedule-approval-item dd code {
+  color: var(--fg-muted);
+  font-size: var(--text-2xs);
+}
+.schedule-approval-model-select {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  margin-top: 1px;
+  padding: 4px 8px;
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface-raised);
+  color: var(--fg-default);
+  font-size: var(--text-xs);
+  line-height: 1.4;
+}
+.schedule-approval-model-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.schedule-approval-instructions {
+  margin: 2px 0 0;
+  padding: 7px 9px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface-raised);
+  color: var(--fg-default);
+  font-size: var(--text-xs);
+  line-height: 1.48;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 116px;
+  overflow: auto;
+}
+.schedule-approval-footer {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
+.schedule-approval-footer .composer-approval-note {
+  flex: 1 1 200px;
+  margin: 0;
+}
+.schedule-approval-footer .composer-approval-actions {
+  flex: 0 0 auto;
+}
+@media (max-width: 620px) {
+  .schedule-approval-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

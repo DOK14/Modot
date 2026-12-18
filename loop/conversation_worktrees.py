@@ -133,12 +133,14 @@ def idle(thread, sv):
 
 
 def checkout_location(thread, resource):
+    from . import session_folders
     from .managed_checkouts import checkout_root
     binding = thread.get("codeWorktrees", {}).get(resource["id"], {})
     if binding.get("branch"):
         return Path(binding["path"]), binding["branch"]
     key = W.digest((thread["id"] + ":" + resource["id"]).encode())[:24]
-    return checkout_root() / ("chat-" + key), "agent/chat-" + key
+    wdir = session_folders.worktrees_dir(thread["id"], thread.get("projectId"), base=checkout_root())
+    return wdir / ("wt-" + key[:8]), "agent/chat-" + key
 
 
 def _handoff_binding(thread, resource, destination):

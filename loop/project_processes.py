@@ -225,6 +225,8 @@ class Command:
                     awaitResult=self.await_result,
                     note=('宿主将交回原命令结果。可以先做独立工作，无需反复查询。' if self.await_result else
                           '命令由宿主继续运行。可读取日志或按原编号停止。'))
+        if self.resource_id is not None:
+            result['resourceId'] = self.resource_id
         if self.view is not None:
             result['networkAccess'] = 'offline'
         return result
@@ -258,6 +260,8 @@ class Command:
             state = 'timed_out'
         terminal = dict(result, operationId=self.id, processId=self.process_id,
                         execution=dict(state=state, exitCode=result.get('exitCode')))
+        if self.resource_id is not None:
+            terminal.setdefault('resourceId', self.resource_id)
         checkpoint = dict(session=self.session, terminal=terminal)
         try:
             try:
@@ -406,8 +410,9 @@ def query(root, source, args, directory, validate_live):
         raise W.Problem('invalid_arguments', '提供原命令操作标识，选择读取或停止', 400)
     session = source['sessionId']
     op = C.operation(session, operation_id)
-    if op.get('operation') != 'shell' or op['resourceId'] != resource_id:
+    if op.get('operation') != 'shell' or (resource_id is not None and op['resourceId'] != resource_id):
         raise W.Problem('wrong_source', '操作不属于当前会话与资源', 403)
+    resource_id = op['resourceId']
     validate_live()
     if operation == 'stop':
         return stop(session, operation_id)

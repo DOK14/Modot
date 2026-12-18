@@ -32,7 +32,7 @@ def _paths(data, thread):
     storage = Path(workspace.get("path", ""))
     if (workspace.get("kind") != "conversation"
             or storage.parent != home / "conversations"
-            or not re.fullmatch(r"[0-9a-f]{32}", storage.name)
+            or not re.fullmatch(r"(?:scheduled-)?[0-9a-f]{32}", storage.name)
             or any(other["workspaceId"] == thread["workspaceId"]
                    for other in data["threads"].values() if other["id"] != thread["id"])):
         raise W.Problem("invalid_path", "无法确认会话的内部目录，未删除", 409)
@@ -60,7 +60,9 @@ def _mark_deletion(ident):
         if not thread.get("archived"):
             raise W.Problem("archive_required", "请先归档要删除的会话", 409)
         if thread.get("scheduledPlanId"):
-            raise W.Problem("schedule_history_managed", "这条会话是定时计划的运行记录", 409)
+            from . import scheduled_tasks
+            if scheduled_tasks.plan_exists(thread["scheduledPlanId"]):
+                raise W.Problem("schedule_history_managed", "这条会话是定时计划的运行记录，请通过删除定时计划一起移除", 409)
         run, storage, imports = _paths(data, thread)
         has_run = _owned_directory(run)
         _owned_directory(storage)
@@ -106,6 +108,11 @@ def _mark_deletion(ident):
             for rid in data["threads"].get(cid, {}).get("attachments", {}):
                 documents.cancel(cid, rid)
     all_paths = [run, storage, imports]
+    from . import projects, session_folders
+    owned_session = session_folders.owned_session_dir_for_cleanup(thread)
+    if owned_session is not None and not list(projects.checkout_bindings(thread)):
+        _owned_directory(owned_session)
+        all_paths.append(owned_session)
     removed_threads = [ident]
     removed_workspaces = [thread["workspaceId"]]
     for cid, c_ws, _, c_paths in child_records:
@@ -142,6 +149,11 @@ def delete(ident, body):
                 data["workspaces"].pop(wid, None)
 
         W.change_registry(remove)
+        try:
+            from . import session_folders
+            session_folders.refresh_indexes()
+        except Exception:
+            pass
     finally:
         gate.release()
     return 200, {"ok": True, "deleted": ident}

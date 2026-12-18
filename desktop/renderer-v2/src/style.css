@@ -1052,30 +1052,6 @@ h4 {
   }
 }
 
-.artifact-pane {
-  max-height: 36vh;
-  overflow: auto;
-  flex-shrink: 0;
-  border: 1px solid var(--border-control);
-  padding: 12px;
-  border-radius:var(--radius-md);
-  margin: 6px 0;
-}
-.artifact-pane pre {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-.artifact-pane small {
-  overflow-wrap: anywhere;
-}
-.artifact-image-comparison {
-  display: flex;
-  gap: 10px;
-}
-.artifact-image-comparison img {
-  max-width: 48% !important;
-}
-
 .evidence-inspector {
   position: fixed;
   inset: max(34px, env(titlebar-area-height, 34px)) 0 0 auto;

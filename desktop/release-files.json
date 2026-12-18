@@ -288,6 +288,7 @@
     "loop/scheduled_tasks.py",
     "loop/search_sources.py",
     "loop/session.py",
+    "loop/session_folders.py",
     "loop/settings.py",
     "loop/skills.py",
     "loop/snapshot.py",

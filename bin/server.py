@@ -1183,6 +1183,7 @@ def _spawn_conversation(d, args, policy, launch_intent, *, stdin=None):
     CTRL.clear(d)
     grant = agent_gateway.environment(d.name)
     env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    env.pop("HARNESS_MAIN_PROFILE_ID", None)
     env.update(grant)
     env.update(launch_intent or {})
     try:
@@ -1282,7 +1283,10 @@ def _continue(d: Path, text: str, min_reads=None, min_chars=None,
                 policy = workbench.guard_continuation(d, policy or POLICY, sys.modules[__name__])
                 recovered = reconcile_interrupted_writes(d.name, [p for p in targets if locks[p] in held])
                 from loop import projects, permissions
-                original = text if user_input else None
+                original = (
+                    (text if (text and text.strip()) else ("[附件消息]" if (attachment_ids or images) else text))
+                    if user_input else None
+                )
                 display = None
                 if jid:
                     display = delegations.controller_display()
@@ -1307,6 +1311,10 @@ def _continue(d: Path, text: str, min_reads=None, min_chars=None,
                     launch_intent["HARNESS_RELAYED_FROM"] = json.dumps(relayed_from, ensure_ascii=False)
                 if scheduled_start:
                     launch_intent["HARNESS_SCHEDULE_NEW_TASK"] = "1"
+                    sched_thread = workbench.registry()["threads"].get(d.name) or {}
+                    sched_model_pid = (sched_thread.get("scheduledRun") or {}).get("modelProfileId")
+                    if isinstance(sched_model_pid, str) and sched_model_pid.strip():
+                        launch_intent["HARNESS_MAIN_PROFILE_ID"] = sched_model_pid.strip()
                 kind = None
                 if steering and not (fresh_native or changing_purpose):
                     _write_interrupt(d, text, checkpoint.get("run_id"))

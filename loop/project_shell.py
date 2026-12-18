@@ -423,6 +423,8 @@ def _run(root, resource_id, argv, timeout, outside_reason, *, background=None, c
         result = dict(ok=row["state"] == "completed" and row.get("exitCode") == 0,
                       exitCode=row.get("exitCode"), processId=ident, sandboxMode=mode,
                       isolation=row.get("isolation"), output=page["text"], hasMore=page["hasMore"])
+        if resource is not None:
+            result["resourceId"] = resource["id"]
         # 宿主权限监视器可能在下一次 live() 前先停掉进程，此时也要区分降权和用户停止。
         if background and interruption is None and row["state"] == "interrupted":
             interruption = background.stop_reason()

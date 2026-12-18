@@ -72,7 +72,6 @@ import { ProjectWork } from "./ProjectWork";
 import { attachmentNeedsReselection, LocalFileChips, MessageAttachments } from "./ComposerInputs";
 import {ComposerAddMenu} from "./ComposerAddMenu";
 import ImageArtifactTab from "./ImageArtifactTab";
-import { ArtifactPane } from "./ArtifactPane";
 import { PanelVisible } from "./PanelVisibility";
 import { StageProgress } from "./StageProgress";
 import { RoleHeartbeat } from "./RoleHeartbeat";
@@ -85,7 +84,8 @@ const base = "/api/v2/conversations";
 
 // 草稿、待确认操作和侧栏按所有者保存，异步回执归属于发起时的会话。
 const LinkedFileReview=lazy(()=>import("./LinkedFileReview"));
-export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffHandled, selected, onSelection: select, onConversationDeleted, onDraftTarget, draftWriter, onNewChatBlockedReason, sidebarOpen, onHideSidebar, chromeCommand, chatActive, schedulesActive, onOpenSchedules, onOpenChat, linkPages, onCloseLinkPage, onOpenWeb, onOpenImageArtifact, atlasWatchOwner, onAtlasActivity }: {
+const ArtifactPreviewTab=lazy(()=>import("./ArtifactPreviewTab"));
+export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffHandled, selected, onSelection: select, onConversationDeleted, onDraftTarget, draftWriter, onNewChatBlockedReason, sidebarOpen, onHideSidebar, chromeCommand, chatActive, schedulesActive, onOpenSchedules, onOpenChat, linkPages, onCloseLinkPage, onOpenWeb, onOpenImageArtifact, onOpenArtifact, atlasWatchOwner, onAtlasActivity }: {
   onWorkbench: () => void; onOpenWorkroomFile: (file: WorkroomFileTarget) => void;
   handoff?: PendingHandoff; onHandoffHandled: () => void; selected: string; onSelection: (id: string) => void;
   onConversationDeleted?: (id: string) => void;
@@ -96,6 +96,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   onOpenSchedules:()=>void; onOpenChat:()=>void;
   linkPages: readonly ResourceSidePage[]; onCloseLinkPage: (id:string) => void;
   onOpenImageArtifact: (owner:string, artifactId:string, versionId:string, label:string) => string | undefined;
+  onOpenArtifact: (owner:string, artifactId:string, versionId:string, label:string) => string | undefined;
   onOpenWeb:(owner:string,url:URL)=>void;
   atlasWatchOwner?: string;
   onAtlasActivity?: (activity: AtlasActivity) => void;
@@ -150,8 +151,6 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     loadJSON("conversation-seen-seq", {}),
   );
   const [workflowPane, setWorkflowPane] = useState<ConversationWorkflowPane>("records");
-  const [artifactFocus, setArtifactFocus] = useState<{owner: string; id: string; version: string}>();
-  const [artifactModal, setArtifactModal] = useState<{owner: string; id: string; version: string; label: string}>();
   const [sourceFocus, setSourceFocus] = useState<{owner: string; run: string}>();
   const [agentFocus,setAgentFocus]=useState<{owner:string;id?:string;run?:string;serial:number}>();
   const { sideStates, side, visibleTab, updateSide, showTab, showTabFor, closeSideTab, toggleCollapsed } =
@@ -982,11 +981,18 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       open={dockedProjectPanel==="activity"}
       onOpenChange={next=>setDockedProjectPanel(next?"activity":"")}
       onSelect={(owner,id)=>{showConversation(owner);historyNavigation.jumpToRound(owner,id);}}/>}
-    {thread&&!thread.readonlyEvidence&&(thread.projectId||currentScope.data?.resources.some(resource=>resource.kind==="code"))&&
+    {thread&&!thread.readonlyEvidence&&
       <ProjectWork key={selected} conversationId={selected}
+        hasProject={Boolean(thread.projectId || currentScope.data?.resources.some(resource=>resource.kind==="code"))}
         scopeRevision={availableScope?.revision} runId={runIdForOverview} active={!!thread.runtime?.active}
         open={dockedProjectPanel==="work"}
-        onOpenChange={next=>setDockedProjectPanel(next?"work":"")}/>}
+        onOpenChange={next=>setDockedProjectPanel(next?"work":"")}
+        onOpenArtifact={(id, version, label, isImage) => {
+          const pageId = isImage
+            ? onOpenImageArtifact(selected, id, version, label)
+            : onOpenArtifact(selected, id, version, label);
+          if (pageId) openSideTab(`link:${pageId}`);
+        }}/>}
   </> : null;
   // 进度入口可定位时间线和工具原动作。
   const progress=(close:()=>void)=>{
@@ -1189,6 +1195,22 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         document.getElementById("agent-composer")?.focus();
       }}/>};
   const sendFeedback = sendReason(draft);
+  // 底部提示只展示真正需要用户关注的持久阻塞/异常；发送中、同步状态、切换设置等瞬态微状态留在按钮 title，避免任何闪烁或顶动布局。
+  const persistentSendFeedback = thread?.archived
+    ? t("此对话已归档，草稿保留。")
+    : thread?.subtaskOf
+      ? t("请返回主会话继续输入。")
+      : attachmentBusy
+        ? t("正在上传附件，请稍候。")
+        : modelUnavailable
+          ? modelUnavailable
+          : selected && currentScope.error
+            ? t("会话状态读取失败，请稍后重试。")
+            : worktreePending
+              ? t("所选工作树待确认，首条消息保存在草稿。")
+              : selected && execution.error
+                ? t("运行设置读取失败，请打开高级运行设置核对。")
+                : "";
   const [resumingRun, setResumingRun] = useState(false);
   const resumableRun = Boolean(
     selected &&
@@ -1251,7 +1273,25 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     {recoveredDrafts.map(([key,text])=><div key={key}><pre>{text}</pre><button type="button" disabled={!!thread?.archived||!!thread?.subtaskOf}
       onClick={()=>setDrafts(old=>{const next={...old,[inputOwner]:[old[inputOwner],old[key]].filter(Boolean).join("\n\n")};delete next[key];return next;})}>加入当前草稿</button></div>)}
   </details>;
+  const scrollToLatest = historyBefore
+    ? () => historyNavigation.toLatest()
+    : scroll.awayFromBottom || scroll.hasNew
+      ? () => scroll.toLatest(true)
+      : undefined;
+  const showScrollBottom = Boolean(scrollToLatest && !pendingApproval && !(!pendingApproval && question && !busy));
   const composer=<>
+    {showScrollBottom && (
+      <button
+        type="button"
+        className="composer-scroll-bottom"
+        data-has-new={scroll.hasNew || undefined}
+        onClick={scrollToLatest}
+        aria-label={t(scroll.hasNew ? "有新内容，返回底部" : "返回底部")}
+        title={t(scroll.hasNew ? "有新内容，返回底部" : "返回底部")}
+      >
+        <UiIcon name="arrow-down" />
+      </button>
+    )}
     {thread?.runtime?.active&&thread.runtime.run_id&&<RunningChanges key={selected+":"+thread.runtime.run_id}
       conversationId={selected} runId={thread.runtime.run_id} accessVersion={currentScope.error?undefined:currentScope.data?.revision} onReview={openCodeReview}/>}
     {selected&&!thread?.subtaskOf&&!thread?.readonlyEvidence&&<BackgroundTasksDock
@@ -1409,13 +1449,18 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       <ComposerFeedback runtime={runtime} end={nativeEnd} events={history.error && !nativeEnd && runtime?.active ? undefined : history.data?.events}
         runtimeReadFailed={!!conversations.error} awaitingApproval={!!pendingApproval}
         interjectionHandoff={interjectionHandoff}
-        sendFeedback={sendFeedback} idleHint={sendFeedback === emptyDraftFeedback}
+        sendFeedback={persistentSendFeedback} idleHint={!persistentSendFeedback}
         error={error || history.error?.message}
         onDismissError={error ? () => { setError("", inputOwner); setGlobalError(""); } : undefined}
         canResumeRun={resumableRun}
         resumingRun={resumingRun}
-        notice={history.data?.historyNotice || (thread?.archived ? t("此对话已归档，历史与草稿保留。") : undefined)}
-        onLatest={historyBefore ? () => historyNavigation.toLatest() : scroll.hasNew ? () => scroll.toLatest(true) : undefined}
+        notice={
+          (history.data?.historyNotice &&
+          !(runtime?.active && history.data.catchingUp && !history.data.gap)
+            ? history.data.historyNotice
+            : undefined) ||
+          (thread?.archived ? t("此对话已归档，历史与草稿保留。") : undefined)
+        }
       />
       {chosenWorktree && worktreePending && <div className="conversation-worktree-choice">
         {chosenWorktree.reason && <span role="status">{chosenWorktree.reason}</span>}
@@ -1513,7 +1558,8 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
                   if (pageId) openSideTab(`link:${pageId}`);
                   return;
                 }
-                setArtifactModal({owner:selected, id, version, label:artifactLabel || t("成果")});
+                const pageId = onOpenArtifact(selected,id,version,artifactLabel || t("成果"));
+                if (pageId) openSideTab(`link:${pageId}`);
               }}
               onDiscuss={openDiscussion}
               onSendReply={text => {
@@ -1537,6 +1583,8 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         const shown=page.owner===selected&&visibleTab===tab;
         return <div key={page.id} className="side-tab-body" hidden={!shown}>
           {page.kind==="artifact-image" ? visible && shown && <ImageArtifactTab page={page}/> :
+            page.kind==="artifact" ? <Suspense fallback={<p role="status">{t("正在读取…")}</p>}><ArtifactPreviewTab page={page} visible={visible&&shown}
+              onAsk={text => appendComposerDraft(page.owner, text)}/></Suspense> :
             page.kind==="web"?<BrowserPane conversationId={page.owner} initialUrl={page.url} visible={visible&&shown}
               onManualPage={(view, retain) => registerManualPage(page.owner, tab, view, retain)}
             onClose={()=>closeSideTab(tab)} onQuote={(text, source)=>quoteWeb(page.owner,text,source)}/>:
@@ -1663,7 +1711,6 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       scope={currentScope.data}
       pane={workflowPane}
       settingsVisible={workflowVisible}
-      artifactFocus={artifactFocus?.owner === selected ? artifactFocus : undefined}
       modelsUnavailable={!models.isPending && (!models.data?.effective?.main?.model || !!models.error)}
       executionError={execution.error}
       onPane={setWorkflowPane}
@@ -1681,32 +1728,19 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         await conversations.refetch();
       }}
       onDelegateRestoration={delegateRestoration}
+      onOpenArtifact={(id, version, label, isImage) => {
+        closeSettings();
+        const pageId = isImage
+          ? onOpenImageArtifact(selected, id, version, label)
+          : onOpenArtifact(selected, id, version, label);
+        if (pageId) openSideTab(`link:${pageId}`);
+      }}
       onOpenAgents={() => openSideTab("agents")}
       onOpenSettings={() => openSettings()}
       onWorkbench={onWorkbench}
     />,workflowSettings)}
     <RetainedDialog open={contextOpen} label="上下文详细记录" onClose={()=>setContextOpen(false)}>
       {selected&&<ContextInspection key={selected} conversationId={selected} forceOpen={contextOpen}/>}
-    </RetainedDialog>
-    <RetainedDialog
-      open={Boolean(artifactModal && artifactModal.owner === selected)}
-      label={artifactModal?.label || t("成果")}
-      onClose={() => setArtifactModal(undefined)}
-    >
-      {artifactModal && artifactModal.owner === selected && (
-        <div className="side-artifact-pane">
-          <ArtifactPane
-            key={`${artifactModal.owner}:${artifactModal.id}:${artifactModal.version}`}
-            conversationId={artifactModal.owner}
-            focus={{ id: artifactModal.id, version: artifactModal.version }}
-            onError={e => fail(e, artifactModal.owner)}
-            onAsk={text => {
-              appendComposerDraft(artifactModal.owner, text);
-              setArtifactModal(undefined);
-            }}
-          />
-        </div>
-      )}
     </RetainedDialog>
     {discussion&&<RetainedDialog open={true} compact label={t("用这段回复开新会话")} onClose={closeDiscussion}>
       <DiscussionDraftDialog {...discussion}/>

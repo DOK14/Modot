@@ -95,6 +95,11 @@ def validate_call(ident, body, receipt_id=None):
         "subtask-create": "create_subtask",
         "conversation-fork": "fork_conversation",
         "conversation-relay": "send_to_conversation",
+        "schedule-list": "list_scheduled_tasks",
+        "schedule-create": "create_scheduled_task",
+        "schedule-run-now": "run_scheduled_task_now",
+        "schedule-toggle": "toggle_scheduled_task",
+        "schedule-delete": "delete_scheduled_task",
         "subtask-status": "inspect_subtasks",
         "subtask-cancel": "cancel_subtask",
         "worker-discover": "inspect_worker_plugins",
@@ -239,6 +244,12 @@ def dispatch(ident, body, validate_live=lambda: None, server=None):
             if server is None:
                 raise W.Problem("host_required", "跨会话发送消息需要运行中的宿主", 503)
             return shared_conversations.relay(ident, body["args"], server, validate_live)
+        if operation.startswith("schedule-"):
+            from . import scheduled_tasks
+
+            if server is None and operation == "schedule-create":
+                raise W.Problem("host_required", "创建定时任务需要运行中的宿主", 503)
+            return scheduled_tasks.agent_invoke(ident, operation, body["args"], server, validate_live)
         if operation.startswith("subtask-"):
             from . import subtasks
 

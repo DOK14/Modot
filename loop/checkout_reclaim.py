@@ -95,11 +95,15 @@ def _forget(data, owner, origin, binding, parked):
 
 
 def _retire(sv, owner, origin, binding, parked):
+    from . import session_folders
     from .managed_checkouts import checkout_root, source_lock
 
     path = Path(binding["path"])
     directory = sv._resolve_sid(owner)
-    if (not directory or path.parent != checkout_root() or not re.fullmatch("chat-[a-f0-9]{24}", path.name)
+    root_base = checkout_root()
+    owner_thread = W.registry().get("threads", {}).get(owner)
+    if (not directory
+            or not session_folders.is_managed_worktree_path(path, checkout_base=root_base, thread=owner_thread)
             or path.resolve() != path or not (path / ".git").is_file()):
         return False
     workspace = W.workspace(binding["workspaceId"])
@@ -124,7 +128,9 @@ def _retire(sv, owner, origin, binding, parked):
                 or not _delivered(workspace, binding) or not _clean(workspace)):
             return False
         W.safe_git(source, ["worktree", "remove", "--", str(path)])
+        session_folders.prune_empty_worktree_ancestors(path, stop_at=root_base)
         W.change_registry(lambda latest: _forget(latest, owner, origin, binding, parked))
+        session_folders.refresh_indexes(base=root_base, project_id=binding.get("projectId"))
         return True
 
 

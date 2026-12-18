@@ -5,7 +5,8 @@ import { useUiLanguage } from "./UiLanguage";
 import {useState} from 'react';
 import {createPortal} from 'react-dom';
 import {useConversationDock} from './ConversationDock';
-import {useQuery} from '@tanstack/react-query';
+import {permissionOptions} from './ComposerPermissions';
+import {useQuery, useQueryClient} from '@tanstack/react-query';
 import {api, APIError} from './client';
 import './repository-import.css';
 import './desktop-activity.css';
@@ -64,13 +65,19 @@ export function usePermissionRequests(watch=true, owner=""){
 }
 function usePermissionDecision(refetch:()=>Promise<unknown>){
  const { t } = useUiLanguage();
+ const queryClient = useQueryClient();
  const [busy,setBusy]=useState(''),[error,setError]=useState('');
- async function decide(row:Request,decision:string,note?:string){
+ async function decide(row:Request,decision:string,note?:string,extra?:Record<string,unknown>){
   setBusy(row.id);setError('');
   try{
-    const payload: Record<string, unknown> = { decision, fingerprint: row.fingerprint };
+    const payload: Record<string, unknown> = { decision, fingerprint: row.fingerprint, ...(extra ?? {}) };
     if (decision === 'deny' && note?.trim()) payload.note = note.trim();
     await api(`/api/v2/permissions/${row.id}`, payload);
+    const kind = row.action && typeof row.action === 'object' ? (row.action as {kind?: unknown}).kind : undefined;
+    if (decision === 'allow' && typeof kind === 'string' && kind.startsWith('scheduled-task-')) {
+      void queryClient.invalidateQueries({ queryKey: ['scheduled-tasks'] });
+      void queryClient.invalidateQueries({ queryKey: ['conversations'] });
+    }
   }
   catch(e){
     setError(repositoryAction(row.action) && e instanceof APIError && e.status === 409
@@ -80,9 +87,11 @@ function usePermissionDecision(refetch:()=>Promise<unknown>){
  }
  return {busy,error,decide};
 }
-function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;enabled:boolean;busy:boolean;onDecide:(row:Request,decision:string,note?:string)=>void;composer?:boolean}){
+function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;enabled:boolean;busy:boolean;onDecide:(row:Request,decision:string,note?:string,extra?:Record<string,unknown>)=>void;composer?:boolean}){
   const { t } = useUiLanguage();
  const [denyNote, setDenyNote] = useState("");
+ const [chosenModelId, setChosenModelId] = useState<string | undefined>(undefined);
+ const [chosenDeleteConv, setChosenDeleteConv] = useState<boolean | undefined>(undefined);
  const detail=useQuery<Request>({queryKey:['permission-request',row.id],queryFn:()=>api(`/api/v2/permissions/${row.id}`),enabled});
  // 详情查询独立于列表轮询，三项身份都匹配后才开放批准，以免列表已经更新而用户确认了旧动作。
  const checked=detail.data?.fingerprint===row.fingerprint && detail.data?.sessionId===row.sessionId && detail.data?.runId===row.runId;
@@ -132,6 +141,42 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
        messagePreview?: string;
      }
    : undefined;
+ const scheduledAction = (
+   kind === "scheduled-task-create" ||
+   kind === "scheduled-task-run" ||
+   kind === "scheduled-task-toggle" ||
+   kind === "scheduled-task-delete"
+ )
+   ? detail.data?.action as {
+       kind: string;
+       title?: string;
+       enabled?: boolean;
+       deleteConversation?: boolean;
+       conversationId?: string | null;
+       timingSummary?: string;
+       targetLabel?: string;
+       targetPath?: string | null;
+       modelProfileId?: string | null;
+       modelLabel?: string;
+       authority?: { mode?: string; write?: boolean; execute?: boolean };
+       instructionsPreview?: string;
+     }
+   : undefined;
+ const canPickScheduleModel = kind === "scheduled-task-create" && row.state === "pending";
+ const canToggleDeleteConv = kind === "scheduled-task-delete" && row.state === "pending" && !!scheduledAction?.conversationId;
+ const effectiveDeleteConv = chosenDeleteConv !== undefined ? chosenDeleteConv : (scheduledAction?.deleteConversation ?? true);
+ const modelsQuery = useQuery<{
+   profiles?: { id: string; name: string; model: string; has_key?: boolean }[];
+   effective?: { main?: { model?: string } };
+ }>({
+   queryKey: ["models"],
+   queryFn: () => api("/api/models"),
+   enabled: enabled && canPickScheduleModel,
+   retry: false,
+ });
+ const readyScheduleModels = (modelsQuery.data?.profiles ?? []).filter(p => p.id && p.model && p.has_key);
+ const effectiveMainModel = modelsQuery.data?.effective?.main?.model || "";
+ const selectedScheduleModelId = chosenModelId !== undefined ? chosenModelId : (scheduledAction?.modelProfileId ?? "");
  const sessionScope = checked ? detail.data?.sessionScope : undefined;
  const heading: UiMessage = media
    ? (media.kind === 'generate-image' ? "批准这次 Grok 图片生成" : "批准这次 Grok 视频生成")
@@ -145,6 +190,15 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
    : kind === 'desktop-elevated-uac' ? "批准通过 Windows UAC 临时提权"
    : kind === 'desktop-act' ? "批准操作桌面窗口或内置浏览器"
    : kind === 'desktop-read' ? "批准读取桌面窗口与控件信息"
+   : scheduledAction ? (
+       kind === 'scheduled-task-create'
+         ? "批准创建定时任务"
+         : kind === 'scheduled-task-run'
+           ? "批准立即运行定时任务"
+           : kind === 'scheduled-task-delete'
+             ? "批准删除定时任务"
+             : (scheduledAction.enabled ? "批准启用定时任务" : "批准暂停定时任务")
+     )
    : conversationAction ? (
        kind === 'conversation-create'
          ? (conversationAction.crossProject ? "批准跨项目新建协同会话" : "批准新建协同会话")
@@ -155,13 +209,32 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
    : "等待你的安全批准";
  const canApprove = !busy && checked && !detail.error && detail.data?.state === 'pending';
  return <>
-  {composer && <>
+  {composer && scheduledAction ? <>
+    <div className="schedule-approval-head">
+      <strong>{t(heading)}</strong>
+      {kind === "scheduled-task-create" && typeof scheduledAction.enabled === "boolean" && (
+        <span className={"schedule-approval-badge" + (scheduledAction.enabled ? " is-active" : "")}>
+          {t(scheduledAction.enabled ? "立即启用" : "暂不启用")}
+        </span>
+      )}
+      {kind === "scheduled-task-delete" && (
+        <span className="schedule-approval-badge is-danger">{t("永久删除")}</span>
+      )}
+    </div>
+    <p className="schedule-approval-sub">
+      {t(
+        kind === "scheduled-task-delete"
+          ? "请核对要永久删除的定时计划与关联会话处理方式；即使完全访问权限也须由你亲自确认。"
+          : "请核对计划时间、任务模型、目录与权限上限；即使完全访问权限也须由你亲自确认。",
+      )}
+    </p>
+  </> : composer && <>
     <strong>{t(heading)}</strong>
     <small>{t(scope?.ssh ? "本机 SSH 身份会读取此仓库。批准仅用于这次导入和下方目标文件夹。"
       : sessionScope ? "当前动作已等待你的决定。可仅批准这一次，或允许本会话同类操作。"
       : "当前动作已等待你的决定。批准只对这一次操作有效。")}</small>
   </>}
-  {!(composer && ((scope?.ssh && row.reason === "等待批准") || desktopAction)) &&
+  {!(composer && ((scope?.ssh && row.reason === "等待批准") || desktopAction || scheduledAction)) &&
     <p>{row.reviewer === "human" && (row.reason === "等待批准" || row.reason === "用户批准一次" || row.reason === "用户拒绝") ? t(row.reason) : row.reason}</p>}
   {detail.error&&<p role="alert">{t("具体动作暂不可读取，不能批准")}</p>}
   {hostShell && <p>{t("这条命令将以当前 Windows 用户身份运行，可访问项目外文件和网络。")}</p>}
@@ -169,6 +242,7 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
   {kind === "desktop-inplace-save" && <p>{t("外部应用直写将绕过沙箱草稿，无法由 Modot 回滚。如只需测试，可点拒绝并让它另存到测试目录。")}</p>}
   {kind === "desktop-elevated-uac" && <p>{t("将通过 Windows 原生 UAC 临时拉起高权限操作助手，仅作用于本轮任务，结束后自动退出。")}</p>}
   {conversationAction?.crossProject && <p>{t("此操作将跨项目创建或驱动另一个项目的会话。即使当前处于完全访问权限，跨项目协同仍需你亲自确认。")}</p>}
+  {!composer && scheduledAction && <p>{t("即使当前处于完全访问权限，由模型发起的定时任务创建、立即运行、启停或删除仍须你亲自核对并批准。")}</p>}
   {media ? <dl className="repository-approval-scope">
     <dt>{t("发送给 Grok 的提示词")}</dt><dd style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',maxHeight:220,overflow:'auto'}}>{media.prompt}</dd>
     <dd>{[media.model, media.resolution, media.duration && t("{count} 秒", {count:media.duration})].filter(Boolean).join(" · ")}</dd>
@@ -233,37 +307,164 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
         {conversationAction.taskPreview || conversationAction.messagePreview}
       </dd>
     </>}
+  </dl> : scheduledAction ? <dl className="schedule-approval-grid">
+    {scheduledAction.title && (
+      <div className="schedule-approval-item">
+        <dt>{t("计划标题")}</dt>
+        <dd><strong>{scheduledAction.title}</strong></dd>
+      </div>
+    )}
+    {scheduledAction.timingSummary && (
+      <div className="schedule-approval-item">
+        <dt>{t("触发时间")}</dt>
+        <dd>{scheduledAction.timingSummary}</dd>
+      </div>
+    )}
+    <div className="schedule-approval-item">
+      <dt>{t("任务模型")}</dt>
+      <dd>
+        {canPickScheduleModel ? (
+          <select
+            className="schedule-approval-model-select"
+            aria-label={t("任务模型")}
+            disabled={busy}
+            value={selectedScheduleModelId}
+            onChange={e => setChosenModelId(e.target.value)}
+          >
+            <option value="">
+              {effectiveMainModel
+                ? t("跟随当前主模型（{model}）", { model: effectiveMainModel })
+                : t("跟随当前主模型（默认）")}
+            </option>
+            {selectedScheduleModelId && !readyScheduleModels.some(p => p.id === selectedScheduleModelId) && (
+              <option value={selectedScheduleModelId}>{scheduledAction.modelLabel || selectedScheduleModelId}</option>
+            )}
+            {readyScheduleModels.map(p => {
+              const nm = (p.name || "").trim();
+              const md = (p.model || "").trim();
+              const text = nm && md && nm.toLowerCase() !== md.toLowerCase() ? `${nm} · ${md}` : (md || nm || p.id);
+              return <option key={p.id} value={p.id}>{text}</option>;
+            })}
+          </select>
+        ) : (
+          scheduledAction.modelLabel || t("跟随当前主模型")
+        )}
+      </dd>
+    </div>
+    {scheduledAction.authority && (
+      <div className="schedule-approval-item">
+        <dt>{t("权限上限")}</dt>
+        <dd>
+          {(() => {
+            const modeEntry = permissionOptions.find(([id]) => id === scheduledAction.authority?.mode);
+            const modeText = modeEntry ? t(modeEntry[1]) : (scheduledAction.authority?.mode || "");
+            return [
+              modeText,
+              t(scheduledAction.authority?.write ? "允许写入" : "只读"),
+              t(scheduledAction.authority?.execute ? "允许命令" : "禁止命令"),
+            ].filter(Boolean).join(" · ");
+          })()}
+        </dd>
+      </div>
+    )}
+    {scheduledAction.targetLabel && (
+      <div className="schedule-approval-item is-full">
+        <dt>{t("执行目录")}</dt>
+        <dd>
+          {scheduledAction.targetLabel}
+          {scheduledAction.targetPath && <> · <code>{scheduledAction.targetPath}</code></>}
+        </dd>
+      </div>
+    )}
+    {kind === "scheduled-task-delete" && scheduledAction.conversationId && (
+      <div className="schedule-approval-item is-full">
+        <dt>{t("关联会话")}</dt>
+        <dd>
+          {canToggleDeleteConv ? (
+            <label className="schedule-approval-checkbox">
+              <input
+                type="checkbox"
+                checked={effectiveDeleteConv}
+                disabled={busy}
+                onChange={e => setChosenDeleteConv(e.target.checked)}
+              />
+              <span>{t("同时永久删除关联的定时会话与聊天记录")}</span>
+            </label>
+          ) : (
+            t(effectiveDeleteConv ? "同时永久删除关联的定时会话与聊天记录" : "保留关联定时会话为普通历史会话")
+          )}
+        </dd>
+      </div>
+    )}
+    {scheduledAction.instructionsPreview && (
+      <div className="schedule-approval-item is-full">
+        <dt>{t("任务说明")}</dt>
+        <dd className="schedule-approval-instructions">{scheduledAction.instructionsPreview}</dd>
+      </div>
+    )}
   </dl> : detail.data && <pre style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',maxHeight:220,overflow:'auto'}}>{JSON.stringify(detail.data.action,null,2)}</pre>}
-  {row.state==='pending' && <>
-    <input
-      type="text"
-      className="composer-approval-note"
-      value={denyNote}
-      maxLength={400}
-      disabled={busy}
-      placeholder={t("拒绝原因（可选，模型将据此调整方案）")}
-      aria-label={t("拒绝原因（可选，模型将据此调整方案）")}
-      onChange={e => setDenyNote(e.target.value)}
-    />
-    <div className="composer-approval-actions">
-      <button type="button" disabled={!canApprove} onClick={()=>onDecide(row,'allow')}>{t("批准这一次")}</button>
-      {sessionScope && (
+  {row.state==='pending' && (
+    scheduledAction ? <div className="schedule-approval-footer">
+      <input
+        type="text"
+        className="composer-approval-note"
+        value={denyNote}
+        maxLength={400}
+        disabled={busy}
+        placeholder={t("拒绝原因（可选，模型将据此调整方案）")}
+        aria-label={t("拒绝原因（可选，模型将据此调整方案）")}
+        onChange={e => setDenyNote(e.target.value)}
+      />
+      <div className="composer-approval-actions">
         <button
           type="button"
-          className="approval-allow-session"
           disabled={!canApprove}
-          title={sessionScope.label || sessionScope.target}
-          onClick={()=>onDecide(row,'allow_session')}
+          onClick={() => onDecide(
+            row,
+            'allow',
+            undefined,
+            canPickScheduleModel
+              ? { modelProfileId: selectedScheduleModelId || null }
+              : canToggleDeleteConv
+                ? { deleteConversation: effectiveDeleteConv }
+                : undefined,
+          )}
         >
-          {t("本会话允许")}
+          {t("批准这一次")}
         </button>
-      )}
-      <button type="button" disabled={busy} onClick={()=>onDecide(row,'deny',denyNote)}>{t("拒绝")}</button>
-    </div>
-  </>}
+        <button type="button" disabled={busy} onClick={()=>onDecide(row,'deny',denyNote)}>{t("拒绝")}</button>
+      </div>
+    </div> : <>
+      <input
+        type="text"
+        className="composer-approval-note"
+        value={denyNote}
+        maxLength={400}
+        disabled={busy}
+        placeholder={t("拒绝原因（可选，模型将据此调整方案）")}
+        aria-label={t("拒绝原因（可选，模型将据此调整方案）")}
+        onChange={e => setDenyNote(e.target.value)}
+      />
+      <div className="composer-approval-actions">
+        <button type="button" disabled={!canApprove} onClick={()=>onDecide(row,'allow')}>{t("批准这一次")}</button>
+        {sessionScope && (
+          <button
+            type="button"
+            className="approval-allow-session"
+            disabled={!canApprove}
+            title={sessionScope.label || sessionScope.target}
+            onClick={()=>onDecide(row,'allow_session')}
+          >
+            {t("本会话允许")}
+          </button>
+        )}
+        <button type="button" disabled={busy} onClick={()=>onDecide(row,'deny',denyNote)}>{t("拒绝")}</button>
+      </div>
+    </>
+  )}
  </>;
 }
-function RequestDetails({row,busy,onDecide}:{row:Request;busy:boolean;onDecide:(row:Request,decision:string,note?:string)=>void}){
+function RequestDetails({row,busy,onDecide}:{row:Request;busy:boolean;onDecide:(row:Request,decision:string,note?:string,extra?:Record<string,unknown>)=>void}){
   const { t } = useUiLanguage();
  const [open,setOpen]=useState(row.state==='pending'||row.state==='reviewing');
  if(row.state==="unavailable")return <p role="status">{t("此会话权限暂不可读取")} · {row.sessionId}</p>;
@@ -276,7 +477,9 @@ export function ComposerApproval({row,refetch}:{row:Request;refetch:()=>Promise<
   const { t } = useUiLanguage();
  const {busy,error,decide}=usePermissionDecision(refetch);
  const dock=useConversationDock();
- const content=<section className="composer-question composer-approval" role="group" aria-label={t("安全批准请求")} aria-live="polite">
+ const actionKind = row.action && typeof row.action === "object" ? (row.action as { kind?: unknown }).kind : undefined;
+ const isScheduled = typeof actionKind === "string" && actionKind.startsWith("scheduled-task-");
+ const content=<section className={"composer-question composer-approval" + (isScheduled ? " composer-approval-schedule" : "")} role="group" aria-label={t("安全批准请求")} aria-live="polite">
   <RequestAction row={row} enabled busy={!!busy} onDecide={decide} composer/>
   {error&&<p role="alert">{error}</p>}
  </section>;
@@ -289,6 +492,6 @@ export function PermissionReview({visible}:{visible:boolean}){
  return <div className="permission-review">
   {data.error&&<p role="alert">{t("批准记录暂不可读取")}</p>}{error&&<p role="alert">{error}</p>}
   {!data.isPending&&data.data?.requests?.length===0&&<p>{t("暂无批准请求")}</p>}
-  {data.data?.requests?.map((row:Request)=><RequestDetails key={row.id} row={row} busy={!!busy} onDecide={(r,d,n)=>void decide(r,d,n)}/>)}
+  {data.data?.requests?.map((row:Request)=><RequestDetails key={row.id} row={row} busy={!!busy} onDecide={(r,d,n,x)=>void decide(r,d,n,x)}/>)}
  </div>;
 }

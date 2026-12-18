@@ -1,4 +1,17 @@
-.restored-legacy .composer-feedback{box-sizing:border-box;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 16px 8px;font-size:var(--text-2xs);line-height:16px;color:var(--dim);min-width:0;min-height:28px}
+.restored-legacy .legacy-composer .composer-feedback{
+  position:absolute;bottom:calc(100% + 8px);left:0;z-index:var(--z-sticky);
+  box-sizing:border-box;display:inline-flex;align-items:center;justify-content:space-between;gap:8px;
+  max-width:100%;min-width:0;min-height:26px;padding:4px 10px;
+  border:1px solid var(--border-control);border-radius:var(--radius-lg);
+  background:var(--bg-surface-raised);box-shadow:var(--shadow-md);
+  font-size:var(--text-2xs);line-height:16px;color:var(--fg-muted);
+}
+.restored-legacy .legacy-composer .composer-feedback:has(.composer-send-feedback[role=alert]){
+  border-color:var(--danger-border);
+}
+.restored-legacy .legacy-composer:has(.composer-feedback) > .composer-scroll-bottom{
+  top:-54px;
+}
 .restored-legacy .composer-feedback-main{display:flex;align-items:center;flex:1 1 auto;gap:8px;min-width:0;flex-wrap:nowrap}
 .restored-legacy .composer-feedback-main:has(.composer-send-feedback[role=alert]){flex-wrap:wrap;row-gap:4px}
 .restored-legacy .composer-run-status:empty,.restored-legacy .composer-send-feedback:empty{display:none}
@@ -12,11 +25,24 @@
   background:transparent;color:var(--conversation-failed);opacity:.75;cursor:pointer;
 }
 .restored-legacy .composer-error-dismiss:hover{opacity:1;background:var(--danger-subtle)}
-.restored-legacy .composer-key-hint{display:none;flex:none;white-space:nowrap;font:inherit}
-.restored-legacy .cmain:focus-within .composer-key-hint{display:inline}
-.restored-legacy .composer-feedback .composer-latest{
-  flex:none;min-height:24px;margin-block:-4px;padding:0 4px;font:inherit;white-space:nowrap;
-  color:var(--accent-text);
+.composer-scroll-bottom{
+  position:absolute;top:-17px;left:50%;transform:translateX(-50%);z-index:var(--z-sticky);
+  display:grid;place-items:center;width:34px;height:34px;padding:0;
+  border:1px solid var(--border-control);border-radius:var(--radius-full);
+  background:var(--bg-surface-raised);color:var(--fg-default);box-shadow:var(--shadow-md);
+  cursor:pointer;
+  transition:top var(--dur-fast) var(--ease-standard),background-color var(--dur-fast) var(--ease-standard),border-color var(--dur-fast) var(--ease-standard),color var(--dur-fast) var(--ease-standard),transform var(--dur-fast) var(--ease-standard),box-shadow var(--dur-fast) var(--ease-standard);
+}
+.composer-scroll-bottom:hover{
+  background:var(--bg-hover);border-color:var(--border-strong);color:var(--fg-default);
+  transform:translateX(-50%) translateY(-1px);box-shadow:var(--shadow-lg);
+}
+.composer-scroll-bottom:active{transform:translateX(-50%) scale(0.95)}
+.composer-scroll-bottom:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.composer-scroll-bottom svg{width:16px;height:16px}
+.composer-scroll-bottom[data-has-new="true"]::after{
+  content:"";position:absolute;top:2px;right:2px;width:7px;height:7px;
+  border-radius:var(--radius-full);background:var(--accent);border:1.5px solid var(--bg-surface-raised);
 }
 .restored-legacy .composer-toolbar .composer-primary-action {
   position: relative;
@@ -80,18 +106,6 @@
 @keyframes composer-run-reconnect{to{transform:rotate(1turn)}}
 @media(forced-colors:active){
   .restored-legacy .composer-run-status[data-state]{color:CanvasText;background:Canvas;outline:1px solid CanvasText;outline-offset:-1px}
-}
-@container(max-width:480px){
-  .restored-legacy .cmain:focus-within .composer-feedback:has(.composer-run-status[data-state]) .composer-key-hint{display:none}
-}
-@media(max-width:780px){
-  .restored-legacy[data-sidebar-hidden="false"] .composer-feedback:has(.composer-run-status[data-state]){
-    flex-direction:row-reverse;justify-content:flex-start;
-  }
-  .restored-legacy[data-sidebar-hidden="false"] .composer-feedback-main:has(.composer-run-status[data-state]){
-    flex-direction:row-reverse;
-  }
-  .restored-legacy[data-sidebar-hidden="false"] .cmain:focus-within .composer-feedback:has(.composer-run-status[data-state]) .composer-key-hint{display:none}
 }
 .restored-legacy .composer-recovered{padding:8px 16px;font-size:var(--text-xs);max-height:180px;overflow:auto}
 .restored-legacy .composer-recovered>summary{cursor:pointer;color:var(--dim)}
@@ -257,19 +271,20 @@
 .composer-toolbar .composer-send-mode {
   height: var(--control-h-md);
   max-width: 148px;
-  padding: 0 10px;
+  padding: 0 8px;
   border-radius: var(--radius-md);
-  border: 1px solid var(--border-hairline);
-  background: var(--bg-sidebar);
-  color: var(--fg-default);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--fg-muted);
   font: inherit;
   font-size: var(--text-xs);
   cursor: pointer;
-  transition: background-color var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard);
+  transition: background-color var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
 }
 .composer-toolbar .composer-send-mode:hover {
   background: var(--bg-hover);
-  border-color: var(--border-control);
+  border-color: var(--border-hairline);
+  color: var(--fg-default);
 }
 .composer-toolbar .composer-send-mode:focus-visible {
   outline: 2px solid var(--accent);
@@ -277,6 +292,13 @@
 }
 
 @media (prefers-reduced-motion: no-preference) {
+  .composer-scroll-bottom {
+    animation: composer-scroll-bottom-in var(--dur-fast) var(--ease-enter);
+  }
+  @keyframes composer-scroll-bottom-in {
+    from { opacity: 0; transform: translateX(-50%) translateY(4px) scale(0.92); }
+    to { opacity: 1; transform: translateX(-50%) translateY(0) scale(1); }
+  }
   .composer-add-actions {
     animation: composer-pop-in var(--dur-fast) var(--ease-enter);
     transform-origin: bottom left;

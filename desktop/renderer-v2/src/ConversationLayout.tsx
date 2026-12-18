@@ -101,6 +101,7 @@ export function ConversationLayout({
   const drawerComposing = useRef(false);
   const drag = useRef<Partial<Record<ResizeDimension, Drag>>>({});
   const [mounted, setMounted] = useState<MovingSlots>();
+  const [resizing, setResizing] = useState(false);
   const [left, setLeft] = useState(initialSidebarWidth);
   const [rightWidth, setRightWidth] = useState<number | null>(initialRightWidth);
   const [height, setHeight] = useState(() => loadJSON(COMPOSER_HEIGHT_KEY, savedSize("harness.inputh", 56, 520, 86)));
@@ -211,6 +212,7 @@ export function ConversationLayout({
       if (drag.current[dimension]?.id !== event.pointerId) return;
       delete drag.current[dimension];
       event.currentTarget.classList.remove("dragging");
+      if (Object.keys(drag.current).length === 0) setResizing(false);
     };
     return {
       onPointerDown: event => {
@@ -226,6 +228,7 @@ export function ConversationLayout({
         event.currentTarget.setPointerCapture(event.pointerId);
         event.currentTarget.classList.add("dragging");
         drag.current[dimension] = {id: event.pointerId, start: sidebar || right ? event.clientX : event.clientY, size};
+        setResizing(true);
       },
       onPointerMove: event => {
         const current = drag.current[dimension];
@@ -267,9 +270,12 @@ export function ConversationLayout({
     } as CSSProperties}>
     <div ref={host} className="legacy-original-page">
       <div className="app">
-        <div className={"shell agent-body" + (reviewOpen ? " has-code-review" : "")}>
-          <div className="col agent-sidebar" ref={sidebarDock}/>
-          <div className="splitter" id="splitter" role="separator" tabIndex={0} aria-orientation="vertical"
+        <div className={"shell agent-body" + (reviewOpen ? " has-code-review" : "")} data-resizing={resizing ? "true" : undefined}>
+          <div className="col agent-sidebar" ref={sidebarDock}
+            aria-hidden={(!sidebarOpen && !sidebarDrawerOpen) || undefined}
+            inert={!sidebarOpen && !sidebarDrawerOpen}/>
+          <div className="splitter" id="splitter" role="separator" tabIndex={sidebarOpen ? 0 : -1}
+            aria-hidden={!sidebarOpen || undefined} aria-orientation="vertical"
             aria-label={t("调整会话侧栏宽度")} title={t("拖我调宽度 · 双击复位")} {...resizeEvents("width")}/>
           <div className="col agent-dialogue" ref={dialogue}>
             <header className="conversation-header">
@@ -282,8 +288,9 @@ export function ConversationLayout({
             <div className="cresize" id="cresize" role="separator" tabIndex={0} aria-orientation="horizontal"
               aria-label={t("调整输入框高度")} title={t("拖我调输入框高度 · 双击复位")} {...resizeEvents("height")}/>
           </div>
-          {reviewOpen && <div className="splitter right-splitter" id="right-splitter" role="separator" tabIndex={0} aria-orientation="vertical"
-            aria-label={t("调整右侧标签页宽度")} title={t("拖我调右侧宽度 · 双击复位")} {...resizeEvents("rightWidth")}/>}
+          <div className="splitter right-splitter" id="right-splitter" role="separator" tabIndex={reviewOpen ? 0 : -1}
+            aria-hidden={!reviewOpen || undefined} aria-orientation="vertical"
+            aria-label={t("调整右侧标签页宽度")} title={t("拖我调右侧宽度 · 双击复位")} {...resizeEvents("rightWidth")}/>
           <div className="legacy-review-slot" ref={reviewSlot}>{mounted && review}</div>
         </div>
       </div>

@@ -1279,25 +1279,36 @@ class OpenAICompatProvider(Provider):
                 _m = _M.resolve("main")
         except Exception:
             _m = {}
-        self.base_url = (base_url or os.environ.get(pre + "BASE_URL")
-                         or _m.get("base_url")
-                         or cred.get(pre + "BASE_URL", "")).rstrip("/")
-        self.api_key = (api_key or os.environ.get(pre + "API_KEY")
-                        or _m.get("api_key")
-                        or cred.get(pre + "API_KEY", ""))
-        self.model = (model or os.environ.get(pre + "MODEL")
-                      or _m.get("model")
-                      or cred.get(pre + "MODEL", ""))
-        # 从哪儿来的（诊断包和界面都要能回答"现在生效的是哪一份"）
-        self.model_source = "explicit" if model else "env" if os.environ.get(pre+"MODEL") else _m.get("source") or "none"
+        _override = _role == "main" and _m.get("source") in ("profile_override", "profile_missing")
+        if _override:
+            self.base_url = (base_url or _m.get("base_url") or "").rstrip("/")
+            self.api_key = api_key or _m.get("api_key") or ""
+            self.model = model or _m.get("model") or ""
+            self.model_source = "explicit" if model else _m.get("source")
+        else:
+            self.base_url = (base_url or os.environ.get(pre + "BASE_URL")
+                             or _m.get("base_url")
+                             or cred.get(pre + "BASE_URL", "")).rstrip("/")
+            self.api_key = (api_key or os.environ.get(pre + "API_KEY")
+                            or _m.get("api_key")
+                            or cred.get(pre + "API_KEY", ""))
+            self.model = (model or os.environ.get(pre + "MODEL")
+                          or _m.get("model")
+                          or cred.get(pre + "MODEL", ""))
+            # 从哪儿来的（诊断包和界面都要能回答"现在生效的是哪一份"）
+            self.model_source = "explicit" if model else "env" if os.environ.get(pre+"MODEL") else _m.get("source") or "none"
         try:self.request_context_limit=max(0,int(os.environ.get(pre+'CTX') or 0))
         except (ValueError,TypeError):self.request_context_limit=0
         self.model_name_cn = _m.get("name") or ""
         matched_profile = (_m if self.model == _m.get("model")
                            and self.base_url == str(_m.get("base_url") or "").rstrip("/") else {})
         reasoning_profile = matched_profile if self.api_key == matched_profile.get("api_key") else {}
-        self.reasoning_effort = (os.environ.get(pre + "REASONING")
-                                 or reasoning_profile.get("reasoningEffort", cred.get(pre + "REASONING", "")))
+        self.reasoning_effort = (
+            reasoning_profile.get("reasoningEffort", "")
+            if _override
+            else (os.environ.get(pre + "REASONING")
+                  or reasoning_profile.get("reasoningEffort", cred.get(pre + "REASONING", "")))
+        )
         self.model_capabilities = reasoning_profile.get("capabilities") or {}
         self.adaptive_efforts = (tuple(self.model_capabilities.get("reasoningEfforts", ()))
                                  if self.reasoning_effort == "adaptive" and reasoning_profile.get("adaptiveReasoning")
@@ -2259,7 +2270,7 @@ def chain_from_env(profile: str = "HARNESS", on_switch=None,
             raw = ""
     models = [m.strip() for m in str(raw).split(",") if m.strip()]
     main = OpenAICompatProvider(profile=profile)
-    if not models:
+    if main.model_source in ("profile_override", "profile_missing") or not models:
         return main
     chain = [main]
     for m in models:

@@ -203,12 +203,16 @@ export function SideTabs({ state, labels, onOpen, onClose, children }: {
     if (item.right > bounds.right) bar.scrollLeft += item.right - bounds.right + 6;
     if (item.left < bounds.left) bar.scrollLeft += item.left - bounds.left - 6;
   }, [state.active, state.collapsed]);
-  return <aside className="conversation-side-tabs" aria-label="右侧标签区" hidden={state.collapsed || !state.active}>
-    <nav ref={nav} aria-label="右侧标签">{state.tabs.map(tab => <div key={tab} data-current={state.active === tab}>
-      <button type="button" title={labels(tab)} aria-current={state.active === tab ? "page" : undefined} onClick={() => onOpen(tab)}>{labels(tab)}</button>
-      <button type="button" aria-label={`关闭${labels(tab)}标签`} onClick={() => onClose(tab)}><UiIcon name="close"/></button>
-    </div>)}</nav>
-    {children}
+  const collapsed = state.collapsed || !state.active;
+  return <aside className="conversation-side-tabs" aria-label="右侧标签区"
+    data-collapsed={collapsed ? "true" : "false"} aria-hidden={collapsed || undefined} inert={collapsed}>
+    <div className="conversation-side-tabs-inner">
+      <nav ref={nav} aria-label="右侧标签">{state.tabs.map(tab => <div key={tab} data-current={state.active === tab}>
+        <button type="button" title={labels(tab)} aria-current={state.active === tab ? "page" : undefined} onClick={() => onOpen(tab)}>{labels(tab)}</button>
+        <button type="button" aria-label={`关闭${labels(tab)}标签`} onClick={() => onClose(tab)}><UiIcon name="close"/></button>
+      </div>)}</nav>
+      {children}
+    </div>
   </aside>;
 }
 

@@ -1,7 +1,7 @@
 // 设置里的会话诊断页签展示运行记录、产物和任务验收。草稿仍由聊天页持有。
+import { useState } from "react";
 import { PanelVisible } from "./PanelVisibility";
 import { ApplicationPane } from "./ApplicationPane";
-import { ArtifactPane } from "./ArtifactPane";
 import { CodeActivity } from "./CodeActivity";
 import { CorrectionQueue } from "./Corrections";
 import { DebugEvidence } from "./DebugEvidence";
@@ -11,9 +11,11 @@ import { DiscussionContext } from "./DiscussionContext";
 import type { Conversation, ConversationScope, Delegation, RestorationPlan } from "./generated";
 import { IntegrationPane } from "./IntegrationPane";
 import { RuntimeModelBadge } from "./LegacyRunStatus";
+import { SessionArtifactsSection } from "./ProjectWork";
 import { RestorationHistory } from "./RestorationControl";
 import { SubtaskPane } from "./SubtaskPane";
 import { useUiLanguage } from "./UiLanguage";
+import { InlineAlert } from "./ui";
 
 const panes = [["records", "运行记录"], ["materials", "产物"], ["task", "任务与验收"]] as const;
 export type ConversationWorkflowPane = (typeof panes)[number][0];
@@ -24,7 +26,6 @@ interface ConversationWorkflowSettingsProps {
   scope?: ConversationScope;
   pane: ConversationWorkflowPane;
   settingsVisible: boolean;
-  artifactFocus?: { id: string; version: string };
   modelsUnavailable: boolean;
   executionError: Error | null;
   onPane: (pane: ConversationWorkflowPane) => void;
@@ -35,17 +36,20 @@ interface ConversationWorkflowSettingsProps {
   onInspect: (id: string) => void;
   onResumeCorrections: () => Promise<void>;
   onDelegateRestoration: (plan: RestorationPlan) => Promise<void>;
+  onOpenArtifact: (id: string, versionId: string, label: string, isImage: boolean) => void;
   onOpenAgents: () => void;
   onOpenSettings: () => void;
   onWorkbench: () => void;
 }
 
 export function ConversationWorkflowSettings({
-  conversationId, thread, scope, pane, settingsVisible, artifactFocus, modelsUnavailable, executionError,
+  conversationId, thread, scope, pane, settingsVisible, modelsUnavailable, executionError,
   onPane, onError, onAppendDraft, onSelectConversation, onDraftDelegation,
-  onInspect, onResumeCorrections, onDelegateRestoration, onOpenAgents, onOpenSettings, onWorkbench,
+  onInspect, onResumeCorrections, onDelegateRestoration, onOpenArtifact, onOpenAgents, onOpenSettings, onWorkbench,
 }: ConversationWorkflowSettingsProps) {
   const { t } = useUiLanguage();
+  const [artifactNotice, setArtifactNotice] = useState("");
+  const [artifactFailure, setArtifactFailure] = useState("");
   const canManage = !thread?.readonlyEvidence && !thread?.subtaskOf;
   const runActive = !!thread?.runtime?.active;
   return <>
@@ -61,8 +65,18 @@ export function ConversationWorkflowSettings({
       data-empty-copy={t("当前会话暂无独立成果产物。")}
       hidden={pane !== "materials"}
     >
-      <ArtifactPane key={"artifacts:" + conversationId} conversationId={conversationId}
-        focus={artifactFocus} onError={onError} onAsk={onAppendDraft}/>
+      <div className="project-work">
+        {artifactFailure && <InlineAlert tone="danger" title={artifactFailure} />}
+        {artifactNotice && <InlineAlert tone="success" title={artifactNotice} />}
+        <SessionArtifactsSection
+          key={"artifacts:" + conversationId}
+          conversationId={conversationId}
+          open={settingsVisible && pane === "materials"}
+          onNotice={setArtifactNotice}
+          onFailure={setArtifactFailure}
+          onOpenArtifact={onOpenArtifact}
+        />
+      </div>
     </section>
     </PanelVisible>
     <PanelVisible value={settingsVisible && pane === "task"}>

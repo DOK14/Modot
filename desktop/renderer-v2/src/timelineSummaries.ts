@@ -622,6 +622,7 @@ export function partitionActiveStageTrail(
 
   const visibleIndices = new Set<number>([...narrationIndices, ...pinnedIndices, ...recentActionIndices]);
   const earlierGroups: TimelineStepGroup[] = [];
+  let firstEarlierIdx = -1;
   const foldedProgressThoughtOwners = new Set<string>();
 
   for (let i = 0; i < groups.length; i++) {
@@ -630,12 +631,14 @@ export function partitionActiveStageTrail(
       const msg = group.items[0];
       const pt = msg.progressThought;
       if (pt?.explanation && !expandAllThoughts && !keepOpenIds?.has(pt.id)) {
+        if (firstEarlierIdx < 0) firstEarlierIdx = i;
         earlierGroups.push({ id: pt.id, batch: false, items: [pt] });
         foldedProgressThoughtOwners.add(msg.id);
       }
       continue;
     }
     if (!visibleIndices.has(i)) {
+      if (firstEarlierIdx < 0) firstEarlierIdx = i;
       earlierGroups.push(group);
     }
   }
@@ -650,13 +653,14 @@ export function partitionActiveStageTrail(
       }
     : null;
 
-  // 先自然排列靠前的高亮阶段正文与置顶项；在第一条近期焦点动作出现前插入唯一的「更早 N 步」入口。
+  // 按时间线锚定唯一的「更早 N 步」抽屉在最早被收拢步骤的原始位置，
+  // 避免后续新增阶段过渡句时把抽屉在过渡句上下反复搬家跳位。
   for (let i = 0; i < groups.length; i++) {
-    if (!visibleIndices.has(i)) continue;
-    if (!insertedEarlier && earlierEntry && recentActionIndices.has(i)) {
+    if (!insertedEarlier && earlierEntry && i >= firstEarlierIdx) {
       entries.push(earlierEntry);
       insertedEarlier = true;
     }
+    if (!visibleIndices.has(i)) continue;
     entries.push({ kind: "group", group: groups[i] });
   }
   if (!insertedEarlier && earlierEntry) {
@@ -820,15 +824,41 @@ export function deriveLiveCoreActivity(
     );
   });
 
-  // 取最近一条思考摘要作为辅助脉络（正常模式下在副行露出）。
-  let lastThoughtHint = "";
-  for (let i = runItems.length - 1; i >= 0; i--) {
-    const cand = runItems[i];
-    if (cand.explanation) {
-      lastThoughtHint = extractThoughtHeadline(cand.explanation, { live: false, maxChars: 48 });
-      if (lastThoughtHint) break;
+  // 仅为当前正在运行的工具提炼实时、准确的副槽说明，不再把早就过期的上轮思考首句挂在工具下方误导视线。
+  const extractLiveToolDetail = (item: ConversationItem, headline: string): string | undefined => {
+    const ev = item.event;
+    const args = ev.args && typeof ev.args === "object" ? (ev.args as Record<string, unknown>) : {};
+    const shellCmd = formatShellCommandLabel(item);
+    if (shellCmd && !headline.includes(shellCmd)) return shellCmd;
+    const rawPath =
+      typeof args.relative_path === "string" && args.relative_path.trim()
+        ? args.relative_path.trim()
+        : typeof args.path === "string" && args.path.trim()
+          ? args.path.trim()
+          : typeof args.file_path === "string" && args.file_path.trim()
+            ? args.file_path.trim()
+            : typeof args.directory === "string" && args.directory.trim()
+              ? args.directory.trim()
+              : "";
+    if (rawPath && rawPath !== headline) {
+      return clampChars(rawPath.replace(/\\/g, "/"), 78);
     }
-  }
+    const queryVal =
+      typeof args.query === "string" && args.query.trim()
+        ? args.query.trim()
+        : typeof args.pattern === "string" && args.pattern.trim()
+          ? args.pattern.trim()
+          : "";
+    if (queryVal && !headline.includes(queryVal)) {
+      return clampChars(queryVal.replace(/\s+/g, " "), 72);
+    }
+    const summaryText = (typeof ev.summary === "string" && ev.summary.trim() ? ev.summary.trim() : item.text.trim())
+      .replace(/\s+/g, " ");
+    if (summaryText && summaryText !== headline && !headline.includes(summaryText)) {
+      return clampChars(summaryText, 78);
+    }
+    return undefined;
+  };
 
   if (runningActivities.length === 0) {
     // 若正在流式输出过渡语（含已标记 toolPrelude 或本轮过程内尚未定稿的短过渡句），保持光学眼稳态在线，防止闪灭。
@@ -846,7 +876,7 @@ export function deriveLiveCoreActivity(
       return {
         eyeMode: "thinking",
         title: t("正在衔接下一步操作…"),
-        ticker: lastThoughtHint || undefined,
+        ticker: t("正在整理当前进展并准备下一步…"),
         startedAt,
       };
     }
@@ -867,7 +897,7 @@ export function deriveLiveCoreActivity(
     return {
       eyeMode: "recovery",
       title: recoveryLabel,
-      ticker: typeof e.modelName === "string" && e.modelName ? t("当前模型：{model}", { model: e.modelName }) : lastThoughtHint || undefined,
+      ticker: typeof e.modelName === "string" && e.modelName ? t("当前模型：{model}", { model: e.modelName }) : undefined,
       startedAt,
     };
   }
@@ -875,7 +905,7 @@ export function deriveLiveCoreActivity(
     return {
       eyeMode: "waiting",
       title: t("正在整理上下文，完成后继续"),
-      ticker: lastThoughtHint || undefined,
+      ticker: t("正在压缩历史上下文并保留关键事实…"),
       startedAt,
     };
   }
@@ -883,16 +913,17 @@ export function deriveLiveCoreActivity(
     return {
       eyeMode: "waiting",
       title: t("等待后台结果"),
-      ticker: lastThoughtHint || undefined,
+      ticker: extractLiveToolDetail(latest, t("等待后台结果")) ?? t("正在等待后台进程返回输出…"),
       startedAt,
     };
   }
   if (e.act === "tool_prepare") {
     const localizedTool = typeof e.tool === "string" && e.tool ? t(toolTitle(e.tool) as Parameters<UiTranslator>[0]) : "";
+    const title = localizedTool ? t("正在准备工具 · {tool}", { tool: localizedTool }) : t("正在准备工具参数…");
     return {
       eyeMode: "thinking",
-      title: localizedTool ? t("正在准备工具 · {tool}", { tool: localizedTool }) : t("正在准备工具参数…"),
-      ticker: lastThoughtHint || undefined,
+      title,
+      ticker: t("模型正在流式构建参数，完成后将立即执行。"),
       startedAt,
     };
   }
@@ -902,41 +933,46 @@ export function deriveLiveCoreActivity(
   const kind = classifyToolKind(typeof e.tool === "string" ? e.tool : undefined, e);
 
   if (kind === "edit") {
+    const title = targetPreview ? t("正在修改 {targets}", { targets: targetPreview }) : latest.text || t("正在修改文件…");
     return {
       eyeMode: "editing",
-      title: targetPreview ? t("正在修改 {targets}", { targets: targetPreview }) : latest.text || t("正在修改文件…"),
-      ticker: lastThoughtHint || undefined,
+      title,
+      ticker: extractLiveToolDetail(latest, title) ?? t("正在写入变更并核对内容…"),
       startedAt,
     };
   }
   if (kind === "run") {
+    const title = targetPreview ? t("正在运行 {targets}", { targets: targetPreview }) : latest.text || t("正在运行检查与命令…");
     return {
       eyeMode: "running",
-      title: targetPreview ? t("正在运行 {targets}", { targets: targetPreview }) : latest.text || t("正在运行检查与命令…"),
-      ticker: lastThoughtHint || undefined,
+      title,
+      ticker: extractLiveToolDetail(latest, title) ?? t("正在执行命令并等待返回输出…"),
       startedAt,
     };
   }
   if (kind === "read") {
+    const title = targetPreview ? t("正在查阅 {targets}", { targets: targetPreview }) : latest.text || t("正在读取与检索资料…");
     return {
       eyeMode: "scanning",
-      title: targetPreview ? t("正在查阅 {targets}", { targets: targetPreview }) : latest.text || t("正在读取与检索资料…"),
-      ticker: lastThoughtHint || undefined,
+      title,
+      ticker: extractLiveToolDetail(latest, title) ?? t("正在读取并核对相关内容…"),
       startedAt,
     };
   }
   if (kind === "net") {
+    const title = targetPreview ? t("正在访问 {targets}", { targets: targetPreview }) : latest.text || t("正在执行网络操作…");
     return {
       eyeMode: "scanning",
-      title: targetPreview ? t("正在访问 {targets}", { targets: targetPreview }) : latest.text || t("正在执行网络操作…"),
-      ticker: lastThoughtHint || undefined,
+      title,
+      ticker: extractLiveToolDetail(latest, title) ?? t("正在请求远端资源并等待响应…"),
       startedAt,
     };
   }
+  const fallbackTitle = targetPreview ? `${latest.text || t("正在执行")} · ${targetPreview}` : latest.text || t("正在执行当前步骤…");
   return {
     eyeMode: "running",
-    title: targetPreview ? `${latest.text || t("正在执行")} · ${targetPreview}` : latest.text || t("正在执行当前步骤…"),
-    ticker: lastThoughtHint || undefined,
+    title: fallbackTitle,
+    ticker: extractLiveToolDetail(latest, fallbackTitle),
     startedAt,
   };
 }

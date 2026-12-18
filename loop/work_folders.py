@@ -31,10 +31,15 @@ def settings():
         except (ValueError, OSError, TypeError, RuntimeError) as error:
             raise W.Problem('work_folder_settings', '工作目录设置无法读取，请在常规设置中重新选择', 409) from error
     return dict(path=str(root), defaultPath=str(default), projects=str(root / 'projects'),
-                conversations=str(root / 'conversations'), selectionRevision=revision)
+                conversations=str(root / 'conversations'), sessions=str(root / 'sessions'),
+                dataPath=str(W.P.data_root().resolve()), selectionRevision=revision)
 
 
-def configure(raw):
+def configure(raw, *, create_default=False):
+    if create_default:
+        default_root = Path(settings()['defaultPath'])
+        default_root.mkdir(parents=True, exist_ok=True)
+        raw = str(default_root)
     if not isinstance(raw, str) or not Path(raw).is_absolute():
         raise W.Problem('invalid_path', '请选择工作总目录')
     try:
