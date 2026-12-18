@@ -148,11 +148,12 @@ function MarkdownLink({ href, children }: { href?: string; children?: ReactNode 
   if(reference)return <MessageArtifact reference={reference} label={label}/>;
   const link=resolveReplyLink(parseResourceLink(href),files);
   if(!link||link.kind==="file"&&!actions)return <span>{children}</span>;
-  return <a className="message-resource-link" href={link.kind==="file"?"#":link.href} onClick={event=>{
+  return <a className="message-resource-link" data-link-kind={link.kind} href={link.kind==="file"?"#":link.href} onClick={event=>{
     if(actions)actions.activate(event,link,owner);
     else {event.preventDefault();window.open(link.href,"_blank");}
   }} onContextMenu={actions?event=>actions.showMenu(event,link,owner):undefined}>
     {link.kind==="file"&&<FileTypeIcon path={link.path} filled/>}{label}
+    {link.kind==="web"&&<svg className="message-web-link-icon" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M9.5 2.5H13.5V6.5"/><path d="M7 9L13.5 2.5"/><path d="M12 9.5V12.5A1 1 0 0 1 11 13.5H3.5A1 1 0 0 1 2.5 12.5V5A1 1 0 0 1 3.5 4H6.5"/></svg>}
   </a>;
 }
 

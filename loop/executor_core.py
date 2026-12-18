@@ -60,6 +60,16 @@ _PRELOAD_GROUP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             re.I,
         ),
     ),
+    (
+        "history",
+        re.compile(
+            r"((?:另开|新开|新建|创建|交接|转发|切到|打开).{0,8}(?:新会话|新对话|分支会话|另一个会话|跨项目会话|协同会话)"
+            r"|(?:查看|看看|读取|追踪|了解|同步).{0,8}(?:其他会话|另一个会话|别的会话|跨项目会话|会话进度)"
+            r"|(?:给|向).{0,12}(?:会话|对话).{0,6}(?:发消息|发一条|转发|交接|补充)"
+            r"|fork_conversation|send_to_conversation|list_project_conversations|read_shared_conversation)",
+            re.I,
+        ),
+    ),
 )
 
 
@@ -118,8 +128,13 @@ _ARTIFACTS_PLAYBOOK = (
 
 _HISTORY_PLAYBOOK = (
     '查本会话按主对话/子任务/媒体拆解的 Token 与估算费用用 read_session_usage（估算值与服务商实际账单分列，不编造金额）。'
-    '回查早期讨论或原动作证据先用 search_conversation_history 定位，再按 actionId 调 read_action_evidence 或 read_conversation_dialogue 回读；'
-    '查看同项目其他会话用 list_project_conversations / read_shared_conversation，需要独立分支对话用 fork_conversation。'
+    '回查早期讨论或原动作证据先用 search_conversation_history 定位，再按 actionId 调 read_action_evidence 或 read_conversation_dialogue 回读。'
+    '跨会话与跨项目协同：'
+    '① 查会话列表用 list_project_conversations（默认查当前项目与直接派生会话；传 scope="all" 可只读查看全部活跃项目与普通会话及各自实时阶段，也可传 project_id 过滤指定项目）；'
+    '② 读其他会话最新问答与实时进展用 read_shared_conversation（跨项目传 cross_project=true；对方正在运行时可传 wait_ms=1000..30000 由宿主原生等待其阶段推进或收尾，无需用 shell sleep 轮询）；'
+    '③ 需要 AI 自行开启干净独立的新会话承接专项任务或跨项目交接时，调 fork_conversation(title, task, mode="handoff", project_id=...)（默认 mode="handoff" 不拖带冗长旧历史，仅带精炼交接说明；同项目内确需冻结继承旧对话再传 mode="fork"）；'
+    '④ 给已有会话发送协同跟进或反馈用 send_to_conversation(conversation_id, message, cross_project=...)（对方忙碌时默认安全排队）。'
+    '安全边界：跨项目只读开放；同项目内新建/发送沿用当前权限档位；跨项目新建或发送无论当前权限档位如何都须用户亲自批准。'
 )
 
 
@@ -333,12 +348,32 @@ class ExecutorCore:
             imagine_tools.install(registry, self.session, provider)
             if thread.get('projectless') and self.session.run_id:
                 registry.add(Tool('fork_conversation',
-                    '需要另开可独立对话的分支时，从当前会话创建分支并立即派发一项任务。'
-                    'title 为便于找到的标题，task 写清独立目标与范围。返回 conversationId 表示已建会话，'
-                    'started 表示任务已启动。通过 list_project_conversations 查进度、read_shared_conversation 查答复。',
-                    dict(type='object', properties=dict(title=dict(type='string', maxLength=100), task=dict(type='string')),
+                    '开启一个全新的独立协同会话并立即交接任务（支持同项目、普通会话或跨项目）。'
+                    '默认 mode="handoff"（推荐：干净上下文，只带你在 task 中写清的精炼背景、关键文件路径与交付目标，不拖带冗长旧历史）；'
+                    '仅在同项目内确实需要冻结继承当前会话历史与工作树时传 mode="fork"。'
+                    'project_id 省略时沿用当前项目；传 "" 或 "none" 创建普通无项目会话；传其他活跃项目 ID 或准确项目名可跨项目交接（跨项目必须用户亲自批准，即使完全访问权限也不例外）。'
+                    'start 默认 true 立即启动运行，设为 false 仅建会话不启动。返回 conversationId、started 与 conversationCard。'
+                    '后续通过 list_project_conversations / read_shared_conversation(wait_ms=...) 追踪实时进度与答复。',
+                    dict(type='object', properties=dict(
+                        title=dict(type='string', maxLength=100, description='新会话标题（简明辨识，100 字以内）'),
+                        task=dict(type='string', description='交给新会话的清晰任务说明、必要背景摘要与关键文件路径'),
+                        mode=dict(type='string', enum=['handoff', 'fork'], description='handoff=轻量交接干净上下文（默认，支持跨项目）；fork=同项目冻结历史分支'),
+                        project_id=dict(type='string', description='可选：目标项目 ID 或精确项目名；省略沿用当前项目；"" 或 "none" 表示普通无项目会话'),
+                        start=dict(type='boolean', description='可选：是否立即启动首轮执行，默认 true')),
                          required=['title', 'task'], additionalProperties=False),
                     agent_gateway.adapter('conversation-fork'), zone='offflow', kind='lifecycle'))
+                registry.add(Tool('send_to_conversation',
+                    '向另一个已有普通会话发送协同跟进消息或结果反馈（目标会话会标注「由 Modot 从当前会话发来」）。'
+                    '同项目内沿用当前权限档位；跨项目发送必须传 cross_project=true 且无论当前权限档位如何都须用户亲自批准。'
+                    '若目标会话正在运行，默认 mode="queued" 安全排队等待其当前轮次结束后续跑，传 mode="steer" 可在步边界温和插入调整。'
+                    '发完后可配合 read_shared_conversation(conversation_id=..., wait_ms=...) 等待对方完成并回读结论。',
+                    dict(type='object', properties=dict(
+                        conversation_id=dict(type='string', description='目标会话 ID（来自 list_project_conversations 或 fork_conversation）'),
+                        message=dict(type='string', description='发送给目标会话的协同内容'),
+                        cross_project=dict(type='boolean', description='目标会话属于不同项目（含项目与无项目互发）时必须传 true'),
+                        mode=dict(type='string', enum=['queued', 'steer'], description='目标会话忙碌时的投递方式：queued=排在当前轮之后（默认），steer=步边界调整')),
+                         required=['conversation_id', 'message'], additionalProperties=False),
+                    agent_gateway.adapter('conversation-relay'), zone='offflow', kind='lifecycle'))
         has_checkout = ordinary_conversation and any(
             r.get('kind') == 'code' and r.get('permission') == 'read'
             for r in (projects.resource_snapshot(thread) or {}).get('resources', ()))
@@ -512,7 +547,7 @@ class ExecutorCore:
             'subtasks': {n for n in registry.names() if 'subtask' in n},
             'memory': {n for n in registry.names() if 'memory' in n or n in {'remember','propose_learned_habit','compare_memory_choices'}},
             'artifacts': {'transform_image','publish_artifact','read_artifact','export_artifact_to_project','generate_image','generate_video','read_video_generation','cancel_video_generation'},
-            'history': {'search_conversation_history','read_context_history','read_conversation_dialogue','read_action_evidence','read_correction_evidence','read_project_activity','read_discussion_background','list_project_conversations','read_shared_conversation','fork_conversation','read_session_usage'},
+            'history': {'search_conversation_history','read_context_history','read_conversation_dialogue','read_action_evidence','read_correction_evidence','read_project_activity','read_discussion_background','list_project_conversations','read_shared_conversation','fork_conversation','send_to_conversation','read_session_usage'},
             'workspace': {'manage_worktrees','initialize_code_project','prepare_code_branch','import_public_repository','import_private_repository','download_project_file'},
             'plugins': {n for n in registry.names()
                         if 'plugin' in n or n.startswith('ctx_') or n == 'find_github_repositories'},
@@ -711,7 +746,7 @@ class ExecutorCore:
         imagine_hint = '/生图与视频' if 'generate_image' in advertised else ''
         atlas_hint = '/代码图谱' if 'atlas_annotate' in advertised else ''
         subtasks_hint = 'subtasks=子 Agent 并行拆派与合并（report/code）；' if 'subtasks' in groups else ''
-        fork_hint = '/分叉会话' if 'fork_conversation' in advertised else ''
+        fork_hint = '/跨会话协同与开新会话' if 'fork_conversation' in advertised else ''
         app_short = application_hint
         desk_short = 'desktop=桌面应用与内置浏览器观测/操控；' if desktop else ''
         registry.add(Tool('use_tool_group',

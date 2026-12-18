@@ -86,6 +86,25 @@ def impact(result):
                 ]
                 if k in result[key]
             }
+    if isinstance(result.get("conversationCard"), dict):
+        card = result["conversationCard"]
+        value["conversationCard"] = {
+            k: card[k]
+            for k in (
+                "kind",
+                "conversationId",
+                "title",
+                "projectId",
+                "projectName",
+                "mode",
+                "crossProject",
+                "started",
+                "queued",
+                "runId",
+                "preview",
+            )
+            if k in card and (card[k] is None or isinstance(card[k], (str, int, float, bool)))
+        }
     if "pluginId" in result and isinstance(result.get("tool"), str):
         from .search_sources import citations
 
@@ -690,7 +709,7 @@ def check_history_scope(ident, root, value, allowed=None, *, scopes=None, archiv
         if tool == "read_shared_conversation":
             shared_conversations.check_query_receipt(ident, args, reader_id, progress=snapshot.get("progress") or {})
         elif tool == "list_project_conversations":
-            shared_conversations.check_list_receipt(ident, snapshot.get("conversations", []), reader_id)
+            shared_conversations.check_list_receipt(ident, snapshot.get("conversations", []), reader_id, args=args)
         else:
             # 清单回执包含目标仓的工作树，也可能列出了当时挂载的其他仓库。
             if allowed is None:

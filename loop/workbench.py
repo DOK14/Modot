@@ -2554,7 +2554,10 @@ def _create_thread(w, title, kind, sv, *, binding=None):
 _ATLAS_PAGE_CHARS = 1024 * 1024
 
 
-def conversation_route(method, parts, q, b, sv, *, scheduled_start=False, managed_child=False, fork_origin=None):
+def conversation_route(
+    method, parts, q, b, sv, *, scheduled_start=False, managed_child=False, fork_origin=None,
+    handoff_origin=None, relayed_from=None,
+):
     """Projectless public view; private execution directories never grant resources."""
     if len(parts) < 2 or parts[1] != "threads":
         raise Problem("not_found", "没有这个对话接口", 404)
@@ -2577,6 +2580,7 @@ def conversation_route(method, parts, q, b, sv, *, scheduled_start=False, manage
                     "questionOf",
                     "discussionOf",
                     "forkOf",
+                    "handoffFrom",
                     "subtaskOf",
                     "scheduledPlanId",
                     "eventCursor",
@@ -2847,6 +2851,13 @@ def conversation_route(method, parts, q, b, sv, *, scheduled_start=False, manage
             inherited = permissions.profile(parent_thread["id"])
             initial_permissions = dict(mode=inherited["mode"], sandboxMode=inherited["sandboxMode"],
                                        sandboxDraft=inherited.get("sandboxDraft", False), revision=1)
+        elif handoff_origin is not None:
+            from . import projects
+            parent_thread = projects.conversation(handoff_origin["conversationId"])
+            if (pid or None) == (parent_thread.get("projectId") or None):
+                inherited = permissions.profile(parent_thread["id"])
+                initial_permissions = dict(mode=inherited["mode"], sandboxMode=inherited["sandboxMode"],
+                                           sandboxDraft=inherited.get("sandboxDraft", False), revision=1)
         if 'workFolder' in b and type(b['workFolder']) is not bool:
             raise Problem('invalid_path', '工作目录选项无效')
         if pid:
@@ -2882,11 +2893,15 @@ def conversation_route(method, parts, q, b, sv, *, scheduled_start=False, manage
                 permissions.save_new_chat_profile(item["id"], initial_permissions)
             if fork_origin is not None:
                 item["forkOf"] = fork_origin
+            if handoff_origin is not None:
+                item["handoffFrom"] = handoff_origin
 
             def bind_project(data):
                 thread = data["threads"][item["id"]]
                 if fork_origin is not None:
                     thread["forkOf"] = fork_origin
+                if handoff_origin is not None:
+                    thread["handoffFrom"] = handoff_origin
                 owner = data.get('projects', {}).get(pid, {})
                 root = owner.get('resources', {}).get(owner.get('folderResourceId'), {})
                 if fork_roots is not None:
@@ -3011,6 +3026,10 @@ def conversation_route(method, parts, q, b, sv, *, scheduled_start=False, manage
             from . import github_workroom
 
             b["githubPage"] = github_workroom.capture(thread["id"], b["githubPage"])
+        # 绝不信任外部 HTTP 请求体伪造的 _relayedFrom，仅接受服务端内部参数 relayed_from。
+        b = {k: v for k, v in b.items() if k != "_relayedFrom"}
+        if isinstance(relayed_from, dict):
+            b["_relayedFrom"] = relayed_from
     w = workspace(thread["workspaceId"])
     if w.get("kind") != "conversation" or not Path(w["path"]).resolve().is_relative_to(
         (home() / "conversations").resolve()
@@ -3561,6 +3580,8 @@ def _workspace_thread_send(w, thread, d, workspace_threads, b, sv, *, conversati
             options["attachment_ids"] = b["attachmentIds"]
         if b.get("githubPage"):
             options["github_context"] = b["githubPage"]
+        if isinstance(b.get("_relayedFrom"), dict):
+            options["relayed_from"] = b["_relayedFrom"]
     if scheduled_start:
         options["scheduled_start"] = True
     from . import operations

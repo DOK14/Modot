@@ -386,8 +386,9 @@ def launch_intent(directory, text):
     atomic_json(Path(directory) / "launch-intent.json", dict(nonce=nonce, text=text))
     env = {"HARNESS_LAUNCH_INTENT": nonce}
     action = current_call() or {}
-    if action.get("tool") == "fork_conversation":
+    if action.get("tool") in {"fork_conversation", "send_to_conversation"}:
         env["HARNESS_FORK_PARENT_RUN"] = action["runId"]
+        env["HARNESS_FORK_ORIGIN_TOOL"] = action["tool"]
     return env
 
 
@@ -413,9 +414,10 @@ def bind_intent(run_id, session_id, user_text, *, verified=True, delegation_id=N
             return
         thread = W.registry()["threads"].get(session_id, {})
         parent = thread.get("subtaskOf")
-        # 只有模型派发的首轮借用来源运行的真实用户要求。之后用户直接在分支里发言照常记录。
+        # 只有模型派发的首轮借用来源运行的真实用户要求。之后用户直接在分支/交接会话里发言照常记录。
         fork_run = os.environ.pop("HARNESS_FORK_PARENT_RUN", None)
-        if fork_run and thread.get("forkOf"):
+        fork_tool = os.environ.pop("HARNESS_FORK_ORIGIN_TOOL", None)
+        if fork_run and (thread.get("forkOf") or thread.get("handoffFrom") or fork_tool == "send_to_conversation"):
             parent = {"runId": fork_run}
             delegated_task = user_text
             row["forkParentRun"] = fork_run
@@ -539,7 +541,12 @@ def listing(summary=False, session=None):
         for row in rows:
             row["action"] = {
                 k: v for k, v in row["action"].items()
-                if k in {"kind", "tool", "destination", "pluginId", "sourceKind", "path", "directory", "cwd"}
+                if k in {
+                    "kind", "tool", "destination", "pluginId", "sourceKind",
+                    "path", "directory", "cwd",
+                    "targetProjectId", "targetProjectName", "targetConversationId",
+                    "targetTitle", "crossProject", "handoffMode",
+                }
             }
     return redact(rows)
 
@@ -792,6 +799,11 @@ def rule_review(action):
         return dict(decision="human", reason="需要接管主桌面真实鼠标键盘，请确认（可选择本会话持续允许，随时动鼠标或按 Esc 收回）")
     if kind in {"desktop-elevated-uac", "desktop-inplace-save"}:
         return dict(decision="human", reason="涉及管理员提权或外部应用直接覆盖原件，请人工确认")
+    # 2c. 跨会话协同规则：同项目内新建/交接/转发直接放行；跨项目一律交由用户亲自批准（即使完全访问权限也强制审批）。
+    if kind in {"conversation-create", "conversation-relay"}:
+        if action.get("crossProject"):
+            return dict(decision="human", reason="跨项目新建或转发协同会话必须由用户亲自批准")
+        return dict(decision="allow", reason="规则引擎：同项目内协同会话创建与消息转发直接放行")
     # 3. 宿主终端命令分类判定
     if kind == "host-shell":
         argv = action.get("argv")

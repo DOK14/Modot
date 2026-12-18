@@ -81,8 +81,8 @@
   max-width: min(76%, 460px);
   padding: var(--space-2) var(--space-3);
   border-radius: var(--radius-lg);
-  border: 1px solid color-mix(in srgb, var(--accent) 44%, var(--border-hairline));
-  background: color-mix(in srgb, var(--accent) 14%, var(--bg-surface));
+  border: 1px solid var(--border-user-bubble);
+  background: var(--bg-user-bubble);
   color: var(--fg-default);
   font-size: var(--text-sm);
   line-height: 1.45;
@@ -621,6 +621,11 @@
   }
   .restored-legacy .modot-run-stage-trail > :is(.conversation-item, .conversation-event-card, details) {
     animation: modot-trail-enter 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  /* 切回已在运行中的会话时直接静默落位，跳过重挂载淡入与步骤列表重播，杜绝闪烁与无效重绘 */
+  .restored-legacy .modot-run-stage[data-resumed-mount="true"]:not(.modot-run-stage--exiting),
+  .restored-legacy .modot-run-stage[data-resumed-mount="true"] .modot-run-stage-trail > :is(.conversation-item, .conversation-event-card, details) {
+    animation: none;
   }
   .restored-legacy .modot-live-ticker,
   .restored-legacy .modot-live-core-sub,

@@ -8,7 +8,7 @@ body, .legacy-conversation, .application-shell {
   font-synthesis: none;
   font-feature-settings: "cv11", "ss01";
   font-variant-numeric: tabular-nums;
-  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
 }
 body { font-size: var(--text-md); }
 button, input, select, textarea { font-family: inherit; }

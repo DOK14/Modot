@@ -36,8 +36,8 @@ type SharedSettings = {
 };
 const Context = createContext<SharedSettings | null>(null);
 function oldLook():Pick<Preferences, "fontSize" | "theme" | "compact">{try{const value=JSON.parse(localStorage.getItem('harness.look.v1')||'{}');return {
-  fontSize:typeof value.fs==='number'&&value.fs>=11&&value.fs<=22?value.fs:14,
-  theme:['light','dark','contrast'].includes(value.theme)?value.theme:'system',compact:value.density==='compact'};}catch{return {fontSize:14,theme:'system',compact:false};}}
+  fontSize:typeof value.fs==='number'&&value.fs>=11&&value.fs<=22?value.fs:15,
+  theme:['light','dark','contrast'].includes(value.theme)?value.theme:'system',compact:value.density==='compact'};}catch{return {fontSize:15,theme:'system',compact:false};}}
 function oldDisplay(){try{const value=JSON.parse(localStorage.getItem('harness.disp')||'{}');return {output:['type','block'].includes(value.output)?value.output:'type',think:['collapse','expand','hide'].includes(value.think)?value.think:'collapse'};}catch{return {output:'type',think:'collapse'};}}
 
 
@@ -95,7 +95,7 @@ export function ApplicationSettings({ children,conversationId,onConversationDele
     document.documentElement.dataset.theme = theme;
     document.documentElement.dataset.interfaceMode = preferences.interfaceMode;
     document.documentElement.dataset.density = preferences.compact ? "compact" : "comfortable";
-    document.documentElement.style.setProperty("--app-code-size",(preferences.codeSize??12)+"px");
+    document.documentElement.style.setProperty("--app-code-size",(preferences.codeSize??13)+"px");
     document.documentElement.style.setProperty("--app-reading-width", READING_WIDTH_VALUES[preferences.readingWidth ?? "standard"]);
   }, [theme,preferences.interfaceMode,preferences.compact,preferences.codeSize,preferences.readingWidth]);
   useEffect(() => saveJSON("preferences", preferences), [preferences]);

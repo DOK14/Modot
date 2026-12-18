@@ -62,19 +62,26 @@ export function useThreadHistory(
 ) {
   const [pointers, setPointers] = useState(new Map<string, { before: number; generation?: string }>());
   const historyCache = useRef(new Map<string, HistoryWindow>());
+  const cacheKey = threadId ? `${base}\0${threadId}` : "";
+  const cachedHistory = cacheKey ? historyCache.current.get(cacheKey) : undefined;
   const client = useQueryClient();
   const history = useQuery<HistoryWindow>({
     queryKey: ["history", base, threadId],
     enabled: visible && !!base && !!threadId,
     gcTime: 0,
+    // 切换回已读过的会话时同步直出内存快照，避免切回瞬间退回空数组导致光学眼重置闪屏；
+    // initialDataUpdatedAt: 0 保证切回后立刻在后台增量追平 ?after_offset。
+    initialData: cachedHistory,
+    initialDataUpdatedAt: 0,
     refetchIntervalInBackground: true,
     queryFn: async () => {
       const endpoint = base + "/threads/" + queryString(threadId) + "/events";
-      let old = historyCache.current.get(threadId);
+      const key = `${base}\0${threadId}`;
+      let old = historyCache.current.get(key);
       let page = await api<HistoryPage>(endpoint + (old && old.next_offset >= 0
         ? "?after_offset=" + old.next_offset + "&limit=500"
         : "?tail=1&limit=500"));
-      const retained=historyCache.current.get(threadId);
+      const retained=historyCache.current.get(key);
       if (retained && retained.generation===old?.generation && retained.next_offset===old.next_offset) old=retained;
       // generation 改变说明日志源已重建，先丢弃旧窗口并重新取尾页，不能拼接两个来源的字节游标。
       const changed = !!old && old.generation !== page.generation;
@@ -124,8 +131,8 @@ export function useThreadHistory(
             (page.historyNotice || "")
           : page.historyNotice,
       };
-      historyCache.current.delete(threadId);
-      historyCache.current.set(threadId, value);
+      historyCache.current.delete(key);
+      historyCache.current.set(key, value);
       while (
         historyCache.current.size > 16 ||
         (historyCache.current.size > 1 &&
@@ -190,9 +197,10 @@ export function useThreadHistory(
     enabled:
       visible && !!base && !!threadId && !!historyBefore && !!history.data?.generation,
   });
-  const visibleHistory = historyBefore ? past.data : history.data;
+  const liveHistory = history.data ?? cachedHistory;
+  const visibleHistory = historyBefore ? past.data : liveHistory;
   function retainTailPrefix(rows:EventRow[], source:string, olderHasMore?:boolean) {
-    const live=historyCache.current.get(threadId);
+    const live = cacheKey ? historyCache.current.get(cacheKey) : undefined;
     if(!live || live.generation!==source || !live.events.length)return false;
     const firstLiveOffset = live.events[0].sourceOffset;
     const prefix = typeof firstLiveOffset === "number"
@@ -201,7 +209,7 @@ export function useThreadHistory(
     if (!prefix.length) {
       if (olderHasMore === false && live.hasOlder) {
         const updated: HistoryWindow = { ...live, has_more: false, hasOlder: false };
-        historyCache.current.set(threadId, updated);
+        historyCache.current.set(cacheKey, updated);
         client.setQueryData(["history", base, threadId], updated);
       }
       return true;
@@ -218,7 +226,7 @@ export function useThreadHistory(
       has_more: hasOlder,
       hasOlder,
     };
-    historyCache.current.set(threadId, next);
+    historyCache.current.set(cacheKey, next);
     client.setQueryData(["history",base,threadId],next);
     return true;
   }

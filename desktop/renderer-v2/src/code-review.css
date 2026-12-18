@@ -105,15 +105,16 @@
 
 :where(.legacy-conversation,.conversation-timeline) {
   --code-font:var(--font-mono);
-  --code-size:var(--app-code-size,12px);
+  --code-size:var(--app-code-size,13px);
   --code-surface:var(--bg-code);
   --code-border:var(--border-hairline);
 }
 .legacy-conversation .source-code-table { font-family:var(--code-font);font-size:var(--code-size); }
-.conversation-timeline :not(pre)>code,.legacy-conversation .md :not(pre)>code {
-  font-family:var(--font-mono);font-size:var(--text-xs);background:var(--bg-sidebar);color:var(--fg-default);
-  border:1px solid var(--border-hairline);
-  padding:1px 6px;border-radius:var(--radius-sm);overflow-wrap:anywhere;box-decoration-break:clone;
+.conversation-timeline :not(pre):not(a)>code,.legacy-conversation .md :not(pre):not(a)>code {
+  font-family:var(--font-mono);font-size:var(--text-xs);font-variant-ligatures:none;line-height:1.45;
+  background:var(--code-inline-bg);color:var(--code-inline-fg);
+  border:1px solid var(--code-inline-border);
+  padding:1px 6px;margin:0 2px;border-radius:var(--radius-sm);overflow-wrap:anywhere;box-decoration-break:clone;
 }
 .message-code-block {
   container-type:inline-size;

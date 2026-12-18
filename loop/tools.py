@@ -545,10 +545,17 @@ def describe(name: str, args: dict) -> str:
         return "查看代码：" + (leaf(a.get("relative_path")) or "项目结构")
     if name == "search_project_code":
         return "搜索项目代码"
+    if name == "fork_conversation":
+        title = str(a.get("title") or "").strip()[:48]
+        prefix = "创建分支会话：" if a.get("mode") == "fork" else "新建协同会话："
+        return (prefix + title) if title else ("创建分支会话并派发任务" if a.get("mode") == "fork" else "新建协同会话并交接任务")
+    if name == "send_to_conversation":
+        return "向协同会话发送消息"
     descriptions = {
         "create_subtask": "派发隔离子任务", "inspect_subtasks": "核对子任务进展",
         "read_project_activity": "查看项目动态",
-        "fork_conversation": "创建分支会话并派发任务",
+        "fork_conversation": "新建协同会话并交接任务",
+        "send_to_conversation": "向协同会话发送消息",
         "list_project_conversations": "查看相关会话进度",
         "read_shared_conversation": "读取相关会话公开问答",
         "cancel_subtask": "请求停止子任务", "read_correction_evidence": "读取纠正意见的历史证据",
@@ -2381,20 +2388,32 @@ def _register_conversation_tools(reg, repo_root, *, sub_dir, mem, delegation_too
         zone="offflow", readonly=True, kind="read",
     ))
     from . import shared_conversations
-    reg.add(Tool("list_project_conversations", "按标题查同项目会话、运行状态和查询时间。查对方实际文件进度用 read_shared_conversation。未加入项目可查本会话直接分出的分支。relation 为 branch 表示本会话的分支，source 表示来源。query 可用部分名称，after 使用 nextAfter。",
-        {"type":"object","properties":{"query":{"type":"string"},"after":{"type":"string"}},"additionalProperties":False},
+    reg.add(Tool("list_project_conversations",
+        "按标题查同项目会话、实时运行阶段与最近活动。默认 scope=\"project\" 查同项目及本会话直接分出/交接的会话；"
+        "传 scope=\"all\" 可只读查看全部活跃项目和普通无项目会话（附带 projects 项目目录），也可传 project_id 精确筛选目标项目（支持项目 ID 或准确项目名）。"
+        "查对方最新回复与实时工具/文件进展用 read_shared_conversation。relation 含 branch/handoff/source/peer/cross_project。query 可用部分名称，after 使用 nextAfter。",
+        {"type":"object","properties":{
+            "query":{"type":"string"},
+            "after":{"type":"string"},
+            "scope":{"type":"string","enum":["project","all"]},
+            "project_id":{"type":"string"},
+        },"additionalProperties":False},
         lambda **kwargs:shared_conversations.tool_list(repo_root, **kwargs), zone="offflow", readonly=True, kind="read"))
     reg.add(Tool("read_shared_conversation",
-        "给出 conversation_id 查询同项目其他会话（含来源）或本会话直接分支的最新公开问答。"
-        "progress.checkout 是主仓，progress.additionalCheckouts 是双方可读的附加仓。逐仓看 repositoryName、工作树、改动和草稿。"
-        "progress.runTask 是本次运行已选的任务。"
-        "工作树可以复用，以查询时的名称和任务为准，上一条回复可能属于另一棵树。"
-        "核实对方操作可在 search_conversation_history 和 read_action_evidence 传同一个 conversation_id。"
-        "需要最新进度请重查，别用本会话的 Git 状态推断对方。省略编号只看分叉前的来源记录。"
-        "更早记录用 nextBefore 作为 before，长正文用 position 和 nextOffset 作为 offset。"
-        "翻页携带 generation。earlierSource 是上一层分支来源。返回历史引用。",
-        {"type":"object","properties":{"conversation_id":{"type":"string"},"before":{"type":"integer"},"generation":{"type":"string"},
-            "position":{"type":"integer"},"offset":{"type":"integer"}},"additionalProperties":False},
+        "给出 conversation_id 只读查询其他会话的最新公开问答与实时执行状态（同项目、直接派生会话默认可读；跨项目或其他普通会话传 cross_project=true 即可只读查看）。"
+        "传 wait_ms（0..30000）可在对方运行中时由宿主原生等待其阶段推进、收尾或等待用户，避免用终端 sleep 轮询。"
+        "progress 返回实时 state、phase、elapsedSec、lastAction、recentActions（脱敏工具轨迹，无私密输出），以及双方均可读的 progress.checkout / additionalCheckouts（工作树、改动和草稿）与 progress.runTask。"
+        "核实同项目对方原动作可在 search_conversation_history 和 read_action_evidence 传同一个 conversation_id。"
+        "省略 conversation_id 只看分叉前的来源记录。更早记录用 nextBefore 作为 before，长正文用 position 和 nextOffset 作为 offset；翻页携带 generation。",
+        {"type":"object","properties":{
+            "conversation_id":{"type":"string"},
+            "before":{"type":"integer"},
+            "generation":{"type":"string"},
+            "position":{"type":"integer"},
+            "offset":{"type":"integer"},
+            "cross_project":{"type":"boolean"},
+            "wait_ms":{"type":"integer","minimum":0,"maximum":30000},
+        },"additionalProperties":False},
         lambda **kwargs:shared_conversations.tool_read(repo_root, **kwargs), zone="offflow", readonly=True, kind="read"))
     from .discussions import tool_read as read_discussion
     reg.add(Tool('read_discussion_background','分页读取用户确认带入本会话的静态文字背景。不是源会话完整记录或当前状态；不会获得原项目资料或执行权限。只在需要核对背景时用，offset使用nextOffset。',{'type':'object','properties':{'offset':{'type':'integer'}}},lambda offset=0:read_discussion(repo_root,offset),zone='offflow',readonly=True,kind='read'))

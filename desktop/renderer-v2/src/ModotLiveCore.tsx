@@ -192,6 +192,7 @@ export function SmoothRunStage({
   interjectionAck = false,
   interjectionPhase,
   freshEnter = false,
+  resumedMount = false,
   exitSnapshot,
   children,
 }: {
@@ -203,6 +204,7 @@ export function SmoothRunStage({
   interjectionAck?: boolean;
   interjectionPhase?: EyeChoreographyPhase;
   freshEnter?: boolean;
+  resumedMount?: boolean;
   exitSnapshot?: SmoothStageExitSnapshot;
   children: ReactNode;
 }) {
@@ -544,6 +546,7 @@ export function SmoothRunStage({
       data-interjection-ack={!exiting && interjectionAck ? "true" : undefined}
       data-interjection-phase={!exiting ? interjectionPhase : undefined}
       data-fresh-enter={!exiting && freshEnter ? "true" : undefined}
+      data-resumed-mount={!exiting && resumedMount ? "true" : undefined}
       aria-hidden={exiting || undefined}
     >
       <div ref={innerRef} className="modot-run-stage-inner">

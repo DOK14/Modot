@@ -727,6 +727,14 @@ def _record_cli_submission(a, _sess, task, *, _asked_before, _native_l0, _iw):
             public_text = {"recordText": _bubble} if _display is not None and len(_bubble) > 2000 else {}
             if _message_attachments:
                 public_text["attachments"] = _message_attachments
+            _relayed_raw = os.environ.pop("HARNESS_RELAYED_FROM", None)
+            if _relayed_raw:
+                try:
+                    _relayed = json.loads(_relayed_raw)
+                    if isinstance(_relayed, dict) and _relayed.get("conversationId") and _relayed.get("title"):
+                        public_text["relayedFrom"] = _relayed
+                except Exception:
+                    pass
             _user_event = _sess.emit("user", text=_bubble[:2000], truncated=len(_bubble) > 2000,
                                      full_len=len(_bubble), **public_text)
         except Exception:
