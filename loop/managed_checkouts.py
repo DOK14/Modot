@@ -11,11 +11,15 @@ from .windows_paths import io_path, resolve_path
 
 
 def checkout_root():
-    data = W.P.data_root().resolve()
-    root = data.with_name(data.name + "-conversation-worktrees")
-    if root.resolve() != root:
-        raise W.Problem("workspace_moved", "对话工作树根目录已重定向", 409)
-    return root
+    from . import session_folders
+
+    return session_folders.sessions_root()
+
+
+def legacy_checkout_root():
+    from . import session_folders
+
+    return session_folders.legacy_checkout_root()
 
 
 def source_lock(path, *, timeout=10):
@@ -92,42 +96,48 @@ def _copy_pending(source, target, start, *, relative_path=None):
             raise W.Problem("checkout_copy_failed", f"无法复制 {name}，请检查文件是否仍在或被占用。", 409) from error
 
 
-def _undo_creation(local, destination, branch):
+def _undo_creation(local, destination, branch, *, stop_at=None):
     """只清理本次未创建成功的检出，包括复制过来的未提交内容。"""
+    from . import session_folders
+
     with source_lock(local["path"]):
         W.safe_git(local, ["worktree", "remove", "--force", "--", str(destination)])
         W.safe_git(local, ["branch", "-D", branch])
+    session_folders.prune_empty_worktree_ancestors(destination, stop_at=stop_at)
 
 
-def _create(resource, project_id, name, automatic, *, start=None, pending=None):
+def _create(resource, project_id, name, automatic, *, start=None, pending=None, thread_id=None, session_dir=None):
+    from . import session_folders
+
     local = W.register(resource["path"])
     base = W.git_head(local)
     if not base.get("head") or W.local_writer_root(local["path"]) != Path(local["path"]):
         raise W.Problem("repository_root_required", "独立工作树需要有提交的 Git 项目根目录", 409)
     start = start or base["head"]
-    key = uuid4().hex[:24]
-    destination = checkout_root() / ("chat-" + key)
-    branch = "agent/chat-" + key
-    destination.parent.mkdir(parents=True, exist_ok=True)
+    root_base = checkout_root()
+    destination, branch, allocated_dir = session_folders.allocate_worktree_path(
+        thread_id, project_id, base=root_base, session_dir=session_dir
+    )
     W.safe_git(local, ["worktree", "add", "-b", branch, str(destination), start])
     if pending is not None:
-        pending.callback(_undo_creation, local, destination, branch)
+        pending.callback(_undo_creation, local, destination, branch, stop_at=root_base)
     workspace = W.register(str(destination), "worktree", local["id"])
     if pending is not None:
         pending.callback(W.change_registry, lambda data: data["workspaces"].pop(workspace["id"], None))
     return dict(id=W.digest(str(destination).encode())[:32], path=workspace["path"], name=name,
                 workspaceId=workspace["id"], sourcePath=resource["path"], projectId=project_id,
                 branch=branch, baseBranch=base["branch"], baseCommit=base["head"], startCommit=start,
-                automatic=automatic, active=True, used=True)
+                automatic=automatic, active=True, used=True, _sessionDir=str(allocated_dir))
 
 
-def _from_current(resource, selected, project_id, name, automatic, pending, *, relative_path=None):
+def _from_current(resource, selected, project_id, name, automatic, pending, *, relative_path=None, thread_id=None, session_dir=None):
     """从已选检出的 HEAD 开始，在同一次写入锁内复制它的未提交文件。"""
     with FileLock(W.writer_lock_path(selected["path"])):
         head = W.git_head(selected).get("head")
         if not head:
             return None
-        binding = _create(resource, project_id, name, automatic, start=head, pending=pending)
+        binding = _create(resource, project_id, name, automatic, start=head, pending=pending,
+                          thread_id=thread_id, session_dir=session_dir)
         _copy_pending(selected, binding, head, relative_path=relative_path)
         return binding
 
@@ -135,6 +145,7 @@ def _from_current(resource, selected, project_id, name, automatic, pending, *, r
 def fork_checkouts(parent, pending):
     """按父会话实际选中的代码目录分叉。每次仅锁正在复制的检出，不读取草稿视图。"""
     roots = {}
+    child_session_dir = None
     for selected in projects._scope(parent)["resources"]:
         if selected["kind"] != "code" or selected["permission"] != "read":
             continue
@@ -145,7 +156,11 @@ def fork_checkouts(parent, pending):
             continue
         resource = projects.retained_code(parent["id"], origin)
         with source_lock(resource["path"]):
-            roots[origin] = _from_current(resource, selected, parent["projectId"], "分支工作树", True, pending)
+            created = _from_current(resource, selected, parent["projectId"], "分支工作树", True, pending,
+                                    session_dir=child_session_dir)
+            if created is not None and child_session_dir is None:
+                child_session_dir = created.get("_sessionDir")
+            roots[origin] = created
     return roots
 
 
@@ -225,11 +240,16 @@ def ensure_for_action(thread, resource, *, relative_path=None):
         if active and active.get("active"):
             return active["id"]
         target = _from_current(resource, resource, current["projectId"], "自动工作树", True, pending,
-                               relative_path=relative_path)
+                               relative_path=relative_path, thread_id=current["id"])
         if not target:
             return origin
+        target_session_dir = target.pop("_sessionDir", None)
         pending.pop_all()
+        if target_session_dir and not current.get("sessionDir"):
+            W.change_registry(lambda data: data["threads"][current["id"]].setdefault("sessionDir", target_session_dir))
         _switch_during_run(current, resource, target, "auto")
+        from . import session_folders
+        session_folders.refresh_indexes(base=checkout_root(), project_id=current.get("projectId"))
         return target["id"]
 
 
@@ -248,14 +268,18 @@ def switch(thread, resource, body, sv, *, during_run=False):
             source = body.get("source", "committed")
             if source == "current":
                 selected = trees.current_workspace(thread, resource)
-                target = _from_current(resource, selected, thread["projectId"], name.strip(), False, pending)
+                target = _from_current(resource, selected, thread["projectId"], name.strip(), False, pending,
+                                       thread_id=ident)
                 if not target:
                     raise W.Problem("repository_root_required", "独立工作树需要有提交的 Git 项目根目录", 409)
                 pending.pop_all()
             elif source == "committed":
-                target = _create(resource, thread["projectId"], name.strip(), False)
+                target = _create(resource, thread["projectId"], name.strip(), False, thread_id=ident)
             else:
                 raise W.Problem("invalid_source", "请选择从当前内容或从已提交版本创建")
+            target_session_dir = target.pop("_sessionDir", None)
+            if target_session_dir and not thread.get("sessionDir"):
+                W.change_registry(lambda data: data["threads"][ident].setdefault("sessionDir", target_session_dir))
         elif action == "auto":
             mode = "auto"
             target = next((b for b in _bindings(thread, resource) if b.get("automatic")), None)
@@ -280,6 +304,9 @@ def switch(thread, resource, body, sv, *, during_run=False):
                 _bind(data["threads"][ident], origin, target, mode, primary=primary)
 
             W.change_registry(bind)
+        if action == "create":
+            from . import session_folders
+            session_folders.refresh_indexes(base=checkout_root(), project_id=thread.get("projectId"))
         return choices(projects.conversation(ident), resource)
 
 

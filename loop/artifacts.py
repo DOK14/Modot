@@ -206,6 +206,12 @@ def publish(
                 ][-1].update(state="ready")
             )
             version = dict(version, state="ready")
+            try:
+                if thread.get("sessionDir"):
+                    from . import session_folders
+                    session_folders.sync_conversation_assets(ident)
+            except Exception:
+                pass
         except Exception as error:
             destination.unlink(missing_ok=True)
             W.change_registry(

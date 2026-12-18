@@ -14,7 +14,8 @@ import "./workroom-file-context-menu.css";
 export type WebLinkPage = {kind:"web"; id:string; owner:string; url:string; label:string};
 export type LinkedFileTarget = Extract<ResourceTarget,{kind:"file"}>&{file:LinkedWorkroomFile;agentRequestId?:string};
 export type ImageArtifactPage = {kind:"artifact-image"; id:string; owner:string; label:string; artifactId:string; versionId:string};
-export type ResourceSidePage = WebLinkPage | ImageArtifactPage | {kind:"file"; id:string; owner:string; label:string; target:LinkedFileTarget};
+export type ArtifactSidePage = {kind:"artifact"; id:string; owner:string; label:string; artifactId:string; versionId:string};
+export type ResourceSidePage = WebLinkPage | ImageArtifactPage | ArtifactSidePage | {kind:"file"; id:string; owner:string; label:string; target:LinkedFileTarget};
 export const ResourceLinkOwner = createContext<string | undefined>(undefined);
 
 type LinkActions = {

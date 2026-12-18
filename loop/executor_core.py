@@ -70,6 +70,13 @@ _PRELOAD_GROUP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             re.I,
         ),
     ),
+    (
+        "schedules",
+        re.compile(
+            r"(定时任务|定时计划|定时执行|定时巡检|定期跑|每天.{0,8}(?:跑|执行|检查|汇总)|每周.{0,8}(?:跑|执行|检查|汇总)|(?:list|create|run|toggle)_scheduled_task|scheduled[_\s-]?task)",
+            re.I,
+        ),
+    ),
 )
 
 
@@ -135,6 +142,15 @@ _HISTORY_PLAYBOOK = (
     '③ 需要 AI 自行开启干净独立的新会话承接专项任务或跨项目交接时，调 fork_conversation(title, task, mode="handoff", project_id=...)（默认 mode="handoff" 不拖带冗长旧历史，仅带精炼交接说明；同项目内确需冻结继承旧对话再传 mode="fork"）；'
     '④ 给已有会话发送协同跟进或反馈用 send_to_conversation(conversation_id, message, cross_project=...)（对方忙碌时默认安全排队）。'
     '安全边界：跨项目只读开放；同项目内新建/发送沿用当前权限档位；跨项目新建或发送无论当前权限档位如何都须用户亲自批准。'
+)
+
+_SCHEDULES_PLAYBOOK = (
+    '定时任务能力说明：'
+    '① 先调 list_scheduled_tasks() 获取本机当前时间（nowIso）、默认时区（localTimezone）、当前权限档位、已配置的可用模型档案（availableModels）以及现有计划与运行历史（传 plan_id 可查具体运行记录）；'
+    '② 用户明确要求创建或测试定时任务时，调 create_scheduled_task(...) 提案——可按任务复杂度通过 model_profile_id 为该定时任务单独绑定更经济的模型档案（省略则跟随主模型），调用后会弹出审批卡请用户核对标题、触发时间、任务模型、目标目录、权限上限（mode/write/execute）与任务说明后亲自批准落地；'
+    '③ 用户要求立刻试跑某个计划时，调 run_scheduled_task_now(plan_id=...) 经用户审批后加入本机调度器队列，随后可用 list_scheduled_tasks(plan_id=...) 查询真实分派与运行状态；'
+    '④ 暂停或恢复已有计划用 toggle_scheduled_task(plan_id=..., enabled=true/false)，删除已有计划（可选连带删除关联定时会话）用 delete_scheduled_task(plan_id=..., delete_conversation=true/false)，均须用户亲自批准。'
+    '安全边界：无论当前是否完全访问权限，创建/立即运行/启停/删除定时任务一律弹出审批卡由用户亲自批准；定时任务自身运行期间禁止递归修改或触发定时任务。'
 )
 
 
@@ -374,6 +390,60 @@ class ExecutorCore:
                         mode=dict(type='string', enum=['queued', 'steer'], description='目标会话忙碌时的投递方式：queued=排在当前轮之后（默认），steer=步边界调整')),
                          required=['conversation_id', 'message'], additionalProperties=False),
                     agent_gateway.adapter('conversation-relay'), zone='offflow', kind='lifecycle'))
+                if not thread.get('scheduledRun') and not thread.get('scheduledPlanId'):
+                    registry.add(Tool('list_scheduled_tasks',
+                        '只读查看本机 Modot 所有定时任务计划、默认时区、当前时间与权限档位；传入 plan_id 可查看该计划最近的运行历史与真实分派状态。',
+                        dict(type='object', properties=dict(
+                            plan_id=dict(type='string', description='可选：要查看运行历史的计划 ID'),
+                            runs_limit=dict(type='integer', minimum=1, maximum=20, description='可选：返回运行记录条数，默认 5')),
+                             additionalProperties=False),
+                        agent_gateway.adapter('schedule-list'), zone='offflow', kind='read', readonly=True))
+                    registry.add(Tool('create_scheduled_task',
+                        '向用户发起创建本机定时任务的审批提案（即使完全访问权限也必须由用户在审批卡核对目录、时间与权限上限后亲自批准）。'
+                        '批准后会自动创建计划并建立专属定时会话，到点由本机后台自动运行。先调 list_scheduled_tasks 获取 localTimezone 与 nowIso。',
+                        dict(type='object', properties=dict(
+                            title=dict(type='string', maxLength=100, description='计划标题（1~100 字）'),
+                            instructions=dict(type='string', description='到点自动发送给定时会话的完整任务说明'),
+                            frequency=dict(type='string', enum=['once', 'daily', 'weekly'], description='触发频率：once=单次，daily=每天，weekly=每周'),
+                            time=dict(type='string', description='触发时刻，格式 HH:MM 或 HH:MM:SS（24 小时制）'),
+                            date=dict(type='string', description='frequency="once" 时必填：触发日期 YYYY-MM-DD（须为未来时间）'),
+                            weekday=dict(type='integer', minimum=0, maximum=6, description='frequency="weekly" 时必填：星期几（0=周日，1=周一 … 6=周六）'),
+                            timezone=dict(type='string', description='可选：IANA 时区（如 Asia/Shanghai），省略则使用本机默认时区'),
+                            enabled=dict(type='boolean', description='可选：创建后是否立即启用，默认 true'),
+                            target_scope=dict(type='string', enum=['current', 'project', 'ordinary'], description='可选：执行范围，current=沿用当前会话所属项目或普通目录（默认），project=指定项目，ordinary=普通独立定时目录'),
+                            project_id=dict(type='string', description='可选：目标项目 ID 或精确项目名'),
+                            use_current_worktree=dict(type='boolean', description='可选：是否绑定当前会话正在使用的 Git 工作树，默认 false（绑定项目主目录）'),
+                            mode=dict(type='string', enum=['ask', 'auto', 'full'], description='可选：该计划允许的最高权限档位，不能超过当前全局权限；默认沿用当前档位'),
+                            write=dict(type='boolean', description='可选：是否允许该计划写入文件，默认 false（目标目录须有写授权）'),
+                            execute=dict(type='boolean', description='可选：是否允许该计划运行命令，默认 false（目标目录须有命令授权）'),
+                            model_profile_id=dict(type='string', description='可选：为该定时任务单独指定的模型档案 ID（来自 list_scheduled_tasks 的 availableModels[].id，也可传唯一档案名或模型名）；省略则跟随当前主模型')),
+                             required=['title', 'instructions', 'frequency', 'time'], additionalProperties=False),
+                        agent_gateway.adapter('schedule-create'), zone='offflow', kind='lifecycle'))
+                    registry.add(Tool('run_scheduled_task_now',
+                        '申请立即试跑一个已有的本机定时任务（无论当前权限档位如何都必须由用户亲自批准）。'
+                        '批准后会加入本机调度队列并在 1 秒内派发到该计划专属会话；随后可调 list_scheduled_tasks(plan_id=...) 查真实运行结果。',
+                        dict(type='object', properties=dict(
+                            plan_id=dict(type='string', description='目标定时计划 ID（来自 list_scheduled_tasks 或 create_scheduled_task）'),
+                            expected_revision=dict(type='integer', description='可选：核对计划版本号，防止修改冲突')),
+                             required=['plan_id'], additionalProperties=False),
+                        agent_gateway.adapter('schedule-run-now'), zone='offflow', kind='lifecycle'))
+                    registry.add(Tool('toggle_scheduled_task',
+                        '申请启用或暂停一个已有的本机定时任务（须由用户亲自批准）。',
+                        dict(type='object', properties=dict(
+                            plan_id=dict(type='string', description='目标定时计划 ID'),
+                            enabled=dict(type='boolean', description='true=启用计划，false=暂停计划'),
+                            expected_revision=dict(type='integer', description='可选：核对计划版本号')),
+                             required=['plan_id', 'enabled'], additionalProperties=False),
+                        agent_gateway.adapter('schedule-toggle'), zone='offflow', kind='lifecycle'))
+                    registry.add(Tool('delete_scheduled_task',
+                        '申请永久删除一个已有的本机定时任务计划（默认连带永久删除其专属定时会话与历史记录，须由用户亲自核对审批卡后批准）。'
+                        '删除前若该计划正在运行须先停止。',
+                        dict(type='object', properties=dict(
+                            plan_id=dict(type='string', description='目标定时计划 ID（来自 list_scheduled_tasks）'),
+                            delete_conversation=dict(type='boolean', description='可选：是否同时永久删除关联的定时会话与聊天记录，默认 true；false 则保留为普通历史会话'),
+                            expected_revision=dict(type='integer', description='可选：核对计划版本号')),
+                             required=['plan_id'], additionalProperties=False),
+                        agent_gateway.adapter('schedule-delete'), zone='offflow', kind='lifecycle'))
         has_checkout = ordinary_conversation and any(
             r.get('kind') == 'code' and r.get('permission') == 'read'
             for r in (projects.resource_snapshot(thread) or {}).get('resources', ()))
@@ -570,6 +640,11 @@ class ExecutorCore:
         if desktop:
             groups['desktop'] = desktop
             desktop_hint = 'desktop=桌面应用与内置浏览器观测/开页/操控（UIA/CDP/单窗抓图/正文读取/真键鼠接管与等待）；'
+        schedules = advertised & {'list_scheduled_tasks', 'create_scheduled_task', 'run_scheduled_task_now', 'toggle_scheduled_task', 'delete_scheduled_task'}
+        schedules_hint = ''
+        if schedules:
+            groups['schedules'] = schedules
+            schedules_hint = 'schedules=定时任务查询/创建/立即试跑/启停/删除（须用户亲自审批）；'
         core = advertised & {
             'ask_human','read_project_resource','read_image','transcribe_image','inspect_code','search_project_code',
             'read_check_output','edit_project_file','write_project_file','run_project_check','stop_project_check',
@@ -725,6 +800,7 @@ class ExecutorCore:
                 'workroom': _WORKROOM_PLAYBOOK,
                 'artifacts': _ARTIFACTS_PLAYBOOK,
                 'history': _HISTORY_PLAYBOOK,
+                'schedules': _SCHEDULES_PLAYBOOK,
             }
             if group in machine_guides:
                 return dict(
@@ -754,7 +830,7 @@ class ExecutorCore:
             'verification=验收清单与完整检查队列；'
             'workroom=测试工作间模板与复用环境；'
             'recovery=文件历史与恢复；'
-            f'debug=Python 断点调试；{app_short}{desk_short}{subtasks_hint}'
+            f'debug=Python 断点调试；{app_short}{desk_short}{subtasks_hint}{schedules_hint}'
             'memory=长期记忆检索/提案；'
             f'{skill_hint}artifacts=产物回读/抽帧导出/图片变换{imagine_hint}；'
             f'history=历史轮次/用量拆解与证据{fork_hint}；'
@@ -825,6 +901,8 @@ class ExecutorCore:
                     '\n需要查看、点击、测试 Windows 桌面应用、外部浏览器或 Modot 内置浏览器网页时，'
                     '调 use_tool_group(group="desktop") 加载桌面操控工具与操作细则（勿声称无法操作桌面，也勿用终端搜安装目录代替观测）。'
                 )
+        if 'list_scheduled_tasks' in advertised_tools and 'schedules' in active_groups:
+            text += '\n【定时任务工具已就绪（无需再开 schedules 工具组）】' + _SCHEDULES_PLAYBOOK
         if self.worker_options:
             text += ('\n任务核心用用户选定的另一模型补足父核心不擅长的专项能力。'
                      '子 Agent 沿用父核心的主模型配置，代劳父核心能做的耗时工作。'

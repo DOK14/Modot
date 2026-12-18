@@ -121,7 +121,10 @@ export function LegacyContextButton({id,runId,limit,modelWindow,disabled,onLimit
     ? contextRoles.find(([key])=>key===request.role)?.[1] : undefined;
   const capacity=request?.capacity;
   const windowSize=capacity?.capacity;
-  const ratio=windowSize?capacity.estimatedTotal/windowSize:0;
+  const ratio=windowSize?Math.max(0,capacity.estimatedTotal/windowSize):0;
+  const usageTone=ratio>=0.9?"danger":ratio>=0.6?"warn":"ok";
+  const ringCircumference=47.124;
+  const visibleArc=ratio>0?Math.max(0.06,Math.min(1,ratio)):0;
   // 占用文字按实际估算比例显示。模型窗口未知时，分项占比以本次估算总量为基准。
   const percent=(n:number)=>`${(n*100).toFixed(1)}%`;
   const text=windowSize?`估算占用 ${percent(ratio)}，${compactTokens.format(capacity.estimatedTotal)} / ${compactTokens.format(windowSize)} token`:'上下文用量';
@@ -149,9 +152,10 @@ export function LegacyContextButton({id,runId,limit,modelWindow,disabled,onLimit
     if(pointer.current===null)saveAfterInput();
   };
   return <div className="composer-context" ref={root} onKeyDown={e=>{if(open&&e.key==="Escape"){e.stopPropagation();close();}}}>
-    <button ref={trigger} type="button" id="ctxbtn" className="cring" onClick={()=>setOpen(!open)} title={text}
+    <button ref={trigger} type="button" id="ctxbtn" className="cring" data-usage-tone={usageTone}
+      data-usage-empty={ratio===0?"true":undefined} onClick={()=>setOpen(!open)} title={text}
       aria-label="上下文用量" aria-expanded={open} aria-controls={panelId}>
-      <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true"><circle className="cring-bg" cx="10" cy="10" r="8"/><circle className="cring-fg" cx="10" cy="10" r="8" strokeDasharray={`${Math.min(1,ratio)*50.265} 50.265`}/></svg>
+      <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true"><circle className="cring-bg" cx="10" cy="10" r="7.5"/><circle className="cring-fg" cx="10" cy="10" r="7.5" strokeDasharray={`${visibleArc*ringCircumference} ${ringCircumference}`}/></svg>
     </button>
     {open&&<section id={panelId} ref={panel} tabIndex={-1} className="context-popover" role="dialog" aria-label="上下文用量">
       <header><strong>上下文用量</strong><button type="button" onClick={close} aria-label="关闭上下文用量">×</button></header>

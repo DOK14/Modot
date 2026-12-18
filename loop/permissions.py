@@ -438,6 +438,18 @@ def bind_intent(run_id, session_id, user_text, *, verified=True, delegation_id=N
         if verified and not parent and user_text:
             row["humanInput"] = user_text
             requests = requests + [user_text]
+        elif (
+            verified
+            and not parent
+            and not user_text
+            and previous.get("intentVersion") == 1
+            and not previous.get("intentUnavailable")
+            and isinstance(previous.get("humanInput"), str)
+            and previous["humanInput"]
+        ):
+            # 断点续跑 / 审批后恢复 / 桌面交回等同会话续接没有新文本输入，沿用上一轮已核验的用户原话，
+            # 避免 read_local_file 等依赖 live_guard 的工具在续跑后误报「无法核对本轮用户消息」。
+            row["humanInput"] = previous["humanInput"]
         if delegation_id:
             from . import delegations
             value = delegations.load(session_id, delegation_id)
@@ -804,6 +816,8 @@ def rule_review(action):
         if action.get("crossProject"):
             return dict(decision="human", reason="跨项目新建或转发协同会话必须由用户亲自批准")
         return dict(decision="allow", reason="规则引擎：同项目内协同会话创建与消息转发直接放行")
+    if kind in {"scheduled-task-create", "scheduled-task-run", "scheduled-task-toggle", "scheduled-task-delete"}:
+        return dict(decision="human", reason="创建、立即运行、启停或删除定时任务必须由用户亲自核对并批准")
     # 3. 宿主终端命令分类判定
     if kind == "host-shell":
         argv = action.get("argv")
@@ -1119,6 +1133,18 @@ def approved_by_user(request_id):
     return row.get("state") == "consumed" and row.get("reviewer") in {"human", "session-grant"}
 
 
+def request_overrides(request_id):
+    """Return explicit human-chosen overrides recorded on a consumed human approval."""
+    if not request_id:
+        return {}
+    with database() as db:
+        found = db.execute("SELECT data FROM requests WHERE id=?", (request_id,)).fetchone()
+    row = json.loads(found[0]) if found else {}
+    if row.get("state") == "consumed" and row.get("reviewer") == "human" and isinstance(row.get("humanOverrides"), dict):
+        return dict(row["humanOverrides"])
+    return {}
+
+
 def redeem_shell(config):
     """Redeem this command's single review before the OS process is released."""
     with database() as db:
@@ -1210,6 +1236,17 @@ def route(method, parts, body, query=None):
         note = body.get("note")
         if note is not None and (not isinstance(note, str) or len(note) > 400):
             raise W.Problem("invalid_approval", "拒绝说明须为 400 字以内的文本")
+        has_model_override = "modelProfileId" in body
+        validated_model_pid = None
+        if decision == "allow" and has_model_override:
+            from . import scheduled_execution
+            validated_model_pid, _ = scheduled_execution.confirm_model(body.get("modelProfileId"))
+        has_delete_conv_override = "deleteConversation" in body
+        validated_delete_conv = None
+        if decision == "allow" and has_delete_conv_override:
+            if type(body.get("deleteConversation")) is not bool:
+                raise W.Problem("invalid_approval", "deleteConversation 必须是布尔值")
+            validated_delete_conv = body.get("deleteConversation")
         with database() as db:
             found = db.execute("SELECT data FROM requests WHERE id=?", (parts[0],)).fetchone()
             row = json.loads(found[0]) if found else {}
@@ -1239,6 +1276,10 @@ def route(method, parts, body, query=None):
                             )
                 else:
                     row.update(state="approved", reviewer="human", reason="用户批准一次")
+                    if has_model_override and (row.get("action") or {}).get("kind") == "scheduled-task-create":
+                        row["humanOverrides"] = {"modelProfileId": validated_model_pid}
+                    elif has_delete_conv_override and (row.get("action") or {}).get("kind") == "scheduled-task-delete":
+                        row["humanOverrides"] = {"deleteConversation": validated_delete_conv}
                 _put(db, row)
         if not valid:
             raise W.Problem("approval_expired", "请求已变化、过期或已处理", 409)

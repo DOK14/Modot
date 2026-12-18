@@ -681,6 +681,37 @@ module.exports = function install({
     const error=await shell.openPath(expected);
     if(error)throw Error(error);
   });
+  const allowedLocationTargets=new Set([
+    'work-root','projects-root','sessions-root','conversations-root','data-root',
+    'project-source','project-sessions',
+    'conversation-folder','conversation-work-folder','conversation-worktree',
+    'conversation-assets','conversation-artifact','conversation-transcript','conversation-diagnostics',
+  ]);
+  ipcMain.handle('workbench:reveal-location',async(event,selection)=>{
+    origin(event);
+    const {target,projectId,conversationId,worktreeId,artifactId}=selection||{};
+    if(typeof target!=='string'||!allowedLocationTargets.has(target))throw Error('目录定位类型无效');
+    const idOk=v=>v===undefined||v===null||(typeof v==='string'&&/^[A-Za-z0-9._-]{1,100}$/.test(v));
+    if(!idOk(projectId)||!idOk(conversationId)||!idOk(worktreeId)||!idOk(artifactId))throw Error('目录定位参数无效');
+    const body={target,prepare:true};
+    if(projectId)body.projectId=projectId;
+    if(conversationId)body.conversationId=conversationId;
+    if(worktreeId)body.worktreeId=worktreeId;
+    if(artifactId)body.artifactId=artifactId;
+    const result=await request({method:'POST',path:'/api/v2/workroom/locations/resolve',body});
+    if(result.status!==200)throw Error(result.body?.error||'无法定位目标目录');
+    const resolved=result.body?.path;
+    const mode=result.body?.mode==='reveal'?'reveal':'open';
+    if(typeof resolved!=='string'||!path.isAbsolute(resolved))throw Error('无法核对目标路径');
+    const real=fs.realpathSync(resolved);
+    if(mode==='reveal'){
+      shell.showItemInFolder(real);
+    }else{
+      const error=await shell.openPath(real);
+      if(error)throw Error(error);
+    }
+    return {ok:true,path:real,label:result.body?.label||''};
+  });
   ipcMain.handle('workbench:choose-editor',async event=>{
     origin(event);
     const executable=await externalEditor.choose();

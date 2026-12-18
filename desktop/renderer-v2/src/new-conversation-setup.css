@@ -210,6 +210,7 @@
   font:inherit;
   background:transparent;
   color:var(--fg-default);
+  caret-color:var(--fg-default);
 }
 .restored-legacy .new-conversation-toolbar {
   justify-content:flex-end;

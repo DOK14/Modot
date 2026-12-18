@@ -8,8 +8,10 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import socket
+import ssl
 import stat
 import threading
 import time
@@ -119,12 +121,109 @@ def _project_grant(session_id, project_id):
     return primary, resource["id"], resource["path"], resource.get("permissionAt")
 
 
+_CLONE_VALUE_FLAGS = frozenset({
+    "-b", "--branch", "--depth", "-o", "--origin", "--shallow-since", "--shallow-exclude", "--filter",
+})
+_CLONE_BOOL_FLAGS = frozenset({
+    "--single-branch", "--no-single-branch", "--recursive", "--recurse-submodules",
+    "--no-tags", "--tags", "-q", "--quiet", "-v", "--verbose", "--progress",
+    "--no-checkout", "-n", "--shallow-submodules", "--ipv4", "-4", "--ipv6", "-6",
+})
+_GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
+_SHELL_META_RE = re.compile(r"[;|&`\r\n<>]|\$\(")
+
+
+def parse_git_source(raw):
+    """Parse a raw HTTPS/SSH repo URL or a `git clone ...` command safely without shell execution."""
+    if not isinstance(raw, str):
+        raise W.Problem("invalid_repository_url", "请输入仓库 HTTPS / SSH 地址或 git clone 命令")
+    text = raw.strip()
+    if not text or len(text) > 1536 or _SHELL_META_RE.search(text):
+        raise W.Problem("invalid_repository_url", "仓库地址或 git clone 命令包含不支持的字符")
+
+    suggested_name = None
+    branch_hint = None
+    url_token = text
+
+    if re.match(r"^(?:git(?:\.exe)?\s+clone)(?:\s|$)", text, re.IGNORECASE):
+        try:
+            tokens = shlex.split(text, posix=True)
+        except ValueError as error:
+            raise W.Problem("invalid_repository_url", "git clone 命令引号未闭合，请检查输入") from error
+        if len(tokens) < 3 or tokens[0].lower() not in {"git", "git.exe"} or tokens[1].lower() != "clone":
+            raise W.Problem("invalid_repository_url", "请输入有效的 git clone 命令或仓库地址")
+        positional = []
+        idx = 2
+        after_sep = False
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if not after_sep and tok == "--":
+                after_sep = True
+                idx += 1
+                continue
+            if not after_sep and tok.startswith("-"):
+                flag, eq, val = tok.partition("=")
+                if flag in _CLONE_VALUE_FLAGS:
+                    if not eq:
+                        if idx + 1 >= len(tokens):
+                            raise W.Problem("invalid_repository_url", f"git clone 参数 {flag} 缺少值")
+                        val = tokens[idx + 1]
+                        idx += 2
+                    else:
+                        idx += 1
+                    if flag in ("-b", "--branch") and val:
+                        branch_hint = val
+                    continue
+                if flag in _CLONE_BOOL_FLAGS and not eq:
+                    idx += 1
+                    continue
+                raise W.Problem("invalid_repository_url", f"出于安全隔离考虑，暂不支持 git clone 参数 {flag}")
+            positional.append(tok)
+            idx += 1
+        if not 1 <= len(positional) <= 2:
+            raise W.Problem("invalid_repository_url", "未能从 git clone 命令中识别出唯一的仓库地址")
+        url_token = positional[0].strip()
+        if len(positional) == 2:
+            suggested_name = positional[1].strip()
+            work_folders.validate_name(suggested_name)
+
+    if url_token.startswith("git@") or url_token.startswith("ssh://"):
+        from .repository_ssh import source
+        normalized, host, default_name, _, _ = source(url_token)
+        return dict(url=normalized, host=host, private=True, mode="ssh",
+                    suggestedName=suggested_name or default_name,
+                    explicitName=suggested_name, branchHint=branch_hint)
+    normalized, host, default_name = source_url(url_token)
+    return dict(url=normalized, host=host, private=False, mode="https",
+                suggestedName=suggested_name or default_name,
+                explicitName=suggested_name, branchHint=branch_hint)
+
+
 class Destination:
-    def __init__(self, url, name=None, *, private=False, session_id=None, project_id=None):
+    def __init__(self, url, name=None, *, private=False, session_id=None, project_id=None,
+                 destination_dir=None, github_source=None):
         if os.name != "nt":
             raise W.Problem("unsupported_platform", "仓库导入需要 Windows AppContainer", 501)
         self.private = private
-        if private:
+        self.github_auth_source = None
+        if github_source is not None:
+            if not isinstance(github_source, dict):
+                raise W.Problem("invalid_repository_url", "GitHub 仓库来源无效")
+            repo = github_source.get("repository")
+            if not isinstance(repo, str) or not _GITHUB_REPO_RE.fullmatch(repo) or repo.endswith(("/.", "/..")):
+                raise W.Problem("invalid_repository_url", "GitHub 仓库名称无效")
+            is_priv = bool(github_source.get("private"))
+            self.url = f"https://github.com/{repo}.git"
+            self.host = "github.com"
+            fallback = repo.split("/", 1)[1].removesuffix(".git")
+            self.private = False
+            if is_priv:
+                pid = github_source.get("pluginId")
+                server = github_source.get("server")
+                if not isinstance(pid, str) or not pid or not isinstance(server, str) or not server:
+                    raise W.Problem("plugin_auth_required", "请先连接 GitHub 账号后再导入私有仓库", 401)
+                self.github_auth_source = (pid, server, repo)
+        elif private:
             from .repository_ssh import source
             self.url, self.host, fallback, self.remote_path, self.port = source(url)
         else:
@@ -135,11 +234,26 @@ class Destination:
             raise W.Problem("invalid_name", "请选择项目文件夹名称")
         self.session_id = session_id
         self.project_id = project_id
+        self.destination_dir = None
         if project_id:
             self.grant = _project_grant(session_id, project_id)
             _, self.resource_id, path, _ = self.grant
             self.base = self.root = Path(path)
             self.revision = W.digest(json.dumps(self.grant).encode())
+        elif destination_dir is not None:
+            if not isinstance(destination_dir, str) or not Path(destination_dir).is_absolute():
+                raise W.Problem("destination_not_authorized", "请选择有效的本地保存目录", 403)
+            try:
+                resolved = Path(destination_dir).resolve(strict=True)
+                if not resolved.is_dir():
+                    raise ValueError("not dir")
+            except (OSError, ValueError, RuntimeError) as error:
+                raise W.Problem("destination_not_authorized", "所选保存目录不存在或无法访问", 403) from error
+            if resolved.is_relative_to(W.P.app_root().resolve()):
+                raise W.Problem("destination_not_authorized", "请选择 Modot 程序目录之外的本地保存目录", 403)
+            self.root = self.base = resolved
+            self.destination_dir = str(resolved)
+            self.revision = W.digest(str(resolved).encode("utf-8"))
         else:
             settings = work_folders.settings()
             self.revision = settings["selectionRevision"]
@@ -154,6 +268,8 @@ class Destination:
     def check(self, base_identity=None):
         if self.project_id:
             changed = _project_grant(self.session_id, self.project_id) != self.grant
+        elif self.destination_dir is not None:
+            changed = False
         else:
             settings = work_folders.settings()
             changed = settings["selectionRevision"] != self.revision or Path(settings["path"]) != self.root
@@ -275,6 +391,104 @@ def _run_git(arguments, cwd, env, profile, checkout, check, *, network=False):
     return bytes(output[0])
 
 
+def _fetch_github_bundle(destination, bundle, check):
+    """Fetch a private GitHub repo's default branch into a Git bundle on the host using GitHub App OAuth.
+
+    No OAuth token ever enters the AppContainer sandbox or `.git/config`, and no objects are unpacked on the host.
+    """
+    from . import plugin_connections
+    try:
+        from dulwich.client import Urllib3HttpGitClient
+        from dulwich.errors import GitProtocolError, NotGitRepository
+        from dulwich.object_store import ObjectStoreGraphWalker
+        from dulwich.refs import check_ref_format
+        import urllib3
+    except ImportError as error:
+        raise W.Problem("import_git_unavailable", "GitHub 私有仓库传输组件缺失，请修复 Modot 运行环境。", 503) from error
+
+    check()
+    pid, server, repo = destination.github_auth_source
+    value, endpoint = plugin_connections.target(pid, server)
+    auth = plugin_connections.github_account_authorization(value, endpoint)
+    token = auth.removeprefix("Bearer ").strip()
+    if not token:
+        raise W.Problem("plugin_auth_required", "GitHub 账号授权已失效，请重新登录", 401)
+
+    pool = urllib3.PoolManager(
+        cert_reqs="CERT_REQUIRED",
+        ssl_context=ssl.create_default_context(),
+        retries=urllib3.Retry(total=0, redirect=False),
+    )
+    client = Urllib3HttpGitClient(
+        "https://github.com",
+        pool_manager=pool,
+        username="x-access-token",
+        password=token,
+        thin_packs=False,
+        include_tags=False,
+        quiet=True,
+        timeout=25,
+    )
+    heads = set()
+    try:
+        with bundle.open("xb") as stream:
+            def wants(refs, depth=None):
+                check()
+                head = refs.get(b"HEAD")
+                if not head or not re.fullmatch(b"[a-f0-9]{40}|[a-f0-9]{64}", head):
+                    raise W.Problem("import_checkout", "远端没有可检出的默认提交", 409)
+                heads.update(
+                    ref for ref, oid in refs.items()
+                    if oid == head and ref.startswith(b"refs/heads/")
+                    and len(ref) < 1024 and check_ref_format(ref)
+                )
+                if not heads or sum(map(len, heads)) > 1048576:
+                    raise W.Problem("import_checkout", "远端默认分支引用无效或过大", 409)
+                stream.write(b"# v2 git bundle\n" if len(head) == 40 else b"# v3 git bundle\n@object-format=sha256\n")
+                for ref in sorted(heads):
+                    stream.write(head + b" " + ref + b"\n")
+                stream.write(b"\n")
+                return [head]
+
+            def receive(block):
+                check()
+                if stream.tell() + len(block) > 512 * 1024 * 1024:
+                    raise W.Problem("import_capacity", "私库默认分支传输超过 512 MiB，未建立项目", 413)
+                return stream.write(block)
+
+            result = client.fetch_pack(
+                f"/{repo}.git".encode("ascii"),
+                wants,
+                ObjectStoreGraphWalker([], lambda _: []),
+                receive,
+                protocol_version=0,
+            )
+        branch = result.symrefs.get(b"HEAD")
+        if branch is None and len(heads) == 1:
+            branch = next(iter(heads))
+        if branch not in heads or branch.removeprefix(b"refs/heads/").startswith(b"-"):
+            raise W.Problem("import_checkout", "无法确定远端默认分支，未建立项目", 409)
+        check()
+        return branch.removeprefix(b"refs/heads/").decode("utf-8"), result.refs[b"HEAD"].decode("ascii")
+    except W.Problem:
+        raise
+    except (NotGitRepository, GitProtocolError) as error:
+        text = str(error).lower()
+        if "401" in text or "unauthorized" in text:
+            raise W.Problem("github_auth_expired", "GitHub 账号授权已失效，请前往插件页重新连接 GitHub 账号。", 401) from None
+        if "403" in text or "404" in text or "forbidden" in text or "not found" in text:
+            raise W.Problem(
+                "github_clone_permission",
+                "当前 GitHub 授权暂未开通该私有仓库的代码读取权限，可在 GitHub 应用设置补充「Contents: Read」权限，或改用 SSH 地址导入。",
+                403,
+            ) from None
+        raise W.Problem("import_network", "GitHub 私有仓库拉取失败，请检查网络连接与授权状态。", 502) from None
+    except Exception:
+        raise W.Problem("import_network", "无法连接 GitHub 拉取私有仓库，请检查网络与代理设置。", 502) from None
+    finally:
+        pool.clear()
+
+
 def _download(destination, stage, profile, check):
     from .safe_executor import _acl
     from .contain import sid_str
@@ -307,7 +521,16 @@ def _download(destination, stage, profile, check):
     clone = ["clone", "--single-branch", "--no-tags", "--no-recurse-submodules", "--template=", "--ref-format=reftable"]
     addresses = public_addresses(destination.host, check)
     expected_head = None
-    if destination.private:
+    if destination.github_auth_source:
+        bundle = stage / "received.bundle"
+        with network_activity.observe('repository', destination.host, 'GitHub OAuth HTTPS') as observed:
+            ref, expected_head = _fetch_github_bundle(destination, bundle, check)
+            observed('received')
+        _acl(bundle, sid, "R", recursive=False)
+        _run_git(arguments + ["-c", "protocol.file.allow=always"] + clone + ["--branch", ref, "--", str(bundle), "."],
+                 checkout, env, profile, checkout, check)
+        _run_git(arguments + ["remote", "set-url", "origin", destination.url], checkout, env, profile, checkout, check)
+    elif destination.private:
         from .repository_ssh import fetch_bundle
         bundle = stage / "received.bundle"
         with network_activity.observe('repository', destination.host, 'SSH') as observed:
@@ -401,8 +624,10 @@ def import_project(destination, stopped, permission_revision):
                     ownership = dict(project=project, projectId=project["id"], resourceId=project["folderResourceId"])
             result = dict(ok=True, **ownership,
                         destination=str(destination.target), url=destination.url, head=head, branch=branch,
-                        shallow=not destination.private,
-                        isolation="ssh-transport-appcontainer-checkout" if destination.private else "appcontainer-public-https",
+                        shallow=not destination.private and not destination.github_auth_source,
+                        isolation=("github-oauth-appcontainer-checkout" if destination.github_auth_source
+                                   else "ssh-transport-appcontainer-checkout" if destination.private
+                                   else "appcontainer-public-https"),
                         notice=("已导入当前项目，可在本会话按 relativePath 读取仓库。" if destination.project_id
                                 else "已登记为项目。可在工作间查看代码。"))
         except (OSError, ValueError, RuntimeError) as error:
@@ -504,13 +729,167 @@ def stop_owned():
             stop.set()
 
 
-def route(method, parts, body):
+def _local_github_projects():
+    """Map lowercased GitHub `owner/repo` -> active Modot project summary for duplicate detection."""
+    from . import github_workroom
+
+    matched = {}
+    for proj in (W.registry().get("projects") or {}).values():
+        if not isinstance(proj, dict) or proj.get("removed") or proj.get("kind") == "subtask":
+            continue
+        resources = proj.get("resources") or {}
+        folder_id = proj.get("folderResourceId")
+        res = resources.get(folder_id) if folder_id else None
+        if not isinstance(res, dict) or not res.get("path"):
+            res = next((r for r in resources.values() if isinstance(r, dict) and r.get("kind") == "code" and r.get("path")), None)
+        if not res:
+            continue
+        path = Path(res["path"])
+        if not (path / ".git").exists():
+            continue
+        try:
+            out = W.git({"path": str(path)}, ["remote", "get-url", "origin"], check=False)
+            if out.returncode == 0:
+                repo = github_workroom.remote_repository(out.stdout.decode("utf-8", "replace").strip())
+                if repo:
+                    matched.setdefault(repo.casefold(), {"id": proj["id"], "name": proj.get("name") or repo})
+        except Exception:
+            continue
+    return matched
+
+
+def github_sources(query=None):
+    """Detect a connected GitHub MCP plugin account and list repositories authorized for Modot."""
+    from . import plugin_connections, plugins
+
+    query = query or {}
+    state = plugins.state().get("plugins") or {}
+    chosen = None
+    installed_plugin_id = None
+    for pkg in sorted((p for p in state.values() if isinstance(p, dict) and not p.get("removed")),
+                      key=lambda p: p.get("installedAt", 0), reverse=True):
+        endpoint = next(
+            (s for s in pkg.get("servers", [])
+             if s.get("supported") and s.get("url") == plugin_connections.GITHUB_RESOURCE),
+            None,
+        )
+        if not endpoint:
+            continue
+        if installed_plugin_id is None:
+            installed_plugin_id = pkg["id"]
+        if pkg.get("connections", {}).get(endpoint["name"], {}).get("method") == "github-device":
+            chosen = (pkg, endpoint)
+            break
+
+    if chosen is None:
+        return {
+            "connected": False,
+            "pluginInstalled": installed_plugin_id is not None,
+            "pluginId": installed_plugin_id,
+            "installations": [],
+            "repositories": [],
+            "nextPage": None,
+        }
+
+    pkg, endpoint = chosen
+    pid, server, rev = pkg["id"], endpoint["name"], pkg["revision"]
+    account = plugin_connections.github_access(pid, server, "github-account", {"revision": [str(rev)], "page": ["1"]})
+    installations = account.get("installations") or []
+    raw_inst = (query.get("installationId") or [None])[0]
+    selected = None
+    if raw_inst and re.fullmatch(r"[1-9][0-9]{0,14}", str(raw_inst)):
+        selected = next((i for i in installations if i["id"] == int(raw_inst)), None)
+    if selected is None:
+        selected = next((i for i in installations if i["owner"].casefold() == account["login"].casefold()), None)
+    if selected is None and installations:
+        selected = installations[0]
+
+    raw_page = (query.get("page") or ["1"])[0]
+    page_str = str(raw_page) if re.fullmatch(r"[1-9][0-9]{0,14}", str(raw_page)) else "1"
+    repos_out = []
+    next_page = None
+    if selected is not None:
+        page_data = plugin_connections.github_access(
+            pid, server, "github-repositories",
+            {"revision": [str(rev)], "installationId": [str(selected["id"])], "page": [page_str]},
+        )
+        local_map = _local_github_projects()
+        for row in page_data.get("repositories") or []:
+            full = row["fullName"]
+            imported = local_map.get(full.casefold())
+            repos_out.append({
+                "fullName": full,
+                "name": full.split("/", 1)[1],
+                "private": bool(row["private"]),
+                "httpsUrl": f"https://github.com/{full}.git",
+                "sshUrl": f"git@github.com:{full}.git",
+                "importedProjectId": imported["id"] if imported else None,
+                "importedProjectName": imported["name"] if imported else None,
+            })
+        next_page = page_data.get("nextPage")
+
+    return {
+        "connected": True,
+        "pluginInstalled": True,
+        "pluginId": pid,
+        "server": server,
+        "revision": rev,
+        "login": account["login"],
+        "installUrl": account.get("installUrl"),
+        "manageUrl": selected.get("manageUrl") if selected else account.get("installUrl"),
+        "installations": installations,
+        "selectedInstallationId": selected["id"] if selected else None,
+        "repositories": repos_out,
+        "nextPage": next_page,
+    }
+
+
+def route(method, parts, body, query=None):
+    if parts == ["github-sources"] and method == "GET":
+        return 200, github_sources(query)
+    if parts == ["ssh-identities"]:
+        from . import ssh_identities
+        if method == "GET":
+            return 200, {"identities": ssh_identities.list_public()}
+        if method == "POST":
+            if body.get("operation") != "create" or body.get("confirm") is not True:
+                raise W.Problem("confirmation", "请确认创建新的本机 SSH 密钥", 403)
+            return 200, {"identity": ssh_identities.create_public()}
     if not parts and method == "POST":
-        if (body.get("confirm") is not True or "workFolderRevision" not in body
-                or set(body) - {"url", "name", "confirm", "workFolderRevision", "_request_id"}):
+        allowed_fields = {
+            "url", "name", "confirm", "workFolderRevision", "destinationDir",
+            "sshIdentityId", "githubSource", "_request_id",
+        }
+        has_work_rev = "workFolderRevision" in body and body.get("workFolderRevision") is not None
+        has_dest_dir = "destinationDir" in body and body.get("destinationDir") is not None
+        if (body.get("confirm") is not True or (not has_work_rev and not has_dest_dir)
+                or (has_work_rev and has_dest_dir)
+                or set(body) - allowed_fields):
             raise W.Problem("confirmation", "请核对仓库地址和本地目的地后确认导入", 403)
-        destination = Destination(body.get("url"), body.get("name"))
-        if body["workFolderRevision"] != destination.revision:
+
+        github_source = body.get("githubSource")
+        custom_name = body.get("name")
+        if github_source is not None:
+            destination = Destination(
+                None,
+                custom_name,
+                destination_dir=body.get("destinationDir") if has_dest_dir else None,
+                github_source=github_source,
+            )
+        else:
+            parsed = parse_git_source(body.get("url"))
+            effective_name = custom_name if custom_name is not None else parsed.get("explicitName")
+            destination = Destination(
+                parsed["url"],
+                effective_name,
+                private=parsed["private"],
+                destination_dir=body.get("destinationDir") if has_dest_dir else None,
+            )
+            if parsed["private"] and body.get("sshIdentityId"):
+                from . import ssh_identities
+                destination.ssh_identity = ssh_identities.resolve_by_id(body.get("sshIdentityId"))
+
+        if has_work_rev and body["workFolderRevision"] != destination.revision:
             raise W.Problem("import_destination_changed", "工作总目录选择已变化，请刷新后确认", 409)
         with _LOCK:
             if len(_IMPORTS) >= 2:

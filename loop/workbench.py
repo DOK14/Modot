@@ -2437,6 +2437,7 @@ def _dispatch_route(method, path, query, body, sv):
         or (method == "POST" and re.fullmatch(r"/api/v2/plugins/applications/code-workroom/languages/(?:cpp|rust|typescript|python)", path))
         or path.endswith(("/git", "/pull-request"))
         or (method == "POST" and re.fullmatch(r"/api/v2/conversations/threads/[^/]+/delete", path))
+        or (method == "POST" and path == "/api/v2/workroom/locations/resolve")
         or (
             method == "POST"
             and re.fullmatch(
@@ -2749,6 +2750,10 @@ def conversation_route(
             if thread.get('readonlyEvidence'):raise Problem('readonly_evidence','历史审查不可保存场景',403)
             if set(b)-{'operation','scenario_id','version','definition','expected_version','_request_id'}:raise Problem('scenario_arguments','未声明的场景参数')
             return 200,test_workroom.manage(thread['id'],task,**{k:v for k,v in b.items() if k!='_request_id'},workspace_path=ws_path)
+    if len(parts) == 4 and parts[3] == "locations" and method == "GET":
+        from . import session_folders
+
+        return 200, session_folders.conversation_locations(parts[2])
     if len(parts) == 4 and parts[3] == "usage" and method == "GET":
         from . import cost, projects
 
@@ -2914,12 +2919,21 @@ def conversation_route(
                 thread.update(projectless=True, projectId=pid or None, resourceIds=ids)
                 if pid:
                     thread['worktreeMode'] = mode
+                fork_session_dir = None
                 for origin, binding in (fork_roots or {}).items():
                     if binding:
+                        sdir = binding.pop("_sessionDir", None)
+                        if sdir and fork_session_dir is None:
+                            fork_session_dir = sdir
                         managed_checkouts._bind(thread, origin, binding, "auto", primary=origin == root.get("id"))
+                if fork_session_dir and not thread.get("sessionDir"):
+                    thread["sessionDir"] = fork_session_dir
 
             change_registry(bind_project)
             pending.pop_all()
+            if fork_roots:
+                from . import session_folders
+                session_folders.refresh_indexes(base=managed_checkouts.checkout_root(), project_id=pid)
             item = public(item)
         return code, item
     if len(parts) >= 4 and parts[3] == 'record':
@@ -3977,7 +3991,7 @@ def route(method, path, q, b, sv, _conversation=False, *, scheduled_start=False)
     if action == "projects":
         from . import projects
 
-        return projects.route(method, parts, b, sv)
+        return projects.route(method, parts, b, sv, q)
     if action == "scheduled-tasks":
         from . import scheduled_tasks
 

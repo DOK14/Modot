@@ -109,6 +109,31 @@ def confirm_plan(target, authority, confirmed):
     return selected, ceiling
 
 
+def confirm_model(model_profile_id):
+    """Validate optional per-plan model profile ID against `models.json` without exposing credentials."""
+    if model_profile_id is None or model_profile_id == "":
+        return None, None
+    if not isinstance(model_profile_id, str) or not model_profile_id.strip() or len(model_profile_id.strip()) > 120:
+        raise W.Problem("invalid_schedule_model", "模型档案编号无效")
+    pid = model_profile_id.strip()
+    from . import models as M
+    from .model_catalog import model_source
+
+    data = M.load()
+    if data.get("error"):
+        raise W.Problem("schedule_model_unavailable", "模型配置暂不可读取，请刷新后重选", 409)
+    prof = next((x for x in data.get("profiles", []) if x.get("id") == pid), None)
+    if not prof or not prof.get("base_url") or not prof.get("api_key") or not prof.get("model"):
+        raise W.Problem("schedule_model_unavailable", "计划指定的模型档案已删除或配置不完整，请重新编辑计划选择模型", 409)
+    summary = dict(
+        profileId=pid,
+        name=M.public_name(prof.get("name") or prof.get("model") or pid, prof.get("base_url")),
+        model=prof.get("model") or "",
+        providerName=(model_source(prof.get("base_url") or "") or {}).get("name", ""),
+    )
+    return pid, summary
+
+
 # `projects.py` 查询本轮资源时，要求项目、资源、路径和目录实体同时匹配，再将当前授权与已存上限取交集。
 def scoped_resource(run, project_id, resource):
     limit = run["resource"]
@@ -139,7 +164,7 @@ def reserve(plan, request_id=None):
 
 
 # 返回会话登记所需字段。项目资源 ID 用于声明范围，`scheduledRun.resource` 另外固定实际检出的 ID、路径和目录身份。
-def _scope_fields(plan, target, authority, resource, run_id=None):
+def _scope_fields(plan, target, authority, resource, run_id=None, *, model_profile_id=None):
     project_id = target["projectId"]
     if project_id:
         actual = dict(id=target["checkoutResourceId"], projectId=project_id, path=target["path"],
@@ -149,8 +174,10 @@ def _scope_fields(plan, target, authority, resource, run_id=None):
         actual = dict(id=resource["id"], projectId=None, path=resource["path"],
                       identity=_directory_identity(resource["path"]))
         resource_ids = [resource["id"]]
-    return dict(resourceIds=resource_ids,
-                scheduledRun=dict(id=run_id, planId=plan["id"], authority=authority, resource=actual))
+    sched_run = dict(id=run_id, planId=plan["id"], authority=authority, resource=actual)
+    if model_profile_id:
+        sched_run["modelProfileId"] = model_profile_id
+    return dict(resourceIds=resource_ids, scheduledRun=sched_run)
 
 
 # 复制仍生效且路径吻合的工作树登记，供定时会话解析选定资源。
@@ -221,6 +248,7 @@ def prepare(record, ident, sv):
     if origin is not None:
         for key in ("write", "execute"):
             authority[key] = bool(saved[key] and origin.get(key))
+    model_pid, model_summary = confirm_model(plan.get("modelProfileId"))
     project_id = current["projectId"]
     thread = W.registry()["threads"].get(ident, {})
     directory = sv._resolve_sid(ident)
@@ -234,7 +262,7 @@ def prepare(record, ident, sv):
     if project_id is None and (not own or own.get("permission") != "read"
                                or not scoped_resource(thread["scheduledRun"], None, own)):
         raise W.Problem("schedule_access_revoked", "定时会话工作目录已变化或撤权", 403)
-    fields = _scope_fields(plan, current, authority, own, record["id"])
+    fields = _scope_fields(plan, current, authority, own, record["id"], model_profile_id=model_pid)
     actual = fields["scheduledRun"]["resource"]
 
     # 通过 `workbench.py` 的登记更新绑定本轮运行。发送前再以 `projects.py` 读出的实际范围校验读取权限。
@@ -249,5 +277,6 @@ def prepare(record, ident, sv):
     route = f"/api/v2/conversations/threads/{ident}/send"
     body = dict(text=plan["instructions"], crew="l0", expectedScopeRevision=scope["revision"])
     execution = dict(authority=authority, projectId=project_id, path=actual["path"], resourceId=actual["id"],
-                     checkoutConversationId=current.get("checkoutConversationId"))
+                     checkoutConversationId=current.get("checkoutConversationId"),
+                     **({"model": model_summary} if model_summary else {}))
     return ident, route, body, execution

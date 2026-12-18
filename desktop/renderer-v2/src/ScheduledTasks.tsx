@@ -7,6 +7,7 @@ import { permissionOptions } from "./ComposerPermissions";
 import type { Conversation, ConversationScope, Project } from "./generated";
 import { projectCodeRoots } from "./NewConversationSetup";
 import { UiIcon } from "./UiIcon";
+import { Button, InlineAlert, UiDialog } from "./ui";
 import { useUiLanguage, type Locale } from "./UiLanguage";
 import { translator, type UiMessage, type UiTranslator } from "./uiMessages";
 import "./scheduled-tasks-preview.css";
@@ -31,22 +32,31 @@ const timeZones = [...new Set([localZone, "UTC", "Asia/Hong_Kong", ...Intl.suppo
 type PermissionMode = typeof permissionOptions[number][0];
 type PermissionProfile = { mode: PermissionMode; revision: number };
 type Limits = { mode: PermissionMode; write: boolean; execute: boolean };
+type PlanModelSummary = { profileId?: string; name?: string; model?: string; providerName?: string };
+type ModelOption = { id: string; name: string; model: string; provider_name?: string; has_key?: boolean };
+type ModelsSnapshot = { main?: string; profiles?: ModelOption[]; effective?: { main?: { model?: string; name?: string } }; error?: string };
 type Timing = { frequency: keyof typeof frequencies; timezone: string; time: string; date?: string; weekday?: number };
 type Target = { projectId: string | null; resourceId?: string; checkoutConversationId?: string | null };
 type PlanFields = { title: string; instructions: string; timing: Timing };
 type Plan = PlanFields & {
   id: string; revision: number; enabled: boolean; nextRunAt: number | null;
   conversationId?: string | null; bindingPending?: boolean;
+  modelProfileId?: string | null; model?: PlanModelSummary | null;
   target: Target & { path?: string; branch?: string };
   authority: Limits & { revision: number };
 };
-type SavePlan = PlanFields & { target: Target; authority: Limits & { expectedRevision: number }; confirm: true };
+type SavePlan = PlanFields & {
+  target: Target;
+  authority: Limits & { expectedRevision: number };
+  modelProfileId: string | null;
+  confirm: true;
+};
 type Run = {
   id: string; planId: string; planRevision: number; plan: Plan;
   state: keyof typeof states; dispatchState: keyof typeof dispatchStates; source: keyof typeof sources;
   scheduledAt: number | null; triggeredAt: number; missedRunId: string | null;
   reason: string | null; conversationId: string | null; runId: string | null; activeRunId: string | null;
-  execution: { path: string; authority: Limits } | null;
+  execution: { path: string; authority: Limits; model?: PlanModelSummary | null } | null;
 };
 type History = { runs: Run[]; nextCursor: string | null };
 type ManualAttempt = { requestId: string; expectedRevision: number };
@@ -96,6 +106,21 @@ function projectLabel(plan: Plan, projects: Project[], t: UiTranslator) {
   return projects.find(project => project.id === plan.target.projectId)?.name ?? t("原项目");
 }
 
+function modelSummaryLabel(model: PlanModelSummary | null | undefined, t: UiTranslator) {
+  if (!model || (!model.name && !model.model)) return t("跟随当前主模型");
+  const name = (model.name || "").trim();
+  const id = (model.model || "").trim();
+  if (name && id && name.toLowerCase() !== id.toLowerCase()) return `${name} · ${id}`;
+  return id || name;
+}
+
+function modelOptionLabel(option: ModelOption) {
+  const name = (option.name || "").trim();
+  const id = (option.model || "").trim();
+  if (name && id && name.toLowerCase() !== id.toLowerCase()) return `${name} · ${id}`;
+  return id || name || option.id;
+}
+
 function initialTiming(): Timing {
   const tomorrow = new Date();
   tomorrow.setDate(tomorrow.getDate() + 1);
@@ -127,12 +152,22 @@ function PlanForm({
     worktree: !!plan?.target.checkoutConversationId, owner: plan?.target.checkoutConversationId ?? "",
   }));
   const [limits, setLimits] = useState<Limits>(plan?.authority ?? { mode: "ask", write: false, execute: false });
+  const [modelProfileId, setModelProfileId] = useState<string>(plan?.modelProfileId ?? "");
   const [confirmation, setConfirmation] = useState("");
   const permissions = useQuery({
     queryKey: [...schedulesKey, "permissions"],
     queryFn: () => api<PermissionProfile>("/api/v2/permissions?view=profile"),
     enabled: active, refetchInterval: 4000,
   });
+  const modelsQuery = useQuery({
+    queryKey: ["models"],
+    queryFn: () => api<ModelsSnapshot>("/api/models"),
+    enabled: active, retry: false,
+  });
+  const readyModels = (modelsQuery.data?.profiles ?? []).filter(item => item.id && item.model && item.has_key);
+  const modelMissing = !!(modelProfileId && modelsQuery.data && !modelsQuery.isError &&
+    !readyModels.some(item => item.id === modelProfileId));
+  const effectiveMainModel = modelsQuery.data?.effective?.main?.model || "";
   const project = projects.find(item => item.id === destination.projectId);
   const roots = projectCodeRoots(project);
   const root = roots.find(item => item.id === destination.resourceId);
@@ -165,9 +200,9 @@ function PlanForm({
   const canSetMode = permissionOptions.findIndex(([id]) => id === limits.mode) <= maxMode;
   const canWrite = !destination.projectId || root?.write === true;
   const canExecute = !destination.projectId || root?.execute === true;
-  const confirmKey = JSON.stringify([profile?.revision, root?.path, checkout?.id, checkout?.path]);
+  const confirmKey = JSON.stringify([profile?.revision, root?.path, checkout?.id, checkout?.path, modelProfileId]);
   const checked = confirmation === confirmKey;
-  const ready = !!(profile && !stale && !locationIssue && canSetMode &&
+  const ready = !!(profile && !stale && !locationIssue && !modelMissing && canSetMode &&
     (!limits.write || canWrite) && (!limits.execute || canExecute) && fields.title.trim() &&
     fields.instructions.trim() && fields.timing.time && fields.timing.timezone.trim());
   const safeUpdate = (update: () => void) => { setConfirmation(""); update(); };
@@ -191,6 +226,7 @@ function PlanForm({
         ...(destination.worktree ? { checkoutConversationId: destination.owner } : {}),
       } : { projectId: null },
       authority: { mode: limits.mode, write: limits.write, execute: limits.execute, expectedRevision: profile.revision },
+      modelProfileId: modelProfileId || null,
       confirm: true,
     });
   }
@@ -254,6 +290,17 @@ function PlanForm({
       {locationIssue ? <p className="schedule-preview-meta" role="status">{locationIssue}</p>
         : <p className="schedule-preview-meta">{checkout?.path ?? root?.path ?? t("使用定时会话的专属工作目录")}</p>}
       <div className="schedule-preview-fields">
+        <label>{t("任务模型")}<select value={modelProfileId}
+          onChange={event => safeUpdate(() => setModelProfileId(event.target.value))}>
+          <option value="">{effectiveMainModel ? t("跟随当前主模型（{model}）", { model: effectiveMainModel }) : t("跟随当前主模型（默认）")}</option>
+          {modelMissing && <option value={modelProfileId}>{t("原模型已删除或不可用")}</option>}
+          {readyModels.map(item => <option key={item.id} value={item.id}>{modelOptionLabel(item)}</option>)}
+        </select></label>
+      </div>
+      {modelMissing
+        ? <p role="alert">{t("原定任务模型已删除或配置不完整，请重新选择模型或改为跟随当前主模型。")}</p>
+        : <p className="schedule-preview-meta">{t("可为简单定时任务单独指定更经济的模型，不选则跟随当前主模型。")}</p>}
+      <div className="schedule-preview-fields">
         <label>{t("权限上限")}<select value={limits.mode} disabled={!profile}
           onChange={event => setLimit({ mode: event.target.value as PermissionMode })}>
           {permissionOptions.map(([id, label], index) => <option key={id} value={id} disabled={index > maxMode && id !== limits.mode}>{t(id === "full" ? "跳过常规审批" : label)}</option>)}
@@ -306,6 +353,9 @@ export function ScheduledTasks({ active, planRequest, returnLabel, onReturn, onO
   const [notice, setNotice] = useState<UiMessage | "">("");
   const [error, setError] = useState<Error>();
   const [busy, setBusy] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<Plan | undefined>();
+  const [deleteConversation, setDeleteConversation] = useState(true);
+  const [deleteError, setDeleteError] = useState("");
   const performing = useRef(false);
   const activeRef = useRef(active);
   activeRef.current = active;
@@ -397,6 +447,44 @@ export function ScheduledTasks({ active, planRequest, returnLabel, onReturn, onO
     });
   }
 
+  function confirmDeletePlan() {
+    const current = deleteTarget;
+    if (!current || performing.current) return;
+    performing.current = true;
+    setBusy(true);
+    setDeleteError("");
+    setError(undefined);
+    setNotice("");
+    void (async () => {
+      try {
+        const res = await api<{ ok: boolean; deleted: string; conversationDeleted?: boolean; conversationCleanupError?: string | null }>(
+          planPath(current.id) + "/delete",
+          { confirm: true, expectedRevision: current.revision, deleteConversation },
+          true,
+        );
+        const remaining = (plans.data?.plans ?? []).filter(item => item.id !== current.id);
+        queryClient.setQueryData<{ plans: Plan[] }>(schedulesKey, old =>
+          old ? { ...old, plans: old.plans.filter(item => item.id !== current.id) } : old,
+        );
+        setDeleteTarget(undefined);
+        goTo({ page: "plan", planId: remaining[0]?.id ?? "" });
+        setNotice(res.conversationDeleted ? "计划与关联定时会话已删除" : "计划已删除");
+        if (res.conversationCleanupError) {
+          setError(new Error(res.conversationCleanupError));
+        }
+        void queryClient.invalidateQueries({ queryKey: schedulesKey });
+        void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+        void queryClient.invalidateQueries({ queryKey: ["local-storage"] });
+      } catch (cause) {
+        setDeleteError(cause instanceof Error ? cause.message : String(cause));
+        void queryClient.invalidateQueries({ queryKey: schedulesKey });
+      } finally {
+        performing.current = false;
+        setBusy(false);
+      }
+    })();
+  }
+
   function trigger(current: Plan, missedRunId?: string) {
     void perform(async () => {
       const key = manualKey(current.id);
@@ -473,6 +561,7 @@ export function ScheduledTasks({ active, planRequest, returnLabel, onReturn, onO
                 <h3>{t("当次任务")}</h3>
                 <p>{run.plan.instructions}</p>
                 <p className="schedule-preview-meta">{run.execution?.path ?? run.plan.target.path ?? t("独立会话目录")}</p>
+                <p className="schedule-preview-meta">{t("任务模型")}：{modelSummaryLabel(run.execution?.model ?? run.plan.model, t)}</p>
                 <p className="schedule-preview-meta"><LimitsSummary limits={run.execution?.authority ?? run.plan.authority}/></p>
               </article>
               {run.conversationId && <button type="button" className="schedule-preview-primary"
@@ -500,6 +589,7 @@ export function ScheduledTasks({ active, planRequest, returnLabel, onReturn, onO
                   {new Date(plan.timing.date + "T00:00:00Z").toLocaleDateString(locale, { dateStyle: "medium", timeZone: "UTC" })}
                 </time></small>}</div>
               <div><dt>{t("下次运行")}</dt><dd>{nextRunLabel(plan, locale)}</dd><small>{plan.timing.timezone}</small></div>
+              <div><dt>{t("任务模型")}</dt><dd>{modelSummaryLabel(plan.model, t)}</dd></div>
               <div><dt>{t("权限上限")}</dt><dd><LimitsSummary limits={plan.authority}/></dd></div>
             </dl>
             <div className="schedule-preview-actions">
@@ -509,6 +599,8 @@ export function ScheduledTasks({ active, planRequest, returnLabel, onReturn, onO
               <button type="button" disabled={busy || plans.isError || plan.bindingPending} onClick={() => goTo({ page: "form", plan })}>{t("编辑计划")}</button>
               {plan.conversationId && <button type="button" disabled={busy}
                 onClick={() => { if (plan.conversationId) onOpenConversation(plan.conversationId); }}>{t("打开定时会话")}<UiIcon name="forward"/></button>}
+              <button type="button" className="schedule-preview-danger" disabled={busy || plans.isError}
+                onClick={() => { setDeleteConversation(true); setDeleteError(""); setDeleteTarget(plan); }}>{t("删除计划")}</button>
             </div>
             <section className="schedule-preview-history" aria-labelledby="schedule-history-heading">
               <h3 id="schedule-history-heading">{t("运行历史")}</h3>
@@ -530,5 +622,39 @@ export function ScheduledTasks({ active, planRequest, returnLabel, onReturn, onO
           </section> : <h2 ref={heading} tabIndex={-1}>{t(plans.isPending ? "正在读取计划…" : plans.isError ? "暂时无法读取定时任务" : "暂无计划")}</h2>}
       </div>
     </div>
+    {deleteTarget && (
+      <UiDialog
+        open={true}
+        title={t("删除定时任务")}
+        ariaLabel={t("删除定时任务")}
+        closeDisabled={busy}
+        onClose={() => { if (!busy) { setDeleteTarget(undefined); setDeleteError(""); } }}
+        footer={
+          <>
+            <Button variant="secondary" disabled={busy} onClick={() => { setDeleteTarget(undefined); setDeleteError(""); }}>
+              {t("取消")}
+            </Button>
+            <Button variant="danger" disabled={busy} loading={busy} onClick={confirmDeletePlan}>
+              {busy ? t("删除中…") : t("确认删除")}
+            </Button>
+          </>
+        }
+      >
+        <p>{t("将永久删除计划「{title}」及其运行历史，删除后无法恢复。", { title: deleteTarget.title })}</p>
+        {deleteTarget.conversationId && (
+          <label className="schedule-delete-option">
+            <input
+              type="checkbox"
+              checked={deleteConversation}
+              disabled={busy}
+              onChange={event => setDeleteConversation(event.target.checked)}
+            />
+            <span>{t("同时永久删除关联的定时会话与聊天记录")}</span>
+          </label>
+        )}
+        <p>{t("不会删除你的项目源码文件夹或托管工作树；删除后无法恢复。")}</p>
+        {deleteError && <InlineAlert tone="danger" title={deleteError} />}
+      </UiDialog>
+    )}
   </section>;
 }

@@ -31,15 +31,21 @@
 /* ★ 上下文按钮做成**圆环**（2026-10-27 用户：「用了的部分偏黑，没用的偏灰白」）。
      环本身就能读出比例，不需要在旁边再写一个百分比 —— 那行已经很挤了。
      百分比留在 `#ctxpct` 里当无障碍文本（视觉上隐藏），读屏和判据都还能用它。 */
-:where(.legacy-conversation):is(.cring), :where(.legacy-conversation) :is(.cring){border:none;background:none;padding:0;width:26px;height:26px;flex:0 0 auto;
+:where(.legacy-conversation):is(.cring), :where(.legacy-conversation) :is(.cring){border:none;background:none;padding:0;width:28px;height:28px;flex:0 0 auto;
     cursor:pointer;display:inline-flex;align-items:center;justify-content:center;
     border-radius:var(--radius-full)}
-:where(.legacy-conversation):is(.cring:hover), :where(.legacy-conversation) :is(.cring:hover){background:var(--bg-sidebar)}
+:where(.legacy-conversation):is(.cring:hover), :where(.legacy-conversation) :is(.cring:hover){background:var(--bg-hover)}
 :where(.legacy-conversation):is(.cring svg), :where(.legacy-conversation) :is(.cring svg){display:block;transform:rotate(-90deg)}
-:where(.legacy-conversation):is(.cring circle), :where(.legacy-conversation) :is(.cring circle){fill:none;stroke-width:3.6;stroke-linecap:round}
-:where(.legacy-conversation):is(.cring .cring-bg), :where(.legacy-conversation) :is(.cring .cring-bg){stroke:var(--border-control)}
-:where(.legacy-conversation):is(.cring .cring-fg), :where(.legacy-conversation) :is(.cring .cring-fg){stroke:var(--border-strong);transition:stroke-dashoffset .18s linear}
-:where(.legacy-conversation):is(.cring.warn .cring-fg), :where(.legacy-conversation) :is(.cring.warn .cring-fg){stroke:var(--accent)}
+:where(.legacy-conversation):is(.cring circle), :where(.legacy-conversation) :is(.cring circle){fill:none;stroke-width:2.8;stroke-linecap:round;
+    transition:stroke-dashoffset var(--dur-base) var(--ease-standard), stroke var(--dur-base) var(--ease-standard)}
+:where(.legacy-conversation):is(.cring .cring-bg), :where(.legacy-conversation) :is(.cring .cring-bg){stroke:color-mix(in srgb, var(--success) 24%, var(--border-control))}
+:where(.legacy-conversation):is(.cring .cring-fg), :where(.legacy-conversation) :is(.cring .cring-fg){stroke:var(--success)}
+:where(.legacy-conversation):is(.cring[data-usage-empty="true"] .cring-bg), :where(.legacy-conversation) :is(.cring[data-usage-empty="true"] .cring-bg){stroke:color-mix(in srgb, var(--success) 42%, var(--border-control))}
+:where(.legacy-conversation):is(.cring[data-usage-tone="warn"] .cring-bg), :where(.legacy-conversation) :is(.cring[data-usage-tone="warn"] .cring-bg){stroke:color-mix(in srgb, var(--warning) 28%, var(--border-control))}
+:where(.legacy-conversation):is(.cring[data-usage-tone="warn"] .cring-fg), :where(.legacy-conversation) :is(.cring[data-usage-tone="warn"] .cring-fg),
+:where(.legacy-conversation):is(.cring.warn .cring-fg), :where(.legacy-conversation) :is(.cring.warn .cring-fg){stroke:color-mix(in srgb, var(--accent) 55%, var(--warning))}
+:where(.legacy-conversation):is(.cring[data-usage-tone="danger"] .cring-bg), :where(.legacy-conversation) :is(.cring[data-usage-tone="danger"] .cring-bg){stroke:color-mix(in srgb, var(--danger) 28%, var(--border-control))}
+:where(.legacy-conversation):is(.cring[data-usage-tone="danger"] .cring-fg), :where(.legacy-conversation) :is(.cring[data-usage-tone="danger"] .cring-fg){stroke:var(--danger)}
 :where(.legacy-conversation):is(.sr-only), :where(.legacy-conversation) :is(.sr-only){position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;
     clip:rect(0 0 0 0);white-space:nowrap;border:0}
 :where(.legacy-conversation):is(.cfgprobe), :where(.legacy-conversation) :is(.cfgprobe){display:flex;align-items:center;gap:8px;margin:-2px 0 8px}

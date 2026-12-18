@@ -30,7 +30,7 @@
 .legacy-conversation .source-code-controls input[type=number] { width:80px; }
 .legacy-conversation .source-search-results { max-height:150px;overflow:auto; }
 .legacy-conversation .source-search-results button { display:block;max-width:100%;overflow-wrap:anywhere;text-align:left; }
-.legacy-conversation .shell.has-code-review { grid-template-columns:minmax(155px,var(--leftw,200px)) 5px minmax(260px,1fr) 5px minmax(300px,min(var(--rightw,48%),72vw)); }
+.legacy-conversation:not(.restored-legacy) .shell.has-code-review { grid-template-columns:minmax(155px,var(--leftw,200px)) 5px minmax(260px,1fr) 5px minmax(300px,min(var(--rightw,48%),72vw)); }
 .legacy-conversation .browser-pane { min-width:0;min-height:0;display:flex;flex-direction:column;gap:8px;padding:12px;border-left:1px solid var(--line);background:var(--panel);overflow:auto; }
 .legacy-conversation .browser-pane header { display:flex;align-items:center;justify-content:space-between;gap:8px; }
 .legacy-conversation .browser-pane h2 { font-size:var(--text-md);margin:0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }
@@ -52,7 +52,7 @@
 .legacy-conversation .conversation-group h2 { font-size:var(--text-2xs);font-weight:500;color:var(--dim);margin:12px 8px 5px;overflow-wrap:anywhere; }
 .legacy-conversation .conversation-row { position:relative;min-width:0; }
 .legacy-conversation .conversation-menu { position:absolute;z-index:var(--z-sticky); }
-.legacy-conversation .conversation-menu[open] { background:var(--panel);border:1px solid var(--line);border-radius:var(--radius-xl);padding:4px;box-shadow:var(--shadow-md); }
+.legacy-conversation:not(.restored-legacy) .conversation-menu[open] { background:var(--panel);border:1px solid var(--line);border-radius:var(--radius-xl);padding:4px;box-shadow:var(--shadow-md); }
 .legacy-conversation .agent-sidebar .conversation-menu button { display:block;width:100%;margin:2px 0;white-space:nowrap;font-size:var(--text-xs); }
 .legacy-conversation .conversation-rename { padding:6px; }
 .legacy-conversation .conversation-rename input { width:100%;min-width:0;box-sizing:border-box; }
@@ -75,17 +75,16 @@
 .legacy-conversation .review-file[aria-current] { outline:1px solid var(--ink);outline-offset:-1px; }
 .legacy-conversation .code-review-toggle { margin-left:auto; }
 @media(max-width:1050px) {
- .legacy-conversation .shell.has-code-review { grid-template-columns:minmax(220px,1fr) 5px minmax(260px,min(var(--rightw,52%),72vw)); }
- .legacy-conversation .shell.has-code-review > .agent-sidebar,.legacy-conversation .shell.has-code-review > #splitter { display:none; }
+ .legacy-conversation:not(.restored-legacy) .shell.has-code-review { grid-template-columns:minmax(220px,1fr) 5px minmax(260px,min(var(--rightw,52%),72vw)); }
+ .legacy-conversation:not(.restored-legacy) .shell.has-code-review > .agent-sidebar,.legacy-conversation:not(.restored-legacy) .shell.has-code-review > #splitter { display:none; }
 }
 @media(max-width:700px) {
  .legacy-conversation .code-review-drawer,.legacy-conversation .browser-pane { position:absolute;inset:0;z-index:var(--z-dropdown); }
  .legacy-conversation .agent-body { position:relative; }
- .legacy-conversation .shell.has-code-review > #right-splitter { display:none; }
- .restored-legacy[data-sidebar-hidden="false"] .shell.has-code-review { grid-template-columns:160px 0 minmax(0,1fr); }
- .restored-legacy[data-sidebar-hidden="false"] .shell.has-code-review > .agent-sidebar { display:flex; }
- .restored-legacy[data-sidebar-hidden="false"] .shell.has-code-review > #splitter { display:block; }
- .restored-legacy[data-sidebar-hidden="true"] .shell.has-code-review { grid-template-columns:minmax(0,1fr); }
+ .restored-legacy .conversation-side-tabs { position:absolute;inset:0;z-index:var(--z-dropdown);transform:translateX(0);transition:transform var(--dur-slow) var(--ease-standard),opacity var(--dur-base) var(--ease-enter),visibility 0s linear 0s; }
+ .restored-legacy .conversation-side-tabs[data-collapsed="true"] { transform:translateX(100%);transition:transform var(--dur-slow) var(--ease-standard),opacity var(--dur-fast) var(--ease-exit),visibility 0s linear var(--dur-slow); }
+ .restored-legacy .shell,
+ .restored-legacy .shell.has-code-review { grid-template-columns:minmax(0,1fr)!important; }
 }
 @media(forced-colors:active) {
  .legacy-conversation .source-code-table .addition,.legacy-conversation .source-code-table .deletion { background:Canvas;color:CanvasText; }

@@ -258,9 +258,7 @@
   width:var(--dialogue-column-width, min(var(--reading-width), calc(100% - 2 * var(--reading-gutter))));
   margin-inline:auto;
 }
-.restored-legacy[data-sidebar-hidden="true"] .shell > :is(.agent-sidebar,#splitter) { display:none; }
-.restored-legacy[data-sidebar-hidden="true"] .shell:not(.has-code-review) { grid-template-columns:minmax(0,1fr); }
-.restored-legacy[data-sidebar-hidden="true"] .shell.has-code-review { grid-template-columns:minmax(220px,1fr) 5px minmax(300px,min(var(--rightw,48%),72vw)); }
+/* Left/right shell track transitions live in 03-evidence-and-sidetabs.css beside side-tab collapse rules. */
 .restored-legacy .legacy-composer { flex-shrink:0; }
 .composer-text-slot { display:contents; }
 /* 由拖动手柄决定高度。让逐字输入的布局停在输入框，避免重排同列的长历史。 */
@@ -478,11 +476,15 @@
   box-shadow:0 0 0 3px var(--focus-ring);
 }
 .restored-legacy .legacy-composer .cmain { display:flex; flex-direction:column; align-items:stretch; gap:0; padding:0; }
-.restored-legacy #agent-composer { box-sizing:border-box; width:100%; border:0; box-shadow:none; background:transparent; padding:14px 16px 8px; margin:0; border-radius:var(--radius-xl); outline:none; }
-.restored-legacy .composer-toolbar { display:flex; align-items:center; gap:5px; padding:6px 10px 8px; min-width:0; position:relative; border-top:1px solid var(--border-hairline); }
+.restored-legacy #agent-composer { box-sizing:border-box; width:100%; border:0; box-shadow:none; background:transparent; color:var(--fg-default); caret-color:var(--fg-default); padding:13px 16px 6px; margin:0; border-radius:var(--radius-xl); outline:none; }
+.restored-legacy .composer-toolbar { display:flex; align-items:center; gap:4px; padding:4px 10px 8px; min-width:0; position:relative; border-top:0; }
 .restored-legacy .composer-toolbar select { width:auto; max-width:140px; background:transparent; border:0; font-size:var(--text-xs); padding:5px 2px; color:var(--dim); }
 .restored-legacy .composer-toolbar button { display:inline-flex; align-items:center; justify-content:center; border:0; border-radius:var(--radius-md); background:transparent; padding:6px; min-width:28px; color:var(--fg-muted); transition:background-color var(--dur-fast) var(--ease-standard),color var(--dur-fast) var(--ease-standard); }
-.restored-legacy .composer-toolbar button:hover { background:var(--bg-hover); color:var(--fg-default); }
+.restored-legacy .composer-toolbar button:hover:enabled { background:var(--bg-hover); color:var(--fg-default); }
+.restored-legacy .composer-toolbar :is(#plus.plus, #cgatesel, .mset, .cring) { border:0; background:transparent; box-shadow:none; }
+.restored-legacy .composer-toolbar :is(#plus.plus, #cgatesel, .mset, .cring):hover:enabled { background:var(--bg-hover); }
+.restored-legacy .composer-toolbar #plus.plus { width:30px; height:30px; padding:0; color:var(--fg-muted); }
+.restored-legacy .composer-toolbar #plus.plus:hover:enabled { background:var(--bg-hover); color:var(--fg-default); }
 .restored-legacy .composer-toolbar .mset { gap:5px; width:100%; max-width:215px; }
 .restored-legacy .composer-model { min-width:0; }
 .restored-legacy .composer-model-popover {

@@ -111,16 +111,18 @@ function InlineWorkPreview({ conversationId, artifactId, versionId, title }: {
   return <pre className="project-work-text-preview">{preview.data?.text || ""}</pre>;
 }
 
-function SessionArtifactsSection({ conversationId, open, onNotice, onFailure }: {
+export function SessionArtifactsSection({ conversationId, open, onNotice, onFailure, onOpenArtifact }: {
   conversationId: string;
   open: boolean;
   onNotice: (text: string) => void;
   onFailure: (text: string) => void;
+  onOpenArtifact?: (id: string, versionId: string, label: string, isImage: boolean) => void;
 }) {
   const { t } = useUiLanguage();
   const [filter, setFilter] = useState<MediaFilter>("all");
   const [expandedId, setExpandedId] = useState<string>("");
   const [exporting, setExporting] = useState<string>("");
+  const [locating, setLocating] = useState<string>("");
   const artifactsPath = "/api/v2/conversations/threads/" + encodeURIComponent(conversationId) + "/artifacts";
   const query = useQuery({
     queryKey: ["artifacts", conversationId],
@@ -153,6 +155,21 @@ function SessionArtifactsSection({ conversationId, open, onNotice, onFailure }: 
   const visibleJobs = filter === "all" || filter === "video" ? orphanJobs : [];
   const visibleArtifacts = artifacts.filter(a => filter === "all" || classifyArtifact(a) === filter);
   const totalCount = orphanJobs.length + artifacts.length;
+
+  async function revealArtifact(artifactId: string) {
+    const revealer = window.workbench?.revealLocation;
+    if (!revealer || locating) return;
+    setLocating(artifactId);
+    onFailure("");
+    onNotice("");
+    try {
+      await revealer({ target: "conversation-artifact", conversationId, artifactId });
+    } catch (error) {
+      onFailure(error instanceof Error ? error.message : String(error));
+    } finally {
+      setLocating("");
+    }
+  }
 
   async function downloadVersion(artifactId: string, versionId: string) {
     const key = artifactId + ":" + versionId;
@@ -247,19 +264,37 @@ function SessionArtifactsSection({ conversationId, open, onNotice, onFailure }: 
                 {readable && (
                   <div className="project-work-actions">
                     <Button
-                      variant={isExpanded ? "secondary" : "primary"}
+                      variant={onOpenArtifact ? "primary" : (isExpanded ? "secondary" : "primary")}
                       size="sm"
-                      onClick={() => setExpandedId(old => (old === item.id ? "" : item.id))}
+                      onClick={() => {
+                        if (onOpenArtifact) {
+                          onOpenArtifact(item.id, latest.id, item.title, mediaKind === "image");
+                          return;
+                        }
+                        setExpandedId(old => (old === item.id ? "" : item.id));
+                      }}
                     >
-                      {mediaKind === "video" ? (isExpanded ? "收起播放" : "播放视频") : (isExpanded ? "收起预览" : "预览")}
+                      {onOpenArtifact
+                        ? (mediaKind === "video" ? "播放视频" : "打开预览")
+                        : (mediaKind === "video" ? (isExpanded ? "收起播放" : "播放视频") : (isExpanded ? "收起预览" : "预览"))}
                     </Button>
+                    {typeof window.workbench?.revealLocation === "function" && (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        loading={locating === item.id}
+                        onClick={() => void revealArtifact(item.id)}
+                      >
+                        {t("定位文件")}
+                      </Button>
+                    )}
                     <Button
                       variant="secondary"
                       size="sm"
                       loading={exporting === exportKey}
                       onClick={() => void downloadVersion(item.id, latest.id)}
                     >
-                      {t("下载")}
+                      {t("另存为")}
                     </Button>
                   </div>
                 )}
@@ -313,9 +348,11 @@ function ConversationFiles({conversationId,scopeRevision,runId,active,url,onOpen
   </section>;
 }
 
-export function ProjectWork({ conversationId, open: controlledOpen, onOpenChange, scopeRevision, runId, active }: FileScope & {
+export function ProjectWork({ conversationId, open: controlledOpen, onOpenChange, onOpenArtifact, hasProject = true, scopeRevision, runId, active }: FileScope & {
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
+  onOpenArtifact?: (id: string, versionId: string, label: string, isImage: boolean) => void;
+  hasProject?: boolean;
 }) {
   const [localOpen, setLocalOpen] = useState(false);
   const client=useQueryClient();
@@ -331,7 +368,7 @@ export function ProjectWork({ conversationId, open: controlledOpen, onOpenChange
   const path = "/api/v2/conversations/threads/" + encodeURIComponent(conversationId) + "/project-work";
   const query = useQuery({
     queryKey: [path], queryFn: () => api<ProjectFiles>(path),
-    enabled: open, refetchInterval: open ? 3500 : false, retry: false,
+    enabled: open && hasProject, refetchInterval: open && hasProject ? 3500 : false, retry: false,
   });
 
   async function execute(action: Action) {
@@ -421,11 +458,16 @@ export function ProjectWork({ conversationId, open: controlledOpen, onOpenChange
             open={open}
             onNotice={setNotice}
             onFailure={setFailure}
+            onOpenArtifact={onOpenArtifact ? (id, versionId, label, isImage) => {
+              onOpenArtifact(id, versionId, label, isImage);
+              setOpen(false);
+              setChoice(undefined);
+            } : undefined}
           />
         )}
-        {open && <ConversationFiles conversationId={conversationId} url={path+"/files"}
+        {open && hasProject && <ConversationFiles conversationId={conversationId} url={path+"/files"}
           scopeRevision={scopeRevision} runId={runId} active={active} onOpened={()=>{setOpen(false);setChoice(undefined);}}/>}
-        {query.data && <>
+        {hasProject && query.data && <>
           <section aria-label="未写回的草稿"><h3>未写回的草稿</h3>
             {query.data.drafts.length ? <ul>{query.data.drafts.map(row => change(row, "drafts"))}</ul> : <p className="project-panel-muted">暂无草稿</p>}
           </section>

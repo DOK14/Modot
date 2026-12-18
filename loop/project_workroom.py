@@ -460,7 +460,12 @@ def route(method, parts, query, body):
         if method == 'POST':
             if 'conversationId' in body:
                 return 200, work_folders.ensure_conversation(body['conversationId'])
+            if body.get('useDefault') is True:
+                return 200, work_folders.configure(None, create_default=True)
             return 200, work_folders.configure(body.get('path'))
+    if parts == ['locations', 'resolve'] and method == 'POST':
+        from . import session_folders
+        return 200, session_folders.resolve_location(body)
     if not parts and method == 'GET':
         if set(query) - {'conversationId', 'projectId'}:
             raise W.Problem('workroom_arguments', '工作间查询包含未知字段')

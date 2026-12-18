@@ -765,9 +765,48 @@ def check_history_scope(ident, root, value, allowed=None, *, scopes=None, archiv
             ids = [change["resourceId"], *args.get("resource_ids", [])]
             previous = dict(previous or {})
             previous[ids[0]] = W.digest(change["resourcePath"].encode())
+    # 省略 resource_id 的单项目代码工具与终端命令，从回执 impact 或操作记录补齐实际作用的资料身份。
+    if not ids and tool in ("search_project_code", "write_project_file", "edit_project_file",
+                            "run_project_shell", "project_process", "run_project_check",
+                            "restore_project_file", "undo_own_project_write"):
+        if isinstance(impact.get("resourceId"), str) and impact["resourceId"]:
+            ids = [impact["resourceId"]]
+    if tool in ("run_project_shell", "project_process") and (not ids or (previous is not None and ids[0] not in previous)):
+        op_id = impact.get("operationId") or (args.get("operation_id") if isinstance(args.get("operation_id"), str) else None)
+        if isinstance(op_id, str) and op_id:
+            from . import code_service as C
+            try:
+                op = C.operation(ident, op_id)
+            except W.Problem:
+                op = None
+            if isinstance(op, dict) and isinstance(op.get("resourceId"), str) and op["resourceId"]:
+                rid = op["resourceId"]
+                if not ids:
+                    ids = [rid]
+                if previous is not None and rid not in previous:
+                    snap = op.get("commandSnapshot") or {}
+                    if snap.get("origin") in previous:
+                        matched = next((r for r in snap.get("resources", []) if r.get("id") == rid and r.get("path")), None)
+                        if matched:
+                            previous = dict(previous)
+                            previous[rid] = W.digest(matched["path"].encode())
+    current = projects.read_bindings(allowed.values())
+    if not ids and tool == "search_project_code" and previous and projects.covers_reads(current, previous):
+        code_ids = [rid for rid in previous if (allowed.get(rid) or {}).get("kind") == "code"]
+        if len(code_ids) == 1:
+            ids = code_ids
+    if not ids and not reader_id and tool in ("run_project_shell", "project_process", "read_local_file"):
+        if previous is None:
+            raise W.Problem('scope_unknown', '无法核实该历史动作附带内容的原读取范围', 403)
+        if not projects.covers_reads(current, previous):
+            raise W.Problem('resource_denied', '该历史动作附带内容已不在本轮读取授权内', 403)
+        from . import permissions
+        active_sandbox = permissions.effective_sandbox() if permissions.current() else permissions.profile(ident)["sandboxMode"]
+        if active_sandbox != "danger-full-access":
+            raise W.Problem("resource_denied", "读取项目外宿主操作的历史记录需要当前有效的完全访问权限", 403)
+        return
     if not ids and value.get("tool") not in safe_metadata:
         raise W.Problem("scope_unknown", "历史动作缺少可核实的资料身份", 403)
-    current = projects.read_bindings(allowed.values())
     if not ids:
         if previous is None:
             raise W.Problem('scope_unknown', '无法核实该历史动作附带内容的原读取范围', 403)

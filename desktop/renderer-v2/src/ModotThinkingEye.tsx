@@ -31,7 +31,6 @@ export function ModotThinkingEye({
 
   const jellyRef = useRef<HTMLSpanElement>(null);
   const pulseRingRef = useRef<SVGCircleElement>(null);
-  const prevMode = useRef<OpticalEyeMode | null>(null);
   const prevPulseKey = useRef<number>(pulseKey ?? 0);
   const prevPhase = useRef<EyeChoreographyPhase | undefined>(undefined);
   const phaseDelayRef = useRef<string | null>(null);
@@ -40,34 +39,9 @@ export function ModotThinkingEye({
     phaseDelayRef.current = `${(-Math.max(0, elapsedSec)).toFixed(3)}s`;
   }
 
-  // 状态切换（等待 / 思考 / 扫描 / 编辑 / 运行 / 恢复）时触发柔和的果冻弹性微冲量，
-  // 让光学核心的形态衔接自然灵动，不生硬卡顿。
-  useEffect(() => {
-    const previous = prevMode.current;
-    prevMode.current = mode;
-    const node = jellyRef.current;
-    if (
-      !node ||
-      choreographyPhase ||
-      previous === null ||
-      previous === mode ||
-      document.documentElement.dataset.interfaceMode === "minimal" ||
-      window.matchMedia("(prefers-reduced-motion: reduce)").matches
-    ) {
-      return;
-    }
-    const anim = node.animate(
-      [
-        { transform: "scale(1, 1)" },
-        { transform: "scale(1.13, 0.89)", offset: 0.24 },
-        { transform: "scale(0.94, 1.07)", offset: 0.54 },
-        { transform: "scale(1.03, 0.98)", offset: 0.78 },
-        { transform: "scale(1, 1)" },
-      ],
-      { duration: 460, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
-    );
-    return () => anim.cancel();
-  }, [mode, choreographyPhase]);
+  // 常规工作态切换（等待 / 思考 / 扫描 / 编辑 / 运行 / 恢复）仅由内部光学刻度环与色调平滑衔接，
+  // 不再对整个外壳施加高频缩放冲量，避免连续工具调用时光学眼本体来回抖动；
+  // 果冻弹性冲量仅保留给明确的用户插话三拍编排与接收脉冲。
 
   // 插话三拍活体编排：吞入（张合+内收光环）→ 消化（两拍果冻咀嚼脉动）→ 排出（轻弹回冲+外扩光环）。
   useEffect(() => {
@@ -91,12 +65,12 @@ export function ModotThinkingEye({
           node.animate(
             [
               { transform: "scale(1, 1)" },
-              { transform: "scale(1.22, 0.85)", offset: 0.34 },
-              { transform: "scale(0.84, 1.18)", offset: 0.72 },
+              { transform: "scale(1.24, 0.84)", offset: 0.32 },
+              { transform: "scale(0.84, 1.18)", offset: 0.7 },
               { transform: "scale(1.04, 0.96)", offset: 0.9 },
               { transform: "scale(1, 1)" },
             ],
-            { duration: 460, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+            { duration: 760, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
           ),
         );
       }
@@ -105,28 +79,30 @@ export function ModotThinkingEye({
         animations.push(
           ring.animate(
             [
-              { transform: "scale(1.56)", opacity: 0 },
-              { transform: "scale(1.16)", opacity: 0.88, offset: 0.34 },
-              { transform: "scale(0.58)", opacity: 0 },
+              { transform: "scale(1.62)", opacity: 0 },
+              { transform: "scale(1.22)", opacity: 0.92, offset: 0.36 },
+              { transform: "scale(0.54)", opacity: 0 },
             ],
-            { duration: 460, easing: "cubic-bezier(0.32, 0, 0.2, 1)" },
+            { duration: 760, easing: "cubic-bezier(0.32, 0, 0.2, 1)" },
           ),
         );
       }
     } else if (choreographyPhase === "digesting") {
       if (node) {
-        // 两拍从容的果冻咀嚼呼吸，传达「正在吸收消化」。
+        // 三拍从容且清晰的果冻咀嚼呼吸，让用户一眼看清「正在咀嚼消化插话」。
         animations.push(
           node.animate(
             [
               { transform: "scale(1, 1)" },
-              { transform: "scale(1.14, 0.88)", offset: 0.22 },
-              { transform: "scale(0.89, 1.12)", offset: 0.46 },
-              { transform: "scale(1.1, 0.91)", offset: 0.7 },
-              { transform: "scale(0.95, 1.05)", offset: 0.88 },
+              { transform: "scale(1.2, 0.84)", offset: 0.14 },
+              { transform: "scale(0.86, 1.16)", offset: 0.29 },
+              { transform: "scale(1.16, 0.86)", offset: 0.45 },
+              { transform: "scale(0.88, 1.14)", offset: 0.61 },
+              { transform: "scale(1.1, 0.91)", offset: 0.77 },
+              { transform: "scale(0.95, 1.05)", offset: 0.9 },
               { transform: "scale(1, 1)" },
             ],
-            { duration: 620, easing: "cubic-bezier(0.37, 0, 0.63, 1)" },
+            { duration: 1240, easing: "cubic-bezier(0.37, 0, 0.63, 1)" },
           ),
         );
       }
@@ -136,12 +112,12 @@ export function ModotThinkingEye({
         animations.push(
           node.animate(
             [
-              { transform: "scale(0.88, 1.14)" },
-              { transform: "scale(1.15, 0.87)", offset: 0.32 },
+              { transform: "scale(0.86, 1.16)" },
+              { transform: "scale(1.16, 0.86)", offset: 0.32 },
               { transform: "scale(0.96, 1.04)", offset: 0.68 },
               { transform: "scale(1, 1)" },
             ],
-            { duration: 480, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+            { duration: 560, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
           ),
         );
       }
@@ -149,11 +125,11 @@ export function ModotThinkingEye({
         animations.push(
           ring.animate(
             [
-              { transform: "scale(0.82)", opacity: 0.18 },
-              { transform: "scale(1.1)", opacity: 0.85, offset: 0.26 },
-              { transform: "scale(1.52)", opacity: 0 },
+              { transform: "scale(0.8)", opacity: 0.2 },
+              { transform: "scale(1.14)", opacity: 0.88, offset: 0.28 },
+              { transform: "scale(1.58)", opacity: 0 },
             ],
-            { duration: 520, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+            { duration: 560, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
           ),
         );
       }

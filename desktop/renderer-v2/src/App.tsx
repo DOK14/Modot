@@ -31,7 +31,7 @@ import {useDesktopApplications} from './useDesktopApplications';
 import {usePluginLogin} from './usePluginLogin';
 import {catalogReadKey, type CatalogRead, type InstalledApplication} from './pluginApplications';
 import type { WorkroomFileRequest, WorkroomFileTarget } from "./WorkroomChangeLink";
-import {ResourceLinks, type ImageArtifactPage, type LinkedFileTarget, type ResourceSidePage, type WebLinkPage} from "./ResourceLinks";
+import {ResourceLinks, type ArtifactSidePage, type ImageArtifactPage, type LinkedFileTarget, type ResourceSidePage, type WebLinkPage} from "./ResourceLinks";
 import type {ResourceTarget} from "./resourceOpeners";
 import {BrowserPane} from "./BrowserPane";
 import { ATLAS_SIDECAR_CHANGED_EVENT, readAtlasSidecarActivity, type AtlasActivity, type AtlasFocusRequest, type AtlasOpenTarget } from "./workroomAtlasData";
@@ -327,6 +327,14 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
     if (!owner || owner !== conversationId || settingsPage) return;
     const id = "image:" + owner + ":" + artifactId + ":" + versionId;
     const page:ImageArtifactPage = {kind:"artifact-image", id, owner, label, artifactId, versionId};
+    setSidebarPages(old => old.some(item => item.id === id) ? old : [...old, page]);
+    switchSurface("agent");
+    return id;
+  }
+  function openArtifactTab(owner:string, artifactId:string, versionId:string, label:string) {
+    if (!owner || owner !== conversationId || settingsPage) return;
+    const id = "artifact:" + owner + ":" + artifactId + ":" + versionId;
+    const page:ArtifactSidePage = {kind:"artifact", id, owner, label, artifactId, versionId};
     setSidebarPages(old => old.some(item => item.id === id) ? old : [...old, page]);
     switchSurface("agent");
     return id;
@@ -708,7 +716,7 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
       <AgentHome chatActive={surface==="agent"} schedulesActive={surface==="schedules"}
           onOpenSchedules={()=>switchSurface("schedules")} onOpenChat={()=>switchSurface("agent")} sidebarOpen={leftOpen} onHideSidebar={()=>setLeftOpen(false)} chromeCommand={command} onWorkbench={() => switchSurface("workbench")} onOpenWorkroomFile={openWorkroomFile} handoff={handoff}
           linkPages={sidebarPages} onCloseLinkPage={id=>setSidebarPages(old=>old.filter(page=>page.id!==id))}
-          onOpenImageArtifact={openImageArtifact} atlasWatchOwner={atlasWatchOwner} onAtlasActivity={updateAtlasActivity}
+          onOpenImageArtifact={openImageArtifact} onOpenArtifact={openArtifactTab} atlasWatchOwner={atlasWatchOwner} onAtlasActivity={updateAtlasActivity}
           onOpenWeb={(owner,url)=>{if(owner===conversationId)openWebPage({kind:"web",href:url.href,label:url.host,conversationId:owner},"sidebar");}}
           onHandoffHandled={() => setHandoff(undefined)} selected={conversationId} onSelection={onSelection} onConversationDeleted={onConversationDeleted}
           onDraftTarget={setDraftTarget} draftWriter={draftWriter} onNewChatBlockedReason={setNewChatBlockedReason} />

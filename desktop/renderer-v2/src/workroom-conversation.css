@@ -122,7 +122,7 @@
 .workroom-approval-host .composer-approval-actions button:first-child {border-color:transparent;background:var(--accent-solid);color:var(--fg-on-accent);font-weight:600}
 .workroom-command-box {position:relative;flex:none;border:1px solid var(--border-control);border-radius:var(--radius-lg);background:var(--bg-surface-raised);padding:8px;box-shadow:var(--shadow-xs);transition:border-color var(--dur-fast) var(--ease-standard),box-shadow var(--dur-fast) var(--ease-standard)}
 .workroom-command-box:focus-within {border-color:var(--accent);box-shadow:var(--shadow-sm)}
-.workroom-input-host .legacy-composer,.workroom-input-host .cmain {display:flex;min-width:0;flex-direction:column;gap:4px;margin:0;padding:0;background:transparent;border:0}
+.workroom-input-host .legacy-composer,.workroom-input-host .cmain {position:relative;display:flex;min-width:0;flex-direction:column;gap:4px;margin:0;padding:0;background:transparent;border:0}
 .workroom-input-host .sr-only {position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}
 .workroom-input-host #agent-composer {box-sizing:border-box;width:100%;min-width:0;height:58px;max-height:16vh;resize:vertical;margin:0;padding:5px 6px;outline:0;border:0;background:transparent;color:var(--app-ink);caret-color:var(--app-ink);font:inherit;line-height:1.5}
 .workroom-input-host .composer-toolbar {position:static;display:flex;align-items:center;gap:3px;min-width:0;margin:0;padding:0 0 0 27px}
@@ -144,8 +144,14 @@
 .workroom-input-host .composer-feedback:not(:has(.composer-run-status[data-state],.composer-latest)):has(#composer-feedback:empty) {display:none}
 .workroom-input-host .cmain:has(textarea:placeholder-shown) #composer-feedback:not([data-notice]) {display:none}
 .workroom-input-host :is(.composer-model-popover,.composer-permissions-menu,.context-popover) {position:absolute;z-index:var(--z-dropdown);inset:auto 0 43px auto;box-sizing:border-box;display:grid;gap:var(--space-1);width:100%;max-height:min(50vh,390px);overflow:auto;padding:var(--space-2);border:1px solid var(--border-hairline);border-radius:var(--radius-xl);background:var(--bg-surface-raised);box-shadow:var(--shadow-lg)}
-.workroom-input-host .cring circle {fill:none;stroke:var(--app-line);stroke-width:2}
-.workroom-input-host .cring .cring-fg {stroke:var(--room-active);transform:rotate(-90deg);transform-origin:center}
+.workroom-input-host .cring circle {fill:none;stroke:color-mix(in srgb, var(--success) 24%, var(--border-control));stroke-width:2.6;stroke-linecap:round;transition:stroke-dashoffset var(--dur-base) var(--ease-standard), stroke var(--dur-base) var(--ease-standard)}
+.workroom-input-host .cring[data-usage-empty="true"] .cring-bg {stroke:color-mix(in srgb, var(--success) 42%, var(--border-control))}
+.workroom-input-host .cring .cring-fg {stroke:var(--success);transform:rotate(-90deg);transform-origin:center}
+.workroom-input-host .cring[data-usage-tone="warn"] .cring-bg {stroke:color-mix(in srgb, var(--warning) 28%, var(--border-control))}
+.workroom-input-host .cring[data-usage-tone="warn"] .cring-fg {stroke:color-mix(in srgb, var(--accent) 55%, var(--warning))}
+.workroom-input-host .cring[data-usage-tone="danger"] .cring-bg {stroke:color-mix(in srgb, var(--danger) 28%, var(--border-control))}
+.workroom-input-host .cring[data-usage-tone="danger"] .cring-fg {stroke:var(--danger)}
+.workroom-input-host .composer-scroll-bottom {top:-26px}
 .workroom-input-host .context-popover {font-size:var(--text-xs)}
 .workroom-input-host .context-popover header,.workroom-input-host .context-popover li {display:flex;align-items:center;justify-content:space-between;gap:5px}
 .workroom-input-host .context-popover ul {display:grid;gap:4px;padding:0;margin:4px}

@@ -58,7 +58,9 @@ def inventory(data, registry, *, seconds=7, max_entries=250_000):
     worktrees = {}
 
     def own_tree(path, thread=None):
-        if path.parent not in (checkout_root, home / "worktrees", task_root):
+        from . import session_folders
+        if (path.parent not in (checkout_root, home / "worktrees", task_root)
+                and not session_folders.is_managed_worktree_path(path, thread=thread)):
             return
         scopes[path] = "worktrees"
         item = worktrees.setdefault(path, {"name": path.name, "path": str(path), "bytes": 0,

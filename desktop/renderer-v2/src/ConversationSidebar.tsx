@@ -8,8 +8,27 @@ import { useToast } from "./ui";
 import { ArchiveDeleteDialog, deleteArchivedConversation } from "./ArchiveDeleteDialog";
 import type { Conversation, Project } from "./generated";
 import { api, loadJSON, queryString, saveJSON } from "./client";
+import { copyLocationPath, revealLocation, type LocationTarget } from "./workFolders";
 import { groupSidebarConversations, sidebarConversationsInScope } from "./conversationSidebarGroups";
 import "./sidebar-interactions.css";
+
+type ConversationLocationSummary = {
+  conversationId: string;
+  projectId?: string | null;
+  sessionFolder: string;
+  sessionFolderExists: boolean;
+  workFolder?: string | null;
+  workFolderExists: boolean;
+  assetsPath: string;
+  assetsExists: boolean;
+  artifactCount: number;
+  attachmentCount: number;
+  hasAssets: boolean;
+  transcriptPath: string;
+  worktrees: Array<{ id: string; name: string; branch: string; path: string; active: boolean; exists: boolean }>;
+  diagnosticsPath: string;
+  diagnosticsExists: boolean;
+};
 
 // revision 来自列表中的组织版本，token 仅标识当前界面编辑。
 type RenameDraft = { id: string; title: string; revision: number; token: number };
@@ -95,6 +114,7 @@ export function ConversationSidebar({
   const [deleteTarget, setDeleteTarget] = useState<Conversation>();
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteError, setDeleteError] = useState("");
+  const [threadLocations, setThreadLocations] = useState<Record<string, ConversationLocationSummary>>({});
   const pendingForks=useRef(new Set<string>());
   const currentSelection=useRef(selected);
   currentSelection.current=selected;
@@ -109,6 +129,7 @@ export function ConversationSidebar({
   const renameDraft = useRef<RenameDraft | null>(null);
   const renameToken = useRef(0);
   const renamePending = useRef(new Set<string>());
+  const contextMenuPoint = useRef<{ menu: HTMLDetailsElement; x: number; y: number } | null>(null);
   const newChatStatusId = "sidebar-new-chat-status";
   const newChatDescription = newChatBlockedReason ? newChatStatusId : undefined;
   const current = threads.find(thread => thread.id === selected);
@@ -148,6 +169,52 @@ export function ConversationSidebar({
     (count, project) => count + (!project.removed || showRemoved ? project.matches.length : 0), 0);
   const searchedProject = groups.projects.find(project => project.id === searchProject);
 
+  function positionFloatingMenu(menu: HTMLDetailsElement, reclampOnly = false) {
+    const panel = menu.querySelector<HTMLElement>(":scope > .sidebar-list-actions");
+    if (!panel) return;
+    if (!menu.open) {
+      delete panel.dataset.positioned;
+      return;
+    }
+    const margin = 8;
+    const rect = panel.getBoundingClientRect();
+    const panelW = rect.width || 196;
+    const panelH = rect.height || 220;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    if (reclampOnly && panel.dataset.positioned === "true") {
+      const curLeft = parseFloat(panel.style.left) || rect.left;
+      const curTop = parseFloat(panel.style.top) || rect.top;
+      panel.style.left = `${Math.round(Math.max(margin, Math.min(curLeft, vw - panelW - margin)))}px`;
+      panel.style.top = `${Math.round(Math.max(margin, Math.min(curTop, vh - panelH - margin)))}px`;
+      return;
+    }
+    const summary = menu.querySelector<HTMLElement>(":scope > summary");
+    const pt = contextMenuPoint.current?.menu === menu ? contextMenuPoint.current : null;
+    if (pt) contextMenuPoint.current = null;
+    let left: number;
+    let top: number;
+    if (pt) {
+      left = Math.max(margin, Math.min(pt.x + 2, vw - panelW - margin));
+      top = pt.y + 2;
+      if (top + panelH > vh - margin) top = Math.max(margin, pt.y - panelH - 2);
+    } else if (summary) {
+      const anchor = summary.getBoundingClientRect();
+      const sidebarRect = sidebar.current?.getBoundingClientRect();
+      const minLeft = Math.max(margin, (sidebarRect?.left ?? margin) + 8);
+      const rightAligned = anchor.right - panelW;
+      left = rightAligned >= minLeft ? rightAligned : anchor.left;
+      left = Math.max(minLeft, Math.min(left, vw - panelW - margin));
+      top = anchor.bottom + 4;
+      if (top + panelH > vh - margin) top = Math.max(margin, anchor.top - panelH - 4);
+    } else {
+      return;
+    }
+    panel.style.left = `${Math.round(left)}px`;
+    panel.style.top = `${Math.round(top)}px`;
+    panel.dataset.positioned = "true";
+  }
+
   useEffect(() => {
     function dismissOutside(event: Event) {
       if (!(event.target instanceof Node)) return;
@@ -156,13 +223,31 @@ export function ConversationSidebar({
         if (!menu.contains(target)) menu.open = false;
       }
     }
+    function dismissOnViewportChange(event: Event) {
+      const target = event.target;
+      for (const menu of sidebar.current?.querySelectorAll<HTMLDetailsElement>(menuSelector) ?? []) {
+        if (target instanceof Node && menu.contains(target)) continue;
+        menu.open = false;
+      }
+    }
+    const nav = sidebar.current;
     document.addEventListener("pointerdown", dismissOutside, true);
     document.addEventListener("focusin", dismissOutside);
+    window.addEventListener("resize", dismissOnViewportChange);
+    nav?.addEventListener("scroll", dismissOnViewportChange, { passive: true });
     return () => {
       document.removeEventListener("pointerdown", dismissOutside, true);
       document.removeEventListener("focusin", dismissOutside);
+      window.removeEventListener("resize", dismissOnViewportChange);
+      nav?.removeEventListener("scroll", dismissOnViewportChange);
     };
   }, []);
+  useEffect(() => {
+    const openMenu = sidebar.current?.querySelector<HTMLDetailsElement>(menuSelector);
+    if (!openMenu) return;
+    const raf = requestAnimationFrame(() => positionFloatingMenu(openMenu, true));
+    return () => cancelAnimationFrame(raf);
+  }, [threadLocations]);
   useEffect(() => saveJSON(expansionKey, Object.fromEntries(expansion)), [expansion]);
   useEffect(() => {
     if (revealedChat?.id !== selected) return;
@@ -433,6 +518,55 @@ export function ConversationSidebar({
     event.stopPropagation();
   }
 
+  function openContextMenu(menu: HTMLDetailsElement | null, point?: { x: number; y: number }) {
+    if (!menu) return;
+    for (const open of sidebar.current?.querySelectorAll<HTMLDetailsElement>(menuSelector) ?? []) {
+      if (open !== menu) open.open = false;
+    }
+    contextMenuPoint.current = point ? { menu, x: point.x, y: point.y } : null;
+    if (menu.open) {
+      positionFloatingMenu(menu);
+    } else {
+      menu.open = true;
+    }
+  }
+
+  async function loadConversationLocations(conversationId: string) {
+    try {
+      const info = await api<ConversationLocationSummary>(
+        `/api/v2/conversations/threads/${encodeURIComponent(conversationId)}/locations`,
+      );
+      setThreadLocations(prev => ({ ...prev, [conversationId]: info }));
+    } catch {
+      // Menu items still work via backend resolve even if summary prefetch fails.
+    }
+  }
+
+  async function openLocation(
+    selection: { target: LocationTarget; projectId?: string; conversationId?: string; worktreeId?: string },
+    trigger?: HTMLElement | null,
+  ) {
+    if (trigger) closeMenu(trigger.closest("details"), false);
+    try {
+      await revealLocation(selection);
+    } catch (err) {
+      toast({ title: (err as Error).message || t("无法打开目标位置"), tone: "danger", durationMs: 3600 });
+    }
+  }
+
+  async function copyPath(
+    selection: { target: LocationTarget; projectId?: string; conversationId?: string },
+    trigger?: HTMLElement | null,
+  ) {
+    if (trigger) closeMenu(trigger.closest("details"), false);
+    try {
+      await copyLocationPath(selection);
+      toast({ title: t("已复制路径"), tone: "info", durationMs: 2200 });
+    } catch (err) {
+      toast({ title: (err as Error).message || t("无法打开目标位置"), tone: "danger", durationMs: 3600 });
+    }
+  }
+
   function renderRow(thread: Conversation) {
     const runtime = threadStatus(thread, pendingApprovalFor);
     const lastSeen = seen[thread.id] || 0;
@@ -443,7 +577,18 @@ export function ConversationSidebar({
     const status = [runtime && t(runtime.text), record && t(record.text), thread.pinned && t("已置顶")].filter(Boolean).join(locale === "en" ? ", " : "，");
     const statusId = status ? "sidebar-thread-status-" + encodeURIComponent(thread.id) : undefined;
     const archivedThread = !!thread.archived;
-    return <li key={thread.id} className="conversation-row" data-conversation-id={thread.id} data-pinned={thread.pinned || undefined}>
+    const loc = threadLocations[thread.id];
+    const activeWorktree = loc?.worktrees.find(w => w.active && w.exists) ?? loc?.worktrees.find(w => w.exists);
+    const assetTotal = (loc?.artifactCount ?? 0) + (loc?.attachmentCount ?? 0);
+    return <li key={thread.id} className="conversation-row" data-conversation-id={thread.id} data-pinned={thread.pinned || undefined}
+      onContextMenu={event => {
+        if (thread.subtaskOf) return;
+        event.preventDefault();
+        openContextMenu(
+          event.currentTarget.querySelector<HTMLDetailsElement>(":scope > details.conversation-menu"),
+          { x: event.clientX, y: event.clientY },
+        );
+      }}>
       <button type="button" disabled={scopeBusy} aria-current={conversationActive && selected === thread.id ? "page" : undefined} aria-describedby={statusId} onClick={() => onSelect(thread.id)}>
         <span className="sidebar-conversation-title" title={thread.title}>{thread.title}</span>
         {thread.deletionPending && <span className="sidebar-archive-pending" title={t("删除尚未完成")}>{t("删除未完成")}</span>}
@@ -451,7 +596,11 @@ export function ConversationSidebar({
         {dot && <StatusDot state={dot.state} text={status}/>}
       </button>
       {statusId && <span id={statusId} hidden>{status}</span>}
-      {!thread.subtaskOf && <details className="conversation-menu" name="conversation-sidebar-menus">
+      {!thread.subtaskOf && <details className="conversation-menu" name="conversation-sidebar-menus"
+        onToggle={event => {
+          positionFloatingMenu(event.currentTarget);
+          if (event.currentTarget.open) void loadConversationLocations(thread.id);
+        }}>
         <summary className="sidebar-quiet-action" aria-label={t("管理会话 {name}",{name:thread.title})} title={t("管理会话")}><UiIcon name="more"/></summary>
         <div className="sidebar-list-actions">
           <button type="button" disabled={busy[thread.id]} onClick={event => void change(thread, { pinned: !thread.pinned }, event.currentTarget)}>
@@ -469,32 +618,56 @@ export function ConversationSidebar({
               {archivedThread ? t("恢复对话") : t("归档")}
             </button>
           )}
-          {archivedThread && <>
+          <div className="sidebar-menu-sep" role="separator" />
+          <button type="button" onClick={event => void openLocation({ target: "conversation-folder", conversationId: thread.id }, event.currentTarget)}>
+            {t("打开会话文件夹")}
+          </button>
+          {loc?.workFolderExists && (
+            <button type="button" title={loc.workFolder || undefined}
+              onClick={event => void openLocation({ target: "conversation-work-folder", conversationId: thread.id }, event.currentTarget)}>
+              {t("打开会话工作文件夹")}
+            </button>
+          )}
+          {activeWorktree && (
+            <button type="button" title={activeWorktree.branch ? `${activeWorktree.branch} · ${activeWorktree.path}` : activeWorktree.path}
+              onClick={event => void openLocation({ target: "conversation-worktree", conversationId: thread.id, worktreeId: activeWorktree.id }, event.currentTarget)}>
+              {t("打开当前工作树")}
+            </button>
+          )}
+          <button type="button" onClick={event => void openLocation({ target: "conversation-assets", conversationId: thread.id }, event.currentTarget)}>
+            {assetTotal > 0 ? `${t("打开会话产物与附件")} (${assetTotal})` : t("打开会话产物与附件")}
+          </button>
+          <button type="button" onClick={event => void openLocation({ target: "conversation-transcript", conversationId: thread.id }, event.currentTarget)}>
+            {t("打开会话记录")}
+          </button>
+          <button type="button" onClick={event => void openLocation({ target: "conversation-diagnostics", conversationId: thread.id }, event.currentTarget)}>
+            {t("打开底层运行日志")}
+          </button>
+          {(archivedThread || !!thread.scheduledPlanId) && <>
             <div className="sidebar-menu-sep" role="separator" />
-            {thread.scheduledPlanId ? (
-              <button
-                type="button"
-                className="sidebar-action-muted"
-                disabled
-                title={t("这条会话是定时计划的运行记录，请前往定时任务管理。")}
-              >
-                {t("由定时计划管理")}
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="sidebar-action-danger"
-                disabled={busy[thread.id] || !!thread.runtime?.active}
-                title={thread.runtime?.active ? t("这条会话仍有运行或待处理任务，无法删除") : t("永久删除这条已归档会话")}
-                onClick={event => {
-                  closeMenu(event.currentTarget.closest("details"), false);
-                  setDeleteError("");
-                  setDeleteTarget(thread);
-                }}
-              >
-                {thread.deletionPending ? t("重试删除") : t("永久删除…")}
-              </button>
-            )}
+            <button
+              type="button"
+              className="sidebar-action-danger"
+              disabled={busy[thread.id] || !!thread.runtime?.active}
+              title={
+                thread.runtime?.active
+                  ? t("这条会话仍有运行或待处理任务，无法删除")
+                  : thread.scheduledPlanId
+                    ? t("永久删除对应的定时计划与这条定时会话")
+                    : t("永久删除这条已归档会话")
+              }
+              onClick={event => {
+                closeMenu(event.currentTarget.closest("details"), false);
+                setDeleteError("");
+                setDeleteTarget(thread);
+              }}
+            >
+              {thread.scheduledPlanId
+                ? t("删除定时任务与会话…")
+                : thread.deletionPending
+                  ? t("重试删除")
+                  : t("永久删除…")}
+            </button>
           </>}
         </div>
       </details>}
@@ -530,11 +703,21 @@ export function ConversationSidebar({
     const hasCurrent = conversationActive && !expanded && project.matches.some(thread => thread.id === selected);
     const hasWaiting = !expanded && project.matches.some(thread => threadStatus(thread, pendingApprovalFor)?.state === "waiting");
     const indicators = hasCurrent || hasWaiting ? listId + "-state" : undefined;
+    const projectSourcePath = record?.folderResourceId
+      ? record.resources?.[record.folderResourceId]?.path
+      : Object.values(record?.resources ?? {}).find(res => res.kind === "code" && res.path)?.path;
     return <section key={project.id} className="sidebar-project-group" data-project-group={project.id} aria-label={project.label}>
-      <div className="sidebar-project-heading">
+      <div className="sidebar-project-heading"
+        onContextMenu={event => {
+          event.preventDefault();
+          openContextMenu(
+            event.currentTarget.querySelector<HTMLDetailsElement>(":scope > details.sidebar-project-menu"),
+            { x: event.clientX, y: event.clientY },
+          );
+        }}>
         <h3>
           <button type="button" className="sidebar-project-toggle" aria-label={project.label} aria-expanded={expanded} aria-controls={listId}
-            aria-describedby={indicators} data-contains-current={hasCurrent || undefined} title={project.label} onClick={() => toggleProject(project.id)}>
+            aria-describedby={indicators} data-contains-current={hasCurrent || undefined} title={projectSourcePath ? `${project.label}\n${projectSourcePath}` : project.label} onClick={() => toggleProject(project.id)}>
             <UiIcon name={expanded ? "folder-open" : "folder"}/>
             <span className="sidebar-project-name">{project.name}</span>
             {hasWaiting && <StatusDot state="waiting" text={t("项目内有会话待回应")}/>}
@@ -553,7 +736,8 @@ export function ConversationSidebar({
             <UiIcon name="plus" size="sm" />
           </button>
         )}
-        <details className="sidebar-project-menu" name="conversation-sidebar-menus">
+        <details className="sidebar-project-menu" name="conversation-sidebar-menus"
+          onToggle={event => positionFloatingMenu(event.currentTarget)}>
           <summary className="sidebar-quiet-action" aria-label={t("项目操作 {name}", {name: project.label})} title={t("项目操作")}><UiIcon name="more"/></summary>
           <div className="sidebar-list-actions">
             <button type="button" aria-label={t("搜索项目 {name}", {name: project.label})} onClick={event => {
@@ -566,6 +750,21 @@ export function ConversationSidebar({
                 closeMenu(event.currentTarget.closest("details"), false);
                 onStartNewChat(project.id);
               }}>{t("新建聊天")}</button>}
+            {record && <>
+              <div className="sidebar-menu-sep" role="separator" />
+              {projectSourcePath && <>
+                <button type="button" title={projectSourcePath} onClick={event => void openLocation({ target: "project-source", projectId: project.id }, event.currentTarget)}>
+                  {t("打开项目文件夹")}
+                </button>
+                <button type="button" title={projectSourcePath} onClick={event => void copyPath({ target: "project-source", projectId: project.id }, event.currentTarget)}>
+                  {t("复制路径")}
+                </button>
+              </>}
+              <button type="button" onClick={event => void openLocation({ target: "project-sessions", projectId: project.id }, event.currentTarget)}>
+                {t("打开项目会话目录")}
+              </button>
+              <div className="sidebar-menu-sep" role="separator" />
+            </>}
             {record && (project.removed
               ? <>
                   <button type="button" disabled={!!restoringProject} onClick={event => {
@@ -601,7 +800,8 @@ export function ConversationSidebar({
         <button ref={searchButton} type="button" className="sidebar-icon" title={t("搜索会话")} aria-label={t("搜索会话")}
           aria-expanded={searchOpen && !searchProject} aria-controls={searchOpen ? "sidebar-search-panel" : undefined}
           onClick={event => searchOpen && !searchProject ? closeSearch() : openSearch(event.currentTarget)}><UiIcon name="search"/></button>
-        <details className="sidebar-list-menu" ref={listMenu} name="conversation-sidebar-menus">
+        <details className="sidebar-list-menu" ref={listMenu} name="conversation-sidebar-menus"
+          onToggle={event => positionFloatingMenu(event.currentTarget)}>
           <summary title={t("会话列表选项")} aria-label={t("会话列表选项")}><UiIcon name="more"/></summary>
           <div className="sidebar-list-actions">
             <button type="button" onClick={locateCurrent} disabled={!current}>{t("定位当前会话")}</button>

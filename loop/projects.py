@@ -1365,6 +1365,20 @@ def delete_project(ident, body, sv):
             reg.get("projects", {}).pop(ident, None)
 
         W.change_registry(finalize)
+    try:
+        from . import session_folders
+        slug = owner.get("sessionDirName") if isinstance(owner, dict) else None
+        if isinstance(slug, str) and slug:
+            pdir = session_folders.sessions_root() / slug
+            if pdir.is_dir():
+                entries = list(pdir.iterdir())
+                if all(item.name == "_INDEX.md" and item.is_file() for item in entries):
+                    for item in entries:
+                        item.unlink(missing_ok=True)
+                    pdir.rmdir()
+        session_folders.refresh_indexes()
+    except Exception:
+        pass
     return {
         "ok": True,
         "deleted": ident,
@@ -1373,14 +1387,14 @@ def delete_project(ident, body, sv):
     }
 
 
-def route(method, parts, body, sv=None):
+def route(method, parts, body, sv=None, query=None):
     if len(parts) == 4 and parts[1:3] == ["imports", "identities"] and sv is not None:
         from . import ssh_identities
         return ssh_identities.route(method, parts[3], body, sv)
     if parts[1:2] == ["imports"]:
         from . import repository_import
 
-        return repository_import.route(method, parts[2:], body)
+        return repository_import.route(method, parts[2:], body, query)
     if len(parts) == 1:
         if method == "GET":
             projects = [p for p in W.registry().get("projects", {}).values() if p.get("kind") != "subtask"]
@@ -1413,6 +1427,9 @@ def route(method, parts, body, sv=None):
         return 200, set_visibility(parts[1], body, sv)
     if len(parts) == 3 and parts[2] == "delete" and method == "POST" and sv is not None:
         return 200, delete_project(parts[1], body, sv)
+    if len(parts) == 3 and parts[2] == "locations" and method == "GET":
+        from . import session_folders
+        return 200, session_folders.project_locations(parts[1])
     p = project(parts[1])
     if len(parts) == 2 and method == "GET":
         return 200, p

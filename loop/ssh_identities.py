@@ -136,6 +136,30 @@ def _create():
         raise W.Problem("ssh_keygen_failed", "本机未能创建 SSH 身份，请核对 OpenSSH 和身份目录权限", 409) from error
 
 
+def list_public():
+    """List local SSH public key metadata for UI selection without exposing private key bytes."""
+    return [dict(record) for _, record in _options()]
+
+
+def resolve_by_id(identity_id):
+    """Resolve an existing local SSH key by its public fingerprint ID."""
+    if not isinstance(identity_id, str) or not identity_id:
+        raise W.Problem("ssh_identity_unavailable", "请选择有效的本机 SSH 密钥", 400)
+    selected = next(((path, rec) for path, rec in _options() if rec["id"] == identity_id), None)
+    if selected is None:
+        raise W.Problem("ssh_identity_unavailable", "本机未找到所选公钥，请刷新", 409)
+    public_path, record = selected
+    private_path = public_path.with_suffix("")
+    return dict(file=str(private_path if private_path.is_file() else public_path),
+                fingerprint=record["fingerprint"], id=record["id"])
+
+
+def create_public():
+    """Generate a new Modot-managed ed25519 SSH keypair and return its public metadata."""
+    _, record = _create()
+    return dict(record)
+
+
 def route(method, session_id, body, sv):
     issue = pending(session_id, sv)
     if method == "GET":

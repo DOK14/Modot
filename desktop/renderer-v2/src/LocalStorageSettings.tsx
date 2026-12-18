@@ -130,13 +130,9 @@ export function LocalStorageSettings({onWorktrees, onConversationDeleted, worktr
               {!row.deletionPending&&<button type="button" disabled={!!action||!!row.runtime?.active} onClick={()=>void updateArchive(row,"archive")}>
                 {action?.id===row.id&&action.kind==="archive"?t("恢复中…"):t("恢复")}
               </button>}
-              {row.scheduledPlanId ? (
-                <span className="settings-archive-managed" title={t("这条会话是定时计划的运行记录，请前往定时任务管理。")}>{t("由定时计划管理")}</span>
-              ) : (
-                <button type="button" disabled={!!action||!!row.runtime?.active} onClick={()=>{setDeleteTarget(row);setError("");}}>
-                  {row.deletionPending?t("重试删除"):t("删除")}
-                </button>
-              )}
+              <button type="button" disabled={!!action||!!row.runtime?.active} onClick={()=>{setDeleteTarget(row);setError("");}}>
+                {row.deletionPending?t("重试删除"):t("删除")}
+              </button>
             </div>
           </li>)}</ul>}
         {error&&!deleteTarget&&<p role="alert">{error}</p>}{notice&&<p role="status">{notice}</p>}

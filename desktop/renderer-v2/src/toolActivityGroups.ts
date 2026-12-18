@@ -275,6 +275,11 @@ const actionLabels: Record<string,string> = {
   send_to_conversation: "向协同会话发送消息",
   list_project_conversations: "查看相关会话进度",
   read_shared_conversation: "读取相关会话公开问答",
+  list_scheduled_tasks: "查看定时任务计划与记录",
+  create_scheduled_task: "申请创建定时任务",
+  run_scheduled_task_now: "申请立即运行定时任务",
+  toggle_scheduled_task: "申请切换定时任务状态",
+  delete_scheduled_task: "申请删除定时任务",
 };
 export function toolTitle(tool: string | null | undefined) {
   return tool && Object.hasOwn(actionLabels,tool) ? actionLabels[tool] : "工具操作";
