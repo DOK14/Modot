@@ -526,6 +526,7 @@ export type ActiveStageTrailOptions = {
   maxVisibleActions?: number;
   expandAllThoughts?: boolean;
   keepOpenIds?: ReadonlySet<string>;
+  actionablePickerGroupId?: string;
 };
 
 export type ActiveStageTrailResult = {
@@ -542,19 +543,30 @@ function isStageNarrationGroup(group: TimelineStepGroup): boolean {
   return item.event.toolPrelude === true || isProvisionalPreludeMessage(item);
 }
 
-function isRunningStageGroup(group: TimelineStepGroup): boolean {
+function isRunningStageGroup(group: TimelineStepGroup, actionablePickerGroupId?: string): boolean {
   return group.items.some(item => {
     const e = item.event;
-    const meta = e.desktopMeta as { ambiguousTargets?: unknown[]; until?: string; mode?: string } | undefined;
+    const meta = e.desktopMeta as {
+      ambiguousTargets?: unknown[];
+      diskBoundaryNotice?: string;
+      sensitiveWindowWarning?: string;
+      until?: string;
+      mode?: string;
+    } | undefined;
     const args = e.args as { until?: string; mode?: string } | undefined;
+    const activeDesktopWait =
+      (e.state === "running" || e.state === "waiting_approval") &&
+      (e.tool === "desktop_request_input" ||
+        (meta?.until || args?.until) === "user_resumed" ||
+        (meta?.mode || args?.mode) === "human_step");
     const interactiveDesktop =
       item.kind === "activity" &&
       typeof e.tool === "string" &&
       e.tool.startsWith("desktop_") &&
-      (e.tool === "desktop_request_input" ||
-        !!meta?.ambiguousTargets?.length ||
-        (meta?.until || args?.until) === "user_resumed" ||
-        (meta?.mode || args?.mode) === "human_step");
+      (activeDesktopWait ||
+        (!!meta?.ambiguousTargets?.length && group.id === actionablePickerGroupId) ||
+        !!meta?.diskBoundaryNotice ||
+        !!meta?.sensitiveWindowWarning);
     return (
       e.state === "running" ||
       e.state === "waiting_approval" ||
@@ -595,7 +607,7 @@ export function partitionActiveStageTrail(
       continue;
     }
     const isThoughtOnly = group.items.length === 1 && !!group.items[0].thoughtOnly;
-    if (isKeptOpen(group) || isRunningStageGroup(group) || (expandAllThoughts && isThoughtOnly)) {
+    if (isKeptOpen(group) || isRunningStageGroup(group, options?.actionablePickerGroupId) || (expandAllThoughts && isThoughtOnly)) {
       pinnedIndices.add(i);
     }
     if (!isThoughtOnly) {

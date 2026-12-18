@@ -1,6 +1,6 @@
 # 在本机 Codex 安装 Atlas
 
-在 Modot 源码仓库根目录打开 PowerShell。独立 [Atlas 仓库](https://github.com/lq755467102-art/atlas)也提供同样的安装流程。安装需要支持 MCP Apps 的 Codex 桌面端、Python 和 Git。下面使用能从 `PATH` 找到的程序。程序没有加入 `PATH` 时，把对应变量换成实际可执行文件的绝对路径。
+在 Modot 源码仓库根目录打开 PowerShell。独立 [Atlas 仓库](https://github.com/lq755467102-art/modot-atlas)也提供同样的安装流程。安装需要支持 MCP Apps 的 Codex 桌面端、Python 和 Git。下面使用能从 `PATH` 找到的程序。程序没有加入 `PATH` 时，把对应变量换成实际可执行文件的绝对路径。
 
 ```powershell
 $AtlasSource = (Resolve-Path .).Path

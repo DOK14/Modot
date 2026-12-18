@@ -43,19 +43,19 @@
 }
 .modot-eye-scan {
   stroke: var(--eye-accent);
-  opacity: 0.68;
+  opacity: 0.78;
   transform-origin: 32px 32px;
   transition: opacity var(--dur-slow) var(--ease-standard), stroke var(--dur-slow) var(--ease-standard);
 }
 .modot-eye-reticle {
   stroke: var(--eye-accent);
-  opacity: 0.3;
+  opacity: 0.44;
   transform-origin: 32px 32px;
   transition: opacity var(--dur-slow) var(--ease-standard), stroke var(--dur-slow) var(--ease-standard);
 }
 .modot-eye-halo {
   fill: var(--eye-accent);
-  opacity: 0.22;
+  opacity: 0.28;
   transform-origin: 32px 32px;
   transition: fill var(--dur-slow) var(--ease-standard);
 }
@@ -84,19 +84,19 @@
   }
   /* 保持跨模式恒定转速，仅柔和渐变亮度与光晕，彻底消除切换模式时 CSS 改周期导致的旋转角度跳帧 */
   .modot-eye-scan {
-    animation: modot-eye-scan-spin 3.8s linear infinite;
+    animation: modot-eye-scan-spin 3.4s linear infinite;
   }
   .modot-eye-reticle {
-    animation: modot-eye-reticle-counter 6.8s linear infinite;
+    animation: modot-eye-reticle-counter 5.8s linear infinite;
   }
   .modot-eye-gaze {
-    animation: modot-eye-gaze-sweep 6.8s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+    animation: modot-eye-gaze-sweep 4.6s cubic-bezier(0.32, 0, 0.2, 1) infinite;
   }
   .modot-eye-shutter {
-    animation: modot-eye-shutter-jelly 5.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+    animation: modot-eye-shutter-jelly 4.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
   }
   .modot-eye-halo {
-    animation: modot-eye-halo-pulse 3s ease-in-out infinite;
+    animation: modot-eye-halo-pulse 2.6s ease-in-out infinite;
   }
 
   /* 各工作态通过柔和的光学透明度与内环亮起平滑过渡，零动画重置卡顿 */
@@ -123,6 +123,13 @@
   }
   .modot-thinking-eye[data-eye-mode="recovery"] .modot-eye-reticle {
     opacity: 0.42;
+  }
+  .modot-thinking-eye[data-eye-phase="ingesting"] .modot-eye-scan,
+  .modot-thinking-eye[data-eye-phase="digesting"] .modot-eye-scan {
+    opacity: 0.98;
+  }
+  .modot-thinking-eye[data-eye-phase="digesting"] .modot-eye-halo {
+    opacity: 0.56;
   }
 
   @keyframes modot-eye-chassis-glow {
@@ -159,47 +166,51 @@
       transform: rotate(0deg);
     }
   }
-  /* 丝滑流体微扫视：起止平滑无顿挫，在玻璃罩后方自然漂移与停驻 */
+  /* 灵动好奇微扫视：带轻快偏转与克制停驻，在玻璃罩后方呈现观察与聚焦的神采 */
   @keyframes modot-eye-gaze-sweep {
     0%,
-    14%,
+    10%,
     100% {
       transform: translate3d(0, 0, 0);
     }
-    24%,
-    38% {
-      transform: translate3d(2.4px, -1.1px, 0);
+    18%,
+    32% {
+      transform: translate3d(3.6px, -1.6px, 0);
     }
-    50%,
-    64% {
-      transform: translate3d(-2.3px, -0.5px, 0);
+    40%,
+    54% {
+      transform: translate3d(-3.4px, -0.8px, 0);
     }
-    76%,
-    88% {
-      transform: translate3d(0.9px, 1.6px, 0);
+    62%,
+    74% {
+      transform: translate3d(1.6px, 2.2px, 0);
+    }
+    82%,
+    90% {
+      transform: translate3d(-1.4px, -1.5px, 0);
     }
   }
-  /* 柔和果冻弹性呼吸与克制瞬眨：带回弹过冲，触感轻盈灵动 */
+  /* 柔和果冻弹性呼吸与干脆瞬眨：带回弹过冲，触感轻盈有神 */
   @keyframes modot-eye-shutter-jelly {
     0%,
-    68%,
+    64%,
     100% {
-      transform: scale(0.98, 0.98);
+      transform: scale(0.97, 0.97);
     }
-    34% {
-      transform: scale(1.045, 1.03);
+    30% {
+      transform: scale(1.06, 1.04);
     }
-    72% {
-      transform: scale(1.06, 0.95);
+    69% {
+      transform: scale(1.09, 0.92);
     }
-    76% {
-      transform: scale(1.08, 0.24);
+    74% {
+      transform: scale(1.12, 0.16);
     }
-    81% {
-      transform: scale(0.94, 1.08);
+    79% {
+      transform: scale(0.91, 1.12);
     }
-    86% {
-      transform: scale(1.02, 0.98);
+    85% {
+      transform: scale(1.04, 0.97);
     }
     91% {
       transform: scale(0.99, 1.01);

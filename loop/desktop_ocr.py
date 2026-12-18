@@ -779,3 +779,209 @@ def stitch_scroll_pages(pages: list[list[str]], *, direction: str = "up") -> dic
         "stitchedText": "\n".join(merged_lines),
         "pageSummaries": page_summaries,
     }
+
+
+_OPEN_BR = r"[\[\(\{【〔（「『《﹝]"
+_CLOSE_BR = r"[\]\)\}】〕）」』》﹞]"
+_RE_UNEXPANDED_FILE_EXT = re.compile(
+    r"(?:^|[\s/\\()\[\]「」【】〔〕（）])([^\s/\\<>:\"|?*]{1,64}\.(?:zip|rar|7z|tar|gz|tgz|pdf|docx?|xlsx?|pptx?|csv|apk|exe|msi|dmg|iso|mp4|mov|mkv|mp3|wav|flac))(?=$|[\s)\]」】〕）,;:，。！？])",
+    re.I,
+)
+_RE_UNEXPANDED_FILE_TAG = re.compile(rf"({_OPEN_BR}\s*文件\s*{_CLOSE_BR}|文件已过期|文件未下载|点击下载文件)")
+_RE_UNEXPANDED_MEDIA = re.compile(
+    rf"({_OPEN_BR}\s*(?:图片|动画表情|表情|视频|短视频|语音|音乐|位置|名片|转账|红包)\s*{_CLOSE_BR}|动画表情|视频号|语音消息|点击播放)"
+)
+_RE_UNEXPANDED_CARD = re.compile(
+    rf"({_OPEN_BR}\s*(?:直播|链接|QQ\s*小程序|小程序|聊天记录|合并转发|笔记|文档|群公告|接龙)\s*{_CLOSE_BR}|QQ\s*小程序|直播中|点击进入直播|合并转发的聊天记录)",
+    re.I,
+)
+_RE_UNEXPANDED_RECALLED = re.compile(r"(撤回了一条消息)")
+_RE_BRACKETED_TAG = re.compile(
+    rf"{_OPEN_BR}\s*(?:文件|图片|动画表情|表情|视频|短视频|语音|音乐|位置|名片|转账|红包|直播|链接|QQ\s*小程序|小程序|聊天记录|合并转发|笔记|文档|群公告|接龙)\s*{_CLOSE_BR}",
+    re.I,
+)
+_RE_URL_PREFIX = re.compile(r"https?://", re.I)
+_SKIP_UIA_ROLES_FOR_UNEXPANDED = frozenset({"Window", "Document", "TitleBar", "MenuBar", "StatusBar", "ScrollBar", "ToolBar"})
+_ACTION_BUTTON_UIA_ROLES = frozenset({"Button", "MenuItem", "TabItem"})
+
+
+def ocr_scroll_moved(
+    prev_lines: list[dict],
+    cur_lines: list[dict],
+    *,
+    min_y_shift: int = 14,
+) -> bool | None:
+    """结合 OCR 文本内容增量与文本行纵向位移判断画面是否发生真实滚动（防 GIF 动图/光标闪烁误判）。
+
+    返回值：
+        - `True`：文本行出现真实增删或显著纵向平移（确已滚动）；
+        - `False`：两帧可读文本行内容与纵向位置基本一致（仅动图/红点局部抖动，未真实滚动）；
+        - `None`：两帧可读有效文字行不足（如纯图画布），调用方应回退到像素/哈希判据。
+    """
+    def _extract_meaningful(lines: list[dict]) -> list[tuple[str, int]]:
+        rows: list[tuple[str, int]] = []
+        for ln in lines or []:
+            if not isinstance(ln, dict):
+                continue
+            key = normalize_match_key(str(ln.get("text") or ""))
+            # 过滤头像/未读红点产生的单字噪音（如 "0" / "e"）
+            if len(key) < 2:
+                continue
+            b = ln.get("bounds")
+            y = int(b[1]) if isinstance(b, (list, tuple)) and len(b) == 4 else 0
+            rows.append((key, y))
+        return rows
+
+    p_rows = _extract_meaningful(prev_lines)
+    c_rows = _extract_meaningful(cur_lines)
+    if len(p_rows) < 2 or len(c_rows) < 2:
+        return None
+
+    p_keys = [k for k, _ in p_rows]
+    c_keys = [k for k, _ in c_rows]
+
+    def _has_similar(target: str, pool: list[str]) -> bool:
+        return any(_lines_similar(target, cand) for cand in pool)
+
+    added = sum(1 for k in c_keys if not _has_similar(k, p_keys))
+    removed = sum(1 for k in p_keys if not _has_similar(k, c_keys))
+    # 至少有 1 行实质性新内容出现，或原有内容移出视野且行数构成发生变化
+    if added >= 1 and (added >= 2 or removed >= 1 or abs(len(c_keys) - len(p_keys)) >= 1):
+        return True
+    if removed >= 2:
+        return True
+
+    # 即使仍在同屏（小幅滚动），检查共有行的纵向 Y 位移中位数
+    y_shifts: list[int] = []
+    used_p: set[int] = set()
+    for ck, cy in c_rows:
+        best_i = -1
+        best_dy = 10**9
+        for pi, (pk, py) in enumerate(p_rows):
+            if pi in used_p:
+                continue
+            if _lines_similar(ck, pk):
+                dy = abs(cy - py)
+                if dy < best_dy:
+                    best_dy = dy
+                    best_i = pi
+        if best_i >= 0:
+            used_p.add(best_i)
+            y_shifts.append(best_dy)
+
+    if y_shifts:
+        y_shifts.sort()
+        median_shift = y_shifts[len(y_shifts) // 2]
+        if median_shift >= max(6, int(min_y_shift)):
+            return True
+    return False
+
+
+def _classify_unexpanded_text(text: str) -> tuple[str, str] | None:
+    """对单行可见文本做确定性未展开项识别，返回 (kind, marker) 或 None。"""
+    cleaned = clean_display_text(text)
+    if not cleaned:
+        return None
+    m = _RE_UNEXPANDED_RECALLED.search(cleaned)
+    if m:
+        return "recalled", m.group(1)
+    m = _RE_UNEXPANDED_FILE_TAG.search(cleaned)
+    if m:
+        return "file", m.group(1)
+    if not _RE_URL_PREFIX.search(cleaned):
+        m = _RE_UNEXPANDED_FILE_EXT.search(cleaned)
+        if m:
+            return "file", m.group(1)
+    m = _RE_UNEXPANDED_CARD.search(cleaned)
+    if m:
+        return "card", m.group(1)
+    m = _RE_UNEXPANDED_MEDIA.search(cleaned)
+    if m:
+        return "media", m.group(1)
+    return None
+
+
+def detect_unexpanded_items(
+    ocr_lines: list[dict] | None = None,
+    controls: list[dict] | None = None,
+    *,
+    window_origin: tuple[int, int] | None = None,
+    max_items: int = 24,
+) -> list[dict]:
+    """从 OCR 行与 UIA 控件中提取「仅可见但未点开」的文件、压缩包、图片/表情、直播/链接卡片与撤回提示。
+
+    所有返回的 bounds/center 均统一到窗口相对坐标系（与 ocrLines / crop_bounds / region_bounds 一致）。
+    """
+    limit = max(1, min(60, int(max_items or 24)))
+    out: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    ox, oy = (int(window_origin[0]), int(window_origin[1])) if window_origin else (0, 0)
+
+    def _add(kind: str, marker: str, label: str, source: str, bounds=None, center=None, *, shift_origin: bool = False) -> None:
+        if len(out) >= limit:
+            return
+        clean_lbl = clean_display_text(label)[:120]
+        key = (kind, normalize_match_key(clean_lbl))
+        if not key[1] or key in seen:
+            return
+        seen.add(key)
+        entry: dict = {
+            "kind": kind,
+            "label": clean_lbl,
+            "marker": marker[:64],
+            "source": source,
+            "opened": False,
+        }
+        if isinstance(bounds, (list, tuple)) and len(bounds) == 4 and bounds[2] > 0 and bounds[3] > 0:
+            bx = int(bounds[0]) - (ox if shift_origin else 0)
+            by = int(bounds[1]) - (oy if shift_origin else 0)
+            bw = int(bounds[2])
+            bh = int(bounds[3])
+            b_list = [bx, by, bw, bh]
+            entry["bounds"] = b_list
+            if isinstance(center, (list, tuple)) and len(center) == 2 and not shift_origin:
+                entry["center"] = [int(center[0]), int(center[1])]
+            else:
+                entry["center"] = [bx + bw // 2, by + bh // 2]
+        out.append(entry)
+
+    for ln in ocr_lines or []:
+        if not isinstance(ln, dict):
+            continue
+        raw_text = str(ln.get("text") or "")
+        hit = _classify_unexpanded_text(raw_text)
+        if hit:
+            _add(hit[0], hit[1], raw_text, "ocr", bounds=ln.get("bounds"), center=ln.get("center"), shift_origin=False)
+
+    for ctrl in controls or []:
+        if len(out) >= limit:
+            break
+        if not isinstance(ctrl, dict):
+            continue
+        role = str(ctrl.get("role") or "")
+        if role in _SKIP_UIA_ROLES_FOR_UNEXPANDED:
+            continue
+        if ctrl.get("offscreen"):
+            continue
+        cb = ctrl.get("bounds")
+        is_tiny_icon = bool(isinstance(cb, (list, tuple)) and len(cb) == 4 and cb[2] <= 56 and cb[3] <= 56)
+        for field in (ctrl.get("name"), ctrl.get("value")):
+            txt = str(field or "").strip()
+            if not txt or len(txt) > 160:
+                continue
+            hit = _classify_unexpanded_text(txt)
+            if not hit:
+                continue
+            kind, marker = hit
+            has_explicit_tag = bool(
+                _RE_BRACKETED_TAG.search(txt)
+                or _RE_UNEXPANDED_RECALLED.search(txt)
+                or (not _RE_URL_PREFIX.search(txt) and _RE_UNEXPANDED_FILE_EXT.search(txt))
+            )
+            # 排除输入框工具栏的操作按钮（如 Button「语音消息」「视频号」或 <=56x56 图标按钮），避免把发消息按钮误报为收到的未展开媒体
+            if (role in _ACTION_BUTTON_UIA_ROLES or is_tiny_icon) and not has_explicit_tag:
+                continue
+            _add(kind, marker, txt, "uia", bounds=cb, shift_origin=(window_origin is not None))
+            break
+
+    return out

@@ -72,6 +72,7 @@ import { ProjectWork } from "./ProjectWork";
 import { attachmentNeedsReselection, LocalFileChips, MessageAttachments } from "./ComposerInputs";
 import {ComposerAddMenu} from "./ComposerAddMenu";
 import ImageArtifactTab from "./ImageArtifactTab";
+import { ArtifactPane } from "./ArtifactPane";
 import { PanelVisible } from "./PanelVisibility";
 import { StageProgress } from "./StageProgress";
 import { RoleHeartbeat } from "./RoleHeartbeat";
@@ -150,6 +151,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   );
   const [workflowPane, setWorkflowPane] = useState<ConversationWorkflowPane>("records");
   const [artifactFocus, setArtifactFocus] = useState<{owner: string; id: string; version: string}>();
+  const [artifactModal, setArtifactModal] = useState<{owner: string; id: string; version: string; label: string}>();
   const [sourceFocus, setSourceFocus] = useState<{owner: string; run: string}>();
   const [agentFocus,setAgentFocus]=useState<{owner:string;id?:string;run?:string;serial:number}>();
   const { sideStates, side, visibleTab, updateSide, showTab, showTabFor, closeSideTab, toggleCollapsed } =
@@ -551,6 +553,46 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   const nativeRun = currentNativeRuns.has(runIdForOverview);
   const nativeEnd = nativeRun ? history.data?.events.filter(event =>
     event.act === "end" && event.run_id === runIdForOverview && parentEvent(event) && (!event.role || event.role === "executor")).at(-1) : undefined;
+  // 插话跨「旧轮暂停 → 新轮派发 → runtime 同步」期间保持状态栏、工具栏与侧栏运行点沉稳衔接，不闪回暂停态。
+  const lastInterjectionAt = useRef<{ owner: string; at: number } | null>(null);
+  if (
+    selected &&
+    pendingMessage &&
+    (pendingMessage.mode === "interrupt_now" || pendingMessage.mode === "steer")
+  ) {
+    lastInterjectionAt.current = { owner: selected, at: pendingMessage.submittedAt };
+  }
+  const latestUserRunInHistory = useMemo(() => {
+    const rows = history.data?.events;
+    if (!rows?.length) return undefined;
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const ev = rows[i];
+      if (ev.act === "user" && parentEvent(ev) && ev.run_id) return ev.run_id;
+    }
+    return undefined;
+  }, [history.data?.events]);
+  const newestRunPendingRuntimeSync = Boolean(
+    latestUserRunInHistory &&
+    latestUserRunInHistory !== thread?.runtime?.run_id &&
+    !history.data?.events.some(
+      ev =>
+        ev.act === "end" &&
+        ev.run_id === latestUserRunInHistory &&
+        parentEvent(ev) &&
+        (!ev.role || ev.role === "executor"),
+    ),
+  );
+  const recentInterjectionSync = Boolean(
+    newestRunPendingRuntimeSync &&
+    lastInterjectionAt.current?.owner === selected &&
+    Date.now() - lastInterjectionAt.current.at < 45_000,
+  );
+  const interjectionHandoff = Boolean(
+    (pendingMessage &&
+      (pendingMessage.mode === "interrupt_now" || pendingMessage.mode === "steer") &&
+      (pendingMessage.followupId || pendingMessage.runId)) ||
+    recentInterjectionSync,
+  );
   useEffect(() => {
     if (nativeEnd?.run_id && thread?.runtime?.active) void conversations.refetch();
   }, [nativeEnd?.run_id, thread?.runtime?.active, conversations.refetch]);
@@ -628,10 +670,15 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       discardAttachmentSelection,
     });
   // 统一核对会话是否可发送、运行收尾和资料范围。
+  const hasDraftAttachments = Boolean(
+    selected && (selectedAttachmentIds.length > 0 || (newChatFiles[selected]?.length ?? 0) > 0),
+  );
   function sendReason(text:string){
+    const hasInput = Boolean(text.trim() || hasDraftAttachments);
     if(thread?.archived)return t('此对话已归档，草稿保留。');
     if(thread?.subtaskOf)return t('请返回主会话继续输入。');
     if(busy||isSubmitting(inputOwner))return t('正在提交，草稿仍可继续编辑。');
+    if(interjectionHandoff)return hasInput ? t('正在结合插话调整…') : emptyDraftFeedback;
     if(nativeEnd&&thread?.runtime?.active)return t('正在同步本轮结束状态…');
     if(attachmentBusy)return t('正在上传附件，请稍候。');
     if(scopeBusy)return t('正在保存设置，请稍候。');
@@ -640,7 +687,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     if(worktreePending)return t("所选工作树待确认，首条消息保存在草稿。");
     if(selected&&(!execution.data||execution.error))return execution.error?t('运行设置读取失败，请打开高级运行设置核对。'):t('正在核对运行设置…');
     if(awaitingQuestion&&!currentConfig&&executionRun?.state!=='retired')return t('正在核对待答轮次…');
-    return text.trim() ? "" : emptyDraftFeedback;
+    return hasInput ? "" : emptyDraftFeedback;
   }
   // 发送前要求资料/配置读取成功且附件取消已核对；修订号交给后端检查期间发生的并发变化。
   async function send(replyText = draft) {
@@ -660,11 +707,13 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     setBusy(true,id);
     setError('',id);
     try {
+      const activeSendMode = thread?.runtime?.active ? runningSendMode : undefined;
       outgoing = presentMessage(
         id,
         text,
         resolvedAttachments.length ? resolvedAttachments : undefined,
         localFilesForSend.length ? localFilesForSend : undefined,
+        activeSendMode,
       );
       // 确认发送瞬间把正文与已选附件同步移出输入栏，和暂态气泡一起飞出；若后续失败在 catch 里无损恢复。
       if (replyText === draft && text) {
@@ -685,12 +734,23 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         scopeRevision = (await api<ConversationScope>(`${base}/threads/${encodeURIComponent(id)}/scope`)).revision;
         attachmentsForSend = [...new Set([...attachmentsForSend, ...newlyUploadedIds])];
       }
-      const runId = await sendExistingReply({
+      const sendReceipt = await sendExistingReply({
         owner: id, text, operationId: outgoing.id, scopeRevision,
         attachmentIds: attachmentsForSend, githubPage, answerRunId, active: thread?.runtime?.active,
         sendMode: runningSendMode, execution: execution.data, fallback: newExecution,
       });
-      settleMessage(id, outgoing.id, runId);
+      // 运行中插话（立即打断/步边界调整）在后端返回 queued+requestId 时继续保持暂态气泡接力，
+      // 避免 40ms 后气泡从光学眼上方瞬移到底部 QueuedFollowups、旧轮结束又溶出断档。
+      const keepInterjectionHandoff =
+        !!sendReceipt?.queued &&
+        !!sendReceipt.requestId &&
+        (activeSendMode === "interrupt_now" || activeSendMode === "steer");
+      settleMessage(
+        id,
+        outgoing.id,
+        sendReceipt?.runId,
+        keepInterjectionHandoff ? sendReceipt.requestId : undefined,
+      );
       setWebSources(old => old[id] ? {...old,[id]:old[id].map(item =>
         text.includes("地址：" + item.url + "\n") ? {...item,sent:true} : item)} : old);
       // 若之前未乐观清空，成功发送后只清空原文，等待期间已被用户改写的草稿继续保留。
@@ -1083,8 +1143,16 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   // Only requests owned by the current run can appear in this composer.
   const pendingApproval=summaryRole!=="planner"&&!nativeEnd&&runtime?.active&&!approvals.error ? approvals.data?.requests.find(row=>
     row.state==="pending"&&row.sessionId===selected&&row.runId===runtime.run_id) : undefined;
+  const displaySidebarThreads = useMemo(() => {
+    if (!interjectionHandoff || !selected) return sidebarThreads;
+    return sidebarThreads.map(row =>
+      row.id === selected && !row.runtime?.active
+        ? { ...row, runtime: { ...row.runtime, active: true, state: "running" } }
+        : row,
+    );
+  }, [sidebarThreads, interjectionHandoff, selected]);
   const sidebar=<ConversationSidebar projects={projects.data?.projects} removedProjects={projects.data?.removedProjects}
-    threads={sidebarThreads} selected={selected} pendingApprovalFor={pendingApproval?.sessionId}
+    threads={displaySidebarThreads} selected={selected} pendingApprovalFor={pendingApproval?.sessionId}
     onRemoveProject={openProjectRemoval}
     onRestoreProject={project=>changeProjectVisibility(project, false)}
     onStartNewChat={startNewChat} revealedChat={revealedChat} onSelect={selectFromSidebar}
@@ -1116,6 +1184,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     selected &&
     thread &&
     !runtime?.active &&
+    !interjectionHandoff &&
     !busy &&
     !thread.archived &&
     !thread.subtaskOf &&
@@ -1148,6 +1217,16 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       setResumingRun(false);
     }
   }
+  const hasDraftInput = Boolean(draft.trim() || hasDraftAttachments);
+  const canStopActiveRun = Boolean(runtime?.active && !nativeEnd);
+  const composerPrimaryMode: "stop" | "resume" | "send" =
+    canStopActiveRun && !hasDraftInput
+      ? "stop"
+      : resumableRun && !hasDraftInput
+        ? "resume"
+        : "send";
+  const stopActiveRun = () =>
+    api(`${base}/threads/${selected}/stop`, {}).then(() => conversations.refetch()).catch(fail);
   const permissionControl = !thread?.scheduledPlanId && !thread?.subtaskOf && <ComposerPermissions key={"permissions:" + inputOwner} policy={permissionMode} readOnly={!!readOnlyPermission}
     sandboxDraft={sandboxDraft}
     count={runtime?.active ? approvals.data?.requests.filter(row=>row.state==="pending" && row.runId===runtime.run_id).length ?? 0 : 0}
@@ -1266,23 +1345,64 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
             openConversationDetails();
             setContextOpen(true);
           }}/>
-        {runtime?.active&&!nativeEnd&&!thread?.subtaskOf&&<select className="composer-send-mode" data-composer-send-mode
+        {((runtime?.active&&!nativeEnd)||interjectionHandoff)&&!thread?.subtaskOf&&<select className="composer-send-mode" data-composer-send-mode
           aria-label={t("运行中插话方式")} title={t("选择运行中发送消息的打断方式")}
+          disabled={interjectionHandoff && !(runtime?.active && !nativeEnd)}
           value={runningSendMode} onChange={e=>setRunningSendMode(e.target.value as RunningSendMode)}>
           <option value="steer">{t("等本步完成再插话")}</option>
           <option value="interrupt_now">{t("立即打断重审")}</option>
           <option value="queued">{t("等本轮结束再发送")}</option>
         </select>}
-        {runtime?.active&&!nativeEnd&&<button type="button" id="stop" title={t("停止")} aria-label={t("请求停止")} disabled={!!thread?.subtaskOf}
-          onClick={()=>api(`${base}/threads/${selected}/stop`,{}).then(()=>conversations.refetch()).catch(fail)}><UiIcon name="stop"/></button>}
-        <button id="go" className="primary" type="submit" disabled={!!sendFeedback} aria-label={t("发送")} title={sendFeedback||t("发送")}><UiIcon name="send"/></button>
+        {composerPrimaryMode === "stop" ? (
+          <button
+            type="button"
+            id="stop"
+            className="composer-primary-action"
+            data-composer-action="stop"
+            title={t("停止")}
+            aria-label={t("请求停止")}
+            disabled={!!thread?.subtaskOf}
+            onClick={stopActiveRun}
+          >
+            <span key="stop" className="composer-action-icon"><UiIcon name="stop" /></span>
+          </button>
+        ) : composerPrimaryMode === "resume" ? (
+          <button
+            type="button"
+            id="go"
+            className="primary composer-primary-action composer-resume-run"
+            data-composer-action="resume"
+            data-resuming={resumingRun ? "true" : undefined}
+            disabled={resumingRun}
+            aria-label={t(resumingRun ? "正在恢复…" : "继续原任务")}
+            title={t(resumingRun ? "正在恢复…" : "继续原任务")}
+            onClick={() => void resumeInterruptedRun()}
+          >
+            <span key={resumingRun ? "resuming" : "resume"} className="composer-action-icon">
+              <UiIcon name={resumingRun ? "reload" : "play"} />
+            </span>
+          </button>
+        ) : (
+          <button
+            id="go"
+            className="primary composer-primary-action"
+            data-composer-action="send"
+            type="submit"
+            disabled={!!sendFeedback}
+            aria-label={t("发送")}
+            title={sendFeedback || t("发送")}
+          >
+            <span key="send" className="composer-action-icon"><UiIcon name="send" /></span>
+          </button>
+        )}
       </div>
       <ComposerFeedback runtime={runtime} end={nativeEnd} events={history.error && !nativeEnd && runtime?.active ? undefined : history.data?.events}
         runtimeReadFailed={!!conversations.error} awaitingApproval={!!pendingApproval}
+        interjectionHandoff={interjectionHandoff}
         sendFeedback={sendFeedback} idleHint={sendFeedback === emptyDraftFeedback}
         error={error || history.error?.message}
         onDismissError={error ? () => { setError("", inputOwner); setGlobalError(""); } : undefined}
-        onResumeRun={resumableRun ? () => void resumeInterruptedRun() : undefined}
+        canResumeRun={resumableRun}
         resumingRun={resumingRun}
         notice={history.data?.historyNotice || (thread?.archived ? t("此对话已归档，历史与草稿保留。") : undefined)}
         onLatest={historyBefore ? () => historyNavigation.toLatest() : scroll.hasNew ? () => scroll.toLatest(true) : undefined}
@@ -1319,6 +1439,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     feed:!selected ? <><input ref={newChatFilePick} type="file" multiple hidden onChange={e=>{const files=Array.from(e.target.files||[]);e.target.value='';addNewChatFiles(files);}}/><NewConversationHome key={inputOwner} draft={setup} text={draft} projects={projects.data?.projects ?? []} heading={readerHeading}
             blockedReason={setupDestinationError || newChatBlockedReason} busy={busy && creatingChat.current} error={error} pendingMessage={pendingMessage}
             onNewProject={openProjectCreation} sendBlocked={firstSendBlocked}
+            hasAttachments={(newChatFiles[inputOwner]?.length ?? 0) > 0}
             attachments={<LocalFileChips files={(newChatFiles[inputOwner] ?? []).filter(entry =>
               !pendingMessage?.localFiles?.some(pendingEntry => pendingEntry.id === entry.id))} busy={busy && creatingChat.current} onRemove={id => removeNewChatFile(id)}/>}
             onFiles={files => addNewChatFiles(files)}
@@ -1355,15 +1476,13 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
               subtasks={agents.error ? undefined : agents.data?.tasks}
               onSubtask={task=>openAgent(task.id,task.runId)}
               onSources={run=>{setSourceFocus({owner:selected,run});openSideTab("sources");}}
-              onArtifact={(id,version,imageLabel)=>{
+              onArtifact={(id,version,imageLabel,artifactLabel)=>{
                 if (imageLabel) {
                   const pageId = onOpenImageArtifact(selected,id,version,imageLabel);
                   if (pageId) openSideTab(`link:${pageId}`);
                   return;
                 }
-                setArtifactFocus({owner:selected,id,version});
-                setWorkflowPane("materials");
-                openSettingsAt("resources");
+                setArtifactModal({owner:selected, id, version, label:artifactLabel || t("成果")});
               }}
               onDiscuss={openDiscussion}
               onSendReply={text => {
@@ -1504,6 +1623,26 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     />,workflowSettings)}
     <RetainedDialog open={contextOpen} label="上下文详细记录" onClose={()=>setContextOpen(false)}>
       {selected&&<ContextInspection key={selected} conversationId={selected} forceOpen={contextOpen}/>}
+    </RetainedDialog>
+    <RetainedDialog
+      open={Boolean(artifactModal && artifactModal.owner === selected)}
+      label={artifactModal?.label || t("成果")}
+      onClose={() => setArtifactModal(undefined)}
+    >
+      {artifactModal && artifactModal.owner === selected && (
+        <div className="side-artifact-pane">
+          <ArtifactPane
+            key={`${artifactModal.owner}:${artifactModal.id}:${artifactModal.version}`}
+            conversationId={artifactModal.owner}
+            focus={{ id: artifactModal.id, version: artifactModal.version }}
+            onError={e => fail(e, artifactModal.owner)}
+            onAsk={text => {
+              appendComposerDraft(artifactModal.owner, text);
+              setArtifactModal(undefined);
+            }}
+          />
+        </div>
+      )}
     </RetainedDialog>
     {discussion&&<RetainedDialog open={true} compact label={t("用这段回复开新会话")} onClose={closeDiscussion}>
       <DiscussionDraftDialog {...discussion}/>

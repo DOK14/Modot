@@ -302,7 +302,7 @@ class Session:
 
         with FileLock(self.dir / "runtime.lock"), FileLock(self.dir / "state.lock"):
             state = self.load()
-            if state.get("status") not in {"running", "error", "paused"} or not state.get("msgs"):
+            if state.get("status") not in {"running", "error", "paused", "interrupted"} or not state.get("msgs"):
                 return state
             before = len(state["msgs"])
             dialogue = None

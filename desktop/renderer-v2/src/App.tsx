@@ -790,12 +790,12 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
               </span>
               <UiIcon name="open" size="sm"/>
             </a>
-            <a className="application-about-link" href="https://github.com/lq755467102-art/atlas" target="_blank" rel="noreferrer">
+            <a className="application-about-link" href="https://github.com/lq755467102-art/modot-atlas" target="_blank" rel="noreferrer">
               <span className="application-about-link-icon"><UiIcon name="atlas" size="sm"/></span>
               <span className="application-about-link-copy">
                 <strong>{t("Modot Atlas 图谱")}</strong>
                 <small>{t("四层代码架构图谱与独立副核心语义解读引擎")}</small>
-                <code>github.com/lq755467102-art/atlas</code>
+                <code>github.com/lq755467102-art/modot-atlas</code>
               </span>
               <UiIcon name="open" size="sm"/>
             </a>

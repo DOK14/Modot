@@ -156,6 +156,17 @@ def observe(db, row, position, source_ref):
                     phase(r, "not_run", "本轮配置未请求此角色")
     if kind == "user":
         text = str(row.get("text") or "")
+        if not text.strip():
+            attachments = row.get("attachments")
+            if isinstance(attachments, list) and attachments:
+                names = [
+                    str(item.get("name") or "").strip()
+                    for item in attachments
+                    if isinstance(item, dict) and str(item.get("name") or "").strip()
+                ]
+                if names:
+                    head = "、".join(names[:5])
+                    text = f"[附件：{head} 等 {len(names)} 个文件]" if len(names) > 5 else f"[附件：{head}]"
         if text and assign("goal", text.splitlines()[0][:512], earliest=True):
             run["goalExcerpt"] = len(run["goal"]) < len(text)
             run["started"] = row.get("at") if isinstance(row.get("at"), (int, float)) else None

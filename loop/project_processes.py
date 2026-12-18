@@ -319,9 +319,17 @@ def start(root, source, args, directory, validate_live):
                 or Path(workspace['path']) != view.project or resource['id'] != resource_id):
             raise W.Problem('wrong_source', '暂存和命令不属于当前会话与检出目录', 403)
         owner = dict(pid=os.getpid(), identity=W.RT.identity(os.getpid()))
-        prior = C.reserve_check(thread['id'], dict(id=operation, operation='shell', source=source, owner=owner,
+        op_source = dict(
+            source,
+            actor=source.get('actor') if source.get('actor') in ('agent', 'user') else 'agent',
+            taskId=str(source.get('taskId') or source.get('logicalTaskId') or source.get('runId') or ''),
+            threadId=str(source.get('threadId') or thread['id']),
+            actionId=source.get('actionId'),
+            runId=source.get('runId'),
+        )
+        prior = C.reserve_check(thread['id'], dict(id=operation, operation='shell', source=op_source, owner=owner,
             resourceId=resource_id, workspaceId=workspace['id'], draftId=draft, started=time.time(),
-            commandSnapshot=command.command_snapshot,
+            beforeRevision=None, commandSnapshot=command.command_snapshot,
             state='running', backgroundArgs=args, awaitResult=await_result, target=dict(checkLabel='运行终端命令')))
         if prior is not None:
             if (prior.get('operation') != 'shell' or prior.get('backgroundArgs') != args

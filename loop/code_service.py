@@ -301,6 +301,33 @@ def reconcile_interrupted_writes(ident, locked_paths):
     return observations
 
 
+def _normalize_operation_row(ident, op):
+    """补齐历史 shell 或准备中后台检查记录缺失的 CodeOperation 共享协议必填字段。"""
+    if not isinstance(op, dict):
+        return op
+    row = dict(op)
+    if "beforeRevision" not in row:
+        row["beforeRevision"] = None
+    if row.get("resourceId") is None:
+        row["resourceId"] = ""
+    if row.get("workspaceId") is None:
+        row["workspaceId"] = ""
+    raw_src = row.get("source")
+    src = dict(raw_src) if isinstance(raw_src, dict) else {}
+    if src.get("actor") not in ("agent", "user"):
+        src["actor"] = "agent"
+    if not isinstance(src.get("taskId"), str):
+        src["taskId"] = str(src.get("logicalTaskId") or src.get("runId") or "")
+    if not isinstance(src.get("threadId"), str):
+        src["threadId"] = str(src.get("sessionId") or ident or "")
+    if "actionId" not in src or (src["actionId"] is not None and not isinstance(src["actionId"], str)):
+        src["actionId"] = str(src["actionId"]) if src.get("actionId") is not None else None
+    if "runId" not in src or (src["runId"] is not None and not isinstance(src["runId"], str)):
+        src["runId"] = str(src["runId"]) if src.get("runId") is not None else None
+    row["source"] = src
+    return row
+
+
 def operations(ident, before=None, limit=30):
     limit = max(1, min(50, int(limit)))
     with database() as db:
@@ -309,7 +336,7 @@ def operations(ident, before=None, limit=30):
             (ident, int(before) if before else 9223372036854775807, limit + 1),
         ).fetchall()
     return {
-        "operations": [json.loads(row[1]) for row in reversed(rows[:limit])],
+        "operations": [_normalize_operation_row(ident, json.loads(row[1])) for row in reversed(rows[:limit])],
         "hasMore": len(rows) > limit,
         "nextBefore": rows[limit - 1][0] if len(rows) > limit else None,
     }

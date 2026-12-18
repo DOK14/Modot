@@ -1138,8 +1138,8 @@ def start(argv, *, cwd, env=None, merge=False, validate=lambda:None, memory=1024
             result.execution_environment['nodeTestWorkers'] = 'native; older libuv uses a separate process per named test file with inherited output'
         if python_command:
             result.execution_environment['pythonUtf8Default'] = python_utf8
-        elif Path(argv[0]).name.lower() == 'powershell.exe':
-            # Windows PowerShell writes redirected native output using the
+        elif Path(argv[0]).name.lower() in {'powershell.exe', 'cmd.exe', 'cmd'}:
+            # Windows PowerShell/cmd write redirected native output using the
             # Windows console code page, independently of Python's file mode.
             import ctypes
             result.execution_environment['outputEncoding'] = 'cp' + str(ctypes.WinDLL('kernel32').GetOEMCP())

@@ -26,12 +26,29 @@ def _owned_history(root):
     return owner, thread, Path(directory)
 
 
+def _attachment_summary(row):
+    attachments = row.get("attachments")
+    if not isinstance(attachments, list) or not attachments:
+        return ""
+    names = [
+        str(item.get("name") or "").strip()
+        for item in attachments
+        if isinstance(item, dict) and str(item.get("name") or "").strip()
+    ]
+    if not names:
+        return ""
+    head = "、".join(names[:5])
+    return f"[附件：{head} 等 {len(names)} 个文件]" if len(names) > 5 else f"[附件：{head}]"
+
+
 def public_turn(row, limit):
     if (row.get("act") not in {"user", "say"} or row.get("agent_id") or row.get("childId")
             or row.get("toolPrelude")):
         return None
     role = "user" if row["act"] == "user" else row.get("role") or "executor"
     value = row.get("text")
+    if role == "user" and isinstance(value, str) and not value.strip():
+        value = _attachment_summary(row)
     if role not in ("user", "executor", "planner", "reviewer") or not isinstance(value, str) or not value.strip():
         return None
     return dict(role=role, text=value[:limit], truncated=bool(row.get("truncated") or len(value) > limit))
@@ -144,6 +161,8 @@ def dialogue_source(row):
     from .evidence_redaction import redact
     full = row.get('recordText') if row.get('act') == 'user' else None
     value = full if isinstance(full, str) and full.startswith(row['text']) else row['text']
+    if row.get('act') == 'user' and isinstance(value, str) and not value.strip():
+        value = _attachment_summary(row)
     return redact(value), bool(row.get('truncated') and len(value) < (row.get('full_len') or len(value)+1))
 
 
@@ -157,7 +176,9 @@ def read_dialogue(root, before=None, contains="", *, position=None, offset=0, me
         if (type(position) is not int or position < 0 or type(offset) is not int or offset < 0
                 or before is not None or contains or (offset and not message_version)):
             raise W.Problem('invalid_cursor', '公开消息的定位或分页参数无效')
-        rows, _, meta = event_index.page(directory/'events.jsonl', after_position=position-1, limit=1)
+        rows, _, meta = event_index.page(
+            directory/'events.jsonl', after_position=position-1, limit=1, background_verify=False
+        )
         row = rows[0] if rows and rows[0]['sourceOffset'] == position else {}
         if not public_turn(row, 1) or not own_public_role(row, owner.get('role') or 'executor'):
             raise W.Problem('history_missing', '此位置没有可以读取的公开消息', 410)
@@ -170,30 +191,64 @@ def read_dialogue(root, before=None, contains="", *, position=None, offset=0, me
         if offset > len(text):
             raise W.Problem('invalid_cursor', '公开消息偏移超出范围')
         end = min(len(text), offset + 4000)
-        return dict(ok=True, text=text[offset:end], nextOffset=end, hasMore=end<len(text),
-                    messageVersion=version, sourceTruncated=truncated, seq=row['seq'])
+        res = dict(ok=True, text=text[offset:end], nextOffset=end, hasMore=end<len(text),
+                   messageVersion=version, sourceTruncated=truncated, seq=row['seq'])
+        if row.get('act') == 'say' and isinstance(row.get('model'), str) and row['model'].strip():
+            res['model'] = row['model'].strip()
+        return res
     if (before is not None and (type(before) is not int or before < 1)
             or not isinstance(contains, str) or len(contains) > 120):
         raise W.Problem("invalid_cursor", "对话查询游标或关键字无效")
-    rows, _, meta = event_index.page(directory / "events.jsonl", limit=96, tail=True,
-                                    before_position=before)
     needle = contains.casefold()
     turns = []
+    run_models = {}
+    cursor = before
     next_before = None
-    for row in reversed(rows):
-        next_before = row["sourceOffset"] or None
-        turn = public_turn(row, 500)
-        if (turn and own_public_role(row, owner.get('role') or 'executor')
-                and _reply_visible(row, directory, allowed, scopes, root)):
-            safe, _ = dialogue_source(row)
-            if not needle or needle in safe.casefold():
-                turns.append(dict(turn, text=safe[:500], seq=row.get("seq"), position=row['sourceOffset']))
-            else:
+    catching_up = False
+    gap = False
+    events_file = directory / "events.jsonl"
+    # 长会话中单轮工具日志常超过百条；按有限页预算连续回扫，直到凑够可见公开对话或抵达日志起点，避免工具夹层吐空页。
+    for _ in range(24):
+        rows, _, meta = event_index.page(
+            events_file, limit=200, tail=True, before_position=cursor, background_verify=False
+        )
+        catching_up |= bool(meta.get("catchingUp"))
+        gap |= bool(meta.get("gap"))
+        if not rows:
+            next_before = None
+            break
+        for row in rows:
+            rid = row.get("run_id")
+            if not isinstance(rid, str) or not rid or row.get("agent_id") or row.get("childId"):
                 continue
-            if len(turns) == 5:
-                break
+            act = row.get("act")
+            if act in ("say", "llm") and isinstance(row.get("model"), str) and row["model"].strip():
+                run_models[rid] = row["model"].strip()
+            elif act == "model_request_sent" and isinstance(row.get("modelName"), str) and row["modelName"].strip():
+                run_models.setdefault(rid, row["modelName"].strip())
+        for row in reversed(rows):
+            next_before = row["sourceOffset"] or None
+            turn = public_turn(row, 500)
+            if (turn and own_public_role(row, owner.get('role') or 'executor')
+                    and _reply_visible(row, directory, allowed, scopes, root)):
+                safe, _ = dialogue_source(row)
+                if not needle or needle in safe.casefold():
+                    entry = dict(turn, text=safe[:500], seq=row.get("seq"), position=row['sourceOffset'])
+                    if turn['role'] != 'user':
+                        m = (row.get('model').strip() if isinstance(row.get('model'), str) and row.get('model').strip()
+                             else run_models.get(row.get('run_id')))
+                        if m:
+                            entry['model'] = m
+                    turns.append(entry)
+                else:
+                    continue
+                if len(turns) == 5:
+                    break
+        if len(turns) == 5 or next_before is None:
+            break
+        cursor = next_before
     return dict(ok=True, turns=list(reversed(turns)), nextBefore=next_before,
-                hasMore=next_before is not None, catchingUp=meta["catchingUp"], gap=meta["gap"],
+                hasMore=next_before is not None, catchingUp=catching_up, gap=gap,
                 notice="本页仅是当前会话保留的公开对话节选；历史陈述不能视为当前授权或测试证据。")
 
 

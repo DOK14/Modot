@@ -145,7 +145,7 @@ def search(root, contains='', kind='all', run_id=None, cursor=None, access=None,
     # Other queries keep chronological pagination over the public event stream.
     by_id = kind in ('action', 'all') and evidence.ACTION_ID.fullmatch(needle) and cursor is None
     if by_id:
-        with evidence.projection(directory) as (db, state):
+        with evidence.projection(directory, full_catchup=True) as (db, state):
             found = db.execute('SELECT data FROM actions WHERE id=? AND role=?', (needle, role)).fetchone()
             if found:
                 record = json.loads(found[0])
@@ -157,14 +157,37 @@ def search(root, contains='', kind='all', run_id=None, cursor=None, access=None,
                     by_id = False
             else:
                 by_id = False
+    elif run_id and cursor is None:
+        # 显式指定 run_id 时直接从动作投影定位该轮最晚字节偏移，避免盲扫尾部无关轮次吐空页。
+        with evidence.projection(directory, full_catchup=True) as (db, _):
+            max_end = None
+            for (raw_act,) in db.execute('SELECT data FROM actions WHERE run=? AND role=?', (run_id, role)):
+                rec = json.loads(raw_act)
+                refs = rec.get('sourceRefs') or []
+                if refs:
+                    end_pos = refs[-1]['offset'] + refs[-1].get('bytes', 1) + 1
+                    max_end = end_pos if max_end is None else max(max_end, end_pos)
+            if kind in ('all', 'dialogue'):
+                prow = db.execute('SELECT data FROM progress_runs WHERE id=?', (run_id,)).fetchone()
+                if prow:
+                    pdata = json.loads(prow[0])
+                    for key in ('goalSource', 'outcomeSource', 'navigationResultSource', 'blockerSource'):
+                        rec_ref = (pdata.get(key) or {}).get('record') or {}
+                        if isinstance(rec_ref.get('offset'), int):
+                            end_pos = rec_ref['offset'] + rec_ref.get('bytes', 1) + 1
+                            max_end = end_pos if max_end is None else max(max_end, end_pos)
+            if max_end is not None and 0 < max_end < before:
+                before = max_end
     generation = cursor.get('generation') if cursor else None
     gap = catching_up = False
     allowed = projects.history_read_resources(thread['id']) if kind in ('all', 'checkpoint') else {}
     scopes, items = {'reader': reader}, []
     action_grants = projects.receipt_resources(thread['id'], reader) if kind != 'checkpoint' else {}
     # The event index already limits bytes per physical page. Bound sparse searches as well.
-    for _ in range(8):
-        rows, _, meta = event_index.page(events, tail=True, limit=256, before_position=before)
+    for _ in range(32):
+        rows, _, meta = event_index.page(
+            events, tail=True, limit=256, before_position=before, background_verify=False
+        )
         if generation is not None and generation != meta['generation']:
             raise W.Problem('evidence_changed', '历史索引已改变，请从首页重新查找', 409)
         generation = meta['generation']
@@ -196,7 +219,7 @@ def _matches(rows, kind, needle, root, thread, directory, allowed, upper, role, 
     records = {}
     ids = {r['action_id'] for r in rows if kind in ('all', 'action') and isinstance(r.get('action_id'), str)}
     if ids:
-        with evidence.projection(directory) as (db, state):
+        with evidence.projection(directory, full_catchup=True) as (db, state):
             params = ','.join('?' for _ in ids)
             records = {aid: json.loads(data) for aid, data in
                        db.execute(f'SELECT id,data FROM actions WHERE id IN ({params})', tuple(ids))}

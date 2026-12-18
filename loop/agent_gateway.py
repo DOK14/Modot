@@ -91,6 +91,7 @@ def validate_call(ident, body, receipt_id=None):
         "shell-operation": "project_process",
         "imagine-video-start": "generate_video",
         "imagine-video-status": "read_video_generation",
+        "imagine-video-cancel": "cancel_video_generation",
         "subtask-create": "create_subtask",
         "conversation-fork": "fork_conversation",
         "subtask-status": "inspect_subtasks",
@@ -171,9 +172,16 @@ def dispatch(ident, body, validate_live=lambda: None, server=None):
                 if not {"prompt", "title"} <= args.keys() or args.keys() - allowed:
                     raise W.Problem("invalid_agent_call", "视频生成参数不完整或含未知字段")
                 return imagine_jobs.enqueue(ident, directory, context, **args, validate_live=validate_live)
-            if args.keys() != {"operation_id"}:
-                raise W.Problem("invalid_agent_call", "读取视频生成状态须提供操作编号")
-            return imagine_jobs.job_status(ident, directory, args["operation_id"])
+            if operation == "imagine-video-cancel":
+                if args.keys() != {"operation_id"}:
+                    raise W.Problem("invalid_agent_call", "取消视频生成需要 operation_id")
+                return imagine_jobs.cancel_job(ident, directory, args["operation_id"])
+            if args.keys() - {"operation_id"}:
+                raise W.Problem("invalid_agent_call", "读取视频生成状态包含未知字段")
+            op_id = args.get("operation_id")
+            if op_id is None or (isinstance(op_id, str) and not op_id.strip()):
+                return imagine_jobs.list_jobs(ident, directory)
+            return imagine_jobs.job_status(ident, directory, op_id)
         if operation.startswith('shell-'):
             from . import project_processes
             directory = server._resolve_sid(ident) if server else None

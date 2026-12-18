@@ -226,9 +226,12 @@ def model_request_parameters(payload, *, protocol="chat_completions"):
             result["thinkingBudget"] = budget
         limit = config.get("maxOutputTokens")
     else:
-        effort = payload.get("reasoning_effort")
+        google_thinking = ((payload.get("extra_body") or {}).get("google") or {}).get("thinking_config") or {}
+        effort = payload.get("reasoning_effort") or google_thinking.get("thinking_level")
         if effort in ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"):
             result["reasoningEffort"] = effort
+        if google_thinking.get("include_thoughts") is True:
+            result["includeThoughts"] = True
         mode = (payload.get("thinking") or {}).get("type")
         if mode in ("enabled", "disabled"):
             result["thinkingMode"] = mode

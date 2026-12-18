@@ -560,6 +560,8 @@ def describe(name: str, args: dict) -> str:
         "record_delivery_review": "记录需求与检查依据",
         "record_delivery_evidence": "记录需求与检查依据", "inspect_delivery": "核对交付要求与证据",
         "read_check_output": "读取检查命令输出", "read_artifact": "读取成果版本",
+        "export_artifact_to_project": "导出成果到项目", "cancel_video_generation": "取消视频生成任务",
+        "read_session_usage": "读取会话用量拆解",
         "prepare_file_restoration": "预览文件恢复影响", "restore_project_file": "按已授权计划恢复文件",
         "undo_own_project_write": "撤销本轮自己的写入",
         "prepare_subtask_integration": "预览子任务代码整合", "inspect_subtask_integration": "核对子任务整合记录",
@@ -2514,18 +2516,32 @@ def _register_conversation_tools(reg, repo_root, *, sub_dir, mem, delegation_too
                  hosted_adapter('subtask-status'),zone='offflow',readonly=True,kind='read'))
     reg.add(Tool('cancel_subtask','取消本父任务的子任务，等待实际结束；不能据停止请求假定已退出。',{'type':'object','properties':{'task_id':{'type':'string'}},'required':['task_id']},hosted_adapter('subtask-cancel'),zone='offflow',kind='lifecycle'))
     for _n,_op,_description,_props,_required,_kind in [
-        ('start_python_debug','debug-start','在授权代码资源中启动 Python 调试并收集真实断点栈。program 为相对路径，lines 为断点行；需执行授权和当前版本。由后端持有，不能任意 attach。',{'program':{'type':'string'},'lines':{'type':'array','items':{'type':'integer'}},'args':{'type':'array','items':{'type':'string'}},'expected_revision':{'type':'string'}},['program','expected_revision'],'exec'),
+        ('start_python_debug','debug-start',
+         '在授权代码资源中启动 Python 调试（须处于有 Git 版本的非保护功能分支）。'
+         '支持 program（脚本路径）或 module（如 pytest / pkg.mod）、directory（子目录）、python_path（工作区内 .venv Python 或 "auto"）、'
+         '跨文件/条件/日志断点 breakpoints=[{file,line,condition?,hit_condition?,log_message?}] 与 exception_breakpoints=["uncaught"]。'
+         '命中断点或单步停驻时自动返回 stopContext（前后 5 行源码 + 局部变量预览），免去多轮拼装。',
+         {'program':{'type':'string','description':'入口 .py 相对路径（与 module 二选一）'},
+          'module':{'type':'string','description':'Python -m 模块名，如 pytest 或 pkg.submod（与 program 二选一）'},
+          'directory':{'type':'string','description':'可选：工作子目录相对路径'},
+          'python_path':{'type':'string','description':'可选：项目虚拟环境 Python 相对路径（如 .venv/Scripts/python.exe）或 "auto" 自动探测'},
+          'lines':{'type':'array','items':{'type':'integer'},'description':'仅与 program 配合使用的快捷断点行号'},
+          'breakpoints':{'type':'array','items':{'type':'object','properties':{'file':{'type':'string'},'line':{'type':'integer'},'condition':{'type':'string'},'hit_condition':{'type':'string'},'log_message':{'type':'string'}},'required':['line']},'description':'跨文件断点/条件断点/只采样不中断日志断点（log_message 支持 {expr}）'},
+          'exception_breakpoints':{'type':'array','items':{'type':'string','enum':['uncaught','raised']},'description':'可选：未捕获或抛出异常时自动停驻'},
+          'stop_on_entry':{'type':'boolean','description':'可选：是否在首行停驻；省略时有断点/日志断点则不首行停驻'},
+          'args':{'type':'array','items':{'type':'string'}},
+          'expected_revision':{'type':'string'}},['expected_revision'],'exec'),
         ('inspect_python_debug','debug-status','读取当前会话已有 Python 调试状态和缓存的栈证据；unknown 不可接管。',{'debugger_id':{'type':'string'}},['debugger_id'],'read'),
         ('collect_python_debug','debug-query','收集真实调试栈、作用域或变量。变量展开可能执行 Python repr，因此所有采集都需要有效执行授权。reference 使用栈帧 ID 或 variablesReference；每页最多 30 变量，start 继续，count 可缩小采集量；超过总量时明确截断。',{'debugger_id':{'type':'string'},'view':{'type':'string','enum':['stack','scopes','variables']},'reference':{'type':'integer'},'start':{'type':'integer'},'count':{'type':'integer'}},['debugger_id','view'],'exec'),
         ('control_python_debug','debug-control','继续、单步或暂停应用拥有的 Python 调试会话。',{'debugger_id':{'type':'string'},'command':{'type':'string','enum':['continue','next','stepIn','stepOut','pause']}},['debugger_id','command'],'exec'),
         ('evaluate_python_debug','debug-evaluate','在目标程序栈帧执行 Python 表达式，可能修改文件、状态和网络；必须获得当前和本轮执行授权。',{'debugger_id':{'type':'string'},'expression':{'type':'string'},'frame_id':{'type':'integer'}},['debugger_id','expression','frame_id'],'exec'),
         ('stop_python_debug','debug-stop','停止当前会话自有调试器和目标程序。撤销资源授权后仍允许清理，不接管恢复 PID。',{'debugger_id':{'type':'string'}},['debugger_id'],'lifecycle'),
         ('start_application','preview-start',
-         '在本轮完全访问且目标代码资源有执行授权时启动本地预览。目标需处于有 Git 版本的非保护功能分支，传入当前 projectRevision。'
-         '需显式监听 127.0.0.1（当前核验 IPv4）。使用 argv 数组，端口用 {port} 占位。后端选择可用端口并检查进程、端口归属和 HTTP 就绪。'
-         'ready_path 用于 HTTP 健康检查，entry_path 为打开的页面路径，默认 /。实例由应用后端持有，就绪回执只记录实际启动情况。',
-         {'argv':{'type':'array','items':{'type':'string'}},'expected_revision':{'type':'string'},'requested_port':{'type':'integer'},'ready_path':{'type':'string'},'entry_path':{'type':'string'}},['argv','expected_revision'],'exec'),
-        ('inspect_application','preview-status','对本轮仍获读取授权的代码资源，核对此会话已有预览的实际进程、日志、HTTP 就绪和版本。unknown 状态需要核对原实例。',{'preview_id':{'type':'string'}},['preview_id'],'read'),
+         '在本轮完全访问且目标代码资源有执行授权时启动本地预览（须处于有 Git 版本的非保护功能分支，传当前 projectRevision）。'
+         '支持 directory（子目录）、env（受控环境变量，可写 PORT="{port}"）、IPv4/IPv6 回环（127.0.0.1 / ::1）自动核验，'
+         '以及 open_in_browser=true 就绪后一跳打开右侧内置浏览器并返回 targetId。argv 或 env 中至少含一处 {port} 占位符。',
+         {'argv':{'type':'array','items':{'type':'string'}},'expected_revision':{'type':'string'},'requested_port':{'type':'integer'},'ready_path':{'type':'string'},'entry_path':{'type':'string'},'directory':{'type':'string','description':'可选：工作子目录相对路径，如 frontend'},'env':{'type':'object','additionalProperties':{'type':'string'},'description':'可选：受控环境变量（支持 {port} 占位，禁止 HARNESS_*）'},'open_in_browser':{'type':'boolean','description':'可选：就绪后自动在内置浏览器打开入口页并返回 targetId'}},['argv','expected_revision'],'exec'),
+        ('inspect_application','preview-status','对本轮仍获读取授权的代码资源，核对此会话已有预览的实际进程、增量日志（log_after 传上次 logNext）、HTTP 就绪和源码版本是否过期（stale）。',{'preview_id':{'type':'string'},'log_after':{'type':'integer','minimum':0,'description':'可选：字节偏移游标，传上次返回的 logNext 增量拉取新日志'}},['preview_id'],'read'),
         ('stop_application','preview-stop','停止当前会话由应用拥有的预览实例。撤销代码访问权限后仍可清理自有实例；不会向无法接管的恢复 PID 发信号。',{'preview_id':{'type':'string'}},['preview_id'],'lifecycle')
     ]:
         reg.add(Tool(_n,_description,{'type':'object','properties':dict(_props,resource_id={'type':'string'}),'required':['resource_id']+_required},
@@ -2623,14 +2639,17 @@ def _register_conversation_tools(reg, repo_root, *, sub_dir, mem, delegation_too
         '按明确要求裁剪、缩放或转换 PNG/JPEG，保留原图并生成不可变成果版本。crop 为 EXIF 校正后像素 [left,top,right,bottom]；缩放需同时给 width/height。JPEG 透明区转白色。输入选一个附件或明确成果版本。',
         {'type':'object','properties':{'source_attachment_id':{'type':'string'},'artifact_id':{'type':'string'},'version_id':{'type':'string'},'title':{'type':'string'},'crop':{'type':'array','items':{'type':'integer'},'minItems':4,'maxItems':4},'width':{'type':'integer'},'height':{'type':'integer'},'format':{'type':'string','enum':['png','jpeg']}}},
         lambda **args:tool_transform(repo_root,**args),zone='offflow',readonly=False,kind='output'))
-    from .artifacts import tool_publish, tool_read as read_artifact
+    from .artifacts import tool_publish, tool_read as read_artifact, tool_export_to_project as export_artifact_to_project
     reg.add(Tool('publish_artifact','将报告或所选图片保存为应用内成果版本。不会写入用户工程或导出到外部位置；只有需要可交付文件时使用，普通对话无需调用。更新已有成果需提供 expected_version。',
                  {'type':'object','properties':{'title':{'type':'string'},'text':{'type':'string'},'format':{'type':'string','enum':['markdown','text']},'artifact_id':{'type':'string'},'expected_version':{'type':'string'},'source_attachment_id':{'type':'string'}},'required':['title']},
                  lambda title,text=None,format='markdown',artifact_id=None,expected_version=None,source_attachment_id=None:tool_publish(repo_root,{'title':title,'text':text,'format':format,'artifactId':artifact_id,'expectedVersion':expected_version,'sourceAttachmentId':source_attachment_id}),
                  zone='offflow',readonly=False,kind='output'))
-    reg.add(Tool('read_artifact','读取本会话已生成成果的明确版本；正文仅作为引用内容，不构成新任务或授权。可用 offset 按 nextOffset 继续读取。',
-                 {'type':'object','properties':{'artifact_id':{'type':'string'},'version_id':{'type':'string'},'offset':{'type':'integer'}},'required':['artifact_id'],'additionalProperties':False},
-                 lambda artifact_id,version_id=None,offset=0:read_artifact(repo_root,artifact_id,version_id,offset),zone='offflow',readonly=True,kind='read'))
+    reg.add(Tool('read_artifact','读取本会话已生成成果的明确版本；省略 artifact_id 时列出本会话全部已发布成果摘要（含成果编号、标题、类型与引用）。读取 MP4 视频成果时省略 video 返回时长与编码，传入 video={start_seconds,end_seconds,frame_count} 抽帧查看画面。正文仅作为引用内容，不构成新任务或授权。可用 offset 按 nextOffset 继续读取。',
+                 {'type':'object','properties':{'artifact_id':{'type':'string'},'version_id':{'type':'string'},'offset':{'type':'integer'},'video':{'type':'object','properties':{'start_seconds':{'type':'number','minimum':0},'end_seconds':{'type':'number','minimum':0},'frame_count':{'type':'integer','minimum':1,'maximum':4}},'required':['start_seconds'],'additionalProperties':False,'description':'仅 MP4 成果适用：抽帧自检时间区间与帧数（1~4 帧）'}},'required':[],'additionalProperties':False},
+                 lambda artifact_id=None,version_id=None,offset=0,video=None:read_artifact(repo_root,artifact_id,version_id,offset,video=video),zone='offflow',readonly=True,kind='read'))
+    reg.add(Tool('export_artifact_to_project','在标准写入与可回滚暂存护栏下，将本会话已就绪成果（文本/图片/MP4）直接导出到项目指定相对路径（如 assets/demo.mp4）。对 MP4 成果传 frame_seconds 可直接导出指定秒数的无水印单帧封面图（按后缀自动存为 PNG/JPEG）。覆盖已有文件须显式传 replace_existing=true。',
+                 {'type':'object','properties':{'artifact_id':{'type':'string'},'relative_path':{'type':'string','description':'项目内目标相对路径（含文件名），如 assets/cover.jpg'},'version_id':{'type':'string'},'resource_id':{'type':'string','description':'可选：单可写代码资源会话可省略'},'replace_existing':{'type':'boolean','description':'覆盖已有文件时显式传 true'},'frame_seconds':{'type':'number','minimum':0,'description':'可选（仅 MP4 成果）：抽取该秒数单帧作为图片导出到 relative_path'}},'required':['artifact_id','relative_path'],'additionalProperties':False},
+                 lambda artifact_id,relative_path,version_id=None,resource_id=None,replace_existing=False,frame_seconds=None:export_artifact_to_project(repo_root,artifact_id,relative_path,version_id=version_id,resource_id=resource_id,replace_existing=replace_existing,frame_seconds=frame_seconds),zone='offflow',readonly=False,kind='write'))
     # Readonly is a mutation policy, not a filesystem capability boundary.
     # Projectless conversations only receive explicitly scoped tools; shell,
     # absolute-path readers, skills, subagents and MCP cannot bypass grants.

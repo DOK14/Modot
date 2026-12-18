@@ -330,6 +330,11 @@ def _image_failure(error, status=None):
 _AUTHORIZATION_VALUE = re.compile(
     r"""(?i)(\b(?:proxy-)?authorization["']?\s*[:=]\s*["']?(?:bearer|basic)\s+)[^\s"',;]+"""
 )
+_QUOTA_ERROR_RE = re.compile(
+    r"insufficient_user_quota|insufficient_quota|not enough quota|credit balance is too low|"
+    r"exceeded your current quota|余额不足|配额不足",
+    re.I,
+)
 
 
 def _safe_upstream_detail(raw_bytes, *, api_key=""):
@@ -441,6 +446,9 @@ def _http_failure(error, *, native_video=False, api_key="", should_stop=None, bo
                     upstream_detail = _safe_upstream_detail(raw, api_key=api_key)
             else:
                 upstream_detail = _safe_upstream_detail(raw, api_key=api_key)
+            if error.code in {400, 402, 403} and upstream_detail and _QUOTA_ERROR_RE.search(upstream_detail):
+                kind = "balance"
+                fallback = False
         except ProviderError as deadline:
             # The caller's explicit deadline elapsed while reading the error body.
             # Keep the HTTP facts and let the caller finalize this attempt as usual.
@@ -718,6 +726,60 @@ def sse_payload(raw: bytes):
         return None
 
 
+def _gemini_thinking_config(model: str, effort: str | None) -> dict:
+    """构建 Gemini OpenAI 兼容端点所需的 extra_body.google.thinking_config。"""
+    slug = model[7:] if model.startswith("models/") else model
+    cfg: dict = {"include_thoughts": True}
+    if not effort:
+        return cfg
+    if slug.startswith("gemini-2.5"):
+        budget = {"minimal": 1024, "low": 1024, "medium": 8192, "high": 24576}.get(effort)
+        if budget is not None:
+            cfg["thinking_budget"] = budget
+        return cfg
+    if effort in {"minimal", "low", "medium", "high", "xhigh"}:
+        cfg["thinking_level"] = effort
+    return cfg
+
+
+def _gemini_thinking_config_rejected(body: dict, error: ProviderError) -> bool:
+    if not isinstance(body, dict) or "extra_body" not in body:
+        return False
+    if error.kind != "bad_request" or getattr(error, "status", None) != 400:
+        return False
+    msg = (str(error) + " " + str(getattr(error, "upstream_detail", "") or "")).lower()
+    return any(
+        token in msg
+        for token in (
+            "thinking_config",
+            "thinking_level",
+            "thinking_budget",
+            "include_thoughts",
+            "extra_body",
+        )
+    )
+
+
+def _first_str(*values) -> str:
+    for value in values:
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
+def _extract_tagged_thought(text: str) -> tuple[str, str]:
+    """拆分非流式响应中可能包裹的 <thought>...</thought> 思考摘要与正文。"""
+    if not text or "<thought>" not in text:
+        return "", text
+    if not text.lstrip().startswith("<thought>"):
+        return "", text
+    start = text.find("<thought>") + len("<thought>")
+    end = text.find("</thought>", start)
+    if end < 0:
+        return text[start:], ""
+    return text[start:end], text[end + len("</thought>"):]
+
+
 class StreamAcc:
     """把一串 chunk 攒成一个 Reply。
 
@@ -742,6 +804,66 @@ class StreamAcc:
         self._finish = ""
         self._usage: dict = {}
         self.done = False
+        self._in_thought_tag = False
+        self._thought_tag_buf = ""
+
+    @staticmethod
+    def _trailing_tag_prefix(text: str, tag: str) -> int:
+        max_len = min(len(text), len(tag) - 1)
+        for size in range(max_len, 0, -1):
+            if text.endswith(tag[:size]):
+                return size
+        return 0
+
+    def _split_content_and_thought(self, text: str, *, google_thought: bool) -> tuple[str, str]:
+        """将 Gemini 流式 chunk 中的思考摘要（extra_content.google.thought / <thought>...</thought>）与正文干净分离。"""
+        if not text:
+            return "", ""
+        if google_thought:
+            chunk = self._thought_tag_buf + text
+            self._thought_tag_buf = ""
+            if not self._in_thought_tag and chunk.startswith("<thought>"):
+                chunk = chunk[len("<thought>"):]
+                self._in_thought_tag = True
+            if self._in_thought_tag:
+                close_idx = chunk.find("</thought>")
+                if close_idx >= 0:
+                    self._in_thought_tag = False
+                    return chunk[:close_idx], chunk[close_idx + len("</thought>"):]
+                keep = self._trailing_tag_prefix(chunk, "</thought>")
+                if keep:
+                    self._thought_tag_buf = chunk[-keep:]
+                    chunk = chunk[:-keep]
+                return chunk, ""
+            return chunk, ""
+
+        if self._in_thought_tag:
+            chunk = self._thought_tag_buf + text
+            self._thought_tag_buf = ""
+            close_idx = chunk.find("</thought>")
+            if close_idx >= 0:
+                self._in_thought_tag = False
+                return chunk[:close_idx], chunk[close_idx + len("</thought>"):]
+            keep = self._trailing_tag_prefix(chunk, "</thought>")
+            if keep:
+                self._thought_tag_buf = chunk[-keep:]
+                chunk = chunk[:-keep]
+            return chunk, ""
+
+        # 兼容部分代理在未带 extra_content.google.thought 时于首段使用 <thought>...</thought>
+        if not self._text and text.startswith("<thought>"):
+            chunk = text[len("<thought>"):]
+            self._in_thought_tag = True
+            close_idx = chunk.find("</thought>")
+            if close_idx >= 0:
+                self._in_thought_tag = False
+                return chunk[:close_idx], chunk[close_idx + len("</thought>"):]
+            keep = self._trailing_tag_prefix(chunk, "</thought>")
+            if keep:
+                self._thought_tag_buf = chunk[-keep:]
+                chunk = chunk[:-keep]
+            return chunk, ""
+        return "", text
 
     def empty(self) -> bool:
         return not (self._text or self._reason or self._calls)
@@ -843,16 +965,20 @@ class StreamAcc:
             self._usage = obj["usage"]
         for ch in obj.get("choices") or []:
             d = ch.get("delta") or {}
-            t = d.get("content") or ""
+            extra_content = d.get("extra_content")
+            google_extra = extra_content.get("google") if isinstance(extra_content, dict) else None
+            is_google_thought = isinstance(google_extra, dict) and google_extra.get("thought") is True
+            raw_content = d.get("content") or ""
+            thought_from_content, t = self._split_content_and_thought(raw_content, google_thought=is_google_thought)
             if t:
                 self._text.append(t)
-                add["text"] = t
+                add["text"] += t
                 add["progress"] = True
-            # reasoning_content 是 DeepSeek 的字段名，有的服务端叫 reasoning
-            r = d.get("reasoning_content") or d.get("reasoning") or ""
+            # reasoning_content 是 DeepSeek 的字段名，有的服务端叫 reasoning / thought，Gemini 兼容流走 thought_from_content
+            r = thought_from_content + _first_str(d.get("reasoning_content"), d.get("reasoning"), d.get("thought"))
             if r:
                 self._reason.append(r)
-                add["reasoning"] = r
+                add["reasoning"] += r
                 add["progress"] = True
             for tc in d.get("tool_calls") or []:
                 i = tc.get("index")
@@ -895,6 +1021,9 @@ class StreamAcc:
             calls.append({"id": s["id"] or ("call_%d" % pos), "name": s["name"], "args": args,
                           **({"_bad_args": bad} if bad else {}),
                           **({"extra_content": s["extra_content"]} if s.get("extra_content") else {})})
+        if self._thought_tag_buf:
+            self._reason.append(self._thought_tag_buf)
+            self._thought_tag_buf = ""
         return Reply(text="".join(self._text), tool_calls=calls,
                      reasoning="".join(self._reason), usage=self._usage,
                      finish_reason=self._finish)
@@ -1023,6 +1152,62 @@ def supports_native_video(provider):
     return any(not getattr(item, "_native_video_rejected", False)
                and supports(getattr(item, "base_url", ""), getattr(item, "model", ""))
                for item in getattr(provider, "chain", (provider,)))
+
+
+_HOST_TURN_BOUNDARY = (
+    "[host-turn-boundary] 以上为宿主同步的上下文与工作摘要记录，并非新的用户指令；"
+    "请基于当前用户要求与工具回执继续。"
+)
+
+
+def _needs_non_assistant_tail(provider, body: dict) -> bool:
+    """判断当前模型/端点是否拒绝以普通 assistant 结尾（Gemini/Claude 官方与中转，或已触发过 400 自愈）。"""
+    if getattr(provider, "_assistant_tail_rejected", False):
+        return True
+    from .model_catalog import model_source
+    service = model_source(getattr(provider, "base_url", "")) or {}
+    if service.get("id") in {"gemini", "anthropic"}:
+        return True
+    model_l = str(body.get("model") or getattr(provider, "model", "") or "").lower()
+    return ("gemini" in model_l) or ("claude" in model_l)
+
+
+def _assistant_tail_rejected_error(body: dict, error: "ProviderError") -> bool:
+    if getattr(error, "status", None) != 400:
+        return False
+    msgs = body.get("messages")
+    if not isinstance(msgs, list) or not msgs:
+        return False
+    last = msgs[-1]
+    if not isinstance(last, dict) or last.get("role") != "assistant" or last.get("tool_calls"):
+        return False
+    detail = f"{error} {getattr(error, 'upstream_detail', '')}".lower()
+    return any(
+        hint in detail
+        for hint in (
+            "ending with a model turn",
+            "end with a model turn",
+            "end with assistant",
+            "assistant message prefill",
+            "prefill is not supported",
+            "must end with a user",
+        )
+    )
+
+
+def _wire_body_without_assistant_tail(body: dict, *, force: bool = True) -> dict:
+    """保证出站请求消息不以普通 assistant 结尾（避免 Gemini/思考型模型报 400），且不改写原 body 与前缀缓存。"""
+    if not force:
+        return body
+    msgs = body.get("messages")
+    if not isinstance(msgs, list) or not msgs:
+        return body
+    last = msgs[-1]
+    if not isinstance(last, dict) or last.get("role") != "assistant" or last.get("tool_calls"):
+        return body
+    wire = dict(body)
+    wire["messages"] = [*msgs, {"role": "user", "content": _HOST_TURN_BOUNDARY}]
+    return wire
 
 
 class OpenAICompatProvider(Provider):
@@ -1293,7 +1478,22 @@ class OpenAICompatProvider(Provider):
             body[service.get("completion_limit_field", "max_tokens")] = output
         from .adaptive_reasoning import request_effort
         effort = request_effort(self, owner)
-        if effort:
+        gemini_slug = self.model[7:] if self.model.startswith("models/") else self.model
+        gemini_thinking = (
+            service.get("id") == "gemini"
+            and not getattr(self, "_gemini_thoughts_rejected", False)
+            and (
+                bool(getattr(self, "model_capabilities", {}).get("reasoningEfforts"))
+                or gemini_slug.startswith(("gemini-2.5", "gemini-3", "gemini-4"))
+            )
+        )
+        if gemini_thinking and effort != "none":
+            # Gemini OpenAI 兼容接口要求 reasoning_effort 与 extra_body.google.thinking_config 二选一；
+            # 使用 thinking_config 同时开启 include_thoughts，即可流式收到思考摘要并消除几十秒 0 帧静默。
+            body["extra_body"] = {
+                "google": {"thinking_config": _gemini_thinking_config(self.model, effort)}
+            }
+        elif effort:
             if deepseek_thinking:
                 body["thinking"] = {"type": "disabled" if effort == "none" else "enabled"}
             if not deepseek_thinking or effort != "none":
@@ -1398,7 +1598,7 @@ class OpenAICompatProvider(Provider):
             except Problem as error:
                 raise ContextBlocked(error.message) from error
 
-        with gemini_video.open_request(self, body, resolve, should_stop, authorize=authorize) as req:
+        with gemini_video.open_request(self, _wire_body_without_assistant_tail(body), resolve, should_stop, authorize=authorize) as req:
             check_submission_access(body)
             if guard is not None:
                 guard()
@@ -1420,9 +1620,10 @@ class OpenAICompatProvider(Provider):
         from .context_inspection import capture
         reference = capture(self, body)
         from .model_catalog import request_headers
+        wire_body = _wire_body_without_assistant_tail(body, force=_needs_non_assistant_tail(self, body))
         req = urllib.request.Request(
             self.base_url + "/chat/completions",
-            data=json.dumps(body).encode("utf-8"),
+            data=json.dumps(wire_body).encode("utf-8"),
             headers={"Content-Type": "application/json",
                      **request_headers(self.base_url, self.api_key)},
         )
@@ -1605,6 +1806,16 @@ class OpenAICompatProvider(Provider):
                 source = self._body(messages, tools, **overrides)
                 body = prepare(self, source, should_stop)
                 continue
+            if (_gemini_thinking_config_rejected(body, error)
+                    and not getattr(self, "_gemini_thoughts_rejected", False)):
+                self._gemini_thoughts_rejected = True
+                source = self._body(messages, tools, **overrides)
+                body = prepare(self, source, should_stop)
+                continue
+            if (_assistant_tail_rejected_error(body, error)
+                    and not getattr(self, "_assistant_tail_rejected", False)):
+                self._assistant_tail_rejected = True
+                continue
             revised=_recover_context(self,body,error,context_attempt,recovery.check)
             if revised is not None:
                 body=revised;context_attempt+=1;continue
@@ -1616,8 +1827,16 @@ class OpenAICompatProvider(Provider):
                    **({"extra_content": c["extra_content"]} if c.get("extra_content") else {})}
                  for i, c in enumerate(m.get("tool_calls") or [])]
         _fr = (d.get("choices") or [{}])[0].get("finish_reason") or ""
-        _txt = m.get("content") or ""
-        _rsn = m.get("reasoning_content") or ""
+        _raw_txt = m.get("content") if isinstance(m.get("content"), str) else ""
+        _tagged_rsn, _txt = _extract_tagged_thought(_raw_txt)
+        _raw_rsn = m.get("reasoning_content")
+        if _raw_rsn in (None, ""):
+            _raw_rsn = _first_str(m.get("reasoning"), m.get("thought"))
+        _rsn = (
+            (_tagged_rsn + _raw_rsn)
+            if (_tagged_rsn and isinstance(_raw_rsn, str))
+            else (_tagged_rsn or _raw_rsn or "")
+        )
         # ★★★ 思考把预算吃光、正文一个字没剩 ⇒ **报清楚**，别静默返回空串（2026-10-27）。
         #   这就是用户看到的「它直接不说话不输出了」：事件流里是
         #   `llm content=0 reasoning=2083 finish_reason=length` —— 模型一直在想，
@@ -1883,6 +2102,16 @@ class OpenAICompatProvider(Provider):
                 source = self._body(messages, tools, stream=True, **overrides)
                 body = prepare(self, source, should_stop)
                 continue
+            if (_gemini_thinking_config_rejected(body, error) and acc.empty()
+                    and not getattr(self, "_gemini_thoughts_rejected", False)):
+                self._gemini_thoughts_rejected = True
+                source = self._body(messages, tools, stream=True, **overrides)
+                body = prepare(self, source, should_stop)
+                continue
+            if (_assistant_tail_rejected_error(body, error) and acc.empty()
+                    and not getattr(self, "_assistant_tail_rejected", False)):
+                self._assistant_tail_rejected = True
+                continue
             revised=_recover_context(self,body,error,context_attempt,recovery.check) if acc.empty() else None
             if revised is not None:
                 body=revised;context_attempt+=1;continue
@@ -1965,7 +2194,10 @@ class FallbackProvider(Provider):
         last = None
         for i, p in enumerate(self.chain):
             try:
-                return p.chat(messages, tools, should_stop=should_stop)
+                reply = p.chat(messages, tools, should_stop=should_stop)
+                if not getattr(reply, "model", ""):
+                    reply.model = str(getattr(p, "model", "") or "")
+                return reply
             except Interrupted:
                 raise                      # 人叫停，不是错误
             except ProviderError as e:
@@ -1988,7 +2220,10 @@ class FallbackProvider(Provider):
                     if on_delta:
                         on_delta(kind, value)
                 options = dict(accept_partial=True) if accept_partial and getattr(p, 'supports_stream_resume', False) else {}
-                return p.chat_stream(messages, tools, should_stop=should_stop, on_delta=delta, **options)
+                reply = p.chat_stream(messages, tools, should_stop=should_stop, on_delta=delta, **options)
+                if not getattr(reply, "model", ""):
+                    reply.model = str(getattr(p, "model", "") or "")
+                return reply
             except Interrupted:
                 raise
             except ProviderError as e:

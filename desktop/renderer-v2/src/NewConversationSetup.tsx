@@ -22,6 +22,7 @@ export type CreationAttempt = {
   worktreeResourceId?: string;
   worktreeSource?: WorktreeSource;
   firstMessage?: string;
+  sendFirst?: boolean;
 };
 export type SetupDraft = ConversationSetup & { permissionMode?: PermissionMode; sandboxDraft?: boolean; worktreeResourceId?: string; worktreeSource?: WorktreeSource; attempt?: CreationAttempt };
 
@@ -76,7 +77,7 @@ const STARTER_CARDS: ReadonlyArray<{
   },
 ];
 
-export function NewConversationHome({ draft, text, projects, heading, blockedReason, sendBlocked, busy, error, pendingMessage, onChange, onText, onConfirm, onReturn, onNewProject, addMenu, attachments, onFiles, onPasteText, permissions, model, children }: {
+export function NewConversationHome({ draft, text, projects, heading, blockedReason, sendBlocked, busy, error, pendingMessage, onChange, onText, onConfirm, onReturn, onNewProject, addMenu, attachments, hasAttachments, onFiles, onPasteText, permissions, model, children }: {
   draft: SetupDraft;
   text: string;
   projects: readonly Project[];
@@ -93,6 +94,7 @@ export function NewConversationHome({ draft, text, projects, heading, blockedRea
   onNewProject: () => void;
   addMenu?: ReactNode;
   attachments?: ReactNode;
+  hasAttachments?: boolean;
   onFiles?: (files: File[]) => void;
   onPasteText?: (text: string, range: { start: number; end: number }, html?: string) => boolean;
   permissions: ReactNode;
@@ -146,8 +148,9 @@ export function NewConversationHome({ draft, text, projects, heading, blockedRea
   const choices = groupSidebarConversations([], projects).projects;
   const feedback = busy ? t("正在准备会话，请稍候。") : blockedReason ||
     (draft.attempt ? t("创建结果待确认，草稿已保留。") : "");
-  const sendDisabled = feedback || sendBlocked || (!text.trim() ? t("输入内容后发送。") : "");
-  const shownFeedback = feedback || (text.trim() && sendBlocked);
+  const hasInput = Boolean(text.trim() || hasAttachments);
+  const sendDisabled = feedback || sendBlocked || (!hasInput ? t("输入内容后发送。") : "");
+  const shownFeedback = feedback || (hasInput && sendBlocked);
 
   function applyStarter(prompt: string) {
     const next = text.trim() ? `${text.trimEnd()}\n\n${prompt}` : prompt;

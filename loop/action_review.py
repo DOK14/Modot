@@ -134,10 +134,17 @@ def scoped_read_restricted(ident, action):
             from .artifacts import artifact
 
             args = action.get("input") or {}
-            if not isinstance(args.get("artifact_id"), str):
-                return True
             audit_child(ident)
-            artifact(ident, args["artifact_id"])
+            aid = args.get("artifact_id")
+            if aid is None or (isinstance(aid, str) and not aid.strip()):
+                # 无参 read_artifact() 返回会话成果清单摘要（不含正文）；若会话内已有被撤权成果，保守拦截历史快照。
+                items = projects.conversation(ident).get("artifacts", {})
+                if any(item.get("permission", "read") != "read" for item in items.values()):
+                    return True
+                return False
+            if not isinstance(aid, str):
+                return True
+            artifact(ident, aid)
             return False
         if tool == "read_code_history":
             args = action.get("input")

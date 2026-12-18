@@ -85,16 +85,34 @@ export function CodeActivity({ conversationId }: { conversationId: string }) {
         </button>
       )}
       {before && <button onClick={() => setBefore(null)}>最新代码处理</button>}
-      {activity.data.operations.map((op) => (
+      {activity.data.operations.map((op) => {
+        const extra = op as unknown as {
+          backgroundArgs?: { argv?: unknown };
+          result?: { exitCode?: unknown };
+        };
+        const shellArgv = Array.isArray(extra.backgroundArgs?.argv)
+          ? extra.backgroundArgs.argv.map(String).join(" ")
+          : "";
+        const shellExitCode =
+          op.operation === "shell" && typeof extra.result?.exitCode === "number"
+            ? extra.result.exitCode
+            : null;
+        return (
         <article key={op.id}>
           <strong>
-            {{ write: "修改文件", branch: "创建功能分支", check: "运行检查" }[
+            {{ write: "修改文件", branch: "创建功能分支", check: "运行检查", shell: "运行终端命令" }[
               op.operation
             ] || op.operation}{" "}
             · {callResult(op.state)}
           </strong>
           {op.result?.path && (
             <p>{op.result.path}</p>
+          )}
+          {shellArgv && (
+            <p className="code-activity-command"><code>{shellArgv}</code></p>
+          )}
+          {shellExitCode !== null && !op.result?.process && (
+            <p>退出码 {shellExitCode}</p>
           )}
           {op.result?.process && (
             <p>进程{callResult(op.result.process.state)} · 退出码 {op.result.process.exitCode ?? "尚未退出"}</p>
@@ -108,7 +126,8 @@ export function CodeActivity({ conversationId }: { conversationId: string }) {
             {(op.result?.revision||op.result?.process?.revision)&&<p>版本 <code>{op.result?.revision||op.result?.process?.revision}</code></p>}
           </details>
         </article>
-      ))}
+        );
+      })}
     </details>
   );
 }

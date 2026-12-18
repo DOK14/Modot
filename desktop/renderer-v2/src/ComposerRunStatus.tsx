@@ -12,6 +12,7 @@ export type Status = {
   attempt?: number;
   startedAtMs?: number;
   paused?: boolean;
+  detail?: string;
 };
 
 const unconfirmed: Status = { kind: "waiting", label: "运行状态暂未确认" };
@@ -40,9 +41,9 @@ function providerStatus(
   phase?: string | null,
 ): Status | undefined {
   if (!events) return;
-  const settled = new Map<string, { state: string; modelName?: string; attempt?: number }>();
+  const settled = new Map<string, { state: string; modelName?: string; attempt?: number; errorKind?: unknown; detail?: string }>();
   const earliestAtMs = new Map<string, number>();
-  let unavailable: { modelName?: string; attempt?: number } | undefined;
+  let unavailable: { modelName?: string; attempt?: number; errorKind?: unknown; detail?: string } | undefined;
   let latestWait: {
     seq: number;
     requestId: string;
@@ -51,6 +52,7 @@ function providerStatus(
     modelName?: string;
     attempt?: number;
     atMs?: number;
+    detail?: string;
   } | undefined;
   let latestSent: { seq: number; requestId?: string; modelName?: string; attempt?: number; atMs?: number } | undefined;
   let latestLiveOutputSeq = -1;
@@ -60,7 +62,12 @@ function providerStatus(
     if (event.run_id !== runId || !parentEvent(event) || (event.role && event.role !== "executor")) continue;
     if (end && event.seq > end.seq) continue;
     if (event.act === "provider_unavailable") {
-      unavailable ??= { modelName: eventModel(event), attempt: eventAttempt(event) };
+      unavailable ??= {
+        modelName: eventModel(event),
+        attempt: eventAttempt(event),
+        errorKind: event.errorKind,
+        detail: typeof event.reason === "string" && event.reason.trim() ? event.reason.trim() : undefined,
+      };
       continue;
     }
     if (providerProgress.has(event.act)) break;
@@ -93,29 +100,45 @@ function providerStatus(
         modelName: eventModel(event),
         attempt: eventAttempt(event),
         atMs,
+        detail: typeof event.detail === "string" && event.detail.trim() ? event.detail.trim() : undefined,
       };
     } else if (closingRecoveryStates.has(event.state) && !settled.has(event.requestId)) {
       settled.set(event.requestId, {
         state: event.state,
         modelName: eventModel(event),
         attempt: eventAttempt(event),
+        errorKind: event.errorKind,
+        detail: typeof event.detail === "string" && event.detail.trim() ? event.detail.trim() : undefined,
       });
     }
   }
 
-  const unavailableStatus = (modelName?: string, attempt?: number): Status => ({
-    kind: "failed",
-    label: phase === "paused" ? "已暂停 · 模型服务暂不可用" : "模型服务暂不可用",
-    modelName,
-    attempt,
-    paused: phase === "paused",
-  });
+  const unavailableStatus = (modelName?: string, attempt?: number, errorKind?: unknown, detail?: string): Status => {
+    const isBalance = errorKind === "balance" ||
+      (typeof detail === "string" && /insufficient_user_quota|insufficient_quota|not enough quota|credit balance is too low|exceeded your current quota|余额不足|配额不足/i.test(detail));
+    const isRateLimit = errorKind === "rate_limit";
+    const label: UiMessage = isBalance
+      ? (phase === "paused" ? "已暂停 · 模型余额或配额不足" : "模型余额或配额不足")
+      : isRateLimit
+        ? (phase === "paused" ? "已暂停 · 模型限流或配额不足" : "模型限流或配额不足")
+        : (phase === "paused" ? "已暂停 · 模型服务暂不可用" : "模型服务暂不可用");
+    return {
+      kind: "failed",
+      label,
+      modelName,
+      attempt,
+      paused: phase === "paused",
+      detail,
+    };
+  };
 
   if (unavailable) {
     const matchedSettled = latestWait ? settled.get(latestWait.requestId) : undefined;
     return unavailableStatus(
       unavailable.modelName ?? matchedSettled?.modelName ?? latestWait?.modelName ?? latestSent?.modelName,
       unavailable.attempt ?? matchedSettled?.attempt ?? latestWait?.attempt ?? latestSent?.attempt,
+      unavailable.errorKind ?? matchedSettled?.errorKind ?? latestWait?.errorKind,
+      matchedSettled?.detail ?? unavailable.detail ?? latestWait?.detail,
     );
   }
 
@@ -139,6 +162,8 @@ function providerStatus(
       return unavailableStatus(
         terminal.modelName ?? latestWait.modelName ?? latestSent?.modelName,
         terminal.attempt ?? latestWait.attempt ?? latestSent?.attempt,
+        terminal.errorKind ?? latestWait.errorKind,
+        terminal.detail ?? latestWait.detail,
       );
     }
     if (!terminal) {
@@ -195,9 +220,11 @@ export type RunFacts = {
   events?: EventRow[];
   runtimeReadFailed: boolean;
   awaitingApproval: boolean;
+  interjectionHandoff?: boolean;
 };
 
-export function presentRunStatus({ runtime, end, events, runtimeReadFailed, awaitingApproval }: RunFacts): Status | undefined {
+export function presentRunStatus({ runtime, end, events, runtimeReadFailed, awaitingApproval, interjectionHandoff }: RunFacts): Status | undefined {
+  if (interjectionHandoff) return { kind: "running", label: "正在结合插话调整" };
   const phase = end ? end.status : runtime?.state;
   const runId = runtime?.run_id;
 
@@ -243,21 +270,21 @@ export function formatStatusSummary(status: Status, elapsedSec: number | undefin
   return parts.join(" · ");
 }
 
-export function ComposerFeedback({ runtime, end, events, runtimeReadFailed, awaitingApproval, sendFeedback, idleHint, error, onDismissError, notice, onLatest, onResumeRun, resumingRun, children }: RunFacts & {
+export function ComposerFeedback({ runtime, end, events, runtimeReadFailed, awaitingApproval, interjectionHandoff, sendFeedback, idleHint, error, onDismissError, notice, onLatest, canResumeRun, resumingRun, children }: RunFacts & {
   sendFeedback: string;
   idleHint: boolean;
   error?: string;
   onDismissError?: () => void;
   notice?: string;
   onLatest?: () => void;
-  onResumeRun?: () => void;
+  canResumeRun?: boolean;
   resumingRun?: boolean;
   children?: ReactNode;
 }) {
   const { t } = useUiLanguage();
   // The draft can change on every keystroke. Recheck the event window only when its inputs change.
-  const status = useMemo(() => presentRunStatus({ runtime, end, events, runtimeReadFailed, awaitingApproval }),
-    [runtime, end, events, runtimeReadFailed, awaitingApproval]);
+  const status = useMemo(() => presentRunStatus({ runtime, end, events, runtimeReadFailed, awaitingApproval, interjectionHandoff }),
+    [runtime, end, events, runtimeReadFailed, awaitingApproval, interjectionHandoff]);
   const liveStartedAtMs = runtime?.active && !end ? status?.startedAtMs : undefined;
   const [elapsedSec, setElapsedSec] = useState<number | undefined>(() =>
     liveStartedAtMs !== undefined ? Math.max(0, Math.floor((Date.now() - liveStartedAtMs) / 1000)) : undefined,
@@ -273,10 +300,15 @@ export function ComposerFeedback({ runtime, end, events, runtimeReadFailed, awai
     return () => window.clearInterval(timer);
   }, [liveStartedAtMs]);
   const statusText = status ? formatStatusSummary(status, elapsedSec, t) : undefined;
+  const statusDetail = status?.kind === "failed" && status.detail ? status.detail : undefined;
   const message = error || notice;
+  const resumeHint = canResumeRun
+    ? t(resumingRun ? "正在恢复…" : "点击 ▶ 继续原任务，或输入新消息")
+    : "";
+  const feedbackText = message || (statusDetail && idleHint ? statusDetail : (resumeHint && idleHint ? resumeHint : (status && idleHint ? "" : sendFeedback)));
   return <div className="composer-feedback">
     <div className="composer-feedback-main">
-      <span className="composer-run-status" role="status" aria-label={t("本轮运行状态")} data-state={status?.kind} title={statusText}>
+      <span className="composer-run-status" role="status" aria-label={t("本轮运行状态")} data-state={status?.kind} title={statusDetail ? `${statusText} — ${statusDetail}` : statusText}>
         {status && <>
           <span className="composer-run-mark" aria-hidden="true">
             {status.kind === "reconnecting" && <UiIcon name="reload" />}
@@ -284,18 +316,8 @@ export function ComposerFeedback({ runtime, end, events, runtimeReadFailed, awai
           <span>{statusText}</span>
         </>}
       </span>
-      {onResumeRun && (
-        <button
-          type="button"
-          className="composer-resume-run"
-          disabled={!!resumingRun}
-          onClick={onResumeRun}
-        >
-          {t(resumingRun ? "正在恢复…" : "继续原任务")}
-        </button>
-      )}
       <span id="composer-feedback" className="composer-send-feedback" role={error ? "alert" : "status"}
-        data-notice={!!message||undefined} title={message}>{message || (status && idleHint ? "" : sendFeedback)}</span>
+        data-notice={!!message||undefined} title={message || resumeHint || undefined}>{feedbackText}</span>
       {error && onDismissError && (
         <button type="button" className="composer-error-dismiss" aria-label={t("关闭提示")} title={t("关闭提示")} onClick={onDismissError}>
           <UiIcon name="close" size="sm" />

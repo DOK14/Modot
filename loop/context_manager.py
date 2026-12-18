@@ -346,7 +346,7 @@ def _usage_key(provider):
 def _input_header(body, *, include_tools=True):
     # Output settings and streaming transport do not identify the input prefix.
     return fingerprint({k:v for k,v in body.items()
-        if k not in {'messages','max_tokens','max_completion_tokens','reasoning_effort','stream','stream_options'}
+        if k not in {'messages','max_tokens','max_completion_tokens','reasoning_effort','extra_body','stream','stream_options'}
         and (include_tools or k!='tools')})
 
 

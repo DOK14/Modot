@@ -238,12 +238,25 @@ export function projectConversation(events: EventRow[]): ConversationItem[] {
                 : e.errorKind === 'network' && e.requestSent === false
                   ? '等待网络恢复，任务进度保留'
                   : '正在重连上游，任务进度保留';
+      const detailText = typeof e.detail === 'string' ? e.detail : '';
+      const isQuotaDetail = /insufficient_user_quota|insufficient_quota|not enough quota|credit balance is too low|exceeded your current quota|余额不足|配额不足/i.test(detailText);
+      const failedLabel = e.errorKind === 'balance' || isQuotaDetail
+        ? '模型余额或配额不足'
+        : e.errorKind === 'rate_limit'
+          ? '模型触发限流或配额上限'
+          : e.errorKind === 'auth'
+            ? '模型接口鉴权或权限被拒'
+            : '模型请求失败';
       const labels:Record<string,string>={
         waiting: waitingLabel,
         recovered: '连接已恢复，继续任务',
-        exhausted: '上游暂不可用，进度已保存',
+        exhausted: e.errorKind === 'rate_limit'
+          ? '上游限流或配额已达上限，进度已保存'
+          : e.errorKind === 'balance' || isQuotaDetail
+            ? '模型余额或配额不足，进度已保存'
+            : '上游暂不可用，进度已保存',
         cancelled: '已取消重连',
-        failed: '模型请求失败',
+        failed: failedLabel,
       };
       const key = `${scope}:recovery:${e.requestId || id}`;
       const prior = recoveries.get(key);
@@ -428,8 +441,10 @@ export function projectConversation(events: EventRow[]): ConversationItem[] {
           const first = parts[0];
           items[first] = {...items[first], text:canonical.slice(0, -visibleSuffix.length) + items[first].text};
         }
-      } else if (text) items.push({id,kind:"message",role:e.act === "user" ? "user" : role,
-        text,event:e,roleSummary:summary});
+      } else if (text || (e.act === "user" && Array.isArray(e.attachments) && e.attachments.length > 0)) {
+        items.push({id,kind:"message",role:e.act === "user" ? "user" : role,
+          text,event:e,roleSummary:summary});
+      }
       // 新用户输入结束所有旧回复的展示态，后续内容不能再拼进上一轮未关闭的文本或思考。
       if (e.act === "user") {
         for (const key of streams.keys()) closeText(key);
@@ -506,7 +521,34 @@ export function projectConversation(events: EventRow[]): ConversationItem[] {
       for (const key of explanations.keys()) if (belongsToOwner(key)) closeThought(key);
       for (const key of streams.keys()) if (belongsToOwner(key)) retainReply(key);
     }
-    if (e.error) items.push({ id, kind: "error", role, text, event: e });
+    if (e.error) {
+      // 同轮上游故障已由 provider_recovery(failed/exhausted) 结构化呈现时，不再在下方重复渲染第二块原始 ProviderError 报错条。
+      const rawErr = String(e.error);
+      if (e.act === "error" && rawErr.startsWith("ProviderError:") && e.run_id) {
+        let covered = false;
+        for (let idx = items.length - 1; idx >= 0; idx--) {
+          if (removed.has(idx)) continue;
+          const prev = items[idx];
+          if (prev.role === "user") break;
+          if (
+            prev.event.act === "provider_recovery" &&
+            prev.event.run_id === e.run_id &&
+            (prev.event.state === "failed" || prev.event.state === "exhausted")
+          ) {
+            if (!prev.event.detail) {
+              items[idx] = {
+                ...prev,
+                event: { ...prev.event, detail: rawErr.replace(/^ProviderError:\s*/, "") },
+              };
+            }
+            covered = true;
+            break;
+          }
+        }
+        if (covered) continue;
+      }
+      items.push({ id, kind: "error", role, text, event: e });
+    }
   }
   const projected = items.filter((_, index)=>!removed.has(index));
   for (const item of preparingTools.values()) projected.push(item);

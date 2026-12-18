@@ -132,6 +132,8 @@ class TaskSelection:
             normal = previous.get('selection') not in {'aside', 'unresolved', 'pending'}
             if checkpoint.get('interruptedWrites'):
                 row['interruptedWrites'] = checkpoint['interruptedWrites']
+            if isinstance(checkpoint.get('final'), str) and checkpoint['final'].strip():
+                row['lastReply'] = inputs._clip_middle(checkpoint['final'].strip(), 120)
             if normal:
                 active = self.directory['active'] = current
                 records.pop(current, None)
@@ -238,7 +240,7 @@ class TaskSelection:
             suffix = ('\n【宿主输出协议】请按本条用户消息要处理的对象选归属。第一行原样输出一个标记，'
                       '第二行起正常回答或调用工具。切回旧工作须用旧工作的编号，不能填被放下的任务。\n'
                       + self.options + '\n[[task:new]] 独立任务。若用户仅关心你是否在场、在线或询问状态，必须选 [[task:aside]]，只回答这次插话，不自动推进、解答已暂停的工作。'
-                      '沿用原要求的关联追问、解释或接着做，用 resume；只有实际增改要求才用 amend。回答待答问题用 [[task:answer:对应编号]]。\n'
+                      '无新增要求的纯粹继续、回到旧任务或解释追问用 resume；只要用户提出了新的产出、新对象、新范围或额外细节（如再写一份、更详实、补充某项），应选 amend。回答待答问题用 [[task:answer:对应编号]]。\n'
                       '有函数调用时，参数 _modot_task 填选定的归属值，不加方括号。'
                       '直接回答时，从 [[task: 开始输出，先给完整归属行，再换行输出正文。')
             projection = copy(row)
@@ -294,6 +296,8 @@ class TaskSelection:
         prior = dict(run_id=row.get('runId') or row.get('id'), status=row.get('status'))
         if verb == 'answer' and row.get('waitQuestion'):
             prior['waitQuestion'] = row['waitQuestion']
+        if verb == 'amend' and isinstance(row.get('lastReply'), str) and row['lastReply'].strip():
+            prior['final'] = row['lastReply']
         binding = inputs.bind(row, verb if row else 'new', run_id, prior)
         binding['selection'] = choice
         if row.get('title'):
@@ -301,6 +305,9 @@ class TaskSelection:
         if row and row.get('status') in {'paused', 'stopped', 'failed', 'error', 'interrupted', 'running', 'budget'}:
             binding['resumedUnfinishedFrom'] = row.get('runId')
         requirements = inputs.effective(row.get('effectiveRequirements') or {}, binding, text, text, prior)
+        if binding['kind'] == 'resume' and inputs.is_substantive_resume_input(text, requirements.get('entries') or ()):
+            from . import evidence
+            binding['currentTurnInput'] = inputs._clip_middle(evidence.redact(text.strip()), 600)
         if choice not in {'aside', 'unresolved'}:
             self.directory['active'] = binding['id']
         return binding, requirements

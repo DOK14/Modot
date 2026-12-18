@@ -51,17 +51,27 @@ export function ConversationWorkflowSettings({
   return <>
     <nav className="workflow-nav" aria-label={t("高级 · 会话诊断")}>
       {panes.map(([id, title]) =>
-        <button key={id} data-workflow-target={id} aria-pressed={pane === id}
+        <button key={id} type="button" className="workflow-nav-tab" data-workflow-target={id} aria-pressed={pane === id}
           onClick={() => onPane(id)}>{t(title)}</button>)}
     </nav>
     <PanelVisible value={settingsVisible && pane === "materials"}>
-    <section className="workflow-options" data-workflow-pane="materials" hidden={pane !== "materials"}>
+    <section
+      className="workflow-options"
+      data-workflow-pane="materials"
+      data-empty-copy={t("当前会话暂无独立成果产物。")}
+      hidden={pane !== "materials"}
+    >
       <ArtifactPane key={"artifacts:" + conversationId} conversationId={conversationId}
         focus={artifactFocus} onError={onError} onAsk={onAppendDraft}/>
     </section>
     </PanelVisible>
     <PanelVisible value={settingsVisible && pane === "task"}>
-    <section className="workflow-options" data-workflow-pane="task" hidden={pane !== "task"}>
+    <section
+      className="workflow-options"
+      data-workflow-pane="task"
+      data-empty-copy={t("当前会话暂无子任务、委托或交付验收记录。")}
+      hidden={pane !== "task"}
+    >
       {!thread?.subtaskOf &&
         <IntegrationPane key={"integrations:" + conversationId} conversationId={conversationId}
           onSelect={onSelectConversation} onDelegate={onAppendDraft}/>}
@@ -81,7 +91,12 @@ export function ConversationWorkflowSettings({
     </section>
     </PanelVisible>
     <PanelVisible value={settingsVisible && pane === "records"}>
-    <section className="workflow-options" data-workflow-pane="records" hidden={pane !== "records"}>
+    <section
+      className="workflow-options"
+      data-workflow-pane="records"
+      data-empty-copy={t("当前会话暂无运行记录（代码改动、终端命令、调试或应用预览记录会显示在这里）。")}
+      hidden={pane !== "records"}
+    >
       <RuntimeModelBadge id={conversationId} runId={thread?.runtime?.run_id}/>
       {thread?.discussionOf &&
         <DiscussionContext key={"context:" + conversationId} conversationId={conversationId}

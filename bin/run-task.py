@@ -697,6 +697,19 @@ def _prepare_cli_stream(a, _sess, prov, _lease):
     return _think_path, _on_delta, _flush_all_delta, _on_turn
 
 
+def _attachment_only_label(attachments) -> str:
+    """用客观文件名生成纯附件消息的归档标签，不编造用户指令。"""
+    names = [
+        str(item.get("name") or "").strip()
+        for item in (attachments or ())
+        if isinstance(item, dict) and str(item.get("name") or "").strip()
+    ]
+    if not names:
+        return ""
+    head = "、".join(names[:5])
+    return f"[附件：{head} 等 {len(names)} 个文件]" if len(names) > 5 else f"[附件：{head}]"
+
+
 def _record_cli_submission(a, _sess, task, *, _asked_before, _native_l0, _iw):
     """Record the visible submission and retain the parts used in the model request."""
     _display = None
@@ -927,6 +940,9 @@ def main(argv=None) -> int:
             return 4
     _track_run = os.environ.pop("HARNESS_TRACK_CONVERSATION", None) == "1" and _native_l0
     _restart_run = os.environ.pop("HARNESS_RESTART_RUN", None) if _track_run and a.resume else None
+    _restart_allow_paused = (
+        os.environ.pop("HARNESS_RESTART_ALLOW_PAUSED", None) == "1" and bool(_restart_run)
+    )
     # A restart uses the runner's stdin transport for unresolved write receipts.
     # They must never be interpreted as a new user turn.
     if _restart_run:
@@ -1066,7 +1082,10 @@ def main(argv=None) -> int:
         _sess = Session(resume_p, on_event=lambda r: print(fmt_event(r)))
         _st = _sess.load_for_resume(restart_run=_restart_run)
         if _restart_run:
-            if _st.get("run_id") != _restart_run or _st.get("status") != "running":
+            allowed_restart_statuses = (
+                {"running", "paused", "interrupted"} if _restart_allow_paused else {"running"}
+            )
+            if _st.get("run_id") != _restart_run or _st.get("status") not in allowed_restart_statuses:
                 return 2
             _sess.restart_run = _restart_run
         if _native_l0 and _bound_thread:
@@ -1273,28 +1292,39 @@ def main(argv=None) -> int:
             _display = _st["effectiveRequirements"]["entries"][-1]["text"]
         conversation_recovery.resume_context(
             _sess, _st, _resume_msgs, _read_bindings, work_root, _history_withheld, _unconfirmed, _task_input)
+    _effective_display = (
+        _display
+        if (_display is not None and _display.strip())
+        else (_attachment_only_label(_message_attachments) if (_display is not None and _message_attachments) else _display)
+    )
     _selection = getattr(_sess, 'task_selection', None)
     if _selection:
         _selection.submission = _followup_msg
-        _selection.text = _display if _display is not None else (_raw_intent or a.say or "")
+        _sel_text = _effective_display if _effective_display is not None else (_raw_intent or a.say or "")
+        if _display is not None and not _display.strip() and _message_attachments:
+            from loop.projects import attachment_selection_preview
+            _att_preview = attachment_selection_preview(_sess.dir, _message_attachments)
+            if _att_preview:
+                _sel_text = (_sel_text + "\n" + _att_preview).strip()
+        _selection.text = _sel_text
     if _native_l0:
         _task_input['messageStart'] = getattr(_sess, 'task_history_start', 0)
         if _user_event:
             _task_input['userMessageSeq'] = _user_event['seq']
         if _read_bindings is not None:
             _task_input['readBindings'] = _read_bindings
-    if _input_kind == "new" and not _selection and _display:
+    if _input_kind == "new" and not _selection and _effective_display:
         from loop.evidence import redact
-        _task_input['title'] = task_input._clip_middle(redact(_display), 600)
+        _task_input['title'] = task_input._clip_middle(redact(_effective_display), 600)
     # 首问从 task.md 进入，里面既有原话也有本轮环境。长期要求只存原话；
     # 资料、分叉背景和附件提示仍随第一次请求发出。
     _submission_context = ""
-    if _native_l0 and not a.resume and not _controller and _display is not None:
+    if _native_l0 and not a.resume and not _controller and _effective_display is not None:
         from loop.evidence import redact
-        task = _display
+        task = _effective_display
         _submission_context = redact("".join(part for kind, part in _prepared_parts if kind != "task"))
     if _input_kind == "new" and a.resume:
-        task = _controller["contract"]["goal"] if _controller else (_display or _raw_intent or a.say or task)
+        task = _controller["contract"]["goal"] if _controller else (_effective_display or _raw_intent or a.say or task)
     # 同一会话内只要存在前序归档历史，就默认附带近期干净公开对话窗口（剥离旧工具输出、逐轮校验读权限），
     # 让模型自然承接多轮上下文（包括前序未完结状态与“新任务但强相关”指代），并在无关新话题时自行忽略前文。
     if (_native_l0 and not _controller and a.resume and a.say and _read_bindings is not None
@@ -1311,7 +1341,7 @@ def main(argv=None) -> int:
             _st, _sess.dir, exclude_run_ids=_exclude_runs, exclude_task_id=_exclude_task_id,
         )
     task = _persist_cli_task_input(
-        _sess, _st, _task_input, task, _raw_intent or _display or a.say or "", _resume_msgs,
+        _sess, _st, _task_input, task, _raw_intent or _effective_display or a.say or "", _resume_msgs,
         _history_withheld=_history_withheld, _native_l0=_native_l0, _fresh_native=_fresh_native,
     )
     if _track_run and _bound_thread:

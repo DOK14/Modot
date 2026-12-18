@@ -68,7 +68,7 @@ export function useComposerRequests() {
       owner, text, settings?.next ?? fallback, scopeRevision, operationId, attachmentIds, await githubPage,
       active ? sendMode : undefined,
     );
-    return result.runId;
+    return { runId: result.runId, queued: result.queued === true, requestId: result.request_id };
   }
 
   return { sendComposerMessage, sendExistingReply };

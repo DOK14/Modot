@@ -57,15 +57,19 @@ export function StepDisclosure({open,onOpen,summary,children,className,live,fold
     const to=effectiveOpen?el.getBoundingClientRect().height:closed;
     el.dataset.folding="";
     setRetained(true);
-    const duration=180;
+    const duration = foldOnMount && !effectiveOpen ? 260 : 200;
     const size=el.animate([{height:from+"px"},{height:to+"px"}],
-      {duration,easing:"cubic-bezier(.25,.75,.25,1)",fill:"both"});
-    const fade=content.animate([{opacity},{opacity:effectiveOpen?1:0}],{duration:150,easing:"ease-out",fill:"both"});
+      {duration,easing:"cubic-bezier(0.22, 1, 0.36, 1)",fill:"both"});
+    const fade=content.animate([{opacity},{opacity:effectiveOpen?1:0}],{duration:Math.round(duration * 0.8),easing:"ease-out",fill:"both"});
     motion.current=[size,fade];
     const settle=()=>{
       if(motion.current[0]!==size)return;
       // Close natively before clearing the animated height to avoid a one-frame rebound.
       el.open=effectiveOpen;
+      if (!effectiveOpen) {
+        const feed = el.closest("#feed") as HTMLElement | null;
+        if (feed) feed.dataset.modotStageCollapsedAt = String(performance.now());
+      }
       delete el.dataset.folding;
       cancelMotion();setRetained(effectiveOpen);
     };

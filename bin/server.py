@@ -1236,7 +1236,7 @@ def _continue(d: Path, text: str, min_reads=None, min_chars=None,
         config = execution_config or {}
         drafting = execution_policy.delegation_draft(config)
         jid = config.get('delegationId')
-        native_message = bool(user_input and text.strip() and crew == 'l0' and execution_config)
+        native_message = bool(user_input and (text.strip() or attachment_ids or images) and crew == 'l0' and execution_config)
         if (crew != 'l0'
                 or config.get('crew', crew) != crew
                 or execution_policy.retired_checkpoint(saved) and not native_message):
@@ -1289,6 +1289,8 @@ def _continue(d: Path, text: str, min_reads=None, min_chars=None,
                 launch_intent = permissions.launch_intent(d, original)
                 if restart_run:
                     launch_intent["HARNESS_RESTART_RUN"] = restart_run
+                    if allow_paused:
+                        launch_intent["HARNESS_RESTART_ALLOW_PAUSED"] = "1"
                     if settled_subtasks:
                         launch_intent["HARNESS_RESTART_INTERRUPTED_SUBTASKS"] = json.dumps(
                             settled_subtasks, ensure_ascii=False

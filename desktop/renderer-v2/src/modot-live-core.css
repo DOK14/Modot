@@ -2,12 +2,18 @@
 
 /* 活跃轮次统一收揽块：把当前一轮的探索/命令轨迹与底部常驻 MOSS 光学眼收进同一块沉稳区域 */
 .restored-legacy .modot-run-stage {
+  box-sizing: border-box;
   margin-block: var(--space-2) var(--space-3);
   border-radius: var(--radius-lg);
   border: 1px solid var(--border-hairline);
   background: color-mix(in srgb, var(--bg-surface) 74%, transparent);
   overflow: hidden;
+  overflow-anchor: none;
   transition: border-color var(--dur-base) var(--ease-standard), background-color var(--dur-base) var(--ease-standard);
+}
+.restored-legacy .modot-run-stage-inner {
+  display: flex;
+  flex-direction: column;
 }
 .restored-legacy .modot-run-stage--exiting {
   pointer-events: none;
@@ -29,18 +35,61 @@
   font-size: var(--text-sm);
   color: var(--fg-muted);
 }
+/* 活体尾轨在跨轮/插话时会整体让位到新消息下方，禁止浏览器将其选作 CSS 滚动锚点导致阅读位置被拖到底部 */
+.restored-legacy .conversation-timeline .role-rail[data-live-turn-rail="true"] {
+  overflow-anchor: none;
+}
 .restored-legacy .conversation-timeline .role-rail[data-live-turn-rail="true"]:empty {
   display: none;
 }
+.restored-legacy .modot-run-stage[data-has-anchor] {
+  background: color-mix(in srgb, var(--accent) 4.5%, var(--bg-surface));
+}
 .restored-legacy .modot-run-stage:not([data-has-trail])[data-has-anchor] {
   border-color: color-mix(in srgb, var(--accent) 18%, var(--border-hairline));
-  background: color-mix(in srgb, var(--accent) 4%, var(--bg-surface));
 }
 .restored-legacy .modot-run-stage[data-interjection-ack="true"] {
   border-color: color-mix(in srgb, var(--accent) 34%, var(--border-hairline));
   background: color-mix(in srgb, var(--accent) 7%, var(--bg-surface));
 }
+.restored-legacy .modot-run-stage[data-interjection-phase="ingesting"] {
+  border-color: color-mix(in srgb, var(--accent) 44%, var(--border-hairline));
+  background: color-mix(in srgb, var(--accent) 9%, var(--bg-surface));
+}
+.restored-legacy .modot-run-stage[data-interjection-phase="digesting"] {
+  border-color: color-mix(in srgb, var(--accent) 56%, var(--border-hairline));
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-surface));
+}
+.restored-legacy .modot-run-stage[data-interjection-phase="expelling"] {
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--border-hairline));
+  background: color-mix(in srgb, var(--accent) 7%, var(--bg-surface));
+}
 .restored-legacy .modot-run-stage[data-interjection-glide="true"] {
+  will-change: transform, opacity;
+}
+/* 吞入拍中用户插话气泡从输入区飞入光学眼的瞬态视觉通道（零占位高度、不干扰下方流） */
+.restored-legacy .modot-ingest-portal {
+  position: relative;
+  height: 0;
+  overflow: visible;
+  pointer-events: none;
+}
+.restored-legacy .modot-ingest-bubble {
+  position: absolute;
+  inset-inline-end: 0;
+  bottom: 6px;
+  max-width: min(76%, 460px);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-lg);
+  border: 1px solid color-mix(in srgb, var(--accent) 44%, var(--border-hairline));
+  background: color-mix(in srgb, var(--accent) 14%, var(--bg-surface));
+  color: var(--fg-default);
+  font-size: var(--text-sm);
+  line-height: 1.45;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transform-origin: left center;
   will-change: transform, opacity;
 }
 .restored-legacy .modot-run-stage-trail {
@@ -48,6 +97,7 @@
   flex-direction: column;
   gap: var(--space-0_5);
   padding: var(--space-1_5) var(--space-2);
+  background: color-mix(in srgb, var(--bg-surface) 92%, var(--bg-canvas));
 }
 .restored-legacy .modot-run-stage-trail .conversation-item {
   max-width: none;
@@ -237,7 +287,6 @@
 }
 .restored-legacy .modot-run-stage[data-has-trail] .modot-live-anchor {
   border-top: 1px solid var(--border-hairline);
-  background: color-mix(in srgb, var(--accent) 4%, var(--bg-surface));
 }
 .restored-legacy .modot-run-stage .modot-live-anchor[data-modot-live-core="recovery"] {
   background: color-mix(in srgb, var(--warning) 6%, var(--bg-surface));
@@ -248,12 +297,13 @@
   background: transparent;
   overflow: hidden;
 }
-.restored-legacy .modot-live-anchor > details > summary {
+/* 显式提高权重压过 02-settings-and-controls.css 的 .conversation-item.activity 规则，锁定光学眼在全状态下的左距与间距零抖动 */
+.restored-legacy .conversation-timeline .modot-run-stage .conversation-item.modot-live-anchor > details > summary {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-1_5) var(--space-3);
-  min-height: 40px;
+  min-height: 44px;
   padding: var(--space-2) var(--space-3);
   border-radius: 0;
   list-style: none;
@@ -555,8 +605,25 @@
   .restored-legacy .modot-run-stage:not(.modot-run-stage--exiting) {
     animation: modot-soft-fade var(--dur-base) var(--ease-enter) both;
   }
-  .restored-legacy .modot-run-stage-trail > :is(.conversation-item, .conversation-event-card),
+  /* 新一轮请求刚发出时，光学眼延后 110ms 柔和浮现，等用户气泡完成离地再衔接 */
+  .restored-legacy .modot-run-stage[data-fresh-enter="true"]:not(.modot-run-stage--exiting) {
+    animation: modot-stage-bloom 280ms cubic-bezier(0.22, 1, 0.36, 1) 110ms both;
+  }
+  .restored-legacy .modot-run-stage-trail[data-stage-trail-phase="ingesting"] {
+    transform-origin: center bottom;
+    animation: modot-trail-ingest 420ms cubic-bezier(0.36, 0, 0.2, 1) forwards;
+  }
+  .restored-legacy .modot-ingest-bubble {
+    animation: modot-bubble-swallow 460ms cubic-bezier(0.32, 0, 0.16, 1) forwards;
+  }
+  .restored-legacy .modot-run-stage[data-interjection-phase="digesting"] {
+    animation: modot-stage-digest 620ms cubic-bezier(0.37, 0, 0.63, 1) both;
+  }
+  .restored-legacy .modot-run-stage-trail > :is(.conversation-item, .conversation-event-card, details) {
+    animation: modot-trail-enter 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
   .restored-legacy .modot-live-ticker,
+  .restored-legacy .modot-live-core-sub,
   .restored-legacy .conversation-timeline .conversation-item.message[data-live-step="true"] .turn,
   .restored-legacy .conversation-timeline .conversation-message-meta-row,
   .restored-legacy .run-change-card,
@@ -567,7 +634,7 @@
     animation: modot-soft-fade 420ms var(--ease-enter) 140ms both;
   }
   .restored-legacy .conversation-timeline [data-tail-reply="true"] .conversation-item.message .turn {
-    animation: modot-tail-settle 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    animation: modot-tail-settle 360ms cubic-bezier(0.22, 1, 0.36, 1) 160ms both;
   }
   .restored-legacy:not(.theme-contrast) :is(.modot-live-core-title[data-shimmer], .modot-live-anchor .step-headline[data-running]) {
     background: linear-gradient(
@@ -592,12 +659,75 @@
       opacity: 1;
     }
   }
-  @keyframes modot-tail-settle {
+  @keyframes modot-trail-enter {
     from {
-      opacity: 0.72;
+      opacity: 0;
+      transform: translate3d(0, 4px, 0);
     }
     to {
       opacity: 1;
+      transform: translate3d(0, 0, 0);
+    }
+  }
+  /* 吞入拍：前置步骤向底部光学眼收拢吸收 */
+  @keyframes modot-trail-ingest {
+    0% {
+      opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1);
+    }
+    100% {
+      opacity: 0;
+      transform: translate3d(0, 14px, 0) scale(0.975);
+    }
+  }
+  /* 吞入拍：用户插话气泡从输入区抬起并弧线吸入左侧光学眼 */
+  @keyframes modot-bubble-swallow {
+    0% {
+      opacity: 0.92;
+      transform: translate3d(0, 56px, 0) scale(1);
+    }
+    38% {
+      opacity: 1;
+      transform: translate3d(-12%, 14px, 0) scale(0.95);
+    }
+    100% {
+      opacity: 0;
+      transform: translate3d(-44%, -10px, 0) scale(0.56);
+    }
+  }
+  /* 消化拍：活体舞台轻度果冻收紧与暖光呼吸 */
+  @keyframes modot-stage-digest {
+    0% {
+      transform: scale(1, 1);
+    }
+    34% {
+      transform: scale(0.992, 1.028);
+    }
+    68% {
+      transform: scale(1.006, 0.988);
+    }
+    100% {
+      transform: scale(1, 1);
+    }
+  }
+  @keyframes modot-stage-bloom {
+    from {
+      opacity: 0.01;
+      transform: translate3d(0, 6px, 0);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0);
+    }
+  }
+  @keyframes modot-tail-settle {
+    from {
+      opacity: 0.01;
+      transform: translate3d(0, 6px, 0);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0);
     }
   }
   @keyframes modot-live-shimmer {
@@ -613,6 +743,7 @@
 /* 极简模式：去底色去边框去微动效，只保留干净静态的光学徽标与高熵文字标题 */
 html[data-interface-mode="minimal"] .restored-legacy :is(
   .modot-run-stage,
+  .modot-run-stage-trail,
   .modot-run-stage[data-has-trail] .modot-live-anchor,
   .modot-live-core
 ) {
@@ -620,7 +751,7 @@ html[data-interface-mode="minimal"] .restored-legacy :is(
   background: transparent;
 }
 html[data-interface-mode="minimal"] .restored-legacy .modot-run-stage-trail,
-html[data-interface-mode="minimal"] .restored-legacy .modot-live-anchor > details > summary {
+html[data-interface-mode="minimal"] .restored-legacy .conversation-timeline .modot-run-stage .conversation-item.modot-live-anchor > details > summary {
   padding-inline: 0;
 }
 html[data-interface-mode="minimal"] .restored-legacy :is(.modot-live-core-title[data-shimmer], .step-headline[data-running]) {
@@ -630,8 +761,11 @@ html[data-interface-mode="minimal"] .restored-legacy :is(.modot-live-core-title[
 }
 html[data-interface-mode="minimal"] .restored-legacy :is(
   .modot-run-stage,
-  .modot-run-stage-trail > :is(.conversation-item, .conversation-event-card),
+  .modot-run-stage-trail,
+  .modot-run-stage-trail > :is(.conversation-item, .conversation-event-card, details),
+  .modot-ingest-bubble,
   .modot-live-ticker,
+  .modot-live-core-sub,
   .conversation-timeline [data-tail-head="true"] .conversation-process > summary,
   .conversation-timeline [data-tail-reply="true"] .conversation-item.message .turn,
   .conversation-timeline .conversation-item.message[data-live-step="true"] .turn,

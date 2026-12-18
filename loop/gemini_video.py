@@ -307,8 +307,14 @@ def _body(body, video_part):
     generation = {}
     if limit := body.get("max_completion_tokens", body.get("max_tokens")):
         generation["maxOutputTokens"] = min(limit, OUTPUT_LIMIT)
-    if thinking := thinking_config(body["model"], body.get("reasoning_effort")):
+    google_thinking = ((body.get("extra_body") or {}).get("google") or {}).get("thinking_config") or {}
+    effective_effort = body.get("reasoning_effort") or google_thinking.get("thinking_level")
+    if thinking := thinking_config(body["model"], effective_effort):
+        if google_thinking.get("include_thoughts") is True and thinking.get("thinkingBudget") != 0:
+            thinking = {**thinking, "includeThoughts": True}
         generation["thinkingConfig"] = thinking
+    elif google_thinking.get("include_thoughts") is True:
+        generation["thinkingConfig"] = {"includeThoughts": True}
     if generation:
         native["generationConfig"] = generation
     return native

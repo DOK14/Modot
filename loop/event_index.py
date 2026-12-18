@@ -204,6 +204,7 @@ def _query(
     after_position=None,
     before_position=None,
     physical=False,
+    background_verify=True,
 ):
     import sqlite3
     import uuid
@@ -265,6 +266,7 @@ def _query(
                 or stat.st_size != old["size"]
                 or stat.st_mtime_ns != old["mtime"]
                 or old["offset"] < stat.st_size
+                or (not background_verify and not old.get("sourceVerified"))
             )
             rebuild = (
                 not old
@@ -274,7 +276,7 @@ def _query(
             )
             prefix = None
             if old and changed and not rebuild:
-                prefix = _prefix_state(p, old["offset"], bool(max_ingest))
+                prefix = _prefix_state(p, old["offset"], bool(max_ingest) and background_verify)
                 rebuild = prefix is None or prefix.hexdigest() != old["prefixHash"]
             # 重建生成新的 generation，旧物理游标不能直接拼接新日志；只有核验通过的前缀才可增量续读。
             state = (
@@ -464,6 +466,17 @@ def _query(
                 or state["outOfOrder"]
                 or read_conflicts
             )
+            historical_window = (
+                not background_verify
+                and before_position is not None
+                and before_position <= state["offset"]
+                and state["identity"] == str((end.st_dev, end.st_ino))
+                and end.st_size >= state["offset"]
+            )
+            catching_up = False if historical_window else (
+                state["offset"] < state["observedSize"]
+                or not state["sourceVerified"]
+            )
             meta = dict(
                 generation=state["generation"],
                 gap=gap,
@@ -471,15 +484,13 @@ def _query(
                 sequenceConflicts=conflicts,
                 pageClipped=page_clipped,
                 returnedBytes=result_bytes,
-                catchingUp=state["offset"] < state["observedSize"]
-                or not state["sourceVerified"],
+                catchingUp=catching_up,
                 historyNotice="当前历史页达到2MiB容量，只显示一页；请沿原字节游标继续读取"
                 if page_clipped
                 else "日志有缺口、重复、顺序或不可读记录；当前页面不代表完整执行证据"
                 if gap
                 else "日志仍在补齐或源仍变化，当前页不代表完整记录"
-                if state["offset"] < state["observedSize"]
-                or not state["sourceVerified"]
+                if catching_up
                 else "",
                 malformedCount=state["malformed"],
                 oversizedCount=state["oversized"],
@@ -527,6 +538,7 @@ def page(
     before=None,
     after_position=None,
     before_position=None,
+    background_verify=True,
 ):
     return _query(
         path,
@@ -534,8 +546,9 @@ def page(
         limit,
         tail=tail,
         before=before,
-        max_ingest=4 * 1024 * 1024,
+        max_ingest=4 * 1024 * 1024 if background_verify else None,
         after_position=after_position,
         before_position=before_position,
         physical=True,
+        background_verify=background_verify,
     )

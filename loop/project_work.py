@@ -86,7 +86,7 @@ def _read_allowed(session, scope, path, root, *, output=False):
         return False
 
 
-def listing(session, *, root=None):
+def listing(session, *, root=None, session_dir=None):
     source = current_call() if root is not None else None
     task = source.get('logicalTaskId') or source.get('runId') if source else None
     rows = dict(drafts=[], rollbacks=[], outputs=[])
@@ -126,6 +126,26 @@ def listing(session, *, root=None):
             continue
     for values in rows.values():
         values.sort(key=lambda row: row['updated'], reverse=True)
+    if session_dir is not None:
+        from . import artifacts, imagine_jobs
+        from .subtasks import validate_child
+
+        session_artifacts = []
+        session_video_jobs = []
+        try:
+            validate_child(session)
+            try:
+                session_artifacts = artifacts.list_session_artifacts(session, limit=20)
+            except (W.Problem, OSError, KeyError):
+                session_artifacts = []
+            try:
+                session_video_jobs = imagine_jobs.list_jobs(session, Path(session_dir), limit=20)['jobs']
+            except (W.Problem, OSError, KeyError):
+                session_video_jobs = []
+        except W.Problem:
+            pass
+        rows['artifacts'] = session_artifacts
+        rows['videoJobs'] = session_video_jobs
     return rows
 
 

@@ -7,9 +7,9 @@ from .provider import Msg
 from .tools import Tool
 
 SUMMARY_MARKER = '[working-summary]'
-STATE_NOTICE = ('自己的工作记录：snapshot是完整视图，delta只更新values内的键，removed移除旧键。'
-    '以最新versions判断当前版本；旧记录的current只代表当时。checks是检查记录，失败保留但不自动新增交付义务。'
-    '标签不证明验收，完整记录用read_check_queue。')
+STATE_NOTICE = ('自己的工作记录（界面名称：工作台记录 / 检查队列）：snapshot是完整视图，delta只更新values内的键，removed移除旧键。'
+    '以最新versions判断当前版本；旧记录的current只代表当时。checks是检查记录（界面：检查队列），失败保留但不自动新增交付义务。'
+    '标签不证明验收，单次日志用 read_check_output；完整检查队列可先开 verification 工具组再用 read_check_queue。')
 
 
 def fold_state_updates(contents):

@@ -84,6 +84,7 @@ export function useComposerDrafts(inputOwner: string) {
     text: string,
     attachments?: PendingUserMessage["attachments"],
     localFiles?: PendingUserMessage["localFiles"],
+    mode?: PendingUserMessage["mode"],
   ) {
     const message: PendingUserMessage = {
       id: crypto.randomUUID(),
@@ -91,17 +92,26 @@ export function useComposerDrafts(inputOwner: string) {
       submittedAt: Date.now(),
       attachments,
       localFiles,
+      ...(mode ? { mode } : {}),
     };
     setPendingMessages(previous => ({ ...previous, [owner]: message }));
     return message;
   }
 
-  const settleMessage = useCallback((owner: string, id: string, runId?: string) => {
+  const settleMessage = useCallback((owner: string, id: string, runId?: string, followupId?: string) => {
     setPendingMessages(previous => {
-      if (previous[owner]?.id !== id) return previous;
+      const existing = previous[owner];
+      if (existing?.id !== id) return previous;
       const next = { ...previous };
-      if (runId) next[owner] = { ...previous[owner], runId };
-      else delete next[owner];
+      if (runId || followupId) {
+        next[owner] = {
+          ...existing,
+          ...(runId ? { runId } : {}),
+          ...(followupId ? { followupId } : {}),
+        };
+      } else {
+        delete next[owner];
+      }
       return next;
     });
   }, []);

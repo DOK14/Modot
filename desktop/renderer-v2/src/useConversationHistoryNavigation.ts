@@ -51,7 +51,7 @@ export function useConversationHistoryNavigation(
     const node = feed.current;
     if (!node) return;
     const matches = (event: EventRow) => event.run_id === round.id
-      && (round.active || event.sourceOffset === round.offset);
+      && (round.active || round.offset == null || event.sourceOffset === round.offset);
     const visible = visibleHistory.events.some(matches);
     if (historyBefore && (round.active || (!visible && reader.liveWindow?.events.some(matches)))) {
       setRoundJump({ ...request, instant: true });
@@ -68,7 +68,8 @@ export function useConversationHistoryNavigation(
         .filter(item => item.getClientRects().length);
       const anchor = round.active
         ? items.at(-1)
-        : items.find(item => item.dataset.historyOffset === String(round.offset)) ?? items.at(-1);
+        : (round.offset != null ? items.find(item => item.dataset.historyOffset === String(round.offset)) : undefined)
+          ?? items.at(-1);
       if (anchor) {
         const distance = anchor.getBoundingClientRect().top - node.getBoundingClientRect().top - 22;
         const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -85,8 +86,10 @@ export function useConversationHistoryNavigation(
             }, 700),
           };
         }
+      } else if (round.active) {
+        scroll.toLatest(true);
       } else {
-        showError("此轮没有可定位的正文，原始记录可能已移除。");
+        showError("此轮尚未记录可定位正文。");
       }
       setRoundJump(undefined);
     });

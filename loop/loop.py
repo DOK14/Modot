@@ -40,9 +40,8 @@ from .workbench import Problem
 # 软拒绝（approval_denied）把用户拒绝原因交回模型调整方案；仅超时、撤销或达到连续拒绝上限（security_stopped）时停轮。
 APPROVAL_STOPS = {"approval_expired", "approval_revoked", "security_stopped"}
 TOOL_PRELUDE_INSTRUCTION = (
-    "\n进入新的工作阶段或获得有用发现时，在公开正文用用户使用的语言简短交代对象、目的或结论。"
-    "例如「检查构建配置缺少模型名时会怎样处理」。同一步中的连续读写、日志查询和进程状态更新无需重复播报。"
-    "依据当前已知信息，不提前宣称工具结果，不输出内部推理。"
+    "\n进入新工作阶段或获得关键发现时，用用户语言简短交代对象、目的或结论（省略工具名与内部推理）；"
+    "同一步中的连续读写或状态查询无需重复播报，不提前宣称未返回的工具结果。"
 )
 
 
@@ -62,7 +61,7 @@ def tool_prelude(text, calls):
     return "接下来会" + ("、".join(operations) or f"执行这批工具操作（{len(calls)} 项）") + "。"
 
 
-def _record_tool_prelude(reply, turn, *, audit_enabled, record, continuing=False):
+def _record_tool_prelude(reply, turn, *, audit_enabled, record, continuing=False, model=""):
     """Record public text before a batch and suppress generated text on status-only polls."""
     only_status = all(
         call["name"] == "read_check_output"
@@ -73,11 +72,12 @@ def _record_tool_prelude(reply, turn, *, audit_enabled, record, continuing=False
     prelude = "" if continuing else (reply.text or "").strip()
     if prelude or audit_enabled and not only_status:
         text = tool_prelude(prelude, reply.tool_calls)
+        extra = {"model": model} if model else {}
         # 事件保留原始长度，便于区分模型输出与展示截断。
         record(
             "say", role="executor", turn=turn, text=text[:20000], toolPrelude=True,
             toolPreludeFallback=not bool(prelude),
-            truncated=len(text) > 20000, full_len=len(text),
+            truncated=len(text) > 20000, full_len=len(text), **extra,
         )
 
 
@@ -587,7 +587,7 @@ def _tool_result_message(job, result, *, session, turn, run_id, native, registry
 
 # `outcome` 是本次运行已结算的结果，`messages` 是供下次续跑的消息对象。先落盘，再发结束事件。
 def _publish_run_end(session, outcome, *, run_id, task, messages, actions,
-                     execution_core, record):
+                     execution_core, record, model_name="", usage_start_offset=0):
     """Persist the run checkpoint before announcing the end or invoking Stop."""
     status = outcome["status"]
     turns = outcome["turns"]
@@ -595,20 +595,38 @@ def _publish_run_end(session, outcome, *, run_id, task, messages, actions,
     if session is not None:
         question = next((row for row in reversed(actions) if row.get("act") == "ask_human"), {})
         try:
-            session.save(**dict(
+            saved_payload = dict(
                 outcome, run_id=run_id,
                 public_reply_persisted=True,
                 waitQuestion=status == "needs_human" and bool(question),
                 waitConflictId=question.get("memoryConflictId") if status == "needs_human" else None,
                 task=task, msgs=[message.dump() for message in messages],
-            ))
+            )
+            if isinstance(model_name, str) and model_name.strip():
+                saved_payload["model"] = model_name.strip()
+            session.save(**saved_payload)
             if execution_core:
                 execution_core.finish(status, outcome["verify"], why)
             if getattr(session, "worker_contract", False):
                 from .worker_plugins import parent_finished
 
                 parent_finished(session, status)
-            session.emit("end", run_id=run_id, status=status, turns=turns, why=why or "")
+            end_extra = {}
+            if getattr(session, "dir", None):
+                try:
+                    from . import cost as _COST
+
+                    run_usage = _COST.run_usage(
+                        session.dir,
+                        run_id,
+                        conversation_id=Path(session.dir).name,
+                        start_offset=usage_start_offset,
+                    )
+                    if run_usage:
+                        end_extra["runUsage"] = run_usage
+                except Exception:
+                    pass
+            session.emit("end", run_id=run_id, status=status, turns=turns, why=why or "", **end_extra)
         except Exception as error:
             record("session_save_failed", error="%s: %s" % (type(error).__name__, error))
 
@@ -717,15 +735,9 @@ def run(task: str, provider, registry, verify, *,
         fragments.add('tool-prelude', TOOL_PRELUDE_INSTRUCTION, 900)
         if registry.get("edit_project_file"):
             fragments.add('editing-and-checks', (
-                "\n项目代码修改优先用 edit_project_file，只替换读到的唯一原文片段。"
-                "整文件写入不得使用节选或占位符。若误写，先用原 operationId 调用 undo_own_project_write；"
-                "系统拒绝自行撤销时保留现场并说明原因。"
-                "验证先跑能复现问题的最小检查，再跑直接相关的回归。根据当前版本的 verification 回执收尾，"
-                "说明已验证、失败或未覆盖的内容。验收失败或受阻不能声明成果通过；无法解决时可以说明限制并结束本轮运行。"
-                "版本查询、源码打印和测试收集只是诊断。定点验证已有结果时，"
-                "额外的诊断、测试收集或非必验宽测应在调用前标 purpose=exploration；真实验收使用 acceptance。"
-                "已失败的验收不能事后降级成探索。宽测卡在环境或外部依赖时保留阻塞证据，勿循环重复；"
-                "实际产品回归仍失败时，集中修复该失败。对照基线请保留当前改动，不在检查命令里 stash。"
+                "\n【编辑与验证】改代码优先 edit_project_file 精准替换，整写不用占位符；误写用原 operationId 调 undo_own_project_write。"
+                "先跑最小复现检查再跑相关回归；额外诊断或宽测调用前标 purpose=exploration，真实验收用 acceptance（已失败的验收不降级为探索）。"
+                "环境或外部依赖受阻时保留证据并收口，不循环重复、不在检查里 stash；收尾按当前版本 verification 回执说明覆盖范围。"
             ), 1000)
     system = fragments.render()
     msgs = []
@@ -801,6 +813,7 @@ def run(task: str, provider, registry, verify, *,
     from .completion_review import CompletionReview, ReviewLimit, actionable, closing_text
     from . import project_delivery, project_task_view
     project_owner = Path(session.dir).name if executor_only and execution_core and session else None
+    usage_start_offset = 0 if resume_msgs else int(getattr(session, "_size", 0) or 0)
     hold_text = False
     tool_text_retries = 0
     length_continued = False
@@ -960,6 +973,8 @@ def run(task: str, provider, registry, verify, *,
             def say(text, **fields):
                 if writeback_rows:
                     fields['projectWritebackRunId'] = _run_id
+                if _active_model():
+                    fields['model'] = _active_model()
                 return rec('say', role='executor', turn=turns, text=text[:20000], roleSummary=True,
                            truncated=len(text) > 20000, full_len=len(text), attempt_id=_execution_attempt_id, **fields)
 
@@ -1082,7 +1097,8 @@ def run(task: str, provider, registry, verify, *,
         outcome = dict(status=st, turns=turns, why=why, final=final, verify=last_verify)
         _publish_run_end(
             session, outcome, run_id=_run_id, task=task, messages=msgs, actions=actions,
-            execution_core=execution_core, record=rec,
+            execution_core=execution_core, record=rec, model_name=_active_model(),
+            usage_start_offset=usage_start_offset,
         )
         return _finish(actions=actions, trace_path=trace_path, trace=trace, **outcome)
 
@@ -1296,18 +1312,26 @@ def run(task: str, provider, registry, verify, *,
                 review_reason = 'final_reply'
         return False, None
 
+    def _active_model(reply=None):
+        return str(getattr(reply, "model", "") or getattr(provider, "model", "") or "").strip()
+
+    if session is not None and _active_model():
+        session.configured_model = _active_model()
+
     def _record_final_reply(turn, reply):
         """Record the reply and emit it unless review or project writeback holds it."""
         nonlocal buffered_final, final
         buffered_final = bool(project_owner and (hold_text or project_task_view.pending_changes(project_owner, _run_id)))
         if (reply.text or "").strip() and review_reason != 'final_reply' and not buffered_final:
             say_text = reply.text.strip()
+            reply_model = _active_model(reply)
             # ★ 不再截到 500 字。原来流式时能看到全文、事件里只有前 500 字，
             #   于是"它说完了"和"我看到的"对不上 —— 人分不清是模型输出坏了
             #   还是我们截的。要截就截得足够大，并且**明确标出来**。
             rec("say", role='executor',turn=turn,text=say_text[:20000], roleSummary=True,
                 attempt_id=_execution_attempt_id, reviewNotes=audit_notes,
-                truncated=len(say_text) > 20000, full_len=len(say_text))
+                truncated=len(say_text) > 20000, full_len=len(say_text),
+                **({"model": reply_model} if reply_model else {}))
         # ★★ 模型已经说了话，就先把这段话记成 final（2026-10-28 实测）：
         #   原来 `final = reply.text` 只在**判据通过**那条分支里赋值，
         #   于是判据没过时 out.md 是空的 —— 界面上看到的是"它一个字没说"，
@@ -1808,13 +1832,14 @@ def run(task: str, provider, registry, verify, *,
             if (review and _j['name'] == 'run_project_check' and background_process and result['execution']['state'] == 'starting'
                     and isinstance(resource_id := _j['args'].get('resource_id'), str)):
                 review.preparing_resources.add(resource_id)
+            _result_code = result.get("code") if isinstance(result, dict) and isinstance(result.get("code"), str) else None
             state = ("running" if background_desktop else
                      "unknown" if background_process and result['execution']['state']=='unknown' else
                      "running" if background_process else
                      "waiting_approval" if isinstance(result, dict) and result.get("needs_human") else
-                     "cancelled_before_start" if isinstance(result, dict) and result.get("code") in {
+                     "cancelled_before_start" if _result_code in {
                          "verification_closed", "completion_review_budget"} else
-                     "unknown" if isinstance(result, dict) and result.get("ok") is False and (result.get("state")=="unknown" or result.get("execution_state")=="unknown" or result.get("code")=="unknown") else
+                     "unknown" if isinstance(result, dict) and result.get("ok") is False and (result.get("state")=="unknown" or result.get("execution_state")=="unknown" or _result_code=="unknown") else
                      "failed" if isinstance(result, dict) and result.get("ok") is False else "completed")
             from . import evidence as _EVIDENCE
             observed = dict(backgroundPending=True) if background_process else dict(finishedAt=time.time(),
@@ -2177,7 +2202,13 @@ def run(task: str, provider, registry, verify, *,
                     from .entry_material import resume_requirements
                     from .working_context import append_update
                     resume_requirements(session, session.task_input, '', None, msgs)
-                    append_update(msgs, 'selected-task', task, prefix='本轮已选任务的用户要求。')
+                    current_turn_input = session.task_input.get('currentTurnInput')
+                    selected_task_body = (
+                        f"{task}\n\n[current-turn-input]\n{current_turn_input}"
+                        if isinstance(current_turn_input, str) and current_turn_input.strip()
+                        else task
+                    )
+                    append_update(msgs, 'selected-task', selected_task_body, prefix='本轮已选任务的用户要求。')
                     from .subtasks import pending_messages
                     if reports := pending_messages(session):
                         # Project only the selected task's pending results. Keep the
@@ -2219,7 +2250,7 @@ def run(task: str, provider, registry, verify, *,
             # ── 要调工具 ──────────────────────────────
             if reply.wants_tool:
                 _record_tool_prelude(reply, turn, audit_enabled=audit_enabled, record=rec,
-                                     continuing=continuation is not None)
+                                     continuing=continuation is not None, model=_active_model(reply))
                 # ★★ 一条回复只能对应**一个** assistant 消息（带全部 tool_calls）。
                 #    之前写成"先追加文字、再追加工具调用" ⇒ 连着两个 assistant，
                 #    第一个没带 reasoning_content ⇒ DeepSeek 400：

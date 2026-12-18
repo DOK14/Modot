@@ -251,6 +251,7 @@ export function DesktopReceiptCard({
   items,
   conversationId,
   active,
+  pickerActionable = false,
   targetTitles,
   renderThought,
   onEvidence,
@@ -259,6 +260,7 @@ export function DesktopReceiptCard({
   items: readonly ConversationItem[];
   conversationId?: string;
   active?: boolean;
+  pickerActionable?: boolean;
   targetTitles?: ReadonlyMap<string, string>;
   renderThought: (item: ConversationItem) => ReactNode;
   onEvidence: (actionId: string | null, runId?: string) => void;
@@ -492,11 +494,11 @@ export function DesktopReceiptCard({
           </div>
         )}
 
-        {ambiguousTargets && (
+        {ambiguousTargets && pickerActionable && (
           <DesktopTargetPickerCard
             targets={ambiguousTargets}
-            disabled={false}
-            onChoose={onSendReply}
+            disabled={!pickerActionable}
+            onChoose={pickerActionable ? onSendReply : undefined}
           />
         )}
 

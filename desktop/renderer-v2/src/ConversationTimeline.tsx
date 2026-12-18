@@ -1,7 +1,7 @@
 // 将会话事件渲染为正文、工具过程、证据和轮次变更。
 // 主要引用方包括 `AgentHome.tsx`。
 import { useUiLanguage } from "./UiLanguage";
-import { isUiMessage, type UiTranslator } from "./uiMessages";
+import { isUiMessage, type UiMessage, type UiTranslator } from "./uiMessages";
 import {batchSummary, groupConversationSteps, readableProcess, timelineToolStatus, toolTitle, type ToolStatus} from "./toolActivityGroups";
 import {
   deriveLiveCoreActivity,
@@ -21,6 +21,7 @@ import {
   type LiveAnchorMode,
   type SmoothStageExitSnapshot,
 } from "./ModotLiveCore";
+import type { EyeChoreographyPhase } from "./ModotThinkingEye";
 import {Fragment,memo,useContext,useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState,type ReactNode} from "react";
 import {createPortal} from "react-dom";
 import {UiIcon} from "./UiIcon";
@@ -35,7 +36,8 @@ import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-quer
 import type {RunChangeSummary} from "./generated";
 import {ReplyFiles} from "./Message";
 import { PanelVisible, usePanelQuery } from "./PanelVisibility";
-import { api,queryString } from "./client";
+import { api, queryString, trackFollowup } from "./client";
+import type { RunningSendMode } from "./useComposerRequests";
 import { InlineCodeChanges,type ReviewLocation } from "./InlineCodeChanges";
 import { RunChangeCard, runChangesKey, runFileLocation } from "./RunChanges";
 import type { ActionReview } from "./ActionFileReview";
@@ -51,6 +53,97 @@ import {deriveWaitingState, formatWaitingPrimaryCopy} from "./AgentWaitingPresen
 import {DesktopReceiptCard, hasInteractiveDesktopCard, isPureDesktopBatch} from "./DesktopActivityCards";
 
 // 思考正文由运行投影传入；跟随其局部滚动，展开期间保留读者的位置。
+interface RunTokenUsage {
+  calls: number;
+  promptTokens: number;
+  completionTokens: number;
+  reasoningTokens: number;
+  cacheHitTokens: number;
+  totalTokens: number;
+  missingUsageCalls: number;
+  subtaskCount: number;
+  subtaskCalls: number;
+  subtaskPromptTokens: number;
+  subtaskCompletionTokens: number;
+  subtaskReasoningTokens: number;
+  subtaskCacheHitTokens: number;
+  subtaskTokens: number;
+  subtaskMissingUsageCalls: number;
+  grandTotalTokens: number;
+}
+
+function formatCompactTokens(tokens: number): string {
+  if (tokens >= 1_000_000) {
+    return `${(tokens / 1_000_000).toFixed(2).replace(/\.?0+$/, "")}M`;
+  }
+  if (tokens >= 1_000) {
+    return `${(tokens / 1_000).toFixed(1).replace(/\.0$/, "")}k`;
+  }
+  return tokens.toLocaleString();
+}
+
+function normalizeRunUsage(raw: unknown): RunTokenUsage | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const num = (k: string) =>
+    typeof r[k] === "number" && Number.isFinite(r[k]) ? Math.max(0, Math.floor(r[k] as number)) : 0;
+  const totalTokens = num("totalTokens");
+  const subtaskTokens = num("subtaskTokens");
+  const calls = num("calls");
+  const subtaskCalls = num("subtaskCalls");
+  if (calls === 0 && subtaskCalls === 0 && totalTokens === 0 && subtaskTokens === 0) return null;
+  return {
+    calls,
+    promptTokens: num("promptTokens"),
+    completionTokens: num("completionTokens"),
+    reasoningTokens: num("reasoningTokens"),
+    cacheHitTokens: num("cacheHitTokens"),
+    totalTokens,
+    missingUsageCalls: num("missingUsageCalls"),
+    subtaskCount: num("subtaskCount"),
+    subtaskCalls,
+    subtaskPromptTokens: num("subtaskPromptTokens"),
+    subtaskCompletionTokens: num("subtaskCompletionTokens"),
+    subtaskReasoningTokens: num("subtaskReasoningTokens"),
+    subtaskCacheHitTokens: num("subtaskCacheHitTokens"),
+    subtaskTokens,
+    subtaskMissingUsageCalls: num("subtaskMissingUsageCalls"),
+    grandTotalTokens: Math.max(num("grandTotalTokens"), totalTokens + subtaskTokens),
+  };
+}
+
+function formatRunUsageTooltip(u: RunTokenUsage): string {
+  const lines: string[] = [];
+  if (u.subtaskTokens > 0) {
+    lines.push(
+      `本轮共消耗 ${u.grandTotalTokens.toLocaleString()} tokens（主对话 ${u.totalTokens.toLocaleString()} + ${Math.max(1, u.subtaskCount)} 个子任务 ${u.subtaskTokens.toLocaleString()}）`,
+    );
+  } else {
+    lines.push(`本轮共消耗 ${u.grandTotalTokens.toLocaleString()} tokens（${u.calls} 次模型调用）`);
+  }
+  const mainParts = [
+    `输入 ${u.promptTokens.toLocaleString()}`,
+    `输出 ${u.completionTokens.toLocaleString()}`,
+  ];
+  if (u.reasoningTokens > 0) mainParts.push(`思考 ${u.reasoningTokens.toLocaleString()}`);
+  if (u.cacheHitTokens > 0) mainParts.push(`缓存命中 ${u.cacheHitTokens.toLocaleString()}`);
+  lines.push(u.subtaskTokens > 0 ? `主对话（${u.calls} 次调用）：${mainParts.join(" · ")}` : mainParts.join(" · "));
+  if (u.subtaskTokens > 0) {
+    const subParts = [
+      `输入 ${u.subtaskPromptTokens.toLocaleString()}`,
+      `输出 ${u.subtaskCompletionTokens.toLocaleString()}`,
+    ];
+    if (u.subtaskReasoningTokens > 0) subParts.push(`思考 ${u.subtaskReasoningTokens.toLocaleString()}`);
+    if (u.subtaskCacheHitTokens > 0) subParts.push(`缓存命中 ${u.subtaskCacheHitTokens.toLocaleString()}`);
+    lines.push(`子任务（${u.subtaskCalls} 次调用）：${subParts.join(" · ")}`);
+  }
+  const missing = u.missingUsageCalls + u.subtaskMissingUsageCalls;
+  if (missing > 0) {
+    lines.push(`另有 ${missing} 次模型调用未返回 usage，未按 0 计入`);
+  }
+  return lines.join("\n");
+}
+
 const ThoughtBlock = memo(function ThoughtBlock({text,revealing,streaming,settle,onRevealed}:{text:string;revealing:boolean;streaming:boolean;settle:boolean;onRevealed?:()=>void}) {
   const { t } = useUiLanguage();
   const viewport=useRef<HTMLDivElement>(null), body=useRef<HTMLDivElement>(null);
@@ -316,6 +409,54 @@ function completedProcess(groups: StepGroup[], ready: (item: ConversationItem) =
     return {start,reply,end};
 }
 
+function classifyTimelineError(event: EventRow, text: string): {
+  title: UiMessage;
+  hint: UiMessage;
+  tone: "danger" | "warning";
+} {
+  if (event.act === "context_blocked") {
+    return {
+      title: "上下文容量超出上限",
+      hint: "原始记录已保留，本次请求未发送；可先精简范围或开启新会话。",
+      tone: "warning",
+    };
+  }
+  const combined = `${text} ${typeof event.detail === "string" ? event.detail : ""}`;
+  if (/insufficient_user_quota|insufficient_quota|not enough quota|credit balance is too low|exceeded your current quota|余额不足|配额不足/i.test(combined)) {
+    return {
+      title: "模型余额或配额不足",
+      hint: "请检查当前模型接口的余额或配额，也可直接切换其他模型继续。",
+      tone: "danger",
+    };
+  }
+  if (/HTTP\s*429|rate[_ -]?limit|RESOURCE_EXHAUSTED|too many requests|限流/i.test(combined)) {
+    return {
+      title: "模型触发限流或配额上限",
+      hint: "任务进度已保留，可稍后继续或切换其他模型。",
+      tone: "warning",
+    };
+  }
+  if (/HTTP\s*40[13]|invalid[_ -]?api[_ -]?key|unauthorized|authentication|permission[_ -]?denied|鉴权/i.test(combined)) {
+    return {
+      title: "模型接口鉴权或权限被拒",
+      hint: "请核对模型设置中的 API 密钥与接口权限，或切换可用模型。",
+      tone: "danger",
+    };
+  }
+  if (/^ProviderError:|模型接口\s*HTTP|连接中断|超时|timeout/i.test(combined)) {
+    return {
+      title: "模型请求异常",
+      hint: "任务进度已保留，可查看下方详情后重试或切换模型。",
+      tone: "danger",
+    };
+  }
+  return {
+    title: "这一步遇到问题",
+    hint: "这一步遇到问题，后续结果请继续核对。",
+    tone: "danger",
+  };
+}
+
 function formatDurationSeconds(startAt: unknown, endAt: unknown, t: UiTranslator) {
   if (typeof startAt !== "number" || typeof endAt !== "number") return;
   const raw = endAt - startAt;
@@ -334,6 +475,12 @@ function processDuration(start: EventRow | undefined, end: EventRow | undefined,
 
 const SEND_MOTION_MS = 340;
 const SEND_MOTION_EASE = "cubic-bezier(0.22, 1, 0.36, 1)";
+const INGEST_BEAT_MS = 460;
+const DIGEST_BEAT_MS = 620;
+const EXPEL_STEPS_MS = 460;
+const EXPEL_BUBBLE_MS = 460;
+const EXPEL_BUBBLE_DELAY_MS = 80;
+const EXPEL_TOTAL_MS = EXPEL_BUBBLE_MS + EXPEL_BUBBLE_DELAY_MS;
 
 /** 让刚发出的用户气泡从输入区顺滑浮入正文流；若在途中从暂态切到正式事件，按已过时间无缝接续不卡顿。 */
 function animateUserBubbleLiftoff(node: HTMLElement | null, submittedAt: number | undefined, reducedMotion: boolean) {
@@ -351,27 +498,105 @@ function animateUserBubbleLiftoff(node: HTMLElement | null, submittedAt: number 
   return () => animation.cancel();
 }
 
+/** 排出拍：用户插话气泡从光学眼上方柔和浮出定锚，跨暂态→正式落盘按已过时间无缝续播。 */
+function animateInterjectionEmerge(node: HTMLElement | null, expelledAt: number | undefined, reducedMotion: boolean) {
+  if (reducedMotion || !node || typeof expelledAt !== "number") return;
+  const elapsed = Math.max(0, Date.now() - expelledAt);
+  if (elapsed >= EXPEL_TOTAL_MS) return;
+  const animation = node.animate(
+    [
+      { transform: "translate3d(0, 20px, 0) scale(0.93)", opacity: 0 },
+      { transform: "translate3d(0, 0, 0) scale(1)", opacity: 1 },
+    ],
+    { duration: EXPEL_BUBBLE_MS, delay: EXPEL_BUBBLE_DELAY_MS, easing: SEND_MOTION_EASE, fill: "backwards" },
+  );
+  animation.currentTime = elapsed;
+  return () => animation.cancel();
+}
+
+/** 排出拍：插话前步骤从光学眼顶部向上吐出并落位，跨活跃轨→历史段按已过时间无缝续播。 */
+function ExpelledStepsSlot({
+  expelledAt,
+  reducedMotion,
+  className,
+  railRole,
+  preInterjection,
+  children,
+}: {
+  expelledAt?: number;
+  reducedMotion: boolean;
+  className: string;
+  railRole?: string;
+  preInterjection?: boolean;
+  children: ReactNode;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const node = ref.current;
+    if (reducedMotion || !node || typeof expelledAt !== "number") return;
+    const elapsed = Math.max(0, Date.now() - expelledAt);
+    if (elapsed >= EXPEL_STEPS_MS) return;
+    const anim = node.animate(
+      [
+        { transform: "translate3d(0, 22px, 0) scale(0.965)", opacity: 0 },
+        { transform: "translate3d(0, 0, 0) scale(1)", opacity: 1 },
+      ],
+      { duration: EXPEL_STEPS_MS, easing: SEND_MOTION_EASE, fill: "backwards" },
+    );
+    anim.currentTime = elapsed;
+    return () => anim.cancel();
+  }, [expelledAt, reducedMotion]);
+  return (
+    <div
+      ref={ref}
+      className={className}
+      data-rail-role={railRole}
+      data-pre-interjection-rail={preInterjection ? "true" : undefined}
+      data-interjection-expelled={typeof expelledAt === "number" ? "true" : undefined}
+    >
+      {children}
+    </div>
+  );
+}
+
+type ActiveInterjectionChoreography = {
+  token: string;
+  phase: EyeChoreographyPhase;
+  text: string;
+  mode: "interrupt_now" | "steer";
+  submittedAt: number;
+  originRunId?: string;
+  preFirstItemId?: string;
+  expelledAt?: number;
+};
+
 export type PendingUserMessage = {
   id: string;
   text: string;
   submittedAt: number;
   runId?: string;
+  mode?: RunningSendMode;
+  followupId?: string;
   attachments?: readonly MessageAttachment[];
   localFiles?: readonly { id: string; file: File }[];
 };
 
-export function PendingMessageBubble({message,conversationId,localPreviews}: {
-  message:PendingUserMessage; conversationId?:string; localPreviews?:Readonly<Record<string,string>>;
+export function PendingMessageBubble({message,conversationId,localPreviews,expelAt}: {
+  message:PendingUserMessage; conversationId?:string; localPreviews?:Readonly<Record<string,string>>; expelAt?:number;
 }) {
   const {t} = useUiLanguage();
   const {reducedMotion,preferences} = useApplicationSettings();
   const skipMotion=reducedMotion||preferences.interfaceMode==="minimal";
   const body = useRef<HTMLDivElement>(null);
   useLayoutEffect(
-    () => animateUserBubbleLiftoff(body.current, message.submittedAt, skipMotion),
-    [message.id, message.submittedAt, skipMotion],
+    () =>
+      typeof expelAt === "number"
+        ? animateInterjectionEmerge(body.current, expelAt, skipMotion)
+        : animateUserBubbleLiftoff(body.current, message.submittedAt, skipMotion),
+    [message.id, message.submittedAt, expelAt, skipMotion],
   );
-  return <article className="conversation-item message" data-role="user" data-pending-message>
+  return <article className="conversation-item message" data-role="user" data-pending-message
+    data-interjection-emerge={typeof expelAt === "number" ? "true" : undefined}>
     <div className="msg user">
       <span className="sr-only">{t("正在发送消息")}</span>
       <div className="body md" ref={body}>
@@ -379,19 +604,20 @@ export function PendingMessageBubble({message,conversationId,localPreviews}: {
           <MessageAttachments conversationId={conversationId} items={message.attachments} localPreviews={localPreviews}/>}
         {!!message.localFiles?.length &&
           <LocalFileChips files={message.localFiles}/>}
-        <Message text={message.text}/>
+        {message.text.trim() && <Message text={message.text}/>}
       </div>
     </div>
   </article>;
 }
 
-/** 正式落盘的用户消息体：若承接自刚发出的暂态气泡且动效仍在途中，按剩余时间无缝续播，避免中途硬切。 */
+/** 正式落盘的用户消息体：若承接自刚发出的暂态气泡或光学眼排出拍且动效仍在途中，按剩余时间无缝续播。 */
 function UserMessageBody({
   text,
   conversationId,
   attachments,
   localPreviews,
   handoffSubmittedAt,
+  expelAt,
   reducedMotion,
 }: {
   text: string;
@@ -399,19 +625,23 @@ function UserMessageBody({
   attachments?: readonly MessageAttachment[];
   localPreviews?: Readonly<Record<string, string>>;
   handoffSubmittedAt?: number;
+  expelAt?: number;
   reducedMotion: boolean;
 }) {
   const body = useRef<HTMLDivElement>(null);
   useLayoutEffect(
-    () => animateUserBubbleLiftoff(body.current, handoffSubmittedAt, reducedMotion),
-    [handoffSubmittedAt, reducedMotion],
+    () =>
+      typeof expelAt === "number"
+        ? animateInterjectionEmerge(body.current, expelAt, reducedMotion)
+        : animateUserBubbleLiftoff(body.current, handoffSubmittedAt, reducedMotion),
+    [handoffSubmittedAt, expelAt, reducedMotion],
   );
   return (
     <div className="body md" ref={body}>
       {conversationId && !!attachments?.length && (
         <MessageAttachments conversationId={conversationId} items={attachments} localPreviews={localPreviews} />
       )}
-      <Message text={text} />
+      {text.trim() && <Message text={text} />}
     </div>
   );
 }
@@ -440,7 +670,7 @@ type TimelineProps = {
   pendingMessage?: PendingUserMessage;
   localPreviews?: Readonly<Record<string, string>>;
   showFollowups?: boolean;
-  onMessageSettled?: (owner: string, messageId: string) => void;
+  onMessageSettled?: (owner: string, messageId: string, runId?: string, followupId?: string) => void;
   subtasks?: readonly SubtaskOverviewItem[];
   onSubtask?: (task: SubtaskOverviewItem) => void;
 };
@@ -607,14 +837,30 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
   const interjectionFoldedIds = useRef(new Set<string>());
   const seenInterjectionTokens = useRef(new Set<string>());
   const interjectionSeqRef = useRef(0);
-  // 记住最近一次刚提交的暂态消息，用于：①正式气泡接续未播完的入场动效；②等待计时器在切到 runId 时不归零。
-  const recentSubmission = useRef<{ id: string; text: string; runId?: string; submittedAt: number } | null>(null);
+  // 活体插话三拍编排状态：吞入（ingesting）→ 消化（digesting）→ 排出旧段与插话气泡（expelling）。
+  const [choreography, setChoreography] = useState<ActiveInterjectionChoreography | null>(null);
+  const startedChoreographies = useRef(new Set<string>());
+  const choreographyTimers = useRef<number[]>([]);
+  const expelledStepAnchors = useRef(new Map<string, number>());
+  const expelledBubbleAnchors = useRef(new Map<string, { text: string; submittedAt: number; expelledAt: number }>());
+  const clearChoreographyTimers = useCallback(() => {
+    for (const id of choreographyTimers.current) window.clearTimeout(id);
+    choreographyTimers.current = [];
+  }, []);
+  useEffect(() => clearChoreographyTimers, [clearChoreographyTimers]);
+  useEffect(() => {
+    clearChoreographyTimers();
+    setChoreography(null);
+  }, [conversationId, clearChoreographyTimers]);
+  // 记住最近一次刚提交的暂态消息，用于：①正式气泡接续未播完的入场动效；②等待计时器在切到 runId 时不归零；③跨轮插话衔接文案。
+  const recentSubmission = useRef<{ id: string; text: string; runId?: string; mode?: RunningSendMode; submittedAt: number } | null>(null);
   const runWaitAnchors = useRef(new Map<string, number>());
   if (pendingMessage) {
     recentSubmission.current = {
       id: pendingMessage.id,
       text: pendingMessage.text,
       runId: pendingMessage.runId,
+      mode: pendingMessage.mode,
       submittedAt: pendingMessage.submittedAt,
     };
     if (pendingMessage.runId && !runWaitAnchors.current.has(pendingMessage.runId)) {
@@ -622,9 +868,12 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
     }
   }
   if (runId && recentSubmission.current) {
+    const isInterjectionSub =
+      recentSubmission.current.mode === "interrupt_now" || recentSubmission.current.mode === "steer";
     if (
       recentSubmission.current.runId === runId ||
-      (!recentSubmission.current.runId && Date.now() - recentSubmission.current.submittedAt < 10_000)
+      (!recentSubmission.current.runId &&
+        Date.now() - recentSubmission.current.submittedAt < (isInterjectionSub ? 45_000 : 10_000))
     ) {
       if (!runWaitAnchors.current.has(runId)) {
         runWaitAnchors.current.set(runId, recentSubmission.current.submittedAt);
@@ -634,16 +883,49 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
   useLayoutEffect(()=>{
     if(active&&runId)lastActiveRun.current=runId;
   },[active,runId]);
-  const published = pendingMessage && visible.some(item => item.role==="user" && parentEvent(item.event) &&
-    (pendingMessage.runId ? item.event.run_id===pendingMessage.runId :
-      typeof item.event.at==="number" && item.event.at*1000>=pendingMessage.submittedAt &&
-      item.text===pendingMessage.text));
+  const publishedUserItem = pendingMessage
+    ? visible.find(item => item.role==="user" && parentEvent(item.event) &&
+        (pendingMessage.runId ? item.event.run_id===pendingMessage.runId :
+          typeof item.event.at==="number" && item.event.at*1000>=pendingMessage.submittedAt &&
+          item.text===pendingMessage.text))
+    : undefined;
+  const published = !!publishedUserItem;
+  if (publishedUserItem?.event.run_id && recentSubmission.current && !recentSubmission.current.runId) {
+    recentSubmission.current.runId = publishedUserItem.event.run_id;
+    if (!runWaitAnchors.current.has(publishedUserItem.event.run_id)) {
+      runWaitAnchors.current.set(publishedUserItem.event.run_id, recentSubmission.current.submittedAt);
+    }
+  }
   const settled = pendingMessage?.runId && pendingMessage.runId===runId && !active &&
     ["failed","interrupted","cancelled","stopped"].includes(runStatus??"");
+  const hasPendingBubble = !!pendingMessage && !published && !settled;
+  // 只有「立即打断重审 / 步边界调整」属于运行中插话；「排队下一轮 (queued)」留在当前轮次末尾静候，不打断原光学眼。
+  const isPendingInterjection =
+    hasPendingBubble && (pendingMessage.mode === "interrupt_now" || pendingMessage.mode === "steer");
   useLayoutEffect(()=>{
-    if (pendingMessage && conversationId && (settled || pendingMessage.runId && published))
+    if (pendingMessage && conversationId && (settled || (pendingMessage.runId || pendingMessage.followupId) && published)) {
+      if (pendingMessage.followupId && published) {
+        trackFollowup(conversationId, pendingMessage.followupId, false);
+      }
       onMessageSettled?.(conversationId,pendingMessage.id);
+    }
   },[pendingMessage,conversationId,published,settled,onMessageSettled]);
+  const handleFollowupRunId = useCallback(
+    (followupId: string, nextRunId: string) => {
+      if (conversationId && pendingMessage && pendingMessage.followupId === followupId && pendingMessage.runId !== nextRunId) {
+        onMessageSettled?.(conversationId, pendingMessage.id, nextRunId, followupId);
+      }
+    },
+    [conversationId, pendingMessage, onMessageSettled],
+  );
+  const handleReleasePendingFollowup = useCallback(
+    (followupId: string) => {
+      if (conversationId && pendingMessage && pendingMessage.followupId === followupId) {
+        onMessageSettled?.(conversationId, pendingMessage.id);
+      }
+    },
+    [conversationId, pendingMessage, onMessageSettled],
+  );
   const handoff=head&&(head.roleSummary||items.slice(barrier+1).some(item=>item.role!=="user"&&
     !isNative(item)&&(item.role!==head.role||item.event.run_id!==head.event.run_id)))?head:undefined;
   useLayoutEffect(()=>{
@@ -690,9 +972,10 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
     const text = candidate(item);
     const interruptedDraft =
       item.kind === "message" &&
-      !item.streaming &&
-      (e.act === "agent_message_chunk" ||
-        (!active && e.run_id === runId && ["paused", "failed", "interrupted", "cancelled", "stopped"].includes(runStatus ?? "")));
+      ((!item.streaming &&
+        (e.act === "agent_message_chunk" ||
+          (!active && e.run_id === runId && ["paused", "failed", "interrupted", "cancelled", "stopped"].includes(runStatus ?? "")))) ||
+        (isPendingInterjection && inActiveRun));
     const nativeRevealing = !reducedMotion && !interruptedDraft && isNative(item) && isLive(item) &&
       !!text && !isAlreadyShown(item, text);
     const revealing = detailsVisible && (legacyRevealing || nativeRevealing);
@@ -857,6 +1140,20 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
             attachments={e.attachments}
             localPreviews={localPreviews}
             reducedMotion={reducedMotion||preferences.interfaceMode==="minimal"}
+            expelAt={(() => {
+              if (!parentEvent(e) || typeof e.at !== "number") return undefined;
+              if (choreography?.phase === "expelling" && typeof choreography.expelledAt === "number" &&
+                item.text === choreography.text && e.at * 1000 >= choreography.submittedAt - 1000) {
+                return choreography.expelledAt;
+              }
+              for (const rec of expelledBubbleAnchors.current.values()) {
+                if (item.text === rec.text && e.at * 1000 >= rec.submittedAt - 1000 &&
+                  Date.now() - rec.expelledAt < EXPEL_TOTAL_MS) {
+                  return rec.expelledAt;
+                }
+              }
+              return undefined;
+            })()}
             handoffSubmittedAt={
               recentSubmission.current &&
               parentEvent(e) &&
@@ -869,7 +1166,48 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
                 : undefined
             }
           />
-        </div>:
+        </div>: item.kind === "error" ? (() => {
+          const errInfo = classifyTimelineError(e, item.text);
+          const cleanDetail = item.text.replace(/^ProviderError:\s*/, "").trim();
+          const errModel = typeof e.modelName === "string" && e.modelName
+            ? e.modelName
+            : typeof e.model === "string" && e.model
+              ? e.model
+              : (e.run_id ? modelByRun.get(e.run_id) || "" : "");
+          return (
+            <div className="conversation-error-card" data-tone={errInfo.tone} role="alert">
+              <div className="conversation-error-head">
+                <span className="conversation-error-title">
+                  <UiIcon name="alert" size="sm" />
+                  <span>{t(errInfo.title)}</span>
+                </span>
+                <span className="conversation-error-meta">
+                  {errModel && <span className="conversation-error-model">{errModel}</span>}
+                  {typeof e.t === "string" && <span className="ts">{e.t}</span>}
+                  {e.run_id && tokenAnchorByRun.get(e.run_id) === item.id && (() => {
+                    const runUsage = usageByRun.get(e.run_id);
+                    if (!runUsage || runUsage.grandTotalTokens <= 0) return null;
+                    return (
+                      <span
+                        className="conversation-message-tokens"
+                        data-run-tokens={runUsage.grandTotalTokens}
+                        title={formatRunUsageTooltip(runUsage)}
+                      >
+                        {formatCompactTokens(runUsage.grandTotalTokens)} tokens
+                      </span>
+                    );
+                  })()}
+                </span>
+              </div>
+              <p className="conversation-error-hint">{t(errInfo.hint)}</p>
+              {e.act === "context_blocked" && e.inputBudget ? (
+                <InputBudgetDetails budget={e.inputBudget} />
+              ) : cleanDetail ? (
+                <pre className="conversation-error-detail">{cleanDetail}</pre>
+              ) : null}
+            </div>
+          );
+        })() :
           <div className="turn" data-role={item.role}><div className="msg agent">
             {item.role==='executor' ? <span className="sr-only">Agent</span> :
               <div className="mhead"><span className="mname">{label}{item.roleSummary?' · '+t('总结'):''}{typeof e.model==='string'?' · '+e.model:''}</span></div>}
@@ -880,13 +1218,29 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
         {item.streaming && !active && e.run_id===runId && ["failed","interrupted","cancelled","stopped"].includes(runStatus??"") &&
           <small>{t("执行已停止，保留已收到的内容。")}</small>}
         {e.act === "say" && e.truncated === true && <small>{t("原记录只保留了部分正文。")}</small>}
-        {item.kind === "error" && (e.act === "context_blocked" && e.inputBudget
-          ? <InputBudgetDetails budget={e.inputBudget}/>
-          : <p>{t("这一步遇到问题，后续结果请继续核对。")}</p>)}
-        {showMessageMeta && (
+        {item.kind !== "error" && showMessageMeta && (
           <div className="conversation-message-meta-row">
             <div className="conversation-message-footer">
               {item.role !== "user" && typeof e.t === "string" && <span className="ts">{e.t}</span>}
+              {item.role !== "user" && e.run_id && tokenAnchorByRun.get(e.run_id) === item.id && (() => {
+                const runUsage = usageByRun.get(e.run_id);
+                if (!runUsage || runUsage.grandTotalTokens <= 0) return null;
+                return (
+                  <span
+                    className="conversation-message-tokens"
+                    data-run-tokens={runUsage.grandTotalTokens}
+                    title={formatRunUsageTooltip(runUsage)}
+                  >
+                    {formatCompactTokens(runUsage.grandTotalTokens)} tokens
+                    {runUsage.subtaskTokens > 0 ? " (含子任务)" : ""}
+                  </span>
+                );
+              })()}
+              {item.role !== "user" && (() => {
+                const replyModel = (typeof e.model === "string" && e.model.trim())
+                  || (e.run_id ? modelByRun.get(e.run_id) : "");
+                return replyModel ? <span className="conversation-message-model">{replyModel}</span> : null;
+              })()}
             </div>
             {(canStartChat || action) && <div className="conversation-message-side">
               {canStartChat && item.text.trim() && <CopyMarkdownButton text={item.text}/>}
@@ -984,6 +1338,140 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
     return run&&conversationId&&onReview?<RunChangeCard key={run} conversationId={conversationId} runId={run} status={outcomes.get(run)!}
       accessVersion={scope.error?undefined:scope.data?.revision} onReview={onReview}/>:null;
   }
+  const modelByRun = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const ev of events) {
+      if (!ev.run_id || !parentEvent(ev)) continue;
+      if (ev.act === "say" && typeof ev.model === "string" && ev.model.trim()) {
+        map.set(ev.run_id, ev.model.trim());
+      } else if (ev.act === "llm" && typeof ev.model === "string" && ev.model.trim()) {
+        map.set(ev.run_id, ev.model.trim());
+      } else if (ev.act === "model_request_sent" && typeof ev.modelName === "string" && ev.modelName.trim() && !map.has(ev.run_id)) {
+        map.set(ev.run_id, ev.modelName.trim());
+      } else if (ev.act === "provider_recovery" && typeof ev.modelName === "string" && ev.modelName.trim() && !map.has(ev.run_id)) {
+        map.set(ev.run_id, ev.modelName.trim());
+      }
+    }
+    return map;
+  }, [events]);
+  const completedEndSeq = useMemo(() => {
+    let latest = 0;
+    for (const ev of events) {
+      if (ev.act === "end" && parentEvent(ev) && typeof ev.seq === "number" && ev.seq > latest) {
+        latest = ev.seq;
+      }
+    }
+    return latest;
+  }, [events]);
+  const runUsageQuery = useQuery<{ byRun?: Record<string, unknown> }>({
+    queryKey: ["session-usage-breakdown", conversationId, completedEndSeq],
+    enabled: !!conversationId,
+    retry: false,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+    placeholderData: (previous, query) =>
+      query?.queryKey[1] === conversationId ? previous : undefined,
+    queryFn: () =>
+      api<{ byRun?: Record<string, unknown> }>(
+        `/api/v2/conversations/threads/${queryString(conversationId!)}/usage`,
+      ),
+  });
+  const usageByRun = useMemo(() => {
+    const map = new Map<string, RunTokenUsage>();
+    // 1. 先按当前已加载的 llm 事件实时聚合（兼容旧历史与进行中的轮次）
+    for (const ev of events) {
+      if (!ev.run_id || !parentEvent(ev) || ev.act !== "llm") continue;
+      const pinRaw = ev.prompt_tokens;
+      const poutRaw = ev.completion_tokens;
+      const hitRaw = ev.prompt_cache_hit_tokens;
+      const totRaw = ev.total_tokens;
+      const hasAny =
+        (pinRaw !== undefined && pinRaw !== null) ||
+        (poutRaw !== undefined && poutRaw !== null) ||
+        (totRaw !== undefined && totRaw !== null);
+      const pi = typeof pinRaw === "number" && Number.isFinite(pinRaw) ? Math.max(0, Math.floor(pinRaw)) : 0;
+      const co = typeof poutRaw === "number" && Number.isFinite(poutRaw) ? Math.max(0, Math.floor(poutRaw)) : 0;
+      const hit = typeof hitRaw === "number" && Number.isFinite(hitRaw) ? Math.max(0, Math.floor(hitRaw)) : 0;
+      const totParsed =
+        typeof totRaw === "number" && Number.isFinite(totRaw) ? Math.max(0, Math.floor(totRaw)) : pi + co;
+      const tot = Math.max(totParsed, pi + co);
+      const reas = Math.max(0, tot - (pi + co));
+      const reported = hasAny && !(pi === 0 && co === 0 && tot === 0);
+      const slot = map.get(ev.run_id) ?? {
+        calls: 0,
+        promptTokens: 0,
+        completionTokens: 0,
+        reasoningTokens: 0,
+        cacheHitTokens: 0,
+        totalTokens: 0,
+        missingUsageCalls: 0,
+        subtaskCount: 0,
+        subtaskCalls: 0,
+        subtaskPromptTokens: 0,
+        subtaskCompletionTokens: 0,
+        subtaskReasoningTokens: 0,
+        subtaskCacheHitTokens: 0,
+        subtaskTokens: 0,
+        subtaskMissingUsageCalls: 0,
+        grandTotalTokens: 0,
+      };
+      slot.calls += 1;
+      if (!reported) {
+        slot.missingUsageCalls += 1;
+      } else {
+        slot.promptTokens += pi;
+        slot.completionTokens += co;
+        slot.reasoningTokens += reas;
+        slot.cacheHitTokens += hit;
+        slot.totalTokens += tot;
+        slot.grandTotalTokens = slot.totalTokens + slot.subtaskTokens;
+      }
+      map.set(ev.run_id, slot);
+    }
+    // 2. 用 end 事件落盘的 runUsage 覆盖（新轮次结束即刻精确到位，含子任务）
+    for (const ev of events) {
+      if (!ev.run_id || !parentEvent(ev) || ev.act !== "end") continue;
+      const persisted = normalizeRunUsage(ev.runUsage);
+      if (persisted) map.set(ev.run_id, persisted);
+    }
+    // 3. 用服务端全量按轮统计补齐早期分页外轮次及异步结束的子任务
+    const serverByRun = runUsageQuery.data?.byRun;
+    if (serverByRun && typeof serverByRun === "object") {
+      for (const [rid, raw] of Object.entries(serverByRun)) {
+        const parsed = normalizeRunUsage(raw);
+        if (!parsed) continue;
+        const prev = map.get(rid);
+        if (!prev || parsed.grandTotalTokens >= prev.grandTotalTokens || parsed.subtaskCalls > prev.subtaskCalls) {
+          map.set(rid, parsed);
+        }
+      }
+    }
+    return map;
+  }, [events, runUsageQuery.data]);
+  const tokenAnchorByRun = useMemo(() => {
+    const replyAnchor = new Map<string, string>();
+    const errorAnchor = new Map<string, string>();
+    for (const item of visible) {
+      const ev = item.event;
+      if (!ev.run_id || !parentEvent(ev)) continue;
+      const inAct = !!active && ev.run_id === runId;
+      if (
+        item.kind === "message" &&
+        item.role !== "user" &&
+        !(item.streaming && inAct) &&
+        ev.toolPrelude !== true &&
+        ev.toolPreludeFallback !== true &&
+        ev.act !== "video_generation_result"
+      ) {
+        replyAnchor.set(ev.run_id, item.id);
+      } else if (item.kind === "error") {
+        errorAnchor.set(ev.run_id, item.id);
+      }
+    }
+    const merged = new Map<string, string>(errorAnchor);
+    for (const [rid, id] of replyAnchor) merged.set(rid, id);
+    return merged;
+  }, [visible, active, runId]);
   const desktopTitlesByTarget = useMemo(() => {
     const map = new Map<string, string>();
     for (const e of events) {
@@ -995,6 +1483,50 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
     }
     return map;
   }, [events]);
+  // 仅当同名目标列表仍是当前最新未推进的桌面步骤（后面没有新的桌面观测/操作、正式答复或用户新消息）时才允许点选，
+  // 一旦模型已自行继续或本轮已结束，历史卡片立即收起交互按钮，杜绝误触重发指令。
+  const actionableDesktopPickerGroupId = useMemo(() => {
+    let candidateId: string | undefined;
+    for (let i = groups.length - 1; i >= 0; i--) {
+      const g = groups[i];
+      const hasUserOrFinalReply = g.items.some(
+        item =>
+          item.role === "user" ||
+          (item.kind === "message" &&
+            !item.streaming &&
+            !item.thoughtOnly &&
+            item.event.toolPrelude !== true &&
+            item.event.toolPreludeFallback !== true &&
+            item.event.act !== "video_generation_result" &&
+            item.event.act !== "ask_human" &&
+            item.event.act !== "needs_human"),
+      );
+      if (hasUserOrFinalReply) return undefined;
+      const hasFollowupDesktopAction = g.items.some(
+        item =>
+          item.kind === "activity" &&
+          typeof item.event.tool === "string" &&
+          item.event.tool.startsWith("desktop_") &&
+          item.event.tool !== "desktop_list_targets",
+      );
+      if (hasFollowupDesktopAction) return undefined;
+      const hasAmbiguous = g.items.some(item => {
+        const meta = item.event.desktopMeta as { ambiguousTargets?: unknown[] } | undefined;
+        return Array.isArray(meta?.ambiguousTargets) && meta.ambiguousTargets.length > 1;
+      });
+      if (hasAmbiguous) {
+        const firstRun = g.items[0]?.event.run_id;
+        const isCurrentActiveRun = !!active && firstRun === runId;
+        const isWaitingOnHuman =
+          !active && (awaitingQuestion || runStatus === "needs_human" || runStatus === "paused");
+        if (isCurrentActiveRun || isWaitingOnHuman) {
+          candidateId = g.id;
+        }
+        return candidateId;
+      }
+    }
+    return candidateId;
+  }, [groups, active, runId, awaitingQuestion, runStatus]);
   function renderGroup(
     group: StepGroup,
     detailsVisible = true,
@@ -1013,6 +1545,7 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
           items={group.items}
           conversationId={conversationId}
           active={!!active && first.event.run_id === runId}
+          pickerActionable={!groupOptions?.insideDrawer && group.id === actionableDesktopPickerGroupId}
           targetTitles={desktopTitlesByTarget}
           renderThought={item => renderItem(item, detailsVisible, itemOpts(item))}
           onEvidence={onEvidence}
@@ -1065,6 +1598,7 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
           maxVisibleActions: 2,
           expandAllThoughts: look.think === "expand",
           keepOpenIds: pinnedTopIds,
+          actionablePickerGroupId: actionableDesktopPickerGroupId,
         })
       : null;
     const entries = activeStagePartition
@@ -1226,7 +1760,15 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
     } else if (run && segment.role==="executor" && parentEvent(first.event) && !(active && (!runId || run===runId)) && run!==activeRunId && !waitingRuns.has(run)) {
       // The final say/end can be outside the reading window. Fold known
       // execution steps in place without treating the slice as a successful run.
-      rows = renderProcessRows(segment.groups, { processKey, run, duration: undefined, foldOnMount: foldOnComplete });
+      // 若此前已在插话瞬间原地折成「插话前步骤」，旧轮 end:paused 落盘时沿用同一键与已折态，绝不弹开再重折。
+      const wasInterjectionFolded = interjectionFoldedIds.current.has(first.id);
+      rows = renderProcessRows(segment.groups, {
+        processKey: wasInterjectionFolded ? first.id + ":interjection-process" : processKey,
+        run,
+        duration: undefined,
+        foldOnMount: wasInterjectionFolded ? false : foldOnComplete,
+        heading: wasInterjectionFolded ? t("插话前步骤") : undefined,
+      });
     } else if (run && segment.role === "executor" && parentEvent(first.event) && run === activeRunId) {
       // 上滑进入历史切片（historyBefore != 0）或运行中穿插其他片段时，正在执行的轮次仍保持统一收揽舞台，绝不退化回松散旧样式。
       const segGroups = segment.groups;
@@ -1286,13 +1828,24 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
     // A child's status belongs to the dispatching round and stays outside the foldout.
     const delegated = run && subtaskAnchors.get(run) === segment.key ? subtasksByRun.get(run) : undefined;
     // Keep the original receipt mounted when the completed run folds its tool steps.
-    return <div key={segment.key} className="role-rail" data-rail-role={segment.role}>
+    const expelledAtForSeg =
+      segment.role === "executor" && parentEvent(first.event)
+        ? (choreography?.phase === "expelling" && choreography.preFirstItemId === first.id
+            ? choreography.expelledAt
+            : expelledStepAnchors.current.get(first.id))
+        : undefined;
+    const activeExpelledAt =
+      typeof expelledAtForSeg === "number" && Date.now() - expelledAtForSeg < EXPEL_STEPS_MS
+        ? expelledAtForSeg
+        : undefined;
+    return <ExpelledStepsSlot key={segment.key} className="role-rail" railRole={segment.role}
+      expelledAt={activeExpelledAt} reducedMotion={minimalMode}>
       {segment.role==="executor" && parentEvent(first.event) && conversationId
         ? <ReplyFileContext conversationId={conversationId} run={run||""} revision={scope.error?undefined:scope.data?.revision}>{rows}</ReplyFileContext>
         : rows}
       {importRecovery && segment.groups.some(ownsImportRecovery) && importRecovery.panel}
       {delegated && onSubtask && <ConversationSubtasks tasks={delegated} onOpen={onSubtask}/>}
-    </div>;
+    </ExpelledStepsSlot>;
   }
   // 活跃轮次内全部中间活动（含查看图片/网页搜索/联网/桌面操作/待审批卡片与过渡说明）均统一收拢在单一容器内，
   // 绝不被图片卡或桌面卡劈成上下两段、把前序步骤甩出容器外。
@@ -1313,14 +1866,27 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
   const isProvisionalStageMessage = (group: StepGroup) =>
     group.items.length === 1 && isProvisionalPreludeMessage(group.items[0]);
 
-  const isActiveRun = !!active && !!runId && !outcomes.has(runId);
+  // 当 history 轮询比 conversations.runtime.active 先一步收到新轮次的 user 事件时，
+  // 用已落盘但尚未 end 的新 runId 桥接活跃态，杜绝光学眼在「暂态气泡交接 -> 新轮 active 同步」的 500ms 缝隙里提前溶出。
+  const recentPublishedRunId = recentSubmission.current?.runId;
+  const bridgedStartingRunId =
+    !(!!active && !!runId && !outcomes.has(runId)) &&
+    !!recentPublishedRunId &&
+    !outcomes.has(recentPublishedRunId) &&
+    Date.now() - (recentSubmission.current?.submittedAt ?? 0) < 45_000 &&
+    visible.some(item => item.event.run_id === recentPublishedRunId && parentEvent(item.event))
+      ? recentPublishedRunId
+      : undefined;
+  const effectiveActive = !!active || !!bridgedStartingRunId;
+  const effectiveRunId = (!!active && !!runId && !outcomes.has(runId)) ? runId : (bridgedStartingRunId ?? runId);
+  const isActiveRun = effectiveActive && !!effectiveRunId && !outcomes.has(effectiveRunId);
   const lastSegment = segments.at(-1);
   const activeExecutorSegment =
     isActiveRun &&
     lastSegment &&
     lastSegment.role === "executor" &&
     parentEvent(lastSegment.groups[0].items[0].event) &&
-    lastSegment.groups[0].items[0].event.run_id === runId
+    lastSegment.groups[0].items[0].event.run_id === effectiveRunId
       ? lastSegment
       : undefined;
 
@@ -1343,8 +1909,9 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
     const rawStage = segGroups.slice(stageStart, tailStart);
     afterStageGroups = segGroups.slice(tailStart);
 
-    // 若末尾是正在流式生成的思考条，直接升格进底部唯一常驻的 MOSS 活体锚点，不在上方轨迹重复渲染。
-    if (look.think !== "hide" && latestThought && rawStage.length > 0) {
+    // 若末尾是正在流式生成的思考条，直接升格进底部唯一常驻的 MOSS 活体锚点，不在上方轨迹重复渲染；
+    // 一旦用户插话进入吞入/消化/排出，该思考条立即并入轨迹随前置步骤一并收拢排出。
+    if (look.think !== "hide" && latestThought && rawStage.length > 0 && !isPendingInterjection && !choreography) {
       const lastGroup = rawStage[rawStage.length - 1];
       if (lastGroup.items.length === 1 && lastGroup.items[0].thoughtOnly && lastGroup.items[0].id === latestThought) {
         liveThoughtItem = lastGroup.items[0];
@@ -1366,8 +1933,8 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
     !!recentSubmission.current?.runId &&
     !outcomes.has(recentSubmission.current.runId);
   const activeRunItems = useMemo(
-    () => (isActiveRun ? visible.filter(item => item.event.run_id === runId && parentEvent(item.event)) : []),
-    [isActiveRun, runId, visible],
+    () => (isActiveRun ? visible.filter(item => item.event.run_id === effectiveRunId && parentEvent(item.event)) : []),
+    [isActiveRun, effectiveRunId, visible],
   );
   const isFormalReplyMessage = (item: ConversationItem) =>
     item.kind === "message" &&
@@ -1409,58 +1976,164 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
   const waitingState = deriveWaitingState({
     events,
     items: visible,
-    active,
-    runId,
-    runStatus,
-    hasOutcome: !!runId && outcomes.has(runId),
+    active: effectiveActive,
+    runId: effectiveRunId,
+    runStatus: bridgedStartingRunId ? "running" : runStatus,
+    hasOutcome: !!effectiveRunId && outcomes.has(effectiveRunId),
     awaitingApproval,
     awaitingQuestion,
     pendingSubmittedAt: pendingMessage?.submittedAt ?? (recentPendingRun ? recentSubmission.current?.submittedAt : undefined),
     pendingActive: (!!pendingMessage && !settled) || recentPendingRun,
-    anchorStartedAt: (runId ? runWaitAnchors.current.get(runId) : undefined) ?? pendingMessage?.submittedAt ?? (recentPendingRun ? recentSubmission.current?.submittedAt : undefined),
+    anchorStartedAt: (effectiveRunId ? runWaitAnchors.current.get(effectiveRunId) : undefined) ?? pendingMessage?.submittedAt ?? (recentPendingRun ? recentSubmission.current?.submittedAt : undefined),
   });
   const liveCoreActivity = useMemo(() => {
     if (!isActiveRun || awaitingApproval || awaitingQuestion || waitingState || liveThoughtItem || hasFormalTailReply) {
       return null;
     }
-    return deriveLiveCoreActivity(activeRunItems, t, runWaitAnchors.current.get(runId!), {
+    return deriveLiveCoreActivity(activeRunItems, t, runWaitAnchors.current.get(effectiveRunId!), {
       holdProvisionalPrelude: hasPriorWorkingSteps,
     });
-  }, [isActiveRun, awaitingApproval, awaitingQuestion, waitingState, liveThoughtItem, hasFormalTailReply, activeRunItems, t, runId, hasPriorWorkingSteps]);
+  }, [isActiveRun, awaitingApproval, awaitingQuestion, waitingState, liveThoughtItem, hasFormalTailReply, activeRunItems, t, effectiveRunId, hasPriorWorkingSteps]);
 
-  const hasPendingBubble = !!pendingMessage && !published && !settled;
   // 运行中且尚未吐出正式总结正文时，用户插话直接插在前序步骤与光学眼锚点之间，避免暂态气泡在底部闪现后再瞬移到上方。
   const pendingInterjectsStage =
-    hasPendingBubble && !!activeExecutorSegment && !hasFormalTailReply;
+    isPendingInterjection && !!activeExecutorSegment && !hasFormalTailReply;
+  // 运行中且正式正文已经流出时，把旧正文段直接归入 leadingSegments，让插话气泡与光学眼稳稳落在旧正文下方，
+  // 杜绝停止/衔接阶段光学眼重新挂载到长正文上方导致阅读位置偏移。
+  const pendingInterjectsAfterReply =
+    isPendingInterjection && !!activeExecutorSegment && hasFormalTailReply;
   const isMidRunInterjectionAtTail =
     isActiveRun &&
     !!lastSegment &&
     !lastSegment.role &&
     lastSegment.groups[0]?.items[0]?.role === "user" &&
     parentEvent(lastSegment.groups[0].items[0].event) &&
-    lastSegment.groups[0].items[0].event.run_id === runId &&
+    lastSegment.groups[0].items[0].event.run_id === effectiveRunId &&
     segments.some(
       seg =>
         seg !== lastSegment &&
         seg.role === "executor" &&
         parentEvent(seg.groups[0].items[0].event) &&
-        seg.groups[0].items[0].event.run_id === runId,
+        seg.groups[0].items[0].event.run_id === effectiveRunId,
     );
-  const justInterjected = pendingInterjectsStage || isMidRunInterjectionAtTail;
+  // 跨轮插话刚切到新 run、尚未产出首个思考/工具前，继续保持柔和的「已收到插话」响应文案衔接。
+  const isPostInterjectionNewRunAtTail = (() => {
+    if (!isActiveRun || !!activeExecutorSegment || !lastSegment || !!lastSegment.role) return false;
+    const userItem = lastSegment.groups[0]?.items[0];
+    if (!userItem || userItem.role !== "user" || !parentEvent(userItem.event) || userItem.event.run_id !== effectiveRunId) {
+      return false;
+    }
+    const recent = recentSubmission.current;
+    if (!recent || (recent.mode !== "interrupt_now" && recent.mode !== "steer")) return false;
+    return (
+      recent.runId === effectiveRunId ||
+      (userItem.text === recent.text &&
+        typeof userItem.event.at === "number" &&
+        userItem.event.at * 1000 >= recent.submittedAt - 15_000)
+    );
+  })();
+  // 统一所有运行中插话（等待/思考/工具/正文流式阶段）进入同一套三拍活体编排：
+  // 吞入（ingesting 320ms）→ 消化（digesting 380ms）→ 排出旧段与插话（expelling 385ms）。
+  const canStartChoreography =
+    !minimalMode &&
+    isPendingInterjection &&
+    !!pendingMessage &&
+    isActiveRun &&
+    !awaitingApproval &&
+    !awaitingQuestion &&
+    !startedChoreographies.current.has(pendingMessage.id);
+
+  useLayoutEffect(() => {
+    if (!canStartChoreography || !pendingMessage) return;
+    const token = pendingMessage.id;
+    startedChoreographies.current.add(token);
+    // 若用户当前停留在上方阅读历史（未贴底），跳过编排以绝对锁定阅读位置。
+    const feedEl = document.querySelector<HTMLElement>("#feed");
+    if (feedEl && feedEl.scrollHeight - feedEl.clientHeight - feedEl.scrollTop > 160) return;
+    const mode = pendingMessage.mode === "steer" ? "steer" : "interrupt_now";
+    // 仅在尚未吐出正式正文时把前置步骤收拢并从光学眼排出；已流出的正文留在上方可读，插话气泡在正文下方被光学眼吞入消化并浮出。
+    const preFirstItemId = !hasFormalTailReply ? activeExecutorSegment?.groups[0]?.items[0]?.id : undefined;
+    if (preFirstItemId) interjectionFoldedIds.current.add(preFirstItemId);
+    clearChoreographyTimers();
+    setChoreography({
+      token,
+      phase: "ingesting",
+      text: pendingMessage.text,
+      mode,
+      submittedAt: pendingMessage.submittedAt,
+      originRunId: effectiveRunId,
+      preFirstItemId,
+    });
+    const t1 = window.setTimeout(() => {
+      setChoreography(curr => (curr?.token === token ? { ...curr, phase: "digesting" } : curr));
+    }, INGEST_BEAT_MS);
+    const t2 = window.setTimeout(() => {
+      const now = Date.now();
+      if (preFirstItemId) expelledStepAnchors.current.set(preFirstItemId, now);
+      expelledBubbleAnchors.current.set(token, { text: pendingMessage.text, submittedAt: pendingMessage.submittedAt, expelledAt: now });
+      setChoreography(curr => (curr?.token === token ? { ...curr, phase: "expelling", expelledAt: now } : curr));
+    }, INGEST_BEAT_MS + DIGEST_BEAT_MS);
+    const t3 = window.setTimeout(() => {
+      setChoreography(curr => (curr?.token === token ? null : curr));
+    }, INGEST_BEAT_MS + DIGEST_BEAT_MS + EXPEL_TOTAL_MS);
+    choreographyTimers.current = [t1, t2, t3];
+  }, [canStartChoreography, pendingMessage, hasFormalTailReply, activeExecutorSegment, effectiveRunId, clearChoreographyTimers]);
+
+  // 若新轮已提前产出正式答复，或插话请求失败被撤回输入栏，立即结束编排不拖延展示。
+  useEffect(() => {
+    if (!choreography) return;
+    const newRunHasReply =
+      hasFormalTailReply && !!effectiveRunId && effectiveRunId !== choreography.originRunId;
+    const hasPublishedChoreoUser = visible.some(
+      item =>
+        item.role === "user" &&
+        parentEvent(item.event) &&
+        item.text === choreography.text &&
+        typeof item.event.at === "number" &&
+        item.event.at * 1000 >= choreography.submittedAt - 1000,
+    );
+    const pendingStillOwned = pendingMessage?.id === choreography.token;
+    if (newRunHasReply || (!pendingStillOwned && !hasPublishedChoreoUser && !bridgedStartingRunId)) {
+      clearChoreographyTimers();
+      setChoreography(null);
+    }
+  }, [choreography, hasFormalTailReply, effectiveRunId, visible, pendingMessage?.id, bridgedStartingRunId, clearChoreographyTimers]);
+
+  const choreoPhase = choreography?.phase;
+  const isIngesting = choreoPhase === "ingesting";
+  const isDigesting = choreoPhase === "digesting";
+  const isHoldingInEye = isIngesting || isDigesting || canStartChoreography;
+  const isExpelling = choreoPhase === "expelling";
+
+  const justInterjected =
+    !!choreography || isPendingInterjection || isMidRunInterjectionAtTail || isPostInterjectionNewRunAtTail;
+  // 走三拍编排时，把舞台向下让位脉冲对齐到「排出拍（expelling）」——正好在旧步骤与插话气泡从光学眼上方吐出的那一拍触发。
   const interjectionToken = (() => {
-    if (pendingInterjectsStage && pendingMessage) return `pending:${pendingMessage.id}`;
+    if (canStartChoreography) return null;
+    if (choreography) {
+      return isExpelling ? `expel:${choreography.token}` : null;
+    }
+    if (pendingInterjectsStage && pendingMessage) {
+      return startedChoreographies.current.has(pendingMessage.id) ? null : `pending:${pendingMessage.id}`;
+    }
+    if (isPendingInterjection && pendingMessage) {
+      return startedChoreographies.current.has(pendingMessage.id) ? null : `pending:${pendingMessage.id}`;
+    }
     if (isMidRunInterjectionAtTail && lastSegment) {
       const userItem = lastSegment.groups[0].items[0];
       const recent = recentSubmission.current;
       if (
         recent &&
-        seenInterjectionTokens.current.has(`pending:${recent.id}`) &&
+        (seenInterjectionTokens.current.has(`pending:${recent.id}`) ||
+          seenInterjectionTokens.current.has(`expel:${recent.id}`)) &&
         (recent.runId === userItem.event.run_id ||
           (userItem.text === recent.text &&
             typeof userItem.event.at === "number" &&
             userItem.event.at * 1000 >= recent.submittedAt - 15_000))
       ) {
-        return `pending:${recent.id}`;
+        return seenInterjectionTokens.current.has(`expel:${recent.id}`)
+          ? `expel:${recent.id}`
+          : `pending:${recent.id}`;
       }
       return `seg:${userItem.id}`;
     }
@@ -1472,12 +2145,14 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
   }
   const interjectionSeq = interjectionSeqRef.current;
 
+  // 吞入拍与消化拍期间不提前把「插话前步骤」折到上方，待「排出拍」才从光学眼顶部平滑吐出。
   const foldStageForInterjection =
-    pendingInterjectsStage &&
+    !isHoldingInEye &&
+    (pendingInterjectsStage || (isExpelling && !!activeExecutorSegment && activeExecutorSegment.groups[0]?.items[0]?.id === choreography?.preFirstItemId)) &&
     !awaitingApproval &&
     !awaitingQuestion &&
     stageGroups.length > 0;
-  if (foldStageForInterjection && activeExecutorSegment) {
+  if ((pendingInterjectsStage || isHoldingInEye || isExpelling) && activeExecutorSegment) {
     foldedPreInterjectionIds.push(activeExecutorSegment.groups[0].items[0].id);
   }
   useLayoutEffect(() => {
@@ -1486,20 +2161,54 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
     }
   });
 
+  const digestSnippet = choreography
+    ? (
+        choreography.text.replace(/\s+/g, " ").trim() ||
+        pendingMessage?.attachments?.[0]?.name ||
+        pendingMessage?.localFiles?.[0]?.file.name ||
+        ""
+      ).slice(0, 48)
+    : "";
+
   const liveAnchor: LiveAnchorMode | null = (() => {
-    if (waitingState && waitingState.phase === "stopping") {
-      return { kind: "waiting", waiting: waitingState };
-    }
-    // 用户刚在活跃阶段插话时，光学眼立即切入沉稳的「已收到插话」响应态，不再继续挂着插话前的旧思考条。
-    if (pendingInterjectsStage && !awaitingApproval && !awaitingQuestion) {
-      if (waitingState) {
-        return { kind: "waiting", waiting: { ...waitingState, interjected: true } };
-      }
+    // 吞入拍与消化拍：光学眼始终留在舞台，吞入插话并在核心内做两拍消化反馈，绝不消失或跳切。
+    if ((isIngesting || canStartChoreography) && (choreography || pendingMessage)) {
       return {
         kind: "activity",
         activity: {
           eyeMode: "thinking",
-          title: t("已收到插话，正在结合调整…"),
+          title: t("正在接收插话…"),
+          startedAt: choreography?.submittedAt ?? pendingMessage?.submittedAt ?? Date.now(),
+        },
+      };
+    }
+    if (isDigesting && choreography) {
+      return {
+        kind: "activity",
+        activity: {
+          eyeMode: "thinking",
+          title: choreography.mode === "steer" ? t("正在消化插话，本步后调整…") : t("正在消化插话…"),
+          ticker: digestSnippet ? `「${digestSnippet}」` : undefined,
+          startedAt: choreography.submittedAt,
+        },
+      };
+    }
+    if (waitingState && waitingState.phase === "stopping" && (!hasFormalTailReply || pendingInterjectsAfterReply)) {
+      return {
+        kind: "waiting",
+        waiting: justInterjected ? { ...waitingState, interjected: true } : waitingState,
+      };
+    }
+    // 用户刚在活跃阶段（思考/工具阶段或正式正文流式输出阶段）插话时，光学眼切入沉稳的「已收到插话」响应态。
+    if ((pendingInterjectsStage || pendingInterjectsAfterReply) && !awaitingApproval && !awaitingQuestion) {
+      return {
+        kind: "activity",
+        activity: {
+          eyeMode: "thinking",
+          title:
+            pendingMessage?.mode === "steer"
+              ? t("已收到插话，当前步骤完成后立即调整…")
+              : t("已收到插话，正在结合调整…"),
           startedAt: pendingMessage?.submittedAt ?? Date.now(),
         },
       };
@@ -1551,7 +2260,7 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
           ) : null,
       };
     }
-    if (waitingState && (!hasFormalTailReply || waitingState.phase === "stopping")) {
+    if (waitingState && (!hasFormalTailReply || pendingInterjectsAfterReply)) {
       return {
         kind: "waiting",
         waiting: justInterjected ? { ...waitingState, interjected: true } : waitingState,
@@ -1592,7 +2301,12 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
     activeExecutorSegment && importRecovery && activeExecutorSegment.groups.some(ownsImportRecovery)
       ? importRecovery.panel
       : null;
-  const hasStageTrail = !foldStageIntoProcess && !foldStageForInterjection && stageGroups.length > 0;
+  const hasStageTrail =
+    !isDigesting &&
+    !foldStageIntoProcess &&
+    !foldStageForInterjection &&
+    !pendingInterjectsAfterReply &&
+    stageGroups.length > 0;
   const showActiveStage = hasStageTrail || liveAnchor !== null;
   const activeProcessDuration =
     foldStageIntoProcess && runId
@@ -1604,6 +2318,7 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
   // 上段「前序步骤与单轮总折叠器」→ 中段「SmoothRunStage（活跃或 620ms 原位呼气收束溶出）」→ 下段「正式总结正文与变更卡」。
   // 这样正式正文出现或本轮结束时，光学眼就在正文正上方优雅溶出、不会 0ms 卡没，也不会展开 600px 闪动或把正文重播一遍。
   const tailExecutorSegment =
+    !pendingInterjectsAfterReply &&
     lastSegment &&
     lastSegment.role === "executor" &&
     parentEvent(lastSegment.groups[0].items[0].event) &&
@@ -1613,7 +2328,28 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
       ? lastSegment
       : undefined;
 
-  const leadingSegments = tailExecutorSegment ? segments.slice(0, -1) : segments;
+  const rawLeadingSegments = tailExecutorSegment ? segments.slice(0, -1) : segments;
+  // 吞入拍与消化拍期间，即使后端已提前落盘旧轮 end:paused 或新轮 user，也暂由光学眼消化持有，
+  // 等到「排出拍（expelling）」再由光学眼上方一次性平滑吐出「插话前步骤」与用户插话气泡。
+  const leadingSegments =
+    isHoldingInEye && choreography
+      ? rawLeadingSegments.filter(seg => {
+          const first = seg.groups[0]?.items[0];
+          if (!first) return true;
+          if (choreography.preFirstItemId && first.id === choreography.preFirstItemId) return false;
+          if (
+            !seg.role &&
+            first.role === "user" &&
+            parentEvent(first.event) &&
+            first.text === choreography.text &&
+            typeof first.event.at === "number" &&
+            first.event.at * 1000 >= choreography.submittedAt - 1000
+          ) {
+            return false;
+          }
+          return true;
+        })
+      : rawLeadingSegments;
 
   let tailHeadRows: ReactNode[] = [];
   let tailReplyRows: ReactNode[] = [];
@@ -1636,12 +2372,13 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
         );
       } else if (foldStageForInterjection) {
         const activeFirstId = tailExecutorSegment.groups[0].items[0].id;
+        const alreadyFoldedByChoreo = isExpelling || interjectionFoldedIds.current.has(activeFirstId);
         tailHeadRows.push(
           ...renderProcessRows(stageGroups, {
             processKey: activeFirstId + ":interjection-process",
             run: runId,
             duration: undefined,
-            foldOnMount: !interjectionFoldedIds.current.has(activeFirstId),
+            foldOnMount: !alreadyFoldedByChoreo,
             heading: t("插话前步骤"),
           }),
         );
@@ -1726,22 +2463,38 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
         : { eyeMode: liveAnchor.activity.eyeMode, title: liveAnchor.activity.title }
     : undefined;
 
+  const preInterjectionExpelledAt =
+    isExpelling && typeof choreography?.expelledAt === "number" ? choreography.expelledAt : undefined;
+  const showPreInterjectionRail =
+    !isHoldingInEye &&
+    (pendingInterjectsStage || foldStageForInterjection) &&
+    !!tailExecutorSegment &&
+    tailHeadRows.length > 0;
+  const showPendingAboveStage =
+    !isHoldingInEye && hasPendingBubble && (!tailExecutorSegment || pendingInterjectsStage);
+
   return <AnswerCitations conversationId={conversationId} accessVersion={scope.error?undefined:scope.data?.revision}>
     <MessageArtifacts conversationId={conversationId} open={onArtifact}><div className="conversation-timeline">
     {leadingSegments.map(renderSegment)}
-    {hasPendingBubble && !tailExecutorSegment &&
-      <PendingMessageBubble key={pendingMessage.id} message={pendingMessage} conversationId={conversationId} localPreviews={localPreviews}/>}
-    {pendingInterjectsStage && tailExecutorSegment && tailHeadRows.length > 0 && (
-      <div className="role-rail" data-rail-role="executor" data-pre-interjection-rail="true">
+    {showPreInterjectionRail && (
+      <ExpelledStepsSlot
+        className="role-rail"
+        railRole="executor"
+        preInterjection={true}
+        expelledAt={preInterjectionExpelledAt}
+        reducedMotion={minimalMode}
+      >
         <div className="modot-tail-head" data-tail-head="true">
           {wrapActiveReplyFiles(tailHeadRows)}
         </div>
-      </div>
+      </ExpelledStepsSlot>
     )}
-    {pendingInterjectsStage && pendingMessage &&
-      <PendingMessageBubble key={pendingMessage.id} message={pendingMessage} conversationId={conversationId} localPreviews={localPreviews}/>}
-    <div className="role-rail" data-rail-role="executor" data-live-turn-rail="true">
-      {!pendingInterjectsStage && tailExecutorSegment && tailHeadRows.length > 0 && (
+    {showPendingAboveStage &&
+      <PendingMessageBubble key={pendingMessage.id} message={pendingMessage} conversationId={conversationId} localPreviews={localPreviews}
+        expelAt={isExpelling && choreography?.token === pendingMessage.id ? choreography.expelledAt : undefined}/>}
+    <div className="role-rail" data-rail-role="executor" data-live-turn-rail="true"
+      data-history-run={activeRunId || lastSegmentRun || undefined}>
+      {!showPreInterjectionRail && !isHoldingInEye && tailExecutorSegment && tailHeadRows.length > 0 && (
         <div className="modot-tail-head" data-tail-head="true">
           {wrapActiveReplyFiles(tailHeadRows)}
         </div>
@@ -1753,15 +2506,40 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
         minimal={minimalMode}
         glideSeq={interjectionSeq}
         interjectionAck={justInterjected}
+        interjectionPhase={choreoPhase}
+        freshEnter={
+          !choreography &&
+          !isPendingInterjection &&
+          !hasStageTrail &&
+          !!pendingMessage &&
+          Date.now() - pendingMessage.submittedAt < 360
+        }
         exitSnapshot={stageExitSnapshot}
       >
         {hasStageTrail && (
-          <div className="modot-run-stage-trail">
+          <div
+            className="modot-run-stage-trail"
+            data-stage-trail-phase={isIngesting ? "ingesting" : undefined}
+          >
             {wrapActiveReplyFiles(renderGroupList(stageGroups, true, true, { compactActive: true }))}
           </div>
         )}
-        {liveAnchor && <ModotLiveAnchor mode={liveAnchor} minimal={minimalMode} pulseKey={interjectionSeq} />}
+        {liveAnchor && (
+          <ModotLiveAnchor
+            mode={liveAnchor}
+            minimal={minimalMode}
+            pulseKey={interjectionSeq}
+            choreographyPhase={choreoPhase}
+          />
+        )}
       </SmoothRunStage>
+      {isIngesting && choreography && (
+        <div className="modot-ingest-portal" aria-hidden="true">
+          <div className="modot-ingest-bubble" data-interjection-ingest="true">
+            {choreography.text}
+          </div>
+        </div>
+      )}
       {tailExecutorSegment && (tailReplyRows.length > 0 || !!tailImportRecovery || !!(tailDelegated && onSubtask)) && (
         <div className="modot-tail-reply" data-tail-reply="true">
           {wrapActiveReplyFiles(tailReplyRows)}
@@ -1770,8 +2548,17 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
         </div>
       )}
     </div>
-    {hasPendingBubble && !!tailExecutorSegment && !pendingInterjectsStage &&
+    {!isHoldingInEye && hasPendingBubble && !!tailExecutorSegment && !pendingInterjectsStage &&
       <PendingMessageBubble key={pendingMessage.id} message={pendingMessage} conversationId={conversationId} localPreviews={localPreviews}/>}
-    {showFollowups && conversationId && <QueuedFollowups key={conversationId} owner={conversationId} items={visible}/>}
+    {showFollowups && conversationId && (
+      <QueuedFollowups
+        key={conversationId}
+        owner={conversationId}
+        items={visible}
+        ownedFollowupId={hasPendingBubble ? pendingMessage?.followupId : undefined}
+        onFollowupRunId={handleFollowupRunId}
+        onReleasePending={handleReleasePendingFollowup}
+      />
+    )}
   </div></MessageArtifacts></AnswerCitations>;
 });

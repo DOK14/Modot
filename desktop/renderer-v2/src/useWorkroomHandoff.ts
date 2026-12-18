@@ -1,5 +1,6 @@
 // 核对会话使用的检出目录，保留交接前的资料快照。
-import { useQuery } from "@tanstack/react-query";
+import { useEffect } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { EditorView } from "@codemirror/view";
 import { api, queryString } from "./client";
 import type { Conversation, ConversationScope, WorkroomContext, WorkroomOpened } from "./generated";
@@ -18,6 +19,7 @@ type HandoffOptions = {
 };
 
 export function useWorkroomHandoff({ binding, context, conversationId, visible, onHandoff }: HandoffOptions) {
+  const queryClient = useQueryClient();
   const [handoffPreview, setHandoffPreview] = useWorkspaceState<ToolHandoff | undefined>(
     binding.workspaceId, "handoffPreview", undefined,
   );
@@ -38,9 +40,15 @@ export function useWorkroomHandoff({ binding, context, conversationId, visible, 
     scope.data?.projectId === binding.projectId && scope.data.resources.some(resource =>
       resource.permission === "read" && resource.id === binding.resourceId && resource.path === binding.path,
     );
-  // 会话侧栏和直接附加还要核对当前工作间绑定的授权版本。
-  const matched = currentAvailable && context.conversationId === conversationId &&
-    scope.data?.revision === binding.scopeRevision;
+  useEffect(() => {
+    if (!visible || !conversationId || !scope.data?.revision) return;
+    if (scope.data.revision !== binding.scopeRevision) {
+      void queryClient.invalidateQueries({ queryKey: ["workroom-context"] });
+    }
+  }, [visible, conversationId, scope.data?.revision, binding.scopeRevision, queryClient]);
+  // 活 scope 已核验同一项目与可读检出目录时，保持会话侧栏挂载不闪退；
+  // 若仅因粘贴/增删附件触发 scopeRevision 变化，上方 effect 会立即后台刷新 workroom-context 同步版本。
+  const matched = currentAvailable && context.conversationId === conversationId;
 
   function closeHandoff() {
     setHandoffPreview(undefined);

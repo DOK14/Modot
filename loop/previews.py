@@ -41,53 +41,69 @@ def load(ident, aid):
     return value
 
 
-# 先借 `port_owner.py` 核对本机端口属于原进程，再确认应用能响应。
-def probe(value, process):
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+
+
+# 先借 `port_owner.py` 核对本机端口属于原进程，再确认应用能响应（同时兼容 127.0.0.1 与 IPv6 ::1 / 双栈回环）。
+def _probe_with_family(value, process):
     deadline = time.monotonic() + 0.8
-    try:
-        with socket.create_connection(
-            ("127.0.0.1", value["port"]), timeout=0.2
-        ) as connection:
-            if not owned_listener(
-                value["port"],
-                process["pid"],
-                process["identity"],
-                connection.getsockname()[1],
-            ):
-                return None
-            path = urlsplit(value.get('readyUrl') or value['url'])
-            target = (path.path or "/") + ("?" + path.query if path.query else "")
-            connection.settimeout(0.1)
-            connection.sendall(
-                (
-                    "GET "
-                    + target
-                    + " HTTP/1.1\r\nHost: 127.0.0.1:"
-                    + str(value["port"])
-                    + "\r\nConnection: close\r\n\r\n"
-                ).encode("ascii")
-            )
-            headers = b""
-            while time.monotonic() < deadline and len(headers) < 8192:
-                try:
-                    data = connection.recv(min(1024, 8192 - len(headers)))
-                except socket.timeout:
-                    continue
-                if not data:
-                    break
-                headers += data
-                if b"\r\n\r\n" in headers:
-                    match = re.match(
-                        rb"HTTP/1\.[01] ([0-9]{3}) ", headers.split(b"\r\n", 1)[0]
-                    )
-                    return int(match[1]) if match else None
-    except (OSError, ValueError):
-        return None
-    return None
+    path = urlsplit(value.get("readyUrl") or value["url"])
+    target = (path.path or "/") + ("?" + path.query if path.query else "")
+    port = value["port"]
+    candidates = (
+        [("127.0.0.1", "ipv4", f"127.0.0.1:{port}"), ("::1", "ipv6", f"[::1]:{port}")]
+        if value.get("bindFamily") != "ipv6"
+        else [("::1", "ipv6", f"[::1]:{port}"), ("127.0.0.1", "ipv4", f"127.0.0.1:{port}")]
+    )
+    for host, family, host_header in candidates:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.05:
+            break
+        try:
+            with socket.create_connection((host, port), timeout=min(0.2, remaining)) as connection:
+                if not owned_listener(
+                    port,
+                    process["pid"],
+                    process["identity"],
+                    connection.getsockname()[1],
+                ):
+                    return None, None
+                connection.settimeout(0.1)
+                connection.sendall(
+                    (
+                        "GET "
+                        + target
+                        + f" HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n"
+                    ).encode("ascii")
+                )
+                headers = b""
+                while time.monotonic() < deadline and len(headers) < 8192:
+                    try:
+                        data = connection.recv(min(1024, 8192 - len(headers)))
+                    except socket.timeout:
+                        continue
+                    if not data:
+                        break
+                    headers += data
+                    if b"\r\n\r\n" in headers:
+                        match = re.match(
+                            rb"HTTP/1\.[01] ([0-9]{3}) ", headers.split(b"\r\n", 1)[0]
+                        )
+                        return (int(match[1]) if match else None), family
+                # 已连通但响应头超时/中断，不再重复探测另一地址族
+                return None, None
+        except (OSError, ValueError):
+            continue
+    return None, None
+
+
+def probe(value, process):
+    status, _ = _probe_with_family(value, process)
+    return status
 
 
 # 用原预览和宿主进程记录更新可用、退出或待核对状态；版本检查依据实际检出目录。
-def inspect(ident, aid, include_version=True):
+def inspect(ident, aid, include_version=True, *, log_after=0):
     value = load(ident, aid)
     pid = value.get("processId")
     value["canStop"] = False
@@ -98,10 +114,15 @@ def inspect(ident, aid, include_version=True):
     owned = W._processes.get(pid)
     value["canStop"] = owned is not None and owned.poll() is None
     if include_version:
-        output = W.process_output(pid)
+        after = max(0, int(log_after or 0))
+        output = W.process_output(pid, after=after)
+        text = output["text"][:8000] if after > 0 else output["text"][:4000]
         value["log"] = (
-            output.get("outputNotice", "") + "\n" if output.get("truncated") else ""
-        ) + output["text"][:4000]
+            output.get("outputNotice", "") + "\n" if output.get("truncated") and after == 0 else ""
+        ) + text
+        value["logOffset"] = after
+        value["logNext"] = output.get("next", after)
+        value["logHasMore"] = bool(output.get("hasMore")) or len(output["text"]) > len(text)
     ready_file = record_path(ident, aid).with_suffix(".ready")
     observation = W.read(ready_file)
     was_ready = (
@@ -133,10 +154,23 @@ def inspect(ident, aid, include_version=True):
     elif process["state"] == "unknown" or pid not in W._processes:
         value["state"] = "unknown"
     else:
-        status = probe(value, process)
+        status, family = _probe_with_family(value, process)
         if status is not None:
             value["httpStatus"] = status
             if 200 <= status < 300:
+                if family == "ipv6" and value.get("bindFamily") != "ipv6":
+                    entry_part = urlsplit(value["url"])
+                    entry_suffix = (entry_part.path or "/") + ("?" + entry_part.query if entry_part.query else "") + ("#" + entry_part.fragment if entry_part.fragment else "")
+                    ready_part = urlsplit(value.get("readyUrl") or value["url"])
+                    ready_suffix = (ready_part.path or "/") + ("?" + ready_part.query if ready_part.query else "")
+                    value["bindFamily"] = "ipv6"
+                    value["url"] = f"http://[::1]:{value['port']}{entry_suffix}"
+                    value["readyUrl"] = f"http://[::1]:{value['port']}{ready_suffix}"
+                    persisted = load(ident, aid)
+                    persisted.update(bindFamily="ipv6", url=value["url"], readyUrl=value["readyUrl"])
+                    atomic_json(record_path(ident, aid), persisted)
+                elif family and not value.get("bindFamily"):
+                    value["bindFamily"] = family
                 if not was_ready:
                     atomic_json(
                         ready_file,
@@ -151,11 +185,14 @@ def inspect(ident, aid, include_version=True):
                 value["state"] = "ready"
         if value["state"] != "ready":
             value["error"] = (
-                "未核实自有 IPv4 连接和 HTTP 2xx。请查看日志并让应用显式绑定 127.0.0.1；默认 :: 监听暂未接入。"
+                "未核实自有回环（127.0.0.1 / ::1）连接和 HTTP 2xx。请查看日志并确认服务监听 localhost / 127.0.0.1 / ::1。"
             )
     if include_version:
         ws = W.workspace(value["workspaceId"])
-        value["stale"] = W.current_revision(ws) != value["revision"]
+        stale = W.current_revision(ws) != value["revision"]
+        value["stale"] = stale
+        if stale:
+            value["staleNotice"] = "磁盘源码版本已变化，当前运行的预览仍基于旧版本；若未启用热重载，建议重启预览。"
     return value
 
 
@@ -205,8 +242,11 @@ def invoke(root, operation, *, validate_live=lambda: None, **args):
                 "requested_port",
                 "ready_path",
                 "entry_path",
+                "directory",
+                "env",
+                "open_in_browser",
             },
-            "preview-status": {"resource_id", "preview_id"},
+            "preview-status": {"resource_id", "preview_id", "log_after"},
             "preview-stop": {"resource_id", "preview_id"},
         }
         if operation not in allowed or set(args) - allowed[operation]:
@@ -243,11 +283,14 @@ def invoke(root, operation, *, validate_live=lambda: None, **args):
             value = load(thread["id"], args["preview_id"])
             if value["resourceId"] != resource["id"]:
                 raise W.Problem("wrong_source", "预览不属于所选代码资源", 403)
+            log_after = args.get("log_after", 0)
+            if type(log_after) is not int or log_after < 0:
+                raise W.Problem("invalid_cursor", "日志偏移须为非负整数")
             return {
                 "ok": True,
                 "preview": stop(thread["id"], value["id"])
                 if operation == "preview-stop"
-                else inspect(thread["id"], value["id"]),
+                else inspect(thread["id"], value["id"], log_after=log_after),
             }
         from . import permissions
 
@@ -262,11 +305,13 @@ def invoke(root, operation, *, validate_live=lambda: None, **args):
             )
             W.check_revision(ws, args.get("expected_revision"))
             state = W.git_status(ws)
-            if (
-                not state["available"]
-                or state.get("protected")
-                or state.get("branch") == "(detached)"
-            ):
+            if not state["available"]:
+                raise W.Problem(
+                    "not_git_repo",
+                    "当前目录不是 Git 仓库；受控本地预览需要先初始化仓库并切换到有版本的 Git 功能分支（可使用 initialize_code_project）。",
+                    403,
+                )
+            if state.get("protected") or state.get("branch") == "(detached)":
                 raise W.Problem(
                     "protected_branch", "启动应用请先使用有版本的功能分支", 403
                 )
@@ -287,10 +332,45 @@ def invoke(root, operation, *, validate_live=lambda: None, **args):
                 not isinstance(argv, list)
                 or not argv
                 or any(not isinstance(v, str) for v in argv)
-                or not any("{port}" in arg for arg in argv)
             ):
                 raise W.Problem(
-                    "invalid_command", "应用命令需为 argv 数组并包含 {port} 端口占位符"
+                    "invalid_command", "应用命令需为非空 argv 字符串数组"
+                )
+            working_directory = args.get("directory", ".")
+            if not isinstance(working_directory, str) or not working_directory.strip():
+                raise W.Problem("invalid_directory", "子目录路径无效")
+            working_directory = working_directory.strip()
+            resolved_dir = W.file_path(ws, working_directory)
+            if not resolved_dir.is_dir():
+                raise W.Problem("invalid_directory", "所选预览子目录不存在或不是目录")
+            raw_env = args.get("env")
+            extra_env = {}
+            if raw_env is not None:
+                if not isinstance(raw_env, dict) or len(raw_env) > 32:
+                    raise W.Problem("invalid_env", "env 须为最多 32 项的字符串键值对")
+                from .private_keys import clean as clean_private_keys
+                for ek, ev in raw_env.items():
+                    if (
+                        not isinstance(ek, str)
+                        or not isinstance(ev, str)
+                        or not _ENV_KEY_RE.fullmatch(ek)
+                        or ek.upper().startswith("HARNESS_")
+                        or len(ev) > 4096
+                        or any(ch in ev for ch in ("\0", "\r", "\n"))
+                    ):
+                        raise W.Problem("invalid_env", f"环境变量 {ek!r} 键名受保护或值包含非法字符")
+                    if clean_private_keys([ev]) != [ev]:
+                        raise W.Problem("private_key_material", "环境变量包含私钥正文，已拒绝", 403)
+                    extra_env[ek] = ev
+            open_in_browser = args.get("open_in_browser", False)
+            if type(open_in_browser) is not bool:
+                raise W.Problem("invalid_arguments", "open_in_browser 须为布尔值")
+            has_port_placeholder = any("{port}" in arg for arg in argv) or any(
+                "{port}" in ev for ev in extra_env.values()
+            )
+            if not has_port_placeholder:
+                raise W.Problem(
+                    "invalid_command", "应用命令 argv 或 env 中至少需有一处包含 {port} 端口占位符"
                 )
             requested = args.get("requested_port", 0)
             if type(requested) is not int or not 0 <= requested <= 65535:
@@ -314,6 +394,7 @@ def invoke(root, operation, *, validate_live=lambda: None, **args):
             entry=quote(entry,safe="/%?=&:+,;~!$'()*@-._#")
             port = available_port(requested)
             argv = [part.replace("{port}", str(port)) for part in argv]
+            expanded_env = {ek: ev.replace("{port}", str(port)) for ek, ev in extra_env.items()}
             from .policy import Policy
 
             allowed, why = Policy("workspace", root=Path(ws["path"])).check(
@@ -327,6 +408,8 @@ def invoke(root, operation, *, validate_live=lambda: None, **args):
                 "resourceId": resource["id"],
                 "workspaceId": ws["id"],
                 "revision": state["revision"],
+                "directory": working_directory,
+                **({"envKeys": sorted(expanded_env)} if expanded_env else {}),
                 "port": port,
                 "url": f"http://127.0.0.1:{port}" + entry,
                 "readyUrl":f"http://127.0.0.1:{port}"+path,
@@ -343,7 +426,14 @@ def invoke(root, operation, *, validate_live=lambda: None, **args):
             process=None
             try:
                 validate_live()
-                process = W.launch(ws, argv, kind="preview",on_finished=history.completion(thread['id'],change_id,ws))
+                process = W.launch(
+                    ws,
+                    argv,
+                    kind="preview",
+                    on_finished=history.completion(thread['id'],change_id,ws),
+                    working_directory=working_directory,
+                    extra_env=expanded_env or None,
+                )
                 process.update(
                     source=source, conversationId=thread["id"], previewId=value["id"]
                 )
@@ -385,9 +475,39 @@ def invoke(root, operation, *, validate_live=lambda: None, **args):
                 finally:
                     atomic_json(destination, value)
         projected = inspect(thread["id"], value["id"])
+        browser_page = None
+        if open_in_browser and projected["state"] == "ready":
+            try:
+                from . import desktop_backend as _DB
+                permissions.authorize(
+                    dict(
+                        kind="desktop-act",
+                        tool="start_application",
+                        target="builtin_browser",
+                        action="open_page",
+                        isolatedInput=True,
+                        label=f"在内置浏览器打开本地预览 {projected['url']}",
+                        url=projected["url"][:240],
+                    ),
+                    session_scope=dict(
+                        kind="desktop-act",
+                        target="builtin_browser",
+                        label="本会话允许在 Modot 内置浏览器打开与导航网页（独立沙箱存储，不抢主桌面键鼠）",
+                    ),
+                )
+                backend = _DB.browser_backend()
+                if backend.available():
+                    browser_page = backend.open_page(projected["url"], conversation_id=thread["id"])
+                else:
+                    browser_page = dict(ok=False, errorCode="browser_bridge_unavailable", error="内置浏览器桥接暂未就绪，可稍后用 desktop_open_page 打开该 URL。")
+            except W.Problem as browser_err:
+                browser_page = dict(ok=False, errorCode=browser_err.code, error=browser_err.message)
+            except Exception as browser_err:
+                browser_page = dict(ok=False, errorCode="browser_open_failed", error=str(browser_err)[:240])
         return {
             "ok": projected["state"] == "ready",
             "preview": projected,
+            **({"browserPage": browser_page} if browser_page is not None else {}),
             "changeId": change_id,
             "note": "仅表示进程、端口归属和 HTTP 就绪，不代表功能验收通过",
         }

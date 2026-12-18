@@ -183,10 +183,15 @@ class Dialogue:
         self.streams = {}
         self.closed = {}
         self.questions = set()
+        self.run_models = {}
+        self.run_actions = {}
+        self.run_stops = {}
 
     def close(self, scope):
         item = self.streams.pop(scope, None)
         if item is not None:
+            if not item.get('model') and item.get('role') != 'user':
+                item['model'] = self.run_models.get((scope[0], scope[2])) or ''
             item['settled'] = True
             self.closed[scope, item['turn']] = item
 
@@ -197,6 +202,30 @@ class Dialogue:
         act, run = row.get('act'), row.get('run_id')
         if not isinstance(act, str):
             return
+        if run is not None and isinstance(run, str):
+            run_key = (run, agent)
+            if act == 'llm' and isinstance(row.get('model'), str) and row['model'].strip():
+                self.run_models[run_key] = row['model'].strip()
+            elif act == 'model_request_sent' and isinstance(row.get('modelName'), str) and row['modelName'].strip():
+                self.run_models.setdefault(run_key, row['modelName'].strip())
+            elif act == 'action':
+                info = self.run_actions.setdefault(run_key, {'completed': 0, 'lastTool': '', 'lastTarget': ''})
+                if row.get('state') == 'completed':
+                    info['completed'] += 1
+                tool_name = row.get('tool')
+                if isinstance(tool_name, str) and tool_name.strip():
+                    info['lastTool'] = tool_name.strip()
+                    args = row.get('args') if isinstance(row.get('args'), dict) else {}
+                    target = args.get('relative_path') or args.get('path') or ''
+                    if isinstance(target, str) and target.strip():
+                        info['lastTarget'] = evidence_redaction.redact(target.strip())[:80]
+                    else:
+                        info['lastTarget'] = ''
+            elif act == 'end' and row.get('status') in {'paused', 'interrupted', 'stopped', 'error', 'budget'}:
+                self.run_stops[run_key] = {
+                    'status': row.get('status'),
+                    'why': str(row.get('why') or '').strip(),
+                }
         role = 'user' if act == 'user' else (row.get('role') or 'executor')
         if not isinstance(role, str) or role not in ROLES or run is not None and not isinstance(run, str):
             return
@@ -228,7 +257,9 @@ class Dialogue:
             if entry is None or entry['turn'] != turn:
                 self.close(scope)
                 entry = {'role': role, 'time': row.get('t'), 'turn': turn, 'parts': [],
-                         'partial': True, 'settled': False, 'truncated': False}
+                         'partial': True, 'settled': False, 'truncated': False,
+                         'run': run, 'agent': agent,
+                         'model': self.run_models.get((run, agent)) or ''}
                 self.streams[scope] = entry
                 self.items.append(entry)
             entry['parts'].append(text)
@@ -237,6 +268,17 @@ class Dialogue:
             return
         full_user = row.get('recordText') if act == 'user' else None
         text = full_user or row.get('text')
+        if act == 'user' and (not isinstance(text, str) or not text.strip()):
+            attachments = row.get('attachments')
+            if isinstance(attachments, list) and attachments:
+                names = [
+                    str(item.get('name') or '').strip()
+                    for item in attachments
+                    if isinstance(item, dict) and str(item.get('name') or '').strip()
+                ]
+                if names:
+                    head = '、'.join(names[:5])
+                    text = f"[附件：{head} 等 {len(names)} 个文件]" if len(names) > 5 else f"[附件：{head}]"
         if act == 'ask_human' and not text:
             text = row.get('question')
         if not isinstance(text, str) or not text.strip():
@@ -251,6 +293,9 @@ class Dialogue:
         truncated = bool(row.get('truncated') and not full_user)
         restored = None
         entry = None
+        row_model = row.get('model').strip() if isinstance(row.get('model'), str) and row.get('model').strip() else ''
+        if act == 'say' and row_model and run is not None:
+            self.run_models[(run, agent)] = row_model
         if act == 'say':
             prefix = ""
             for previous in row.get("continuedRuns") or ():
@@ -276,14 +321,23 @@ class Dialogue:
                 if restored is not None:
                     text, truncated = restored, False
         if entry is None:
-            entry = {'role': role, 'time': row.get('t')}
+            entry = {'role': role, 'time': row.get('t'), 'run': run, 'agent': agent}
             self.items.append(entry)
-        entry.update(parts=[text], partial=False, settled=True, truncated=truncated)
+        resolved_model = '' if role == 'user' else (row_model or self.run_models.get((run, agent)) or '')
+        entry.update(parts=[text], partial=False, settled=True, truncated=truncated,
+                     run=run, agent=agent, model=resolved_model)
         return restored
 
     def markdown(self, owner):
         chunks = [f'# 会话记录\n\n<!-- Modot record {owner} -->\n']
         truncated = False
+        stop_labels = {
+            'paused': '已暂停',
+            'interrupted': '已中断',
+            'stopped': '已停止',
+            'error': '执行失败',
+            'budget': '达到轮次上限',
+        }
         for item in self.items:
             if not item['settled']:
                 continue
@@ -293,10 +347,31 @@ class Dialogue:
                 continue
             timestamp = item['time']
             label = f"## {ROLES[item['role']]}"
+            model = item.get('model') if item.get('role') != 'user' else ''
+            if isinstance(model, str) and model.strip():
+                label += f"（{evidence_redaction.redact(model.strip())}）"
             if isinstance(timestamp, str) and re.fullmatch(r'\d{2}:\d{2}:\d{2}', timestamp):
                 label += ' · ' + timestamp
             if item['partial']:
                 label += '（未完成）'
+                run_key = (item.get('run'), item.get('agent'))
+                notes = []
+                stop_info = self.run_stops.get(run_key)
+                if stop_info and stop_info.get('status'):
+                    status_note = f"本轮状态：{stop_labels.get(stop_info['status'], stop_info['status'])}"
+                    why_text = evidence_redaction.redact(stop_info.get('why') or '').strip()
+                    if why_text:
+                        status_note += f"（{why_text[:120]}）"
+                    notes.append(status_note)
+                act_info = self.run_actions.get(run_key)
+                if act_info and act_info.get('completed'):
+                    detail = f"中断前已完成 {act_info['completed']} 项操作"
+                    if act_info.get('lastTool'):
+                        target_part = f"({act_info['lastTarget']})" if act_info.get('lastTarget') else ""
+                        detail += f"（最后动作：{act_info['lastTool']}{target_part}）"
+                    notes.append(detail)
+                if notes:
+                    text += '\n\n> ' + '；'.join(notes) + '。'
             if item['truncated']:
                 truncated = True
                 text += '\n\n> 原历史中的这条正文已截断。'
@@ -344,7 +419,9 @@ def _restore_timeline(path, rows, metadata):
     first = rows[0]['sourceOffset']
     if missing and first > 0:
         try:
-            earlier, _, history = event_index.page(path, tail=True, after_position=-1, before_position=first)
+            earlier, _, history = event_index.page(
+                path, tail=True, after_position=-1, before_position=first, background_verify=False
+            )
         except OSError:
             pass  # The current page remains readable if the optional lookback fails.
         else:
@@ -369,7 +446,7 @@ def _snapshot(directory, owner, source):
     empty_pages = 0
     while True:
         rows, _, meta = event_index.page(directory / 'events.jsonl', limit=240, after_position=cursor,
-                                         before_position=source[2] if source else None)
+                                         before_position=source[2] if source else None, background_verify=False)
         if meta.get('verificationPending'):
             raise SourceChanged()  # The event index is verifying a large prefix in the background.
         if meta['gap']:

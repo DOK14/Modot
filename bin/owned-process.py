@@ -54,7 +54,14 @@ def member(config):
         deadline = cfg.get("startDeadline")
         if deadline is not None and time.monotonic() >= deadline:
             return 124
-        return subprocess.Popen(cfg["argv"], cwd=cfg["cwd"], stdin=console).wait()
+        # 宿主终端命令仅继承常规用户环境，剥离 Modot 自身内部 HARNESS_* 变量（含凭据路径、服务端口和数据目录）。
+        child_env = {
+            k: v for k, v in os.environ.items() if not k.upper().startswith("HARNESS_")
+        }
+        for k, v in (cfg.get("extraEnv") or {}).items():
+            if isinstance(k, str) and isinstance(v, str) and not k.upper().startswith("HARNESS_"):
+                child_env[k] = v
+        return subprocess.Popen(cfg["argv"], cwd=cfg["cwd"], stdin=console, env=child_env).wait()
     finally:
         if hasattr(console, "close"):
             console.close()
