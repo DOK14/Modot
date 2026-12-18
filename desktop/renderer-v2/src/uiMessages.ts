@@ -1771,6 +1771,14 @@ export const english = {
   "向协同会话发送消息": "Send to conversation",
   "查看相关会话进度": "List related conversations",
   "读取相关会话公开问答": "Read shared conversation",
+  "彻底删除项目…": "Delete project permanently…",
+  "彻底删除项目": "Delete project permanently",
+  "彻底删除": "Delete permanently",
+  "正在删除…": "Deleting…",
+  "将永久删除「{name}」在 Modot 中的项目登记，不会删除你本机磁盘上的文件夹。此操作不可恢复。": "Permanently remove the Modot project entry for \"{name}\". Your local folder on disk will not be deleted. This cannot be undone.",
+  "同时彻底删除该项目下的 {count} 条会话（不勾选则保留为普通会话）": "Also permanently delete {count} conversation(s) in this project (leave unchecked to keep them as general chats)",
+  "请先结束项目中的活动会话，再彻底删除项目。": "Finish active conversations in this project before deleting it permanently.",
+  "无法彻底删除项目，请稍后重试。": "Could not permanently delete this project. Please try again.",
 } as const;
 
 export type UiMessage = keyof typeof english;

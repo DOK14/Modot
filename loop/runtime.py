@@ -28,7 +28,10 @@ def identity(pid):
             ] * 4
             h = k.OpenProcess(0x1000, False, int(pid))
             if not h:
-                return None if ctypes.get_last_error() == 87 else "unknown"
+                err = ctypes.get_last_error()
+                # 87 = ERROR_INVALID_PARAMETER（进程不存在）；
+                # 5  = ERROR_ACCESS_DENIED（PID 已被系统/提权/他用户进程复用，绝非当前用户拉起的 Modot 子进程）。
+                return None if err in (87, 5) else "unknown"
             try:
                 vals = [ctypes.c_ulonglong() for _ in range(4)]
                 if not k.GetProcessTimes(h, *(ctypes.byref(v) for v in vals)):

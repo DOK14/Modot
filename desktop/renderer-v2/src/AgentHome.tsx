@@ -264,6 +264,8 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     projectCreation, openProjectCreation, closeProjectCreation, newFolderProject, adoptFolderProject,
     projectRemoval, setProjectRemoval, removingProject, projectRemovalError,
     openProjectRemoval, confirmProjectRemoval, changeProjectVisibility,
+    projectDeletion, setProjectDeletion, deletingProject, projectDeletionError,
+    openProjectDeletion, confirmProjectDeletion,
   } = useConversationProjects(selected, selectionRef, destination, getNewChatBlockedReason, showNewChatSetup, closeSidebarDrawer,
     conversationVisible || (schedulesActive && !settingsVisible));
   // 归一异步异常消息并交给发起操作的会话显示。
@@ -277,6 +279,13 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     refetchInterval: 1500,
   });
   const sidebarThreads = useMemo(() => conversations.data?.threads.filter(row => !row.subtaskOf) ?? [], [conversations.data?.threads]);
+  const [deleteProjectChats, setDeleteProjectChats] = useState(false);
+  const projectDeletionChats = useMemo(() => {
+    if (!projectDeletion) return 0;
+    return (conversations.data?.threads ?? []).filter(
+      item => item.projectId === projectDeletion.id && !item.subtaskOf && !item.scheduledPlanId,
+    ).length;
+  }, [projectDeletion, conversations.data?.threads]);
   const modelControl = useComposerModel();
   const { models } = modelControl;
   const thread = conversations.data?.threads.find((t) => t.id === selected);
@@ -1155,6 +1164,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     threads={displaySidebarThreads} selected={selected} pendingApprovalFor={pendingApproval?.sessionId}
     onRemoveProject={openProjectRemoval}
     onRestoreProject={project=>changeProjectVisibility(project, false)}
+    onDeleteProject={project => { setDeleteProjectChats(false); openProjectDeletion(project); }}
     onStartNewChat={startNewChat} revealedChat={revealedChat} onSelect={selectFromSidebar}
     onConversationDeleted={onConversationDeleted}
     conversationActive={chatActive}
@@ -1610,6 +1620,39 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
           <button type="button" disabled={removingProject} onClick={() => setProjectRemoval(undefined)}>{t("取消")}</button>
           <button type="button" className="remove-project-confirm" disabled={removingProject} onClick={() => void confirmProjectRemoval()}>
             {removingProject ? t("正在移除…") : t("移除项目")}
+          </button>
+        </footer>
+      </Dialog>
+    </div>}
+    {projectDeletion && <div className="new-project-backdrop" onClick={() => { if (!deletingProject) setProjectDeletion(undefined); }}>
+      <Dialog className="new-project-dialog remove-project-dialog" label={t("彻底删除项目")}
+        onClose={() => { if (!deletingProject) setProjectDeletion(undefined); }}>
+        <header><h2>{t("彻底删除项目")}</h2></header>
+        <p>{t("将永久删除「{name}」在 Modot 中的项目登记，不会删除你本机磁盘上的文件夹。此操作不可恢复。", { name: projectDeletion.name })}</p>
+        {projectDeletion.folderResourceId && <p className="work-folder-location">
+          {projectDeletion.resources[projectDeletion.folderResourceId]?.path}
+        </p>}
+        {projectDeletionChats > 0 && (
+          <label className="project-delete-chats-option">
+            <input
+              type="checkbox"
+              checked={deleteProjectChats}
+              disabled={deletingProject}
+              onChange={event => setDeleteProjectChats(event.target.checked)}
+            />
+            <span>{t("同时彻底删除该项目下的 {count} 条会话（不勾选则保留为普通会话）", { count: projectDeletionChats })}</span>
+          </label>
+        )}
+        {projectDeletionError && <p role="alert">{projectDeletionError}</p>}
+        <footer>
+          <button type="button" disabled={deletingProject} onClick={() => setProjectDeletion(undefined)}>{t("取消")}</button>
+          <button type="button" className="remove-project-confirm" disabled={deletingProject} onClick={() => void (async () => {
+            const deletingId = projectDeletion.id;
+            const deletingCurrent = deleteProjectChats && thread?.projectId === deletingId && !thread.scheduledPlanId;
+            const ok = await confirmProjectDeletion(deleteProjectChats);
+            if (ok && deletingCurrent && selectionRef.current === selected) showConversation("");
+          })()}>
+            {deletingProject ? t("正在删除…") : t("彻底删除")}
           </button>
         </footer>
       </Dialog>

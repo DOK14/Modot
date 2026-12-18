@@ -87,7 +87,7 @@ def _forget(data, owner, origin, binding, parked):
             thread["parkedWorktrees"].pop(origin)
     else:
         thread["codeWorktrees"].pop(origin)
-        if binding.get("active") and data["projects"][binding["projectId"]].get("folderResourceId") == origin:
+        if binding.get("active") and (data.get("projects", {}).get(binding["projectId"]) or {}).get("folderResourceId") == origin:
             thread["worktreeMode"] = "auto"
     if (thread.get("workroomLocation") or {}).get("resourceId") == binding["id"]:
         thread.pop("workroomLocation")
