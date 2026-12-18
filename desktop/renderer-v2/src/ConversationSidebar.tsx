@@ -49,7 +49,7 @@ export function ConversationSidebar({
   threads, selected, onSelect, onStartNewChat, revealedChat, scopeBusy, newChatBlockedReason, seen, onChanged,
   onConversationDeleted, pendingApprovalFor,
   error, onSkills, entries, projects = emptyProjects, removedProjects = emptyProjects,
-  onManageProjects, onRemoveProject, onRestoreProject, onCloseDrawer, conversationActive = true,
+  onManageProjects, onRemoveProject, onRestoreProject, onDeleteProject, onCloseDrawer, conversationActive = true,
 }: {
   threads: Conversation[];
   selected: string;
@@ -70,6 +70,7 @@ export function ConversationSidebar({
   onManageProjects?: () => void;
   onRemoveProject: (project: Project) => void;
   onRestoreProject: (project: Project) => Promise<void>;
+  onDeleteProject: (project: Project) => void;
   onCloseDrawer?: () => void;
   conversationActive?: boolean;
 }) {
@@ -566,10 +567,17 @@ export function ConversationSidebar({
                 onStartNewChat(project.id);
               }}>{t("新建聊天")}</button>}
             {record && (project.removed
-              ? <button type="button" disabled={!!restoringProject} onClick={event => {
-                  closeMenu(event.currentTarget.closest("details"));
-                  void restoreProject(record);
-                }}>{t("恢复项目")}</button>
+              ? <>
+                  <button type="button" disabled={!!restoringProject} onClick={event => {
+                    closeMenu(event.currentTarget.closest("details"));
+                    void restoreProject(record);
+                  }}>{t("恢复项目")}</button>
+                  <div className="sidebar-menu-sep" role="separator" />
+                  <button type="button" className="sidebar-action-danger" disabled={!!restoringProject} onClick={event => {
+                    closeMenu(event.currentTarget.closest("details"), false);
+                    onDeleteProject(record);
+                  }}>{t("彻底删除项目…")}</button>
+                </>
               : <button type="button" onClick={event => {
                   closeMenu(event.currentTarget.closest("details"));
                   onRemoveProject(record);

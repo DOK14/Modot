@@ -32,6 +32,9 @@ export function useConversationProjects(
   const [projectRemoval, setProjectRemoval] = useState<Project>();
   const [removingProject, setRemovingProject] = useState(false);
   const [projectRemovalError, setProjectRemovalError] = useState("");
+  const [projectDeletion, setProjectDeletion] = useState<Project>();
+  const [deletingProject, setDeletingProject] = useState(false);
+  const [projectDeletionError, setProjectDeletionError] = useState("");
   const { setup } = destination;
   const setupProject = projects.data?.projects.find(project => project.id === setup.projectId);
   const destinationError = setup.attempt || !setup.projectId ? ""
@@ -138,10 +141,54 @@ export function useConversationProjects(
     }
   }
 
+  function openProjectDeletion(project: Project) {
+    closeSidebarDrawer();
+    setProjectDeletionError("");
+    setProjectDeletion(project);
+  }
+
+  async function confirmProjectDeletion(deleteConversations = false): Promise<boolean> {
+    if (!projectDeletion || deletingProject) return false;
+    setProjectDeletionError("");
+    setDeletingProject(true);
+    try {
+      await api("/api/v2/projects/" + encodeURIComponent(projectDeletion.id) + "/delete", {
+        expectedRevision: projectDeletion.visibilityRevision ?? 1,
+        confirm: true,
+        deleteConversations,
+      });
+      await queryClient.cancelQueries({ queryKey: projectsKey });
+      queryClient.setQueryData<ProjectDirectory>(projectsKey, current => ({
+        projects: (current?.projects ?? []).filter(item => item.id !== projectDeletion.id),
+        removedProjects: (current?.removedProjects ?? []).filter(item => item.id !== projectDeletion.id),
+      }));
+      void queryClient.invalidateQueries({ queryKey: projectsKey });
+      void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+      setProjectDeletion(undefined);
+      return true;
+    } catch (cause) {
+      if (cause instanceof APIError && cause.code === "project_active") {
+        setProjectDeletionError(t("请先结束项目中的活动会话，再彻底删除项目。"));
+      } else if (cause instanceof APIError && cause.code === "project_visibility_changed") {
+        void projects.refetch();
+        setProjectDeletionError(t("项目列表已变化，请刷新后重试。"));
+      } else if (cause instanceof APIError && cause.message) {
+        setProjectDeletionError(cause.message);
+      } else {
+        setProjectDeletionError(t("无法彻底删除项目，请稍后重试。"));
+      }
+      return false;
+    } finally {
+      setDeletingProject(false);
+    }
+  }
+
   return {
     projects, destinationError, projectBusy: !!projectOwners[selected], setProjectBusy, folderOpening,
     projectCreation, openProjectCreation, closeProjectCreation, newFolderProject, adoptFolderProject,
     projectRemoval, setProjectRemoval, removingProject, projectRemovalError,
     openProjectRemoval, confirmProjectRemoval, changeProjectVisibility,
+    projectDeletion, setProjectDeletion, deletingProject, projectDeletionError,
+    openProjectDeletion, confirmProjectDeletion,
   };
 }

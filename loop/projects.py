@@ -1274,6 +1274,105 @@ def set_visibility(ident, body, sv):
     return W.change_registry(update)
 
 
+def delete_project(ident, body, sv):
+    """Permanently delete a removed project registration from Modot without touching user folders on disk."""
+    from . import archived_conversations
+
+    revision = body.get("expectedRevision")
+    delete_conversations = body.get("deleteConversations", False)
+    if (set(body) - {"expectedRevision", "confirm", "deleteConversations", "_request_id"}
+            or type(revision) is not int or revision < 1
+            or type(delete_conversations) is not bool):
+        raise W.Problem("project_delete", "请核对项目登记版本与删除选项")
+    if body.get("confirm") is not True:
+        raise W.Problem("confirmation", "请确认彻底删除已移除的项目")
+
+    # 1. 在 W._lock 内校验项目处于已移除态、版本匹配且无活动会话，收集待删除或解绑的会话。
+    with W._lock:
+        data = W.registry()
+        owner = data.get("projects", {}).get(ident)
+        if not owner or owner.get("kind") == "subtask":
+            raise W.Problem("not_found", "项目不存在", 404)
+        if not owner.get("removed"):
+            raise W.Problem("project_not_removed", "请先从项目列表移除该项目，再彻底删除", 409)
+        if owner.get("visibilityRevision", 1) != revision:
+            raise W.Problem("project_visibility_changed", "项目列表状态已变化，请刷新后重试", 409)
+        project_resource_ids = set((owner.get("resources") or {}).keys())
+        owned_threads = [
+            t for t in data.get("threads", {}).values()
+            if t.get("projectId") == ident
+        ]
+        for thread in owned_threads:
+            directory = sv._resolve_sid(thread["id"]) if sv is not None else None
+            if directory:
+                runtime = W.RT.status(directory)
+                if runtime["active"] or runtime["state"] == "waiting_approval":
+                    raise W.Problem("project_active", "请先结束项目中的活动会话，再彻底删除项目", 409)
+        to_delete = []
+        if delete_conversations:
+            for thread in owned_threads:
+                if thread.get("projectless") and not thread.get("subtaskOf") and not thread.get("scheduledPlanId"):
+                    to_delete.append(thread["id"])
+            if to_delete:
+                def mark_archived(reg):
+                    for tid in to_delete:
+                        t = reg.get("threads", {}).get(tid)
+                        if t and not t.get("archived"):
+                            t["archived"] = True
+                            t["organizationRevision"] = t.get("organizationRevision", 1) + 1
+                W.change_registry(mark_archived)
+
+    # 2. 在锁外复用归档删除通道清理已选会话的内部运行目录（绝不触碰用户本地项目文件夹）。
+    deleted_ids = []
+    for tid in to_delete:
+        archived_conversations.delete(tid, {"confirm": True})
+        deleted_ids.append(tid)
+
+    # 3. 再次在 W._lock 内复核并永久清除项目登记，同时将剩余关联会话解绑为普通会话，避免悬空 projectId。
+    detached_ids = []
+    with W._lock:
+        def finalize(reg):
+            proj = reg.get("projects", {}).get(ident)
+            if not proj or proj.get("kind") == "subtask":
+                raise W.Problem("not_found", "项目不存在", 404)
+            if not proj.get("removed"):
+                raise W.Problem("project_not_removed", "该项目已被恢复，未执行彻底删除", 409)
+            if proj.get("visibilityRevision", 1) != revision:
+                raise W.Problem("project_visibility_changed", "项目列表状态已变化，请刷新后重试", 409)
+            for thread in reg.get("threads", {}).values():
+                if thread.get("projectId") != ident:
+                    continue
+                directory = sv._resolve_sid(thread["id"]) if sv is not None else None
+                if directory:
+                    runtime = W.RT.status(directory)
+                    if runtime["active"] or runtime["state"] == "waiting_approval":
+                        raise W.Problem("project_active", "请先结束项目中的活动会话，再彻底删除项目", 409)
+                thread["projectId"] = None
+                thread["resourceIds"] = [
+                    rid for rid in thread.get("resourceIds", []) if rid not in project_resource_ids
+                ]
+                thread.pop("worktreeMode", None)
+                for field in ("codeWorktrees", "parkedWorktrees"):
+                    mapping = thread.get(field)
+                    if isinstance(mapping, dict):
+                        for rid in list(mapping):
+                            if rid in project_resource_ids:
+                                mapping.pop(rid, None)
+                        if not mapping:
+                            thread.pop(field, None)
+                thread["organizationRevision"] = thread.get("organizationRevision", 1) + 1
+                detached_ids.append(thread["id"])
+            reg.get("projects", {}).pop(ident, None)
+
+        W.change_registry(finalize)
+    return {
+        "ok": True,
+        "deleted": ident,
+        "deletedConversations": deleted_ids,
+        "detachedConversations": detached_ids,
+    }
+
+
 def route(method, parts, body, sv=None):
     if len(parts) == 4 and parts[1:3] == ["imports", "identities"] and sv is not None:
         from . import ssh_identities
@@ -1312,6 +1411,8 @@ def route(method, parts, body, sv=None):
         return 200, item
     if len(parts) == 3 and parts[2] == "visibility" and method == "POST" and sv is not None:
         return 200, set_visibility(parts[1], body, sv)
+    if len(parts) == 3 and parts[2] == "delete" and method == "POST" and sv is not None:
+        return 200, delete_project(parts[1], body, sv)
     p = project(parts[1])
     if len(parts) == 2 and method == "GET":
         return 200, p
