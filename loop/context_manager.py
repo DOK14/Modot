@@ -322,18 +322,25 @@ def discover_model_window(provider, *, timeout=20.0):
 
 
 def capacity_for(session,provider):
+    from .execution_policy import AUTO_CONTEXT_LIMIT, MAX_CONTEXT_LIMIT
     limits=getattr(session,'context_model_limits',None)
     selected=getattr(session,'context_user_limit',0)
+    if type(selected) is int and selected > MAX_CONTEXT_LIMIT:
+        selected = MAX_CONTEXT_LIMIT
     cap_input=provider_capability_limit(provider,'maxInputTokens')
     if limits is None:
-        values=[n for n in (selected,getattr(session,'request_context_limit',0),
-                            provider_capability_limit(provider,'totalContextTokens'),cap_input) if n]
-        return min(values) if values else 0
+        known=[n for n in (getattr(session,'request_context_limit',0),
+                           provider_capability_limit(provider,'totalContextTokens'),cap_input) if n]
+        if selected:
+            return min([*known, selected])
+        return min(*known, AUTO_CONTEXT_LIMIT) if known else 0
     key = _capacity_key(provider)
     if key not in limits:
         limits[key]=getattr(provider,'request_context_limit',0) or discover_model_window(provider,timeout=3) or 0
-    values=[n for n in (limits[key],cap_input,selected) if n]
-    return min(values) if values else 0
+    known=[n for n in (limits[key],cap_input) if n]
+    if selected:
+        return min([*known, selected])
+    return min(*known, AUTO_CONTEXT_LIMIT) if known else 0
 
 
 def _usage_key(provider):
@@ -659,6 +666,14 @@ def prepare(provider, body, should_stop=None, *, limit_evidence=None, keep_tools
         wire.input_budget = B.report(session, wire, capacity, history_policy)
         required_only = B.check_required(session, provider, role, wire, wire.input_budget, limit_evidence)
         input_limit = wire.input_budget['inputLimit']
+        manual_flag = Path(session.dir) / "context-manual-compact.json"
+        manual_requested = False
+        if limit_evidence is None and manual_flag.is_file():
+            try:
+                manual_flag.unlink(missing_ok=True)
+            except OSError:
+                pass
+            manual_requested = True
         if not limit_evidence and (required_only or (input_limit and B.only_submission_remains(wire)
                 and H.measured(provider, wire, capacity)['tokens'] < input_limit)):
             return wire
@@ -670,16 +685,29 @@ def prepare(provider, body, should_stop=None, *, limit_evidence=None, keep_tools
                 return wire
             if required_only:
                 B.block(session, role, wire.input_budget, "provider", limit_evidence)
+    else:
+        manual_requested = False
+    manual_best_effort = False
     if limit_evidence is None:
         if working_view:
             measured = H.measured(provider,wire,capacity)
             threshold = history_policy['threshold']
+            if manual_requested and capacity and len(wire.get('messages', [])) >= 4:
+                manual_best_effort = (not measured) or (measured['tokens'] < threshold)
+                limit_evidence = dict(
+                    kind='manual_compact',
+                    measurement=measured['source'] if measured else 'manual',
+                    inputTokens=measured['tokens'] if measured else 0,
+                    limit=capacity,
+                    threshold=threshold,
+                )
         else:
             measured=observed_input(provider,wire)
             threshold = capacity
-        if not capacity or not measured or measured['tokens']<threshold:return wire
-        limit_evidence=dict(kind='dsh_pressure' if working_view else measured['source'],
-            measurement=measured['source'],inputTokens=measured['tokens'],limit=capacity,threshold=threshold)
+        if limit_evidence is None and (not capacity or not measured or measured['tokens']<threshold):return wire
+        if limit_evidence is None:
+            limit_evidence=dict(kind='dsh_pressure' if working_view else measured['source'],
+                measurement=measured['source'],inputTokens=measured['tokens'],limit=capacity,threshold=threshold)
     if should_stop and should_stop():
         raise Interrupted("用户请求停止，未开始整理上下文")
     run = session.run_id
@@ -705,14 +733,24 @@ def prepare(provider, body, should_stop=None, *, limit_evidence=None, keep_tools
         original_bytes=len(json.dumps(body,ensure_ascii=False).encode('utf8'))
         if working_view:
             from .context_view import compact
+            effective_policy = history_policy
+            if manual_best_effort:
+                # 手动整理尚未触及自动阈值时，按当前长度动态缩小尾部保留量，避免短会话永远凑不出摘要切点。
+                cur_tokens = limit_evidence.get('inputTokens') or 0
+                adaptive_retain = min(history_policy['retainTokens'], max(1024, cur_tokens // 3))
+                effective_policy = dict(history_policy, retainTokens=adaptive_retain)
             try:
                 compacted,handoff = compact(provider,session,role,body,should_stop,capacity,
-                    policy=history_policy,overflow=limit_evidence.get('kind')=='api_context_limit',checkpoint_id=ident)
+                    policy=effective_policy,overflow=limit_evidence.get('kind')=='api_context_limit',checkpoint_id=ident)
                 verified = native_receipts(session, compacted)
                 if (not B.fits_after_compaction(verified, H.measured(provider, verified, capacity)['tokens'], history_policy, capacity)
                         or len(json.dumps(verified, ensure_ascii=False).encode('utf8')) >= original_bytes):
                     raise HistoryCapacityBlocked('context_blocked: 整理后的历史仍超出预算或没有缩减收益')
             except HistoryCapacityBlocked as exhausted:
+                if manual_best_effort:
+                    session.emit("context_compaction", role=role, state="skipped", before=before,
+                                 reason="当前历史尚较精简，跳过手动摘要整理并继续正常发送", trigger=limit_evidence)
+                    return wire
                 from .history_groups import retire
                 compacted, handoff, original = retire(provider, session, role, body, original,
                     history_policy, capacity, ident, should_stop, exhausted)
@@ -968,6 +1006,14 @@ def assess(body, capacity=0, *, groups=None):
     def estimate(value):
         return (size(value) + 1) // 2
 
+    def calibrated(value):
+        if not value:
+            return 0
+        raw = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        ascii_chars = len(raw.encode("ascii", "ignore"))
+        non_ascii_chars = len(raw) - ascii_chars
+        return math.ceil(ascii_chars / 3.8 + non_ascii_chars * 1.1)
+
     # Base64 image bytes are transport data, not ordinary text tokens. Keep
     # the request untouched and reserve a conservative media allowance in a
     # separate shadow used only for diagnostics. This is not vendor counting.
@@ -1009,6 +1055,14 @@ def assess(body, capacity=0, *, groups=None):
     # A diagnostic reserve for tool bursts and estimator error; not a hard cap.
     safety = max(4096, math.ceil(capacity * .05)) if capacity else 4096
     total = message_tokens + tool_tokens + protocol + output + safety
+    # 面向展示与实时估算的纯输入 token 校准值：不含输出预留与安全垫，并按 ASCII/CJK 混合比例估算。
+    estimated_input = (
+        calibrated(shadow)
+        + calibrated(tools)
+        + image_tokens
+        + video_tokens
+        + 4 * len(messages)
+    )
     # Partition the same serialized bytes used by the capacity estimator.
     # Annotations only count spans actually present in this prepared message.
     buckets = {"protocol": 2 + max(0, len(shadow) - 1)}
@@ -1051,7 +1105,8 @@ def assess(body, capacity=0, *, groups=None):
                 imageTokens=image_tokens, imageCount=image_count,
                 protocolTokens=protocol, reservedOutput=output,
                 outputReservationKnown=reserve_known, safetyReserve=safety,
-                estimatedTotal=total, capacity=capacity or None, breakdown=breakdown,
+                estimatedTotal=total, estimatedInputTokens=estimated_input,
+                capacity=capacity or None, breakdown=breakdown,
                 state="unknown" if not capacity or not reserve_known else
                 "pressure" if total >= capacity else "within_estimate")
     if video_count:

@@ -26,13 +26,25 @@ ROUTES = [
 
 ROLE_LAYOUT_VERSION = 2
 MIN_CONTEXT_LIMIT = 128 * 1024
+AUTO_CONTEXT_LIMIT = 256 * 1024
+MAX_CONTEXT_LIMIT = 1024 * 1024
+DEFAULT_COMPACT_THRESHOLD_PERCENT = 80
+MIN_COMPACT_THRESHOLD_PERCENT = 50
+MAX_COMPACT_THRESHOLD_PERCENT = 95
 
 
 # 已存配置的额度仍可供新任务使用。旧档位只留在原有运行记录中。
 def saved_config(thread):
     previous=dict(thread.get("execution", defaults()))
     limit=previous.get('contextLimit',0)
-    if type(limit) is int and 0<limit<MIN_CONTEXT_LIMIT:previous['contextLimit']=MIN_CONTEXT_LIMIT
+    if type(limit) is int:
+        if 0<limit<MIN_CONTEXT_LIMIT:previous['contextLimit']=MIN_CONTEXT_LIMIT
+        elif limit>MAX_CONTEXT_LIMIT:previous['contextLimit']=MAX_CONTEXT_LIMIT
+    pct=previous.get('compactThresholdPercent', DEFAULT_COMPACT_THRESHOLD_PERCENT)
+    if type(pct) is not int:
+        previous['compactThresholdPercent']=DEFAULT_COMPACT_THRESHOLD_PERCENT
+    else:
+        previous['compactThresholdPercent']=max(MIN_COMPACT_THRESHOLD_PERCENT,min(MAX_COMPACT_THRESHOLD_PERCENT,pct))
     return validate(dict(previous, crew="l0", purpose="execute", delegationId=None, subtaskId=None))
 
 
@@ -49,6 +61,7 @@ def defaults():
         modelCalls=0,
         charter="off",
         contextLimit=0,
+        compactThresholdPercent=DEFAULT_COMPACT_THRESHOLD_PERCENT,
         parallelRoles=False,
         backgroundPlanner=False,
         workerContinuation="parent-run",
@@ -133,7 +146,8 @@ def validate(value):
     ):
         raise W.Problem("invalid_execution", "未知执行方式或总纲策略")
     for key, low, high in [
-        ("contextLimit", 0, 2000000),
+        ("contextLimit", 0, MAX_CONTEXT_LIMIT),
+        ("compactThresholdPercent", MIN_COMPACT_THRESHOLD_PERCENT, MAX_COMPACT_THRESHOLD_PERCENT),
         ("maxTurns", 0, 1000000),
         ("modelCalls", 0, 1000000),
         ("revision", 1, 1000000000),
@@ -143,7 +157,7 @@ def validate(value):
                 "invalid_execution", f"{key} 必须为 {low}—{high} 的整数；调用和轮数的 0 表示不限"
             )
     if 0<value['contextLimit']<MIN_CONTEXT_LIMIT:
-        raise W.Problem('invalid_execution','手动上下文上限最低128K（131072 token）；0表示按模型自动')
+        raise W.Problem('invalid_execution','手动上下文上限最低128K（131072 token），最高1M（1048576 token）；0表示自动（默认256K）')
     value.update(parallelRoles=False, backgroundPlanner=False)
     return value
 
@@ -391,6 +405,7 @@ def begin(session, config, root, *, entry=None):
             raise W.Problem("duplicate_run", "运行预算已建立，不重置已用额度", 409)
         atomic_json(target, row)
     session.context_user_limit = config.get("contextLimit",0)
+    session.context_compact_percent = config.get("compactThresholdPercent", DEFAULT_COMPACT_THRESHOLD_PERCENT)
     session.execution_budget = target
     if config.get("subtaskId"):
         from . import subtasks

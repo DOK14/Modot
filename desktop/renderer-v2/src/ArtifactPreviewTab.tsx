@@ -417,7 +417,7 @@ export default function ArtifactPreviewTab({
           readOnly
         />
       ) : isMarkdown ? (
-        <div className="linked-file-markdown md">
+        <div className="linked-file-markdown md" data-select-scope="content" tabIndex={-1}>
           <Message text={fullText} />
         </div>
       ) : (

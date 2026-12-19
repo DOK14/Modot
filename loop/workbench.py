@@ -2691,6 +2691,10 @@ def conversation_route(
             from . import context_evidence
 
             return 200, context_evidence.page(parts[2], q, sv)
+        if parts[3:] == ["context", "compact"] and method == "POST":
+            from . import context_inspection
+
+            return context_inspection.compact_route(parts[2], b, sv)
         if len(parts) == 4 and parts[3] == "context":
             from . import context_inspection
 

@@ -320,7 +320,15 @@ function createWindow() {
     const english = lifecycle.displayLanguage().locale === 'en'
     const item = (role, zh, en, enabled) => ({ role, label: english ? en : zh, enabled })
     const copy = item('copy', '复制', 'Copy', editFlags.canCopy)
-    const selectAll = item('selectAll', '全选', 'Select All', editFlags.canSelectAll)
+    const selectAll = isEditable
+      ? item('selectAll', '全选', 'Select All', editFlags.canSelectAll)
+      : {
+          label: english ? 'Select All' : '全选',
+          enabled: editFlags.canSelectAll,
+          click: () => {
+            if (!win.isDestroyed()) win.webContents.send('workbench:select-all')
+          },
+        }
     const actions = isEditable ? [
       item('undo', '撤销', 'Undo', editFlags.canUndo),
       item('redo', '重做', 'Redo', editFlags.canRedo),

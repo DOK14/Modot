@@ -288,6 +288,8 @@ def report(session, body, capacity, policy):
         modelWindow=window, reservedOutput=output,
         inputLimit=input_limit(capacity, window, output),
         historyThreshold=policy["threshold"],
+        compactThresholdPercent=policy.get("compactPercent", history.compact_threshold_percent(session)),
+        cappedAt400k=bool(policy.get("cappedAt400k", False)),
         **submission,
         deferred=list(getattr(body, "budget_deferred", ())),
         requestedGroups=sorted(

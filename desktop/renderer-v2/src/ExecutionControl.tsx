@@ -9,7 +9,7 @@ export const conversationCrews = [
   ["l0", "执行者"],
 ] as const;
 
-export const defaultExecution:ExecutionConfig={revision:1,crew:'l0',maxTurns:0,modelCalls:0,charter:'off'};
+export const defaultExecution:ExecutionConfig={revision:1,crew:'l0',maxTurns:0,modelCalls:0,charter:'off',compactThresholdPercent:80};
 const guards={unlimited:{name:'不限调用次数',maxTurns:0,modelCalls:0},short:{name:'较短',maxTurns:10,modelCalls:16},standard:{name:'标准',maxTurns:20,modelCalls:32},extended:{name:'较长',maxTurns:40,modelCalls:120}};
 const crewLabel=(crew:ExecutionConfig['crew'])=>({l0:'L0 仅执行',l4:'持续委托'}[crew]);
 const limits=(config:ExecutionConfig)=>(config.maxTurns>0?config.maxTurns+' 轮':'轮数不限')+' · '+(config.modelCalls>0?config.modelCalls+' 次调用':'调用次数不限');

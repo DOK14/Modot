@@ -59,6 +59,16 @@ type ParsedGitInput = {
   suggestedName?: string;
 };
 
+function normalizeFolderPath(value?: string | null): string {
+  return (value || '').trim().replace(/[\\/]+$/, '').replace(/\//g, '\\').toLowerCase();
+}
+
+function sameFolderPath(a?: string | null, b?: string | null): boolean {
+  const na = normalizeFolderPath(a);
+  const nb = normalizeFolderPath(b);
+  return Boolean(na && nb && na === nb);
+}
+
 const cloneValueFlags = new Set(['-b', '--branch', '--depth', '-o', '--origin', '--shallow-since', '--shallow-exclude', '--filter']);
 const cloneBoolFlags = new Set([
   '--single-branch', '--no-single-branch', '--recursive', '--recurse-submodules',
@@ -204,6 +214,8 @@ export function NewFolderProject({onCreate, onImported, onClose}: {
     : root.data?.projects;
   const destination = saveBase && inferredName ? `${saveBase}\\${inferredName}` : saveBase;
   const hasAuthorizedDest = Boolean(customDir || root.data?.selectionRevision);
+  const isAtDefaultRoot = !customDir && sameFolderPath(root.data?.path, root.data?.defaultPath);
+  const showUseDefault = Boolean(root.data?.defaultPath && (!hasAuthorizedDest || !isAtDefaultRoot));
 
   const filteredRepos = useMemo(() => {
     const list = githubSources.data?.repositories ?? [];
@@ -273,10 +285,24 @@ export function NewFolderProject({onCreate, onImported, onClose}: {
       await authorizeDefaultWorkFolder();
       setCustomDir(null);
       await root.refetch();
+      toast({
+        title: t("已切换回 Modot 默认工作目录"),
+        tone: "success",
+        durationMs: 2600,
+      });
     } catch (err) {
       setError((err as Error).message);
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function openSaveDirectory() {
+    setError('');
+    try {
+      await revealLocation({ target: 'projects-root' });
+    } catch (err) {
+      setError((err as Error).message || t("无法打开目标位置"));
     }
   }
 
@@ -364,7 +390,7 @@ export function NewFolderProject({onCreate, onImported, onClose}: {
         }
         setJob(await api<RepositoryImport>(importRoute, payload, false, undefined, body => validateReply(importRoute, 'POST', body)));
       } else {
-        if (customDir) {
+        if (!existing && customDir && updateGlobalRoot) {
           await configureWorkFolder(customDir);
           await root.refetch();
         }
@@ -525,9 +551,14 @@ export function NewFolderProject({onCreate, onImported, onClose}: {
         <div className="import-location-head">
           <span className="import-location-label">{t("保存位置")}</span>
           <span className="work-folder-row-actions">
-            {remote && !hasAuthorizedDest && root.data?.defaultPath && (
+            {showUseDefault && (
               <button type="button" disabled={busy || active} onClick={() => void useDefaultDirectory()}>
-                {t("使用默认目录")}
+                {t("使用 Modot 默认目录")}
+              </button>
+            )}
+            {!customDir && root.data?.projects && (
+              <button type="button" disabled={busy || active} onClick={() => void openSaveDirectory()}>
+                {t("打开目录")}
               </button>
             )}
             <button type="button" disabled={busy || active} onClick={() => void pickImportDirectory()}>
@@ -536,7 +567,7 @@ export function NewFolderProject({onCreate, onImported, onClose}: {
           </span>
         </div>
         <p className="work-folder-location" title={destination || root.data?.projects}>
-          {(destination || root.data?.projects) || t("正在读取保存位置…")}
+          {(destination || root.data?.projects) || t(root.error ? "无法打开目标位置" : "正在读取保存位置…")}
         </p>
         {remote && customDir && (
           <label className="project-delete-chats-option">
@@ -546,7 +577,7 @@ export function NewFolderProject({onCreate, onImported, onClose}: {
           </label>
         )}
         {remote && !hasAuthorizedDest && (
-          <p className="import-location-note">{t("尚未确认默认保存目录，点击「使用默认目录」或「更改目录…」即可导入。")}</p>
+          <p className="import-location-note">{t("尚未确认默认保存目录，点击「使用 Modot 默认目录」或「更改目录…」即可导入。")}</p>
         )}
       </div>
 
@@ -565,7 +596,7 @@ export function NewFolderProject({onCreate, onImported, onClose}: {
 
       <footer>
         {remote ? <>
-          <button type="button" disabled={busy || active} onClick={() => { setRemote(false); setError(''); setErrorCode(''); }}>{t("返回")}</button>
+          <button type="button" disabled={busy || active} onClick={() => { setRemote(false); setCustomDir(null); setError(''); setErrorCode(''); }}>{t("返回")}</button>
           {active
             ? <button type="button" disabled={busy || job?.state === 'stopping'} onClick={() => void cancel()}>{t("取消导入")}</button>
             : <button type="submit" disabled={busy || !canImport}>{t("确认导入")}</button>}
@@ -596,6 +627,20 @@ export function WorkFolderSettings() {
       setBusy(false);
     }
   }
+  async function restoreDefault() {
+    setBusy(true);
+    setError('');
+    try {
+      await authorizeDefaultWorkFolder();
+      await data.refetch();
+      toast({ title: t("已恢复为 Modot 默认工作目录"), tone: "success", durationMs: 2600 });
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  const isCustomRoot = Boolean(data.data?.path && data.data?.defaultPath && !sameFolderPath(data.data.path, data.data.defaultPath));
   async function openTarget(target: LocationTarget) {
     setError('');
     try {
@@ -624,11 +669,14 @@ export function WorkFolderSettings() {
       <small>{t("新项目和独立会话的工作文件放在这里。更改只影响新建内容。")}</small>
     </span>
     <span className="work-folder-row-actions">
+      {isCustomRoot && (
+        <button type="button" disabled={busy} onClick={() => void restoreDefault()}>{t("恢复默认目录")}</button>
+      )}
       <button type="button" disabled={busy || !data.data?.path} onClick={() => void openTarget("work-root")}>{t("打开")}</button>
       <button type="button" disabled={busy} onClick={() => void change()}>{t("更改")}</button>
     </span>
   </div>
-    <p className="work-folder-location" title={data.data?.path}>{data.data?.path || t("正在读取…")}</p>
+    <p className="work-folder-location" title={data.data?.path}>{data.data?.path || t(data.error ? "无法打开目标位置" : "正在读取…")}</p>
     <div className="work-folder-list">
       {locations.map(item => <div key={item.target} className="work-folder-row">
         <div className="work-folder-row-head">

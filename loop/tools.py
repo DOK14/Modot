@@ -2654,9 +2654,10 @@ def _register_conversation_tools(reg, repo_root, *, sub_dir, mem, delegation_too
             _properties['cursor'] = {'type':'string','description':'大文件用上页 nextCursor 原样续读，只传同一资源和路径'}
             _description += ' 超过2 MiB支持分块只读，默认20行。scan_progress表示仍在定位；truncated为真用nextCursor续读。file_stamp仅标识只读版本。'
         if _operation == 'search':
+            _properties['regex'] = {'type':'boolean','description':'默认 false 按区分大小写字面文本搜索；需要 |、字符类等正则表达式模式时传 true。'}
             _properties['context_lines'] = {'type':'integer','minimum':0,'maximum':20,'description':'每个命中附前后代码，单段最多4000字符、整页约16000字符。实际范围见context，完整函数可用inspect_code按行读取。'}
-            _properties['cursor'] = {'type':'string','description':'续查直接复制上页nextCursor，可继续同文件剩余命中。保持query和relative_path相同，不与非零offset混用；基准变化时重新搜索。'}
-            _description = ('只读字面搜索已授权代码。用relative_path限定范围；truncated=true时用nextCursor续查，'
+            _properties['cursor'] = {'type':'string','description':'续查直接复制上页nextCursor，可继续同文件剩余命中。保持query、regex和relative_path相同，不与非零offset混用；基准变化时重新搜索。'}
+            _description = ('只读搜索已授权代码（默认区分大小写字面搜索，传 regex=true 启用正则）。用relative_path限定范围；truncated=true时用nextCursor续查，'
                             '超过2 MiB的UTF-8文件分块查找。未扫完或skippedByReason列出的文件不能判为无匹配。fileRevisions标明逐文件版本。'
                             'inspect_code可一次读取相关行段，无需运行检查命令。旧offset仅按文件位置续查。')
         _res_optional = _operation in {'inspect', 'search', 'edit', 'write'}

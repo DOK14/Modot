@@ -54,6 +54,11 @@ contextBridge.exposeInMainWorld(
     closeBehavior:value=>ipcRenderer.invoke('workbench:close-behavior',value),
     displayLanguage:value=>ipcRenderer.invoke('workbench:display-language',value),
     edit:command=>ipcRenderer.invoke('workbench:edit',command),
+    onSelectAll: callback => {
+      const listener = () => callback();
+      ipcRenderer.on("workbench:select-all", listener);
+      return () => ipcRenderer.removeListener("workbench:select-all", listener);
+    },
     reconnect: () => ipcRenderer.invoke("workbench:reconnect"),
     request,
     language: command => ipcRenderer.invoke("workbench:language", command),

@@ -109,7 +109,7 @@ export function EditorView({
   ],[fontTheme,path,packs,wrap,readOnly,language]);
   const actions=<EditorActions view={()=>editorRef.current?.view} wrap={wrap} onWrap={()=>{saveJSON('editor-soft-wrap',!wrap);setWrap(!wrap);}}/>;
   return (
-    <div className="workroom-text-editor">
+    <div className="workroom-text-editor" data-select-scope="editor">
     {!readOnly&&<>
       {toolsTarget?createPortal(actions,toolsTarget):actions}
       <DocumentFormatting value={value} path={path} view={()=>editorRef.current?.view} toolsTarget={toolsTarget}/>

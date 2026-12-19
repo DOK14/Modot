@@ -22,9 +22,16 @@ _RE_NEGATED_CLAUSE = re.compile(
 
 _PRELOAD_GROUP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
+        "media",
+        re.compile(
+            r"((?:生成|做|制作|画|裁剪|缩放|转换|查[看找]?|回查|找回|播放|打开).{0,8}(?:视频|图片|海报|插画|那条视频|视频任务)|(?:昨天|之前|刚才).{0,6}那?条?视频|文生视频|图生视频|文生图|生图|generate_video|generate_image|transform_image|read_video_generation|cancel_video_generation)",
+            re.I,
+        ),
+    ),
+    (
         "artifacts",
         re.compile(
-            r"((?:生成|做|制作|画|裁剪|缩放|转换|查[看找]?|回查|找回|播放|打开).{0,8}(?:视频|图片|海报|插画|那条视频|视频任务|草稿与产物)|(?:昨天|之前|刚才).{0,6}那?条?视频|文生视频|图生视频|文生图|生图|generate_video|generate_image|transform_image|read_video_generation|read_artifact|publish_artifact)",
+            r"(草稿与产物|发布成果|导出产物|read_artifact|publish_artifact|export_artifact_to_project|inspect_project_work)",
             re.I,
         ),
     ),
@@ -73,7 +80,7 @@ _PRELOAD_GROUP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "schedules",
         re.compile(
-            r"(定时任务|定时计划|定时执行|定时巡检|定期跑|每天.{0,8}(?:跑|执行|检查|汇总)|每周.{0,8}(?:跑|执行|检查|汇总)|(?:list|create|run|toggle)_scheduled_task|scheduled[_\s-]?task)",
+            r"(定时任务|定时计划|定时执行|定时巡检|定时提醒|定期跑|(?:再建|新建|加|改|删[掉除]?|取消|暂停|恢复).{0,6}(?:定时|日程|闹钟)|(?:再建|新建).{0,6}\d+\s*点|每天.{0,8}(?:点|跑|执行|检查|汇总)|每周.{0,8}(?:点|跑|执行|检查|汇总)|(?:list|create|run|toggle|delete)_scheduled_task|scheduled[_\s-]?task)",
             re.I,
         ),
     ),
@@ -128,9 +135,16 @@ _WORKROOM_PLAYBOOK = (
 )
 
 _ARTIFACTS_PLAYBOOK = (
-    '省略 artifact_id 调 read_artifact() 可列出本会话全部已发布成果摘要；省略 operation_id 调 read_video_generation() 可列出本会话全部视频任务状态与成果编号。'
-    '对已完成的 MP4 成果，调 read_artifact(artifact_id=..., video={start_seconds, end_seconds, frame_count}) 可抽帧自检画面，画面不符可重新生成；取消进行中的视频任务用 cancel_video_generation。'
+    '省略 artifact_id 调 read_artifact() 可列出本会话全部已发布成果摘要；需要发布交付报告或产物版本时调用 publish_artifact。'
+    '对已完成的 MP4 成果，调 read_artifact(artifact_id=..., video={start_seconds, end_seconds, frame_count}) 可抽帧自检画面。'
     '需要将满意成果落盘到项目时，调 export_artifact_to_project(artifact_id, relative_path) 走标准可回滚暂存写入（对 MP4 传 frame_seconds 可直接导出无水印单帧封面图，覆盖已有文件须显式 replace_existing=true）。'
+    '生图、生视频、查询或取消视频任务请按需打开 media 工具组。'
+)
+
+_MEDIA_PLAYBOOK = (
+    '生图用 generate_image，生视频用 generate_video，改图（裁剪/缩放/转格式）用 transform_image；'
+    '查询本会话所有视频任务或进度省略 operation_id 调 read_video_generation()，取消进行中视频任务用 cancel_video_generation。'
+    '需要抽帧自检 MP4 或把生成结果落盘到项目目录时，按需打开 artifacts 工具组使用 read_artifact / export_artifact_to_project。'
 )
 
 _HISTORY_PLAYBOOK = (
@@ -172,8 +186,13 @@ def _infer_preloaded_tool_groups(text: str, available_groups: dict) -> set[str]:
         return set()
     matched: set[str] = set()
     for group_name, pattern in _PRELOAD_GROUP_PATTERNS:
-        if group_name in available_groups and pattern.search(source):
+        if not pattern.search(source):
+            continue
+        if group_name in available_groups:
             matched.add(group_name)
+        elif (group_name == "media" and "artifacts" in available_groups
+              and set(available_groups["artifacts"]) & {"generate_video", "read_video_generation", "generate_image", "transform_image"}):
+            matched.add("artifacts")
     # 单句同时命中 >3 个长尾组通常是架构/路线图元讨论而非具体单一操作，交由模型按需开抽屉，避免首轮工具暴涨
     if len(matched) > 3:
         return set()
@@ -482,7 +501,7 @@ class ExecutorCore:
                 lambda **args: project_download.run(self.root, **args), zone='offflow', kind='write'))
         registry.add(Tool('run_project_shell', '运行终端命令。默认直跑本机宿主终端（支持联网与本机工具链，可在当前项目目录或指定任意非底线绝对路径 cwd 下运行）；'
             '开启「沙箱草稿」时，工作目录须在已选的项目目录内，命令在离线暂存视图中执行。省略 timeout 就没有固定时限。'
-            '在单项目会话内可省略 resource_id，跨目录运行直接传 cwd。检查结果照实报告。',
+            '在单项目会话内可省略 resource_id，跨目录运行直接传 cwd。同一目录的连续短命令请合并在单次调用中或顺序执行，避免同目录并发锁冲突。检查结果照实报告。',
             dict(type='object', properties=dict(
                 resource_id=dict(type='string', description='可选：项目资源 ID；单项目会话可省略，或用 cwd 指定工作目录'),
                 cwd=dict(type='string', description='可选：本机绝对工作目录路径，支持在项目外任意非底线目录运行命令'),
@@ -610,18 +629,21 @@ class ExecutorCore:
     def _stage_tools(self, registry, *, local_skills=False):
         advertised = set(registry.names())
         groups = {
-            'verification': {'inspect_delivery','record_delivery_evidence','read_check_queue','replace_failed_check_entry','record_troubleshooting','stop_project_check'},
+            'verification': {'inspect_delivery','record_delivery_evidence','read_check_queue','replace_failed_check_entry','record_troubleshooting','stop_project_check','record_working_summary','read_task_requirements'},
             'workroom': {'review_test_environment','test_workroom'},
             'recovery': {'undo_own_project_write','prepare_file_restoration','restore_project_file','read_code_history'},
             'debug': {n for n in registry.names() if 'python_debug' in n},
             'subtasks': {n for n in registry.names() if 'subtask' in n},
             'memory': {n for n in registry.names() if 'memory' in n or n in {'remember','propose_learned_habit','compare_memory_choices'}},
-            'artifacts': {'transform_image','publish_artifact','read_artifact','export_artifact_to_project','generate_image','generate_video','read_video_generation','cancel_video_generation'},
-            'history': {'search_conversation_history','read_context_history','read_conversation_dialogue','read_action_evidence','read_correction_evidence','read_project_activity','read_discussion_background','list_project_conversations','read_shared_conversation','fork_conversation','send_to_conversation','read_session_usage'},
+            'artifacts': {'publish_artifact','read_artifact','export_artifact_to_project','inspect_project_work'},
+            'history': {'search_conversation_history','read_context_history','read_conversation_dialogue','read_task_requirements','read_action_evidence','read_correction_evidence','read_project_activity','read_discussion_background','list_project_conversations','read_shared_conversation','fork_conversation','send_to_conversation','read_session_usage'},
             'workspace': {'manage_worktrees','initialize_code_project','prepare_code_branch','import_public_repository','import_private_repository','download_project_file'},
             'plugins': {n for n in registry.names()
                         if 'plugin' in n or n.startswith('ctx_') or n == 'find_github_repositories'},
         }
+        media_tools = advertised & {'generate_image','generate_video','read_video_generation','cancel_video_generation','transform_image'}
+        if media_tools:
+            groups['media'] = media_tools
         if getattr(self.session, 'continuous_delegation', False):
             groups.pop('subtasks')
         groups['workspace'].update(advertised & {
@@ -632,30 +654,24 @@ class ExecutorCore:
         application_hint = ''
         if applications:
             groups['applications'] = applications
-            application_hint = ('applications=完全访问下启动本地预览，查看或停止已有实例；'
+            application_hint = ('applications=本地预览启停；'
                                 if 'start_application' in applications else
-                                'applications=查看或停止已有本地预览，受限档无法启动；')
+                                'applications=查看/停止本地预览；')
         desktop = advertised & {'desktop_list_targets', 'desktop_open_page', 'desktop_observe', 'desktop_act', 'desktop_wait', 'desktop_request_input'}
-        desktop_hint = ''
         if desktop:
             groups['desktop'] = desktop
-            desktop_hint = 'desktop=桌面应用与内置浏览器观测/开页/操控（UIA/CDP/单窗抓图/正文读取/真键鼠接管与等待）；'
         schedules = advertised & {'list_scheduled_tasks', 'create_scheduled_task', 'run_scheduled_task_now', 'toggle_scheduled_task', 'delete_scheduled_task'}
         schedules_hint = ''
         if schedules:
             groups['schedules'] = schedules
-            schedules_hint = 'schedules=定时任务查询/创建/立即试跑/启停/删除（须用户亲自审批）；'
+            schedules_hint = 'schedules=定时任务；'
         core = advertised & {
             'ask_human','read_project_resource','read_image','transcribe_image','inspect_code','search_project_code',
-            'read_check_output','edit_project_file','write_project_file','run_project_check','stop_project_check',
-            'run_project_shell','project_process','download_project_file','inspect_project_work',
-            'inspect_git_repository','prepare_code_branch','undo_own_project_write',
-            'open_workroom_file','read_current_github_pr','navigate_github_pr',
-            'read_local_file','get_account_balance','remember','read_conversation_dialogue','publish_artifact',
-            'record_working_summary','read_task_requirements','record_delegation_progress',
+            'read_check_output','edit_project_file','write_project_file','run_project_check',
+            'run_project_shell','project_process',
+            'inspect_git_repository','open_workroom_file','read_current_github_pr','navigate_github_pr',
+            'read_local_file','get_account_balance','record_delegation_progress',
         }
-        if not getattr(self.session, 'continuous_delegation', False):
-            core |= advertised & {'create_subtask', 'inspect_subtasks'}
         if local_skills:
             core.add('load_skill')
             groups['skills'] = {'list_skills'}
@@ -683,6 +699,7 @@ class ExecutorCore:
         self.budget_requested_groups = set(preloaded)
         self._selected_tool_groups = selected
         self._advertised_tools = advertised
+        delivered_guides = {g for g in selected if g in {'subtasks', 'desktop', 'schedules', 'media'}}
 
         check = registry.get('run_project_check')
         check_parameters = deepcopy(check.parameters) if check else None
@@ -699,7 +716,9 @@ class ExecutorCore:
             if group not in groups:
                 raise W.Problem('invalid_tool_group', '选择已列出的工具组')
             was_enabled = group in selected
+            guide_delivered = group in delivered_guides
             selected.add(group)
+            delivered_guides.add(group)
             self.budget_requested_groups.add(group)
             persisted = set(self.state.get('toolGroups', [])) & set(groups)
             persisted.add(group)
@@ -756,7 +775,7 @@ class ExecutorCore:
                        if was_enabled else {'guide': _SUBTASKS_PLAYBOOK}),
                     notice=('子 Agent 工具组已启用，定义已可用；请直接按 availableResources[].id 派发 create_subtask。'
                             if was_enabled else
-                            '已展开完整子 Agent 工具组（含取消与合并工具，新增定义将在下次请求提供；create_subtask/inspect_subtasks 已可直接调用）。派发时 resource_ids 请从 availableResources[].id 选取（只读 report 无需目录时可传 []）。'),
+                            '已启用子 Agent 工具组（含派发、查询、取消与合并工具），工具定义将在下次请求提供。派发时 resource_ids 请从 availableResources[].id 选取（只读 report 无需目录时可传 []）。'),
                 )
             if group == 'desktop':
                 from . import desktop_backend as _DB
@@ -799,6 +818,7 @@ class ExecutorCore:
                 'debug': _DEBUG_PLAYBOOK,
                 'workroom': _WORKROOM_PLAYBOOK,
                 'artifacts': _ARTIFACTS_PLAYBOOK,
+                'media': _MEDIA_PLAYBOOK,
                 'history': _HISTORY_PLAYBOOK,
                 'schedules': _SCHEDULES_PLAYBOOK,
             }
@@ -807,8 +827,9 @@ class ExecutorCore:
                     ok=True,
                     group=group,
                     tools=names,
-                    **({'alreadyEnabled': True, 'guideNote': f'{group} 操作细则已在本轮前序回执中提供，直接调用工具即可。'}
-                       if was_enabled else {'guide': machine_guides[group]}),
+                    **({'alreadyEnabled': True} if was_enabled else {}),
+                    **({'guideNote': f'{group} 操作细则已在本轮前序回执中提供，直接调用工具即可。'}
+                       if guide_delivered else {'guide': machine_guides[group]}),
                     notice=('该工具组已就绪，定义已可用；实际调用仍核对当前授权。' if was_enabled
                             else '定义将在下次请求提供；请按 guide 调用工具，实际调用仍核对当前授权。'),
                 )
@@ -817,25 +838,20 @@ class ExecutorCore:
                 notice=('该工具组已预加载，定义已可用；实际调用仍核对当前授权。' if was_enabled
                         else '定义将在下次请求提供；实际调用仍核对当前授权。'))
 
-        worker_hint = '/委派核心' if 'inspect_worker_plugins' in advertised else ''
-        skill_hint = 'skills=技能目录；' if local_skills else ''
-        imagine_hint = '/生图与视频' if 'generate_image' in advertised else ''
-        atlas_hint = '/代码图谱' if 'atlas_annotate' in advertised else ''
-        subtasks_hint = 'subtasks=子 Agent 并行拆派与合并（report/code）；' if 'subtasks' in groups else ''
-        fork_hint = '/跨会话协同与开新会话' if 'fork_conversation' in advertised else ''
+        worker_hint = '/委派' if 'inspect_worker_plugins' in advertised else ''
+        skill_hint = 'skills=技能；' if local_skills else ''
+        media_hint = 'media=生图/视频与改图；' if 'media' in groups else ''
+        atlas_hint = '/图谱' if 'atlas_annotate' in advertised else ''
+        subtasks_hint = 'subtasks=子 Agent 拆派；' if 'subtasks' in groups else ''
+        fork_hint = '/跨会话' if 'fork_conversation' in advertised else ''
         app_short = application_hint
-        desk_short = 'desktop=桌面应用与内置浏览器观测/操控；' if desktop else ''
+        desk_short = 'desktop=桌面与内置浏览器；' if desktop else ''
         registry.add(Tool('use_tool_group',
-            '按需开启长尾工具组并返回操作细则（启用后本轮持续可用，不扩权）：'
-            'verification=验收清单与完整检查队列；'
-            'workroom=测试工作间模板与复用环境；'
-            'recovery=文件历史与恢复；'
-            f'debug=Python 断点调试；{app_short}{desk_short}{subtasks_hint}{schedules_hint}'
-            'memory=长期记忆检索/提案；'
-            f'{skill_hint}artifacts=产物回读/抽帧导出/图片变换{imagine_hint}；'
-            f'history=历史轮次/用量拆解与证据{fork_hint}；'
-            f'workspace=Git 工作树/仓库导入{atlas_hint}；'
-            f'plugins=外部插件与 MCP{worker_hint}。',
+            '按需开启工具组并返回细则（不扩权）：'
+            'verification=验收与检查队列；workroom=测试模板与环境；recovery=撤销与恢复；'
+            f'debug=Python调试；{app_short}{desk_short}{subtasks_hint}{schedules_hint}'
+            f'memory=记忆；{skill_hint}artifacts=产物发布/回读/导出；{media_hint}'
+            f'history=历史/用量{fork_hint}；workspace=工作树/分支/仓库{atlas_hint}；plugins=插件MCP{worker_hint}。',
             dict(type='object', properties=dict(group=dict(type='string', enum=sorted(groups))), required=['group']),
             choose, zone='offflow', kind='read', readonly=True))
         refresh()
@@ -903,6 +919,8 @@ class ExecutorCore:
                 )
         if 'list_scheduled_tasks' in advertised_tools and 'schedules' in active_groups:
             text += '\n【定时任务工具已就绪（无需再开 schedules 工具组）】' + _SCHEDULES_PLAYBOOK
+        if 'media' in active_groups and (set(budget_groups.get('media', ())) & advertised_tools):
+            text += '\n【媒体生成与改图工具已就绪（无需再开 media 工具组）】' + _MEDIA_PLAYBOOK
         if self.worker_options:
             text += ('\n任务核心用用户选定的另一模型补足父核心不擅长的专项能力。'
                      '子 Agent 沿用父核心的主模型配置，代劳父核心能做的耗时工作。'

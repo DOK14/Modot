@@ -44,5 +44,5 @@ nsis:
   runAfterFinish: false
   include: installer/public.nsh
   allowToChangeInstallationDirectory: true
-  createDesktopShortcut: false
+  createDesktopShortcut: always
   createStartMenuShortcut: true

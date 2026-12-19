@@ -1878,6 +1878,23 @@ export const english = {
   "正在执行命令并等待返回输出…": "Running command and awaiting output…",
   "正在读取并核对相关内容…": "Reading and inspecting content…",
   "正在请求远端资源并等待响应…": "Requesting remote resource and awaiting response…",
+  "自动 (256K)": "Auto (256K)",
+  "自动压缩触发点": "Auto-compaction trigger",
+  "自动压缩触发比例": "Auto-compaction threshold ratio",
+  "400K 上限封顶": "400K cap",
+  "窗口超过 500K 时默认 400K（409,600 token）触发无损整理，保护长上下文推理质量。": "Above 500K, lossless compaction triggers at the 400K (409,600 tokens) ceiling to protect reasoning quality.",
+  "范围 128K—1M，自动默认 256K；仅作用于下一轮，原历史证据完整留档。": "Range 128K–1M (Auto defaults to 256K). Applies to the next turn; original evidence stays intact.",
+  "运行中暂不可手动整理": "Unavailable while running",
+  "立即无损折叠较早的大体积工具输出，原始证据完整保留": "Losslessly fold older large tool outputs now; original evidence stays intact",
+  "正在整理…": "Compacting…",
+  "整理上下文": "Compact context",
+  "查看详细记录": "View detailed logs",
+  "已切换回 Modot 默认工作目录": "Switched back to Modot default workspace folder",
+  "使用 Modot 默认目录": "Use Modot default folder",
+  "打开目录": "Open folder",
+  "尚未确认默认保存目录，点击「使用 Modot 默认目录」或「更改目录…」即可导入。": "Confirm a save folder first: click \"Use Modot default folder\" or \"Change folder…\".",
+  "已恢复为 Modot 默认工作目录": "Restored Modot default workspace folder",
+  "恢复默认目录": "Restore default folder",
 } as const;
 
 export type UiMessage = keyof typeof english;

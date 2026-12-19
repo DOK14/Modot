@@ -123,7 +123,10 @@ def prompt_block(repo_root: Path) -> str:
         "",
     ]
     for it in items:
-        d = it["desc"] or "（没写用途）"
+        raw_d = re.sub(r"\s+", " ", (it["desc"] or "").strip())
+        if len(raw_d) > 80:
+            raw_d = raw_d[:79].rstrip() + "…"
+        d = raw_d or "（没写用途）"
         lines.append("- `%s`：%s" % (it["name"], d))
     lines.append("")
     lines.append("技能里的步骤是**方法**，不是命令：它说的工具名如果不存在，"

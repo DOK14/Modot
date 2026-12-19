@@ -9,21 +9,19 @@ from .context_manager import fingerprint
 from .filelock import read_text
 
 
-def delivery(directory, snapshot):
-    """A matching, observed provider response is positive evidence of delivery."""
-    unknown = {"status": "unconfirmed"}
+def _read_model_response(directory, snapshot):
     ident = snapshot.get("id")
     if not isinstance(ident, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", ident):
-        return unknown
+        return None
     try:
         path = W.file_path({"path": str(directory)}, f"model-responses/{ident}.json")
         with path.open("rb") as stream:
             data = stream.read(128 * 1024 + 1)
         if len(data) > 128 * 1024:
-            return unknown
+            return None
         row = json.loads(data)
     except (OSError, ValueError, W.Problem):
-        return unknown
+        return None
     if (
         not isinstance(row, dict)
         or row.get("version") != 1
@@ -31,11 +29,47 @@ def delivery(directory, snapshot):
         or not snapshot.get("requestVersion")
         or any(row.get(key) != snapshot.get(key) for key in ("runId", "role", "requestVersion"))
     ):
+        return None
+    return row
+
+
+def delivery(directory, snapshot):
+    """A matching, observed provider response is positive evidence of delivery."""
+    unknown = {"status": "unconfirmed"}
+    row = _read_model_response(directory, snapshot)
+    if row is None:
         return unknown
     frames = row.get("frames")
     if row.get("replyReturned") is not True and not (type(frames) is int and frames > 0):
         return unknown
     return {"status": "confirmed", "evidence": "provider_response"}
+
+
+def usage_summary(directory, snapshot):
+    """Extract observed prompt and KV-cache hit metrics from the matching model response."""
+    row = _read_model_response(directory, snapshot)
+    if row is None:
+        return {}
+    usage = (row.get("reply") or {}).get("usage")
+    if not isinstance(usage, dict):
+        return {}
+    prompt = usage.get("prompt_tokens")
+    if type(prompt) is not int or prompt <= 0:
+        prompt = usage.get("input_tokens")
+    if type(prompt) is not int or prompt <= 0:
+        return {}
+    hit = usage.get("prompt_cache_hit_tokens")
+    if type(hit) is not int:
+        details = usage.get("prompt_tokens_details")
+        if isinstance(details, dict) and type(details.get("cached_tokens")) is int:
+            hit = details["cached_tokens"]
+    if type(hit) is not int and type(usage.get("cache_read_input_tokens")) is int:
+        hit = usage["cache_read_input_tokens"]
+    result = {"promptTokens": prompt}
+    if type(hit) is int and hit >= 0:
+        result["cacheHitTokens"] = hit
+        result["cacheHitRate"] = round(min(1.0, hit / prompt), 4)
+    return result
 
 
 def _cursor(query):

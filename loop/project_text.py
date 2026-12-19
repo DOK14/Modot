@@ -99,7 +99,7 @@ def _excerpt(stream, pos, number, size, context_lines):
 
 
 def search(ws, relative, query, context_lines, limit, output_chars, scan_budget, deadline, stopped,
-           index, binding, prior_skips, cursor=None):
+           index, binding, prior_skips, cursor=None, *, regex=None):
     needle = query.encode("utf-8")
     matches = []
     with W.text_file_snapshot(ws, relative, expected_path=Path(ws["path"]) / relative) as (stream, revision, size):
@@ -128,6 +128,57 @@ def search(ws, relative, query, context_lines, limit, output_chars, scan_budget,
                 raise
             if not raw:
                 return page("bytes")
+            if regex is not None:
+                # Regex search operates line-by-line on decoded UTF-8 lines inside each bounded block.
+                chunk_end = len(raw)
+                if pos + chunk_end < size:
+                    last_nl = raw.rfind(b"\n")
+                    if last_nl >= 0:
+                        chunk_end = last_nl + 1
+                chunk = raw[:chunk_end]
+                base = pos
+                offset_in_chunk = 0
+                line_checks = 0
+                for raw_line in chunk.splitlines(keepends=True):
+                    line_start = base + offset_in_chunk
+                    offset_in_chunk += len(raw_line)
+                    line_checks += 1
+                    if line_checks % 256 == 0:
+                        if stopped():
+                            raise W.Problem("cancelled", "项目搜索已取消", 409)
+                        if time.monotonic() >= deadline:
+                            pos = line_start
+                            return page("time")
+                    if handled:
+                        if raw_line.endswith(b"\n"):
+                            handled = False
+                            line += 1
+                        continue
+                    text_line = raw_line.decode("utf-8", "replace").rstrip("\r\n")
+                    if line == 1 and line_start == 0 and text_line.startswith("\ufeff"):
+                        text_line = text_line[1:]
+                    found_match = regex.search(text_line)
+                    if found_match is not None:
+                        pos, handled = line_start, False
+                        if len(matches) >= limit:
+                            return page("matches")
+                        at = found_match.start()
+                        snippet, context = _excerpt(stream, line_start + len(text_line[:at].encode("utf-8")), line, size, context_lines)
+                        match = dict(path=relative, line=line, text=snippet)
+                        if context is not None:
+                            match["context"] = context
+                        chars = len(json.dumps(match, ensure_ascii=False)) + (0 if matches else len(relative)+len(revision)+16)
+                        if chars > output_chars and (matches or output_chars < 14000):
+                            return page("output")
+                        output_chars -= chars
+                        matches.append(match)
+                        if not raw_line.endswith(b"\n"):
+                            handled = True
+                    if raw_line.endswith(b"\n"):
+                        handled = False
+                        line += 1
+                pos = base + chunk_end
+                continue
             # Only this block owns match starts; look ahead for a literal split across blocks.
             stream.seek(pos + len(raw))
             window = raw + stream.read(len(needle)-1)

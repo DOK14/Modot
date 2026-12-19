@@ -383,6 +383,28 @@ def checkpoint(session, source):
     return None
 
 
+def manual_prunes_path(session):
+    return Path(session.dir) / 'context-manual-prunes.json'
+
+
+def _manual_tool_prunes(session):
+    path = manual_prunes_path(session)
+    if not path.is_file():
+        return {}
+    try:
+        row = json.loads(read_text(path))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(row, dict) or not isinstance(row.get('toolResults'), dict):
+        return {}
+    task, history, _ = _scopes(session)
+    if task is None:
+        return {}
+    if row.get('scope') != task and row.get('historyScope') != history:
+        return {}
+    return {k: v for k, v in row['toolResults'].items() if isinstance(k, str) and isinstance(v, str)}
+
+
 def project(session, role, body, *, work_summary=None):
     if not enabled(session, role):
         return body
@@ -400,7 +422,8 @@ def project(session, role, body, *, work_summary=None):
     retired = saved['sourceCount'] if saved else 0
     submission = input_budget.submission_index(source)
     state = work_summary if work_summary is not None else _state(session)
-    replacements = state.get('toolResults', {})
+    manual_prunes = {} if work_summary is not None else _manual_tool_prunes(session)
+    replacements = {**manual_prunes, **(state.get('toolResults') or {})}
     scope = request_scope(session, role)
     surface = ContextSurface(source, scope=scope, empty=True)
     fragments = PromptFragments(scope=scope)

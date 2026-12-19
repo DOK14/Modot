@@ -1133,11 +1133,37 @@ def main(argv=None) -> int:
                                                ("scheduledPlanId", "subtaskOf", "readonlyEvidence")):
                 _input_kind = "amend"
             else:
-                from loop.task_selection import TaskSelection
-                _sess.task_selection = TaskSelection(_st, directory=_sess.dir, reads=_read_bindings)
-                # Keep the physical history intact. The first request uses the
-                # current submission and scoped public dialogue, not an old goal.
-                _input_kind = "new"
+                # 线性热续接：只要权限未撤权且历史起点有效，直接承接完整线性消息链，
+                # 避免每轮追问都经 TaskSelection 归档全部前文并重写 system/tool_schemas 导致失忆与 KV Cache 归零。
+                _hot_kind = (
+                    "answer"
+                    if _st.get("status") == "needs_human" and _st.get("waitQuestion")
+                    else "amend"
+                )
+                _saved_msgs = _st.get("msgs") or []
+                _can_hot_continue = False
+                if _saved_msgs:
+                    try:
+                        _cand_start = task_input.message_start(_st, _hot_kind, _sess.dir)
+                    except ValueError:
+                        _cand_start = len(_saved_msgs)
+                    _lost = (
+                        _read_bindings is not None
+                        and task_input.lost_reads(_st, _read_bindings, _sess.dir, _cand_start)
+                    )
+                    if (not _lost and _cand_start < len(_saved_msgs)
+                            and any(m.get("role") != "system" for m in _saved_msgs[_cand_start:])):
+                        _can_hot_continue = True
+                if _can_hot_continue:
+                    _input_kind = _hot_kind
+                    _sess.continuation_mode = "hot-linear"
+                else:
+                    from loop.task_selection import TaskSelection
+                    _sess.task_selection = TaskSelection(_st, directory=_sess.dir, reads=_read_bindings)
+                    _sess.continuation_mode = "scope-isolated"
+                    # Keep the physical history intact. The first request uses the
+                    # current submission and scoped public dialogue, not an old goal.
+                    _input_kind = "new"
 
         # ★★ 工作目录必须跟着存档走。
         #   不跟的话，工具里的相对路径全指错地方，而且**不会报错** ——
@@ -1164,8 +1190,8 @@ def main(argv=None) -> int:
         #   而中断重开要**从规划者重新收揽** —— 人补了要求、方向可能变了，
         #   继续按首轮的靶子跑就是答非所问。
         _intr = None
+        _ip = resume_p / "interrupt.json"
         try:
-            _ip = resume_p / "interrupt.json"
             if _ip.exists():
                 _intr = json.loads(_ip.read_text(encoding="utf-8"))
         except Exception:
@@ -1181,14 +1207,16 @@ def main(argv=None) -> int:
             if _intr and getattr(_sess, 'task_selection', None):
                 _sess.task_selection.interrupted(_intr)
             _intr = None
-            # ★ 这份材料**只生效一次**：留着它的话，之后每一句普通续聊都会被
-            #   当成"中断重开"——重新规划 + 重复注入整合要求，越跑越偏。
+        # ★ 这份材料**只生效一次**：无论走线性热续接还是权限隔离重开，都必须消费归档，
+        #   否则之后每一句普通续聊都会被反复当成"中断重开"并重复注入中断上下文。
+        if _ip.exists():
             try:
                 _ip.replace(resume_p / "interrupt.used.json")
             except OSError:
                 pass
     else:
         _sess = Session(session_p, on_event=lambda r: print(fmt_event(r)))
+        _sess.continuation_mode = "fresh"
         prov = _prepare_session_provider(_sess, prov)
         # ★ 会话号进环境变量：工具（比如 propose_rule）要能写清"这条是哪一轮提的"。
         #   不传的话提案的来源永远写"来自本轮"—— 而人判断一条提议时，

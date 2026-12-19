@@ -25,7 +25,7 @@
   <a href="#architecture-and-extensions">Architecture</a>
 </p>
 
-[Download Modot 1.1.3 for Windows x64](https://github.com/lq755467102-art/Modot/releases/download/v1.1.3/Modot-1.1.3-x64-Setup.exe) · [SHA256](https://github.com/lq755467102-art/Modot/releases/download/v1.1.3/SHA256SUMS.txt) · [Release and matching source](https://github.com/lq755467102-art/Modot/releases/tag/v1.1.3)
+[Download Modot 1.1.4 for Windows x64](https://github.com/lq755467102-art/Modot/releases/download/v1.1.4/Modot-1.1.4-x64-Setup.exe) · [SHA256](https://github.com/lq755467102-art/Modot/releases/download/v1.1.4/SHA256SUMS.txt) · [Release and matching source](https://github.com/lq755467102-art/Modot/releases/tag/v1.1.4)
 
 <br />
 
@@ -137,7 +137,7 @@ On one Windows 11 machine, three desktop clients fixed the same generated file i
 
 ### Install on Windows x64
 
-Download and run the [Modot 1.1.3 installer](https://github.com/lq755467102-art/Modot/releases/download/v1.1.3/Modot-1.1.3-x64-Setup.exe). Close Modot before upgrading in place; your projects, chats and settings carry over. To verify the files or run from source, see the [installation guide](docs/install.md).
+Download and run the [Modot 1.1.4 installer](https://github.com/lq755467102-art/Modot/releases/download/v1.1.4/Modot-1.1.4-x64-Setup.exe). Close Modot before upgrading in place; your projects, chats and settings carry over. To verify the files or run from source, see the [installation guide](docs/install.md).
 
 ### Get going in 3 steps
 
