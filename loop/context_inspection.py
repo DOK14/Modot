@@ -248,7 +248,20 @@ def capture(provider, body, *, request_parameters=None):
     session, role = owner
     from .context_manager import assess, capacity_for, fingerprint as request_fingerprint
     # Record metadata only. All role requests reach this common boundary.
-    capacity = assess(body, capacity_for(session,provider))
+    cap_limit = capacity_for(session, provider)
+    capacity = assess(body, cap_limit)
+    try:
+        from . import history_compaction as H
+        measured = H.measured(provider, body)
+        if (
+            isinstance(measured, dict)
+            and measured.get("source") in {"provider_usage", "provider_usage_plus_dsh_growth"}
+            and type(measured.get("tokens")) is int
+            and measured["tokens"] > 0
+        ):
+            capacity["estimatedInputTokens"] = measured["tokens"]
+    except Exception:
+        pass
     if budget := getattr(body, "input_budget", None):
         capacity["budget"] = budget
     run = session.run_id
@@ -436,6 +449,8 @@ def capture(provider, body, *, request_parameters=None):
         memory = capture_memory(session, role, body)
         if getattr(session,'context_view_info',None) and role=='executor' and not getattr(session,'context_summary_active',False):
             row['workingView'] = dict(session.context_view_info)
+        if getattr(session, 'continuation_mode', None) and role == 'executor':
+            row['continuationMode'] = str(session.continuation_mode)[:32]
         assembly = getattr(body, 'context_assembly', None)
         if assembly:
             # Local provenance only; never part of the provider request body.
@@ -539,8 +554,8 @@ def view(ident, query, sv):
                 "context_missing", "所选快照缺失，未用当前设置推测旧轮次", 404
             )
     if snapshot is not None:
-        from .context_evidence import delivery
-        snapshot = dict(snapshot, delivery=delivery(directory, snapshot))
+        from .context_evidence import delivery, usage_summary
+        snapshot = dict(snapshot, delivery=delivery(directory, snapshot), **usage_summary(directory, snapshot))
     return dict(
         **checkpoints,
         snapshot=snapshot,
@@ -552,6 +567,200 @@ def view(ident, query, sv):
         authority=projects.scope(ident),
         preferenceChanges=load_preferences()["changes"][-20:],
         managementNotice="记忆正文、技能安装和规则裁定仍走原管理边界；这里的偏好不能修改授权或规则正文",
+    )
+
+
+def compact_route(ident, body, sv):
+    """手动无损整理会话上下文：立即折叠较早的大体积工具输出，并在必要时安排下轮自动摘要。"""
+    thread = projects.conversation(ident)
+    if thread.get("readonlyEvidence") or thread.get("subtaskOf"):
+        raise W.Problem("managed_context", "受控旁问和子任务的上下文不能由此整理", 403)
+    if thread.get("archived"):
+        raise W.Problem("archived_conversation", "此对话已归档，请恢复后再整理上下文", 409)
+    directory = sv._resolve_sid(ident)
+    if directory is None:
+        return 200, dict(
+            ok=True, compacted=False, prunedToolResults=0, savedBytes=0,
+            estimatedSavedTokens=0, scheduledSummary=False,
+            note="当前会话暂无可整理的历史上下文。",
+        )
+    directory = Path(directory)
+    if W.RT.status(directory).get("active"):
+        raise W.Problem("conversation_busy", "运行中暂不可手动整理，请等当前步骤完成或停止后再整理", 409)
+    state = W.read(directory / "session.json")
+    msgs = state.get("msgs") if isinstance(state, dict) else None
+    if not isinstance(msgs, list) or not msgs:
+        return 200, dict(
+            ok=True, compacted=False, prunedToolResults=0, savedBytes=0,
+            estimatedSavedTokens=0, scheduledSummary=False,
+            note="当前会话暂无可整理的历史消息。",
+        )
+    from types import SimpleNamespace
+    from . import context_view as V, history_compaction as H, task_input
+    from .context_manager import fingerprint as msg_fingerprint
+    from .provider import Msg
+    from .tool_results import FACT_FIELDS
+
+    stub = SimpleNamespace(
+        dir=directory,
+        task_input=state.get("taskInput") or {},
+        context_scope=dict(
+            projectId=thread.get("projectId"),
+            plugins=(thread.get("resourceSnapshot") or {}).get("plugins", []),
+        ),
+    )
+    scope, history_scope, _ = V._scopes(stub)
+    if scope is None:
+        raise W.Problem("context_unavailable", "无法核对当前会话权限范围，未改动上下文", 409)
+    cp_dir = directory / "context-checkpoints"
+    cp_dir.mkdir(exist_ok=True)
+    pruned_count = 0
+    saved_bytes = 0
+    scheduled_summary = False
+    force_summary = bool(isinstance(body, dict) and body.get("forceSummary"))
+    with FileLock(cp_dir / "prepare.lock"):
+        if W.RT.status(directory).get("active"):
+            raise W.Problem("conversation_busy", "运行中暂不可手动整理，请等当前步骤完成或停止后再整理", 409)
+        state = W.read(directory / "session.json")
+        msgs = state.get("msgs") if isinstance(state, dict) else None
+        if not isinstance(msgs, list) or not msgs:
+            return 200, dict(
+                ok=True, compacted=False, prunedToolResults=0, savedBytes=0,
+                estimatedSavedTokens=0, scheduledSummary=False,
+                note="当前会话暂无可整理的历史消息。",
+            )
+        # 只读核对既有检查点边界与已折叠结果，绝不直接改写 context-work-summary.json，
+        # 避免破坏已提交的 retiredGroups / checkpoint 校验链或清掉跨轮 DSH 检查点。
+        existing_source_count = 0
+        committed_prunes = {}
+        summary_file = V.summary_path(stub)
+        if summary_file.is_file():
+            try:
+                loaded_summary = json.loads(read_text(summary_file))
+                if isinstance(loaded_summary, dict):
+                    if type(loaded_summary.get("sourceCount")) is int and loaded_summary["sourceCount"] > 0:
+                        existing_source_count = loaded_summary["sourceCount"]
+                    if isinstance(loaded_summary.get("toolResults"), dict):
+                        committed_prunes = loaded_summary["toolResults"]
+            except (OSError, ValueError):
+                pass
+        try:
+            task_start = task_input.message_start(state, "amend", directory)
+        except Exception:
+            task_start = 0
+        start_idx = max(0, task_start, existing_source_count)
+        manual_file = V.manual_prunes_path(stub)
+        manual_row = {}
+        if manual_file.is_file():
+            try:
+                loaded_manual = json.loads(read_text(manual_file))
+                if (
+                    isinstance(loaded_manual, dict)
+                    and (loaded_manual.get("scope") == scope or loaded_manual.get("historyScope") == history_scope)
+                ):
+                    manual_row = loaded_manual
+            except (OSError, ValueError):
+                manual_row = {}
+        results = dict(manual_row.get("toolResults") or {})
+        tool_indices = [
+            i for i in range(start_idx, len(msgs))
+            if isinstance(msgs[i], dict) and msgs[i].get("role") == "tool"
+        ]
+        # 始终保留最近 2 条工具结果原样，避免影响紧邻续聊的即时证据。
+        protected_tail = set(tool_indices[-2:])
+        protected_fields = {
+            *FACT_FIELDS, "process", "readOutput", "spill", "purpose",
+            "path", "startLine", "endLine", "totalChars", "hasMore", "nextLine",
+            "nextOffset", "next", "nextCursor", "evidenceRevision",
+        }
+        for idx in tool_indices:
+            if idx in protected_tail:
+                continue
+            msg = msgs[idx]
+            content = msg.get("content")
+            if not isinstance(content, str) or len(content) <= 4096:
+                continue
+            # 按线上发送格式（Msg.to_dict）计算指纹，确保与 context_view.project 精确命中。
+            try:
+                wire_msg = Msg.load(msg).to_dict()
+            except Exception:
+                wire_msg = {k: v for k, v in msg.items() if k in {"role", "content", "tool_call_id", "name", "tool_calls"} and v not in (None, [], "")}
+            key = msg_fingerprint(wire_msg)
+            if key in results or key in committed_prunes:
+                continue
+            try:
+                parsed = json.loads(content)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                if parsed.get("modelExcerpt") or parsed.get("compacted"):
+                    continue
+                pruned_obj = dict(parsed)
+                for field, val in list(pruned_obj.items()):
+                    if field in protected_fields:
+                        continue
+                    if isinstance(val, str) and len(val) > 2048:
+                        pruned_obj[field] = val[:1024] + H.PRUNE_MARKER + val[-512:]
+                    elif not isinstance(val, str):
+                        raw_val = json.dumps(val, ensure_ascii=False)
+                        if len(raw_val) > 2048:
+                            pruned_obj[field] = dict(
+                                modelExcerpt=True, truncated=True,
+                                excerpt=raw_val[:1024] + H.PRUNE_MARKER + raw_val[-512:],
+                            )
+                pruned_obj["modelExcerpt"] = True
+                pruned_obj["truncated"] = True
+                if isinstance(pruned_obj.get("definition"), dict):
+                    pruned_obj["definition"] = dict(pruned_obj["definition"], complete=False)
+                pruned_obj["excerptNotice"] = (
+                    "原结果仍完整留档；本条为手动无损折叠视图，需要全文可按 _harnessEvidence 或原文件路径回查。"
+                )
+                candidate = json.dumps(pruned_obj, ensure_ascii=False)
+            else:
+                candidate = content[:1024] + H.PRUNE_MARKER + content[-512:]
+            orig_b = len(content.encode("utf-8"))
+            cand_b = len(candidate.encode("utf-8"))
+            if cand_b < orig_b:
+                results[key] = candidate
+                pruned_count += 1
+                saved_bytes += orig_b - cand_b
+        if pruned_count > 0:
+            atomic_json(
+                manual_file,
+                dict(
+                    version=1,
+                    scope=scope,
+                    historyScope=history_scope,
+                    toolResults=results,
+                ),
+            )
+        meaningful_count = sum(
+            1 for m in msgs[start_idx:]
+            if isinstance(m, dict) and m.get("role") != "system"
+        )
+        if force_summary or (pruned_count == 0 and meaningful_count >= 6):
+            atomic_json(
+                directory / "context-manual-compact.json",
+                dict(requestedAt=time.time(), scope=scope, runId=state.get("run_id")),
+            )
+            scheduled_summary = True
+    est_tokens = saved_bytes // 4
+    if pruned_count > 0 and scheduled_summary:
+        note = f"已无损折叠 {pruned_count} 条旧工具输出（约释放 {est_tokens:,} token），并安排下一轮执行历史摘要整理。"
+    elif pruned_count > 0:
+        note = f"已无损折叠 {pruned_count} 条旧工具输出（约释放 {est_tokens:,} token），原始证据完整留档，下一轮自动生效。"
+    elif scheduled_summary:
+        note = "旧工具输出均已精简；已预约下一轮发送时自动生成无损历史摘要，原始消息不变。"
+    else:
+        note = "当前上下文非常精简，无需额外整理。"
+    return 200, dict(
+        ok=True,
+        compacted=bool(pruned_count > 0 or scheduled_summary),
+        prunedToolResults=pruned_count,
+        savedBytes=saved_bytes,
+        estimatedSavedTokens=est_tokens,
+        scheduledSummary=scheduled_summary,
+        note=note,
     )
 
 

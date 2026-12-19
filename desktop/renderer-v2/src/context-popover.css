@@ -1,0 +1,119 @@
+/* Context popover compaction threshold, KV cache badge & manual compact action — pure design tokens */
+.context-usage-track {
+  position: relative;
+}
+
+.context-usage-bar {
+  height: 8px;
+  display: flex;
+  overflow: hidden;
+  border-radius: var(--radius-full);
+  background: var(--bg-hover);
+}
+
+.context-usage-bar span {
+  flex: none;
+}
+
+.context-usage-trigger-tick {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  width: 2px;
+  transform: translateX(-1px);
+  border-radius: var(--radius-full);
+  background: var(--accent);
+  opacity: 0.85;
+  pointer-events: auto;
+}
+
+.context-usage-footnote {
+  display: block;
+  line-height: 1.45;
+  text-align: start;
+}
+
+.context-cache-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1_5);
+  margin: 0 0 var(--space-1_5);
+}
+
+.context-cache-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: var(--radius-full);
+  background: var(--bg-hover);
+  border: 1px solid var(--border-hairline);
+  color: var(--fg-muted);
+  font-size: var(--text-2xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.context-compact-control {
+  display: grid;
+  gap: var(--space-1);
+  margin-top: var(--space-1_5);
+  padding-top: var(--space-2);
+  border-top: 1px dashed var(--border-hairline);
+  text-align: start;
+}
+
+.context-compact-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  font-size: var(--text-2xs);
+}
+
+.context-compact-header label {
+  font-weight: 500;
+  color: var(--fg-muted);
+}
+
+.context-compact-header strong {
+  color: var(--accent-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.context-compact-note {
+  color: var(--success);
+  text-align: start;
+  line-height: 1.4;
+}
+
+.context-popover-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-top: var(--space-1);
+}
+
+.restored-legacy .context-compact-btn,
+.context-compact-btn {
+  padding: 4px 10px;
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--fg-default);
+  font-size: var(--text-2xs);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.restored-legacy .context-compact-btn:hover:not(:disabled),
+.context-compact-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+
+.restored-legacy .context-compact-btn:disabled,
+.context-compact-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}

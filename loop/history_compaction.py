@@ -309,14 +309,44 @@ def measured(provider, body, capacity=0):
     return dict(tokens=estimate,source=source,exact=False)
 
 
+LARGE_WINDOW_BOUNDARY = 500 * 1024
+LARGE_WINDOW_COMPACT_CAP = 400 * 1024
+DEFAULT_COMPACT_PERCENT = 80
+MIN_COMPACT_PERCENT = 50
+MAX_COMPACT_PERCENT = 95
+
+
+def compact_threshold_percent(session):
+    raw = getattr(session, 'context_compact_percent', DEFAULT_COMPACT_PERCENT)
+    if type(raw) is not int:
+        return DEFAULT_COMPACT_PERCENT
+    return max(MIN_COMPACT_PERCENT, min(MAX_COMPACT_PERCENT, raw))
+
+
+def threshold_for_capacity(capacity, percent=DEFAULT_COMPACT_PERCENT):
+    pct = max(MIN_COMPACT_PERCENT, min(MAX_COMPACT_PERCENT, int(percent))) / 100.0
+    raw = math.floor(capacity * pct)
+    if capacity > LARGE_WINDOW_BOUNDARY:
+        return min(LARGE_WINDOW_COMPACT_CAP, raw)
+    return raw
+
+
 def policy(session, provider, body, capacity):
-    """131072 is INPUT cap, never W including the output reservation."""
+    """131072 is INPUT cap, never W including the output reservation.
+
+    Windows <= 500K use customizable percentage (default 80%).
+    Windows > 500K (up to 1M) default to 400K and enforce 400K as the hard ceiling.
+    """
     from .context_manager import model_window, ContextBlocked
+    pct_int = compact_threshold_percent(session)
     if not capacity:
-        return dict(format=FORMAT, inputCap=0, threshold=0, retainTokens=0)
+        return dict(format=FORMAT, inputCap=0, threshold=0, retainTokens=0,
+                    compactPercent=pct_int, cappedAt400k=False)
     window = model_window(session, provider) or 0
     output = body.get('max_completion_tokens', body.get('max_tokens', 0)) or 0
-    threshold = math.floor(capacity * .8)
+    pct = pct_int / 100.0
+    effective_cap = min(capacity, window) if window else capacity
+    threshold = threshold_for_capacity(effective_cap, pct_int)
     message_budget = capacity
     headroom = None
     if window:
@@ -329,15 +359,20 @@ def policy(session, provider, body, capacity):
             raise ContextBlocked('context_blocked: 模型窗口、输出预留与 DSH headroom 配置无有效输入预算')
         # DSH's absolute reserve suits large windows. Scale it to the usable
         # input for smaller models instead of rejecting an otherwise valid call.
-        headroom = min(65536, math.floor((window - output) * .2))
-        threshold = min(threshold, math.floor(window * .8), window - output - headroom)
+        safety_ratio = max(0.05, 1.0 - pct)
+        headroom = min(65536, math.floor((window - output) * safety_ratio))
+        threshold = min(threshold, window - output - headroom)
         message_budget = min(capacity, window - output)
+    capped_by_400k = effective_cap > LARGE_WINDOW_BOUNDARY and threshold == LARGE_WINDOW_COMPACT_CAP
     retain = math.floor(message_budget * .16)
+    if threshold > 0:
+        retain = min(retain, math.floor(threshold * .45))
     if not 0 <= retain < threshold:
         raise ContextBlocked('context_blocked: DSH 历史保留量必须小于有效触发阈值')
     return dict(format=FORMAT, inputCap=capacity, apiWindow=window or None,
                 reservedOutput=output, headroomTokens=headroom,
-                threshold=threshold, retainTokens=retain)
+                threshold=threshold, retainTokens=retain,
+                compactPercent=pct_int, cappedAt400k=capped_by_400k)
 
 
 def range_end(messages, costs, retain_tokens):

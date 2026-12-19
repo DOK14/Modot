@@ -24,7 +24,7 @@ export function WorkroomVersionReview({ workspace, review, onHandoff }: VersionR
   });
 
   return (
-    <div className="diff-view">
+    <div className="diff-view" data-select-scope="content" tabIndex={-1}>
       {diff.isError ? (
         <p role="alert">{t("差异读取失败。")}<button onClick={() => void diff.refetch()}>{t("重试")}</button></p>
       ) : diff.isPending ? (

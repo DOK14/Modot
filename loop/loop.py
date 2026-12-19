@@ -735,7 +735,7 @@ def run(task: str, provider, registry, verify, *,
         fragments.add('tool-prelude', TOOL_PRELUDE_INSTRUCTION, 900)
         if registry.get("edit_project_file"):
             fragments.add('editing-and-checks', (
-                "\n【编辑与验证】改代码优先 edit_project_file 精准替换，整写不用占位符；误写用原 operationId 调 undo_own_project_write。"
+                "\n【编辑与验证】改代码优先 edit_project_file 精准替换，整写不用占位符；误写可按需开启 recovery 工具组后用原 operationId 调 undo_own_project_write。"
                 "先跑最小复现检查再跑相关回归；额外诊断或宽测调用前标 purpose=exploration，真实验收用 acceptance（已失败的验收不降级为探索）。"
                 "环境或外部依赖受阻时保留证据并收口，不循环重复、不在检查里 stash；收尾按当前版本 verification 回执说明覆盖范围。"
             ), 1000)
@@ -1724,11 +1724,16 @@ def run(task: str, provider, registry, verify, *,
         _u = getattr(reply, "usage", None) or {}
         _rs = getattr(reply, "reasoning", "") or ""
         if _u or _rs:
+            _cache_hit = _u.get("prompt_cache_hit_tokens")
+            if _cache_hit is None and isinstance(_u.get("prompt_tokens_details"), dict):
+                _cache_hit = _u["prompt_tokens_details"].get("cached_tokens")
+            if _cache_hit is None:
+                _cache_hit = _u.get("cache_read_input_tokens")
             rec("llm", turn=turn, model=getattr(provider, "model", ""),
-                prompt_tokens=_u.get("prompt_tokens"),
-                completion_tokens=_u.get("completion_tokens"),
+                prompt_tokens=_u.get("prompt_tokens", _u.get("input_tokens")),
+                completion_tokens=_u.get("completion_tokens", _u.get("output_tokens")),
                 total_tokens=_u.get("total_tokens"),
-                prompt_cache_hit_tokens=_u.get("prompt_cache_hit_tokens"),
+                prompt_cache_hit_tokens=_cache_hit,
                 prompt_cache_miss_tokens=_u.get("prompt_cache_miss_tokens"),
                 # ★ 思考内容进事件流，界面才能「可见但折叠」（对齐 Codex 的 reasoning summary）。
                 #   截断到 3000 字：完整 reasoning 可能上万字，写进 events 会让文件爆掉，

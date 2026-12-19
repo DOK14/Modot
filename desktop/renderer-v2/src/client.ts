@@ -11,6 +11,7 @@ declare global {
       interfaceZoom:(percent?:number)=>Promise<import("./InterfaceZoom").InterfaceZoomSetting>;
       closeBehavior:(value?:"background"|"quit")=>Promise<"background"|"quit">;
       edit:(command:"undo"|"redo"|"cut"|"copy"|"paste"|"selectAll")=>Promise<void>;
+      onSelectAll?: (callback: () => void) => () => void;
       reconnect: () => Promise<{ connected: boolean; restarted: boolean }>;
       request: (r: unknown, attachmentFile?: File) => Promise<{ status: number; body: any }>;
       displayLanguage: (value?: import("./UiLanguage").LanguageChoice) => Promise<import("./UiLanguage").LanguageSetting>;

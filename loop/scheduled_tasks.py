@@ -823,10 +823,14 @@ def _resolve_agent_model_profile(raw_ref):
 def _plan_summary(data, plan):
     view = _plan_view(plan)
     target_label, target_path = _target_display(data, view.get("target") or {})
+    raw_instructions = str(view.get("instructions") or "").strip()
+    instructions = raw_instructions[:2000]
     return dict(
         id=view["id"],
         revision=view["revision"],
         title=view["title"],
+        instructions=instructions,
+        **({"instructionsTruncated": True} if len(raw_instructions) > 2000 else {}),
         enabled=view["enabled"],
         timing=view["timing"],
         timingSummary=_format_timing_summary(view["timing"]),

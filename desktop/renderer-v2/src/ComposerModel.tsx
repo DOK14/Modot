@@ -382,7 +382,7 @@ export function ComposerModel({ control, sessionBudget, budgetDisabled, onResetS
                     title={budgetClamped ? t("原设为 {raw}，实际运行按当前模型上限收紧", { raw: formatLimit(sessionBudget) }) : undefined}
                   >
                     {sessionBudget === 0
-                      ? (effectiveCeiling ? t("自动（{limit}）", { limit: formatCompactTokens(effectiveCeiling) }) : t("自动"))
+                      ? (effectiveCeiling ? t("自动（{limit}）", { limit: formatCompactTokens(Math.min(effectiveCeiling, 256 * 1024)) }) : t("自动"))
                       : budgetClamped
                         ? <span className="composer-model-limit-clamped">{formatLimit(effectiveCeiling)}<span className="composer-model-limit-badge">{t("按模型收紧")}</span></span>
                         : formatLimit(sessionBudget)}

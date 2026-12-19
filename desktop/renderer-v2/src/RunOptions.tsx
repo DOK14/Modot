@@ -19,14 +19,14 @@ export function RunOptions({
         <input
           type="number"
           min={1024}
-          max={2000000}
+          max={1048576}
           placeholder="使用模型配置"
           value={value.ctx ?? ""}
           onChange={(e) =>
             onChange({
               ...value,
               ctx: e.target.value
-                ? Math.max(1024, Math.min(2000000, Number(e.target.value)))
+                ? Math.max(1024, Math.min(1048576, Number(e.target.value)))
                 : undefined,
             })
           }

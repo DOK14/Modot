@@ -2974,7 +2974,7 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
   const holdTailHeadForExit = stageHoldingReply && beforeStageGroups.length === 0;
 
   return <AnswerCitations conversationId={conversationId} accessVersion={scope.error?undefined:scope.data?.revision}>
-    <MessageArtifacts conversationId={conversationId} open={onArtifact}><div className="conversation-timeline">
+    <MessageArtifacts conversationId={conversationId} open={onArtifact}><div className="conversation-timeline" data-select-scope="content" tabIndex={-1}>
     {leadingSegments.map(renderSegment)}
     {showPreInterjectionRail && (
       <ExpelledStepsSlot

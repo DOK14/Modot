@@ -378,6 +378,29 @@ function RequestParameters({ snapshot }: { snapshot: ContextSnapshot }) {
   </section>;
 }
 
+function snapshotInputTokens(snapshot: ContextSnapshot): { tokens: number; observed: boolean } | undefined {
+  if (typeof snapshot.promptTokens === "number" && snapshot.promptTokens > 0) {
+    return { tokens: snapshot.promptTokens, observed: true };
+  }
+  const capacity = snapshot.capacity;
+  if (!capacity) return undefined;
+  if (typeof capacity.estimatedInputTokens === "number" && capacity.estimatedInputTokens > 0) {
+    return { tokens: capacity.estimatedInputTokens, observed: false };
+  }
+  return {
+    tokens: Math.max(0, (capacity.inputTokens || 0) + (capacity.toolTokens || 0) + (capacity.protocolTokens || 0)),
+    observed: false,
+  };
+}
+
+function capacityInputTokens(capacity: ContextSnapshot["capacity"]): number {
+  if (!capacity) return 0;
+  if (typeof capacity.estimatedInputTokens === "number" && capacity.estimatedInputTokens > 0) {
+    return capacity.estimatedInputTokens;
+  }
+  return Math.max(0, (capacity.inputTokens || 0) + (capacity.toolTokens || 0) + (capacity.protocolTokens || 0));
+}
+
 // `snapshot` 由后端 `context_inspection.py` 保存，身份与版本绑定此次请求。
 // `prepared` 只能证明请求已构建，输出证据通过独立入口核对。
 function RequestSnapshot({ snapshot, conversationId }: { snapshot: ContextSnapshot; conversationId: string }) {
@@ -385,10 +408,11 @@ function RequestSnapshot({ snapshot, conversationId }: { snapshot: ContextSnapsh
   const capacity = snapshot.capacity;
   const [checkpointOpen, setCheckpointOpen] = useState(false);
   const checkpointSummaryId = useId();
-  const capacityPct = capacity && capacity.capacity && capacity.capacity > 0
-    ? Math.min(100, Math.max(0, (capacity.estimatedTotal / capacity.capacity) * 100))
+  const inputUsage = snapshotInputTokens(snapshot);
+  const capacityPct = inputUsage && capacity?.capacity && capacity.capacity > 0
+    ? Math.max(0, (inputUsage.tokens / capacity.capacity) * 100)
     : undefined;
-  const capacityTone = capacityPct === undefined ? undefined : capacityPct >= 92 ? "danger" : capacityPct >= 78 ? "warning" : "normal";
+  const capacityTone = capacityPct === undefined ? undefined : capacityPct >= 90 ? "danger" : capacityPct >= 60 ? "warning" : "normal";
   return <article className="context-inspection-snapshot" aria-label="所选请求快照">
     <div className="context-inspection-overview">
       <header className="context-inspection-overview-head">
@@ -405,28 +429,37 @@ function RequestSnapshot({ snapshot, conversationId }: { snapshot: ContextSnapsh
       <div className="context-inspection-meta-strip">
         <span className="context-inspection-chip"><code>{snapshot.model.name}</code></span>
         <span className="context-inspection-chip">{snapshot.messageCount} 条请求消息</span>
+        {typeof snapshot.cacheHitRate === "number" && (
+          <span className="context-inspection-chip">
+            KV 缓存命中 {(snapshot.cacheHitRate * 100).toFixed(1)}%
+            {typeof snapshot.cacheHitTokens === "number" && typeof snapshot.promptTokens === "number" && (
+              <> ({snapshot.cacheHitTokens.toLocaleString()} / {snapshot.promptTokens.toLocaleString()})</>
+            )}
+          </span>
+        )}
       </div>
       <RequestParameters snapshot={snapshot}/>
-      {capacity?.budget ? <InputBudgetDetails budget={capacity.budget}/> : capacity && (
+      {capacity && inputUsage && (
         <div className="context-inspection-capacity" data-tone={capacityTone}>
           <div className="context-inspection-capacity-head">
-            <span>请求容量{capacity.estimated ? "估算" : "计数"}</span>
+            <span>{inputUsage.observed ? "实际输入用量" : "估算输入用量"}</span>
             <strong>
-              {capacity.estimatedTotal.toLocaleString()} / {capacity.capacity?.toLocaleString() || "窗口未知"} token
+              {inputUsage.tokens.toLocaleString()} / {capacity.capacity?.toLocaleString() || "窗口未知"} token
               {capacityPct !== undefined && <small> ({capacityPct.toFixed(1)}%)</small>}
             </strong>
           </div>
           {capacityPct !== undefined && (
             <div className="context-inspection-capacity-bar" role="presentation">
-              <span style={{ width: `${capacityPct.toFixed(1)}%` }} />
+              <span style={{ width: `${Math.min(100, capacityPct).toFixed(1)}%` }} />
             </div>
           )}
           <div className="context-inspection-capacity-meta">
-            <span>输出预留 {capacity.outputReservationKnown ? capacity.reservedOutput.toLocaleString() : "未知"}</span>
+            <span>输出预留 {capacity.outputReservationKnown ? capacity.reservedOutput.toLocaleString() : "未知"}（不计入已占上文）</span>
             <span>安全余量 {capacity.safetyReserve.toLocaleString()}</span>
           </div>
         </div>
       )}
+      {capacity?.budget && <InputBudgetDetails budget={capacity.budget}/>}
       {snapshot.checkpointId && <>
         <p className="context-inspection-checkpoint-link">
           <span>此请求使用的检查点 <code>{snapshot.checkpointId}</code></span>
@@ -599,8 +632,10 @@ function CheckpointStrategy({ strategy }: { strategy: string }) {
 
 // 使用历史检查点记录的用量与保留数；前后任一估算项都会标注估算。
 function CheckpointSummary({ checkpoint, usedByRequest }: { checkpoint: ContextCheckpoint; usedByRequest: boolean }) {
+  const beforeInput = capacityInputTokens(checkpoint.before);
+  const afterInput = capacityInputTokens(checkpoint.after);
   return <>
-    <p>{new Date(checkpoint.at * 1000).toLocaleString()} · {roleLabel(checkpoint.role)} · {checkpoint.before.estimatedTotal.toLocaleString()} → {checkpoint.after.estimatedTotal.toLocaleString()} token{(checkpoint.before.estimated || checkpoint.after.estimated) && "（估算）"}</p>
+    <p>{new Date(checkpoint.at * 1000).toLocaleString()} · {roleLabel(checkpoint.role)} · 输入 {beforeInput.toLocaleString()} → {afterInput.toLocaleString()} token{(checkpoint.before.estimated || checkpoint.after.estimated) && "（估算）"}</p>
     <p><CheckpointStrategy strategy={checkpoint.strategy}/></p>
     <p>保留 {checkpoint.preservedUserMessages} 条用户原文 · {checkpoint.actionReferences} 个历史动作引用</p>
     <p>检查点 <code>{checkpoint.id}</code> · 轮次 <code>{checkpoint.runId}</code></p>

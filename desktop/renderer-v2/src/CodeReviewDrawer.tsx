@@ -376,7 +376,7 @@ export function CodeReviewDrawer({conversationId,runId,running,initial,bookmark,
           <button aria-label={`关闭 ${tab.target.file.path} · ${sideTitle[tab.view]}`} onClick={()=>closeTab(tab.key)}>×</button>
         </div>)}
       </nav>}
-      {viewer&&<div className="review-reading-area" onContextMenu={event=>{
+      {viewer&&<div className="review-reading-area" data-select-scope="content" tabIndex={-1} onContextMenu={event=>{
         const line = workroomLine(event.target);
         const view = readings.current.get(viewerKey)?.view ?? initialReading.view;
         if (d?.id===viewer.id && line && (view==="diff" || view==="after"))

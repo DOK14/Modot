@@ -792,11 +792,12 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     return selected;
   }
   // 所有新建入口共用草稿与创建检查，避免同时登记同一个编辑起点。
+  // 单会话的上下文上限/压缩比例保存仅作用于当前会话的下一轮发送，不阻塞左侧全局「新聊天 / 新建项目」，避免修改滑块时左侧栏抖动。
   function getNewChatBlockedReason() {
     if (creatingChat.current) return t("正在创建会话，请稍候。");
     if (folderOpening.current) return t("正在准备项目，请稍候。");
     if (isSubmitting(inputOwner)) return t("正在提交，请稍候。");
-    if (scopeBusy) return t("正在保存设置，请稍候。");
+    if (projectBusy) return t("正在保存设置，请稍候。");
     return "";
   }
   const newChatBlockedReason = getNewChatBlockedReason();
@@ -896,25 +897,40 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   const chosen=execution.data?.next||newExecution;
   useEffect(()=>{setContextOpen(false);setWorkflowPane("records");},[selected]);
   // 新对话只更新默认偏好；已有会话携带配置 revision 保存下一轮偏好，以识别并发修改。
-  async function saveContextLimit(contextLimit:number){
+  async function saveExecutionPatch(patch: Partial<Pick<ExecutionConfig, "contextLimit" | "compactThresholdPercent">>){
     const owner=selected;setExecutionBusy(true,owner);
-    const config={...chosen,contextLimit};
+    const config={...chosen,...patch};
     try{
       if(owner){
         const url=`${base}/threads/${owner}/execution`;
-        const persist=(next:ExecutionConfig)=>api<ExecutionView>(url,executorBody(next));
+        const persist=async (next:ExecutionConfig)=>{
+          const saved=await api<ExecutionView>(url,executorBody(next));
+          queryClient.setQueryData(["execution",owner],saved);
+          return saved;
+        };
+        const normField=(row:Partial<ExecutionConfig>,k:keyof typeof patch)=>
+          k==="contextLimit"?(row.contextLimit??0):(row.compactThresholdPercent??80);
         try { return (await persist(config)).next; }
         catch(error){
-          if(!(error instanceof APIError)||error.code!=="execution_changed")throw error;
-          const {next}=await api<ExecutionView>(url);
-          if(next.contextLimit===contextLimit)return next;
-          if(next.contextLimit!==chosen.contextLimit)throw error;
-          return (await persist({...next,contextLimit})).next;
-        }finally{await execution.refetch();}
+          if(!(error instanceof APIError)||error.code!=="execution_changed"){
+            void queryClient.invalidateQueries({queryKey:["execution",owner]});
+            throw error;
+          }
+          const latest=await api<ExecutionView>(url);
+          queryClient.setQueryData(["execution",owner],latest);
+          const {next}=latest;
+          const alreadyMatched = Object.entries(patch).every(([k,v]) => normField(next, k as keyof typeof patch) === v);
+          if(alreadyMatched)return next;
+          const conflicted = Object.entries(patch).some(([k]) => normField(next, k as keyof typeof patch) !== normField(chosen, k as keyof typeof patch));
+          if(conflicted)throw error;
+          return (await persist({...next,...patch})).next;
+        }
       }
       const value=executorConfig(config);setNewExecution(value);return value;
     }finally{setExecutionBusy(false,owner);}
   }
+  const saveContextLimit = (contextLimit:number) => saveExecutionPatch({ contextLimit });
+  const saveCompactPercent = (compactThresholdPercent:number) => saveExecutionPatch({ compactThresholdPercent });
   async function changePolicy(value: PermissionMode) {
     const owner = selected;
     const draftOwner = inputOwner;
@@ -1175,7 +1191,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     onConversationDeleted={onConversationDeleted}
     conversationActive={chatActive}
     onCloseDrawer={sidebarDrawerOpen?onHideSidebar:undefined} onManageProjects={openProjectCreation}
-    scopeBusy={scopeBusy} newChatBlockedReason={newChatBlockedReason} seen={seen} onChanged={()=>conversations.refetch()} error={conversations.error?.message}/>;
+    scopeBusy={projectBusy} newChatBlockedReason={newChatBlockedReason} seen={seen} onChanged={()=>conversations.refetch()} error={conversations.error?.message}/>;
   const visibleImport = useMemo(() => repositoryImportIssue(visibleHistory?.events ?? []), [visibleHistory?.events]);
   const importIssue = thread && !pendingApproval && !history.error && !thread.readonlyEvidence && !thread.subtaskOf && !thread.archived &&
     (!historyBefore || visibleImport?.ssh) ? visibleImport : undefined;
@@ -1389,9 +1405,11 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
             setContextOpen(true);
           }}/>
         <LegacyContextButton key={selected} id={selected} runId={thread?.runtime?.run_id} limit={chosen.contextLimit||0}
+          compactPercent={chosen.compactThresholdPercent??80}
           modelWindow={modelInputCeiling(models.data?.effective?.main?.capabilities)}
-          disabled={scopeBusy||!!thread?.subtaskOf||!!thread?.readonlyEvidence||!!thread?.archived||!!selected&&!execution.data}
-          onLimitChange={saveContextLimit} onDetails={()=>{
+          active={!!(runtime?.active&&!nativeEnd)}
+          disabled={projectBusy||!!thread?.subtaskOf||!!thread?.readonlyEvidence||!!thread?.archived||!!selected&&!execution.data}
+          onLimitChange={saveContextLimit} onCompactPercentChange={saveCompactPercent} onExecutionPatch={saveExecutionPatch} onDetails={()=>{
             openConversationDetails();
             setContextOpen(true);
           }}/>

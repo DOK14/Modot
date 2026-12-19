@@ -37,6 +37,7 @@ import {BrowserPane} from "./BrowserPane";
 import { ATLAS_SIDECAR_CHANGED_EVENT, readAtlasSidecarActivity, type AtlasActivity, type AtlasFocusRequest, type AtlasOpenTarget } from "./workroomAtlasData";
 import type { AtlasSharedOpened, Conversation, Project } from "./generated";
 import type { WorkroomBindingRequest } from "./useProjectWorkroomBinding";
+import { installScopedSelectAll, performScopedSelectAll } from "./scopedSelectAll";
 import "./workroom-link-pages.css";
 const WorkroomPage=lazy(()=>import("./WorkroomPage"));
 const AtlasApplicationPage=lazy(()=>import("./AtlasApplicationPage"));
@@ -48,8 +49,7 @@ const DesignGallery=lazy(()=>import('./DesignGallery'));
 
 // 菜单命令由应用壳交给工作间或会话。`serial` 每次递增，区分连续两次相同操作。
 export type ChromeCommand = { action: "new-chat" | "new-project" | "workspace" | "right-sidebar" | "history"; serial: number };
-const menus = {file:"文件", edit:"编辑", view:"视图", help:"帮助"} as const;
-const editCommands = {undo:"撤销", redo:"重做", cut:"剪切", copy:"复制", paste:"粘贴", selectAll:"全选"} as const;
+const menus = {file:"文件", view:"视图", help:"帮助"} as const;
 const helpPages = {shortcuts:"快捷键", about:"关于 Modot"} as const;
 
 // 从本机保存的选择恢复当前会话，将同一身份传给应用设置和应用壳。
@@ -78,6 +78,16 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
   const {toast} = useToast();
   const {preferences,updatePreferences,zoom,theme,openSettingsAt,closeSettings,settingsPage,catalogRequest}=useApplicationSettings();
   useEffect(()=>{window.workbench.chromeTheme(theme).catch(()=>{});},[theme]);
+  useEffect(() => {
+    const cleanupKey = installScopedSelectAll();
+    const cleanupMenu = window.workbench.onSelectAll?.(() => {
+      if (!performScopedSelectAll({ preferContextMenu: true })) void window.workbench.edit("selectAll").catch(() => {});
+    });
+    return () => {
+      cleanupKey();
+      cleanupMenu?.();
+    };
+  }, []);
   const [memoryVisited,setMemoryVisited]=useState(false),[extensionsVisited,setExtensionsVisited]=useState(false),[atlasVisited,setAtlasVisited]=useState(false);
   const [atlasEntry, setAtlasEntry] = useState<{ target?: AtlasOpenTarget }>();
   const dismissAtlasEntry = useCallback(() => setAtlasEntry(undefined), []);
@@ -195,24 +205,12 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
     }
   }
   const titlebar = useRef<HTMLElement>(null);
-  const editable = useRef<HTMLElement | null>(null);
-  const [canEdit, setCanEdit] = useState(false);
-  const editableSelector = 'textarea:not([readonly]):not([disabled]),input:is([type="text"],[type="search"],[type="url"],:not([type])):not([readonly]):not([disabled]),[contenteditable="true"]';
   useEffect(() => saveJSON("conversation-left-open", leftOpen), [leftOpen]);
   useEffect(() => {
-    // 在标题栏菜单打开前跟踪原可编辑元素，用于后续原生编辑命令。
-    function focus(event: FocusEvent) {
-      const target = event.target as HTMLElement;
-      if (titlebar.current?.contains(target)) return;
-      const field = target.closest<HTMLElement>(editableSelector);
-      editable.current = field;
-      setCanEdit(!!field);
-    }
     // 标题栏之外的指针操作退出已展开菜单。
     function close(event: PointerEvent) { if (!titlebar.current?.contains(event.target as Node)) setMenu(""); }
-    document.addEventListener("focusin", focus);
     document.addEventListener("pointerdown", close);
-    return () => {document.removeEventListener("focusin", focus);document.removeEventListener("pointerdown", close);};
+    return () => {document.removeEventListener("pointerdown", close);};
   }, []);
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
@@ -374,22 +372,6 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
   function dispatchChrome(action: ChromeCommand["action"]) {
     if (!switchSurface(action === "workspace" ? "workbench" : "agent")) return;
     setCommand(old => ({action,serial:(old?.serial ?? 0)+1}));
-  }
-  // 应用菜单会取得焦点；先记住原输入框，执行编辑命令前再确认它仍可交互。
-  function captureEditTarget() {
-    const active = document.activeElement;
-    const field = active?.closest<HTMLElement>(editableSelector);
-    if(field)editable.current=field;
-    else if(!active||!titlebar.current?.contains(active))editable.current=null;
-    setCanEdit(!!editable.current?.isConnected && !editable.current.closest("[inert],[hidden]"));
-  }
-  // 原焦点元素仍在活动界面时才交给宿主编辑；编辑选择全部使用输入框原选择能力。
-  function editField(id: Parameters<typeof window.workbench.edit>[0]) {
-    const target=editable.current;
-    if(!target?.isConnected||target.closest("[inert],[hidden]"))return;
-    target.focus({preventScroll:true});
-    if(id==="selectAll"&&(target instanceof HTMLTextAreaElement||target instanceof HTMLInputElement))target.select();
-    else void window.workbench.edit(id).catch(()=>{});
   }
   const navEntries = builtinApplications.map(entry=>[entry.id,entry.name] as const);
   const panelDisabled = !!settingsPage || surface !== "agent";
@@ -643,7 +625,7 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
           <><button type="button" className="conversation-sidebar-toggle" disabled={panelDisabled} aria-label={leftOpen?t("收起会话侧栏"):t("展开会话侧栏")} aria-expanded={leftOpen} aria-controls="conversation-sidebar" onClick={()=>{setMenu("");setLeftOpen(open=>!open);}}><UiIcon name="sidebar"/></button>
           {(!leftOpen || panelDisabled) && <strong className="application-brand">Modot</strong>}</>}
         <nav aria-label={t("应用菜单")}>{(Object.keys(menus) as (keyof typeof menus)[]).map(id=><div className="application-menu" key={id}>
-          <button type="button" data-app-menu={id} aria-expanded={menu===id} onPointerDown={id==="edit"?captureEditTarget:undefined} onClick={()=>{if(id==="edit")captureEditTarget();setMenu(menu===id?"":id);}}>{t(menus[id])}</button>
+          <button type="button" data-app-menu={id} aria-expanded={menu===id} onClick={()=>setMenu(menu===id?"":id)}>{t(menus[id])}</button>
           {menu===id&&<div className="application-menu-items" aria-label={t("{name}菜单",{name:t(menus[id])})}>
             {id==="file"&&<>
               {menuButton("new-chat","新建对话",()=>dispatchChrome("new-chat"),!!newChatBlockedReason,newChatBlockedReason?"menu-new-chat-status":undefined)}
@@ -651,7 +633,6 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
               {menuButton("new-project","新建项目",()=>dispatchChrome("new-project"))}
               {menuButton("workspace","打开工作区",()=>dispatchChrome("workspace"))}
             </>}
-            {id==="edit"&&(Object.keys(editCommands) as (keyof typeof editCommands)[]).map(command=>menuButton(command,editCommands[command],()=>editField(command),!canEdit))}
             {id==="view"&&<>
               <InterfaceZoomControl zoom={zoom} className="application-menu-zoom"/>
               <label className="application-menu-zoom">

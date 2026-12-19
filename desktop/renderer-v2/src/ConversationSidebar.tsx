@@ -855,7 +855,7 @@ export function ConversationSidebar({
       <button type="button" aria-pressed={!archived && onlyActive} onClick={() => { setArchived(false); setOnlyActive(true); setSearchCollapsed(new Set()); }}>{t("进行中")}</button>
       <button type="button" aria-pressed={archived} onClick={() => { setArchived(true); setOnlyActive(false); setSearchCollapsed(new Set()); }}>{t("已归档")}</button>
     </div>
-    <p id={newChatStatusId} className="sidebar-new-chat-status" role="status">{newChatBlockedReason}</p>
+    <p id={newChatStatusId} className="sr-only" role="status">{newChatBlockedReason}</p>
     {entries}
     {onSkills && <button id="openskills" className="sitem" type="button" onClick={onSkills}>{t("装了什么")}</button>}
     {archived && <small className="sidebar-archive-state">{!query && !matchCount && !error ? "暂无已归档的会话" : t("已归档的会话")}</small>}

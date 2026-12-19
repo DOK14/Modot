@@ -112,3 +112,6 @@
   max-height:100%;
   border-radius:var(--radius-md);
 }
+[data-select-scope]:focus {
+  outline:none;
+}

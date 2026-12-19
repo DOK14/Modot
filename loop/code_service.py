@@ -1444,19 +1444,33 @@ def _inspect_code(thread_id, resource_id, ws, args, *, project_view, stopped, re
     )
 
 
+_RE_LOOKS_LIKE_REGEX = re.compile(
+    r"(?<!\\)\||\\(?:d|w|s|b|D|W|S)\b|\.\*|\.\+|\[[^\]\n]{1,32}\]|\([^)\n]*\|[^)\n]*\)"
+)
+
+
 def _search_code(ws, args, stopped):
     from . import baseline, project_text
 
     query = args.get("query")
     path = args.get("relative_path", ".")
     limit = args.get("limit", 20)
+    use_regex = args.get("regex", False)
+    if type(use_regex) is not bool:
+        raise W.Problem("invalid_arguments", "regex 参数必须是布尔值（默认 false 为字面搜索）")
     context_lines = args.get('context_lines', 0)
     if type(context_lines) is not int or not 0 <= context_lines <= 20:
         raise W.Problem('invalid_arguments', 'context_lines允许0–20行；总输出有界，截断后可续查')
     offset = args.get("offset", 0)
     cursor = args.get('cursor')
     if not isinstance(query, str) or not query.strip() or len(query) > 200 or "\n" in query or "\r" in query:
-        raise W.Problem("invalid_arguments", "query 需要 1–200 个字符的非空单行字面文本")
+        raise W.Problem("invalid_arguments", "query 需要 1–200 个字符的非空单行文本")
+    pattern = None
+    if use_regex:
+        try:
+            pattern = re.compile(query)
+        except re.error as err:
+            raise W.Problem("invalid_arguments", f"正则表达式无效：{err}")
     if not isinstance(path, str):
         raise W.Problem("invalid_arguments", "relative_path 需要目录或文件的相对路径字符串")
     if type(limit) is not int or not 1 <= limit <= 30:
@@ -1501,7 +1515,7 @@ def _search_code(ws, args, stopped):
                 names.pop(key, None)
         paths = names.values()
     paths = sorted(set(paths))
-    query_key = W.digest(json.dumps([str(root), scope.relative_to(root).as_posix(), query], ensure_ascii=False).encode())
+    query_key = W.digest(json.dumps([str(root), scope.relative_to(root).as_posix(), query, bool(use_regex)], ensure_ascii=False).encode())
     listing_key = W.digest(json.dumps(paths, ensure_ascii=False).encode())
     first_line, expected_file = 1, None
     prior_skips = 0
@@ -1544,6 +1558,8 @@ def _search_code(ws, args, stopped):
                       pageCoverage='partial' if index is not None else 'has_skips' if skips else 'complete')
         if skips:
             result.update(skippedFileCount=skips, skippedByReason=skipped, coverageNote='跳过的文件未验证是否命中；原因按本页统计')
+        if not matches and index is None and not use_regex and _RE_LOOKS_LIKE_REGEX.search(query):
+            result['hint'] = '当前为字面搜索（regex=false），未找到完全一致的字面文本；如果这是正则表达式模式，请传 regex=true 重搜。'
         if stream_position:
             result.update(nextCursor=stream_position, truncationReason=reason)
             return result
@@ -1599,7 +1615,8 @@ def _search_code(ws, args, stopped):
                 found, revision, consumed, reason, position = project_text.search(
                     ws, relative, query, context_lines, limit-len(matches), 14000-result_chars,
                     project_text.SCAN_BYTES-size, deadline, stopped, index, query_key+listing_key,
-                    prior_skips + sum(skipped.values()), stream_cursor if index == offset else None)
+                    prior_skips + sum(skipped.values()), stream_cursor if index == offset else None,
+                    regex=pattern)
                 size += consumed
                 scanned += 1
                 if found:
@@ -1651,7 +1668,12 @@ def _search_code(ws, args, stopped):
                     raise W.Problem('cancelled', '代码搜索已取消', 409)
                 if time.monotonic() >= deadline:
                     return page(index, number, revision or W.digest(raw), 'time')
-            at = content.find(query)
+            line_text = content.removesuffix("\r")
+            if pattern is not None:
+                found_match = pattern.search(line_text)
+                at = found_match.start() if found_match is not None else -1
+            else:
+                at = line_text.find(query)
             if at >= 0:
                 revision = revision or W.digest(raw)
                 if not checked_match:
@@ -1664,7 +1686,7 @@ def _search_code(ws, args, stopped):
                 if len(matches) >= limit:
                     return page(index, number, revision, 'matches')
                 match = dict(path=relative, line=number,
-                             text=content.removesuffix("\r")[max(0, at - 100):at + 260])
+                             text=line_text[max(0, at - 100):at + 260])
                 if context_lines:
                     start = max(1, number-context_lines)
                     excerpt='\n'.join(lines[start-1:number+context_lines])

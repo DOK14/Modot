@@ -729,6 +729,12 @@
         "historyThreshold": {
           "type": "number"
         },
+        "compactThresholdPercent": {
+          "type": "number"
+        },
+        "cappedAt400k": {
+          "type": "boolean"
+        },
         "deferred": {
           "type": "array",
           "items": {
@@ -811,6 +817,9 @@
           "type": "number"
         },
         "estimatedTotal": {
+          "type": "number"
+        },
+        "estimatedInputTokens": {
           "type": "number"
         },
         "capacity": {
@@ -1085,6 +1094,53 @@
         },
         "requestParameters": {
           "$ref": "#/$defs/ContextRequestParameters"
+        },
+        "continuationMode": {
+          "type": "string"
+        },
+        "promptTokens": {
+          "type": "number"
+        },
+        "cacheHitTokens": {
+          "type": "number"
+        },
+        "cacheHitRate": {
+          "type": "number"
+        }
+      }
+    },
+    "ContextManualCompactResult": {
+      "type": "object",
+      "required": [
+        "ok",
+        "compacted",
+        "prunedToolResults",
+        "savedBytes",
+        "estimatedSavedTokens",
+        "scheduledSummary",
+        "note"
+      ],
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "compacted": {
+          "type": "boolean"
+        },
+        "prunedToolResults": {
+          "type": "number"
+        },
+        "savedBytes": {
+          "type": "number"
+        },
+        "estimatedSavedTokens": {
+          "type": "number"
+        },
+        "scheduledSummary": {
+          "type": "boolean"
+        },
+        "note": {
+          "type": "string"
         }
       }
     },
@@ -1190,6 +1246,9 @@
           ]
         },
         "contextLimit": {
+          "type": "number"
+        },
+        "compactThresholdPercent": {
           "type": "number"
         },
         "parallelRoles": {

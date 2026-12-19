@@ -156,7 +156,7 @@ export default function LinkedFileReview({target,visible,onReview}:{
         ? <EditorView key={content.data.revision} editorRef={editor} path={file.path}
             value={displayText} theme={theme==="light"?"light":"dark"} codeSize={preferences.codeSize??12}
             lineJump={visible&&target.line?{line:target.line,serial:1}:undefined} onLine={setLine} readOnly/>
-        : isMarkdown ? <div className="linked-file-markdown md"><Message text={displayText}/></div>
+        : isMarkdown ? <div className="linked-file-markdown md" data-select-scope="content" tabIndex={-1}><Message text={displayText}/></div>
         : <StaticPreview text={displayText} name={displayName} svg={isSvg}/>
     )}
     {content.data&&!content.error&&isPaged&&(
