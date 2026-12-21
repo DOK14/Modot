@@ -34,6 +34,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import subprocess
 from pathlib import Path
 
@@ -126,6 +127,12 @@ def _kill_tree(p) -> None:
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)],
                            capture_output=True, timeout=5)
             return
+        if os.name == "posix":
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+                return
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
     except Exception:
         pass
     try:
@@ -167,11 +174,16 @@ def run(event: str, payload: dict, repo_root: Path, timeout: float = 15.0) -> li
         p = None
         try:
             env, _ = netguard.for_child()
+            shell_argv = (
+                [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c", str(cmd)]
+                if os.name == "nt"
+                else ["/bin/sh", "-c", str(cmd)]
+            )
             p = safe_executor.popen(
-                [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c", str(cmd)], shell=False, cwd=str(repo_root), env=env,
+                shell_argv, shell=False, cwd=str(repo_root), env=env,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, text=True, encoding="utf-8",
-                errors="replace")
+                errors="replace", start_new_session=os.name != "nt")
             _o, _e = p.communicate(json.dumps(payload, ensure_ascii=False),
                                    timeout=timeout)
             item["rc"] = p.returncode

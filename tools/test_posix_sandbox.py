@@ -103,16 +103,47 @@ print("diagnostic", file=sys.stderr)
         W.stop_process(run["id"])
         self.assertEqual(self.wait(run)["process"]["state"], "interrupted")
 
-    def test_force_isolated_overrides_full_access_and_rejects_named_environment(self):
-        from loop import permissions
+    def test_force_isolated_overrides_full_access_and_reuses_named_environment(self):
+        from loop import permissions, verification_workspace as pool
         permissions.change_preset(dict(mode="full", confirm=True, expectedRevision=permissions.profile()["revision"]))
         run = W.launch(self.workspace, ["/bin/sh", "-c", "echo trial > proof"], force_isolated=True)
         self.assertEqual(self.wait(run)["process"]["exitCode"], 0)
         self.assertFalse((self.project / "proof").exists())
-        with self.assertRaises(W.Problem) as denied:
-            W.launch(self.workspace, ["/bin/sh", "-c", "exit 0"], force_isolated=True,
-                     workspace_scope=("session", "run", str(self.project)), environment_id="new")
-        self.assertEqual(denied.exception.code, "sandbox_unavailable")
+        scope = ("session", "task:env", str(self.project))
+        first = W.launch(
+            self.workspace,
+            ["/bin/sh", "-c", 'echo cached > "$MODOT_TEST_ENV/state.txt"'],
+            force_isolated=True,
+            workspace_scope=scope,
+            environment_id="new",
+        )
+        self.assertEqual(self.wait(first)["process"]["exitCode"], 0)
+        env_id = first["environmentId"]
+        self.assertTrue(env_id)
+        second = W.launch(
+            self.workspace,
+            ["/bin/sh", "-c", 'cat "$MODOT_TEST_ENV/state.txt"'],
+            force_isolated=True,
+            workspace_scope=scope,
+            environment_id=env_id,
+        )
+        page = self.wait(second)
+        self.assertEqual(page["process"]["exitCode"], 0, page)
+        self.assertEqual(page["text"].strip(), "cached")
+        listing = pool.environments(scope)
+        self.assertEqual(len(listing["environments"]), 1)
+        self.assertEqual(listing["environments"][0]["environmentId"], env_id)
+        self.assertEqual(listing["environments"][0]["preparedEntryCount"], 1)
+        pool.environments(scope, env_id, remove=True)
+        with self.assertRaises(W.Problem) as missing:
+            W.launch(
+                self.workspace,
+                ["/bin/sh", "-c", "exit 0"],
+                force_isolated=True,
+                workspace_scope=scope,
+                environment_id=env_id,
+            )
+        self.assertEqual(missing.exception.code, "environment_unavailable")
 
     def test_seatbelt_paths_are_data_and_command_arguments_stay_separate(self):
         from loop import posix_sandbox as sandbox

@@ -1,13 +1,139 @@
-"""Command-scoped FUSE projection of the existing transactional project view."""
+"""Command-scoped FUSE projection of the existing transactional project view.
+
+Each FUSE mount runs in its own lightweight helper subprocess over an inherited Unix
+socketpair, avoiding libfuse/macFUSE process-global signal-handler collisions when
+multiple sandbox drafts are mounted concurrently.
+"""
+
 import errno
 from functools import wraps
+import json
 import os
 from pathlib import Path
+import socket
 import stat
+import struct
 import subprocess
 import sys
 import threading
 import time
+
+_HEADER = struct.Struct("!II")
+
+
+def _recv_exact(sock, size):
+    buf = bytearray()
+    while len(buf) < size:
+        chunk = sock.recv(size - len(buf))
+        if not chunk:
+            raise EOFError("fuse rpc closed")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _send_msg(sock, meta, payload=b""):
+    meta_bytes = json.dumps(meta, separators=(",", ":")).encode("utf-8")
+    sock.sendall(_HEADER.pack(len(meta_bytes), len(payload)) + meta_bytes + payload)
+
+
+def _recv_msg(sock):
+    meta_len, payload_len = _HEADER.unpack(_recv_exact(sock, _HEADER.size))
+    meta = json.loads(_recv_exact(sock, meta_len).decode("utf-8"))
+    payload = _recv_exact(sock, payload_len) if payload_len else b""
+    return meta, payload
+
+
+def _serve_fuse_subprocess(sock_fd, target):
+    from mfusepy import FUSE, FuseOSError, Operations
+
+    sock = socket.fromfd(sock_fd, socket.AF_UNIX, socket.SOCK_STREAM)
+    os.close(sock_fd)
+
+    class _ProxyFS(Operations):
+        use_ns = True
+
+        def _rpc(self, op, args=(), payload=b""):
+            _send_msg(sock, {"op": op, "args": list(args)}, payload)
+            resp, data = _recv_msg(sock)
+            if not resp.get("ok"):
+                raise FuseOSError(int(resp.get("errno") or errno.EACCES))
+            return data if resp.get("bytes") else resp.get("val")
+
+        def init(self, path):
+            _send_msg(sock, {"event": "ready"})
+            _recv_msg(sock)
+
+        def getattr(self, path, fh=None):
+            return self._rpc("getattr", (path, fh))
+
+        def readdir(self, path, fh):
+            return self._rpc("readdir", (path, fh))
+
+        def open(self, path, flags):
+            return self._rpc("open", (path, flags))
+
+        def create(self, path, mode, fi=None):
+            return self._rpc("create", (path, mode))
+
+        def read(self, path, size, offset, fh):
+            return self._rpc("read", (path, size, offset, fh))
+
+        def write(self, path, data, offset, fh):
+            return self._rpc("write", (path, offset, fh), bytes(data))
+
+        def flush(self, path, fh):
+            return self._rpc("flush", (path, fh))
+
+        def fsync(self, path, datasync, fh):
+            return self._rpc("fsync", (path, datasync, fh))
+
+        def truncate(self, path, length, fh=None):
+            return self._rpc("truncate", (path, length, fh))
+
+        def chmod(self, path, mode):
+            return self._rpc("chmod", (path, mode))
+
+        def utimens(self, path, times=None):
+            packed = [int(times[0]), int(times[1])] if times is not None else None
+            return self._rpc("utimens", (path, packed))
+
+        def mkdir(self, path, mode):
+            return self._rpc("mkdir", (path, mode))
+
+        def unlink(self, path):
+            return self._rpc("unlink", (path,))
+
+        def rmdir(self, path):
+            return self._rpc("rmdir", (path,))
+
+        def rename(self, old, new):
+            return self._rpc("rename", (old, new))
+
+        def statfs(self, path):
+            return self._rpc("statfs", (path,))
+
+    try:
+        FUSE(_ProxyFS(), target, foreground=True, nothreads=True, fsname="Modot",
+             attr_timeout=0, entry_timeout=0, negative_timeout=0)
+        return 0
+    except BaseException as error:
+        try:
+            _send_msg(sock, {"event": "error", "error": str(error)})
+        except OSError:
+            pass
+        return 1
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[1] == "--serve-fuse":
+        sys.exit(_serve_fuse_subprocess(int(sys.argv[2]), sys.argv[3]))
+    sys.exit(2)
+
 
 from . import workbench as W
 from .project_mount import CommandScratch
@@ -48,7 +174,7 @@ class Mount:
 
     def __init__(self, view, target, readonly, excluded):
         try:
-            from mfusepy import FUSE
+            import mfusepy  # noqa: F401
         except (ImportError, OSError, RuntimeError) as error:
             driver = "macFUSE" if sys.platform == "darwin" else "Linux FUSE"
             raise W.Problem("project_fuse_missing", f"沙箱草稿挂载需要 {driver} 和 mfusepy，未运行命令", 503) from error
@@ -64,33 +190,139 @@ class Mount:
         self.material.output = output_directory(view)
         self.output_name = ".modot-output-" + self.material.output.name if self.material.output else None
 
-        def serve():
-            try:
-                FUSE(self, str(target), foreground=True, nothreads=True, fsname="Modot",
-                     attr_timeout=0, entry_timeout=0, negative_timeout=0)
-            except BaseException as error:
-                self.error = error
-            finally:
-                self.ready.set()
+        parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._sock = parent_sock
+        try:
+            self._proc = subprocess.Popen(
+                [sys.executable, "-B", __file__, "--serve-fuse", str(child_sock.fileno()), str(target)],
+                pass_fds=(child_sock.fileno(),),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+        except BaseException:
+            parent_sock.close()
+            child_sock.close()
+            raise
+        child_sock.close()
 
-        self.thread = threading.Thread(target=serve, name="project-fuse", daemon=True)
+        self.thread = threading.Thread(target=self._dispatch_rpc, name="project-fuse-rpc", daemon=True)
         self.thread.start()
+
+    def _dispatch_rpc(self):
+        try:
+            while True:
+                msg, payload = _recv_msg(self._sock)
+                event = msg.get("event")
+                if event == "ready":
+                    self.init(str(self.target))
+                    _send_msg(self._sock, {"ok": True})
+                    continue
+                if event == "error":
+                    self.error = RuntimeError(msg.get("error") or "FUSE failed")
+                    self.ready.set()
+                    return
+                op = msg.get("op")
+                args = msg.get("args") or []
+                try:
+                    if op == "write":
+                        res = self.write(args[0], payload, args[1], args[2])
+                        _send_msg(self._sock, {"ok": True, "val": res})
+                    elif op == "read":
+                        data = self.read(*args)
+                        _send_msg(self._sock, {"ok": True, "bytes": True}, data)
+                    elif op in {
+                        "getattr", "readdir", "open", "create", "flush", "fsync",
+                        "truncate", "chmod", "utimens", "mkdir", "unlink", "rmdir", "rename", "statfs",
+                    }:
+                        res = getattr(self, op)(*args)
+                        _send_msg(self._sock, {"ok": True, "val": res})
+                    else:
+                        _send_msg(self._sock, {"ok": False, "errno": errno.ENOSYS})
+                except OSError as error:
+                    _send_msg(self._sock, {"ok": False, "errno": error.errno or errno.EACCES})
+                except Exception:
+                    _send_msg(self._sock, {"ok": False, "errno": errno.EIO})
+        except (EOFError, OSError):
+            pass
+        finally:
+            self.ready.set()
 
     def init(self, path):
         self.ready.set()
 
     def wait_ready(self, validate):
-        if not self.ready.wait(30) or self.error or not self.thread.is_alive() or not os.path.ismount(self.target):
-            raise W.Problem("project_mount_unavailable", f"无法挂载沙箱草稿，请检查 FUSE 服务：{self.error or '未就绪'}", 503)
-        validate()
+        if (not self.ready.wait(30) or self.error or not self.thread.is_alive()
+                or self._proc.poll() is not None or not os.path.ismount(self.target)):
+            err_detail = self.error
+            if err_detail is None and self._proc.stderr:
+                try:
+                    self._proc.wait(timeout=1)
+                    err_detail = self._proc.stderr.read().decode("utf-8", "replace").strip() or "未就绪"
+                except Exception:
+                    err_detail = "未就绪"
+            self._abort_unregistered()
+            raise W.Problem("project_mount_unavailable", f"无法挂载沙箱草稿，请检查 FUSE 服务：{err_detail}", 503)
+        try:
+            validate()
+        except BaseException:
+            self._abort_unregistered()
+            raise
         with self.view.lock:
             self.view.record.setdefault("mounts", []).append(self.attachment)
             self.view.save()
 
+    def _abort_unregistered(self):
+        try:
+            if os.path.ismount(self.target):
+                detach(self.attachment)
+        except Exception:
+            pass
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        if self._proc.poll() is None:
+            try:
+                self._proc.kill()
+                self._proc.wait(timeout=5)
+            except Exception:
+                pass
+        if self._proc.stderr:
+            try:
+                self._proc.stderr.close()
+            except OSError:
+                pass
+        self.thread.join(timeout=5)
+        self.material.discard()
+
     def close(self):
         detach(self.attachment)
+        try:
+            self._proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self._proc.kill()
+            self._proc.wait(timeout=5)
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        if self._proc.stderr:
+            try:
+                self._proc.stderr.close()
+            except OSError:
+                pass
         self.thread.join(10)
-        if self.thread.is_alive():
+        if self.thread.is_alive() or self._proc.poll() is None:
             raise W.Problem("project_unmount_busy", "草稿挂载服务仍在运行", 409)
         self.material.discard()
         with self.view.lock:

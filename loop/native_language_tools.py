@@ -9,6 +9,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 from urllib.request import Request, urlopen
@@ -59,6 +60,15 @@ def candidates(name, extra=()):
             if prefix := os.environ.get(key):
                 dirs.append(Path(prefix) / "LLVM/bin")
                 dirs.extend((Path(prefix) / "Microsoft Visual Studio").glob("*/*/VC/Tools/Llvm/x64/bin"))
+    elif sys.platform == "darwin":
+        dirs.extend((Path("/opt/homebrew/bin"), Path("/usr/local/bin")))
+        if name == "clangd":
+            dirs.extend((
+                Path("/opt/homebrew/opt/llvm/bin"),
+                Path("/usr/local/opt/llvm/bin"),
+                Path("/Library/Developer/CommandLineTools/usr/bin"),
+                Path("/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin"),
+            ))
     if name != "clangd":
         dirs.append(Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo") / "bin")
     seen = set()
@@ -110,8 +120,29 @@ def copy_member(source, dest, size):
         shutil.copyfileobj(source, out, 1024 * 1024)
 
 
-def supported_download():
+def rust_target():
+    arch = platform.machine().lower()
+    if os.name == "nt" and arch in ("amd64", "x86_64"):
+        return RUST_TARGET
+    if sys.platform == "darwin":
+        if arch in ("arm64", "aarch64"):
+            return "aarch64-apple-darwin"
+        if arch in ("x86_64", "amd64"):
+            return "x86_64-apple-darwin"
+    return None
+
+
+def supported_download(language=None):
+    if language == "rust":
+        if rust_target():
+            return
     if os.name != "nt" or platform.machine().lower() not in ("amd64", "x86_64"):
+        if sys.platform == "darwin" and language == "cpp":
+            raise W.Problem(
+                "language_platform",
+                "请先安装 Xcode Command Line Tools（xcode-select --install）或 Homebrew llvm 以提供 clangd，再从工作间启用。",
+                422,
+            )
         raise W.Problem("language_platform", "请先为此平台安装本机语言服务，再从工作间启用。", 422)
 
 
@@ -119,7 +150,7 @@ def install_clang(stage):
     exe, version = find_version("clangd")
     if exe:
         return {"server": exe, "source": "system", "version": version}
-    supported_download()
+    supported_download("cpp")
     archive = stage / "clangd.zip"
     download(CLANG_ZIP, archive, CLANG_SHA256, 256 * 1024**2)
     with zipfile.ZipFile(archive) as zipped:
@@ -154,7 +185,8 @@ def rust_release_location(version, sysroot):
 
 
 def rust_component(stage, base_url, version, name):
-    target = "" if name == "rust-src" else "-" + RUST_TARGET
+    target_triple = rust_target() or RUST_TARGET
+    target = "" if name == "rust-src" else "-" + target_triple
     url = f"{base_url}{name}-{version}{target}.tar.xz"
     with urlopen(url + ".sha256", timeout=30) as response:
         digest = response.read(256).decode("ascii").partition(" ")[0].strip()
@@ -167,7 +199,10 @@ def rust_component(stage, base_url, version, name):
                 continue
             if not item.isfile():
                 raise ValueError("unexpected link in Rust component")
-            copy_member(tar.extractfile(item), stage.joinpath(*parts[2:]), item.size)
+            dest = stage.joinpath(*parts[2:])
+            copy_member(tar.extractfile(item), dest, item.size)
+            if os.name != "nt" and parts[2] in ("bin", "libexec"):
+                os.chmod(dest, 0o755)
     packed.unlink()
 
 
@@ -195,7 +230,7 @@ def install_rust(stage):
     if not local_src:
         missing.append("rust-src")
     if missing:
-        supported_download()
+        supported_download("rust")
         base_url, version_name = rust_release_location(release, sysroot)
         for component in missing:
             rust_component(stage, base_url, version_name, component)
@@ -217,6 +252,8 @@ def installed_pyright_packages():
         directories.extend((Path(prefix), Path(prefix) / "bin"))
     if os.name == "nt" and (appdata := os.environ.get("APPDATA")):
         directories.append(Path(appdata) / "npm")
+    elif sys.platform == "darwin":
+        directories.extend((Path("/opt/homebrew/bin"), Path("/usr/local/bin")))
     for directory in dict.fromkeys(directories):
         if not directory.is_absolute() or directory.name == ".bin":
             continue

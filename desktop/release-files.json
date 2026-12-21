@@ -127,6 +127,7 @@
     "loop/core_runtime.py",
     "loop/corrections.py",
     "loop/cost.py",
+    "loop/darwin_fsevents.py",
     "loop/debugging.py",
     "loop/delegations.py",
     "loop/delivery_review.py",

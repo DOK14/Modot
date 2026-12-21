@@ -933,15 +933,16 @@ def start(argv, *, cwd, env=None, merge=False, validate=lambda:None, memory=1024
             return start_plugin(argv, cwd=cwd, validate=validate, memory=memory, processes=processes,
                                 time_limit=time_limit, verify_copy=verify_copy)
         if (not stage_git or not defer_cleanup or duplex or minimal_runtime
-                or dsh_probe or readonly_input is not None or extra_pythonpath
-                or environment_id is not None or populate_workspace is not None):
+                or dsh_probe or readonly_input is not None or extra_pythonpath):
             raise W.Problem("sandbox_unavailable", "当前平台尚不支持该隔离执行方式，未降级执行", 503)
         from .posix_sandbox import start_check
         return start_check(argv, cwd=cwd, merge=merge, validate=validate, memory=memory, processes=processes,
                            time_limit=time_limit, verify_copy=verify_copy, trusted_source=trusted_source,
                            retain_output=retain_output, source_guard=source_guard, readonly_source=readonly_source,
                            python_utf8=python_utf8, record_view=record_view, include_record=include_record,
-                           working_directory=working_directory, project_view=project_view)
+                           working_directory=working_directory, project_view=project_view,
+                           populate_workspace=populate_workspace, workspace_scope=workspace_scope,
+                           environment_id=environment_id)
     python_command = Path(argv[0]).name.lower() in {
         'python', 'python.exe', 'python3', 'python3.exe', Path(tool_python()).name.lower()}
     from . import contain as CN
@@ -1255,24 +1256,29 @@ def run(argv, *, cwd=None, timeout=120, text=False, encoding="utf8", errors="rep
 
 def _host(argv, **kw):
     """Full Access remains revocable and owns the complete process family."""
-    if os.name != "nt" or kw.get("shell"):
+    if os.name not in ("nt", "posix") or kw.get("shell"):
         raise W.Problem("unsupported_host", "此宿主执行方式尚未验证，未启动", 503)
     from .process_family import Family
-    from . import isolate
     from .tools import current_stop
     session_id = permissions.call_session()
     revision = permissions.profile(session_id)["revision"]
     stop = current_stop()
-    kw["creationflags"] = kw.get("creationflags",0)|0x00000004|0x08000000
-    command = command_line(argv) if isinstance(argv,list) and Path(argv[0]).name.lower() in {"cmd","cmd.exe"} else argv
+    if os.name == "nt":
+        from . import isolate
+        kw["creationflags"] = kw.get("creationflags",0)|0x00000004|0x08000000
+        command = command_line(argv) if isinstance(argv,list) and Path(argv[0]).name.lower() in {"cmd","cmd.exe"} else argv
+    else:
+        kw["start_new_session"] = True
+        command = argv
     p = subprocess.Popen(command,**kw)
     try:
         family = Family(p)
-        if permissions.profile()["revision"] != revision or permissions.effective_sandbox() != "danger-full-access":
+        if permissions.profile(session_id)["revision"] != revision or permissions.effective_sandbox() != "danger-full-access":
             family.close()
             raise W.Problem("permission_changed", "启动期间权限变化，未执行", 409)
-        if not isolate.resume(p.pid):
-            raise OSError("宿主命令未能恢复")
+        if os.name == "nt":
+            if not isolate.resume(p.pid):
+                raise OSError("宿主命令未能恢复")
     except Exception:
         p.kill();p.wait(timeout=5)
         raise

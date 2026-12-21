@@ -1811,6 +1811,7 @@ class Debugger:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            start_new_session=os.name != "nt",
             creationflags=(0x08000000 | 0x00000004) if os.name == "nt" else 0,
         )
         from .process_family import Family

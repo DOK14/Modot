@@ -79,6 +79,14 @@ class CheckProcess(executor.Process):
     def _retire(self):
         executor._remove(self.base)
 
+    def _finish(self):
+        super()._finish()
+        if self.workspace_lease and self.workspace_lease.get("posix") and self.base.exists():
+            try:
+                self._retire()
+            except (OSError, W.Problem):
+                pass
+
 
 # Dynamic paths are sandbox-exec parameters, never fragments of policy text.
 _SEATBELT = """
@@ -130,10 +138,48 @@ def _allowed_roots(target, python):
     return tuple(dict.fromkeys(resolved))
 
 
-def _resolve_command(argv0, work, target, python, sandbox_path):
+_NODE_COMMANDS = frozenset({"node", "npm", "npx"})
+
+
+def _darwin_homebrew_roots():
+    if sys.platform != "darwin":
+        return ()
+    roots = []
+    for raw in ("/opt/homebrew", "/usr/local"):
+        path = Path(raw)
+        if path.is_dir():
+            try:
+                roots.append(path.resolve())
+            except OSError:
+                roots.append(path)
+    return tuple(dict.fromkeys(roots))
+
+
+def _runtime_prefix(resolved_bin):
+    parent = resolved_bin.parent
+    return parent.parent if parent.name == "bin" else parent
+
+
+def _resolve_command_with_deps(argv0, work, target, python, sandbox_path):
     if argv0 in ("python", "python3", tool_python(), str(python)):
-        return str(python), True
+        return str(python), True, ()
     roots = _allowed_roots(target, python)
+    brew_roots = _darwin_homebrew_roots()
+    name_low = Path(argv0).name.lower()
+
+    def admit(resolved, command_value):
+        if any(resolved.is_relative_to(root) for root in roots):
+            return command_value, False, ()
+        for brew in brew_roots:
+            if resolved.is_relative_to(brew):
+                return command_value, False, (brew,)
+        if name_low in _NODE_COMMANDS:
+            prefix = _runtime_prefix(resolved)
+            # Admit explicit system/Homebrew/Node distribution trees (never home root or workspace).
+            if prefix != Path("/") and prefix != Path.home().resolve() and not prefix.is_relative_to(target):
+                return command_value, False, (prefix,)
+        raise W.Problem("unsupported_runtime", "此运行时尚未适配强制隔离，未在宿主执行", 503)
+
     if os.sep in argv0:
         candidate = Path(argv0) if Path(argv0).is_absolute() else (work / argv0)
         try:
@@ -142,30 +188,44 @@ def _resolve_command(argv0, work, target, python, sandbox_path):
             exists = False
         if not exists:
             raise W.Problem("command_not_found", "在此执行环境找不到指定程序", 404)
-        resolved = candidate.resolve()
-        if not any(resolved.is_relative_to(root) for root in roots):
-            raise W.Problem("unsupported_runtime", "此运行时尚未适配强制隔离，未在宿主执行", 503)
-        return argv0, False
-    found = executor.shutil.which(argv0, path=sandbox_path) or executor.shutil.which(argv0)
+        return admit(candidate.resolve(), argv0)
+    search_parts = [sandbox_path]
+    if brew_roots:
+        search_parts.extend(str(r / "bin") for r in brew_roots)
+    if name_low in _NODE_COMMANDS:
+        if node_bin := os.environ.get("MODOT_NODE_BIN"):
+            search_parts.insert(0, str(Path(node_bin).parent if Path(node_bin).is_file() else Path(node_bin)))
+        if host_path := os.environ.get("PATH"):
+            search_parts.append(host_path)
+    found = executor.shutil.which(argv0, path=os.pathsep.join(p for p in search_parts if p)) or executor.shutil.which(argv0)
     if not found:
         raise W.Problem("command_not_found", "在此执行环境找不到指定程序", 404)
-    resolved = Path(found).resolve()
-    if not any(resolved.is_relative_to(root) for root in roots):
-        raise W.Problem("unsupported_runtime", "此运行时尚未适配强制隔离，未在宿主执行", 503)
-    return found, False
+    return admit(Path(found).resolve(), found)
 
 
-def _isolate(launcher, base, work, output, python, command, *, parser=False, deps=None):
+def _resolve_command(argv0, work, target, python, sandbox_path):
+    cmd, is_python, _ = _resolve_command_with_deps(argv0, work, target, python, sandbox_path)
+    return cmd, is_python
+
+
+def _isolate(launcher, base, work, output, python, command, *, parser=False, deps=None, extra_rw=()):
     kind, binary = launcher
     scratch = base / "scratch"
     pybin, pylib = python.parent, Path(sys.base_prefix).resolve() / "lib"
+    if deps is None:
+        deps_list = []
+    elif isinstance(deps, (str, Path)):
+        deps_list = [Path(deps).resolve()]
+    else:
+        deps_list = list(dict.fromkeys(Path(d).resolve() for d in deps if d))
+    rw_list = list(dict.fromkeys(Path(d).resolve() for d in extra_rw if d))
     if kind == "seatbelt":
         params = dict(BASE=base, SCRATCH=scratch, OUTPUT=output, PYBIN=pybin, PYLIB=pylib)
         policy = _SEATBELT
         # Allow stat/resolve traversal along intermediate parent directories
         # (e.g. /private/var/folders/... and ~/Applications/...) as parameters only.
         ancestors = list(dict.fromkeys(
-            ancestor for root in (base, pybin, pylib, *((deps,) if deps else ()))
+            ancestor for root in (base, pybin, pylib, *deps_list, *rw_list)
             for ancestor in reversed(root.parents)
             if str(ancestor) not in {"/", "/usr", "/dev"}
         ))
@@ -178,9 +238,14 @@ def _isolate(launcher, base, work, output, python, command, *, parser=False, dep
             policy += "(allow file-read-metadata " + " ".join(names) + ")\n"
         if not parser:
             policy += "(allow process-fork)\n"
-        if deps:
-            params["DEPS"] = deps
-            policy += '(allow file-read* file-map-executable (subpath (param "DEPS")))\n'
+        for idx, dep in enumerate(deps_list):
+            key = "DEPS" if idx == 0 and len(deps_list) == 1 else f"DEP{idx}"
+            params[key] = dep
+            policy += f'(allow file-read* file-map-executable (subpath (param "{key}")))\n'
+        for idx, rw in enumerate(rw_list):
+            key = f"RW{idx}"
+            params[key] = rw
+            policy += f'(allow file-read* file-write* (subpath (param "{key}")))\n'
         return [binary, *(f"-D{k}={v}" for k, v in params.items()), "-p", policy, "--", *command]
 
     # WSL exercises the same copy, environment, stop and receipt paths, with
@@ -190,13 +255,13 @@ def _isolate(launcher, base, work, output, python, command, *, parser=False, dep
     if parser:
         args.append("--as-pid-1")
     for path in dict.fromkeys(map(Path, ("/usr/bin", "/usr/lib", "/usr/lib64", "/usr/share",
-                                         "/usr/libexec", pybin, pylib, deps or pylib))):
+                                         "/usr/libexec", pybin, pylib, *deps_list))):
         if path.is_dir():
             args.extend(["--ro-bind", str(path), str(path)])
     for name in ("bin", "lib", "lib64"):
         args.extend(["--symlink", "usr/" + name, "/" + name])
     args.extend(["--ro-bind", str(base), str(base)])
-    for path in dict.fromkeys((scratch, output)):
+    for path in dict.fromkeys((scratch, output, *rw_list)):
         args.extend(["--bind", str(path), str(path)])
     return [*args, "--remount-ro", "/", "--chdir", str(work), "--", *command]
 
@@ -300,11 +365,20 @@ def start_parser(root, worker, deps, stream):
 
 def start_check(argv, *, cwd, merge, validate, memory, processes, time_limit, verify_copy,
                 trusted_source, retain_output, source_guard, readonly_source, python_utf8,
-                record_view, include_record, working_directory, project_view):
+                record_view, include_record, working_directory, project_view,
+                populate_workspace=None, workspace_scope=None, environment_id=None):
+    from . import verification_workspace as pool
+
+    if environment_id is not None and workspace_scope is None:
+        raise W.Problem("invalid_scope", "准备环境只能用于有明确任务范围的隔离检查")
+    if project_view is not None and populate_workspace is not None:
+        raise W.Problem("invalid_scope", "沙箱草稿挂载不支持自定义工作区填充")
     launcher = _launcher()
     root = Path(cwd).resolve(strict=True)
     python = Path(tool_python()).resolve(strict=True)
     started = time.monotonic()
+    env_lease = pool.posix_checkout(workspace_scope, environment_id) if environment_id is not None else None
+    env_dir = (env_lease["base"] / "environment") if env_lease is not None else None
     base = Path(tempfile.mkdtemp(prefix="harness-task-")).resolve()
     target, scratch = base / "workspace", base / "scratch"
     mount = None
@@ -320,6 +394,10 @@ def start_check(argv, *, cwd, merge, validate, memory, processes, time_limit, ve
                     raise W.Problem("unsupported_project_view", "草稿与命令工作目录不匹配", 409)
                 mount = Mount(project_view, target, readonly_source, excluded)
                 mount.wait_ready(validate)
+            elif populate_workspace is not None:
+                validate()
+                populate_workspace(target)
+                validate()
             else:
                 with source_guard() if source_guard else nullcontext():
                     validate()
@@ -338,10 +416,12 @@ def start_check(argv, *, cwd, merge, validate, memory, processes, time_limit, ve
         aliases.mkdir()
         for name in ("python", "python3"):
             (aliases / name).symlink_to(python)
-        env = dict(PATH=f"{aliases}:{python.parent}:/usr/bin:/bin", HOME=str(scratch),
+        path_parts = [str(aliases), str(python.parent), "/usr/bin", "/bin"]
+        env = dict(PATH=os.pathsep.join(path_parts), HOME=str(scratch),
                    TMPDIR=str(scratch), TMP=str(scratch), TEMP=str(scratch), LANG="en_US.UTF-8",
                    PYTHONPATH=os.pathsep.join(map(str, (target, target / "src"))),
                    PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1",
+                   npm_config_cache=str(scratch / "npm-cache"),
                    GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
         command = []
         for arg in argv:
@@ -349,29 +429,46 @@ def start_check(argv, *, cwd, merge, validate, memory, processes, time_limit, ve
             if path.is_absolute() and path.is_relative_to(root):
                 arg = str(target / path.relative_to(root))
             command.append(arg)
-        command[0], is_python = _resolve_command(command[0], work, target, python, env["PATH"])
+        command[0], is_python, runtime_deps = _resolve_command_with_deps(command[0], work, target, python, env["PATH"])
+        if runtime_deps:
+            dep_bins = [str(d / "bin") if (d / "bin").is_dir() else str(d) for d in runtime_deps]
+            env["PATH"] = os.pathsep.join(dict.fromkeys([*path_parts[:2], *dep_bins, *path_parts[2:]]))
         if is_python and python_utf8:
             command[1:1] = ["-X", "utf8"]
         if mount and mount.output_name:
             env["MODOT_TASK_OUTPUT"] = str(target / mount.output_name)
-        isolated = _isolate(launcher, base, work, output, python, command)
+        if env_dir is not None:
+            env["MODOT_TEST_ENV"] = str(env_dir)
+        isolated = _isolate(launcher, base, work, output, python, command,
+                            deps=runtime_deps, extra_rw=(env_dir,) if env_dir is not None else ())
         with W.git_observation.phase("before_spawn"):
             validate()
         native = _spawn(isolated, work, env, memory, processes, merge)
     except BaseException:
         if mount:
             mount.close()
+        if env_lease is not None:
+            pool.release(env_lease)
         executor._remove(base)
         raise
+    if env_lease is not None:
+        env_lease["lastCommand"] = list(argv)[:16]
     result = CheckProcess(native, native.stdin, base, base.name, native.stdout, native.stderr,
-                          time_limit, defer_cleanup=True, retain_output=retain_output, project_mount=mount)
+                          time_limit, defer_cleanup=True, retain_output=retain_output,
+                          workspace_lease=env_lease, project_mount=mount)
     result.isolation = launcher[0] + ("-project-overlay" if mount else "-task-copy")
     result.startup_timings = dict(sourceSync=round((copied - started) * 1000))
+    writable_dirs = [str(scratch), str(target / ".harness-check" if readonly_source else target)]
+    if env_dir is not None:
+        writable_dirs.append(str(env_dir))
     result.execution_environment = dict(
         cwd=str(work), workingDirectory=working_directory, temporaryDirectory=str(scratch),
         sourceMode="readonly" if readonly_source else "writable_copy",
-        writableDirectories=[str(scratch), str(target / ".harness-check" if readonly_source else target)], memoryLimitBytes=memory,
+        writableDirectories=writable_dirs, memoryLimitBytes=memory,
         resourceAccounting="session-rss-sampled")
+    if env_lease is not None:
+        result.execution_environment["environmentId"] = env_lease["environmentId"]
+        result.execution_environment["preparationDirectory"] = "MODOT_TEST_ENV"
     if mount:
         result.execution_environment["sourceMode"] = "readonly_overlay" if readonly_source else "project_overlay"
         if mount.output_name:

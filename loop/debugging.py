@@ -297,10 +297,10 @@ def stop_conversation(ident):
 # `agent_gateway.py` 传入后续仍可校验的工具身份。
 # 由 `code_service.py` 核对执行资源，原 Windows 进程族用于启动、停止和记录。
 def start(root, args, validate_live):
-    if os.name != "nt":
+    if os.name not in ("nt", "posix"):
         raise W.Problem(
             "owned_debug_unavailable",
-            "首批 Agent 调试需要 Windows Job 进程树所有权；此平台未接入",
+            "当前平台不支持 Agent 调试进程树所有权；此平台未接入",
             503,
         )
     ident = args["resource_id"]

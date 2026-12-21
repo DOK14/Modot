@@ -8,6 +8,8 @@ import os
 import re
 from pathlib import Path
 import shutil
+import stat
+import sys
 import tempfile
 import threading
 import time
@@ -68,9 +70,9 @@ def fingerprint(root, *, source=False, projection=None, _retry=0):
         else:raise W.Problem('cache_changed','准备材料不是普通文件',409)
         if len(rows) > S.MAX_FILES * 2:
             raise W.Problem("cache_capacity", f"目录完整性核对超过 {S.MAX_FILES * 2:,} 条指纹记录", 413)
-    if os.name == 'posix' and source:
-        # No continuous watch on POSIX. Require two matching uncached scans,
-        # including directory membership, file identity, timestamps and bytes.
+    if os.name == 'posix' and source and before is None:
+        # When no continuous OS watch is available on POSIX (e.g., Linux without watcher),
+        # require two matching uncached scans covering membership, identity, timestamps and bytes.
         stamp = W.digest(repr(rows).encode())
         if _retry or stamp == fingerprint(logical_root, source=True, projection=projection, _retry=1):
             return stamp
@@ -381,7 +383,65 @@ def scavenge():
     return retiring
 
 
+def posix_checkout(scope, environment_id):
+    """Allocate or claim a bounded POSIX named environment (`MODOT_TEST_ENV`)."""
+    scope = tuple(scope)
+    with _lock:
+        if environment_id not in {None, "new"}:
+            lease = next((row for row in _leases if row.get("posix") and row.get("environmentId") == environment_id and row["scope"] == scope), None)
+            if lease is None:
+                raise W.Problem("environment_unavailable", "指定准备环境已释放、重启后不可用或不属于本任务；请自行选择重新创建", 409)
+            if lease["busy"]:
+                raise W.Problem("environment_busy", "指定环境仍有进程使用，未替换为其他环境", 409)
+            if lease.get("drop"):
+                raise W.Problem("environment_retire_pending", "指定环境等待回收，不能复用", 409)
+            env_dir = lease["base"] / "environment"
+            if not env_dir.is_dir():
+                raise W.Problem("environment_changed", "准备目录内容或身份已变化，未复用；可显式选择 new 重建", 409)
+            for path in [env_dir, *env_dir.rglob("*")]:
+                info = path.lstat()
+                if path.is_symlink() or (stat.S_ISREG(info.st_mode) and info.st_nlink > 1):
+                    raise W.Problem("cache_changed", "准备环境包含重定向，未复用", 409)
+            lease.update(busy=True, reused=True)
+            return lease
+        while len(_leases) >= MAX_LEASES or sum(row.get("bytes", 0) for row in _leases) > MAX_RETAINED_BYTES:
+            idle = next((row for row in _leases if not row["busy"]), None)
+            if idle is None:
+                raise W.Problem("cache_capacity", "验证区均在运行，未复用未知进程工作区", 409)
+            discard(idle)
+        if shutil.disk_usage(tempfile.gettempdir()).free < 64 * 1024 * 1024:
+            raise W.Problem("cache_disk_full", "磁盘空间不足，未创建验证区", 409)
+        base = Path(tempfile.mkdtemp(prefix="harness-task-env-")).resolve()
+        (base / "environment").mkdir()
+        lease = dict(
+            posix=True,
+            scope=scope,
+            busy=True,
+            reused=False,
+            base=base,
+            name=base.name,
+            profile=None,
+            bytes=0,
+            pid=os.getpid(),
+            identity=W.RT.identity(os.getpid()),
+            environmentId=uuid.uuid4().hex,
+            createdAt=time.time(),
+            lastIsolation="seatbelt-task-copy" if sys.platform == "darwin" else "bubblewrap-task-copy",
+        )
+        _leases.append(lease)
+        return lease
+
+
 def discard(lease, *, synchronous=True):
+    if lease.get("posix"):
+        with _lock:
+            if lease in _leases:
+                _leases.remove(lease)
+        base = Path(lease["base"])
+        parent = Path(tempfile.gettempdir()).resolve()
+        if not base.is_symlink() and base.resolve().parent == parent and base.name.startswith("harness-task-env-"):
+            shutil.rmtree(base, ignore_errors=True)
+        return
     with _lock:
         if lease not in _leases:
             return
@@ -491,7 +551,7 @@ def environments(scope, environment_id=None, *, remove=False):
                     preparationDirectory="MODOT_TEST_ENV",
                     preparedEntries=entries,
                     preparedEntryCount=entry_count,
-                    lastIsolation="appcontainer-task-copy",
+                    lastIsolation=row.get("lastIsolation") or "appcontainer-task-copy",
                 )
                 if row.get("createdAt") is not None:
                     entry["createdAt"] = row["createdAt"]
@@ -524,6 +584,27 @@ def reset_scratch(lease):
 
 
 def release(lease):
+    if lease.get("posix"):
+        try:
+            env_dir = Path(lease["base"]) / "environment"
+            total = 0
+            if env_dir.is_dir():
+                for path in env_dir.rglob("*"):
+                    if path.is_symlink():
+                        raise W.Problem("cache_changed", "准备环境包含重定向，已丢弃", 409)
+                    if path.is_file():
+                        total += path.stat().st_size
+        except (OSError, W.Problem):
+            discard(lease)
+            raise
+        with _lock:
+            lease.update(bytes=total, released=time.monotonic(), retainedAt=time.time())
+            retire = lease.get("drop") or total > MAX_RETAINED_BYTES
+            if not retire:
+                lease["busy"] = False
+        if retire:
+            discard(lease)
+        return
     # The exited process's lease stays busy while its outputs are measured.
     # Only publishing the new idle state needs the registry lock.
     try:
@@ -568,6 +649,9 @@ def cleanup():
         for lease in idle:
             lease['busy'] = True
     for lease in idle:
+        if lease.get("posix"):
+            discard(lease, synchronous=True)
+            continue
         try:
             if task_scope(lease['scope']) and not lease.get('drop'):
                 # The handoff must run while the directory watcher can still

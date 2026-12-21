@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -79,15 +80,26 @@ def runtime(marker=None):
         )
     )
     executable = "electron.exe" if os.name == "nt" else "electron"
+    electron_candidates = [
+        root / "electron" / executable,
+        desktop / "node_modules/electron/dist" / executable,
+    ]
+    if sys.platform == "darwin":
+        mac_bin = Path("Electron.app/Contents/MacOS/Electron")
+        electron_candidates = [
+            root / "electron" / mac_bin,
+            desktop / "node_modules/electron/dist" / mac_bin,
+            *electron_candidates,
+        ]
     electron = os.environ.get("MODOT_TEST_ELECTRON") or next(
-        (
-            str(p)
-            for p in (root / "electron" / executable, desktop / "node_modules/electron/dist" / executable)
-            if p.is_file()
-        ),
+        (str(p) for p in electron_candidates if p.is_file()),
         None,
     )
-    node = os.environ.get("MODOT_TEST_NODE") or shutil.which("node")
+    node = (
+        os.environ.get("MODOT_TEST_NODE")
+        or shutil.which("node")
+        or (shutil.which("node", path="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin") if sys.platform == "darwin" else None)
+    )
     driver = root / "driver.cjs"
     if not driver.is_file():
         driver = source / "driver.cjs"

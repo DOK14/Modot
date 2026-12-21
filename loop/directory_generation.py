@@ -9,6 +9,7 @@ import ctypes
 from ctypes import wintypes
 import os
 from pathlib import Path
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from .windows_paths import io_path, resolve_path
@@ -22,6 +23,9 @@ _owner = ThreadPoolExecutor(max_workers=1, thread_name_prefix='directory-watch')
 def generation(path):
     # Remote filesystems may omit change notifications. They must retain full
     # validation rather than gaining an unchanged-directory certificate.
+    if sys.platform == 'darwin':
+        from . import darwin_fsevents
+        return _owner.submit(darwin_fsevents.generation, path).result()
     if os.name != 'nt' or Path(path).drive.startswith('\\\\'):
         return None
     # Windows cancels directory notifications when their creating thread exits.

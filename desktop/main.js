@@ -110,10 +110,23 @@ let win = null
 let quitting = false
 let pyInfo = null
 let bootError = ''      // 空 = 正常；否则是**给用户看的一句话**（会显示在页面上）
-// pid 由 native-language-client.cjs 启动工作间语言服务后传入。控制器通过 stdin 收到登记
-// 请求，核对进程的父级并纳入退出时回收的进程树。true 表示请求已写入控制管道。
+// pid 由 native-language-client.cjs 启动工作间语言服务后传入。Windows 经控制器纳入 Job 进程树，
+// POSIX 在主进程集合中登记并在应用退出时统一回收，避免残留语言服务子进程。
+const posixOwnedChildren = new Set()
+function reapPosixOwnedChildren() {
+  if (process.platform === 'win32') return
+  for (const pid of posixOwnedChildren) {
+    try { process.kill(-pid, 'SIGKILL') } catch {}
+    try { process.kill(pid, 'SIGKILL') } catch {}
+  }
+  posixOwnedChildren.clear()
+}
 function attachOwnedChild(pid) {
-  if (process.platform !== 'win32' || !Number.isInteger(pid) || pid <= 0) return false
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  if (process.platform !== 'win32') {
+    posixOwnedChildren.add(pid)
+    return true
+  }
   if (!pyProc || pyExit !== null || !pyProc.stdin || pyProc.stdin.destroyed || !pyProc.stdin.writable) return false
   try {
     pyProc.stdin.write(`attach ${pid}\n`)
@@ -532,6 +545,7 @@ app.on('before-quit', event => {
           owned.once('exit', () => { clearTimeout(timeout); resolve() })
         })
       }
+      reapPosixOwnedChildren()
       lifecycle?.dispose()
       cleanupDone = true
       // 第二次 quit 放行 Electron 的原始退出流程。
