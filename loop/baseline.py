@@ -248,7 +248,10 @@ def hit(action: str, path, root=None, *, scoped_app_resource=False) -> dict | No
         return None
     from . import authority_paths
 
-    reason = authority_paths.protected(tgt, a, scoped_app_resource, root)
+    raw_path = Path(str(path or "")).expanduser()
+    if root and not raw_path.is_absolute():
+        raw_path = Path(root) / raw_path
+    reason = authority_paths.protected(raw_path, a, scoped_app_resource, root)
     if reason:
         return {
             "group": reason,

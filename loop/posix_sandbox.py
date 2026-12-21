@@ -50,7 +50,7 @@ def _supervise(command, memory, processes, input_fd, stop_fd=0):
         if child.returncode is None:
             try:
                 os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 pass
         child.wait()
         for pid, _ in _session():
@@ -100,6 +100,7 @@ _SEATBELT = """
 (allow file-read-metadata (literal "/") (literal "/usr") (literal "/dev")
     (literal (param "BASE")))
 (allow file-read* file-map-executable
+    (literal "/")
     (subpath "/System") (subpath "/bin") (subpath "/usr/bin") (subpath "/usr/lib")
     (subpath "/usr/share") (subpath "/Library/Developer/CommandLineTools")
     (subpath "/private/var/db/timezone") (literal "/private/etc/localtime")

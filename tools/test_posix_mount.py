@@ -1,12 +1,25 @@
 """Exercise the packaged draft mount against the actual system FUSE driver."""
 import os
 from pathlib import Path
+import sys
 import tempfile
 import time
 import unittest
 from unittest.mock import patch
 
 from loop import check_material, project_transaction, project_work, workbench as W
+
+
+def _fuse_available():
+    if os.name != "posix":
+        return False
+    if sys.platform == "linux" and not os.path.exists("/dev/fuse"):
+        return False
+    try:
+        import mfusepy  # noqa: F401
+        return True
+    except (ImportError, OSError, RuntimeError):
+        return False
 
 
 @unittest.skipUnless(os.name == "posix", "POSIX mount")
@@ -43,6 +56,7 @@ class DraftMount(unittest.TestCase):
         W.stop_process(run["id"])
         self.fail(page)
 
+    @unittest.skipUnless(_fuse_available(), "FUSE/macFUSE driver unavailable")
     def test_readonly_overlay_separates_material_outputs_and_original(self):
         run = self.command("""
 import os
@@ -78,6 +92,7 @@ Path('.harness-check/result.txt').write_text('retained')
         self.assertEqual(self.view.read("source.txt", 0, 20), b"staged")
         self.view.discard()
 
+    @unittest.skipUnless(_fuse_available(), "FUSE/macFUSE driver unavailable")
     def test_child_writes_publish_and_revert(self):
         self.command("""
 import os, shutil, subprocess, sys
@@ -104,6 +119,7 @@ assert Path('copied.txt').read_text() == 'child'
         self.assertFalse((self.project / "result.txt").exists())
         self.assertFalse((self.project / "copied.txt").exists())
 
+    @unittest.skipUnless(_fuse_available(), "FUSE/macFUSE driver unavailable")
     def test_delete_directory_and_revert_its_contents(self):
         folder = self.project / "nested"
         folder.mkdir()

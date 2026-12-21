@@ -121,7 +121,8 @@ def _record_events(watch, items):
         else:
             continue
         if not rel:
-            watch["source_sequence"] = seq
+            # Non-reset root metadata events (e.g. directory mtime/xattr when creating .git)
+            # do not represent source file changes; reset flags are handled conservatively above.
             continue
         action = _event_action(flags, os.path.lexists(text))
         watch["entries"].append((seq, rel, action))
@@ -219,6 +220,10 @@ def _ensure_watch(path):
             return None
         cs.FSEventStreamFlushSync(stream)
         cf.CFRunLoopRunInMode(mode, 0.0, False)
+        watch["sequence"] = 0
+        watch["source_sequence"] = 0
+        watch["floor"] = 0
+        watch["entries"].clear()
         watch["stream"] = stream
     finally:
         if cf_arr:

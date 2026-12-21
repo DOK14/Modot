@@ -230,7 +230,7 @@ def run(
             if os.name != "nt":
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
+                except (ProcessLookupError, PermissionError):
                     pass
             if family is not None:
                 family.close()

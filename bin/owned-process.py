@@ -212,7 +212,7 @@ def _posix_server(config, cfg):
     finally:
         try:
             os.killpg(child.pid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
         code = child.wait(timeout=8)
         child.stdin.close()
@@ -221,7 +221,7 @@ def _posix_server(config, cfg):
         while True:
             try:
                 os.killpg(child.pid, 0)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 confirmed = True
                 break
             if time.monotonic() >= deadline:

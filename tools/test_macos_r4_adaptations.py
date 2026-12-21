@@ -43,12 +43,21 @@ class MacOsR4UnitTests(unittest.TestCase):
                 floor=0,
                 entries=[],
             )
+            # Non-reset root metadata event (e.g. macOS 27 FSEvents 0x28100 = ItemIsDir|ItemXattrMod|ItemCreated
+            # delivered alongside .git writes) must NOT bump source_sequence.
+            darwin_fsevents._record_events(
+                watch,
+                [(root_posix.encode("utf-8"), 0x28100)],
+            )
+            self.assertEqual(watch["sequence"], 1)
+            self.assertEqual(watch["source_sequence"], 0)
+
             # .git-only change advances sequence, NOT source_sequence.
             darwin_fsevents._record_events(
                 watch,
                 [((root_posix + "/.git/index").encode("utf-8"), darwin_fsevents._FLAG_ITEM_CREATED)],
             )
-            self.assertEqual(watch["sequence"], 1)
+            self.assertEqual(watch["sequence"], 2)
             self.assertEqual(watch["source_sequence"], 0)
 
             # Normal source edit advances both sequence and source_sequence.
@@ -56,29 +65,29 @@ class MacOsR4UnitTests(unittest.TestCase):
                 watch,
                 [(a_file.as_posix().encode("utf-8"), darwin_fsevents._FLAG_ITEM_CREATED)],
             )
-            self.assertEqual(watch["sequence"], 2)
-            self.assertEqual(watch["source_sequence"], 2)
-            self.assertEqual(watch["entries"][-1], (2, "src/app.py", 1))
+            self.assertEqual(watch["sequence"], 3)
+            self.assertEqual(watch["source_sequence"], 3)
+            self.assertEqual(watch["entries"][-1], (3, "src/app.py", 1))
 
             with patch.object(darwin_fsevents, "_ensure_watch", return_value=watch):
-                cur, delta = darwin_fsevents.observe(root, (7, 1), source_only=False)
-                self.assertEqual(cur, (7, 2))
+                cur, delta = darwin_fsevents.observe(root, (7, 2), source_only=False)
+                self.assertEqual(cur, (7, 3))
                 self.assertEqual(delta, {"src/app.py"})
                 src_gen, _ = darwin_fsevents.observe(
                     root, None, source_only=True, projector=directory_changes._projected_generation
                 )
-                self.assertEqual(src_gen, (7, 2))
+                self.assertEqual(src_gen, (7, 3))
 
             # MustScanSubDirs / KernelDropped must clear entries and invalidate old cursors.
             darwin_fsevents._record_events(
                 watch,
                 [(root_posix.encode("utf-8"), darwin_fsevents._FLAG_KERNEL_DROPPED)],
             )
-            self.assertEqual(watch["floor"], 3)
+            self.assertEqual(watch["floor"], 4)
             self.assertEqual(watch["entries"], [])
             with patch.object(darwin_fsevents, "_ensure_watch", return_value=watch):
-                cur2, delta2 = darwin_fsevents.observe(root, (7, 2), source_only=False)
-                self.assertEqual(cur2, (7, 3))
+                cur2, delta2 = darwin_fsevents.observe(root, (7, 3), source_only=False)
+                self.assertEqual(cur2, (7, 4))
                 self.assertIsNone(delta2)
 
     def test_native_language_tools_macos_targets_and_extension_host_bundle(self):
@@ -116,6 +125,11 @@ class MacOsR4UnitTests(unittest.TestCase):
                 found = extension_host.runtime()
                 self.assertIsNotNone(found)
                 self.assertEqual(Path(found[2]), mac_electron)
+
+    def test_seatbelt_policy_allows_root_literal_read_for_dyld_startup(self):
+        from loop import posix_sandbox as PS
+
+        self.assertIn('(allow file-read* file-map-executable\n    (literal "/")', PS._SEATBELT)
 
 
 @unittest.skipUnless(os.name == "posix", "POSIX R4 sandbox, process-family, hooks and concurrent FUSE tests")

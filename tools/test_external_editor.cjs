@@ -1,5 +1,5 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),os=require('node:os'),path=require('node:path'),Module=require('node:module'),{EventEmitter}=require('node:events');
-const root=fs.mkdtempSync(path.join(os.tmpdir(),'modot-editor-')),spawned=[],responses=[];
+const root=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'modot-editor-'))),spawned=[],responses=[];
 const file=path.resolve(__dirname,'../desktop/external-editor.cjs'),box=new Module(file,module);
 box.filename=file;box.paths=Module._nodeModulePaths(path.dirname(file));
 box.require=name=>name==='node:child_process'?{spawn:(exe,args,options)=>{spawned.push({exe,args,options});const c=new EventEmitter();c.unref=()=>{};queueMicrotask(()=>c.emit('spawn'));return c;}}:require(name);

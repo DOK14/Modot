@@ -254,6 +254,7 @@ test("main.js sets AppUserModelID, passes owner-pid without duplicate -I, and fo
   assert.equal(appUserModelId, "org.modot.preview.desktop");
   assert.ok(spawnCall);
   assert.equal(spawnCall.args.filter((arg) => arg === "-I").length, 1);
+  assert.equal(spawnCall.args.filter((arg) => arg === "-B").length, 1);
   const ownerIdx = spawnCall.args.indexOf("--owner-pid");
   assert.ok(ownerIdx > 0);
   assert.equal(spawnCall.args[ownerIdx + 1], "42424");

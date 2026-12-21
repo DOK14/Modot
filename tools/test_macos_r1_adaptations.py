@@ -93,6 +93,26 @@ class MacOsBaselineTests(unittest.TestCase):
             self.assertIsNone(baseline.hit("read", "/Users/alice/projects/app/library/keychains/doc.md"))
             self.assertIsNone(baseline.hit("write", "/Users/alice/projects/app/library/launchagents/note.txt"))
 
+    def test_baseline_and_authority_paths_handle_mixed_case_apfs_data_root(self):
+        from loop import authority_paths
+
+        with tempfile.TemporaryDirectory(prefix="Modot-MixedCase-T-") as tmp:
+            root = Path(tmp).resolve()
+            plan = root / "runs" / "workbench" / "restoration-plans" / ("a" * 32 + ".json")
+            plan.parent.mkdir(parents=True, exist_ok=True)
+            plan.write_text("{}", encoding="utf-8")
+            with (
+                patch.object(authority_paths.sys, "platform", "darwin"),
+                patch.object(authority_paths.P, "data_root", return_value=root),
+            ):
+                self.assertEqual(authority_paths.protected(plan, "write"), "protected_app_state")
+                self.assertEqual(
+                    authority_paths.protected(str(plan).lower(), "write"),
+                    "protected_app_state",
+                )
+                self.assertIsNotNone(baseline.hit("write", plan))
+                self.assertIsNotNone(baseline.hit("read", plan))
+
 
 class PlatformPathsAndFactsTests(ConversationFixture, unittest.TestCase):
     owner = modes.ContextModeTests.owner

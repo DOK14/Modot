@@ -81,7 +81,7 @@ bash ./Build-Modot.command
 export MODOT_APP="$(ls -dt "$HOME"/Applications/Modot-local-*/Modot.app | head -n 1)"
 export HARNESS_PYTHON="$MODOT_APP/Contents/Resources/app.asar.unpacked/python/bin/python3"
 export HARNESS_GIT="/usr/bin/git"
-"$HARNESS_PYTHON" -c 'import sys, platform, debugpy, dulwich, urllib3, yaml, mfusepy, av; print(sys.version, platform.machine())'
+"$HARNESS_PYTHON" -B -c 'import sys, platform, debugpy, dulwich, urllib3, yaml, mfusepy, av; print(sys.version, platform.machine())'
 ```
 
 #### 方式 B（轻量源码直跑，暂不打包 `.app`）：
@@ -257,7 +257,7 @@ kind, exe = ps._launcher()
 print("sandbox launcher:", kind, exe)
 assert kind == "seatbelt" and exe == "/usr/bin/sandbox-exec", f"unexpected launcher: {(kind, exe)}"
 print("homebrew roots:", [str(p) for p in ps._darwin_homebrew_roots()])
-print("clangd candidates:", [str(p) for p in nlt.candidates("clangd")[:6]])
+print("clangd candidates:", [str(p) for p in list(nlt.candidates("clangd"))[:6]])
 print("rust target:", nlt.rust_target())
 print("node on PATH:", shutil.which("node"))
 print("PASS Probe 2.4 Seatbelt launcher & macOS toolchain discovery")

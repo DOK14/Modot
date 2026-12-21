@@ -1805,7 +1805,7 @@ class Debugger:
         self.secret_evaluations = set()
         env, _ = NG.for_child()
         self.p = subprocess.Popen(
-            [core_runtime.tool_python(), "-m", "debugpy.adapter"],
+            [core_runtime.tool_python(), "-B", "-m", "debugpy.adapter"],
             cwd=w["path"],
             env=env,
             stdin=subprocess.PIPE,

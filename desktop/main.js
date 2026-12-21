@@ -211,7 +211,11 @@ function startPython() {
   //   现在：只在显式设了 HARNESS_POLICY 时才传（那是"这次就要这一档"的意思），
   //   否则让服务端读保存的档位。
   const entry = compiledCore ? ['owned-process'] : ['bin/owned-process.py']
-  const pythonArgs = compiledCore ? [] : (pyInfo.args.includes('-I') ? [...pyInfo.args] : [...pyInfo.args, '-I'])
+  const pythonArgs = compiledCore ? [] : [...pyInfo.args]
+  if (!compiledCore) {
+    if (!pythonArgs.includes('-I')) pythonArgs.push('-I')
+    if (!pythonArgs.includes('-B')) pythonArgs.push('-B')
+  }
   const args = [...entry, '--server', '--port', String(PORT)]
   if (Number.isInteger(process.pid) && process.pid > 0) args.push('--owner-pid', String(process.pid))
   pyExit = null
