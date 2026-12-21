@@ -188,11 +188,20 @@ function compileMacDesktopHelper(unpacked) {
   fs.chmodSync(addonOut, 0o755);
 
   // 3. Also build standalone CLI binary for --permissions / --list-targets / headless unit tests.
-  run("/usr/bin/swiftc", [
-    "-swift-version", "5", "-O", "-target", "arm64-apple-macos14.0",
-    ...swiftFrameworks,
-    "-o", swiftOut, swiftSrc,
-  ]);
+  //    Keep modot-mac-desktop.swift strictly declaration-only (for -parse-as-library dylib builds)
+  //    and supply a tiny ephemeral main.swift entry point solely for the CLI executable.
+  const cliTmp = fs.mkdtempSync(path.join(os.tmpdir(), "modot-cli-main-"));
+  const cliMain = path.join(cliTmp, "main.swift");
+  try {
+    fs.writeFileSync(cliMain, "runMacDesktopCLI()\n");
+    run("/usr/bin/swiftc", [
+      "-swift-version", "5", "-O", "-target", "arm64-apple-macos14.0",
+      ...swiftFrameworks,
+      "-o", swiftOut, swiftSrc, cliMain,
+    ]);
+  } finally {
+    fs.rmSync(cliTmp, { recursive: true, force: true });
+  }
   fs.chmodSync(swiftOut, 0o755);
 }
 

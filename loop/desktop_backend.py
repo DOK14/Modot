@@ -645,18 +645,21 @@ class _MacHelperSession:
             return out_bin, None
         tmp_bin = cache_dir / f".modot-mac-desktop-{digest}.{os.getpid()}.tmp"
         try:
-            proc = subprocess.run(
-                [
-                    swiftc, "-swift-version", "5", "-O",
-                    "-framework", "Foundation", "-framework", "AppKit",
-                    "-framework", "ApplicationServices", "-framework", "CoreGraphics",
-                    "-framework", "CoreImage", "-framework", "CoreMedia", "-framework", "CoreVideo",
-                    "-framework", "ImageIO", "-framework", "ScreenCaptureKit",
-                    "-framework", "UniformTypeIdentifiers", "-framework", "Vision",
-                    "-o", str(tmp_bin), str(swift_src),
-                ],
-                capture_output=True, text=True, timeout=90,
-            )
+            with tempfile.TemporaryDirectory(prefix="modot-cli-main-") as cli_tmp:
+                cli_main = Path(cli_tmp) / "main.swift"
+                cli_main.write_text("runMacDesktopCLI()\n", encoding="utf-8")
+                proc = subprocess.run(
+                    [
+                        swiftc, "-swift-version", "5", "-O",
+                        "-framework", "Foundation", "-framework", "AppKit",
+                        "-framework", "ApplicationServices", "-framework", "CoreGraphics",
+                        "-framework", "CoreImage", "-framework", "CoreMedia", "-framework", "CoreVideo",
+                        "-framework", "ImageIO", "-framework", "ScreenCaptureKit",
+                        "-framework", "UniformTypeIdentifiers", "-framework", "Vision",
+                        "-o", str(tmp_bin), str(swift_src), str(cli_main),
+                    ],
+                    capture_output=True, text=True, timeout=90,
+                )
             if proc.returncode != 0:
                 detail = (proc.stderr or proc.stdout or "").strip()[:400]
                 return None, f"编译 macOS 原生桌面助手失败：{detail}"

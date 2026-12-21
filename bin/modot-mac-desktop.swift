@@ -3276,49 +3276,51 @@ func runServer() {
     app.run()
 }
 
-if CommandLine.arguments.contains("--permissions") {
-    let out = ["ok": true, "permissions": permissionStatus(probeSck: true)] as [String: Any]
-    if let data = try? JSONSerialization.data(withJSONObject: out, options: [.prettyPrinted]) {
-        FileHandle.standardOutput.write(data)
-        FileHandle.standardOutput.write(Data([0x0A]))
-    }
-    exit(0)
-} else if CommandLine.arguments.contains("--list-targets") {
-    let out = handleListTargets([:])
-    if let data = try? JSONSerialization.data(withJSONObject: out, options: [.prettyPrinted]) {
-        FileHandle.standardOutput.write(data)
-        FileHandle.standardOutput.write(Data([0x0A]))
-    }
-    exit(0)
-} else if let idx = CommandLine.arguments.firstIndex(of: "--capture-window"),
-          idx + 3 < CommandLine.arguments.count,
-          let winNum = UInt32(CommandLine.arguments[idx + 1]),
-          let maxW = Int(CommandLine.arguments[idx + 2]) {
-    let outPath = CommandLine.arguments[idx + 3]
-    let app = NSApplication.shared
-    _ = app.setActivationPolicy(.prohibited)
-    if let s = NSScreen.main?.backingScaleFactor, s > 0 {
-        defaultBackingScale = Double(s)
-    }
-    DispatchQueue.global(qos: .userInitiated).async {
-        let (cgImg, err) = captureWindowViaScreenCaptureKit(windowNumber: winNum, maxWidth: maxW, timeoutSeconds: 4.5)
-        if let img = cgImg, let (pngData, _) = encodeImage(img, jpegQuality: nil) {
-            do {
-                try pngData.write(to: URL(fileURLWithPath: outPath))
-                exit(0)
-            } catch {
-                let msg = "isolated_sck_write_failed: \(error.localizedDescription)\n"
-                FileHandle.standardError.write(msg.data(using: .utf8) ?? Data())
-                exit(2)
-            }
-        } else {
-            let msg = "\(err ?? "isolated_sck_capture_failed")\n"
-            FileHandle.standardError.write(msg.data(using: .utf8) ?? Data())
-            exit(1)
+func runMacDesktopCLI() {
+    if CommandLine.arguments.contains("--permissions") {
+        let out = ["ok": true, "permissions": permissionStatus(probeSck: true)] as [String: Any]
+        if let data = try? JSONSerialization.data(withJSONObject: out, options: [.prettyPrinted]) {
+            FileHandle.standardOutput.write(data)
+            FileHandle.standardOutput.write(Data([0x0A]))
         }
+        exit(0)
+    } else if CommandLine.arguments.contains("--list-targets") {
+        let out = handleListTargets([:])
+        if let data = try? JSONSerialization.data(withJSONObject: out, options: [.prettyPrinted]) {
+            FileHandle.standardOutput.write(data)
+            FileHandle.standardOutput.write(Data([0x0A]))
+        }
+        exit(0)
+    } else if let idx = CommandLine.arguments.firstIndex(of: "--capture-window"),
+              idx + 3 < CommandLine.arguments.count,
+              let winNum = UInt32(CommandLine.arguments[idx + 1]),
+              let maxW = Int(CommandLine.arguments[idx + 2]) {
+        let outPath = CommandLine.arguments[idx + 3]
+        let app = NSApplication.shared
+        _ = app.setActivationPolicy(.prohibited)
+        if let s = NSScreen.main?.backingScaleFactor, s > 0 {
+            defaultBackingScale = Double(s)
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let (cgImg, err) = captureWindowViaScreenCaptureKit(windowNumber: winNum, maxWidth: maxW, timeoutSeconds: 4.5)
+            if let img = cgImg, let (pngData, _) = encodeImage(img, jpegQuality: nil) {
+                do {
+                    try pngData.write(to: URL(fileURLWithPath: outPath))
+                    exit(0)
+                } catch {
+                    let msg = "isolated_sck_write_failed: \(error.localizedDescription)\n"
+                    FileHandle.standardError.write(msg.data(using: .utf8) ?? Data())
+                    exit(2)
+                }
+            } else {
+                let msg = "\(err ?? "isolated_sck_capture_failed")\n"
+                FileHandle.standardError.write(msg.data(using: .utf8) ?? Data())
+                exit(1)
+            }
+        }
+        app.run()
+    } else {
+        runServer()
     }
-    app.run()
-} else {
-    runServer()
 }
 #endif

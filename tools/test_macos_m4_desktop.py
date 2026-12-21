@@ -889,6 +889,12 @@ class MacHostDesktopBackendTests(unittest.TestCase):
         self.assertIn("cfg.backgroundColor = captureBgColor", src)
         self.assertNotIn("cfg.backgroundColor = CGColor(", src)
         self.assertIsNone(re.search(r'\]\s*\?\?\s*\[\]', src), "untyped `subscript ?? []` fails Swift type inference")
+        # -parse-as-library forbids top-level statements even inside inactive #if/#else branches (Swift 6.4+):
+        self.assertIn("func runMacDesktopCLI()", src)
+        self.assertIsNone(
+            re.search(r'^(?:if|for|while|switch|do|guard|exit|runServer)\b', src, flags=re.MULTILINE),
+            "modot-mac-desktop.swift must contain zero top-level executable statements for -parse-as-library builds",
+        )
 
         manifest = json.loads((ROOT / "desktop" / "release-files.json").read_text(encoding="utf-8"))
         self.assertIn("bin/modot-mac-desktop.swift", manifest["backend"])
@@ -906,9 +912,15 @@ class MacHostDesktopBackendTests(unittest.TestCase):
         self.assertIn("MODOT_DYLIB", build_js)
         self.assertIn("libmodot_mac_desktop.dylib", build_js)
         self.assertIn("mac-desktop-native.node", build_js)
+        self.assertIn("runMacDesktopCLI()", build_js)
+        self.assertIn("main.swift", build_js)
         self.assertIn("NSScreenCaptureUsageDescription", build_js)
         self.assertIn("NSAccessibilityUsageDescription", build_js)
         self.assertIn("cleanupLegacyApps", build_js)
+
+        backend_py = (ROOT / "loop" / "desktop_backend.py").read_text(encoding="utf-8")
+        self.assertIn("runMacDesktopCLI()", backend_py)
+        self.assertIn("main.swift", backend_py)
 
         bridge_js = (ROOT / "desktop" / "bridge-v2.cjs").read_text(encoding="utf-8")
         self.assertIn("mac-desktop-host.cjs", bridge_js)
