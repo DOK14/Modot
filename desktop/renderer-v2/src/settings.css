@@ -1282,6 +1282,51 @@
   font-size: var(--text-xs);
 }
 
+.mac-desktop-perms-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.mac-desktop-perms-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.mac-desktop-perms-title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.mac-desktop-perms-summary {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--fg-secondary);
+  line-height: 1.55;
+}
+
+.mac-desktop-perms-steps {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.mac-desktop-perms-row {
+  gap: var(--space-3);
+}
+
+.mac-desktop-perms-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
 /* ── Narrow Viewport Collapse ───────────────────────────────────────────── */
 @container (max-width: 680px) {
   .settings-page .focused-settings {

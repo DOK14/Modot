@@ -989,7 +989,25 @@ def route(method: str, parts: list[str], query: dict | None = None, body: dict |
     if parts == ["permissions"] and method == "GET":
         if sys.platform == "darwin":
             return 200, DB.mac_host_backend().permissions()
-        return 200, dict(ok=True, platform=sys.platform, permissions=dict(accessibility=True, screenRecording=True))
+        return 200, dict(
+            ok=True,
+            platform=sys.platform,
+            permissions=dict(accessibility=True, screenRecording=True),
+            capabilities=dict(
+                canListWindows=True,
+                canObserveControls=True,
+                canBackgroundControl=True,
+                canCaptureAndOcr=True,
+                canLiveMonitor=True,
+            ),
+        )
+    if parts == ["request-permission"] and method == "POST":
+        if sys.platform == "darwin":
+            return 200, DB.mac_host_backend().request_permission(
+                str(b.get("kind") or "accessibility"),
+                open_settings=bool(b.get("openSettings", False)),
+            )
+        return 200, dict(ok=False, errorCode="unsupported_platform", error="仅 macOS 支持弹窗请求系统隐私权限")
     if parts == ["open-permission-settings"] and method == "POST":
         if sys.platform == "darwin":
             return 200, DB.mac_host_backend().open_permission_settings(str(b.get("kind") or "accessibility"))
@@ -1099,6 +1117,8 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                     cap_row["error"] = st["error"]
                 if st.get("permissions"):
                     cap_row["permissions"] = st["permissions"]
+                if st.get("capabilities"):
+                    cap_row["capabilities"] = st["capabilities"]
                 if backend.name == "builtin_browser_cdp":
                     builtin_status = str(st.get("status") or "ready")
                     builtin_error = str(st.get("error") or "")

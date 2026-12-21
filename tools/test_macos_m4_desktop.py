@@ -32,6 +32,8 @@ import time
 state = {
     "accessibility": True,
     "screenRecording": True,
+    "isAdhoc": False,
+    "appPath": "/Users/test/Applications/Modot.app",
     "targets": [
         {
             "targetId": "mac:101:202",
@@ -63,6 +65,9 @@ def perms():
     return {
         "accessibility": state["accessibility"],
         "screenRecording": state["screenRecording"],
+        "isAdhoc": state.get("isAdhoc", False),
+        "appPath": state.get("appPath", "/Users/test/Applications/Modot.app"),
+        "signingMode": "adhoc" if state.get("isAdhoc") else "certificate",
         "accessibilitySettingsUrl": "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
         "screenRecordingSettingsUrl": "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
     }
@@ -79,6 +84,24 @@ def handle(req_id, method, params):
         return
     if method == "permissions":
         send(req_id, {"ok": True, "permissions": perms()})
+        return
+    if method == "request_permission":
+        kind = str(params.get("kind") or "accessibility").lower()
+        open_settings = bool(params.get("open_settings"))
+        res = {
+            "ok": True,
+            "kind": kind,
+            "promptedAccessibility": kind in {"accessibility", "all", "both"},
+            "promptedScreenRecording": kind in {"screen_recording", "screenrecording", "all", "both"},
+            "permissions": perms(),
+        }
+        if open_settings:
+            res["openedUrl"] = (
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+                if kind in {"screen_recording", "screenrecording"}
+                else "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+            )
+        send(req_id, res)
         return
     if method == "open_permission_settings":
         kind = params.get("kind") or "accessibility"
@@ -306,16 +329,33 @@ class MacHostDesktopBackendTests(unittest.TestCase):
                 (True, False, "screen_recording_missing"),
                 (True, True, "ready"),
             ):
-                self.session.call("set_mock_state", {"accessibility": ax, "screenRecording": sc})
+                self.session.call("set_mock_state", {"accessibility": ax, "screenRecording": sc, "isAdhoc": False})
                 items, st = self.backend.list_targets_with_status()
                 self.assertEqual(len(items), 1)
                 self.assertEqual(st["status"], expected)
                 self.assertEqual(st["permissions"]["accessibility"], ax)
                 self.assertEqual(st["permissions"]["screenRecording"], sc)
+                self.assertEqual(st["capabilities"]["canObserveControls"], ax)
+                self.assertEqual(st["capabilities"]["canBackgroundControl"], ax)
+                self.assertEqual(st["capabilities"]["canCaptureAndOcr"], sc)
+                self.assertEqual(st["capabilities"]["canLiveMonitor"], sc)
+
+            # Ad-hoc signature surfaces explicit remove-and-readd guidance when permission is missing
+            self.session.call("set_mock_state", {"accessibility": False, "screenRecording": True, "isAdhoc": True})
+            _, st_adhoc = self.backend.list_targets_with_status()
+            self.assertIn("ad-hoc", st_adhoc["error"])
+            self.assertIn("Modot.app", st_adhoc["error"])
+            self.session.call("set_mock_state", {"accessibility": True, "screenRecording": True, "isAdhoc": False})
 
             p = self.backend.permissions()
             self.assertTrue(p["ok"])
             self.assertIn("accessibilitySettingsUrl", p["permissions"])
+            self.assertTrue(p["capabilities"]["canBackgroundControl"])
+
+            req_ax = self.backend.request_permission("accessibility", open_settings=True)
+            self.assertTrue(req_ax["ok"])
+            self.assertTrue(req_ax["promptedAccessibility"])
+            self.assertIn("Privacy_Accessibility", req_ax["openedUrl"])
 
             opened_ax = self.backend.open_permission_settings("accessibility")
             self.assertTrue(opened_ax["opened"])
@@ -502,6 +542,14 @@ class MacHostDesktopBackendTests(unittest.TestCase):
             self.assertTrue(payload2["opened"])
             self.assertIn("Privacy_ScreenCapture", payload2["url"])
 
+            code_req, payload_req = DT.route(
+                "POST", ["request-permission"], {}, {"kind": "accessibility", "openSettings": True}
+            )
+            self.assertEqual(code_req, 200)
+            self.assertTrue(payload_req["ok"])
+            self.assertTrue(payload_req["promptedAccessibility"])
+            self.assertIn("Privacy_Accessibility", payload_req["openedUrl"])
+
             # Exercise full live monitor-frame route with an active mac: focus state
             from loop import paths as P
             data_root = Path(self._tmp.name) / "data"
@@ -576,7 +624,11 @@ class MacHostDesktopBackendTests(unittest.TestCase):
         src = swift_path.read_text(encoding="utf-8")
         for required in (
             "AXIsProcessTrusted",
+            "AXIsProcessTrustedWithOptions",
             "CGPreflightScreenCaptureAccess",
+            "CGRequestScreenCaptureAccess",
+            "cachedSignMeta",
+            "request_permission",
             "AXManualAccessibility",
             "SCShareableContent",
             "SCScreenshotManager",
@@ -614,6 +666,11 @@ class MacHostDesktopBackendTests(unittest.TestCase):
 
         dock_tsx = (ROOT / "desktop" / "renderer-v2" / "src" / "BackgroundTasksDock.tsx").read_text(encoding="utf-8")
         self.assertIn('startsWith("mac:")', dock_tsx)
+
+        sign_js = (ROOT / "desktop" / "scripts" / "macos-sign.cjs").read_text(encoding="utf-8")
+        self.assertIn("Modot Local Dev Signing", sign_js)
+        self.assertIn("resolveSigningIdentity", sign_js)
+        self.assertTrue((ROOT / "desktop" / "scripts" / "setup-macos-local-cert.sh").is_file())
 
 
 if __name__ == "__main__":

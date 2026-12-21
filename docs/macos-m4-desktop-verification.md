@@ -10,7 +10,14 @@
 - 全程仅在当前 `Modot` 仓库（`macos-dev` 分支）与临时目录 / 临时 `HARNESS_DATA` 下运行；**不要**修改仓库源码、**不要**提交、**不要**推送、**不要**触碰用户真实数据目录 `~/Library/Application Support/Modot`。
 - 测试目标仅使用系统自带的 **计算器（Calculator）** 与 **备忘录 / 文本编辑（TextEdit）**（新建临时空白窗口，测完关闭且不保存），**不要**操作用户的浏览器、微信、邮件、密码管理器或任何真实工作文档。
 - 如果本机尚未向 `Modot.app`（或当前终端）授予 **辅助功能（Accessibility）** 或 **屏幕录制（Screen Recording）** 权限，先完成 **Stage 1（无权限态验证）**，再请用户在「系统设置 → 隐私与安全性」勾选授权后执行 **Stage 2–4**。
-  - ⚠️ **ad-hoc 自签重打包注意**：`Build-Modot.command` 每次重建都会生成新的 ad-hoc 代码签名哈希（CDHash）。如果以前在 TCC 里勾过旧版 `Modot.app`，重建后系统可能仍显示已勾选但实际失效，需在「辅助功能」和「屏幕录制」里先点 `-` 移除旧条目（或取消再重新勾选）新生成的 `Modot.app`。
+  - ⚠️ **「一次授权」推荐做法（避免每次重打包掉权限）**：
+    - 默认未配置本机证书时，`Build-Modot.command` 使用临时 ad-hoc 签名并输出到 `~/Applications/Modot-local-XXXXXX/Modot.app`，每次重建都会更换 `cdhash`，导致系统设置里虽显示 Modot 已勾选但实际绑定的是旧包（需选中旧条目点 `−` 删除，再点 `+` 添加当前包并重启 Modot）。
+    - **一次性解决**：在终端执行一次：
+      ```bash
+      bash desktop/scripts/setup-macos-local-cert.sh
+      ```
+      该脚本会在当前用户登录钥匙串创建一张 10 年期本机代码签名证书 `"Modot Local Dev Signing"` 并设为代码签名受信任（弹出一次密码 / Touch ID）。之后每次执行 `bash ./Build-Modot.command` 会自动复用该证书签名并原子覆盖安装到固定路径 `~/Applications/Modot.app`，**重打包后「辅助功能」与「屏幕录制」授权永久保留，无需反复重勾**。
+    - 应用内 **设置 → 权限** 也已内置「macOS 外置应用控制权限」两步向导卡片：支持点击「弹窗申请」直接触发原生系统弹窗（`AXIsProcessTrustedWithOptions` / `CGRequestScreenCaptureAccess`）、分级展示当前已解锁能力，以及勾选后切回 Modot 窗口自动刷新状态。
 
 ---
 

@@ -177,14 +177,47 @@ function main() {
     checkRuntime(staged.unpacked);
     console.log("3/4  组装 Modot.app 并在本机签名");
     const app = makeBundle(work, dev, path.join(dev, "node_modules/electron/dist"), staged);
-    sign(app);
+    const sig = sign(app);
+    if (sig.adhoc) {
+      console.log("签名方式  ad-hoc（每次重打包需在系统设置重新勾选辅助功能/屏幕录制；运行一次 bash desktop/scripts/setup-macos-local-cert.sh 可创建固定本机证书以永久保留授权）");
+    } else {
+      console.log(`签名方式  固定证书 ${sig.label}（${sig.identity}，重打包保留辅助功能/屏幕录制授权）`);
+    }
     console.log("4/4  复核运行时及最终签名");
     checkRuntime(path.join(app, "Contents/Resources/app.asar.unpacked"));
     verify(app);
     const dest = path.join(os.homedir(), "Applications");
     fs.mkdirSync(dest, {recursive: true});
-    const product = path.join(fs.mkdtempSync(path.join(dest, "Modot-local-")), "Modot.app");
-    run("/usr/bin/ditto", [app, product]);
+    const useStablePath =
+      (!sig.adhoc && process.env.MODOT_ISOLATED_APP_DIR !== "1") ||
+      process.env.MODOT_STABLE_APP_PATH === "1" ||
+      process.argv.includes("--stable");
+    let product;
+    if (useStablePath) {
+      product = path.join(dest, "Modot.app");
+      const {spawnSync} = require("node:child_process");
+      const running = spawnSync("/usr/bin/pgrep", ["-f", path.join(product, "Contents/MacOS/Modot")], {encoding: "utf8"});
+      if (running.status === 0 && running.stdout.trim()) {
+        throw Error("检测到 ~/Applications/Modot.app 正在运行，请先按 ⌘Q 退出后再重新构建覆盖。");
+      }
+      const stagedProduct = path.join(dest, `.Modot-installing-${process.pid}.app`);
+      const backupProduct = path.join(dest, `.Modot-previous-${process.pid}.app`);
+      fs.rmSync(stagedProduct, {recursive: true, force: true});
+      fs.rmSync(backupProduct, {recursive: true, force: true});
+      run("/usr/bin/ditto", [app, stagedProduct]);
+      verify(stagedProduct);
+      if (fs.existsSync(product)) fs.renameSync(product, backupProduct);
+      try {
+        fs.renameSync(stagedProduct, product);
+        fs.rmSync(backupProduct, {recursive: true, force: true});
+      } catch (err) {
+        if (fs.existsSync(backupProduct) && !fs.existsSync(product)) fs.renameSync(backupProduct, product);
+        throw err;
+      }
+    } else {
+      product = path.join(fs.mkdtempSync(path.join(dest, "Modot-local-")), "Modot.app");
+      run("/usr/bin/ditto", [app, product]);
+    }
     verify(product);
     console.log("构建完成  " + product);
     run("/usr/bin/open", ["-R", product]);

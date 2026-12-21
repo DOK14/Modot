@@ -87,7 +87,7 @@ if (process.platform === "darwin") {
   verify(app);
   const signature = spawnSync("/usr/bin/codesign", ["--display", "--verbose=2", app], {encoding: "utf8"});
   assert.equal(signature.status, 0, signature.stderr);
-  assert.match(signature.stderr, /Signature=adhoc|flags=.*adhoc/i);
+  assert.match(signature.stderr, /Signature=adhoc|flags=.*adhoc|Authority=/i);
   checkRuntime(root);
   // Use the installed backend and interpreter, keeping the fixture outside signed resources.
   function testBackend(script) {

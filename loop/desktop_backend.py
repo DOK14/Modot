@@ -848,15 +848,46 @@ class MacHostDesktopBackend(DesktopBackend):
                 self._pid_locks[pid] = lock
             return lock
 
+    @staticmethod
+    def capabilities_from_permissions(perms: dict | None) -> dict:
+        p = perms if isinstance(perms, dict) else {}
+        ax_ok = bool(p.get("accessibility"))
+        sc_ok = bool(p.get("screenRecording"))
+        return {
+            "canListWindows": True,
+            "canObserveControls": ax_ok,
+            "canBackgroundControl": ax_ok,
+            "canCaptureAndOcr": sc_ok,
+            "canLiveMonitor": sc_ok,
+        }
+
     def permissions(self) -> dict:
         if not self.available():
             return dict(ok=False, errorCode="unsupported_platform", error="仅 macOS 支持查询辅助功能与屏幕录制权限")
-        return self._helper.call("permissions", {}, timeout=5.0)
+        res = self._helper.call("permissions", {}, timeout=5.0)
+        if res.get("ok") and isinstance(res.get("permissions"), dict):
+            res["capabilities"] = self.capabilities_from_permissions(res["permissions"])
+        return res
+
+    def request_permission(self, kind: str = "accessibility", *, open_settings: bool = False) -> dict:
+        if not self.available():
+            return dict(ok=False, errorCode="unsupported_platform", error="仅 macOS 支持请求辅助功能与屏幕录制权限")
+        res = self._helper.call(
+            "request_permission",
+            {"kind": str(kind or "accessibility"), "open_settings": bool(open_settings)},
+            timeout=8.0,
+        )
+        if res.get("ok") and isinstance(res.get("permissions"), dict):
+            res["capabilities"] = self.capabilities_from_permissions(res["permissions"])
+        return res
 
     def open_permission_settings(self, kind: str = "accessibility") -> dict:
         if not self.available():
             return dict(ok=False, errorCode="unsupported_platform", error="仅 macOS 支持打开系统隐私设置")
-        return self._helper.call("open_permission_settings", {"kind": str(kind or "accessibility")}, timeout=5.0)
+        res = self._helper.call("open_permission_settings", {"kind": str(kind or "accessibility")}, timeout=5.0)
+        if res.get("ok") and isinstance(res.get("permissions"), dict):
+            res["capabilities"] = self.capabilities_from_permissions(res["permissions"])
+        return res
 
     def list_targets_with_status(self, query: str = "", include_minimized: bool = True) -> tuple[list[dict], dict]:
         if not self.available():
@@ -870,28 +901,36 @@ class MacHostDesktopBackend(DesktopBackend):
             return [], dict(status="error", error=str(res.get("error") or "枚举 macOS 窗口失败"))
         items = list(res.get("targets") or [])
         perms = res.get("permissions") or {}
+        caps = self.capabilities_from_permissions(perms)
         ax_ok = bool(perms.get("accessibility"))
         sc_ok = bool(perms.get("screenRecording"))
+        adhoc_tip = ""
+        if perms.get("isAdhoc"):
+            app_path = str(perms.get("appPath") or "当前 Modot.app")
+            adhoc_tip = f"（当前为本机 ad-hoc 签名：若系统设置里已显示开启但仍无效，请先选中旧条目点「−」删除，再点「+」添加 {app_path} 并重启 Modot。）"
         if not ax_ok and not sc_ok:
             st = dict(
                 status="permissions_missing",
                 permissions=perms,
-                error="尚未授予 Modot「辅助功能」与「屏幕录制」权限（请在系统设置 → 隐私与安全性中勾选 Modot；若刚重新打包需取消重勾）。",
+                capabilities=caps,
+                error="尚未授予 Modot「辅助功能」与「屏幕录制」权限，请在「设置 → 权限」或系统设置中完成两步授权。" + adhoc_tip,
             )
         elif not ax_ok:
             st = dict(
                 status="accessibility_missing",
                 permissions=perms,
-                error="尚未授予 Modot「辅助功能」权限，当前无法读取控件树或执行后台点击（请在系统设置 → 隐私与安全性 → 辅助功能中勾选 Modot）。",
+                capabilities=caps,
+                error="当前已可单窗截屏、Vision OCR 与小窗监看（仅可看，不能后台点击）；开启「辅助功能」后即可读取控件树并纯后台操控。" + adhoc_tip,
             )
         elif not sc_ok:
             st = dict(
                 status="screen_recording_missing",
                 permissions=perms,
-                error="尚未授予 Modot「屏幕录制」权限，可读写控件树但无法单窗截屏、Vision OCR 或小窗实时监看。",
+                capabilities=caps,
+                error="当前已可读控件树并执行纯后台点击；开启「屏幕录制」后可启用单窗截屏、Vision OCR 与小窗实时监看。" + adhoc_tip,
             )
         else:
-            st = dict(status="ready" if items else "empty", permissions=perms)
+            st = dict(status="ready" if items else "empty", permissions=perms, capabilities=caps)
         return items, st
 
     def list_targets(self, query: str = "", include_minimized: bool = True) -> list[dict]:

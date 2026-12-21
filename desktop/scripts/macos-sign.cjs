@@ -32,15 +32,56 @@ function signingOrder(appPath) {
   return targets;
 }
 
-function sign(appPath) {
+const DEFAULT_LOCAL_CERT = "Modot Local Dev Signing";
+
+function parseCodesignIdentities(stdout) {
+  const found = [];
+  for (const line of String(stdout || "").split(/\r?\n/)) {
+    const m = line.match(/^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"([^"]+)"/);
+    if (m) found.push({ hash: m[1].toUpperCase(), name: m[2] });
+  }
+  return found;
+}
+
+function resolveSigningIdentity() {
+  const explicit = String(process.env.MODOT_CODESIGN_IDENTITY || "").trim();
+  if (explicit) {
+    return {
+      identity: explicit,
+      label: explicit === "-" ? "ad-hoc" : explicit,
+      adhoc: explicit === "-",
+    };
+  }
+  if (process.platform === "darwin") {
+    try {
+      const out = execFileSync("/usr/bin/security", ["find-identity", "-v", "-p", "codesigning"], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      const hit = parseCodesignIdentities(out).find(item => item.name === DEFAULT_LOCAL_CERT);
+      if (hit) {
+        return { identity: hit.hash, label: hit.name, adhoc: false };
+      }
+    } catch {
+      // Fall back cleanly to ad-hoc signing when keychain query is unavailable.
+    }
+  }
+  return { identity: "-", label: "ad-hoc", adhoc: true };
+}
+
+function sign(appPath, opts = {}) {
+  const resolved = opts.identity
+    ? { identity: opts.identity, label: opts.identity === "-" ? "ad-hoc" : opts.identity, adhoc: opts.identity === "-" }
+    : resolveSigningIdentity();
   const targets = signingOrder(appPath);
   for (const file of targets)
-    execFileSync("/usr/bin/codesign", ["--force", "--sign", "-", "--timestamp=none", file], {stdio: "inherit"});
+    execFileSync("/usr/bin/codesign", ["--force", "--sign", resolved.identity, "--timestamp=none", file], {stdio: "inherit"});
   verify(appPath);
+  return resolved;
 }
 
 function verify(appPath) {
   execFileSync("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--verbose=2", appPath], {stdio: "inherit"});
 }
 
-module.exports = { signingOrder, sign, verify };
+module.exports = { DEFAULT_LOCAL_CERT, parseCodesignIdentities, resolveSigningIdentity, signingOrder, sign, verify };

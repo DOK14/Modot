@@ -95,7 +95,57 @@ let snapshots = SnapshotStore()
 let pidQueues = PidQueuePool()
 let defaultBackingScale: Double = Double(NSScreen.main?.backingScaleFactor ?? 2.0)
 
-// MARK: - Permissions
+// MARK: - Permissions & Code Signature Introspection
+
+struct CodeSignMeta {
+    let appPath: String
+    let isAdhoc: Bool
+    let signingMode: String
+    let designatedRequirement: String
+}
+
+let cachedSignMeta: CodeSignMeta = {
+    let exeUrl = URL(fileURLWithPath: CommandLine.arguments.first ?? "").resolvingSymlinksInPath()
+    var cur = exeUrl
+    var appPath = exeUrl.path
+    while cur.path != "/" && !cur.path.isEmpty {
+        if cur.pathExtension.lowercased() == "app" {
+            appPath = cur.path
+            break
+        }
+        cur = cur.deletingLastPathComponent()
+    }
+    var designated = ""
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+    proc.arguments = ["-d", "-r", "-", appPath]
+    let pipe = Pipe()
+    proc.standardOutput = pipe
+    proc.standardError = pipe
+    do {
+        try proc.run()
+        let raw = pipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        if let text = String(data: raw, encoding: .utf8) {
+            for line in text.components(separatedBy: "\n") {
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.hasPrefix("designated =>") {
+                    designated = trimmed
+                    break
+                }
+            }
+        }
+    } catch {
+        designated = ""
+    }
+    let isAdhoc = designated.isEmpty || designated.contains("cdhash H\"")
+    return CodeSignMeta(
+        appPath: appPath,
+        isAdhoc: isAdhoc,
+        signingMode: isAdhoc ? "adhoc" : "certificate",
+        designatedRequirement: designated
+    )
+}()
 
 func permissionStatus() -> [String: Any] {
     let ax = AXIsProcessTrusted()
@@ -103,9 +153,62 @@ func permissionStatus() -> [String: Any] {
     return [
         "accessibility": ax,
         "screenRecording": sc,
+        "appPath": cachedSignMeta.appPath,
+        "isAdhoc": cachedSignMeta.isAdhoc,
+        "signingMode": cachedSignMeta.signingMode,
+        "designatedRequirement": cachedSignMeta.designatedRequirement,
         "accessibilitySettingsUrl": "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
         "screenRecordingSettingsUrl": "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
     ]
+}
+
+func requestPermission(kind: String, openSettings: Bool = false) -> [String: Any] {
+    let k = kind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    var promptedAx = false
+    var promptedSc = false
+    var openedUrl: String? = nil
+
+    if k == "accessibility" || k == "all" || k == "both" {
+        let opts = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(opts)
+        promptedAx = true
+    }
+    if k == "screen_recording" || k == "screenrecording" || k == "all" || k == "both" {
+        _ = CGRequestScreenCaptureAccess()
+        promptedSc = true
+    }
+
+    let perms = permissionStatus()
+    let axOk = (perms["accessibility"] as? Bool) ?? false
+    let scOk = (perms["screenRecording"] as? Bool) ?? false
+
+    if openSettings {
+        if (k == "screen_recording" || k == "screenrecording") && !scOk {
+            let r = openPermissionSettings(kind: "screen_recording")
+            openedUrl = r["url"] as? String
+        } else if k == "accessibility" && !axOk {
+            let r = openPermissionSettings(kind: "accessibility")
+            openedUrl = r["url"] as? String
+        } else if k == "all" || k == "both" {
+            if !axOk {
+                let r = openPermissionSettings(kind: "accessibility")
+                openedUrl = r["url"] as? String
+            } else if !scOk {
+                let r = openPermissionSettings(kind: "screen_recording")
+                openedUrl = r["url"] as? String
+            }
+        }
+    }
+
+    var res: [String: Any] = [
+        "ok": true,
+        "kind": k,
+        "promptedAccessibility": promptedAx,
+        "promptedScreenRecording": promptedSc,
+        "permissions": perms,
+    ]
+    if let u = openedUrl { res["openedUrl"] = u }
+    return res
 }
 
 func openPermissionSettings(kind: String) -> [String: Any] {
@@ -1965,6 +2068,11 @@ func dispatchRequest(method: String, params: [String: Any]) -> [String: Any] {
         return ["ok": true, "platform": "darwin", "permissions": permissionStatus()]
     case "permissions":
         return ["ok": true, "permissions": permissionStatus()]
+    case "request_permission":
+        return requestPermission(
+            kind: (params["kind"] as? String) ?? "accessibility",
+            openSettings: paramBool(params, "open_settings", defaultVal: false)
+        )
     case "open_permission_settings":
         return openPermissionSettings(kind: (params["kind"] as? String) ?? "accessibility")
     case "list_targets":
@@ -2011,8 +2119,8 @@ func runServer() {
                 return
             }
             let targetPid: pid_t? = paramInt(params, "pid").map { pid_t($0) }
-            // Monitor frame sampling runs concurrently so it never blocks behind an action on another app.
-            let queue = (method == "capture_frame" || method == "list_targets" || method == "permissions" || method == "ping")
+            // Monitor frame sampling and permission checks run concurrently so they never block behind an app action.
+            let queue = (method == "capture_frame" || method == "list_targets" || method == "permissions" || method == "request_permission" || method == "open_permission_settings" || method == "ping")
                 ? pidQueues.queue(for: nil)
                 : pidQueues.queue(for: targetPid)
             queue.async {
