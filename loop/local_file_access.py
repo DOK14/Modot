@@ -213,52 +213,17 @@ def handle_local(operation, raw_path, args):
 
 
 def _write_posix(resolved, after_raw, before_rev, limit):
-    """Atomic POSIX CAS write using renameatx_np / renameat2; never blindly overwrites."""
-    import errno
-    import uuid
-    from . import posix_publish
-
+    """Atomic POSIX CAS write delegated to exclusive_file.write; never blindly overwrites."""
     if not isinstance(after_raw, bytes) or len(after_raw) > limit:
         raise W.Problem('large_file', '写入正文超过 2 MiB 上限。', 413)
-    if resolved.is_symlink():
-        raise W.Problem('linked_file', '符号链接不支持直接覆盖写入。', 403)
-    old_key = None
-    if before_rev is not None:
-        try:
-            old_key = posix_publish._observe(resolved, before_rev)
-        except OSError as exc:
-            if exc.errno in (errno.ELOOP, getattr(errno, 'EMLINK', -1)):
-                raise W.Problem('linked_file', '符号链接不支持直接覆盖写入。', 403) from exc
-            raise
-        if old_key is None:
-            raise W.Problem('revision_conflict', '文件版本已变化，请重新读取后再写入。', 409)
-    elif os.path.lexists(resolved):
+    if before_rev is None and os.path.lexists(resolved):
         raise W.Problem('file_exists', '目标文件已存在；覆盖请去掉 create 并提供当前 revision。', 409)
-    tmp = resolved.parent / f".modot-local-{uuid.uuid4().hex[:12]}.tmp"
     try:
-        with tmp.open('xb') as output:
-            output.write(after_raw)
-            if before_rev is not None:
-                os.fchmod(output.fileno(), resolved.lstat().st_mode & 0o777)
-            output.flush()
-            os.fsync(output.fileno())
-        new_key = posix_publish._observe(tmp, W.digest(after_raw))
-        if before_rev is not None and posix_publish._observe(resolved, before_rev) != old_key:
-            raise W.Problem('revision_conflict', '文件版本已变化，请重新读取后再写入。', 409)
-        posix_publish._rename(tmp, resolved, exchange=before_rev is not None)
-        if before_rev is not None:
-            try:
-                if posix_publish._observe(tmp, before_rev) != old_key:
-                    raise W.Problem('revision_conflict', '写入期间文件发生并发变更，已取消。', 409)
-            except (OSError, W.Problem):
-                if posix_publish._observe(resolved, W.digest(after_raw)) == new_key:
-                    posix_publish._rename(tmp, resolved, exchange=True)
-                raise
-    finally:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
+        exclusive_file.write(resolved, resolved.parent, after_raw, before_rev, limit)
+    except exclusive_file.Conflict as exc:
+        status = 403 if exc.code in {'linked_file', 'path_escape'} else 413 if exc.code == 'large_file' else 409
+        code = 'file_exists' if before_rev is None and exc.code == 'revision_conflict' and os.path.lexists(resolved) else exc.code
+        raise W.Problem(code, str(exc), status) from exc
 
 
 def _staged(path, thread):

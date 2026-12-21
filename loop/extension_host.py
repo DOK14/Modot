@@ -63,7 +63,7 @@ class Client:
 # 优先使用部署的运行时，再查看仓库内宿主。`marker` 由槽位指定，表示它依赖的宿主能力。
 def runtime(marker=None):
     """Only host configuration selects executables. Neither tool arguments nor packages can override them."""
-    home = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local/share") / "Modot/hosts"
+    home = W.P.user_data_base() / "Modot" / "hosts"
     desktop = Path(__file__).resolve().parents[1] / "desktop"
     source = desktop / "app-hosts/theia-testing"
     candidates = [home / "theia-editor-v1", home / "theia-testing-v1", source]

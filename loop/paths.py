@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
+import tempfile
 from pathlib import Path
 
 # ★ 这两个是**只读一次**的：打包时由 Electron 主进程在 spawn 前注入，
@@ -45,13 +47,34 @@ def data_root() -> Path:
     return Path(env) if env else _APP
 
 
+def user_data_base() -> Path:
+    """Platform-native per-user data directory base."""
+    if sys.platform == "win32":
+        local = os.environ.get("LOCALAPPDATA")
+        return Path(local) if local else Path.home() / "AppData" / "Local"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support"
+    xdg = os.environ.get("XDG_DATA_HOME")
+    return Path(xdg) if xdg else Path.home() / ".local" / "share"
+
+
+def user_cache_base() -> Path:
+    """Platform-native per-user cache directory base."""
+    if sys.platform == "win32":
+        local = os.environ.get("LOCALAPPDATA")
+        return Path(local) if local else Path(tempfile.gettempdir())
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Caches"
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    return Path(xdg) if xdg else Path.home() / ".cache"
+
+
 def sandbox_lifecycle_root() -> Path:
     """Per-user resource ownership survives a change of application data directory."""
     override = os.environ.get("HARNESS_SANDBOX_LIFECYCLE_ROOT")
     if override:
         return Path(override)
-    local = os.environ.get("LOCALAPPDATA")
-    return (Path(local) if local else Path.home() / "AppData" / "Local") / "Modot" / "SandboxLifecycle"
+    return user_data_base() / "Modot" / "SandboxLifecycle"
 
 
 def token_file() -> Path:

@@ -189,9 +189,9 @@ def inspect_file(ident, operation_id, write=False):
 
 
 def prepare(ident, operation_id, actor="user", *, own_source=None, resource_id=None):
-    if os.name != "nt":
+    if os.name not in ("nt", "posix"):
         raise W.Problem(
-            "unsupported_platform", "首批恢复仅支持Windows独占文件写入", 501
+            "unsupported_platform", "当前平台不支持受控文件恢复", 501
         )
     op, selected, ws, relative, raw, text, current = inspect_file(ident, operation_id, bool(own_source))
     state = W.check_source_state(ws)
@@ -265,7 +265,11 @@ def prepare(ident, operation_id, actor="user", *, own_source=None, resource_id=N
         diff=diff[:20000],
         diffTruncated=clipped or len(diff) > 20000,
         warning="只恢复此受控文件；不会撤销已发生的进程、网络、安装、推送或其他外部副作用。需要补偿时单列操作。",
-        writeMethod="恢复期间独占文件；若写入中断可能保留部分内容，结果未知时须核对原备份，不自动重放。",
+        writeMethod=(
+            "恢复期间独占文件；若写入中断可能保留部分内容，结果未知时须核对原备份，不自动重放。"
+            if os.name == "nt"
+            else "恢复期间以原子交换校验文件版本；若外部同时修改则拒绝覆盖，不自动重放。"
+        ),
     )
     value["planRevision"] = revision(value)
     if own_source:

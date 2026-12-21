@@ -670,9 +670,9 @@ def save_bytes(w, relative, raw, expected_revision):
         raise Problem("large_file", "恢复字节内容无效或超过2MiB", 413)
     with FileLock(file_write_lock_path(w, relative)):
         file_path(w, relative)
-        if os.name == "nt":
-            # Keep the lexical path so the exclusive writer can reject every
-            # junction component before opening the final file.
+        if os.name in ("nt", "posix"):
+            # Keep the lexical path so the exclusive/atomic writer can reject every
+            # junction or symlink component before opening or swapping the final file.
             return _write_exclusive(w, relative, Path(w["path"]) / relative, raw, expected_revision)
         return _replace_file_bytes(w, relative, raw, expected_revision)
 

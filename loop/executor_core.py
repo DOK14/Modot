@@ -7,6 +7,7 @@ Recording work is optional and never schedules another model or grants access.
 from copy import deepcopy
 import hashlib
 import json
+import os
 import re
 
 from . import code_service as C, evidence, workbench as W
@@ -324,7 +325,8 @@ class ExecutorCore:
                      required=['name']),load_skill,zone='offflow',kind='read',readonly=True))
         check = registry.get('run_project_check')
         if check:
-            check.description = ('在已授权的本地文件夹运行隔离命令，可无Git。argv用于普通程序或powershell.exe -Command，'
+            shell_hint = 'powershell.exe -Command' if os.name == 'nt' else '/bin/sh -c'
+            check.description = (f'在已授权的本地文件夹运行隔离命令，可无Git。argv用于普通程序或{shell_hint}，'
                 '临时Python传script，复跑旧脚本传script_operation_id=旧operationId。同条件在途检查可共用一个操作。'
                 '默认源码只读。挂载了项目工作区产出目录时，留给用户或下轮的临时产物写入 MODOT_TASK_OUTPUT（未挂载则环境变量为空，可写回项目或使用 TEMP 放一次性中间文件）。'
                 'writable_copy 只改检查用副本。检查结果只记录，不决定草稿能否写回。'
