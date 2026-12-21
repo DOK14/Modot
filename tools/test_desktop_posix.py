@@ -70,7 +70,7 @@ class DesktopService(unittest.TestCase):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             self.address = "http://127.0.0.1:%d" % s.getsockname()[1]
-            self.start = [sys.executable, "-I", ENTRY, "--server", "--port",
+            self.start = [sys.executable, "-I", "-B", ENTRY, "--server", "--port",
                           str(s.getsockname()[1]), "--owner-pid"]
 
     def until(self, check):
@@ -135,7 +135,7 @@ class DesktopService(unittest.TestCase):
     def test_wrong_owner_and_command_config_are_not_released(self):
         cfg = self.data / "command.json"
         cfg.write_text(json.dumps({"mode": "command"}))
-        for args in [[*self.start, "1"], [sys.executable, "-I", ENTRY, "--config", str(cfg)]]:
+        for args in [[*self.start, "1"], [sys.executable, "-I", "-B", ENTRY, "--config", str(cfg)]]:
             result = subprocess.run(args, cwd=ROOT, env=self.env, capture_output=True, timeout=8)
             self.assertNotEqual(result.returncode, 0)
             self.assertNotIn(b"HARNESS_OWNERSHIP", result.stdout)

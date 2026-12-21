@@ -98,12 +98,16 @@ _SEATBELT = """
     (sysctl-name "kern.argmax") (sysctl-name "kern.maxfilesperproc")
     (sysctl-name "kern.usrstack64") (sysctl-name "kern.version"))
 (allow file-read-metadata (literal "/") (literal "/usr") (literal "/dev")
+    (literal "/private") (literal "/private/var") (literal "/private/var/db") (literal "/private/etc")
+    (literal "/var") (literal "/etc") (literal "/Library") (literal "/Library/Developer")
     (literal (param "BASE")))
 (allow file-read* file-map-executable
-    (literal "/")
+    (literal "/") (literal "/var") (literal "/etc")
     (subpath "/System") (subpath "/bin") (subpath "/usr/bin") (subpath "/usr/lib")
     (subpath "/usr/share") (subpath "/Library/Developer/CommandLineTools")
+    (subpath "/private/var/select") (literal "/private/var/db/xcode_select_link")
     (subpath "/private/var/db/timezone") (literal "/private/etc/localtime")
+    (literal "/private/etc/gitconfig") (literal "/private/etc/gitattributes")
     (literal "/dev/null") (literal "/dev/random") (literal "/dev/urandom")
     (subpath (param "PYBIN")) (subpath (param "PYLIB"))
     (subpath (param "BASE")))
@@ -434,8 +438,11 @@ def start_check(argv, *, cwd, merge, validate, memory, processes, time_limit, ve
         if runtime_deps:
             dep_bins = [str(d / "bin") if (d / "bin").is_dir() else str(d) for d in runtime_deps]
             env["PATH"] = os.pathsep.join(dict.fromkeys([*path_parts[:2], *dep_bins, *path_parts[2:]]))
-        if is_python and python_utf8:
-            command[1:1] = ["-X", "utf8"]
+        if is_python:
+            if python_utf8:
+                command[1:1] = ["-X", "utf8"]
+            if sys.dont_write_bytecode and "-B" not in command[1:4]:
+                command[1:1] = ["-B"]
         if mount and mount.output_name:
             env["MODOT_TASK_OUTPUT"] = str(target / mount.output_name)
         if env_dir is not None:

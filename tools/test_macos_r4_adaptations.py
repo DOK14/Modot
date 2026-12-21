@@ -129,7 +129,10 @@ class MacOsR4UnitTests(unittest.TestCase):
     def test_seatbelt_policy_allows_root_literal_read_for_dyld_startup(self):
         from loop import posix_sandbox as PS
 
-        self.assertIn('(allow file-read* file-map-executable\n    (literal "/")', PS._SEATBELT)
+        self.assertIn('(literal "/") (literal "/var") (literal "/etc")', PS._SEATBELT)
+        self.assertIn('(subpath "/private/var/select")', PS._SEATBELT)
+        self.assertIn('(literal "/private/etc/gitconfig")', PS._SEATBELT)
+        self.assertNotIn('(subpath "/private/etc")', PS._SEATBELT)
 
 
 @unittest.skipUnless(os.name == "posix", "POSIX R4 sandbox, process-family, hooks and concurrent FUSE tests")

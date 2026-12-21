@@ -14,6 +14,7 @@ import shutil
 import socket
 import ssl
 import stat
+import sys
 import threading
 import time
 import uuid
@@ -658,6 +659,10 @@ def _download_posix(destination, stage, check):
     git_bin = W.git_exe()
     if not git_bin:
         raise W.Problem("import_git_unavailable", "未找到可用的 Git，无法隔离导入仓库", 503)
+    if sys.platform == "darwin" and str(git_bin) == "/usr/bin/git":
+        clt_git = Path("/Library/Developer/CommandLineTools/usr/bin/git")
+        if clt_git.is_file() and os.access(clt_git, os.X_OK):
+            git_bin = str(clt_git)
     checkout, scratch = stage / "checkout", stage / "scratch"
     checkout.mkdir()
     scratch.mkdir()
