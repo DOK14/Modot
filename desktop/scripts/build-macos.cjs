@@ -242,7 +242,7 @@ function main() {
     const noRelaunch = process.argv.includes("--no-relaunch") || process.env.MODOT_NO_RELAUNCH === "1";
     if (wasRunningAtStable && !noRelaunch) {
       console.log("正在自动重新启动已更新的 " + product);
-      run("/usr/bin/open", [product]);
+      run("/usr/bin/open", ["-a", product]);
     } else {
       run("/usr/bin/open", ["-R", product]);
     }

@@ -296,6 +296,17 @@ function probeExisting(done) {
   req.on('timeout', () => { req.destroy(); finish(false) })
 }
 
+function ensureMacRegularDock() {
+  if (process.platform !== 'darwin') return
+  if (process.env.HARNESS_START_HIDDEN === '1' || process.env.HARNESS_TEST_ROOT) return
+  try {
+    if (typeof app.setActivationPolicy === 'function') app.setActivationPolicy('regular')
+  } catch {}
+  try {
+    if (app.dock && typeof app.dock.show === 'function') void Promise.resolve(app.dock.show()).catch(() => {})
+  } catch {}
+}
+
 // 创建加载新版渲染器与隔离预加载脚本的主窗口，关闭设置交给 `lifecycle-v2.cjs`。
 function createWindow() {
   const zoomFactor = lifecycle.interfaceZoom().percent / 100
@@ -428,7 +439,12 @@ function createWindow() {
     ] : [copy, selectAll]
     Menu.buildFromTemplate(actions).popup({ window: win, frame: frame ?? undefined, sourceType: menuSourceType })
   })
-  win.once('ready-to-show', () => { if(process.env.HARNESS_START_HIDDEN!=='1')win.show() })
+  win.once('ready-to-show', () => {
+    if (process.env.HARNESS_START_HIDDEN !== '1') {
+      ensureMacRegularDock()
+      win.show()
+    }
+  })
   // ★ 启动期的问题要带进页面。只打在主进程日志里，用户看不到 ——
   //   而"输入发不出去"当时的真相就是：服务没起，页面上一个字都不说。
   const query = { port: String(PORT) }
@@ -465,6 +481,7 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
+  ensureMacRegularDock()
   if (compiledCore && (!process.env.HARNESS_DATA || !process.env.HARNESS_USER_DATA)) {
     bootError = '编译后端测试需要单独指定数据目录与 Electron 配置目录。'
     createWindow()

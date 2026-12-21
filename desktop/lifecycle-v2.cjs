@@ -161,10 +161,24 @@ module.exports = function lifecycle({
     if (win?.webContents?.isOffscreen?.()) return false;
     return true;
   }
+  function ensureMacDockVisible() {
+    if (process.platform !== "darwin") return;
+    if (process.env.HARNESS_START_HIDDEN === "1" || process.env.HARNESS_TEST_ROOT) return;
+    try {
+      if (typeof app.setActivationPolicy === "function") app.setActivationPolicy("regular");
+    } catch {}
+    try {
+      if (app.dock && typeof app.dock.show === "function") void Promise.resolve(app.dock.show()).catch(() => {});
+    } catch {}
+  }
   // 托盘点击时恢复原窗口，保留已有的会话与工作间状态。
   function show() {
     inBackground = false;
     onBackgroundChange?.(false);
+    ensureMacDockVisible();
+    if (process.platform === "darwin" && typeof app.focus === "function" && !process.env.HARNESS_TEST_ROOT) {
+      try { app.focus({ steal: true }); } catch {}
+    }
     const w = getWindow();
     if (w && !w.isDestroyed()) {
       if (w.isMinimized()) w.restore();
@@ -193,6 +207,7 @@ module.exports = function lifecycle({
     attach(win) {
       win.on("show", () => {
         inBackground = false;
+        ensureMacDockVisible();
         syncTray();
       });
       win.on("close", (e) => {
@@ -204,6 +219,7 @@ module.exports = function lifecycle({
         } else quit();
       });
       if (shouldCreateStartupTray(win)) {
+        ensureMacDockVisible();
         try { ensureTray(); }
         catch (error) { console.error("初始化系统托盘失败：", error.message); }
       }

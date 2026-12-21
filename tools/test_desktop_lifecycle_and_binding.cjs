@@ -59,10 +59,20 @@ function createLifecycleHarness({ platform = "win32", env = {}, systemLanguages 
     hide() { this.visible = false; this.emit("hide"); }
   }
 
+  const activationPolicies = [];
+  let dockShowCalls = 0;
+  let dockHideCalls = 0;
+  let appFocusCalls = 0;
   const electron = {
     app: {
       getPath: () => userData,
       getPreferredSystemLanguages: () => systemLanguages,
+      setActivationPolicy: (policy) => { activationPolicies.push(policy); },
+      focus: () => { appFocusCalls++; },
+      dock: {
+        show: () => { dockShowCalls++; return Promise.resolve(); },
+        hide: () => { dockHideCalls++; },
+      },
     },
     Tray: FakeTray,
     Menu: { buildFromTemplate: (template) => template },
@@ -113,6 +123,7 @@ function createLifecycleHarness({ platform = "win32", env = {}, systemLanguages 
     instance,
     setWindow: (w) => { win = w; },
     getQuitCalls: () => quitCalls,
+    getDockStats: () => ({ activationPolicies, dockShowCalls, dockHideCalls, appFocusCalls }),
     cleanup: () => {
       instance.dispose();
       fs.rmSync(userData, { recursive: true, force: true });
@@ -377,7 +388,40 @@ test("macOS tray uses 18x18 template image and does not bind click handler over 
       Array.from(tray.menu, (item) => item.label).filter(Boolean),
       ["显示主窗口", "隐藏到后台", "结束并退出"],
     );
+    const dock = h.getDockStats();
+    assert.ok(dock.activationPolicies.includes("regular"));
+    assert.ok(dock.dockShowCalls >= 1);
+    assert.equal(dock.dockHideCalls, 0);
+
+    // Hiding to background must NOT hide the Dock icon; showing restores Dock + foreground focus.
+    h.instance.background();
+    assert.equal(h.getDockStats().dockHideCalls, 0);
+    h.instance.show();
+    assert.ok(h.getDockStats().appFocusCalls >= 1);
+    assert.ok(h.getDockStats().dockShowCalls >= 2);
   } finally {
     h.cleanup();
+  }
+});
+
+test("macOS main.js, updater, and build script preserve regular Dock activation and LaunchServices relaunch", () => {
+  const mainSrc = fs.readFileSync(mainFile, "utf8");
+  assert.match(mainSrc, /setActivationPolicy\(['"]regular['"]\)/);
+  assert.match(mainSrc, /app\.dock\.show/);
+  const updater = require(path.join(desktop, "mac-updater.cjs"));
+  assert.match(updater.buildUpdateHelperScript(), /\/usr\/bin\/open -a "\$TARGET_APP"/);
+  const buildSrc = fs.readFileSync(path.join(desktop, "scripts", "build-macos.cjs"), "utf8");
+  assert.match(buildSrc, /run\("\/usr\/bin\/open",\s*\["-a",\s*product\]\)/);
+
+  // Hidden/test runs must NOT force Dock activation.
+  const hHidden = createLifecycleHarness({ platform: "darwin", env: { HARNESS_START_HIDDEN: "1" } });
+  try {
+    const win = new hHidden.FakeWindow();
+    hHidden.setWindow(win);
+    hHidden.instance.attach(win);
+    assert.deepEqual(hHidden.getDockStats().activationPolicies, []);
+    assert.equal(hHidden.getDockStats().dockShowCalls, 0);
+  } finally {
+    hHidden.cleanup();
   }
 });

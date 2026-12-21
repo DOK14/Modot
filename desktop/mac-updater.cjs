@@ -172,7 +172,7 @@ function buildUpdateHelperScript() {
     '  mkdir -p "$USER_DATA"',
     '  printf \'{"updatedAt":%s,"targetApp":"%s"}\\n\' "$(date +%s)" "$TARGET_APP" > "$USER_DATA/last-update.json"',
     "fi",
-    '/usr/bin/open -n "$TARGET_APP"',
+    '/usr/bin/open -a "$TARGET_APP"',
   ].join("\n") + "\n";
 }
 
