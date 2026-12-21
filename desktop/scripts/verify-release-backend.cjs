@@ -4,7 +4,7 @@ const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 
 // Run the shipped interpreter against the shipped backend, including lazy context imports.
-function verifyReleaseBackend(resourceRoot) {
+function verifyReleaseBackend(resourceRoot, interpreter) {
   const root = fs.realpathSync(resourceRoot);
   const backend = path.join(root, "backend");
   const compiler = path.join(backend, "atlas-core", "compiler");
@@ -12,7 +12,7 @@ function verifyReleaseBackend(resourceRoot) {
     if (!fs.statSync(path.join(compiler, name), { throwIfNoEntry: false })?.isFile())
       throw Error("Missing Atlas compiler asset: " + name);
   }
-  const python = path.join(root, "python", "python.exe");
+  const python = interpreter || path.join(root, "python", "python.exe");
   const temp = fs.realpathSync(os.tmpdir());
   const profile = fs.mkdtempSync(path.join(temp, "modot-release-smoke-"));
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
@@ -22,10 +22,12 @@ function verifyReleaseBackend(resourceRoot) {
     "import sys; from pathlib import Path",
     "root = Path(sys.argv[1]).resolve(); sys.path.insert(0, str(root))",
     "from bin import server",
-    "from loop import archived_conversations, context_manager, context_view, history_groups, input_budget",
+    "from loop import archived_conversations, context_manager, context_view, conversation_recovery, history_groups, input_budget, session_folders",
+    "from loop import desktop_backend, desktop_coop, desktop_cursor, desktop_ocr, desktop_tools",
     "from loop import atlas_annotations, atlas_observations, atlas_shared, atlas_sidecar, native_atlas, native_atlas_preview",
     "from atlas_core import annotations, boundaries, clustering, engine, git_compare, graph, python_extractor, shared_projects, ts_extractor, turns",
-    "modules = (server, archived_conversations, context_manager, context_view, history_groups, input_budget,",
+    "modules = (server, archived_conversations, context_manager, context_view, conversation_recovery, history_groups, input_budget, session_folders,",
+    "           desktop_backend, desktop_coop, desktop_cursor, desktop_ocr, desktop_tools,",
     "           atlas_annotations, atlas_observations, atlas_shared, atlas_sidecar, native_atlas, native_atlas_preview,",
     "           annotations, boundaries, clustering, engine, git_compare, graph, python_extractor, shared_projects, ts_extractor, turns)",
     "for module in modules:",

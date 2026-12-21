@@ -119,7 +119,8 @@ class CheckoutPermissions(ConversationFixture, unittest.TestCase):
             )]
             result = project_shell.run(root, argv=argv, timeout=30, cwd=str(nested))
             self.assertTrue(result["ok"], result)
-            self.assertEqual(result["isolation"], "appcontainer-project-overlay")
+            backend = "appcontainer" if os.name == "nt" else "seatbelt" if sys.platform == "darwin" else "bubblewrap"
+            self.assertEqual(result["isolation"], backend + "-project-overlay")
             self.assertIn("tests/marker.txt", result["stagedFiles"])
             self.assertFalse((nested / "marker.txt").exists())
 

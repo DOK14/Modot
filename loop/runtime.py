@@ -5,11 +5,54 @@
 from __future__ import annotations
 import json
 import os
+import sys
+from functools import lru_cache
 import time
 import uuid
 from pathlib import Path
 from .filelock import atomic_json, FileLock, read_text
 from .lease import Lease
+
+
+@lru_cache(maxsize=1)
+def _darwin_pidinfo():
+    """Resolve libproc once per process. No shell, locale, or /proc dependency."""
+    import ctypes as C
+
+    # Darwin sys/proc_info.h: proc_bsdinfo. The two start fields are a timeval
+    # in fixed-width uint64_t units, including on Apple Silicon.
+    class BSDInfo(C.Structure):
+        _fields_ = [
+            ("flags", C.c_uint32), ("status", C.c_uint32),
+            ("xstatus", C.c_uint32), ("pid", C.c_uint32),
+            ("parent_ids_reserved", C.c_uint32 * 8),
+            ("comm", C.c_char * 16), ("name", C.c_char * 32),
+            ("files_group_terminal_nice", C.c_uint32 * 6),
+            ("start_sec", C.c_uint64), ("start_usec", C.c_uint64),
+        ]
+
+    read = C.CDLL("/usr/lib/libproc.dylib", use_errno=True).proc_pidinfo
+    read.argtypes = [C.c_int, C.c_int, C.c_uint64, C.POINTER(BSDInfo), C.c_int]
+    read.restype = C.c_int
+    return read, BSDInfo
+
+
+def _darwin_identity(pid):
+    import ctypes as C
+    import errno
+
+    read, record = _darwin_pidinfo()
+    info = record()
+    C.set_errno(0)
+    size = read(pid, 3, 0, C.byref(info), C.sizeof(info))  # PROC_PIDTBSDINFO
+    if size != C.sizeof(info):
+        # ESRCH = 进程不存在；EPERM = PID 已被系统/他用户进程复用，绝非当前用户拉起的 Modot 子进程。
+        return None if size <= 0 and C.get_errno() in (errno.ESRCH, errno.EPERM) else "unknown"
+    if info.pid != pid:
+        return "unknown"
+    if info.status == 5:  # SZOMB
+        return None
+    return str(info.start_sec * 1_000_000 + info.start_usec)
 
 
 def identity(pid):
@@ -40,6 +83,8 @@ def identity(pid):
                 return None if vals[1].value else str(vals[0].value)
             finally:
                 k.CloseHandle(h)
+        if sys.platform == "darwin":
+            return _darwin_identity(int(pid))
         p = Path("/proc") / str(int(pid)) / "stat"
         if p.exists():
             tail = p.read_text().rsplit(")", 1)[1].split()

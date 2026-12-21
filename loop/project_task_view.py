@@ -506,7 +506,8 @@ def settle(session, run, status, *, downloads=None):
                 outcome.update(state=state, draftId=v.marker.stem, code=code,
                                reason=str(getattr(exc,'message',exc)))
                 if getattr(exc, 'status', None) == 403 or isinstance(exc, PermissionError):
-                    outcome['nextStep'] = f'请核对 {v.project} 的会话写入授权或 Windows 文件权限，获得许可后可写回草稿。'
+                    perm_label = 'Windows 文件权限' if os.name == 'nt' else '系统文件权限'
+                    outcome['nextStep'] = f'请核对 {v.project} 的会话写入授权或{perm_label}，获得许可后可写回草稿。'
                 if downloads and key[2] in readable:
                     downloads.add_transfers(outcome, v.entries)
                 outcomes.append(outcome)

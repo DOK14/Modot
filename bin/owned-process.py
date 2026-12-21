@@ -1,4 +1,4 @@
-"""Own a gated Windows job; no command runs before family ownership exists."""
+"""Gate Windows jobs and the POSIX desktop service before starting their work."""
 
 # 主要引用或加载入口包括 `loop/workbench.py` 和 `harness_core.py`。
 
@@ -100,6 +100,10 @@ def member(config):
     if cfg.get("tty"):
         signal.signal(signal.SIGINT, _terminal_interrupt)
     if cfg["mode"] == "server":
+        if os.name == "posix":
+            # The other end is held only by the controller. Even SIGKILL of
+            # that controller closes it. Keep service children off this pipe.
+            _watch_controller_pipe()
         if os.environ.get("HARNESS_COMPILED_CORE"):
             from bin.server import main as serve
 
@@ -136,6 +140,98 @@ def member(config):
     finally:
         if hasattr(console, "close"):
             console.close()
+
+
+def _watch_controller_pipe():
+    if os.getpgrp() != os.getpid():
+        raise RuntimeError("桌面服务没有独立进程组")
+    pipe = os.dup(0)
+    with open(os.devnull, "rb") as null:
+        os.dup2(null.fileno(), 0)
+
+    def watch():
+        if not os.read(pipe, 1):
+            os.killpg(os.getpgrp(), signal.SIGKILL)
+
+    threading.Thread(target=watch, daemon=True).start()
+
+
+def _posix_server(config, cfg):
+    """Own only the server session. This is not a sandbox for host commands."""
+    import select
+
+    owner = cfg.get("ownerPid")
+    birth = cfg.get("ownerIdentity")
+    if owner != os.getppid() or birth in (None, "unknown") or RT.identity(owner) != birth:
+        raise RuntimeError("无法核实桌面服务的启动进程")
+    child = subprocess.Popen(
+        core_runtime.command("owned-process.py", "--member", config, isolated=True),
+        stdin=subprocess.PIPE, start_new_session=True,
+    )
+    code = 125
+    try:
+        ownership = dict(
+            nonce=cfg["nonce"], family="posix_session",
+            controllerPid=os.getpid(), controllerIdentity=RT.identity(os.getpid()),
+            memberPid=child.pid, memberIdentity=RT.identity(child.pid),
+        )
+        if (os.getpgid(child.pid) != child.pid
+                or ownership["memberIdentity"] in (None, "unknown")
+                or ownership["controllerIdentity"] in (None, "unknown")):
+            raise RuntimeError("无法核实桌面服务进程组")
+        atomic_json(cfg["readyFile"], ownership)
+        print("HARNESS_OWNERSHIP " + json.dumps(ownership), flush=True)
+        if os.getppid() != owner:
+            return code
+        child.stdin.write(b"G")
+        child.stdin.flush()
+        # Electron already requests graceful shutdown via /lifecycle. EOF
+        # handles a crashed owner. Do not reap the leader until group teardown
+        # so its PID cannot be reused for an unrelated process group.
+        while os.getppid() == owner:
+            readable, _, _ = select.select([sys.stdin], [], [], 0.25)
+            if readable:
+                line = sys.stdin.buffer.readline()
+                if not line or line.strip() == b"stop":
+                    break
+            if RT.identity(child.pid) is None:
+                break
+            try:
+                stop = json.loads(Path(cfg["stopFile"]).read_text(encoding="utf8"))
+                if stop.get("stop") and stop.get("nonce") == cfg["nonce"]:
+                    break
+            except (OSError, ValueError):
+                pass
+        # bin/server.py handles SIGINT and closes its HTTP socket, schedulers
+        # and verification workspace. Keep the group leader unreaped here.
+        if RT.identity(child.pid) == ownership["memberIdentity"]:
+            os.kill(child.pid, signal.SIGINT)
+            deadline = time.monotonic() + 2
+            while RT.identity(child.pid) is not None and time.monotonic() < deadline:
+                time.sleep(0.02)
+    finally:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        code = child.wait(timeout=8)
+        child.stdin.close()
+        deadline = time.monotonic() + 5
+        confirmed = False
+        while True:
+            try:
+                os.killpg(child.pid, 0)
+            except ProcessLookupError:
+                confirmed = True
+                break
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.02)
+        atomic_json(cfg["exitFile"], dict(
+            nonce=cfg["nonce"], exitCode=code,
+            familyTerminationConfirmed=confirmed, finishedAt=time.time(),
+        ))
+    return code
 
 
 def _watch_owner(owner_pid, owner_identity, stopped, stop_watch):
@@ -183,6 +279,8 @@ def controller(config, server=False):
     cfg = json.loads(Path(config).read_text(encoding="utf8"))
     if cfg.get("tty"):
         signal.signal(signal.SIGINT, _terminal_interrupt)
+    if os.name == "posix" and server:
+        return _posix_server(config, cfg)
     if os.name != "nt":
         raise RuntimeError("当前进程树所有权控制器仅支持 Windows")
     stopped = threading.Event()

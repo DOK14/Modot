@@ -47,10 +47,13 @@ function probe(cmd, args) {
 }
 
 function findPython({packaged = false} = {}) {
-  const bundled = path.join(__dirname.replace(/app\.asar$/, "app.asar.unpacked"), "python", "python.exe")
   if (packaged) {
-    if (!probe(bundled, ["-I"])) return null
-    return {cmd: bundled, args: ["-I"], exe: bundled}
+    const root = path.join(__dirname.replace(/app\.asar$/, "app.asar.unpacked"), "python")
+    const bundled = process.platform === 'win32' ? path.join(root, 'python.exe') : path.join(root, 'bin', 'python3')
+    // Signed application resources must stay unchanged after the first launch.
+    const args = process.platform === 'win32' ? ['-I'] : ['-I', '-B']
+    if (!probe(bundled, args)) return null
+    return {cmd: bundled, args, exe: bundled}
   }
   const cands = []
   // ① 本地指定：开发机用，一行路径，不进 git

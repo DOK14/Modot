@@ -132,28 +132,28 @@ async function run() {
 
     await wait(() => js("document.body.innerText.includes('Attachment fixture finished.')"));
 
-    // 1. 验证助手消息底部操作栏默认常驻显示，且紧跟在时间戳后面而非飘到最右侧。
+    // 1. 验证助手消息底部操作栏默认常驻显示，且紧跟在底部元信息（时间戳/模型/用量）后面而非飘到最右侧。
     const metaLayout = await wait(() => js(`(() => {
       const row = document.querySelector(".conversation-message-meta-row");
-      const ts = row?.querySelector(".conversation-message-footer .ts");
+      const footer = row?.querySelector(".conversation-message-footer");
       const side = row?.querySelector(".conversation-message-side");
-      if (!row || !ts || !side) return null;
+      if (!row || !footer || !side) return null;
       const style = getComputedStyle(side);
       const rowRect = row.getBoundingClientRect();
-      const tsRect = ts.getBoundingClientRect();
+      const footerRect = footer.getBoundingClientRect();
       const sideRect = side.getBoundingClientRect();
-      if (!tsRect.width || !sideRect.width) return null;
+      if (!footerRect.width || !sideRect.width) return null;
       return {
         opacity: parseFloat(style.opacity),
         pointerEvents: style.pointerEvents,
-        gapFromTs: sideRect.left - tsRect.right,
+        gapFromFooter: sideRect.left - footerRect.right,
         rightSlack: rowRect.right - sideRect.right,
       };
     })()`), 10000);
     assert.ok(metaLayout.opacity >= 0.6, "message action bar must stay visible without hover: " + JSON.stringify(metaLayout));
     assert.equal(metaLayout.pointerEvents, "auto");
-    assert.ok(metaLayout.gapFromTs >= -2 && metaLayout.gapFromTs <= 40, "action bar must sit right after timestamp: " + JSON.stringify(metaLayout));
-    console.log("PASS message action bar stays visible right after timestamp", JSON.stringify(metaLayout));
+    assert.ok(metaLayout.gapFromFooter >= -2 && metaLayout.gapFromFooter <= 40, "action bar must sit right after footer metadata: " + JSON.stringify(metaLayout));
+    console.log("PASS message action bar stays visible right after footer metadata", JSON.stringify(metaLayout));
 
     // 2. 验证粘贴 PNG 图片在 CSP 下可正常显示胶囊缩略图，点开大图弹窗无裂图报错。
     const pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAFElEQVR4nGP8lKbJgA0wYRUdtBIAMaYBkYAubuEAAAAASUVORK5CYII=";
@@ -234,7 +234,11 @@ async function run() {
     assert.equal(mdPreview.tableCells, 6, "GFM table must render all 6 cells: " + JSON.stringify(mdPreview));
     assert.equal(mdPreview.hasCode, true);
     assert.equal(mdPreview.leakedCopyBtn, false);
-    await js("Array.from(document.querySelectorAll('dialog.legacy-tool-dialog[open] button')).find(button => button.textContent.trim() === '查看原文').click()");
+    const actions = "dialog.legacy-tool-dialog[open] .attachment-preview-actions button";
+    const labels = await js(`Array.from(document.querySelectorAll('${actions}'), b => b.textContent.trim())`);
+    const raw = labels.findIndex(name => ["查看原文", "Raw source"].includes(name));
+    assert.ok(raw >= 0, JSON.stringify(labels));
+    await js(`document.querySelectorAll('${actions}')[${raw}].click()`);
     const rawMarkdown = await wait(() => js("document.querySelector('dialog.legacy-tool-dialog[open] .attachment-raw-preview')?.textContent"));
     assert.ok(!rawMarkdown.includes("\npowershell\n"), "A copied language badge belongs on the code fence");
     assert.ok(rawMarkdown.includes("## Example\n\n```python\n" + copiedSource + "\n```"),
@@ -260,7 +264,10 @@ async function run() {
     assert.equal(stored[clipboardItems[1].id].storage, "streamed_copy", "Paste over the direct byte quota uses streaming");
     for (const [index, item] of clipboardItems.entries()) {
       assert.equal(fs.readFileSync(path.join(stored[item.id].path, item.name), "utf8"), clipboardDocuments[index]);
-      await js("document.querySelector('.legacy-composer [data-attachment-id=\"" + item.id + "\"] .attachment-remove').click()");
+      const remove = "document.querySelector('.legacy-composer [data-attachment-id=\"" + item.id + "\"] .attachment-remove')";
+      await wait(() => js("!!" + remove + " && !" + remove + ".disabled"));
+      await js(remove + ".click()");
+      await wait(() => js("!" + remove));
     }
     await wait(async () => (await attachments()).length === names.length);
     console.log("PASS a second small paste streams when the direct quota is exhausted, with both originals intact");

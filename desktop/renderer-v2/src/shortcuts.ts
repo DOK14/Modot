@@ -1,11 +1,14 @@
 // 定义桌面快捷键的默认值、按键组合解析及用户覆盖。
 // 主要引用方包括 `App.tsx` 和 `Settings.tsx`。
+// Keep stored shortcuts in KeyboardEvent notation. On macOS Cmd+` is
+// already used for switching windows, so the terminal keeps Ctrl+`.
+const isMac = typeof navigator !== "undefined" && navigator.platform.startsWith("Mac");
 export const DEFAULT_SHORTCUTS = {
-  files: "Ctrl+P",
-  commands: "Ctrl+Shift+P",
+  files: isMac ? "Meta+P" : "Ctrl+P",
+  commands: isMac ? "Shift+Meta+P" : "Ctrl+Shift+P",
   terminal: "Ctrl+`",
   send: "Ctrl+Enter",
-  save: "Ctrl+S",
+  save: isMac ? "Meta+S" : "Ctrl+S",
   previous: "Alt+ArrowLeft",
   next: "Alt+ArrowRight",
 };

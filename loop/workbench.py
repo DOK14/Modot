@@ -155,7 +155,7 @@ class _AdaptiveStreamDecoder:
                 if line.isascii():
                     parts.append(line.decode("ascii"))
                     continue
-                if len(line) < self._LINE_BUFFER_LIMIT:
+                if self._fallbacks and len(line) < self._LINE_BUFFER_LIMIT:
                     # 尚未收到行尾的非 ASCII 片段先暂存，避免单个 GBK 双字节字（如“默”\xc4\xac）被误判为 2 字节 UTF-8。
                     self._pending.extend(line)
                     continue
@@ -1144,6 +1144,16 @@ def _folder_fingerprint(root, observed_generation, projection=None):
     return "folder:" + fingerprint(root, source=True, projection=projection)
 
 
+def _folder_revision(root, projection=None):
+    if os.name == "posix":
+        # A point-in-time scan cannot certify a later cache hit.
+        from .verification_workspace import fingerprint
+        return "folder:" + fingerprint(root, source=True, projection=projection)
+    from .directory_generation import generation
+    observed = generation(root)
+    return None if observed is None else _folder_fingerprint(root, observed, projection)
+
+
 def record_revision(value):
     return isinstance(value, str) and value.startswith('folder:') and ':record:' in value
 
@@ -1162,18 +1172,15 @@ def check_source_state(w, *, reuse=False, fingerprint_folder=True):
     revision = "non-git"
     extra = {}
     if fingerprint_folder:
-        from .directory_generation import generation
         if w.get('recordBinding'):
             from .conversation_record import check_view
             with check_view(w) as (record, digest, stage):
-                observed = generation(root)
                 excluded = frozenset(name for name in (record, stage) if name)
-                revision = None if observed is None else _folder_fingerprint(root, observed, excluded)
+                revision = _folder_revision(root, excluded)
                 extra['recordPath'] = record
                 extra['recordRevision'] = f"{revision}:record:{digest or 'absent'}" if revision else None
         else:
-            observed = generation(root)
-            revision = None if observed is None else _folder_fingerprint(root, observed)
+            revision = _folder_revision(root)
     return dict(available=False, files=[], head=None, branch=None, protected=False,
                 folderObservation=True, revision=revision, **extra)
 
@@ -1229,7 +1236,7 @@ def capability(w, *, include_git=True):
             "checks": True,
             "pty": importlib.util.find_spec("winpty") is not None
             if os.name == "nt"
-            else False,
+            else os.name == "posix" and hasattr(os, "openpty"),
             "debug": importlib.util.find_spec("debugpy") is not None,
             "git": bool(git_exe()),
         },
@@ -1287,6 +1294,9 @@ def _terminal_prompt(ident, idle):
 def _terminal_idle(process):
     if not process.get("atPrompt") or process.get("state") != "running":
         return False
+    if os.name == "posix":
+        terminal = _processes.get(process["id"])
+        return terminal is not None and terminal.idle()
     from .process_family import job_process_count
 
     # cmd 可在后台任务退出前返回提示符。作业内应只剩托管成员和 cmd 本身。
@@ -1400,7 +1410,9 @@ def launch(w, argv, kind="check", rows=24, cols=100, on_finished=None, *,
         if not managed or project_view.project != resolve_path(w['path']):
             raise Problem('invalid_scope', '项目暂存必须用对应的隔离执行环境', 403)
         revision = expected_revision or project_view.revision()
-    if not revision and (managed or capture_host_revision):
+    if not revision and managed and kind == "check" and os.name == "posix":
+        revision = check_source_state(w)["revision"]
+    elif not revision and (managed or capture_host_revision):
         revision = current_revision(w)
     if not managed and source and source.get("tool") == "run_project_shell" and git_exe():
         env["PATH"] = str(Path(git_exe()).resolve().parent) + os.pathsep + env.get("PATH", "")
@@ -1409,8 +1421,13 @@ def launch(w, argv, kind="check", rows=24, cols=100, on_finished=None, *,
     if environment_id is not None and (not managed or kind != "check"):
         raise Problem("invalid_scope", "准备环境只用于隔离检查")
     owned = os.name == "nt" and not managed
-    interactive = owned and kind == "terminal" and argv == [os.environ.get("COMSPEC", "cmd.exe")]
-    if interactive:
+    posix_pty = os.name == "posix" and kind == "terminal"
+    interactive = kind == "terminal" and argv == _default_terminal()
+    if posix_pty and interactive:
+        # /bin/sh reads PS1 in interactive mode. Use BEL so the shell never
+        # treats an OSC terminator's backslash as part of the prompt text.
+        env["PS1"] = "\x1b]133;A\x07$ "
+    elif interactive:
         # 默认 cmd 每次等待输入时发出 OSC 133 提示符标记。保留原提示符，不猜命令文本或耗时。
         env["PROMPT"] = "$E]133;A$E\\" + (env.get("PROMPT") or "$P$G")
     control = directory / (ident + ".owner.json")
@@ -1461,7 +1478,14 @@ def launch(w, argv, kind="check", rows=24, cols=100, on_finished=None, *,
         command = argv
     if check is not None:
         check()
-    if kind == "terminal":
+    if posix_pty:
+        from .posix_terminal import PosixTerminal
+
+        pty_env = {k: v for k, v in env.items() if not k.upper().startswith("HARNESS_")}
+        if safe_extra_env:
+            pty_env.update(safe_extra_env)
+        p = PosixTerminal(command, effective_cwd, pty_env, rows, cols)
+    elif kind == "terminal":
         try:
             from winpty import PtyProcess
         except ImportError:
@@ -1471,7 +1495,7 @@ def launch(w, argv, kind="check", rows=24, cols=100, on_finished=None, *,
         # 在启动前的实际边界调用上层活性检查，取消请求不应留下迟到进程。
         def validate():
             if pinned_revision is None and project_view is None:
-                if force_isolated and str(revision).startswith("folder:"):
+                if (force_isolated or os.name == "posix") and str(revision).startswith("folder:"):
                     if selected_check_revision(check_source_state(w), record_revision(revision)) != revision:
                         raise Problem("revision_conflict", "检查准备期间目录已变化，请重新核对", 409)
                 else:
@@ -1480,7 +1504,7 @@ def launch(w, argv, kind="check", rows=24, cols=100, on_finished=None, *,
                 check()
 
         material_hooks = {"verify_copy": stage_material} if stage_material else {}
-        if force_isolated and (project_view is not None or str(revision).startswith('folder:')) and w.get('recordBinding'):
+        if (force_isolated or os.name == "posix") and (project_view is not None or str(revision).startswith('folder:')) and w.get('recordBinding'):
             from .conversation_record import check_view
             material_hooks.update(record_view=lambda: check_view(w), include_record=include_project_record if project_view is not None else record_revision(revision))
         if workspace_scope is None and kind == "check" and source and source.get("sessionId") and source.get("runId"):
@@ -1522,7 +1546,7 @@ def launch(w, argv, kind="check", rows=24, cols=100, on_finished=None, *,
         "kind": kind,
         "ownedFamily": owned,
         "isolation": getattr(p, "isolation", "host-full-access"),
-        "pidRole": "controller" if owned else "command",
+        "pidRole": "controller" if owned or posix_pty or (managed and os.name == "posix") else "command",
         "pid": p.pid,
         "identity": RT.identity(p.pid),
         "ownerPid": os.getpid(),
@@ -1544,6 +1568,10 @@ def launch(w, argv, kind="check", rows=24, cols=100, on_finished=None, *,
         r.update(source=source, conversationId=source["sessionId"], operationId=operation_id)
     try:
         atomic_json(record_path(ident), r)
+        if posix_pty:
+            # The controller has not started the user's shell yet.
+            require_host_transport(kind, permissions.effective_sandbox())
+            p.start()
     except Exception:
         # Startup may already have passed its gate. Close the original controller
         # handle, whose job kills all descendants; never recover/signal a PID.
@@ -1570,8 +1598,9 @@ def launch(w, argv, kind="check", rows=24, cols=100, on_finished=None, *,
         try:
             if kind == "terminal":
                 guard = PrivateKeyFilter()
-                prompt, tail, first = "\x1b]133;A\x1b\\", "", True
-                while p.isalive():
+                prompt = "\x1b]133;A" + ("\x07" if posix_pty else "\x1b\\")
+                tail, first = "", True
+                while posix_pty or p.isalive():
                     try:
                         chunk = p.read(4096)
                     except EOFError:
@@ -2129,7 +2158,10 @@ def guard_workspace_writer(
     # be running. Recovered/unknown identities fail closed until reconciled.
     for file in (home() / "processes").glob("*.json"):
         process = read(file)
-        if process.get("kind") == "check" and process.get("isolation") in {"appcontainer-task-copy", "appcontainer-project-overlay"}:
+        if process.get("kind") == "check" and process.get("isolation") in {
+            "appcontainer-task-copy", "appcontainer-project-overlay", "seatbelt-task-copy", "bubblewrap-task-copy",
+            "seatbelt-project-overlay", "bubblewrap-project-overlay",
+        }:
             continue  # The supervised process cannot write back to the source checkout.
         if host_launch and process.get("kind") != "check":
             continue
@@ -3825,6 +3857,10 @@ def _workbench_runtime_io_route(action, method, parts, get, b):
     return None
 
 
+def _default_terminal():
+    return [os.environ.get("COMSPEC", "cmd.exe")] if os.name == "nt" else ["/bin/sh"]
+
+
 def _side_terminal(w, argv, conversation_id):
     """侧栏沿用当前会话的目录和权限，包括子进程放行及运行期间的降权监听。"""
     from . import project_workroom, tools
@@ -3856,9 +3892,7 @@ def _workspace_runtime_route(w, op, method, b):
             return 200, launch(w, b["argv"])
         if b.get("confirm") is not True:
             raise Problem("confirmation", "交互终端按用户权限执行，请明确创建", 400)
-        argv = b.get("argv") or (
-            [os.environ.get("COMSPEC", "cmd.exe")] if os.name == "nt" else ["/bin/sh"]
-        )
+        argv = b.get("argv") or _default_terminal()
         if "conversationId" in b:
             return 200, _side_terminal(w, argv, b["conversationId"])
         return 200, launch(w, argv, "terminal")

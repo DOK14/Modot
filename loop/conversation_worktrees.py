@@ -260,7 +260,7 @@ def handoff(thread, resource, method, body, sv, *, setup_source=None):
         if view["token"] != body.get("token") or view["blocked"]:
             raise W.Problem("handoff_changed", "；".join(view["blocked"]) or "预览已变化，请重新核对", 409)
         if not target:
-            destination.parent.mkdir(exist_ok=True)
+            destination.parent.mkdir(parents=True, exist_ok=True)
             W.safe_git(local, ["worktree", "add", "-b", branch, str(destination), view["head"]])
             if view["setupSource"] == "current":
                 from .managed_checkouts import _copy_pending, _undo_creation

@@ -12,6 +12,7 @@ const source = path.resolve(__dirname, "..");
 const threads = "/api/v2/conversations/threads";
 const names = { a: "Atlas 甲 · 实测", b: "Atlas 乙 · 无 Git", c: "Atlas 丙 · 纯 Rust" };
 const selector = "test_atlas_math.AtlasTests.test_add";
+const draftMount = process.argv.includes("--draft") && process.platform !== "win32";
 const marker = "ATLAS_NATIVE_CHECK_COMPLETE";
 const stepTitle = "核对加法实际通过";
 const original = "# Atlas source fixture\n\ndef atlas_add_alpha(a, b):\n    return a - b\n";
@@ -133,7 +134,7 @@ function localProvider(python) {
         assert.notEqual(last?.ok, false, "The code write must succeed: " + JSON.stringify(last));
         return tool("run_project_check", {resource_id:resource, purpose:"acceptance", await_result:true,
                                          scope_reason:stepTitle,
-                                         argv:[python, "-B", "-m", "unittest", "-v", selector]});
+                                         argv:[draftMount ? "python" : python, "-B", "-m", "unittest", "-v", selector]});
       }
       assert.ok(received.length < 20, "Fixture received unexpected repeated final-answer requests");
       received.push("reply");
@@ -247,7 +248,8 @@ async function run({ makeProvider = localProvider, exercise } = {}) {
     const endpoint = "/api/v2/projects/" + project.id + "/resources";
     const resource = await api(endpoint, {kind:"code", path:roots[key]});
     await api(endpoint + "/" + resource.id + "/permission", {permission:"read",write:key === "a",execute:key === "a",confirm:true});
-    const thread = await api(threads, {title, projectId:project.id, permissionMode:"auto"});
+    const thread = await api(threads, {title, projectId:project.id, permissionMode:"auto",
+      ...(draftMount && key === "a" && {sandboxDraft:true})});
     await api(threads + "/" + thread.id + "/scope", {projectId:project.id, resourceIds:[resource.id]});
     return {thread, resource, endpoint:threads + "/" + thread.id};
   }
@@ -321,6 +323,16 @@ async function run({ makeProvider = localProvider, exercise } = {}) {
       assert.deepEqual(provider.problems, []);
       assert.equal(fs.readFileSync(target, "utf8"), corrected);
       assert.ok(provider.received.includes("run_project_check"));
+      if (process.platform !== "win32") {
+        const dir = path.join(out, "data/runs/workbench/processes");
+        const receipts = fs.readdirSync(dir).filter(name => /^[a-f0-9]{32}\.json$/.test(name))
+          .map(name => JSON.parse(fs.readFileSync(path.join(dir, name), "utf8")));
+        const check = receipts.find(row => row.kind === "check" && row.argv.includes(selector));
+        const backend = process.platform === "darwin" ? "seatbelt" : "bubblewrap";
+        assert.equal(check?.isolation, backend + (draftMount ? "-project-overlay" : "-task-copy"));
+        assert.equal(check.executionEnvironment.sourceMode, draftMount ? "readonly_overlay" : "readonly");
+        assert.equal(check.exitCode, 0);
+      }
       return {sourceWritten:true, providerCheckCalled:true};
     });
 
@@ -530,6 +542,8 @@ async function run({ makeProvider = localProvider, exercise } = {}) {
       // 2) 工作间切换到无活跃会话的丁项目，点「图谱」必须展示丁专属绑定引导，而不是回到甲图谱！
       await click(node('.surface-navigation [aria-label="工作间"]'), "Return to Workroom to select sessionless project D");
       await expect(visible(node('[data-surface="workbench"]')), "Show Workroom surface for D");
+      await expect("Array.from(document.querySelectorAll('.workroom-project-picker option')).some(e=>e.value===" +
+        q(projD.id) + ")", "Wait for project D in the refreshed list");
       await js(`(()=>{
         const picker = document.querySelector('[data-surface="workbench"] .workroom-project-picker');
         if (picker) picker.open = true;

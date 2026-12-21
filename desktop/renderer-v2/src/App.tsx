@@ -80,8 +80,9 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
   useEffect(()=>{window.workbench.chromeTheme(theme).catch(()=>{});},[theme]);
   useEffect(() => {
     const cleanupKey = installScopedSelectAll();
-    const cleanupMenu = window.workbench.onSelectAll?.(() => {
-      if (!performScopedSelectAll({ preferContextMenu: true })) void window.workbench.edit("selectAll").catch(() => {});
+    const cleanupMenu = window.workbench.onSelectAll?.((source) => {
+      const preferContextMenu = source !== "application-menu";
+      if (!performScopedSelectAll({ preferContextMenu })) void window.workbench.edit("selectAll").catch(() => {});
     });
     return () => {
       cleanupKey();

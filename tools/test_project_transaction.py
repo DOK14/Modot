@@ -14,7 +14,6 @@ from loop.windows_paths import io_path
 from tools.test_conversations import ConversationFixture
 
 
-@unittest.skipUnless(os.name == "nt", "Windows checkout and process identities")
 class ProjectTransactions(ConversationFixture, unittest.TestCase):
     def setUp(self):
         super().setUp()
@@ -32,6 +31,9 @@ class ProjectTransactions(ConversationFixture, unittest.TestCase):
         # two UUIDs and ".pending" at the Win32 path boundary without the NUL.
         padding = 150 - len(str(self.root).encode("utf-16-le")) // 2
         data = self.root / ("暂" * max(1, padding - 1)) if padding > 0 else self.root
+        if os.name == "posix" and padding > 80:
+            data = self.root / ("暂" * 64) / ("暂" * (padding - 66))
+            data.parent.mkdir()
         io_path(data).mkdir(exist_ok=True)
         return data
 
@@ -271,3 +273,33 @@ v.publish(lambda: os._exit(33) if (root / "a.txt").is_file() else None)
             child.discard()
             v.discard()
         self.assertEqual(self.source.read_bytes(), b"original")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX atomic renameat2/renameatx_np publication")
+    def test_posix_concurrent_edit_during_swap_cleans_pending_and_reopens_draft(self):
+        from loop import posix_publish
+
+        v = self.view("race")
+        v.replace("source.txt", b"candidate")
+        real_rename = posix_publish._rename
+        raced = False
+
+        def race_rename(source, target, *, exchange=False):
+            nonlocal raced
+            if not raced and exchange:
+                raced = True
+                # Simulate an external writer replacing target right before the swap.
+                tmp = self.project / "external.tmp"
+                tmp.write_bytes(b"external-concurrent")
+                os.replace(tmp, self.source)
+            return real_rename(source, target, exchange=exchange)
+
+        try:
+            with patch.object(posix_publish, "_rename", side_effect=race_rename):
+                with self.assertRaises(W.Problem) as conflict:
+                    v.publish(lambda: None)
+            self.assertEqual(conflict.exception.code, "revision_conflict")
+            self.assertEqual(self.source.read_bytes(), b"external-concurrent")
+            self.assertEqual(v.record["phase"], "open")
+            self.assertFalse(list(self.project.glob(".modot-record-*")))
+        finally:
+            v.discard()

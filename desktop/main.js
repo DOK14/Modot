@@ -25,6 +25,12 @@ function resolveAppUserModelId() {
 }
 if (process.platform === 'win32' && typeof app.setAppUserModelId === 'function') app.setAppUserModelId(resolveAppUserModelId())
 if (process.env.HARNESS_USER_DATA) app.setPath('userData',path.resolve(process.env.HARNESS_USER_DATA))
+// Mac 源码启动时把会话、模型和密钥放进用户配置目录，更新源码时继续使用。
+if (process.platform === 'darwin' && !app.isPackaged) {
+  process.env.HARNESS_DATA ||= dataDir()
+  process.env.HARNESS_MODELS ||= path.join(process.env.HARNESS_DATA, 'models.json')
+  process.env.HARNESS_CREDS ||= path.join(process.env.HARNESS_DATA, 'credentials.env')
+}
 if (app.isPackaged && !app.requestSingleInstanceLock()) {
   app.quit()
   return
@@ -34,8 +40,7 @@ const ROOT = path.resolve(__dirname, '..')       // 仓库根（开发时 = 程�
 
 // ★ 程序根 / 数据根（2026-10-26）。打包后：
 //   程序在 app.asar 里（只读，而且 python 读不到 asar）⇒ 真正的磁盘目录是 app.asar.unpacked；
-//   数据必须落到用户目录。开发时**两者都退回仓库根**，行为一个字不变。
-//   这两件事只在 `paths.py` 里判断，这里只负责把环境变量递过去。
+//   打包版和 Mac 源码版的数据默认写入用户目录，其余开发入口保留原有配置。
 function appDir() {
   if (compiledCore) return path.dirname(compiledCore)
   if (!app.isPackaged) return ROOT
@@ -64,7 +69,14 @@ function childEnv() {
     env.HARNESS_MODELS = path.join(env.HARNESS_DATA, 'models.json')
     env.HARNESS_CREDS = path.join(env.HARNESS_DATA, 'credentials.env')
     env.PYTHONNOUSERSITE = "1"
-    env.HARNESS_GIT = path.join(process.resourcesPath, "app.asar.unpacked", "git", "cmd", "git.exe")
+    if (process.platform === 'darwin' || process.platform === 'linux') {
+      // Finder does not inherit the build shell's PATH. Use the system Git
+      // checked at build time and keep worker bytecode out of the signed app.
+      env.HARNESS_GIT = '/usr/bin/git'
+      env.PYTHONDONTWRITEBYTECODE = '1'
+    } else {
+      env.HARNESS_GIT = path.join(process.resourcesPath, "app.asar.unpacked", "git", "cmd", "git.exe")
+    }
   }
   env.HARNESS_ATLAS_NODE = process.execPath
   env.HARNESS_ATLAS_NODE_MODE = 'electron'
@@ -166,6 +178,7 @@ const bridge = require('./bridge-v2.cjs')({getWindow:()=>win,port:PORT,readToken
   attachOwnedChild,
   closeBehavior:lifecycle.closeBehavior,displayLanguage:lifecycle.displayLanguage,interfaceZoom:lifecycle.interfaceZoom,chromeTheme:lifecycle.chromeTheme})
 if (app.isPackaged) app.on('second-instance', lifecycle.show)
+if (process.platform === 'darwin') app.on('activate', lifecycle.show)
 
 // ★ 这个应用只访问 127.0.0.1，不该走系统代理。
 //   实测环境里有 http_proxy，连本地端口都被转发（curl 直连 8788 返回 502 Bad Gateway），
@@ -237,6 +250,12 @@ function waitReady(done, tries = 80) {
   })
 }
 
+function sameLocalPath(left, right) {
+  const a = path.resolve(left)
+  const b = path.resolve(right)
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
+}
+
 // 先用真实数据根的令牌探测端口。HTTP 200 之外还要求 API 协议、客户端契约和数据根相符；
 // 使用编译后端时再核对程序根。done 只回报一次，便于启动与重连共用。
 function probeExisting(done) {
@@ -251,8 +270,8 @@ function probeExisting(done) {
         const b = JSON.parse(raw)
         const expected = app.isPackaged ? dataDir() : (process.env.HARNESS_DATA || ROOT)
         finish(res.statusCode === 200 && b.protocol === 1 && b.agentFirstClient === 2 && !!b.instance &&
-          path.resolve(b.paths.data).toLowerCase() === path.resolve(expected).toLowerCase() &&
-          (!compiledCore || path.resolve(b.paths.app).toLowerCase() === appDir().toLowerCase()))
+          sameLocalPath(b.paths.data, expected) &&
+          (!compiledCore || sameLocalPath(b.paths.app, appDir())))
       } catch { finish(false) }
     })
   })
@@ -280,8 +299,9 @@ function createWindow() {
     //   颜色跟我们的界面走 —— 那条紫色系统栏和 File/Edit 菜单都没有了。
     // ★ 为什么不用 frame:false + 自绘按钮：那要开一条 IPC 让页面调窗口动作，
     //   而我们刻意保持 sandbox:true、页面里没有 Node —— 不为三个按钮开那个口。
-    titleBarStyle: 'hidden',
-    titleBarOverlay: { color: themeChrome.overlay, symbolColor: themeChrome.symbol, height: Math.floor(34 * zoomFactor) },
+    titleBarStyle: process.platform === 'darwin' ? 'default' : 'hidden',
+    titleBarOverlay: process.platform === 'darwin' ? false
+      : { color: themeChrome.overlay, symbolColor: themeChrome.symbol, height: Math.floor(34 * zoomFactor) },
     autoHideMenuBar: true,
     show: false,
     webPreferences: {
@@ -311,9 +331,59 @@ function createWindow() {
   win.on('restore', wakeFromEfficiency)
   win.on('show', wakeFromEfficiency)
   win.on('focus', wakeFromEfficiency)
-  // 菜单栏**彻底去掉**（不是 Alt 还能叫出来的那种隐藏）：
-  //   它是系统外观的一部分，留着就等于边框只内化了一半。
-  Menu.setApplicationMenu(null)
+  if (process.platform === 'darwin') {
+    // macOS 需要应用菜单承接 Cmd+C/V/X/Z/Q；将 Cmd+A 路由到 scopedSelectAll，避免整页误选。
+    const english = lifecycle.displayLanguage().locale === 'en'
+    Menu.setApplicationMenu(Menu.buildFromTemplate([
+      {
+        label: app.getName() || 'Modot',
+        submenu: [
+          { role: 'about' },
+          { type: 'separator' },
+          { role: 'services' },
+          { type: 'separator' },
+          { role: 'hide' },
+          { role: 'hideOthers' },
+          { role: 'unhide' },
+          { type: 'separator' },
+          { role: 'quit' },
+        ],
+      },
+      {
+        label: english ? 'Edit' : '编辑',
+        submenu: [
+          { role: 'undo' },
+          { role: 'redo' },
+          { type: 'separator' },
+          { role: 'cut' },
+          { role: 'copy' },
+          { role: 'paste' },
+          { role: 'pasteAndMatchStyle' },
+          { role: 'delete' },
+          {
+            label: english ? 'Select All' : '全选',
+            accelerator: 'CmdOrCtrl+A',
+            click: () => {
+              if (win && !win.isDestroyed()) win.webContents.send('workbench:select-all', 'application-menu')
+            },
+          },
+        ],
+      },
+      {
+        label: english ? 'Window' : '窗口',
+        submenu: [
+          { role: 'minimize' },
+          { role: 'zoom' },
+          { type: 'separator' },
+          { role: 'close' },
+        ],
+      },
+    ]))
+  } else {
+    // 菜单栏**彻底去掉**（不是 Alt 还能叫出来的那种隐藏）：
+    //   它是系统外观的一部分，留着就等于边框只内化了一半。
+    Menu.setApplicationMenu(null)
+  }
   // 由 Electron 执行系统编辑命令，输入栏、正文和工作间沿用原生选区。
   win.webContents.on('context-menu', (_event, { isEditable, mediaType, editFlags, frame, menuSourceType }) => {
     if (!isEditable && (mediaType !== 'none' || !(editFlags.canCopy || editFlags.canSelectAll))) return
@@ -326,7 +396,7 @@ function createWindow() {
           label: english ? 'Select All' : '全选',
           enabled: editFlags.canSelectAll,
           click: () => {
-            if (!win.isDestroyed()) win.webContents.send('workbench:select-all')
+            if (!win.isDestroyed()) win.webContents.send('workbench:select-all', 'context-menu')
           },
         }
     const actions = isEditable ? [
@@ -372,7 +442,7 @@ function createWindow() {
       const u = new URL(url)
       const target = require("url").fileURLToPath(u)
       const allowed = [path.join(__dirname,"renderer-v2","dist","index.html")]
-      if(u.protocol!=="file:" || u.host || !allowed.some(p => path.resolve(p).toLowerCase() === path.resolve(target).toLowerCase())) event.preventDefault()
+      if(u.protocol!=="file:" || u.host || !allowed.some(p => sameLocalPath(p, target))) event.preventDefault()
     } catch {event.preventDefault()}
   })
 }
@@ -402,7 +472,7 @@ app.whenReady().then(() => {
       //   （实测：系统 PATH 里 python 是应用商店的空壳、py -3 只有 3.7。）
       //   说清"缺什么、怎么办"，别让人对着空界面猜。
       bootError = app.isPackaged ? '内嵌 Python 缺失或不可运行，请核对发行包完整性。' : '找不到能用的 Python（需要 3.10 或更高）。'
-        + ' 这台机器上的 python 是应用商店的执行别名，py -3 只有 3.7。'
+        + (process.platform === 'win32' ? ' 这台机器上的 python 是应用商店的执行别名，py -3 只有 3.7。' : ' 请检查 python3 或 HARNESS_PYTHON。')
         + ' 办法：在 desktop/python-path.txt 里写一行真实解释器的绝对路径。'
       log('没有可用的 Python')
       createWindow()

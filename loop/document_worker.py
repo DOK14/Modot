@@ -279,9 +279,10 @@ def main():
         if sys.platform != "win32":
             import resource
 
-            resource.setrlimit(
-                resource.RLIMIT_AS, (256 * 1024 * 1024, 256 * 1024 * 1024)
-            )
+            if sys.platform != "darwin":
+                resource.setrlimit(
+                    resource.RLIMIT_AS, (256 * 1024 * 1024, 256 * 1024 * 1024)
+                )
             resource.setrlimit(resource.RLIMIT_CPU, (6, 6))
         result = parse(request)
     except Exception as error:

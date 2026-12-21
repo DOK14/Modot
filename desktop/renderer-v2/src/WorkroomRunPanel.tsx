@@ -123,7 +123,8 @@ export function WorkroomRunPanel({
           </button>
           {terminalBlock && <small role="status">{terminalBlock}</small>}
           {!terminalBlock && !w?.capabilities.pty && (
-            <small>需要后端 pywinpty / Windows ConPTY</small>
+            <small>{navigator.platform.startsWith("Win") ? "需要后端 pywinpty / Windows ConPTY"
+              : t("当前后端没有可用的交互终端运行时。")}</small>
           )}
         </div>
         {currentRun?.kind === "terminal" && (

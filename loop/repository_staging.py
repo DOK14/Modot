@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import uuid
 
@@ -23,7 +24,10 @@ def _journals():
 
 
 def _identity(info):
-    return info.st_dev, info.st_ino, getattr(info, "st_birthtime_ns", info.st_ctime_ns)
+    # Linux ctime advances on every child mutation. Keep directory identities
+    # stable across journal writes even on filesystems without birth time.
+    fallback = stat.S_IFMT(info.st_mode) if os.name == "posix" else info.st_ctime_ns
+    return info.st_dev, info.st_ino, getattr(info, "st_birthtime_ns", fallback)
 
 
 def _key(value):
@@ -33,6 +37,8 @@ def _key(value):
 
 
 def _kernel():
+    if os.name == "posix":
+        return None
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.CreateFileW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
                                   wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
@@ -50,6 +56,18 @@ def _native(path):
 
 @contextmanager
 def _pin(kernel, path, *, delete=False):
+    if os.name == "posix":
+        if path.resolve() != path:
+            raise PermissionError("暂存路径发生重定向")
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if not os.path.samestat(info, path.lstat()):
+                raise PermissionError("暂存目录或文件身份已变化")
+            yield fd, info
+        finally:
+            os.close(fd)
+        return
     access = 0x80 | (0x10000 if delete else 0)  # FILE_READ_ATTRIBUTES, DELETE
     # Open the entry itself, including for directories. Withhold FILE_SHARE_DELETE
     # to prevent replacement while examining it and while removing its children.
@@ -70,6 +88,11 @@ def _remove_entry(kernel, path, expected=None):
         directory = stat.S_ISDIR(info.st_mode)
         if expected is not None and (not directory or _identity(info) != expected):
             raise OSError("staging directory identity changed")
+        if os.name == "posix":
+            if not directory or not os.path.samestat(os.fstat(handle), path.lstat()):
+                raise OSError("staging directory identity changed")
+            shutil.rmtree(path)
+            return
         if directory:
             with os.scandir(_native(path)) as entries:
                 for entry in entries:

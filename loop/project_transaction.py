@@ -30,9 +30,9 @@ def _conflict(name):
 def _check_path(name):
     if not isinstance(name, str) or '\0' in name:
         raise PermissionError('无效的项目路径')
-    path = PureWindowsPath(name)
+    path = PureWindowsPath(name) if os.name == 'nt' else Path(name)
     if path.anchor or not path.parts or any(
-        part == '..' or os.path.isreserved(part) or part.endswith(('.', ' '))
+        part == '..' or os.name == 'nt' and (os.path.isreserved(part) or part.endswith(('.', ' ')))
         or part.lower() in safe_executor.EXCLUDED | safe_executor.SECRET_NAMES
         or part.lower().startswith(('.env', '.modot-record-'))
         or part.lower().endswith(('.pem', '.key', '.pfx', '.p12'))
@@ -46,8 +46,12 @@ def _key(path):
     return list(staging._identity(io_path(path).lstat()))
 
 
+def _entry_key(name):
+    return name.casefold() if os.name == "nt" else name
+
+
 def _ordinary(info):
-    if (info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    if (getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
             or not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode))
             or stat.S_ISREG(info.st_mode) and info.st_nlink != 1):
         raise PermissionError('不能跟随重解析点、硬链接或特殊文件')
@@ -86,6 +90,8 @@ class StageLock:
 
 
 class View:
+    entry_key = staticmethod(_entry_key)
+
     def __init__(self, store, marker, record):
         self.store, self.marker, self.record = store, marker, record
         self.directory = store / marker.stem
@@ -279,12 +285,12 @@ class View:
         return self.directory / (entry['id'] + '.' + kind)
 
     def _select(self, name, lower):
-        parts = PureWindowsPath(name).parts
+        parts = Path(name).parts
         for n in range(1, len(parts)):
-            parent = self.entries.get('/'.join(parts[:n]).casefold())
+            parent = self.entries.get(_entry_key('/'.join(parts[:n])))
             if parent and parent['kind'] != 'dir':
                 raise FileNotFoundError(name)
-        e = self.entries.get(name.casefold())
+        e = self.entries.get(_entry_key(name))
         if e:
             if e['kind'] == 'deleted':
                 raise FileNotFoundError(name)
@@ -322,7 +328,7 @@ class View:
             names = {}
             if self.parent:
                 try:
-                    names = {n.casefold():n for n in self.parent.list(name)}
+                    names = {_entry_key(n):n for n in self.parent.list(name)}
                 except FileNotFoundError:
                     pass
             with self.pinned(name + '/_' if name else '_') as sentinel:
@@ -335,14 +341,14 @@ class View:
                             _ordinary(p.lstat())
                         except (OSError, ValueError):
                             continue
-                        names[p.name.casefold()] = p.name
+                        names[_entry_key(p.name)] = p.name
             for e in self.entries.values():
                 parent, _, leaf = e['name'].rpartition('/')
-                if parent.casefold() == name.casefold():
+                if _entry_key(parent) == _entry_key(name):
                     if e['kind'] == 'deleted':
-                        names.pop(leaf.casefold(), None)
+                        names.pop(_entry_key(leaf), None)
                     else:
-                        names[leaf.casefold()] = leaf
+                        names[_entry_key(leaf)] = leaf
             return list(names.values())
 
     def read(self, name, offset, count):
@@ -361,7 +367,7 @@ class View:
 
     def download_backup_bytes(self, name):
         with self.lock:
-            if name.casefold() not in self.entries:
+            if _entry_key(name) not in self.entries:
                 try:
                     return self.info(name).st_size
                 except FileNotFoundError:
@@ -380,7 +386,7 @@ class View:
     def _entry(self, name, *, incoming=None):
         if self.path_guard(name, True):
             raise PermissionError('项目写入保护：' + name)
-        key = name.casefold()
+        key = _entry_key(name)
         if key in self.entries:
             return self.entries[key]
         parent = name.rpartition('/')[0]
@@ -517,7 +523,7 @@ class View:
         """Keep one undo point per file and replace only a fully written candidate."""
         with self.lock:
             self._usable(True)
-            key = self.normalize(name).casefold()
+            key = _entry_key(self.normalize(name))
             entry = self._entry(name)
             expected = W.digest(previous) if previous is not None else None
             if self._final(entry) != expected:
@@ -583,7 +589,7 @@ class View:
                 validate()
                 self._usable(True)
                 name = self.normalize(name)
-                entry = self.entries.get(name.casefold())
+                entry = self.entries.get(_entry_key(name))
                 if entry is None:
                     self._entry(name, incoming=(pending, previous, size, validate))
                 else:
@@ -594,7 +600,7 @@ class View:
                     validate()
                     os.replace(pending, self._data(entry))
                     entry.update(kind='file', size=size)
-                self.undo_edits.pop(name.casefold(), None)
+                self.undo_edits.pop(_entry_key(name), None)
                 self.changed()
                 self.save()
             return size, revision
@@ -711,7 +717,7 @@ class View:
                     self.record['applying'].append(key)
                     self.save()  # Intent reaches disk before the checkout write.
                     if ('directory' not in (e['before'], e['after'])
-                            and max(e['size'], e['beforeSize']) > W.LIMIT):
+                            and (os.name == 'posix' or max(e['size'], e['beforeSize']) > W.LIMIT)):
                         with self.pinned(e['name']) as dst:
                             with file_publish.storage_write('项目'):
                                 file_publish.apply(self, e, dst, self._data(e), live)
@@ -896,7 +902,7 @@ def recover(store, *, ident=None):
                     if _key(view.directory) != record['stageKey'] or _key(view.project) != record['rootKey']:
                         continue
                     if not isinstance(view.entries, dict) or not all(
-                        isinstance(e, dict) and key == _check_path(e['name']).casefold()
+                        isinstance(e, dict) and key == _entry_key(_check_path(e['name']))
                         and re.fullmatch(r'[0-9a-f]{32}', e['id']) and file_publish.valid_journal(e.get('fileSwap', {}))
                         and all(v in (None, 'directory') or isinstance(v, str) and re.fullmatch(r'[0-9a-f]{64}', v)
                                 for v in (e.get('before'), e.get('after')))

@@ -1,0 +1,185 @@
+// Source-only Apple Silicon build. The checkout and installed applications are
+// never used as staging areas. Everything except the result lives in a fresh root.
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const crypto = require("node:crypto");
+const {execFileSync} = require("node:child_process");
+const {stageAtlasCompiler, stageWorkroomTypes} = require("./prepare-python.cjs");
+const {verifyReleaseBackend} = require("./verify-release-backend.cjs");
+const {sign, verify} = require("./macos-sign.cjs");
+
+const desktop = path.resolve(__dirname, "..");
+const repo = path.dirname(desktop);
+const pkg = require("../package.json");
+const manifest = require("../release-files.json");
+const pythonArchive = {
+  url: "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18%2B20261215-aarch64-apple-darwin-install_only_stripped.tar.gz",
+  sha256: "d48c41b0e03bb060c3a87e18b00e4b1947671fb0286fa6c9066e1637f40c82c8",
+};
+const run = (cmd, args, opts = {}) => execFileSync(cmd, args, {stdio: "inherit", ...opts});
+
+function copy(from, to, include = () => true) {
+  fs.cpSync(from, to, {
+    recursive: true, force: false, errorOnExist: true,
+    filter: file => {
+      if (fs.lstatSync(file).isSymbolicLink()) throw Error("源文件指向了链接 " + file);
+      return path.basename(file) !== ".DS_Store" && include(file);
+    },
+  });
+}
+
+function buildFrontend(work) {
+  const dev = path.join(work, "desktop");
+  const renderer = path.join(dev, "renderer-v2");
+  for (const dir of [dev, renderer]) {
+    const source = dir === dev ? desktop : path.join(desktop, "renderer-v2");
+    for (const name of ["package.json", "package-lock.json"])
+      copy(path.join(source, name), path.join(dir, name));
+    run("npm", ["ci", "--include=dev", "--ignore-scripts", "--no-audit", "--no-fund"], {cwd: dir});
+  }
+  run(process.execPath, ["node_modules/electron/install.js"], {cwd: dev});
+  // An unpacked Electron distribution otherwise ships its sample launcher
+  // and includes it in ElectronAsarIntegrity alongside our app.
+  fs.rmSync(path.join(dev, "node_modules/electron/dist/Electron.app/Contents/Resources/default_app.asar"), {force: true});
+  for (const name of ["src", "tsconfig.json", "vite.config.ts", "index.html"])
+    copy(path.join(desktop, "renderer-v2", name), path.join(renderer, name));
+  // Vite copies public/ verbatim. Stage the fonts and the bundled artwork notice.
+  copy(path.join(desktop, "renderer-v2/public/github-assets-NOTICE.txt"),
+    path.join(renderer, "public/github-assets-NOTICE.txt"));
+  copy(path.join(desktop, "renderer-v2/public/fonts"), path.join(renderer, "public/fonts"),
+    file => fs.statSync(file).isDirectory() || /\.(woff2|css)$|^LICENSE$/i.test(path.basename(file)));
+  for (const name of ["viewer.js", "viewer.css", "viewer.d.ts"])
+    copy(path.join(repo, "atlas-ui", name), path.join(work, "atlas-ui", name));
+  run("npm", ["run", "build"], {cwd: renderer});
+  return dev;
+}
+
+function stage(work, dev) {
+  const app = path.join(work, "app");
+  const unpacked = path.join(work, "app.asar.unpacked");
+  for (const file of manifest.backend)
+    copy(path.join(repo, file), path.join(unpacked, "backend", file));
+  for (const file of manifest.desktop) {
+    const target = file === "typescript-language-worker.cjs" ? unpacked : app;
+    copy(path.join(desktop, file), path.join(target, file));
+  }
+  stageAtlasCompiler(unpacked, dev);
+  stageWorkroomTypes(unpacked, dev);
+  copy(path.join(dev, "renderer-v2/dist"), path.join(app, "renderer-v2/dist"));
+  for (const file of ["LICENSE", "LICENSE.zh-CN.md", "docs/licenses/previous-modot-mit.txt"]) {
+    if (fs.existsSync(path.join(repo, file))) copy(path.join(repo, file), path.join(app, file));
+  }
+  const renderer = path.join(dev, "renderer-v2");
+  const lock = JSON.parse(fs.readFileSync(path.join(renderer, "package-lock.json"), "utf8"));
+  for (const [rel, info] of Object.entries(lock.packages)) {
+    if (!rel.startsWith("node_modules/") || info.dev || !fs.existsSync(path.join(renderer, rel))) continue;
+    for (const name of fs.readdirSync(path.join(renderer, rel))) {
+      if (/^(licen[cs]e|copying|notice)(\.|$)/i.test(name))
+        copy(path.join(renderer, rel, name), path.join(app, "licenses", rel.replaceAll("node_modules/", ""), name));
+    }
+  }
+  fs.writeFileSync(path.join(app, "package.json"), JSON.stringify({
+    name: "modot-local", productName: "Modot", version: pkg.version,
+    main: "main.js", author: "Modot contributors", license: "SEE LICENSE IN LICENSE",
+    description: "Modot desktop",
+  }, null, 2));
+  return {app, unpacked};
+}
+
+function installPython(work, unpacked) {
+  const archive = path.join(work, "python.tar.gz");
+  run("/usr/bin/curl", ["-fsSL", "--retry", "2", "-o", archive, pythonArchive.url]);
+  const digest = crypto.createHash("sha256").update(fs.readFileSync(archive)).digest("hex");
+  if (digest !== pythonArchive.sha256) throw Error("CPython 下载与发行校验值不一致");
+  // The upstream pip wheel records a temporary path from its own build host.
+  run("/usr/bin/tar", ["-xzf", archive, "-C", unpacked,
+    "--exclude", "*/__pycache__/*", "--exclude", "*/direct_url.json"]);
+  const python = path.join(unpacked, "python/bin/python3");
+  run(python, ["-I", "-B", "-m", "pip", "--isolated", "install", "--disable-pip-version-check",
+    "--only-binary=:all:", "--no-compile", "-r", path.join(desktop, "requirements-macos.txt")]);
+}
+
+// Electron Builder supplies the renamed helpers, bundle IDs and Info.plist.
+// The Python distribution is placed beside ASAR afterwards to keep native
+// extension modules and relative interpreter symlinks intact.
+function makeBundle(work, dev, dist, staged) {
+  const out = path.join(work, "output");
+  const config = {
+    appId: "org.modot.desktop.local", productName: "Modot",
+    electronVersion: require(path.join(dev, "node_modules/electron/package.json")).version,
+    electronDist: dist, npmRebuild: false,
+    directories: {app: staged.app, output: out},
+    files: ["**/*"], asar: true,
+    mac: {identity: null, hardenedRuntime: false, minimumSystemVersion: "14.0",
+      icon: path.join(repo, "docs/images/modot-mark.svg")},
+  };
+  const filename = path.join(work, "electron-builder.json");
+  fs.writeFileSync(filename, JSON.stringify(config));
+  const env = {...process.env, CSC_IDENTITY_AUTO_DISCOVERY: "false"};
+  for (const key of Object.keys(env)) if (/^(CSC_LINK|CSC_KEY_PASSWORD|APPLE_|MAC_CSC_)/.test(key)) delete env[key];
+  run(process.execPath, [path.join(dev, "node_modules/electron-builder/out/cli/cli.js"),
+    "--mac", "--arm64", "--dir", "--publish", "never", "--config", filename], {cwd: dev, env});
+  const app = path.join(out, "mac-arm64", "Modot.app");
+  const res = path.join(app, "Contents/Resources");
+  fs.renameSync(staged.unpacked, path.join(res, "app.asar.unpacked"));
+  for (const name of ["LICENSE", "LICENSES.chromium.html"])
+    fs.copyFileSync(path.join(dist, name), path.join(res, "electron-" + name));
+  return app;
+}
+
+function checkRuntime(root) {
+  const python = path.join(root, "python/bin/python3");
+  verifyReleaseBackend(root, python);
+  run(python, ["-I", "-B", "-c", [
+    "import sys, ssl, sqlite3, platform, debugpy, PIL.Image, pypdf, openpyxl, defusedxml, av, yaml, dulwich.client, urllib3",
+    "from zoneinfo import ZoneInfo",
+    "ZoneInfo('Asia/Hong_Kong')",
+    "from pathlib import Path",
+    "assert Path(sys.prefix).resolve() == Path(sys.argv[1]).resolve()",
+    "if sys.platform == 'darwin': assert platform.machine() == 'arm64'",
+    "sys.path.insert(0, str(Path(sys.argv[1]).parent / 'backend'))",
+    "from loop import runtime",
+    "import os",
+    "assert runtime.identity(os.getpid()) not in (None, 'unknown')",
+  ].join("\n"), path.join(root, "python")]);
+}
+
+function main() {
+  if (process.platform !== "darwin" || process.arch !== "arm64")
+    throw Error("请在 Apple Silicon 的 Mac 上用 arm64 版 Node.js 运行。");
+  const [major, minor] = process.versions.node.split(".").map(Number);
+  if (major < 22 || (major === 22 && minor < 12)) throw Error("需要 Node.js 22.12 或以上版本");
+  if (parseInt(os.release(), 10) < 23) throw Error("当前 PyAV 的 arm64 依赖需要 macOS 14 或以上版本");
+  run("/usr/bin/git", ["--version"]);
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "modot-mac-"));
+  try {
+    console.log("1/4  在临时目录安装锁定的依赖并编译界面");
+    const dev = buildFrontend(work);
+    const staged = stage(work, dev);
+    console.log("2/4  准备 Apple Silicon Python 和应用资源");
+    installPython(work, staged.unpacked);
+    checkRuntime(staged.unpacked);
+    console.log("3/4  组装 Modot.app 并在本机签名");
+    const app = makeBundle(work, dev, path.join(dev, "node_modules/electron/dist"), staged);
+    sign(app);
+    console.log("4/4  复核运行时及最终签名");
+    checkRuntime(path.join(app, "Contents/Resources/app.asar.unpacked"));
+    verify(app);
+    const dest = path.join(os.homedir(), "Applications");
+    fs.mkdirSync(dest, {recursive: true});
+    const product = path.join(fs.mkdtempSync(path.join(dest, "Modot-local-")), "Modot.app");
+    run("/usr/bin/ditto", [app, product]);
+    verify(product);
+    console.log("构建完成  " + product);
+    run("/usr/bin/open", ["-R", product]);
+  } finally {
+    fs.rmSync(work, {recursive: true, force: true});
+  }
+}
+
+module.exports = {stage, makeBundle, checkRuntime, buildFrontend, pythonArchive};
+if (require.main === module) {
+  try { main(); }
+  catch (error) { console.error("构建失败  " + error.message); process.exitCode = 1; }
+}

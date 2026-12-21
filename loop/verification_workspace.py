@@ -68,6 +68,13 @@ def fingerprint(root, *, source=False, projection=None, _retry=0):
         else:raise W.Problem('cache_changed','准备材料不是普通文件',409)
         if len(rows) > S.MAX_FILES * 2:
             raise W.Problem("cache_capacity", f"目录完整性核对超过 {S.MAX_FILES * 2:,} 条指纹记录", 413)
+    if os.name == 'posix' and source:
+        # No continuous watch on POSIX. Require two matching uncached scans,
+        # including directory membership, file identity, timestamps and bytes.
+        stamp = W.digest(repr(rows).encode())
+        if _retry or stamp == fingerprint(logical_root, source=True, projection=projection, _retry=1):
+            return stamp
+        raise W.Problem('cache_changed', '核对期间项目目录发生变化，未确认版本', 409)
     if before is not None and before != D.generation(logical_root) and _retry < 2:
         return fingerprint(logical_root,source=source,projection=projection,_retry=_retry+1)
     if before is None or before != D.generation(logical_root):

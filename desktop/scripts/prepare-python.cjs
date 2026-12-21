@@ -37,10 +37,10 @@ function packageFilter(file, stat) {
   );
 }
 // Ship only the optional TS/JS plugin's declaration data, package metadata and original licenses.
-function stageWorkroomTypes(stage) {
+function stageWorkroomTypes(stage, sourceDesktop = desktop) {
   const pins = require("../package.json").devDependencies;
   for (const name of ["@types/node", "undici-types"]) {
-    const source = path.join(desktop, "node_modules", name);
+    const source = path.join(sourceDesktop, "node_modules", name);
     const meta = JSON.parse(fs.readFileSync(path.join(source, "package.json"), "utf8"));
     if (meta.name !== name || meta.version !== pins[name] || !fs.existsSync(path.join(source, "index.d.ts")))
       throw Error("工作间语言声明与锁定版本不一致: " + name);
@@ -51,8 +51,8 @@ function stageWorkroomTypes(stage) {
   }
 }
 // The native Atlas uses the renderer's locked compiler, also in a fresh offline install.
-function stageAtlasCompiler(stage) {
-  const renderer = path.join(desktop, "renderer-v2");
+function stageAtlasCompiler(stage, sourceDesktop = desktop) {
+  const renderer = path.join(sourceDesktop, "renderer-v2");
   const source = path.join(renderer, "node_modules", "typescript");
   const meta = JSON.parse(fs.readFileSync(path.join(source, "package.json"), "utf8"));
   const pinned = require("../renderer-v2/package.json").devDependencies.typescript;

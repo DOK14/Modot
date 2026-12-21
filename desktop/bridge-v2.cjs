@@ -5,6 +5,7 @@
 const { ipcMain, dialog, shell, app } = require("electron");
 const os = require("node:os");
 const path = require("node:path");
+const { fileURLToPath } = require("node:url");
 const fs = require("node:fs");
 const http = require("node:http");
 
@@ -72,11 +73,8 @@ module.exports = function install({
     const url = new URL(event.senderFrame.url);
     if (
       url.protocol !== "file:" ||
-      path.resolve(
-        decodeURIComponent(url.pathname)
-          .replace(/^\//, "")
-          .replaceAll("/", path.sep),
-      ) !== path.join(__dirname, "renderer-v2", "dist", "index.html")
+      url.host ||
+      path.resolve(fileURLToPath(url)) !== path.join(__dirname, "renderer-v2", "dist", "index.html")
     )
       throw Error("Invalid renderer origin");
   }

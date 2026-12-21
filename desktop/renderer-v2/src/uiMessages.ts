@@ -137,6 +137,7 @@ export const english = {
   "前个会话": "Previous chat",
   "下个会话": "Next chat",
   "终端": "Terminal",
+  "当前后端没有可用的交互终端运行时。": "The current backend has no interactive terminal runtime.",
   "发送": "Send",
   "保存": "Save",
   "工作间": "Workroom",
