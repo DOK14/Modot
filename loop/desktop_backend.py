@@ -762,6 +762,16 @@ class _MacHelperSession:
             if remaining <= 0:
                 with self._lock:
                     self._pending.pop(req_id, None)
+                if method in {"observe_window", "act_click_text", "act_scroll_read"}:
+                    return dict(
+                        ok=False,
+                        errorCode="timeout",
+                        retryable=True,
+                        error=(
+                            f"macOS 桌面操作（{method}）超时。"
+                            "若为首次调用 Apple Vision 本地 OCR，系统可能正在冷加载识别模型，请稍后重试一次。"
+                        ),
+                    )
                 return dict(ok=False, errorCode="timeout", error=f"macOS 桌面操作（{method}）超时。")
             ev.wait(timeout=min(0.05, remaining))
         return box[0] if box else dict(ok=False, errorCode="helper_empty", error="macOS 桌面助手未返回有效结果")
@@ -803,6 +813,12 @@ class MacHostDesktopBackend(DesktopBackend):
         self._helper = helper or _MacHelperSession()
         self._pid_locks_guard = threading.Lock()
         self._pid_locks: dict[int, threading.Lock] = {}
+        self._ocr_warmed = False
+
+    def _note_ocr_warmed(self, res: dict) -> dict:
+        if isinstance(res, dict) and (res.get("ocrEngine") == "apple_vision" or "ocrLineCount" in res):
+            self._ocr_warmed = True
+        return res
 
     def available(self) -> bool:
         return sys.platform == "darwin"
@@ -900,8 +916,17 @@ class MacHostDesktopBackend(DesktopBackend):
             pid, win_num = self.parse_target(target_id)
         except ValueError as exc:
             return dict(ok=False, errorCode="invalid_target", error=str(exc))
+        ocr_mode = str(kwargs.get("ocr") or "auto").strip().lower()
+        explicit_timeout = kwargs.get("timeout")
+        if explicit_timeout is not None:
+            timeout_sec = float(explicit_timeout)
+        elif ocr_mode != "none" and not self._ocr_warmed:
+            # First Apple Vision OCR cold load on macOS can take ~55-60s; subsequent calls are ~0.2s.
+            timeout_sec = 90.0
+        else:
+            timeout_sec = 20.0
         with self._pid_lock(pid):
-            return self._helper.call(
+            res = self._helper.call(
                 "observe_window",
                 {
                     "pid": pid,
@@ -912,12 +937,13 @@ class MacHostDesktopBackend(DesktopBackend):
                     "max_nodes": int(kwargs.get("max_nodes") or 160),
                     "text_offset": int(kwargs.get("text_offset") or 0),
                     "max_text_chars": int(kwargs.get("max_text_chars") or 6000),
-                    "ocr": str(kwargs.get("ocr") or "auto"),
+                    "ocr": ocr_mode,
                     "zoom_scale": kwargs.get("zoom_scale"),
                 },
-                timeout=float(kwargs.get("timeout") or 15.0),
+                timeout=timeout_sec,
                 should_stop=kwargs.get("should_stop"),
             )
+            return self._note_ocr_warmed(res)
 
     def act(self, target_id: str, **kwargs) -> dict:
         try:
@@ -927,9 +953,11 @@ class MacHostDesktopBackend(DesktopBackend):
         action_l = str(kwargs.get("action") or "").strip().lower()
         coop_on = bool(kwargs.get("cooperative", True))
         should_stop = kwargs.get("should_stop")
+        explicit_timeout = kwargs.get("timeout")
         with self._pid_lock(pid):
             if action_l in {"click_text", "double_click_text", "right_click_text"}:
-                return self._helper.call(
+                timeout_sec = float(explicit_timeout) if explicit_timeout is not None else (90.0 if not self._ocr_warmed else 30.0)
+                res = self._helper.call(
                     "act_click_text",
                     {
                         "pid": pid,
@@ -948,11 +976,13 @@ class MacHostDesktopBackend(DesktopBackend):
                         "restore_focus": bool(kwargs.get("restore_focus", coop_on)),
                         "verify_visual_change": bool(kwargs.get("verify_visual_change", True)),
                     },
-                    timeout=float(kwargs.get("timeout") or 30.0),
+                    timeout=timeout_sec,
                     should_stop=should_stop,
                 )
+                return self._note_ocr_warmed(res)
             if action_l == "scroll_read":
-                return self._helper.call(
+                timeout_sec = float(explicit_timeout) if explicit_timeout is not None else (90.0 if not self._ocr_warmed else 50.0)
+                res = self._helper.call(
                     "act_scroll_read",
                     {
                         "pid": pid,
@@ -963,9 +993,10 @@ class MacHostDesktopBackend(DesktopBackend):
                         "wheel_delta": kwargs.get("delta"),
                         "settle_ms": int(kwargs.get("settle_ms") or 260),
                     },
-                    timeout=float(kwargs.get("timeout") or 50.0),
+                    timeout=timeout_sec,
                     should_stop=should_stop,
                 )
+                return self._note_ocr_warmed(res)
             if kwargs.get("input_steps"):
                 return self._helper.call(
                     "act_input",
@@ -1014,6 +1045,7 @@ class MacHostDesktopBackend(DesktopBackend):
         return dict(ok=True, skipped=True)
 
     def close(self) -> None:
+        self._ocr_warmed = False
         self._helper.kill()
 
     def shutdown(self) -> None:

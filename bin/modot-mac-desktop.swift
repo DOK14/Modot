@@ -571,19 +571,51 @@ func cropImage(_ cgImage: CGImage, winBounds: [Int], crop: [Int]) -> CGImage? {
     return cgImage.cropping(to: CGRect(x: rx, y: ry, width: rw, height: rh))
 }
 
-func runVisionOCR(_ cgImage: CGImage, originX: Double, originY: Double, refW: Double, refH: Double) -> ([[String: Any]], String) {
+let visionLock = NSLock()
+
+func makeVisionWarmupImage() -> CGImage? {
+    let w = 16
+    let h = 16
+    let colorSpace = CGColorSpaceCreateDeviceGray()
+    guard let ctx = CGContext(
+        data: nil, width: w, height: h,
+        bitsPerComponent: 8, bytesPerRow: w,
+        space: colorSpace, bitmapInfo: CGImageAlphaInfo.none.rawValue
+    ) else { return nil }
+    ctx.setFillColor(gray: 1.0, alpha: 1.0)
+    ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+    return ctx.makeImage()
+}
+
+func performVisionOCR(_ cgImage: CGImage) -> [VNRecognizedTextObservation] {
+    visionLock.lock()
+    defer { visionLock.unlock() }
     let request = VNRecognizeTextRequest()
     request.recognitionLevel = .accurate
     request.usesLanguageCorrection = true
     request.recognitionLanguages = ["zh-Hans", "en-US"]
-
     let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
     do {
         try handler.perform([request])
     } catch {
-        return ([], "")
+        return []
     }
-    guard let observations = request.results else { return ([], "") }
+    return request.results ?? []
+}
+
+func warmVisionOCRAsync() {
+    guard CGPreflightScreenCaptureAccess() else { return }
+    DispatchQueue.global(qos: .utility).async {
+        autoreleasepool {
+            guard let img = makeVisionWarmupImage() else { return }
+            _ = performVisionOCR(img)
+        }
+    }
+}
+
+func runVisionOCR(_ cgImage: CGImage, originX: Double, originY: Double, refW: Double, refH: Double) -> ([[String: Any]], String) {
+    let observations = performVisionOCR(cgImage)
+    guard !observations.isEmpty else { return ([], "") }
     var lines: [[String: Any]] = []
     var rawTexts: [String] = []
     for obs in observations {
@@ -1303,10 +1335,10 @@ func handleActAX(_ params: [String: Any]) -> [String: Any] {
         }
     case "expand", "collapse":
         let wantOpen = (action == "expand")
-        if axIsSettable(el, kAXDisclosedAttribute as String) {
-            axErr = AXUIElementSetAttributeValue(el, kAXDisclosedAttribute as CFString, wantOpen ? kCFBooleanTrue : kCFBooleanFalse)
-        } else if axIsSettable(el, "AXExpanded") {
+        if axIsSettable(el, "AXExpanded") {
             axErr = AXUIElementSetAttributeValue(el, "AXExpanded" as CFString, wantOpen ? kCFBooleanTrue : kCFBooleanFalse)
+        } else if axIsSettable(el, "AXDisclosing") {
+            axErr = AXUIElementSetAttributeValue(el, "AXDisclosing" as CFString, wantOpen ? kCFBooleanTrue : kCFBooleanFalse)
         } else {
             axErr = AXUIElementPerformAction(el, kAXPressAction as CFString)
         }
@@ -1957,6 +1989,9 @@ func dispatchRequest(method: String, params: [String: Any]) -> [String: Any] {
 }
 
 func runServer() {
+    // Pre-warm Apple Vision OCR models asynchronously when screen recording is available
+    // so first OCR observe avoids cold-start stall while list_targets/AX stay instant.
+    warmVisionOCRAsync()
     let stdin = FileHandle.standardInput
     var buffer = Data()
     while true {

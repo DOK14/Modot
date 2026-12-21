@@ -105,6 +105,8 @@ def handle(req_id, method, params):
         })
         return
     if method == "observe_window":
+        if params.get("element_id") == "__slow_timeout__":
+            time.sleep(1.0)
         send(req_id, {
             "ok": True,
             "targetId": f"mac:{params['pid']}:{params['windowNumber']}",
@@ -527,6 +529,46 @@ class MacHostDesktopBackendTests(unittest.TestCase):
                 code4, payload4 = DT.route("GET", ["monitor-frame"], {}, {})
                 self.assertEqual(code4, 404)
 
+    def test_vision_ocr_cold_start_timeout_and_retry_hint(self):
+        seen_timeouts: list[float] = []
+        orig_call = self.session.call
+
+        def spy_call(method, params=None, *, timeout=15.0, should_stop=None):
+            seen_timeouts.append(timeout)
+            return orig_call(method, params, timeout=timeout, should_stop=should_stop)
+
+        with mock.patch.object(DB.sys, "platform", "darwin"), \
+             mock.patch.object(self.session, "call", side_effect=spy_call):
+            # 1. ocr='none' stays fast (20s) even before Vision is warmed
+            obs_no_ocr = self.backend.observe("mac:101:202", capture="none", ocr="none")
+            self.assertTrue(obs_no_ocr["ok"])
+            self.assertEqual(seen_timeouts[-1], 20.0)
+
+            # Reset warmed state (mock observe returns ocrEngine='apple_vision' unconditionally)
+            self.backend._ocr_warmed = False
+
+            # 2. First OCR-capable observe uses 90s cold-start timeout
+            obs_cold = self.backend.observe("mac:101:202", capture="window", ocr="always")
+            self.assertTrue(obs_cold["ok"])
+            self.assertEqual(seen_timeouts[-1], 90.0)
+            self.assertTrue(self.backend._ocr_warmed)
+
+            # 3. Subsequent OCR observe drops back to 20s once warmed
+            obs_warm = self.backend.observe("mac:101:202", capture="window", ocr="always")
+            self.assertTrue(obs_warm["ok"])
+            self.assertEqual(seen_timeouts[-1], 20.0)
+
+        # 4. Timeout on observe_window returns retryable Vision cold-start guidance
+        with mock.patch.object(DB.sys, "platform", "darwin"):
+            self.assertTrue(self.backend.permissions()["ok"])
+            res_obs_to = self.backend.observe(
+                "mac:101:202", capture="window", ocr="always", element_id="__slow_timeout__", timeout=0.08
+            )
+            self.assertFalse(res_obs_to["ok"])
+            self.assertEqual(res_obs_to["errorCode"], "timeout")
+            self.assertTrue(res_obs_to.get("retryable"))
+            self.assertIn("Vision", res_obs_to["error"])
+
     def test_swift_source_and_packaging_invariants(self):
         import re
         swift_path = ROOT / "bin" / "modot-mac-desktop.swift"
@@ -539,18 +581,21 @@ class MacHostDesktopBackendTests(unittest.TestCase):
             "SCShareableContent",
             "SCScreenshotManager",
             "VNRecognizeTextRequest",
+            "warmVisionOCRAsync",
             "AXSecureTextField",
             "secure_input_protected",
             ".postToPid(",
             "kAXPressAction",
             "kAXValueAttribute",
+            '"AXExpanded"',
             "handleActAX",
             "handleActInput",
             "handleActClickText",
             "handleActScrollRead",
         ):
             self.assertIn(required, src, f"missing expected symbol/handler in Swift helper: {required}")
-        # Never use private SPI or invalid Swift C-function call or untyped subscript `dict["k"] ?? []`
+        # Never use non-existent SDK constant, private SPI, invalid Swift C-function call, or untyped subscript `?? []`
+        self.assertNotIn("kAXDisclosedAttribute", src)
         self.assertNotIn("_AXUIElementGetWindow", src)
         self.assertNotIn("CGEventPostToPid(", src)
         self.assertIsNone(re.search(r'\]\s*\?\?\s*\[\]', src), "untyped `subscript ?? []` fails Swift type inference")
