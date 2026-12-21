@@ -729,6 +729,90 @@ class MacHostDesktopBackendTests(unittest.TestCase):
             self.assertEqual(calls, ["observe_window", "observe_window"])
             self.assertEqual(len(killed), 1)
 
+    def test_electron_in_process_bridge_priority_and_fallback(self):
+        # 1. When Electron /mac-desktop/call bridge is available, MacHostDesktopBackend routes through it
+        #    without spawning a subprocess helper (eliminating macOS TCC -3801 on detached CLIs).
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        received: list[dict] = []
+        token = "test-mac-bridge-token"
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                if self.headers.get("X-Modot-Browser-Token") != token or self.path != "/mac-desktop/call":
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                received.append(body)
+                if body.get("method") == "permissions":
+                    reply = {
+                        "ok": True,
+                        "permissions": {
+                            "accessibility": True,
+                            "screenRecording": True,
+                            "hostMode": "in_process_dylib",
+                            "hostPid": 4242,
+                        },
+                    }
+                elif body.get("method") == "act_click_text":
+                    reply = {
+                        "ok": True,
+                        "status": "clicked_live_text",
+                        "locator": "ax_semantic",
+                        "deliveryMode": "ax_background",
+                        "focusStolenByApp": False,
+                        "controlName": body.get("params", {}).get("text", ""),
+                    }
+                else:
+                    reply = {"ok": False, "errorCode": "mac_native_addon_unavailable", "error": "fallback"}
+                raw = json.dumps(reply).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = HTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            data_root = Path(self._tmp.name) / "bridge-data"
+            meta_file = data_root / "runs" / "workbench" / "browser-cdp-bridge.json"
+            meta_file.parent.mkdir(parents=True, exist_ok=True)
+            meta_file.write_text(json.dumps({"port": port, "token": token, "pid": 4242}), encoding="utf-8")
+
+            backend = DB.MacHostDesktopBackend()
+            with mock.patch.object(DB.sys, "platform", "darwin"), \
+                 mock.patch.object(DB.W.P, "data_root", return_value=data_root), \
+                 mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("MODOT_MAC_DESKTOP_BIN", None)
+                perms = backend.permissions()
+                self.assertTrue(perms["ok"])
+                self.assertEqual(perms["permissions"]["hostMode"], "in_process_dylib")
+                self.assertEqual(perms["permissions"]["hostPid"], 4242)
+
+                clicked = backend.act("mac:101:202", action="click_text", text="5")
+                self.assertTrue(clicked["ok"])
+                self.assertEqual(clicked["locator"], "ax_semantic")
+                self.assertEqual(clicked["deliveryMode"], "ax_background")
+                self.assertFalse(clicked["focusStolenByApp"])
+                self.assertEqual([r["method"] for r in received], ["permissions", "act_click_text"])
+
+                # 2. When Electron bridge reports mac_native_addon_unavailable, gracefully fall back to _helper.
+                with mock.patch.object(backend._helper, "call", return_value={"ok": True, "targets": [], "permissions": {"accessibility": True, "screenRecording": True}}) as mock_cli:
+                    items, st = backend.list_targets_with_status()
+                    self.assertEqual(items, [])
+                    self.assertEqual(st["status"], "empty")
+                    mock_cli.assert_called_once()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
     def test_swift_source_and_packaging_invariants(self):
         import re
         swift_path = ROOT / "bin" / "modot-mac-desktop.swift"
@@ -744,6 +828,20 @@ class MacHostDesktopBackendTests(unittest.TestCase):
             "AXManualAccessibility",
             "SCShareableContent",
             "SCScreenshotManager",
+            "WindowStreamManager",
+            "WindowStreamOutput",
+            "SCStreamOutput",
+            "SCStreamDelegate",
+            "sc_stream_live",
+            "stop_stream",
+            "#if MODOT_DYLIB",
+            "modot_mac_desktop_init",
+            "modot_mac_desktop_call_async",
+            "modot_mac_desktop_shutdown",
+            "in_process_dylib",
+            "ax_semantic",
+            "requirePressable",
+            "ScreenCaptureProbeCache",
             "captureWindowViaScreencaptureCLI",
             "captureWindowViaSelfSubprocess",
             "screen_capture_kit_isolated",
@@ -794,19 +892,36 @@ class MacHostDesktopBackendTests(unittest.TestCase):
 
         manifest = json.loads((ROOT / "desktop" / "release-files.json").read_text(encoding="utf-8"))
         self.assertIn("bin/modot-mac-desktop.swift", manifest["backend"])
+        self.assertIn("mac-desktop-host.cjs", manifest["desktop"])
         self.assertIn("mac-updater.cjs", manifest["desktop"])
+
+        self.assertTrue((ROOT / "desktop" / "mac-desktop-host.cjs").is_file())
+        self.assertTrue((ROOT / "desktop" / "native" / "modot-mac-bridge.c").is_file())
+        self.assertTrue((ROOT / "desktop" / "native" / "modot-napi-minimal.h").is_file())
 
         build_js = (ROOT / "desktop" / "scripts" / "build-macos.cjs").read_text(encoding="utf-8")
         self.assertIn("compileMacDesktopHelper", build_js)
         self.assertIn("arm64-apple-macos14.0", build_js)
         self.assertIn("-swift-version", build_js)
+        self.assertIn("MODOT_DYLIB", build_js)
+        self.assertIn("libmodot_mac_desktop.dylib", build_js)
+        self.assertIn("mac-desktop-native.node", build_js)
+        self.assertIn("NSScreenCaptureUsageDescription", build_js)
+        self.assertIn("NSAccessibilityUsageDescription", build_js)
         self.assertIn("cleanupLegacyApps", build_js)
+
+        bridge_js = (ROOT / "desktop" / "bridge-v2.cjs").read_text(encoding="utf-8")
+        self.assertIn("mac-desktop-host.cjs", bridge_js)
+        self.assertIn("/mac-desktop/call", bridge_js)
+        self.assertIn("macDesktopHost.shutdown()", bridge_js)
 
         monitor_js = (ROOT / "desktop" / "desktop-monitor.cjs").read_text(encoding="utf-8")
         self.assertIn("mac:", monitor_js)
         self.assertIn("setVisibleOnAllWorkspaces", monitor_js)
         self.assertIn("后台执行 · 不抢焦点", monitor_js)
-        self.assertIn("dataUrl: resp.body.dataUrl", monitor_js)
+        self.assertIn("dataUrl: body.dataUrl", monitor_js)
+        self.assertIn("macDesktopHost", monitor_js)
+        self.assertIn("pushHeaderState(true)", monitor_js)
 
         monitor_html = (ROOT / "desktop" / "browser-monitor.html").read_text(encoding="utf-8")
         self.assertIn("img-src blob: data:", monitor_html)

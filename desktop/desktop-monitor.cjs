@@ -64,7 +64,7 @@ function parseDataUrl(dataUrl) {
   };
 }
 
-module.exports = function desktopMonitor({ getWindow, displayLanguage, request }) {
+module.exports = function desktopMonitor({ getWindow, displayLanguage, request, macDesktopHost = null }) {
   let popup = null;
   let lastPosition = null;
   let ready = false;
@@ -280,19 +280,44 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
       return;
     }
     sampling = true;
+    const isDirectMac = Boolean(current.targetId.startsWith('mac:') && macDesktopHost?.available?.());
     try {
-      const resp = await request({
-        path: `/api/v2/desktop/monitor-frame?conversationId=${encodeURIComponent(current.conversationId)}&live=1`,
-        method: 'GET',
-      });
+      let body = null;
+      if (isDirectMac) {
+        const direct = await macDesktopHost.captureFrame(current.targetId, { maxWidth: 784 });
+        if (direct?.ok && direct.dataUrl) {
+          const liveFocus = current.focus ? { ...current.focus } : {};
+          if (direct.windowBounds) liveFocus.targetBounds = direct.windowBounds;
+          if (direct.windowState) {
+            liveFocus.windowState = direct.windowState;
+            liveFocus.overlayVisibility =
+              direct.windowState === 'visible_background'
+                ? 'occluded'
+                : direct.windowState === 'minimized'
+                  ? 'minimized'
+                  : 'visible';
+          }
+          if (direct.title) liveFocus.title = String(direct.title).slice(0, 140);
+          body = { ...direct, live: true, focus: liveFocus };
+        }
+      }
+      if (!body) {
+        const resp = await request({
+          path: `/api/v2/desktop/monitor-frame?conversationId=${encodeURIComponent(current.conversationId)}&live=1`,
+          method: 'GET',
+        });
+        if (resp?.status === 200 && resp.body?.ok && resp.body.dataUrl) {
+          body = resp.body;
+        }
+      }
       if (version !== revision || !popup || popup.isDestroyed()) return;
-      if (resp?.status === 200 && resp.body?.ok && resp.body.dataUrl) {
-        const parsed = parseDataUrl(resp.body.dataUrl);
+      if (body?.ok && body.dataUrl) {
+        const parsed = parseDataUrl(body.dataUrl);
         if (parsed) {
-          const nextLive = Boolean(resp.body.live);
+          const nextLive = Boolean(body.live);
           const liveChanged = nextLive !== lastLive;
           lastLive = nextLive;
-          const focus = resp.body.focus || current.focus;
+          const focus = body.focus || current.focus;
           if (focus && typeof focus === 'object') {
             const prevStage = String(current.focus?.stage || '');
             const prevLabel = String(current.focus?.label || '');
@@ -309,10 +334,10 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
           } else if (liveChanged) {
             pushHeaderState(false);
           }
-          const overlay = computeOverlay(focus, resp.body.windowBounds);
+          const overlay = computeOverlay(focus, body.windowBounds);
           hasPicture = true;
           popup.webContents.send('monitor:picture', {
-            dataUrl: resp.body.dataUrl,
+            dataUrl: body.dataUrl,
             bytes: parsed.bytes,
             mime: parsed.mime,
             overlay,
@@ -323,7 +348,7 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
       // 网络或窗口短暂不可采时保留上一帧，不打断采样循环
     } finally {
       if (version === revision && showing && !folded) {
-        const nextDelay = current.targetId.startsWith('mac:') ? 450 : sampleIntervalMs;
+        const nextDelay = isDirectMac ? 250 : current.targetId.startsWith('mac:') ? 450 : sampleIntervalMs;
         timer = setTimeout(() => void sample(version), nextDelay);
       } else {
         sampling = false;
@@ -332,7 +357,11 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
   }
 
   function hide() {
+    const prevTarget = current.targetId;
     pause();
+    if (prevTarget.startsWith('mac:') && macDesktopHost?.stopStream) {
+      void macDesktopHost.stopStream(prevTarget).catch(() => {});
+    }
     if (popup && !popup.isDestroyed()) {
       popup.hide();
     }
@@ -340,7 +369,11 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
   }
 
   function stop() {
+    const prevTarget = current.targetId;
     pause();
+    if (prevTarget.startsWith('mac:') && macDesktopHost?.stopStream) {
+      void macDesktopHost.stopStream(prevTarget).catch(() => {});
+    }
     pinned = false;
     current = {
       conversationId: '',
@@ -529,7 +562,8 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
         if (current.active || showing) stop();
         return status();
       }
-      const switchedTarget = current.targetId && current.targetId !== targetId;
+      const prevTarget = current.targetId;
+      const switchedTarget = Boolean(prevTarget && prevTarget !== targetId);
       current = {
         conversationId,
         runId,
@@ -539,7 +573,14 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
         focus,
         active: true,
       };
-      if (switchedTarget) pause();
+      if (switchedTarget) {
+        if (prevTarget.startsWith('mac:') && macDesktopHost?.stopStream) {
+          void macDesktopHost.stopStream(prevTarget).catch(() => {});
+        }
+        pause();
+        // 目标切换（如计算器关闭重开）立即清空上一窗口旧图，防止旧画面定格在小窗内
+        pushHeaderState(true);
+      }
       render(showing);
       return status();
     }

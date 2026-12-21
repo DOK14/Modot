@@ -111,8 +111,16 @@ function makeBundle(work, dev, dist, staged) {
     electronDist: dist, npmRebuild: false,
     directories: {app: staged.app, output: out},
     files: ["**/*"], asar: true,
-    mac: {identity: null, hardenedRuntime: false, minimumSystemVersion: "14.0",
-      icon: path.join(repo, "docs/images/modot-mark.svg")},
+    mac: {
+      identity: null,
+      hardenedRuntime: false,
+      minimumSystemVersion: "14.0",
+      icon: path.join(repo, "docs/images/modot-mark.svg"),
+      extendInfo: {
+        NSScreenCaptureUsageDescription: "Modot 需要屏幕录制权限以抓取目标应用单窗画面、进行 Apple Vision 本地文字识别与小窗实时监看。",
+        NSAccessibilityUsageDescription: "Modot 需要辅助功能权限以读取目标应用控件树并在后台执行点击与输入（不抢占您的鼠标与键盘焦点）。",
+      },
+    },
   };
   const filename = path.join(work, "electron-builder.json");
   fs.writeFileSync(filename, JSON.stringify(config));
@@ -129,14 +137,60 @@ function makeBundle(work, dev, dist, staged) {
 }
 
 function compileMacDesktopHelper(unpacked) {
-  const swiftSrc = path.join(unpacked, "backend/bin/modot-mac-desktop.swift");
-  const swiftOut = path.join(unpacked, "backend/bin/modot-mac-desktop");
+  const binDir = path.join(unpacked, "backend/bin");
+  const swiftSrc = path.join(binDir, "modot-mac-desktop.swift");
+  const swiftOut = path.join(binDir, "modot-mac-desktop");
+  const dylibOut = path.join(binDir, "libmodot_mac_desktop.dylib");
+  const addonOut = path.join(binDir, "mac-desktop-native.node");
+  const bridgeSrc = path.join(desktop, "native/modot-mac-bridge.c");
   if (!fs.existsSync(swiftSrc)) throw Error("缺少 macOS 原生桌面助手源码: " + swiftSrc);
+  if (!fs.existsSync(bridgeSrc)) throw Error("缺少 macOS N-API 桥接源码: " + bridgeSrc);
+
+  const swiftFrameworks = [
+    "-framework", "Foundation", "-framework", "AppKit", "-framework", "ApplicationServices",
+    "-framework", "CoreGraphics", "-framework", "CoreImage", "-framework", "CoreMedia",
+    "-framework", "CoreVideo", "-framework", "ImageIO", "-framework", "ScreenCaptureKit",
+    "-framework", "UniformTypeIdentifiers", "-framework", "Vision",
+  ];
+
+  // 1. Build in-process Swift shared library hosted directly inside Modot.app Electron main process.
   run("/usr/bin/swiftc", [
     "-swift-version", "5", "-O", "-target", "arm64-apple-macos14.0",
-    "-framework", "Foundation", "-framework", "AppKit", "-framework", "ApplicationServices",
-    "-framework", "CoreGraphics", "-framework", "ImageIO", "-framework", "ScreenCaptureKit",
-    "-framework", "UniformTypeIdentifiers", "-framework", "Vision",
+    "-parse-as-library", "-D", "MODOT_DYLIB", "-emit-library",
+    "-Xlinker", "-install_name", "-Xlinker", "@loader_path/libmodot_mac_desktop.dylib",
+    ...swiftFrameworks,
+    "-o", dylibOut, swiftSrc,
+  ]);
+  fs.chmodSync(dylibOut, 0o755);
+
+  // 2. Build ultra-thin pure-C Node-API v8 bridge linking @loader_path/libmodot_mac_desktop.dylib (zero node-gyp).
+  const nodeIncludeCandidates = [
+    path.resolve(path.dirname(process.execPath), "../include/node"),
+    "/opt/homebrew/include/node",
+    "/usr/local/include/node",
+  ];
+  const nodeInclude = nodeIncludeCandidates.find(dir => fs.existsSync(path.join(dir, "node_api.h")));
+  const clangArgs = [
+    "-arch", "arm64", "-mmacosx-version-min=14.0",
+    "-bundle", "-undefined", "dynamic_lookup", "-O2", "-Wall", "-Wextra",
+    "-I", path.dirname(bridgeSrc),
+  ];
+  if (nodeInclude) {
+    clangArgs.push("-DMODOT_HAS_NODE_API_H", "-I", nodeInclude);
+  }
+  clangArgs.push(
+    bridgeSrc,
+    "-L", binDir, "-lmodot_mac_desktop",
+    "-Wl,-rpath,@loader_path",
+    "-o", addonOut,
+  );
+  run("/usr/bin/clang", clangArgs);
+  fs.chmodSync(addonOut, 0o755);
+
+  // 3. Also build standalone CLI binary for --permissions / --list-targets / headless unit tests.
+  run("/usr/bin/swiftc", [
+    "-swift-version", "5", "-O", "-target", "arm64-apple-macos14.0",
+    ...swiftFrameworks,
     "-o", swiftOut, swiftSrc,
   ]);
   fs.chmodSync(swiftOut, 0o755);

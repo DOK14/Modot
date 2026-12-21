@@ -25,6 +25,8 @@ const icon = plist.match(/<key>CFBundleIconFile<\/key>\s*<string>([^<]+)<\/strin
 assert.ok(icon);
 assert.equal(fs.readFileSync(path.join(resources, icon[1])).toString("ascii", 0, 4), "icns");
 assert.match(plist, /<key>LSMinimumSystemVersion<\/key>\s*<string>14\.0<\/string>/);
+assert.match(plist, /<key>NSScreenCaptureUsageDescription<\/key>\s*<string>[^<]+<\/string>/);
+assert.match(plist, /<key>NSAccessibilityUsageDescription<\/key>\s*<string>[^<]+<\/string>/);
 for (const name of ["electron-LICENSE", "electron-LICENSES.chromium.html"])
   assert.ok(fs.statSync(path.join(resources, name)).size > 0);
 fs.accessSync(executable, fs.constants.X_OK);
@@ -73,6 +75,8 @@ const targets = signingOrder(app);
 assert.equal(targets.at(-1), app);
 assert.ok(targets.includes(executable));
 assert.ok(targets.includes(fs.realpathSync(path.join(root, "python/bin/python3"))));
+assert.ok(targets.includes(fs.realpathSync(path.join(root, "backend/bin/libmodot_mac_desktop.dylib"))));
+assert.ok(targets.includes(fs.realpathSync(path.join(root, "backend/bin/mac-desktop-native.node"))));
 const bundles = targets.filter(file => fs.statSync(file).isDirectory());
 const binaries = targets.filter(file => !bundles.includes(file));
 assert.ok(bundles.some(file => file.endsWith("Modot Helper (Renderer).app")));

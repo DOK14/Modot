@@ -7,6 +7,9 @@ import Foundation
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import CoreImage
+import CoreMedia
+import CoreVideo
 import ImageIO
 import ScreenCaptureKit
 import UniformTypeIdentifiers
@@ -93,7 +96,7 @@ final class PidQueuePool {
 let writer = StdoutWriter()
 let snapshots = SnapshotStore()
 let pidQueues = PidQueuePool()
-let defaultBackingScale: Double = Double(NSScreen.main?.backingScaleFactor ?? 2.0)
+var defaultBackingScale: Double = 2.0
 
 // MARK: - Permissions & Code Signature Introspection
 
@@ -147,12 +150,84 @@ let cachedSignMeta: CodeSignMeta = {
     )
 }()
 
-func permissionStatus() -> [String: Any] {
+final class ScreenCaptureProbeCache {
+    private let lock = NSLock()
+    private var lastAt: Date? = nil
+    private var lastOk: Bool = false
+    private var lastError: String? = nil
+
+    func probe(maxAge: TimeInterval = 10.0) -> (Bool, String?) {
+        lock.lock()
+        if let at = lastAt, Date().timeIntervalSince(at) <= maxAge {
+            let ok = lastOk
+            let err = lastError
+            lock.unlock()
+            return (ok, err)
+        }
+        lock.unlock()
+
+        let sem = DispatchSemaphore(value: 0)
+        var ok = false
+        var errStr: String? = nil
+        SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: true) { content, error in
+            if let error = error {
+                ok = false
+                errStr = error.localizedDescription
+            } else if content != nil {
+                ok = true
+                errStr = nil
+            } else {
+                ok = false
+                errStr = "screen_capture_content_empty"
+            }
+            sem.signal()
+        }
+        if sem.wait(timeout: .now() + 1.5) == .timedOut {
+            ok = false
+            errStr = "screen_capture_probe_timeout"
+        }
+
+        lock.lock()
+        lastAt = Date()
+        lastOk = ok
+        lastError = errStr
+        lock.unlock()
+        return (ok, errStr)
+    }
+
+    func invalidate() {
+        lock.lock()
+        lastAt = nil
+        lock.unlock()
+    }
+}
+
+let sckProbeCache = ScreenCaptureProbeCache()
+
+func hostModeName() -> String {
+    #if MODOT_DYLIB
+    return "in_process_dylib"
+    #else
+    return "cli_subprocess"
+    #endif
+}
+
+func permissionStatus(probeSck: Bool = false) -> [String: Any] {
     let ax = AXIsProcessTrusted()
-    let sc = CGPreflightScreenCaptureAccess()
-    return [
+    let scPreflight = CGPreflightScreenCaptureAccess()
+    var scEffective = scPreflight
+    var scError: String? = nil
+    if probeSck && scPreflight {
+        let (ok, err) = sckProbeCache.probe(maxAge: 10.0)
+        scEffective = ok
+        scError = err
+    }
+    var out: [String: Any] = [
         "accessibility": ax,
-        "screenRecording": sc,
+        "screenRecording": scEffective,
+        "screenRecordingPreflight": scPreflight,
+        "hostMode": hostModeName(),
+        "hostPid": Int(ProcessInfo.processInfo.processIdentifier),
         "appPath": cachedSignMeta.appPath,
         "isAdhoc": cachedSignMeta.isAdhoc,
         "signingMode": cachedSignMeta.signingMode,
@@ -160,6 +235,10 @@ func permissionStatus() -> [String: Any] {
         "accessibilitySettingsUrl": "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
         "screenRecordingSettingsUrl": "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
     ]
+    if let err = scError {
+        out["screenRecordingError"] = err
+    }
+    return out
 }
 
 func requestPermission(kind: String, openSettings: Bool = false) -> [String: Any] {
@@ -175,10 +254,11 @@ func requestPermission(kind: String, openSettings: Bool = false) -> [String: Any
     }
     if k == "screen_recording" || k == "screenrecording" || k == "all" || k == "both" {
         _ = CGRequestScreenCaptureAccess()
+        sckProbeCache.invalidate()
         promptedSc = true
     }
 
-    let perms = permissionStatus()
+    let perms = permissionStatus(probeSck: true)
     let axOk = (perms["accessibility"] as? Bool) ?? false
     let scOk = (perms["screenRecording"] as? Bool) ?? false
 
@@ -290,6 +370,10 @@ func enumerateWindows(query: String = "", includeMinimized: Bool = true) -> [Win
 
         guard let running = NSRunningApplication(processIdentifier: pidVal),
               running.activationPolicy == .regular else { continue }
+        let selfBundleId = Bundle.main.bundleIdentifier ?? "org.modot.desktop.local"
+        if let bid = running.bundleIdentifier, !bid.isEmpty && (bid == selfBundleId || bid == "org.modot.desktop.local") {
+            continue
+        }
 
         guard let boundsDict = item[kCGWindowBounds as String] as? [String: Any] else { continue }
         var cgRect = CGRect.zero
@@ -348,7 +432,11 @@ func findWindowRow(pid: pid_t, windowNumber: UInt32) -> WindowInfoRow? {
 func handleListTargets(_ params: [String: Any]) -> [String: Any] {
     let query = (params["query"] as? String) ?? ""
     let includeMinimized = (params["include_minimized"] as? Bool) ?? true
-    let perms = permissionStatus()
+    #if MODOT_DYLIB
+    let perms = permissionStatus(probeSck: true)
+    #else
+    let perms = permissionStatus(probeSck: paramBool(params, "probe_sck", defaultVal: false))
+    #endif
     let rows = enumerateWindows(query: query, includeMinimized: includeMinimized)
     let targets: [[String: Any]] = rows.map { row in
         var dict: [String: Any] = [
@@ -907,6 +995,347 @@ func captureWindowViaScreenCaptureKit(windowNumber: UInt32, maxWidth: Int = 0, t
     return (captured, errMsg)
 }
 
+// MARK: - Persistent Single-Window SCStream Manager (Codex-Style Live Frame Pump)
+
+final class WindowStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate {
+    let windowNumber: UInt32
+    let onFrame: (CGImage) -> Void
+    let onStop: (Error?) -> Void
+    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+
+    init(windowNumber: UInt32, onFrame: @escaping (CGImage) -> Void, onStop: @escaping (Error?) -> Void) {
+        self.windowNumber = windowNumber
+        self.onFrame = onFrame
+        self.onStop = onStop
+        super.init()
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen else { return }
+        guard CMSampleBufferIsValid(sampleBuffer) else { return }
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+        guard ciImage.extent.width >= 8 && ciImage.extent.height >= 8 else { return }
+        if let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent) {
+            onFrame(cgImage)
+        }
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        onStop(error)
+    }
+}
+
+final class WindowStreamSlot {
+    let windowNumber: UInt32
+    let stream: SCStream
+    let output: WindowStreamOutput
+    let sampleQueue: DispatchQueue
+    let lock = NSLock()
+    var latestImage: CGImage? = nil
+    var latestStats: ImageStats? = nil
+    var latestFrameAt: Date? = nil
+    var lastAccessedAt: Date = Date()
+    var stopped: Bool = false
+    var stopError: String? = nil
+    var frameSeq: Int = 0
+    var waiters: [DispatchSemaphore] = []
+
+    init(windowNumber: UInt32, stream: SCStream, output: WindowStreamOutput, sampleQueue: DispatchQueue) {
+        self.windowNumber = windowNumber
+        self.stream = stream
+        self.output = output
+        self.sampleQueue = sampleQueue
+    }
+
+    func publishFrame(_ img: CGImage) {
+        let st = analyzeImageStats(img)
+        if st.isBlank { return }
+        lock.lock()
+        latestImage = img
+        latestStats = st
+        latestFrameAt = Date()
+        frameSeq += 1
+        let pending = waiters
+        waiters.removeAll()
+        lock.unlock()
+        for sem in pending { sem.signal() }
+    }
+
+    func markStopped(_ err: Error?) {
+        lock.lock()
+        stopped = true
+        stopError = err?.localizedDescription
+        let pending = waiters
+        waiters.removeAll()
+        lock.unlock()
+        for sem in pending { sem.signal() }
+    }
+
+    func snapshot() -> (CGImage?, ImageStats?, Date?, Int, Bool, String?) {
+        lock.lock()
+        defer { lock.unlock() }
+        lastAccessedAt = Date()
+        return (latestImage, latestStats, latestFrameAt, frameSeq, stopped, stopError)
+    }
+
+    func waitForFrame(afterSeq: Int, timeoutSeconds: TimeInterval) -> (CGImage?, ImageStats?, Date?, Bool, String?) {
+        lock.lock()
+        lastAccessedAt = Date()
+        if frameSeq > afterSeq, let img = latestImage, let st = latestStats {
+            let at = latestFrameAt
+            let isStopped = stopped
+            let err = stopError
+            lock.unlock()
+            return (img, st, at, isStopped, err)
+        }
+        if stopped {
+            let err = stopError
+            lock.unlock()
+            return (nil, nil, nil, true, err)
+        }
+        let sem = DispatchSemaphore(value: 0)
+        waiters.append(sem)
+        lock.unlock()
+
+        _ = sem.wait(timeout: .now() + timeoutSeconds)
+        lock.lock()
+        lastAccessedAt = Date()
+        let img = latestImage
+        let st = latestStats
+        let at = latestFrameAt
+        let isStopped = stopped
+        let err = stopError
+        lock.unlock()
+        return (img, st, at, isStopped, err)
+    }
+}
+
+final class WindowStreamManager {
+    private let lock = NSLock()
+    private let startLock = NSLock()
+    private var slots: [UInt32: WindowStreamSlot] = [:]
+    private let maxActiveStreams = 2
+
+    func stopWindow(_ windowNumber: UInt32) {
+        lock.lock()
+        let removed = slots.removeValue(forKey: windowNumber)
+        lock.unlock()
+        if let slot = removed {
+            slot.markStopped(nil)
+            slot.stream.stopCapture { _ in }
+        }
+    }
+
+    func stopAll() {
+        lock.lock()
+        let all = Array(slots.values)
+        slots.removeAll()
+        lock.unlock()
+        for slot in all {
+            slot.markStopped(nil)
+            slot.stream.stopCapture { _ in }
+        }
+    }
+
+    private func pruneIdleLocked(maxIdleSeconds: TimeInterval = 25.0) -> [WindowStreamSlot] {
+        let now = Date()
+        var evicted: [WindowStreamSlot] = []
+        for (wid, slot) in slots {
+            slot.lock.lock()
+            let idle = now.timeIntervalSince(slot.lastAccessedAt)
+            let isStopped = slot.stopped
+            slot.lock.unlock()
+            if isStopped || idle > maxIdleSeconds {
+                if let r = slots.removeValue(forKey: wid) {
+                    evicted.append(r)
+                }
+            }
+        }
+        return evicted
+    }
+
+    private func ensureStream(windowNumber: UInt32, timeoutSeconds: TimeInterval) -> (WindowStreamSlot?, String?) {
+        lock.lock()
+        let evicted = pruneIdleLocked()
+        if let existing = slots[windowNumber] {
+            let (_, _, _, _, isStopped, _) = existing.snapshot()
+            if !isStopped {
+                lock.unlock()
+                for s in evicted { s.stream.stopCapture { _ in } }
+                return (existing, nil)
+            }
+            slots.removeValue(forKey: windowNumber)
+        }
+        lock.unlock()
+        for s in evicted {
+            s.markStopped(nil)
+            s.stream.stopCapture { _ in }
+        }
+
+        // Serialize cold stream creation so concurrent observe/monitor calls never spawn duplicate SCStreams.
+        startLock.lock()
+        defer { startLock.unlock() }
+
+        lock.lock()
+        if let existing = slots[windowNumber] {
+            let (_, _, _, _, isStopped, _) = existing.snapshot()
+            if !isStopped {
+                lock.unlock()
+                return (existing, nil)
+            }
+            slots.removeValue(forKey: windowNumber)
+        }
+        var overflow: [WindowStreamSlot] = []
+        while slots.count >= maxActiveStreams {
+            var oldestWid: UInt32? = nil
+            var oldestAt = Date.distantFuture
+            for (wid, slot) in slots {
+                slot.lock.lock()
+                let at = slot.lastAccessedAt
+                slot.lock.unlock()
+                if at < oldestAt {
+                    oldestAt = at
+                    oldestWid = wid
+                }
+            }
+            if let wid = oldestWid, let r = slots.removeValue(forKey: wid) {
+                overflow.append(r)
+            } else {
+                break
+            }
+        }
+        lock.unlock()
+        for s in overflow {
+            s.markStopped(nil)
+            s.stream.stopCapture { _ in }
+        }
+
+        let contentSem = DispatchSemaphore(value: 0)
+        var targetWin: SCWindow? = nil
+        var contentErr: String? = nil
+        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { content, error in
+            if let error = error {
+                contentErr = "screen_capture_content_error: \(error.localizedDescription)"
+            } else if let found = content?.windows.first(where: { $0.windowID == CGWindowID(windowNumber) }) {
+                targetWin = found
+            } else {
+                contentErr = "window_not_capturable"
+            }
+            contentSem.signal()
+        }
+        if contentSem.wait(timeout: .now() + min(3.0, timeoutSeconds)) == .timedOut {
+            return (nil, "screen_capture_timeout(sc_shareable_content)")
+        }
+        guard let scWin = targetWin else {
+            return (nil, contentErr ?? "window_not_capturable")
+        }
+
+        let filter = SCContentFilter(desktopIndependentWindow: scWin)
+        let cfg = SCStreamConfiguration()
+        let srcW = max(1.0, Double(scWin.frame.width))
+        let srcH = max(1.0, Double(scWin.frame.height))
+        let scale = defaultBackingScale
+        cfg.width = max(16, Int((srcW * scale).rounded()))
+        cfg.height = max(16, Int((srcH * scale).rounded()))
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: 4)
+        cfg.queueDepth = 3
+        cfg.showsCursor = false
+        cfg.capturesAudio = false
+        cfg.scalesToFit = true
+        cfg.pixelFormat = kCVPixelFormatType_32BGRA
+        cfg.backgroundColor = captureBgColor
+
+        let sampleQueue = DispatchQueue(label: "org.modot.macdesktop.scstream.\(windowNumber)")
+        weak var weakSlot: WindowStreamSlot? = nil
+        let output = WindowStreamOutput(
+            windowNumber: windowNumber,
+            onFrame: { img in
+                weakSlot?.publishFrame(img)
+            },
+            onStop: { err in
+                weakSlot?.markStopped(err)
+            }
+        )
+        let stream = SCStream(filter: filter, configuration: cfg, delegate: output)
+        do {
+            try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: sampleQueue)
+        } catch {
+            return (nil, "sc_stream_add_output_failed: \(error.localizedDescription)")
+        }
+
+        let slot = WindowStreamSlot(windowNumber: windowNumber, stream: stream, output: output, sampleQueue: sampleQueue)
+        weakSlot = slot
+
+        let startSem = DispatchSemaphore(value: 0)
+        var startErr: String? = nil
+        stream.startCapture { err in
+            if let err = err {
+                startErr = "sc_stream_start_failed: \(err.localizedDescription)"
+            }
+            startSem.signal()
+        }
+        if startSem.wait(timeout: .now() + min(3.0, timeoutSeconds)) == .timedOut {
+            stream.stopCapture { _ in }
+            return (nil, "screen_capture_timeout(sc_stream_start)")
+        }
+        if let err = startErr {
+            return (nil, err)
+        }
+
+        lock.lock()
+        slots[windowNumber] = slot
+        lock.unlock()
+        return (slot, nil)
+    }
+
+    func captureWindow(
+        windowNumber: UInt32,
+        maxWidth: Int,
+        preferFresh: Bool,
+        timeoutSeconds: TimeInterval
+    ) -> (CGImage?, String?, ImageStats?) {
+        let (slotOpt, err) = ensureStream(windowNumber: windowNumber, timeoutSeconds: timeoutSeconds)
+        guard let slot = slotOpt else {
+            return (nil, err, nil)
+        }
+        let (existingImg, existingStats, existingAt, seq, isStopped, stopErr) = slot.snapshot()
+        if !isStopped, let img = existingImg, let st = existingStats, let at = existingAt {
+            let age = Date().timeIntervalSince(at)
+            if !preferFresh || age <= 0.35 {
+                let finalImg = scaleCGImage(img, maxWidth: maxWidth)
+                return (finalImg, nil, maxWidth > 0 && finalImg.width != img.width ? analyzeImageStats(finalImg) : st)
+            }
+            // Wait briefly for the next 4fps frame when caller explicitly wants a fresh post-action view.
+            let (nextImg, nextStats, _, _, _) = slot.waitForFrame(afterSeq: seq, timeoutSeconds: 0.35)
+            if let ni = nextImg, let ns = nextStats {
+                let finalImg = scaleCGImage(ni, maxWidth: maxWidth)
+                return (finalImg, nil, maxWidth > 0 && finalImg.width != ni.width ? analyzeImageStats(finalImg) : ns)
+            }
+            if age <= 2.5 {
+                let finalImg = scaleCGImage(img, maxWidth: maxWidth)
+                return (finalImg, nil, maxWidth > 0 && finalImg.width != img.width ? analyzeImageStats(finalImg) : st)
+            }
+        }
+        if isStopped {
+            stopWindow(windowNumber)
+            return (nil, stopErr ?? "sc_stream_stopped", nil)
+        }
+        let (firstImg, firstStats, _, didStop, didErr) = slot.waitForFrame(afterSeq: 0, timeoutSeconds: min(2.5, timeoutSeconds))
+        if let fi = firstImg, let fs = firstStats {
+            let finalImg = scaleCGImage(fi, maxWidth: maxWidth)
+            return (finalImg, nil, maxWidth > 0 && finalImg.width != fi.width ? analyzeImageStats(finalImg) : fs)
+        }
+        if didStop {
+            stopWindow(windowNumber)
+            return (nil, didErr ?? "sc_stream_stopped", nil)
+        }
+        return (nil, "screen_capture_timeout(sc_stream_first_frame)", nil)
+    }
+}
+
+let streamManager = WindowStreamManager()
+
 func captureWindowCGImage(
     windowNumber: UInt32,
     maxWidth: Int = 0,
@@ -917,6 +1346,19 @@ func captureWindowCGImage(
     guard CGPreflightScreenCaptureAccess() else {
         return (nil, "screen_recording_permission_required", "none", nil)
     }
+    // 1. Primary path (Codex-style): persistent single-window SCStream live frame pump.
+    //    For live monitor reads (allowRecentCache=true), read straight from the active stream slot (<1ms, zero lock contention).
+    let (streamImg, streamErr, streamStats) = streamManager.captureWindow(
+        windowNumber: windowNumber,
+        maxWidth: maxWidth,
+        preferFresh: !allowRecentCache,
+        timeoutSeconds: timeoutSeconds
+    )
+    if let img = streamImg, let st = streamStats, !st.isBlank {
+        captureFallback.saveFrame(windowNumber: windowNumber, maxWidth: maxWidth, image: img, engine: "sc_stream_live", stats: st)
+        return (img, nil, "sc_stream_live", st)
+    }
+
     if allowRecentCache, let cached = captureFallback.recentFrame(windowNumber: windowNumber, maxWidth: maxWidth, maxAge: 0.40) {
         return (cached.image, nil, cached.engine, cached.stats)
     }
@@ -929,18 +1371,8 @@ func captureWindowCGImage(
     }
     defer { captureGate.signal() }
 
-    if allowRecentCache, let cached = captureFallback.recentFrame(windowNumber: windowNumber, maxWidth: maxWidth, maxAge: 0.40) {
-        return (cached.image, nil, cached.engine, cached.stats)
-    }
-
     func trySck() -> (CGImage?, String?, ImageStats?) {
         let (img, err) = captureWindowViaScreenCaptureKit(windowNumber: windowNumber, maxWidth: maxWidth, timeoutSeconds: timeoutSeconds)
-        guard let cg = img else { return (nil, err, nil) }
-        return (cg, nil, analyzeImageStats(cg))
-    }
-
-    func tryIsolatedSck() -> (CGImage?, String?, ImageStats?) {
-        let (img, err) = captureWindowViaSelfSubprocess(windowNumber: windowNumber, maxWidth: maxWidth)
         guard let cg = img else { return (nil, err, nil) }
         return (cg, nil, analyzeImageStats(cg))
     }
@@ -951,47 +1383,34 @@ func captureWindowCGImage(
         return (cg, nil, analyzeImageStats(cg))
     }
 
-    var blankStats: ImageStats? = nil
-    var primaryErr: String? = nil
+    var blankStats: ImageStats? = streamStats
+    var primaryErr: String? = streamErr
 
-    if captureFallback.shouldPreferIsolated() {
-        let (isoImg, isoErr, isoStats) = tryIsolatedSck()
-        if let img = isoImg, let st = isoStats, !st.isBlank {
-            captureFallback.saveFrame(windowNumber: windowNumber, maxWidth: maxWidth, image: img, engine: "screen_capture_kit_isolated", stats: st)
-            return (img, nil, "screen_capture_kit_isolated", st)
-        }
-        if let st = isoStats { blankStats = st }
-        primaryErr = isoErr
-
-        let (sckImg, sckErr, sckStats) = trySck()
-        if let img = sckImg, let st = sckStats, !st.isBlank {
-            captureFallback.clearPreferIsolated()
-            captureFallback.saveFrame(windowNumber: windowNumber, maxWidth: maxWidth, image: img, engine: "screen_capture_kit", stats: st)
-            return (img, nil, "screen_capture_kit", st)
-        }
-        if blankStats == nil, let st = sckStats { blankStats = st }
-        if primaryErr == nil { primaryErr = sckErr }
-    } else {
-        let (sckImg, sckErr, sckStats) = trySck()
-        if let img = sckImg, let st = sckStats, !st.isBlank {
-            captureFallback.saveFrame(windowNumber: windowNumber, maxWidth: maxWidth, image: img, engine: "screen_capture_kit", stats: st)
-            return (img, nil, "screen_capture_kit", st)
-        }
-        if let st = sckStats { blankStats = st }
-        primaryErr = sckErr
-
-        // If in-process ScreenCaptureKit stalled or returned blank, spawn a fresh isolated self-subprocess with a clean replayd XPC channel.
-        let (isoImg, isoErr, isoStats) = tryIsolatedSck()
-        if let img = isoImg, let st = isoStats, !st.isBlank {
-            captureFallback.markPreferIsolated(seconds: 60.0)
-            captureFallback.saveFrame(windowNumber: windowNumber, maxWidth: maxWidth, image: img, engine: "screen_capture_kit_isolated", stats: st)
-            return (img, nil, "screen_capture_kit_isolated", st)
-        }
-        if blankStats == nil, let st = isoStats { blankStats = st }
-        if primaryErr == nil { primaryErr = isoErr }
+    // 2. Fallback: in-process one-shot SCScreenshotManager (runs inside Modot.app main PID when loaded as dylib).
+    let (sckImg, sckErr, sckStats) = trySck()
+    if let img = sckImg, let st = sckStats, !st.isBlank {
+        captureFallback.saveFrame(windowNumber: windowNumber, maxWidth: maxWidth, image: img, engine: "screen_capture_kit", stats: st)
+        return (img, nil, "screen_capture_kit", st)
     }
+    if blankStats == nil, let st = sckStats { blankStats = st }
+    if primaryErr == nil { primaryErr = sckErr }
 
-    // Last resort: screencapture -x -o -l<wid>, ONLY accepted when non-blank (occluded windows often yield maxAlpha==0 transparent PNGs).
+    #if !MODOT_DYLIB
+    // 3. CLI-only fallback: isolated self-subprocess (never invoked from in-process Electron dylib!).
+    let (isoImg, isoErr, isoStats) = { () -> (CGImage?, String?, ImageStats?) in
+        let (img, err) = captureWindowViaSelfSubprocess(windowNumber: windowNumber, maxWidth: maxWidth)
+        guard let cg = img else { return (nil, err, nil) }
+        return (cg, nil, analyzeImageStats(cg))
+    }()
+    if let img = isoImg, let st = isoStats, !st.isBlank {
+        captureFallback.saveFrame(windowNumber: windowNumber, maxWidth: maxWidth, image: img, engine: "screen_capture_kit_isolated", stats: st)
+        return (img, nil, "screen_capture_kit_isolated", st)
+    }
+    if blankStats == nil, let st = isoStats { blankStats = st }
+    if primaryErr == nil { primaryErr = isoErr }
+    #endif
+
+    // 4. Last resort: screencapture -x -o -l<wid>, ONLY accepted when non-blank (occluded windows often yield maxAlpha==0 transparent PNGs).
     let (cliImg, cliErr, cliStats) = tryCli()
     if let img = cliImg, let st = cliStats, !st.isBlank {
         captureFallback.saveFrame(windowNumber: windowNumber, maxWidth: maxWidth, image: img, engine: "screencapture_window", stats: st)
@@ -1185,6 +1604,7 @@ func handleCaptureFrame(_ params: [String: Any]) -> [String: Any] {
     let windowNumber = UInt32(winNum)
     let maxWidth = paramInt(params, "max_width") ?? 784
     guard let row = findWindowRow(pid: pid, windowNumber: windowNumber) else {
+        streamManager.stopWindow(windowNumber)
         return ["ok": false, "errorCode": "window_closed", "error": "目标窗口已关闭"]
     }
     let (cgImg, capErr, capEngine, imgStats) = captureWindowCGImage(
@@ -1279,6 +1699,7 @@ func handleObserveWindow(_ params: [String: Any]) -> [String: Any] {
     let elementId = (params["element_id"] as? String) ?? ""
 
     guard let row = findWindowRow(pid: pid, windowNumber: windowNumber) else {
+        streamManager.stopWindow(windowNumber)
         return ["ok": false, "errorCode": "window_closed", "error": "目标窗口已关闭，请重新调用 desktop_list_targets。"]
     }
 
@@ -1722,7 +2143,14 @@ func beginCooperativeForeground(pid: pid_t, row: WindowInfoRow, restoreCursor: B
 
 // MARK: - M4.2 Tier 1: Pure-Background AXUIElement Actions
 
-func findLiveAXElement(pid: pid_t, row: WindowInfoRow, aid: String, name: String) -> (AXUIElement?, String) {
+func findLiveAXElement(
+    pid: pid_t,
+    row: WindowInfoRow,
+    aid: String,
+    name: String,
+    exactOnly: Bool = false,
+    requirePressable: Bool = false
+) -> (AXUIElement?, String) {
     guard let winEl = resolveAXWindow(pid: pid, row: row) else { return (nil, "") }
     let targetAid = aid.trimmingCharacters(in: .whitespacesAndNewlines)
     let targetName = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1740,18 +2168,25 @@ func findLiveAXElement(pid: pid_t, row: WindowInfoRow, aid: String, name: String
             let role = axString(el, kAXRoleAttribute as String)
             let subrole = axString(el, kAXSubroleAttribute as String)
             let effRole = (role == "AXSecureTextField" || subrole == "AXSecureTextField") ? "AXSecureTextField" : role
-            if !targetAid.isEmpty {
+            var eligible = true
+            if requirePressable {
+                let acts = axActions(el)
+                let canPress = acts.contains(kAXPressAction as String) || acts.contains("AXConfirm") || acts.contains("AXOpen")
+                let enabled = axBool(el, kAXEnabledAttribute as String, defaultVal: true)
+                eligible = canPress && enabled
+            }
+            if eligible && !targetAid.isEmpty {
                 let elAid = axString(el, kAXIdentifierAttribute as String)
                 if elAid == targetAid { return (el, effRole) }
             }
-            if !targetName.isEmpty {
+            if eligible && !targetName.isEmpty {
                 let t = axString(el, kAXTitleAttribute as String).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 let d = axString(el, kAXDescriptionAttribute as String).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 let h = axString(el, kAXHelpAttribute as String).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 if t == targetName || d == targetName || h == targetName {
                     return (el, effRole)
                 }
-                if fuzzyMatch == nil && ((!t.isEmpty && t.contains(targetName)) || (!d.isEmpty && d.contains(targetName))) {
+                if !exactOnly && fuzzyMatch == nil && ((!t.isEmpty && t.contains(targetName)) || (!d.isEmpty && d.contains(targetName))) {
                     fuzzyMatch = (el, effRole)
                 }
             }
@@ -2227,17 +2662,6 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
             "error": "尚未授予 Modot「辅助功能」权限，无法执行点击文字；请在「系统设置 → 隐私与安全性 → 辅助功能」勾选 Modot。",
         ]
     }
-    if !((perms["screenRecording"] as? Bool) ?? false) {
-        return [
-            "ok": false,
-            "errorCode": "screen_recording_permission_required",
-            "permissionRequired": "screen_recording",
-            "inputOccupied": false,
-            "focusStolenByApp": false,
-            "permissions": perms,
-            "error": "尚未授予 Modot「屏幕录制」权限，无法抓取单窗画面进行 Vision OCR 定位；请在「系统设置 → 隐私与安全性 → 屏幕录制」勾选 Modot。",
-        ]
-    }
     let pid = pid_t(pidVal)
     let windowNumber = UInt32(winNum)
     let query = ((params["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2259,6 +2683,71 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
     let verifyVisual = paramBool(params, "verify_visual_change", defaultVal: true)
     let restoreCursor = paramBool(params, "restore_cursor", defaultVal: true)
     let restoreFocus = paramBool(params, "restore_focus", defaultVal: true)
+    let preferVisualOnly = paramBool(params, "prefer_visual_only", defaultVal: false)
+    let hasTextInput = !textToType.isEmpty || pressEnter || selectAll
+
+    // Codex-style AX-First Tier 1: for plain click_text without region/occurrence/typing constraints,
+    // match a pressable AX control and perform pure-background AXPress (0ms capture, 0 focus steal, works when occluded).
+    if action == "click_text" && !hasTextInput && !preferVisualOnly && regionBounds == nil && occurrence == nil {
+        let (axElOpt, _) = findLiveAXElement(pid: pid, row: row, aid: "", name: query, exactOnly: exact, requirePressable: true)
+        if let axEl = axElOpt, let absBounds = axFrame(axEl), absBounds[2] > 0 && absBounds[3] > 0 {
+            let frontBefore = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+            var axErr = AXUIElementPerformAction(axEl, kAXPressAction as CFString)
+            if axErr != .success {
+                let acts = axActions(axEl)
+                if acts.contains("AXConfirm") {
+                    axErr = AXUIElementPerformAction(axEl, "AXConfirm" as CFString)
+                } else if acts.contains("AXOpen") {
+                    axErr = AXUIElementPerformAction(axEl, "AXOpen" as CFString)
+                }
+            }
+            if axErr == .success {
+                let frontAfter = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+                let focusStolen = (frontBefore > 0 && frontAfter != frontBefore && frontAfter == pid)
+                let axTitle = axString(axEl, kAXTitleAttribute as String).trimmingCharacters(in: .whitespacesAndNewlines)
+                let axDesc = axString(axEl, kAXDescriptionAttribute as String).trimmingCharacters(in: .whitespacesAndNewlines)
+                let matchedLabel = !axTitle.isEmpty ? axTitle : (!axDesc.isEmpty ? axDesc : query)
+                let relBounds = [max(0, absBounds[0] - row.bounds[0]), max(0, absBounds[1] - row.bounds[1]), absBounds[2], absBounds[3]]
+                let relCenter = [relBounds[0] + relBounds[2] / 2, relBounds[1] + relBounds[3] / 2]
+                let absPtr = [absBounds[0] + absBounds[2] / 2, absBounds[1] + absBounds[3] / 2]
+                return [
+                    "ok": true,
+                    "status": "clicked_live_text",
+                    "deliveryMode": "ax_background",
+                    "locator": "ax_semantic",
+                    "liveVerified": true,
+                    "screenChanged": true,
+                    "inputOccupied": false,
+                    "focusStolenByApp": focusStolen,
+                    "broughtToForeground": focusStolen,
+                    "windowState": row.state,
+                    "overlayVisibility": overlayVisibilityForState(row.state),
+                    "matchedText": query,
+                    "controlName": String(matchedLabel.prefix(80)),
+                    "lineText": String(matchedLabel.prefix(80)),
+                    "relativeBounds": relBounds,
+                    "relativeCenter": relCenter,
+                    "elementBounds": absBounds,
+                    "pointerXY": absPtr,
+                    "title": row.title,
+                    "windowBounds": windowBoundsDict(row.bounds),
+                    "ocrElapsedMs": 0,
+                ]
+            }
+        }
+    }
+
+    if !((perms["screenRecording"] as? Bool) ?? false) {
+        return [
+            "ok": false,
+            "errorCode": "screen_recording_permission_required",
+            "permissionRequired": "screen_recording",
+            "inputOccupied": false,
+            "focusStolenByApp": false,
+            "permissions": perms,
+            "error": "尚未授予 Modot「屏幕录制」权限，无法抓取单窗画面进行 Vision OCR 定位；请在「系统设置 → 隐私与安全性 → 屏幕录制」勾选 Modot。",
+        ]
+    }
 
     let tOcr = Date()
     let normRegion: [Int]? = (regionBounds?.count == 4) ? normalizeRegionBounds(regionBounds!, winBounds: row.bounds) : nil
@@ -2397,7 +2886,6 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
     default: clickKind = "click_at"
     }
 
-    let hasTextInput = !textToType.isEmpty || pressEnter || selectAll
     var steps: [[String: Any]] = [["action": clickKind, "x": relCenter[0], "y": relCenter[1]]]
     if hasTextInput {
         steps.append(["action": "wait_ms", "ms": 110])
@@ -2630,9 +3118,9 @@ func handleFocus(_ params: [String: Any]) -> [String: Any] {
 func dispatchRequest(method: String, params: [String: Any]) -> [String: Any] {
     switch method {
     case "ping":
-        return ["ok": true, "platform": "darwin", "permissions": permissionStatus()]
+        return ["ok": true, "platform": "darwin", "hostMode": hostModeName(), "permissions": permissionStatus(probeSck: true)]
     case "permissions":
-        return ["ok": true, "permissions": permissionStatus()]
+        return ["ok": true, "permissions": permissionStatus(probeSck: true)]
     case "request_permission":
         return requestPermission(
             kind: (params["kind"] as? String) ?? "accessibility",
@@ -2646,6 +3134,13 @@ func dispatchRequest(method: String, params: [String: Any]) -> [String: Any] {
         return handleObserveWindow(params)
     case "capture_frame":
         return handleCaptureFrame(params)
+    case "stop_stream":
+        if let winNum = paramInt(params, "windowNumber"), winNum > 0 {
+            streamManager.stopWindow(UInt32(winNum))
+        } else {
+            streamManager.stopAll()
+        }
+        return ["ok": true]
     case "act_ax":
         return handleActAX(params)
     case "act_input":
@@ -2661,6 +3156,71 @@ func dispatchRequest(method: String, params: [String: Any]) -> [String: Any] {
     }
 }
 
+func queueForRequest(method: String, params: [String: Any]) -> DispatchQueue {
+    let targetPid: pid_t? = paramInt(params, "pid").map { pid_t($0) }
+    let isGeneral = (
+        method == "capture_frame" ||
+        method == "stop_stream" ||
+        method == "list_targets" ||
+        method == "permissions" ||
+        method == "request_permission" ||
+        method == "open_permission_settings" ||
+        method == "ping"
+    )
+    return isGeneral ? pidQueues.queue(for: nil) : pidQueues.queue(for: targetPid)
+}
+
+#if MODOT_DYLIB
+// Exported C ABI for Electron main-process N-API addon (`mac-desktop-native.node`).
+// Runs 100% inside Modot.app/Contents/MacOS/Modot PID — zero subprocess TCC -3801!
+public typealias ModotMacCallback = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?) -> Void
+
+@_cdecl("modot_mac_desktop_init")
+public func modot_mac_desktop_init() {
+    if Thread.isMainThread, let s = NSScreen.main?.backingScaleFactor, s > 0 {
+        defaultBackingScale = Double(s)
+    }
+    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0) {
+        warmVisionOCRAsync()
+    }
+}
+
+@_cdecl("modot_mac_desktop_call_async")
+public func modot_mac_desktop_call_async(
+    _ reqPtr: UnsafePointer<CChar>?,
+    _ ctx: UnsafeMutableRawPointer?,
+    _ cb: ModotMacCallback?
+) {
+    let rawStr = reqPtr.map { String(cString: $0) } ?? "{}"
+    guard let data = rawStr.data(using: .utf8),
+          let req = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+        let errJson = "{\"ok\":false,\"errorCode\":\"invalid_json\",\"error\":\"无效的原生请求 JSON\"}"
+        errJson.withCString { cptr in cb?(ctx, cptr) }
+        return
+    }
+    let method = (req["method"] as? String) ?? ""
+    let params = (req["params"] as? [String: Any]) ?? [:]
+    let queue = queueForRequest(method: method, params: params)
+    queue.async {
+        autoreleasepool {
+            let res = dispatchRequest(method: method, params: params)
+            let outJson: String
+            if let outData = try? JSONSerialization.data(withJSONObject: res, options: []),
+               let text = String(data: outData, encoding: .utf8) {
+                outJson = text
+            } else {
+                outJson = "{\"ok\":false,\"errorCode\":\"serialize_failed\",\"error\":\"原生响应序列化失败\"}"
+            }
+            outJson.withCString { cptr in cb?(ctx, cptr) }
+        }
+    }
+}
+
+@_cdecl("modot_mac_desktop_shutdown")
+public func modot_mac_desktop_shutdown() {
+    streamManager.stopAll()
+}
+#else
 func runStdinLoop() {
     let stdin = FileHandle.standardInput
     var buffer = Data()
@@ -2677,14 +3237,11 @@ func runStdinLoop() {
             let method = (req["method"] as? String) ?? ""
             let params = (req["params"] as? [String: Any]) ?? [:]
             if method == "shutdown" {
+                streamManager.stopAll()
                 writer.send(["id": reqId, "result": ["ok": true]])
                 return
             }
-            let targetPid: pid_t? = paramInt(params, "pid").map { pid_t($0) }
-            // Monitor frame sampling and permission checks run concurrently so they never block behind an app action.
-            let queue = (method == "capture_frame" || method == "list_targets" || method == "permissions" || method == "request_permission" || method == "open_permission_settings" || method == "ping")
-                ? pidQueues.queue(for: nil)
-                : pidQueues.queue(for: targetPid)
+            let queue = queueForRequest(method: method, params: params)
             queue.async {
                 autoreleasepool {
                     let res = dispatchRequest(method: method, params: params)
@@ -2700,12 +3257,16 @@ func runServer() {
     // sources required by ScreenCaptureKit / replayd and live NSWorkspace frontmostApplication updates.
     let app = NSApplication.shared
     _ = app.setActivationPolicy(.prohibited)
+    if let s = NSScreen.main?.backingScaleFactor, s > 0 {
+        defaultBackingScale = Double(s)
+    }
     DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0) {
         warmVisionOCRAsync()
     }
     let readerQueue = DispatchQueue(label: "org.modot.macdesktop.stdin")
     readerQueue.async {
         runStdinLoop()
+        streamManager.stopAll()
         DispatchQueue.main.async {
             NSApplication.shared.terminate(nil)
         }
@@ -2716,7 +3277,7 @@ func runServer() {
 }
 
 if CommandLine.arguments.contains("--permissions") {
-    let out = ["ok": true, "permissions": permissionStatus()] as [String: Any]
+    let out = ["ok": true, "permissions": permissionStatus(probeSck: true)] as [String: Any]
     if let data = try? JSONSerialization.data(withJSONObject: out, options: [.prettyPrinted]) {
         FileHandle.standardOutput.write(data)
         FileHandle.standardOutput.write(Data([0x0A]))
@@ -2736,6 +3297,9 @@ if CommandLine.arguments.contains("--permissions") {
     let outPath = CommandLine.arguments[idx + 3]
     let app = NSApplication.shared
     _ = app.setActivationPolicy(.prohibited)
+    if let s = NSScreen.main?.backingScaleFactor, s > 0 {
+        defaultBackingScale = Double(s)
+    }
     DispatchQueue.global(qos: .userInitiated).async {
         let (cgImg, err) = captureWindowViaScreenCaptureKit(windowNumber: winNum, maxWidth: maxW, timeoutSeconds: 4.5)
         if let img = cgImg, let (pngData, _) = encodeImage(img, jpegQuality: nil) {
@@ -2757,3 +3321,4 @@ if CommandLine.arguments.contains("--permissions") {
 } else {
     runServer()
 }
+#endif

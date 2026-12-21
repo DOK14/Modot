@@ -250,7 +250,8 @@ module.exports = function install({
     return request(data);
   });
   const languages = require('./workroom-language.cjs')(request, dataRoot, { attachOwnedChild });
-  const desktopMonitor = require('./desktop-monitor.cjs')({ getWindow, displayLanguage, request });
+  const macDesktopHost = require('./mac-desktop-host.cjs')({ packageRoot });
+  const desktopMonitor = require('./desktop-monitor.cjs')({ getWindow, displayLanguage, request, macDesktopHost });
   ipcMain.handle('workbench:desktop-monitor', (event, body) => {
     origin(event);
     return desktopMonitor.command(body);
@@ -338,6 +339,8 @@ module.exports = function install({
       else if(req.url==='/cdp/observe')out=await browser.cdpObserve(body.id,body);
       else if(req.url==='/cdp/act')out=await browser.cdpAct(body.id,body);
       else if(req.url==='/cdp/focus'&&typeof browser.cdpFocus==='function')out=await browser.cdpFocus(body.id,body);
+      else if(req.url==='/mac-desktop/status')out=macDesktopHost.status();
+      else if(req.url==='/mac-desktop/call')out=await macDesktopHost.call(body.method||'',body.params||{});
       else{res.writeHead(404,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:false,error:'not_found'}));return;}
       res.writeHead(200,{'Content-Type':'application/json; charset=utf-8'});
       res.end(JSON.stringify(out));
@@ -358,6 +361,7 @@ module.exports = function install({
     }catch{}
   });
   const closeCdpBridge=()=>{
+    try{macDesktopHost.shutdown();}catch{}
     try{cdpServer.close();}catch{}
     try{if(fs.existsSync(cdpBridgeFile))fs.unlinkSync(cdpBridgeFile);}catch{}
   };

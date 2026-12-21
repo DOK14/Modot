@@ -650,6 +650,7 @@ class _MacHelperSession:
                     swiftc, "-swift-version", "5", "-O",
                     "-framework", "Foundation", "-framework", "AppKit",
                     "-framework", "ApplicationServices", "-framework", "CoreGraphics",
+                    "-framework", "CoreImage", "-framework", "CoreMedia", "-framework", "CoreVideo",
                     "-framework", "ImageIO", "-framework", "ScreenCaptureKit",
                     "-framework", "UniformTypeIdentifiers", "-framework", "Vision",
                     "-o", str(tmp_bin), str(swift_src),
@@ -720,7 +721,7 @@ class _MacHelperSession:
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
-                    start_new_session=True,
+                    start_new_session=False,
                 )
             except OSError as exc:
                 return None, f"无法启动 macOS 原生桌面助手：{exc}"
@@ -803,17 +804,119 @@ class _MacHelperSession:
         self._fail_all_pending("macOS 桌面助手已停止")
 
 
+class _ElectronMacBridge:
+    """直连 Electron 主进程 `/mac-desktop/*` 鉴权回环桥（复用 `browser-cdp-bridge.json`），让 macOS 原生能力在 `Modot.app` 同 PID 内执行。"""
+
+    def _bridge_meta(self) -> dict | None:
+        path = W.P.data_root() / "runs" / "workbench" / "browser-cdp-bridge.json"
+        if not path.is_file():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("port") and data.get("token"):
+                return data
+        except (OSError, ValueError):
+            return None
+        return None
+
+    def available(self) -> bool:
+        return self._bridge_meta() is not None
+
+    def call(self, method: str, params: dict | None = None, *, timeout: float = 15.0, should_stop=None) -> dict:
+        meta = self._bridge_meta()
+        if not meta:
+            return dict(ok=False, errorCode="electron_bridge_unavailable", error="Electron 主进程桌面桥接未就绪")
+        url = f"http://127.0.0.1:{int(meta['port'])}/mac-desktop/call"
+        body = json.dumps({"method": str(method or ""), "params": params or {}}, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={
+                "Content-Type": "application/json; charset=utf-8",
+                "X-Modot-Browser-Token": str(meta["token"]),
+            },
+            method="POST",
+        )
+        ev = threading.Event()
+        box: list = []
+
+        def _worker():
+            try:
+                with urllib.request.urlopen(req, timeout=max(2.0, float(timeout or 15.0))) as resp:
+                    parsed = json.loads(resp.read().decode("utf-8"))
+                    box.append(parsed if isinstance(parsed, dict) else dict(ok=False, errorCode="invalid_bridge_reply", error="主进程桌面桥返回格式无效"))
+            except urllib.error.HTTPError as err:
+                try:
+                    detail = json.loads(err.read().decode("utf-8"))
+                except Exception:
+                    detail = {"error": str(err)}
+                box.append(dict(
+                    ok=False,
+                    errorCode=str(detail.get("errorCode") or ("electron_bridge_not_found" if err.code == 404 else "electron_bridge_error")),
+                    error=str(detail.get("error") or err),
+                ))
+            except Exception as exc:
+                if isinstance(getattr(exc, "reason", exc), TimeoutError) or isinstance(exc, TimeoutError):
+                    box.append(dict(
+                        ok=False,
+                        errorCode="timeout",
+                        retryable=method in {"observe_window", "act_click_text", "act_scroll_read"},
+                        error=f"macOS 桌面操作（{method}）超时。",
+                    ))
+                else:
+                    box.append(dict(ok=False, errorCode="electron_bridge_unreachable", error=f"连接 Electron 主进程桌面桥失败：{exc}"))
+            finally:
+                ev.set()
+
+        th = threading.Thread(target=_worker, name="mac-electron-bridge-call", daemon=True)
+        th.start()
+        deadline = time.monotonic() + max(2.0, float(timeout or 15.0)) + 1.0
+        while not ev.is_set():
+            if should_stop and should_stop():
+                return dict(ok=False, errorCode="stopped", status="stopped", error="收到停止信号，已中止 macOS 桌面操作。")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return dict(
+                    ok=False,
+                    errorCode="timeout",
+                    retryable=method in {"observe_window", "act_click_text", "act_scroll_read"},
+                    error=f"macOS 桌面操作（{method}）超时。",
+                )
+            ev.wait(timeout=min(0.05, remaining))
+        return box[0] if box else dict(ok=False, errorCode="electron_bridge_empty", error="主进程桌面桥未返回结果")
+
+
 class MacHostDesktopBackend(DesktopBackend):
-    """macOS 外置应用窗口后端：通过轻量原生 Swift 助手调用 AXUIElement / ScreenCaptureKit / Vision OCR / CGEventPostToPid。"""
+    """macOS 外置应用窗口后端：优先直连 Modot.app 主进程原生桥（同 PID 持久 SCStream / AX / Vision），无桌面壳时回退独立 Swift 助手。"""
 
     name = "mac_host_desktop"
     isolated_input = False
 
-    def __init__(self, helper: _MacHelperSession | None = None):
+    def __init__(self, helper: _MacHelperSession | None = None, electron_bridge: _ElectronMacBridge | None = None):
+        self._explicit_helper = helper is not None
         self._helper = helper or _MacHelperSession()
+        self._electron_bridge = electron_bridge if electron_bridge is not None else _ElectronMacBridge()
         self._pid_locks_guard = threading.Lock()
         self._pid_locks: dict[int, threading.Lock] = {}
         self._ocr_warmed = False
+
+    def _use_electron_bridge(self) -> bool:
+        if self._explicit_helper or os.environ.get("MODOT_MAC_DESKTOP_BIN"):
+            return False
+        return bool(self._electron_bridge and self._electron_bridge.available())
+
+    def _call_native(self, method: str, params: dict | None = None, *, timeout: float = 15.0, should_stop=None) -> tuple[dict, str]:
+        if self._use_electron_bridge():
+            res = self._electron_bridge.call(method, params, timeout=timeout, should_stop=should_stop)
+            fallback_codes = {
+                "electron_bridge_unavailable",
+                "electron_bridge_unreachable",
+                "electron_bridge_not_found",
+                "mac_native_addon_unavailable",
+            }
+            if res.get("errorCode") not in fallback_codes:
+                return res, "electron_in_process"
+        return self._helper.call(method, params, timeout=timeout, should_stop=should_stop), "cli_subprocess"
 
     def _note_ocr_warmed(self, res: dict) -> dict:
         if isinstance(res, dict) and (res.get("ocrEngine") == "apple_vision" or "ocrLineCount" in res):
@@ -864,7 +967,7 @@ class MacHostDesktopBackend(DesktopBackend):
     def permissions(self) -> dict:
         if not self.available():
             return dict(ok=False, errorCode="unsupported_platform", error="仅 macOS 支持查询辅助功能与屏幕录制权限")
-        res = self._helper.call("permissions", {}, timeout=5.0)
+        res, _ = self._call_native("permissions", {}, timeout=5.0)
         if res.get("ok") and isinstance(res.get("permissions"), dict):
             res["capabilities"] = self.capabilities_from_permissions(res["permissions"])
         return res
@@ -872,7 +975,7 @@ class MacHostDesktopBackend(DesktopBackend):
     def request_permission(self, kind: str = "accessibility", *, open_settings: bool = False) -> dict:
         if not self.available():
             return dict(ok=False, errorCode="unsupported_platform", error="仅 macOS 支持请求辅助功能与屏幕录制权限")
-        res = self._helper.call(
+        res, _ = self._call_native(
             "request_permission",
             {"kind": str(kind or "accessibility"), "open_settings": bool(open_settings)},
             timeout=8.0,
@@ -884,7 +987,7 @@ class MacHostDesktopBackend(DesktopBackend):
     def open_permission_settings(self, kind: str = "accessibility") -> dict:
         if not self.available():
             return dict(ok=False, errorCode="unsupported_platform", error="仅 macOS 支持打开系统隐私设置")
-        res = self._helper.call("open_permission_settings", {"kind": str(kind or "accessibility")}, timeout=5.0)
+        res, _ = self._call_native("open_permission_settings", {"kind": str(kind or "accessibility")}, timeout=5.0)
         if res.get("ok") and isinstance(res.get("permissions"), dict):
             res["capabilities"] = self.capabilities_from_permissions(res["permissions"])
         return res
@@ -892,7 +995,7 @@ class MacHostDesktopBackend(DesktopBackend):
     def list_targets_with_status(self, query: str = "", include_minimized: bool = True) -> tuple[list[dict], dict]:
         if not self.available():
             return [], dict(status="unavailable", error="非 macOS 平台")
-        res = self._helper.call(
+        res, _ = self._call_native(
             "list_targets",
             {"query": str(query or ""), "include_minimized": bool(include_minimized)},
             timeout=8.0,
@@ -956,11 +1059,12 @@ class MacHostDesktopBackend(DesktopBackend):
             pid, win_num = self.parse_target(target_id)
         except ValueError as exc:
             return dict(ok=False, errorCode="invalid_target", error=str(exc))
-        return self._helper.call(
+        res, _ = self._call_native(
             "capture_frame",
             {"pid": pid, "windowNumber": win_num, "max_width": int(max_width or 784)},
             timeout=6.0,
         )
+        return res
 
     def observe(self, target_id: str, **kwargs) -> dict:
         try:
@@ -991,8 +1095,8 @@ class MacHostDesktopBackend(DesktopBackend):
             "zoom_scale": kwargs.get("zoom_scale"),
         }
         with self._pid_lock(pid):
-            res = self._helper.call("observe_window", params, timeout=timeout_sec, should_stop=should_stop)
-            if (capture_mode != "none" or ocr_mode != "none") and self._should_retry_sck_capture(res):
+            res, transport = self._call_native("observe_window", params, timeout=timeout_sec, should_stop=should_stop)
+            if transport == "cli_subprocess" and (capture_mode != "none" or ocr_mode != "none") and self._should_retry_sck_capture(res):
                 if not (should_stop and should_stop()):
                     self._helper.kill()
                     res = self._helper.call("observe_window", params, timeout=timeout_sec, should_stop=should_stop)
@@ -1027,8 +1131,8 @@ class MacHostDesktopBackend(DesktopBackend):
                     "restore_focus": bool(kwargs.get("restore_focus", coop_on)),
                     "verify_visual_change": bool(kwargs.get("verify_visual_change", True)),
                 }
-                res = self._helper.call("act_click_text", params, timeout=timeout_sec, should_stop=should_stop)
-                if not res.get("ok") and self._should_retry_sck_capture(res) and not (should_stop and should_stop()):
+                res, transport = self._call_native("act_click_text", params, timeout=timeout_sec, should_stop=should_stop)
+                if transport == "cli_subprocess" and not res.get("ok") and self._should_retry_sck_capture(res) and not (should_stop and should_stop()):
                     self._helper.kill()
                     res = self._helper.call("act_click_text", params, timeout=timeout_sec, should_stop=should_stop)
                 return self._note_ocr_warmed(res)
@@ -1043,13 +1147,13 @@ class MacHostDesktopBackend(DesktopBackend):
                     "wheel_delta": kwargs.get("delta"),
                     "settle_ms": int(kwargs.get("settle_ms") or 260),
                 }
-                res = self._helper.call("act_scroll_read", params, timeout=timeout_sec, should_stop=should_stop)
-                if not res.get("ok") and self._should_retry_sck_capture(res) and not (should_stop and should_stop()):
+                res, transport = self._call_native("act_scroll_read", params, timeout=timeout_sec, should_stop=should_stop)
+                if transport == "cli_subprocess" and not res.get("ok") and self._should_retry_sck_capture(res) and not (should_stop and should_stop()):
                     self._helper.kill()
                     res = self._helper.call("act_scroll_read", params, timeout=timeout_sec, should_stop=should_stop)
                 return self._note_ocr_warmed(res)
             if kwargs.get("input_steps"):
-                return self._helper.call(
+                res, _ = self._call_native(
                     "act_input",
                     {
                         "pid": pid,
@@ -1064,7 +1168,8 @@ class MacHostDesktopBackend(DesktopBackend):
                     timeout=float(kwargs.get("timeout") or 45.0),
                     should_stop=should_stop,
                 )
-            return self._helper.call(
+                return res
+            res, _ = self._call_native(
                 "act_ax",
                 {
                     "pid": pid,
@@ -1079,6 +1184,7 @@ class MacHostDesktopBackend(DesktopBackend):
                 timeout=float(kwargs.get("timeout") or 15.0),
                 should_stop=should_stop,
             )
+            return res
 
     def focus(self, target_id: str, payload: dict) -> dict:
         if not self.available():
@@ -1088,11 +1194,12 @@ class MacHostDesktopBackend(DesktopBackend):
                 pid, win_num = self.parse_target(target_id)
             except ValueError:
                 return dict(ok=True, skipped=True)
-            return self._helper.call(
+            res, _ = self._call_native(
                 "focus",
                 {"pid": pid, "windowNumber": win_num, "raise": True},
                 timeout=3.0,
             )
+            return res
         return dict(ok=True, skipped=True)
 
     def close(self) -> None:
