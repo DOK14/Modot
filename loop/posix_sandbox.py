@@ -28,15 +28,15 @@ def _session():
             pass
 
 
-def _supervise(command, memory, processes, input_fd):
-    # stdin is a private stop pipe. Neither it nor the owner's other handles
+def _supervise(command, memory, processes, input_fd, stop_fd=0):
+    # stop_fd is a private stop pipe. Neither it nor the owner's other handles
     # are passed to the sandbox. EOF also covers a crashed service.
-    child = subprocess.Popen(command, stdin=input_fd, process_group=0)
-    if input_fd >= 0:
+    child = subprocess.Popen(command, stdin=input_fd, process_group=0, close_fds=True)
+    if input_fd > 0:
         os.close(input_fd)
     try:
         while child.poll() is None:
-            if select.select([0], [], [], .1)[0]:
+            if select.select([stop_fd], [], [], .1)[0]:
                 return 130
             usage = dict(_session())
             if sys.platform == "linux":
@@ -62,6 +62,8 @@ def _supervise(command, memory, processes, input_fd):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) >= 7 and sys.argv[1] == "--stop-fd":
+        sys.exit(_supervise(sys.argv[6:], int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]), int(sys.argv[2])))
     sys.exit(_supervise(sys.argv[4:], int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])))
 
 
@@ -208,6 +210,68 @@ def _spawn(isolated, work, env, memory, processes, merge, stream=None):
          str(handles[0] if handles else subprocess.DEVNULL), *isolated],
         cwd=work, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, pass_fds=handles,
         stderr=subprocess.STDOUT if merge else subprocess.PIPE, start_new_session=True)
+
+
+class _StopHandle:
+    def __init__(self, fd):
+        self._fd = fd
+
+    def close(self):
+        fd = self._fd
+        if fd is not None:
+            self._fd = None
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _spawn_duplex(isolated, work, env, memory, processes, merge):
+    stop_r, stop_w = os.pipe()
+    in_r, in_w = os.pipe()
+    try:
+        native = subprocess.Popen(
+            [sys.executable, "-I", "-S", "-B", __file__, "--stop-fd", str(stop_r),
+             str(memory), str(processes), "0", *isolated],
+            cwd=work, env=env, stdin=in_r, stdout=subprocess.PIPE, pass_fds=(stop_r,),
+            stderr=subprocess.STDOUT if merge else subprocess.PIPE, start_new_session=True)
+    except BaseException:
+        for fd in (stop_r, stop_w, in_r, in_w):
+            os.close(fd)
+        raise
+    os.close(stop_r)
+    os.close(in_r)
+    return native, _StopHandle(stop_w), os.fdopen(in_w, "wb", buffering=0)
+
+
+def start_plugin(argv, *, cwd, validate, memory, processes, time_limit, verify_copy):
+    launcher = _launcher()
+    root = Path(cwd).resolve(strict=True)
+    python = Path(tool_python()).resolve(strict=True)
+    if Path(argv[0]).name.lower() not in {"python", "python3", "python.exe", python.name.lower()}:
+        raise W.Problem("unsupported_runtime", "隔离插件仅支持 Python 入口脚本", 503)
+    base = Path(tempfile.mkdtemp(prefix="harness-task-")).resolve()
+    target, scratch = base / "workspace", base / "scratch"
+    try:
+        scratch.mkdir()
+        target.mkdir()
+        validate()
+        executor._copy(root, target)
+        verify_copy(target)
+        validate()
+        command = [str(python), "-B", "-s", *argv[1:]]
+        env = dict(PATH="/usr/bin:/bin", HOME=str(scratch), TMPDIR=str(scratch),
+                   TMP=str(scratch), TEMP=str(scratch), LANG="en_US.UTF-8",
+                   PYTHONUTF8="1", PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1")
+        isolated = _isolate(launcher, base, target, target, python, command, parser=True)
+        native, stop_handle, stdin = _spawn_duplex(isolated, target, env, memory, processes, False)
+    except BaseException:
+        executor._remove(base)
+        raise
+    result = CheckProcess(native, stop_handle, base, base.name, native.stdout, native.stderr,
+                          time_limit=time_limit, stdin=stdin, defer_cleanup=False)
+    result.isolation = launcher[0] + "-plugin"
+    return result
 
 
 def start_parser(root, worker, deps, stream):

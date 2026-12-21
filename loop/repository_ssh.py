@@ -4,6 +4,7 @@
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import threading
 from urllib.parse import urlsplit
@@ -38,6 +39,12 @@ def source(value):
 
 
 def openssh(program):
+    if os.name != "nt":
+        for folder in ("/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin"):
+            candidate = Path(folder) / program
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return candidate
+        raise W.Problem("ssh_unavailable", "未找到系统 OpenSSH 客户端", 503)
     native = Path(os.environ["SystemRoot"]) / "System32" / "OpenSSH" / (program + ".exe")
     if not native.is_file():
         git = W.git_exe()
@@ -90,12 +97,18 @@ def fetch_bundle(destination, bundle, address, check):
 
     check()
     argv = _ssh_argv(destination, address)
-    env = {key: os.environ[key] for key in ("SystemRoot", "WINDIR", "USERPROFILE", "HOME", "HOMEDRIVE",
-            "HOMEPATH", "LOCALAPPDATA", "APPDATA", "PROGRAMDATA", "TEMP", "TMP", "SSH_AUTH_SOCK") if key in os.environ}
-    env["PATH"] = os.pathsep.join((str(Path(argv[0]).parent), str(Path(os.environ["SystemRoot"]) / "System32")))
+    if os.name == "nt":
+        env = {key: os.environ[key] for key in ("SystemRoot", "WINDIR", "USERPROFILE", "HOME", "HOMEDRIVE",
+                "HOMEPATH", "LOCALAPPDATA", "APPDATA", "PROGRAMDATA", "TEMP", "TMP", "SSH_AUTH_SOCK") if key in os.environ}
+        env["PATH"] = os.pathsep.join((str(Path(argv[0]).parent), str(Path(os.environ["SystemRoot"]) / "System32")))
+    else:
+        env = {key: os.environ[key] for key in ("HOME", "USER", "LOGNAME", "TMPDIR", "TEMP", "TMP",
+                "SSH_AUTH_SOCK", "LANG", "LC_ALL") if key in os.environ}
+        env["PATH"] = "/usr/bin:/bin"
     proc = subprocess.Popen(argv, cwd=Path(argv[0]).parent, env=env, stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
-                            creationflags=subprocess.CREATE_NO_WINDOW)
+                            start_new_session=os.name != "nt",
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     try:
         family = Family(proc, processes=4)
     except BaseException:
@@ -114,13 +127,24 @@ def fetch_bundle(destination, bundle, address, check):
             for block in iter(lambda: err_pipe.read(8192), b""):
                 diagnostic.extend(block[:max(0, 8192 - len(diagnostic))])
 
+    def _stop_proc():
+        if os.name != "nt":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
     def watch():
         while not stopped.wait(.15):
             try:
                 check()
             except Exception as error:
                 interruptions.append(error)
-                proc.kill()
+                _stop_proc()
                 return
 
     reader = threading.Thread(target=drain, daemon=True)
@@ -203,6 +227,8 @@ def fetch_bundle(destination, bundle, address, check):
         raise _transport_failure(diagnostic) from None
     finally:
         stopped.set()
+        if os.name != "nt" and proc.poll() is None:
+            _stop_proc()
         family.close()
         proc.wait(timeout=5)
         for pipe in (proc.stdin, proc.stdout):

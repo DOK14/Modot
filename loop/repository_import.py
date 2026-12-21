@@ -2,6 +2,7 @@
 # 主要引用方包括 `executor_core.py` 和 `workbench.py`。
 
 from contextlib import closing
+import errno
 import http.client
 import ipaddress
 import json
@@ -202,8 +203,8 @@ def parse_git_source(raw):
 class Destination:
     def __init__(self, url, name=None, *, private=False, session_id=None, project_id=None,
                  destination_dir=None, github_source=None):
-        if os.name != "nt":
-            raise W.Problem("unsupported_platform", "仓库导入需要 Windows AppContainer", 501)
+        if os.name not in ("nt", "posix"):
+            raise W.Problem("unsupported_platform", "当前平台不支持隔离仓库导入", 501)
         self.private = private
         self.github_auth_source = None
         if github_source is not None:
@@ -327,8 +328,8 @@ def _limit_checkout(directory, *, live=False):
                     info = child.stat(follow_symlinks=False)
                 except FileNotFoundError:
                     continue
-                if getattr(info, "st_file_attributes", 0) & _REPARSE:
-                    raise W.Problem("import_link", "检出包含重解析点，未建立项目", 409)
+                if (getattr(info, "st_file_attributes", 0) & _REPARSE) or stat.S_ISLNK(info.st_mode):
+                    raise W.Problem("import_link", "检出包含链接或重解析点，未建立项目", 409)
                 count += 1
                 if stat.S_ISDIR(info.st_mode):
                     pending.append(child.path)
@@ -489,7 +490,235 @@ def _fetch_github_bundle(destination, bundle, check):
         pool.clear()
 
 
+def _fetch_public_https_bundle(destination, bundle, addresses, check):
+    """Fetch a public HTTPS repo's default branch into a Git bundle on POSIX using pinned public IP.
+
+    Objects are never unpacked on the host; extraction happens inside the offline POSIX sandbox.
+    """
+    try:
+        from dulwich.client import Urllib3HttpGitClient
+        from dulwich.errors import GitProtocolError, NotGitRepository
+        from dulwich.object_store import ObjectStoreGraphWalker
+        from dulwich.refs import check_ref_format
+        import urllib3
+    except ImportError as error:
+        raise W.Problem("import_git_unavailable", "HTTPS 仓库传输组件缺失，请修复 Modot 运行环境。", 503) from error
+
+    check()
+    parsed = urlsplit(destination.url)
+    pinned_ip = addresses.split(",")[0].strip("[]")
+
+    class _PinnedHTTPSConnection(urllib3.connection.HTTPSConnection):
+        def _new_conn(self):
+            orig = self.host
+            self.host = pinned_ip
+            try:
+                return super()._new_conn()
+            finally:
+                self.host = orig
+
+    class _PinnedHTTPSPool(urllib3.HTTPSConnectionPool):
+        ConnectionCls = _PinnedHTTPSConnection
+
+    pool = urllib3.PoolManager(
+        cert_reqs="CERT_REQUIRED",
+        ssl_context=ssl.create_default_context(),
+        retries=urllib3.Retry(total=0, redirect=False),
+    )
+    pool.pool_classes_by_scheme = dict(pool.pool_classes_by_scheme, https=_PinnedHTTPSPool)
+    client = Urllib3HttpGitClient(
+        f"https://{parsed.hostname}",
+        pool_manager=pool,
+        thin_packs=False,
+        include_tags=False,
+        quiet=True,
+        timeout=25,
+    )
+    heads = set()
+    try:
+        with bundle.open("xb") as stream:
+            def wants(refs, depth=None):
+                check()
+                head = refs.get(b"HEAD")
+                if not head or not re.fullmatch(b"[a-f0-9]{40}|[a-f0-9]{64}", head):
+                    raise W.Problem("import_checkout", "远端没有可检出的默认提交", 409)
+                heads.update(
+                    ref for ref, oid in refs.items()
+                    if oid == head and ref.startswith(b"refs/heads/")
+                    and len(ref) < 1024 and check_ref_format(ref)
+                )
+                if not heads or sum(map(len, heads)) > 1048576:
+                    raise W.Problem("import_checkout", "远端默认分支引用无效或过大", 409)
+                stream.write(b"# v2 git bundle\n" if len(head) == 40 else b"# v3 git bundle\n@object-format=sha256\n")
+                for ref in sorted(heads):
+                    stream.write(head + b" " + ref + b"\n")
+                stream.write(b"\n")
+                return [head]
+
+            def receive(block):
+                check()
+                if stream.tell() + len(block) > 512 * 1024 * 1024:
+                    raise W.Problem("import_capacity", "下载与检出超过 512 MiB 或 50000 项，未建立项目", 413)
+                return stream.write(block)
+
+            result = client.fetch_pack(
+                parsed.path.encode("utf-8"),
+                wants,
+                ObjectStoreGraphWalker([], lambda _: []),
+                receive,
+                protocol_version=0,
+            )
+        branch = result.symrefs.get(b"HEAD")
+        if branch is None and len(heads) == 1:
+            branch = next(iter(heads))
+        if branch not in heads or branch.removeprefix(b"refs/heads/").startswith(b"-"):
+            raise W.Problem("import_checkout", "无法确定远端默认分支，未建立项目", 409)
+        check()
+        return branch.removeprefix(b"refs/heads/").decode("utf-8"), result.refs[b"HEAD"].decode("ascii")
+    except W.Problem:
+        raise
+    except (NotGitRepository, GitProtocolError) as error:
+        text = str(error).lower()
+        if any(word in text for word in ("not found", "404", "403", "401", "unauthorized", "authentication")):
+            raise W.Problem("public_repository_unavailable", "仓库不存在或无法匿名访问", 409) from None
+        raise W.Problem("import_network", "HTTPS 下载未完成，请检查网络、证书或仓库地址", 502) from None
+    except Exception:
+        raise W.Problem("import_network", "HTTPS 下载未完成，请检查网络、证书或仓库地址", 502) from None
+    finally:
+        pool.clear()
+
+
+def _posix_git_deps(git_bin):
+    resolved = Path(git_bin).resolve()
+    for base in (Path("/usr/bin"), Path("/bin"), Path("/Library/Developer/CommandLineTools")):
+        try:
+            if resolved.is_relative_to(base.resolve()):
+                return None
+        except OSError:
+            pass
+    # Homebrew or custom prefix (e.g. /opt/homebrew/bin/git -> /opt/homebrew).
+    parent = resolved.parent
+    return parent.parent if parent.name == "bin" else parent
+
+
+def _run_git_posix(arguments, cwd, env, stage, checkout, check, *, deps=None):
+    from . import posix_sandbox
+    from .core_runtime import tool_python
+
+    check()
+    launcher = posix_sandbox._launcher()
+    python = Path(tool_python()).resolve(strict=True)
+    isolated = posix_sandbox._isolate(launcher, stage, cwd, checkout, python, arguments, parser=False, deps=deps)
+    try:
+        process = posix_sandbox._spawn(isolated, cwd, env, 1024 * 1024 * 1024, 16, False)
+    except OSError as error:
+        raise W.Problem("import_isolation", "无法启动隔离的 Git 进程", 503) from error
+    output = [bytearray(), bytearray()]
+
+    def read(pipe, saved):
+        for block in iter(lambda: pipe.read1(8192), b""):
+            saved.extend(block[:max(0, 16384 - len(saved))])
+
+    readers = [threading.Thread(target=read, args=(pipe, buf), daemon=True)
+               for pipe, buf in zip((process.stdout, process.stderr), output)]
+    for reader in readers:
+        reader.start()
+    try:
+        while process.poll() is None:
+            check()
+            _limit_checkout(checkout, live=True)
+            time.sleep(.15)
+        code = process.returncode
+    finally:
+        try:
+            if process.stdin:
+                process.stdin.close()
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=5)
+        except Exception:
+            try:
+                process.kill()
+                process.wait(timeout=5)
+            except Exception:
+                pass
+        for reader, pipe in zip(readers, (process.stdout, process.stderr)):
+            reader.join(timeout=5)
+            if pipe and not reader.is_alive():
+                pipe.close()
+    check()
+    _limit_checkout(checkout)
+    if code:
+        raise W.Problem("import_checkout", "无法核对检出的提交或文件", 409)
+    return bytes(output[0])
+
+
+def _download_posix(destination, stage, check):
+    git_bin = W.git_exe()
+    if not git_bin:
+        raise W.Problem("import_git_unavailable", "未找到可用的 Git，无法隔离导入仓库", 503)
+    checkout, scratch = stage / "checkout", stage / "scratch"
+    checkout.mkdir()
+    scratch.mkdir()
+    (scratch / "hooks").mkdir()
+    deps = _posix_git_deps(git_bin)
+    git_dir = str(Path(git_bin).resolve().parent)
+    env = dict(
+        PATH=os.pathsep.join(dict.fromkeys((git_dir, "/usr/bin", "/bin"))),
+        HOME=str(scratch), TMPDIR=str(scratch), TMP=str(scratch), TEMP=str(scratch),
+        XDG_CONFIG_HOME=str(scratch), LC_ALL="C",
+        GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0",
+        GIT_PROTOCOL_FROM_USER="0", GIT_CEILING_DIRECTORIES=str(stage), GIT_OPTIONAL_LOCKS="0",
+    )
+    arguments = [
+        git_bin, "-c", "core.hooksPath=" + str(scratch / "hooks"),
+        "-c", "core.fsmonitor=false", "-c", "core.symlinks=false",
+        "-c", "core.protectHFS=true", "-c", "core.protectNTFS=true",
+        "-c", "credential.helper=", "-c", "credential.interactive=false",
+        "-c", "protocol.allow=never", "-c", "transfer.fsckObjects=true",
+    ]
+    clone = ["clone", "--single-branch", "--no-tags", "--no-recurse-submodules", "--template="]
+    addresses = public_addresses(destination.host, check)
+    bundle = stage / "received.bundle"
+    if destination.github_auth_source:
+        with network_activity.observe('repository', destination.host, 'GitHub OAuth HTTPS') as observed:
+            ref, expected_head = _fetch_github_bundle(destination, bundle, check)
+            observed('received')
+    elif destination.private:
+        from .repository_ssh import fetch_bundle
+        with network_activity.observe('repository', destination.host, 'SSH') as observed:
+            ref, expected_head = fetch_bundle(destination, bundle, addresses.split(",")[0].strip("[]"), check)
+            observed('received')
+    else:
+        with network_activity.observe('repository', destination.host, 'Git HTTPS') as observed:
+            ref, expected_head = _fetch_public_https_bundle(destination, bundle, addresses, check)
+            observed('received')
+    _run_git_posix(
+        arguments + ["-c", "protocol.file.allow=always"] + clone + ["--branch", ref, "--", str(bundle), "."],
+        checkout, env, stage, checkout, check, deps=deps,
+    )
+    _run_git_posix(
+        arguments + ["remote", "set-url", "origin", destination.url],
+        checkout, env, stage, checkout, check, deps=deps,
+    )
+    head = _run_git_posix(
+        arguments + ["rev-parse", "--verify", "HEAD"], checkout, env, stage, checkout, check, deps=deps
+    ).decode("ascii").strip()
+    branch = _run_git_posix(
+        arguments + ["symbolic-ref", "--short", "HEAD"], checkout, env, stage, checkout, check, deps=deps
+    ).decode("utf-8").strip()
+    if (not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head) or (expected_head and head != expected_head)
+            or not branch or (checkout / ".git/HEAD").read_text(encoding="utf-8").strip() != "ref: refs/heads/" + branch
+            or _run_git_posix(arguments + ["status", "--porcelain=v1", "--untracked-files=normal"],
+                              checkout, env, stage, checkout, check, deps=deps)):
+        raise W.Problem("import_checkout", "远端没有可核对的默认分支和干净检出，未建立项目", 409)
+    return checkout, head, branch
+
+
 def _download(destination, stage, profile, check):
+    if os.name == "posix":
+        return _download_posix(destination, stage, check)
     from .safe_executor import _acl
     from .contain import sid_str
 
@@ -588,10 +817,16 @@ def import_project(destination, stopped, permission_revision):
         profile_name = "modot.import." + uuid.uuid4().hex
         published = False
         result = None
+        sandbox_kind = "appcontainer"
         try:
-            profile = contain.ensure_profile(profile_name)
-            if not profile["ok"]:
-                raise W.Problem("import_isolation", "无法建立仓库专用 AppContainer", 503)
+            if os.name == "nt":
+                profile = contain.ensure_profile(profile_name)
+                if not profile["ok"]:
+                    raise W.Problem("import_isolation", "无法建立仓库专用 AppContainer", 503)
+            else:
+                from . import posix_sandbox
+                sandbox_kind, _ = posix_sandbox._launcher()
+                profile = {"ok": True, "kind": sandbox_kind}
             checkout, head, branch = _download(destination, stage, profile, check)
 
             def publish(target):
@@ -602,10 +837,16 @@ def import_project(destination, stopped, permission_revision):
                     raise W.Problem("import_destination_changed", "核对后导入目录身份已变化", 409)
                 directory_identity(checkout)
                 try:
-                    # On Windows rename fails if a same-name path was created meanwhile.
-                    checkout.rename(target)
-                except FileExistsError as error:
-                    raise W.Problem("import_destination_exists", "已有同名文件夹，未覆盖", 409) from error
+                    if os.name == "nt":
+                        # On Windows rename fails if a same-name path was created meanwhile.
+                        checkout.rename(target)
+                    else:
+                        from . import posix_publish
+                        posix_publish._rename(checkout, target, exchange=False)
+                except OSError as error:
+                    if isinstance(error, FileExistsError) or error.errno in {errno.EEXIST, errno.ENOTEMPTY}:
+                        raise W.Problem("import_destination_exists", "已有同名文件夹，未覆盖", 409) from error
+                    raise
                 published = True
 
             # 项目内导入保存子目录定位，项目外导入登记新项目。两处共用同一检出发布路径。
@@ -624,10 +865,10 @@ def import_project(destination, stopped, permission_revision):
                     ownership = dict(project=project, projectId=project["id"], resourceId=project["folderResourceId"])
             result = dict(ok=True, **ownership,
                         destination=str(destination.target), url=destination.url, head=head, branch=branch,
-                        shallow=not destination.private and not destination.github_auth_source,
-                        isolation=("github-oauth-appcontainer-checkout" if destination.github_auth_source
-                                   else "ssh-transport-appcontainer-checkout" if destination.private
-                                   else "appcontainer-public-https"),
+                        shallow=os.name == "nt" and not destination.private and not destination.github_auth_source,
+                        isolation=(f"github-oauth-{sandbox_kind}-checkout" if destination.github_auth_source
+                                   else f"ssh-transport-{sandbox_kind}-checkout" if destination.private
+                                   else f"{sandbox_kind}-public-https"),
                         notice=("已导入当前项目，可在本会话按 relativePath 读取仓库。" if destination.project_id
                                 else "已登记为项目。可在工作间查看代码。"))
         except (OSError, ValueError, RuntimeError) as error:
@@ -636,7 +877,8 @@ def import_project(destination, stopped, permission_revision):
                     f"检出已下载到 {destination.target}，登记失败，可用「打开已有文件夹」重新关联", 503) from error
             raise
         finally:
-            _delete_profile(profile_name)
+            if os.name == "nt":
+                _delete_profile(profile_name)
             if not staging.cleanup() and result:
                 result["notice"] += " 临时目录仍待清理。"
         return result

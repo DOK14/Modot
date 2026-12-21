@@ -922,7 +922,17 @@ def start(argv, *, cwd, env=None, merge=False, validate=lambda:None, memory=1024
     if type(python_utf8) is not bool:
         raise W.Problem('sandbox_configuration', 'Python UTF-8 运行配置须为布尔值', 503)
     if os.name != "nt":
-        if (os.name != "posix" or not stage_git or not defer_cleanup or duplex or minimal_runtime
+        if os.name != "posix":
+            raise W.Problem("sandbox_unavailable", "当前平台尚不支持该隔离执行方式，未降级执行", 503)
+        if (duplex and minimal_runtime and not stage_git and not defer_cleanup
+                and not dsh_probe and readonly_input is None and not extra_pythonpath
+                and environment_id is None and populate_workspace is None and project_view is None
+                and env is None and not merge and retain_output is None and source_guard is None
+                and record_view is None and not include_record and working_directory == '.'):
+            from .posix_sandbox import start_plugin
+            return start_plugin(argv, cwd=cwd, validate=validate, memory=memory, processes=processes,
+                                time_limit=time_limit, verify_copy=verify_copy)
+        if (not stage_git or not defer_cleanup or duplex or minimal_runtime
                 or dsh_probe or readonly_input is not None or extra_pythonpath
                 or environment_id is not None or populate_workspace is not None):
             raise W.Problem("sandbox_unavailable", "当前平台尚不支持该隔离执行方式，未降级执行", 503)
