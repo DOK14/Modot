@@ -323,7 +323,8 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
       // 网络或窗口短暂不可采时保留上一帧，不打断采样循环
     } finally {
       if (version === revision && showing && !folded) {
-        timer = setTimeout(() => void sample(version), sampleIntervalMs);
+        const nextDelay = current.targetId.startsWith('mac:') ? 450 : sampleIntervalMs;
+        timer = setTimeout(() => void sample(version), nextDelay);
       } else {
         sampling = false;
       }

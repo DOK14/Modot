@@ -592,27 +592,64 @@ func collectAXControls(winEl: AXUIElement, winBounds: [Int], maxNodes: Int) -> (
 
 // MARK: - ScreenCaptureKit Single-Window Capture (+ screencapture -l Fallback) & Vision OCR
 
+struct CachedWindowFrame {
+    let windowNumber: UInt32
+    let maxWidth: Int
+    let capturedAt: Date
+    let image: CGImage
+    let engine: String
+    let stats: ImageStats
+}
+
 final class CaptureFallbackState {
     private let lock = NSLock()
-    private var preferCliUntil: Date? = nil
+    private var preferIsolatedUntil: Date? = nil
+    private var cachedFrame: CachedWindowFrame? = nil
 
-    func shouldPreferCli() -> Bool {
+    func shouldPreferIsolated() -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        if let until = preferCliUntil, Date() < until { return true }
+        if let until = preferIsolatedUntil, Date() < until { return true }
         return false
     }
 
-    func markPreferCli(seconds: TimeInterval = 300.0) {
+    func markPreferIsolated(seconds: TimeInterval = 60.0) {
         lock.lock()
         defer { lock.unlock() }
-        preferCliUntil = Date().addingTimeInterval(seconds)
+        preferIsolatedUntil = Date().addingTimeInterval(seconds)
     }
 
-    func clearPreferCli() {
+    func clearPreferIsolated() {
         lock.lock()
         defer { lock.unlock() }
-        preferCliUntil = nil
+        preferIsolatedUntil = nil
+    }
+
+    func saveFrame(windowNumber: UInt32, maxWidth: Int, image: CGImage, engine: String, stats: ImageStats) {
+        lock.lock()
+        defer { lock.unlock() }
+        cachedFrame = CachedWindowFrame(
+            windowNumber: windowNumber,
+            maxWidth: maxWidth,
+            capturedAt: Date(),
+            image: image,
+            engine: engine,
+            stats: stats
+        )
+    }
+
+    func recentFrame(windowNumber: UInt32, maxWidth: Int, maxAge: TimeInterval = 0.40) -> CachedWindowFrame? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let f = cachedFrame,
+              f.windowNumber == windowNumber,
+              Date().timeIntervalSince(f.capturedAt) <= maxAge else {
+            return nil
+        }
+        if maxWidth > 0 && f.image.width > maxWidth {
+            return nil
+        }
+        return f
     }
 }
 
@@ -735,8 +772,8 @@ func captureWindowViaScreencaptureCLI(windowNumber: UInt32, maxWidth: Int = 0) -
 
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-    // -x silent, -o omit window shadow (exact 1:1 bounds match), -l capture single window by CGWindowID (works when occluded).
-    proc.arguments = ["-x", "-o", "-l", String(windowNumber), tmpPath]
+    // -x silent, -o omit window shadow, -l<windowID> (no space per macOS manpage).
+    proc.arguments = ["-x", "-o", "-l\(windowNumber)", tmpPath]
     proc.standardOutput = FileHandle.nullDevice
     let errPipe = Pipe()
     proc.standardError = errPipe
@@ -770,10 +807,55 @@ func captureWindowViaScreencaptureCLI(windowNumber: UInt32, maxWidth: Int = 0) -
     return (scaleCGImage(rawImg, maxWidth: maxWidth), nil)
 }
 
+func captureWindowViaSelfSubprocess(windowNumber: UInt32, maxWidth: Int = 0) -> (CGImage?, String?) {
+    let rawExe = CommandLine.arguments.first ?? ""
+    let exePath = URL(fileURLWithPath: rawExe).resolvingSymlinksInPath().path
+    guard !exePath.isEmpty && FileManager.default.isExecutableFile(atPath: exePath) else {
+        return (nil, "isolated_sck_missing_binary")
+    }
+    let tmpPath = (NSTemporaryDirectory() as NSString).appendingPathComponent("modot-sck-\(windowNumber)-\(UUID().uuidString).png")
+    defer { try? FileManager.default.removeItem(atPath: tmpPath) }
+
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: exePath)
+    proc.arguments = ["--capture-window", String(windowNumber), String(maxWidth), tmpPath]
+    proc.standardOutput = FileHandle.nullDevice
+    let errPipe = Pipe()
+    proc.standardError = errPipe
+    defer {
+        try? errPipe.fileHandleForReading.close()
+        try? errPipe.fileHandleForWriting.close()
+    }
+
+    let doneSem = DispatchSemaphore(value: 0)
+    proc.terminationHandler = { _ in doneSem.signal() }
+    do {
+        try proc.run()
+    } catch {
+        return (nil, "isolated_sck_launch_failed: \(error.localizedDescription)")
+    }
+    if doneSem.wait(timeout: .now() + 5.5) == .timedOut {
+        proc.terminate()
+        return (nil, "screen_capture_timeout(isolated_subprocess)")
+    }
+    guard proc.terminationStatus == 0 else {
+        let errRaw = errPipe.fileHandleForReading.readDataToEndOfFile()
+        let errTxt = (String(data: errRaw, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return (nil, errTxt.isEmpty ? "isolated_sck_exit_\(proc.terminationStatus)" : String(errTxt.prefix(200)))
+    }
+    let fileUrl = URL(fileURLWithPath: tmpPath)
+    guard let src = CGImageSourceCreateWithURL(fileUrl as CFURL, nil),
+          let rawImg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+        return (nil, "isolated_sck_decode_failed")
+    }
+    return (scaleCGImage(rawImg, maxWidth: maxWidth), nil)
+}
+
 func captureWindowViaScreenCaptureKit(windowNumber: UInt32, maxWidth: Int = 0, timeoutSeconds: TimeInterval = 4.0) -> (CGImage?, String?) {
     let sem = DispatchSemaphore(value: 0)
     var captured: CGImage? = nil
     var errMsg: String? = nil
+    var stage = "sc_shareable_content"
 
     SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { content, error in
         if let error = error {
@@ -804,6 +886,7 @@ func captureWindowViaScreenCaptureKit(windowNumber: UInt32, maxWidth: Int = 0, t
         cfg.capturesAudio = false
         cfg.scalesToFit = true
         cfg.backgroundColor = captureBgColor
+        stage = "sc_screenshot_manager"
 
         SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg) { cgImg, capErr in
             if let capErr = capErr {
@@ -813,12 +896,13 @@ func captureWindowViaScreenCaptureKit(windowNumber: UInt32, maxWidth: Int = 0, t
             } else {
                 errMsg = "screen_capture_empty"
             }
+            stage = "done"
             sem.signal()
         }
     }
 
     if sem.wait(timeout: .now() + timeoutSeconds) == .timedOut {
-        return (nil, "screen_capture_timeout")
+        return (nil, "screen_capture_timeout(\(stage))")
     }
     return (captured, errMsg)
 }
@@ -827,10 +911,14 @@ func captureWindowCGImage(
     windowNumber: UInt32,
     maxWidth: Int = 0,
     timeoutSeconds: TimeInterval = 4.0,
-    nonBlocking: Bool = false
+    nonBlocking: Bool = false,
+    allowRecentCache: Bool = false
 ) -> (CGImage?, String?, String, ImageStats?) {
     guard CGPreflightScreenCaptureAccess() else {
         return (nil, "screen_recording_permission_required", "none", nil)
+    }
+    if allowRecentCache, let cached = captureFallback.recentFrame(windowNumber: windowNumber, maxWidth: maxWidth, maxAge: 0.40) {
+        return (cached.image, nil, cached.engine, cached.stats)
     }
     if nonBlocking {
         if captureGate.wait(timeout: .now()) != .success {
@@ -841,8 +929,18 @@ func captureWindowCGImage(
     }
     defer { captureGate.signal() }
 
+    if allowRecentCache, let cached = captureFallback.recentFrame(windowNumber: windowNumber, maxWidth: maxWidth, maxAge: 0.40) {
+        return (cached.image, nil, cached.engine, cached.stats)
+    }
+
     func trySck() -> (CGImage?, String?, ImageStats?) {
         let (img, err) = captureWindowViaScreenCaptureKit(windowNumber: windowNumber, maxWidth: maxWidth, timeoutSeconds: timeoutSeconds)
+        guard let cg = img else { return (nil, err, nil) }
+        return (cg, nil, analyzeImageStats(cg))
+    }
+
+    func tryIsolatedSck() -> (CGImage?, String?, ImageStats?) {
+        let (img, err) = captureWindowViaSelfSubprocess(windowNumber: windowNumber, maxWidth: maxWidth)
         guard let cg = img else { return (nil, err, nil) }
         return (cg, nil, analyzeImageStats(cg))
     }
@@ -853,42 +951,55 @@ func captureWindowCGImage(
         return (cg, nil, analyzeImageStats(cg))
     }
 
-    if captureFallback.shouldPreferCli() {
-        let (cliImg, cliErr, cliStats) = tryCli()
-        if let img = cliImg, let st = cliStats, !st.isBlank {
-            return (img, nil, "screencapture_window", st)
+    var blankStats: ImageStats? = nil
+    var primaryErr: String? = nil
+
+    if captureFallback.shouldPreferIsolated() {
+        let (isoImg, isoErr, isoStats) = tryIsolatedSck()
+        if let img = isoImg, let st = isoStats, !st.isBlank {
+            captureFallback.saveFrame(windowNumber: windowNumber, maxWidth: maxWidth, image: img, engine: "screen_capture_kit_isolated", stats: st)
+            return (img, nil, "screen_capture_kit_isolated", st)
         }
+        if let st = isoStats { blankStats = st }
+        primaryErr = isoErr
+
         let (sckImg, sckErr, sckStats) = trySck()
         if let img = sckImg, let st = sckStats, !st.isBlank {
-            captureFallback.clearPreferCli()
+            captureFallback.clearPreferIsolated()
+            captureFallback.saveFrame(windowNumber: windowNumber, maxWidth: maxWidth, image: img, engine: "screen_capture_kit", stats: st)
             return (img, nil, "screen_capture_kit", st)
         }
-        if let img = sckImg, let st = sckStats {
+        if blankStats == nil, let st = sckStats { blankStats = st }
+        if primaryErr == nil { primaryErr = sckErr }
+    } else {
+        let (sckImg, sckErr, sckStats) = trySck()
+        if let img = sckImg, let st = sckStats, !st.isBlank {
+            captureFallback.saveFrame(windowNumber: windowNumber, maxWidth: maxWidth, image: img, engine: "screen_capture_kit", stats: st)
             return (img, nil, "screen_capture_kit", st)
         }
-        if let img = cliImg, let st = cliStats {
-            return (img, nil, "screencapture_window", st)
+        if let st = sckStats { blankStats = st }
+        primaryErr = sckErr
+
+        // If in-process ScreenCaptureKit stalled or returned blank, spawn a fresh isolated self-subprocess with a clean replayd XPC channel.
+        let (isoImg, isoErr, isoStats) = tryIsolatedSck()
+        if let img = isoImg, let st = isoStats, !st.isBlank {
+            captureFallback.markPreferIsolated(seconds: 60.0)
+            captureFallback.saveFrame(windowNumber: windowNumber, maxWidth: maxWidth, image: img, engine: "screen_capture_kit_isolated", stats: st)
+            return (img, nil, "screen_capture_kit_isolated", st)
         }
-        return (nil, cliErr ?? sckErr ?? "screen_capture_failed", "none", nil)
+        if blankStats == nil, let st = isoStats { blankStats = st }
+        if primaryErr == nil { primaryErr = isoErr }
     }
 
-    let (sckImg, sckErr, sckStats) = trySck()
-    if let img = sckImg, let st = sckStats, !st.isBlank {
-        return (img, nil, "screen_capture_kit", st)
-    }
-    // Primary ScreenCaptureKit failed or produced a blank frame — fall back to single-window screencapture CLI.
+    // Last resort: screencapture -x -o -l<wid>, ONLY accepted when non-blank (occluded windows often yield maxAlpha==0 transparent PNGs).
     let (cliImg, cliErr, cliStats) = tryCli()
     if let img = cliImg, let st = cliStats, !st.isBlank {
-        captureFallback.markPreferCli(seconds: 300.0)
+        captureFallback.saveFrame(windowNumber: windowNumber, maxWidth: maxWidth, image: img, engine: "screencapture_window", stats: st)
         return (img, nil, "screencapture_window", st)
     }
-    if let img = sckImg, let st = sckStats {
-        return (img, nil, "screen_capture_kit", st)
-    }
-    if let img = cliImg, let st = cliStats {
-        return (img, nil, "screencapture_window", st)
-    }
-    return (nil, sckErr ?? cliErr ?? "screen_capture_failed", "none", nil)
+    if blankStats == nil, let st = cliStats { blankStats = st }
+    let finalErr = primaryErr ?? cliErr ?? (blankStats != nil ? "capture_blank_frame" : "screen_capture_failed")
+    return (nil, finalErr, "none", blankStats)
 }
 
 func encodeImage(_ cgImage: CGImage, jpegQuality: Double? = nil) -> (Data, String)? {
@@ -1079,8 +1190,9 @@ func handleCaptureFrame(_ params: [String: Any]) -> [String: Any] {
     let (cgImg, capErr, capEngine, imgStats) = captureWindowCGImage(
         windowNumber: windowNumber,
         maxWidth: maxWidth,
-        timeoutSeconds: 2.5,
-        nonBlocking: true
+        timeoutSeconds: 3.0,
+        nonBlocking: true,
+        allowRecentCache: true
     )
     if capErr == "capture_busy" {
         return [
@@ -1094,17 +1206,30 @@ func handleCaptureFrame(_ params: [String: Any]) -> [String: Any] {
         ]
     }
     guard let img = cgImg else {
-        let code = (capErr == "screen_recording_permission_required") ? "screen_recording_permission_required" : "capture_failed"
-        return [
+        let errStr = capErr ?? "无法抓取单窗实时画面"
+        let code: String
+        if errStr == "screen_recording_permission_required" {
+            code = "screen_recording_permission_required"
+        } else if errStr.hasPrefix("screen_capture_timeout") {
+            code = "screen_capture_timeout"
+        } else if errStr == "capture_blank_frame" || (imgStats?.isBlank ?? false) {
+            code = "capture_blank_frame"
+        } else {
+            code = "capture_failed"
+        }
+        var failRes: [String: Any] = [
             "ok": false,
             "errorCode": code,
-            "error": capErr ?? "无法抓取单窗实时画面",
+            "error": errStr,
+            "sckTimedOut": errStr.hasPrefix("screen_capture_timeout"),
             "windowState": row.state,
             "overlayVisibility": overlayVisibilityForState(row.state),
             "windowBounds": row.bounds,
             "title": row.title,
             "permissions": permissionStatus(),
         ]
+        if let st = imgStats { failRes["imageStats"] = st.asDict() }
+        return failRes
     }
     if let st = imgStats, st.isBlank {
         return [
@@ -1287,6 +1412,12 @@ func handleObserveWindow(_ params: [String: Any]) -> [String: Any] {
             }
         } else if let err = capErr {
             result["captureError"] = err
+            if err.hasPrefix("screen_capture_timeout") {
+                result["sckTimedOut"] = true
+            }
+            if let st = imgStats {
+                result["imageStats"] = st.asDict()
+            }
             if err == "screen_recording_permission_required" {
                 result["permissionRequired"] = "screen_recording"
                 result["permissionHint"] = "请在「系统设置 → 隐私与安全性 → 屏幕录制」勾选 Modot 后重试单窗截图与 Vision OCR。"
@@ -2133,7 +2264,18 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
     let normRegion: [Int]? = (regionBounds?.count == 4) ? normalizeRegionBounds(regionBounds!, winBounds: row.bounds) : nil
     let (fullImgOpt, capErr, capEngine, imgStats) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: 0, timeoutSeconds: 4.0)
     guard let fullImg = fullImgOpt else {
-        return ["ok": false, "errorCode": capErr ?? "capture_failed", "inputOccupied": false, "focusStolenByApp": false, "error": "无法抓取窗口画面：\(capErr ?? "unknown")"]
+        let errStr = capErr ?? "capture_failed"
+        let code = errStr.hasPrefix("screen_capture_timeout") ? "screen_capture_timeout" : (errStr == "capture_blank_frame" ? "capture_blank_frame" : errStr)
+        var failRes: [String: Any] = [
+            "ok": false,
+            "errorCode": code,
+            "sckTimedOut": errStr.hasPrefix("screen_capture_timeout"),
+            "inputOccupied": false,
+            "focusStolenByApp": false,
+            "error": "无法抓取窗口画面：\(errStr)",
+        ]
+        if let st = imgStats { failRes["imageStats"] = st.asDict() }
+        return failRes
     }
     var ocrImg = fullImg
     var originX = 0.0
@@ -2554,17 +2696,23 @@ func runStdinLoop() {
 }
 
 func runServer() {
-    // Keep main DispatchQueue pumping (required by ScreenCaptureKit/AppKit XPC callbacks on macOS)
-    // while reading newline-delimited JSON-RPC on a dedicated background queue.
+    // Initialize a prohibited (non-Dock, headless) NSApplication so macOS pumps CFRunLoop + AppKit XPC
+    // sources required by ScreenCaptureKit / replayd and live NSWorkspace frontmostApplication updates.
+    let app = NSApplication.shared
+    _ = app.setActivationPolicy(.prohibited)
     DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0) {
         warmVisionOCRAsync()
     }
     let readerQueue = DispatchQueue(label: "org.modot.macdesktop.stdin")
     readerQueue.async {
         runStdinLoop()
+        DispatchQueue.main.async {
+            NSApplication.shared.terminate(nil)
+        }
+        usleep(100_000)
         exit(0)
     }
-    dispatchMain()
+    app.run()
 }
 
 if CommandLine.arguments.contains("--permissions") {
@@ -2581,6 +2729,31 @@ if CommandLine.arguments.contains("--permissions") {
         FileHandle.standardOutput.write(Data([0x0A]))
     }
     exit(0)
+} else if let idx = CommandLine.arguments.firstIndex(of: "--capture-window"),
+          idx + 3 < CommandLine.arguments.count,
+          let winNum = UInt32(CommandLine.arguments[idx + 1]),
+          let maxW = Int(CommandLine.arguments[idx + 2]) {
+    let outPath = CommandLine.arguments[idx + 3]
+    let app = NSApplication.shared
+    _ = app.setActivationPolicy(.prohibited)
+    DispatchQueue.global(qos: .userInitiated).async {
+        let (cgImg, err) = captureWindowViaScreenCaptureKit(windowNumber: winNum, maxWidth: maxW, timeoutSeconds: 4.5)
+        if let img = cgImg, let (pngData, _) = encodeImage(img, jpegQuality: nil) {
+            do {
+                try pngData.write(to: URL(fileURLWithPath: outPath))
+                exit(0)
+            } catch {
+                let msg = "isolated_sck_write_failed: \(error.localizedDescription)\n"
+                FileHandle.standardError.write(msg.data(using: .utf8) ?? Data())
+                exit(2)
+            }
+        } else {
+            let msg = "\(err ?? "isolated_sck_capture_failed")\n"
+            FileHandle.standardError.write(msg.data(using: .utf8) ?? Data())
+            exit(1)
+        }
+    }
+    app.run()
 } else {
     runServer()
 }

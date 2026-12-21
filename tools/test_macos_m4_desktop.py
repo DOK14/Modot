@@ -662,6 +662,73 @@ class MacHostDesktopBackendTests(unittest.TestCase):
             self.assertTrue(res_obs_to.get("retryable"))
             self.assertIn("Vision", res_obs_to["error"])
 
+    def test_sck_timeout_auto_restarts_helper_and_retries_once(self):
+        calls: list[str] = []
+        killed: list[bool] = []
+        orig_kill = self.session.kill
+
+        def fake_call(method, params=None, *, timeout=15.0, should_stop=None):
+            calls.append(method)
+            if len(calls) == 1:
+                return {
+                    "ok": False,
+                    "errorCode": "screen_capture_timeout",
+                    "sckTimedOut": True,
+                    "error": "无法抓取窗口画面：screen_capture_timeout(sc_screenshot_manager)",
+                }
+            return {
+                "ok": True,
+                "status": "clicked_live_text",
+                "captureEngine": "screen_capture_kit",
+                "locator": "vision_ocr",
+                "ocrLineCount": 16,
+                "matchedText": "5",
+                "deliveryMode": "background_pid",
+            }
+
+        def spy_kill():
+            killed.append(True)
+            orig_kill()
+
+        with mock.patch.object(DB.sys, "platform", "darwin"), \
+             mock.patch.object(self.session, "call", side_effect=fake_call), \
+             mock.patch.object(self.session, "kill", side_effect=spy_kill):
+            res = self.backend.act("mac:101:202", action="click_text", text="5")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["captureEngine"], "screen_capture_kit")
+            self.assertEqual(calls, ["act_click_text", "act_click_text"])
+            self.assertEqual(len(killed), 1)
+
+        # Observe with capture='window' also retries once on captureError=screen_capture_timeout(...)
+        calls.clear()
+        killed.clear()
+
+        def fake_obs(method, params=None, *, timeout=15.0, should_stop=None):
+            calls.append(method)
+            if len(calls) == 1:
+                return {
+                    "ok": True,
+                    "controlCount": 28,
+                    "captureError": "screen_capture_timeout(sc_shareable_content)",
+                    "sckTimedOut": True,
+                }
+            return {
+                "ok": True,
+                "controlCount": 28,
+                "captureEngine": "screen_capture_kit",
+                "ocrLineCount": 16,
+                "ocrEngine": "apple_vision",
+            }
+
+        with mock.patch.object(DB.sys, "platform", "darwin"), \
+             mock.patch.object(self.session, "call", side_effect=fake_obs), \
+             mock.patch.object(self.session, "kill", side_effect=spy_kill):
+            obs = self.backend.observe("mac:101:202", capture="window", ocr="always")
+            self.assertTrue(obs["ok"])
+            self.assertEqual(obs["captureEngine"], "screen_capture_kit")
+            self.assertEqual(calls, ["observe_window", "observe_window"])
+            self.assertEqual(len(killed), 1)
+
     def test_swift_source_and_packaging_invariants(self):
         import re
         swift_path = ROOT / "bin" / "modot-mac-desktop.swift"
@@ -678,15 +745,22 @@ class MacHostDesktopBackendTests(unittest.TestCase):
             "SCShareableContent",
             "SCScreenshotManager",
             "captureWindowViaScreencaptureCLI",
+            "captureWindowViaSelfSubprocess",
+            "screen_capture_kit_isolated",
+            "--capture-window",
             "/usr/sbin/screencapture",
             "captureGate",
             "analyzeImageStats",
             "flattenOpaqueRGB",
             "capture_blank_frame",
             "capture_busy",
-            "clearPreferCli",
+            "preferIsolatedUntil",
+            "sc_screenshot_manager",
+            "sckTimedOut",
             "overlayVisibilityForState",
-            "dispatchMain()",
+            "NSApplication.shared",
+            "setActivationPolicy(.prohibited)",
+            "app.run()",
             "VNRecognizeTextRequest",
             "minimumTextHeight",
             "boundingBox(for:",

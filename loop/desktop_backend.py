@@ -937,6 +937,18 @@ class MacHostDesktopBackend(DesktopBackend):
         items, _ = self.list_targets_with_status(query=query, include_minimized=include_minimized)
         return items
 
+    @staticmethod
+    def _should_retry_sck_capture(res: dict | None) -> bool:
+        if not isinstance(res, dict):
+            return False
+        if res.get("sckTimedOut"):
+            return True
+        code = str(res.get("errorCode") or "")
+        if code in {"screen_capture_timeout", "capture_blank_frame"}:
+            return True
+        cap_err = str(res.get("captureError") or "")
+        return cap_err.startswith("screen_capture_timeout") or cap_err == "capture_blank_frame"
+
     def capture_monitor_frame(self, target_id: str, *, max_width: int = 784) -> dict:
         if not self.available():
             return dict(ok=False, errorCode="unsupported_platform", error="非 macOS 平台")
@@ -947,7 +959,7 @@ class MacHostDesktopBackend(DesktopBackend):
         return self._helper.call(
             "capture_frame",
             {"pid": pid, "windowNumber": win_num, "max_width": int(max_width or 784)},
-            timeout=4.0,
+            timeout=6.0,
         )
 
     def observe(self, target_id: str, **kwargs) -> dict:
@@ -955,6 +967,7 @@ class MacHostDesktopBackend(DesktopBackend):
             pid, win_num = self.parse_target(target_id)
         except ValueError as exc:
             return dict(ok=False, errorCode="invalid_target", error=str(exc))
+        capture_mode = str(kwargs.get("capture") or "none").strip().lower()
         ocr_mode = str(kwargs.get("ocr") or "auto").strip().lower()
         explicit_timeout = kwargs.get("timeout")
         if explicit_timeout is not None:
@@ -964,24 +977,25 @@ class MacHostDesktopBackend(DesktopBackend):
             timeout_sec = 90.0
         else:
             timeout_sec = 20.0
+        should_stop = kwargs.get("should_stop")
+        params = {
+            "pid": pid,
+            "windowNumber": win_num,
+            "capture": capture_mode,
+            "crop_bounds": kwargs.get("crop_bounds"),
+            "element_id": str(kwargs.get("element_id") or ""),
+            "max_nodes": int(kwargs.get("max_nodes") or 160),
+            "text_offset": int(kwargs.get("text_offset") or 0),
+            "max_text_chars": int(kwargs.get("max_text_chars") or 6000),
+            "ocr": ocr_mode,
+            "zoom_scale": kwargs.get("zoom_scale"),
+        }
         with self._pid_lock(pid):
-            res = self._helper.call(
-                "observe_window",
-                {
-                    "pid": pid,
-                    "windowNumber": win_num,
-                    "capture": str(kwargs.get("capture") or "none"),
-                    "crop_bounds": kwargs.get("crop_bounds"),
-                    "element_id": str(kwargs.get("element_id") or ""),
-                    "max_nodes": int(kwargs.get("max_nodes") or 160),
-                    "text_offset": int(kwargs.get("text_offset") or 0),
-                    "max_text_chars": int(kwargs.get("max_text_chars") or 6000),
-                    "ocr": ocr_mode,
-                    "zoom_scale": kwargs.get("zoom_scale"),
-                },
-                timeout=timeout_sec,
-                should_stop=kwargs.get("should_stop"),
-            )
+            res = self._helper.call("observe_window", params, timeout=timeout_sec, should_stop=should_stop)
+            if (capture_mode != "none" or ocr_mode != "none") and self._should_retry_sck_capture(res):
+                if not (should_stop and should_stop()):
+                    self._helper.kill()
+                    res = self._helper.call("observe_window", params, timeout=timeout_sec, should_stop=should_stop)
             return self._note_ocr_warmed(res)
 
     def act(self, target_id: str, **kwargs) -> dict:
@@ -996,45 +1010,43 @@ class MacHostDesktopBackend(DesktopBackend):
         with self._pid_lock(pid):
             if action_l in {"click_text", "double_click_text", "right_click_text"}:
                 timeout_sec = float(explicit_timeout) if explicit_timeout is not None else (90.0 if not self._ocr_warmed else 30.0)
-                res = self._helper.call(
-                    "act_click_text",
-                    {
-                        "pid": pid,
-                        "windowNumber": win_num,
-                        "action": action_l,
-                        "text": str(kwargs.get("text") or kwargs.get("anchor_text") or kwargs.get("name") or ""),
-                        "type_text": str(kwargs.get("type_text") or ""),
-                        "press_enter": bool(kwargs.get("press_enter", False)),
-                        "select_all": bool(kwargs.get("select_all", False)),
-                        "region_bounds": kwargs.get("region_bounds"),
-                        "occurrence": kwargs.get("occurrence"),
-                        "exact": bool(kwargs.get("exact", False)),
-                        "snapshot_version": str(kwargs.get("snapshot_version") or ""),
-                        "auto_foreground": bool(kwargs.get("auto_foreground", coop_on)),
-                        "restore_cursor": bool(kwargs.get("restore_cursor", True)),
-                        "restore_focus": bool(kwargs.get("restore_focus", coop_on)),
-                        "verify_visual_change": bool(kwargs.get("verify_visual_change", True)),
-                    },
-                    timeout=timeout_sec,
-                    should_stop=should_stop,
-                )
+                params = {
+                    "pid": pid,
+                    "windowNumber": win_num,
+                    "action": action_l,
+                    "text": str(kwargs.get("text") or kwargs.get("anchor_text") or kwargs.get("name") or ""),
+                    "type_text": str(kwargs.get("type_text") or ""),
+                    "press_enter": bool(kwargs.get("press_enter", False)),
+                    "select_all": bool(kwargs.get("select_all", False)),
+                    "region_bounds": kwargs.get("region_bounds"),
+                    "occurrence": kwargs.get("occurrence"),
+                    "exact": bool(kwargs.get("exact", False)),
+                    "snapshot_version": str(kwargs.get("snapshot_version") or ""),
+                    "auto_foreground": bool(kwargs.get("auto_foreground", coop_on)),
+                    "restore_cursor": bool(kwargs.get("restore_cursor", True)),
+                    "restore_focus": bool(kwargs.get("restore_focus", coop_on)),
+                    "verify_visual_change": bool(kwargs.get("verify_visual_change", True)),
+                }
+                res = self._helper.call("act_click_text", params, timeout=timeout_sec, should_stop=should_stop)
+                if not res.get("ok") and self._should_retry_sck_capture(res) and not (should_stop and should_stop()):
+                    self._helper.kill()
+                    res = self._helper.call("act_click_text", params, timeout=timeout_sec, should_stop=should_stop)
                 return self._note_ocr_warmed(res)
             if action_l == "scroll_read":
                 timeout_sec = float(explicit_timeout) if explicit_timeout is not None else (90.0 if not self._ocr_warmed else 50.0)
-                res = self._helper.call(
-                    "act_scroll_read",
-                    {
-                        "pid": pid,
-                        "windowNumber": win_num,
-                        "direction": str(kwargs.get("direction") or kwargs.get("value") or "down"),
-                        "pages": int(kwargs.get("pages") or 3),
-                        "region_bounds": kwargs.get("region_bounds"),
-                        "wheel_delta": kwargs.get("delta"),
-                        "settle_ms": int(kwargs.get("settle_ms") or 260),
-                    },
-                    timeout=timeout_sec,
-                    should_stop=should_stop,
-                )
+                params = {
+                    "pid": pid,
+                    "windowNumber": win_num,
+                    "direction": str(kwargs.get("direction") or kwargs.get("value") or "down"),
+                    "pages": int(kwargs.get("pages") or 3),
+                    "region_bounds": kwargs.get("region_bounds"),
+                    "wheel_delta": kwargs.get("delta"),
+                    "settle_ms": int(kwargs.get("settle_ms") or 260),
+                }
+                res = self._helper.call("act_scroll_read", params, timeout=timeout_sec, should_stop=should_stop)
+                if not res.get("ok") and self._should_retry_sck_capture(res) and not (should_stop and should_stop()):
+                    self._helper.kill()
+                    res = self._helper.call("act_scroll_read", params, timeout=timeout_sec, should_stop=should_stop)
                 return self._note_ocr_warmed(res)
             if kwargs.get("input_steps"):
                 return self._helper.call(

@@ -1126,11 +1126,12 @@ def route(method: str, parts: list[str], query: dict | None = None, body: dict |
             now = time.monotonic()
             cached = None
             stale_cached = None
+            cache_ttl = 0.45 if target_id.startswith("mac:") else 0.14
             with _MONITOR_FRAME_LOCK:
                 entry = _MONITOR_FRAME_CACHE.get(target_id)
                 if entry:
                     stale_cached = entry[1]
-                    if (now - entry[0]) < 0.14:
+                    if (now - entry[0]) < cache_ttl:
                         cached = entry[1]
             if cached is None:
                 monitor_backend = DB.resolve_backend(target_id) or DB.host_backend()
