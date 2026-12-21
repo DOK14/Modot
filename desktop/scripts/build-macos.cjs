@@ -128,6 +128,20 @@ function makeBundle(work, dev, dist, staged) {
   return app;
 }
 
+function compileMacDesktopHelper(unpacked) {
+  const swiftSrc = path.join(unpacked, "backend/bin/modot-mac-desktop.swift");
+  const swiftOut = path.join(unpacked, "backend/bin/modot-mac-desktop");
+  if (!fs.existsSync(swiftSrc)) throw Error("缺少 macOS 原生桌面助手源码: " + swiftSrc);
+  run("/usr/bin/swiftc", [
+    "-swift-version", "5", "-O", "-target", "arm64-apple-macos14.0",
+    "-framework", "Foundation", "-framework", "AppKit", "-framework", "ApplicationServices",
+    "-framework", "CoreGraphics", "-framework", "ImageIO", "-framework", "ScreenCaptureKit",
+    "-framework", "UniformTypeIdentifiers", "-framework", "Vision",
+    "-o", swiftOut, swiftSrc,
+  ]);
+  fs.chmodSync(swiftOut, 0o755);
+}
+
 function checkRuntime(root) {
   const python = path.join(root, "python/bin/python3");
   verifyReleaseBackend(root, python);
@@ -159,6 +173,7 @@ function main() {
     const staged = stage(work, dev);
     console.log("2/4  准备 Apple Silicon Python 和应用资源");
     installPython(work, staged.unpacked);
+    compileMacDesktopHelper(staged.unpacked);
     checkRuntime(staged.unpacked);
     console.log("3/4  组装 Modot.app 并在本机签名");
     const app = makeBundle(work, dev, path.join(dev, "node_modules/electron/dist"), staged);

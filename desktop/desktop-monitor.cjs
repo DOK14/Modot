@@ -233,6 +233,12 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
         preload: path.join(__dirname, 'browser-monitor-preload.cjs'),
       },
     });
+    if (process.platform === 'darwin') {
+      try {
+        win.setAlwaysOnTop(true, 'floating');
+        win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+      } catch {}
+    }
     popup = win;
     place(win);
     win.on('moved', () => {
@@ -353,7 +359,7 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
 
   function shouldShow() {
     if (isTestHidden()) return false;
-    if (!current.active || !current.focus?.active || !current.targetId.startsWith('win:')) return false;
+    if (!current.active || !current.focus?.active || !(current.targetId.startsWith('win:') || current.targetId.startsWith('mac:'))) return false;
     if (dismissedKey && dismissedKey === runKey()) return false;
     if (pinned) return true;
     const vis = String(current.focus.overlayVisibility || '');
@@ -483,7 +489,7 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
     const runId = typeof body?.runId === 'string' ? body.runId : '';
     const focus = body?.focus && typeof body.focus === 'object' ? body.focus : null;
     const targetId = typeof focus?.targetId === 'string' ? focus.targetId : '';
-    const isExternalWin = targetId.startsWith('win:');
+    const isExternalWin = targetId.startsWith('win:') || targetId.startsWith('mac:');
     const active = Boolean(body?.active && focus?.active && focus?.stage !== 'cleared' && isExternalWin);
 
     if (op === 'toggle') {

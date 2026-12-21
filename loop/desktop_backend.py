@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import atexit
 import ctypes
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -31,6 +32,7 @@ import uuid
 
 from . import desktop_coop as COOP
 from . import desktop_cursor as CURSOR
+from . import paths as PATHS
 from . import workbench as W
 from .core_runtime import tool_python
 
@@ -601,13 +603,339 @@ class HostDesktopBackend(DesktopBackend):
         self.close()
 
 
+# ─────────────────────────── 2b. macOS 原生 Swift 桌面后端（M4.1/M4.2） ───────────────────────────
+
+class _MacHelperSession:
+    """长驻原生 Swift 助手（`bin/modot-mac-desktop`），支持请求 ID 多路复用、同应用串行与跨应用并发。"""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._proc: subprocess.Popen | None = None
+        self._pending: dict[str, tuple[threading.Event, list]] = {}
+        self._reader: threading.Thread | None = None
+        self._compiled_cache: Path | None = None
+
+    def _resolve_binary(self) -> tuple[Path | None, str | None]:
+        env_bin = os.environ.get("MODOT_MAC_DESKTOP_BIN")
+        if env_bin:
+            p = Path(env_bin)
+            if p.is_file() and os.access(p, os.X_OK):
+                return p, None
+            return None, f"MODOT_MAC_DESKTOP_BIN 不可执行：{env_bin}"
+        app_bin = W.P.app_root() / "bin" / "modot-mac-desktop"
+        if app_bin.is_file() and os.access(app_bin, os.X_OK):
+            return app_bin, None
+        swift_src = W.P.app_root() / "bin" / "modot-mac-desktop.swift"
+        if not swift_src.is_file():
+            return None, "缺少 macOS 原生桌面助手源码 bin/modot-mac-desktop.swift"
+        if sys.platform != "darwin":
+            return None, "仅在 macOS 上支持原生桌面助手"
+        if self._compiled_cache and self._compiled_cache.is_file() and os.access(self._compiled_cache, os.X_OK):
+            return self._compiled_cache, None
+        swiftc = "/usr/bin/swiftc"
+        if not os.access(swiftc, os.X_OK):
+            return None, "找不到 /usr/bin/swiftc，请先安装 Xcode Command Line Tools（xcode-select --install）"
+        digest = hashlib.sha256(swift_src.read_bytes()).hexdigest()[:16]
+        cache_dir = PATHS.user_cache_base() / "Modot" / "bin"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        out_bin = cache_dir / f"modot-mac-desktop-{digest}"
+        if out_bin.is_file() and os.access(out_bin, os.X_OK):
+            self._compiled_cache = out_bin
+            return out_bin, None
+        tmp_bin = cache_dir / f".modot-mac-desktop-{digest}.{os.getpid()}.tmp"
+        try:
+            proc = subprocess.run(
+                [
+                    swiftc, "-swift-version", "5", "-O",
+                    "-framework", "Foundation", "-framework", "AppKit",
+                    "-framework", "ApplicationServices", "-framework", "CoreGraphics",
+                    "-framework", "ImageIO", "-framework", "ScreenCaptureKit",
+                    "-framework", "UniformTypeIdentifiers", "-framework", "Vision",
+                    "-o", str(tmp_bin), str(swift_src),
+                ],
+                capture_output=True, text=True, timeout=90,
+            )
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout or "").strip()[:400]
+                return None, f"编译 macOS 原生桌面助手失败：{detail}"
+            os.chmod(tmp_bin, 0o755)
+            os.replace(tmp_bin, out_bin)
+            self._compiled_cache = out_bin
+            return out_bin, None
+        except (OSError, subprocess.SubprocessError) as exc:
+            try:
+                tmp_bin.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return None, f"无法准备 macOS 原生桌面助手：{exc}"
+
+    def _fail_all_pending(self, error_msg: str) -> None:
+        with self._lock:
+            items = list(self._pending.values())
+            self._pending.clear()
+        for ev, box in items:
+            if not box:
+                box.append(dict(ok=False, errorCode="helper_exited", error=error_msg))
+            ev.set()
+
+    def _read_loop(self, proc: subprocess.Popen) -> None:
+        try:
+            assert proc.stdout is not None
+            for raw in proc.stdout:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                req_id = msg.get("id")
+                if not req_id:
+                    continue
+                with self._lock:
+                    entry = self._pending.pop(req_id, None)
+                if entry is not None:
+                    ev, box = entry
+                    box.append(msg.get("result") if isinstance(msg.get("result"), dict) else dict(ok=False, error="invalid_helper_reply"))
+                    ev.set()
+        except Exception:
+            pass
+        finally:
+            self._fail_all_pending("macOS 桌面助手连接已断开")
+
+    def _ensure_started(self) -> tuple[subprocess.Popen | None, str | None]:
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return self._proc, None
+        binary, err = self._resolve_binary()
+        if binary is None:
+            return None, err
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return self._proc, None
+            try:
+                proc = subprocess.Popen(
+                    [str(binary)],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                return None, f"无法启动 macOS 原生桌面助手：{exc}"
+            self._proc = proc
+            reader = threading.Thread(target=self._read_loop, args=(proc,), name="mac-desktop-helper-reader", daemon=True)
+            reader.start()
+            self._reader = reader
+            return proc, None
+
+    def call(self, method: str, params: dict | None = None, *, timeout: float = 15.0, should_stop=None) -> dict:
+        proc, err = self._ensure_started()
+        if proc is None:
+            return dict(ok=False, errorCode="mac_desktop_helper_unavailable", error=err or "macOS 桌面助手不可用")
+        req_id = uuid.uuid4().hex[:16]
+        ev = threading.Event()
+        box: list = []
+        with self._lock:
+            self._pending[req_id] = (ev, box)
+        payload = (json.dumps({"id": req_id, "method": method, "params": params or {}}, ensure_ascii=False) + "\n").encode("utf-8")
+        try:
+            with self._write_lock:
+                assert proc.stdin is not None
+                proc.stdin.write(payload)
+                proc.stdin.flush()
+        except OSError as exc:
+            with self._lock:
+                self._pending.pop(req_id, None)
+            self.kill()
+            return dict(ok=False, errorCode="helper_write_failed", error=f"向 macOS 桌面助手发送请求失败：{exc}")
+
+        deadline = time.monotonic() + float(timeout or 15.0)
+        while not ev.is_set():
+            if should_stop and should_stop():
+                with self._lock:
+                    self._pending.pop(req_id, None)
+                self.kill()
+                return dict(ok=False, errorCode="stopped", status="stopped", error="收到停止信号，已中止 macOS 桌面操作。")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                with self._lock:
+                    self._pending.pop(req_id, None)
+                return dict(ok=False, errorCode="timeout", error=f"macOS 桌面操作（{method}）超时。")
+            ev.wait(timeout=min(0.05, remaining))
+        return box[0] if box else dict(ok=False, errorCode="helper_empty", error="macOS 桌面助手未返回有效结果")
+
+    def kill(self) -> None:
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+        if proc is not None:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+        self._fail_all_pending("macOS 桌面助手已停止")
+
+
+class MacHostDesktopBackend(DesktopBackend):
+    """macOS 外置应用窗口后端：通过轻量原生 Swift 助手调用 AXUIElement / ScreenCaptureKit / Vision OCR / CGEventPostToPid。"""
+
+    name = "mac_host_desktop"
+    isolated_input = False
+
+    def __init__(self, helper: _MacHelperSession | None = None):
+        self._helper = helper or _MacHelperSession()
+        self._pid_locks_guard = threading.Lock()
+        self._pid_locks: dict[int, threading.Lock] = {}
+
+    def available(self) -> bool:
+        return sys.platform == "darwin"
+
+    def owns_target(self, target_id: str) -> bool:
+        return isinstance(target_id, str) and target_id.startswith("mac:")
+
+    @staticmethod
+    def parse_target(target_id: str) -> tuple[int, int]:
+        raw = str(target_id or "")
+        if not raw.startswith("mac:"):
+            raise ValueError(f"invalid mac target: {target_id}")
+        parts = raw.split(":")
+        if len(parts) != 3:
+            raise ValueError(f"invalid mac target: {target_id}")
+        pid = int(parts[1])
+        win_num = int(parts[2])
+        if pid <= 0 or win_num <= 0:
+            raise ValueError(f"invalid mac target: {target_id}")
+        return pid, win_num
+
+    def _pid_lock(self, pid: int) -> threading.Lock:
+        with self._pid_locks_guard:
+            lock = self._pid_locks.get(pid)
+            if lock is None:
+                lock = threading.Lock()
+                self._pid_locks[pid] = lock
+            return lock
+
+    def permissions(self) -> dict:
+        if not self.available():
+            return dict(ok=False, errorCode="unsupported_platform", error="仅 macOS 支持查询辅助功能与屏幕录制权限")
+        return self._helper.call("permissions", {}, timeout=5.0)
+
+    def open_permission_settings(self, kind: str = "accessibility") -> dict:
+        if not self.available():
+            return dict(ok=False, errorCode="unsupported_platform", error="仅 macOS 支持打开系统隐私设置")
+        return self._helper.call("open_permission_settings", {"kind": str(kind or "accessibility")}, timeout=5.0)
+
+    def list_targets_with_status(self, query: str = "", include_minimized: bool = True) -> tuple[list[dict], dict]:
+        if not self.available():
+            return [], dict(status="unavailable", error="非 macOS 平台")
+        res = self._helper.call(
+            "list_targets",
+            {"query": str(query or ""), "include_minimized": bool(include_minimized)},
+            timeout=8.0,
+        )
+        if not res.get("ok"):
+            return [], dict(status="error", error=str(res.get("error") or "枚举 macOS 窗口失败"))
+        items = list(res.get("targets") or [])
+        perms = res.get("permissions") or {}
+        ax_ok = bool(perms.get("accessibility"))
+        sc_ok = bool(perms.get("screenRecording"))
+        if not ax_ok and not sc_ok:
+            st = dict(
+                status="permissions_missing",
+                permissions=perms,
+                error="尚未授予 Modot「辅助功能」与「屏幕录制」权限（请在系统设置 → 隐私与安全性中勾选 Modot；若刚重新打包需取消重勾）。",
+            )
+        elif not ax_ok:
+            st = dict(
+                status="accessibility_missing",
+                permissions=perms,
+                error="尚未授予 Modot「辅助功能」权限，当前无法读取控件树或执行后台点击（请在系统设置 → 隐私与安全性 → 辅助功能中勾选 Modot）。",
+            )
+        elif not sc_ok:
+            st = dict(
+                status="screen_recording_missing",
+                permissions=perms,
+                error="尚未授予 Modot「屏幕录制」权限，可读写控件树但无法单窗截屏、Vision OCR 或小窗实时监看。",
+            )
+        else:
+            st = dict(status="ready" if items else "empty", permissions=perms)
+        return items, st
+
+    def list_targets(self, query: str = "", include_minimized: bool = True) -> list[dict]:
+        items, _ = self.list_targets_with_status(query=query, include_minimized=include_minimized)
+        return items
+
+    def capture_monitor_frame(self, target_id: str, *, max_width: int = 784) -> dict:
+        if not self.available():
+            return dict(ok=False, errorCode="unsupported_platform", error="非 macOS 平台")
+        try:
+            pid, win_num = self.parse_target(target_id)
+        except ValueError as exc:
+            return dict(ok=False, errorCode="invalid_target", error=str(exc))
+        return self._helper.call(
+            "capture_frame",
+            {"pid": pid, "windowNumber": win_num, "max_width": int(max_width or 784)},
+            timeout=4.0,
+        )
+
+    def observe(self, target_id: str, **kwargs) -> dict:
+        try:
+            pid, win_num = self.parse_target(target_id)
+        except ValueError as exc:
+            return dict(ok=False, errorCode="invalid_target", error=str(exc))
+        with self._pid_lock(pid):
+            return self._helper.call(
+                "observe_window",
+                {
+                    "pid": pid,
+                    "windowNumber": win_num,
+                    "capture": str(kwargs.get("capture") or "none"),
+                    "crop_bounds": kwargs.get("crop_bounds"),
+                    "element_id": str(kwargs.get("element_id") or ""),
+                    "max_nodes": int(kwargs.get("max_nodes") or 160),
+                    "text_offset": int(kwargs.get("text_offset") or 0),
+                    "max_text_chars": int(kwargs.get("max_text_chars") or 6000),
+                    "ocr": str(kwargs.get("ocr") or "auto"),
+                    "zoom_scale": kwargs.get("zoom_scale"),
+                },
+                timeout=float(kwargs.get("timeout") or 15.0),
+                should_stop=kwargs.get("should_stop"),
+            )
+
+    def act(self, target_id: str, **kwargs) -> dict:
+        return dict(ok=False, errorCode="not_implemented", error="macOS 外置窗口动作将在 M4.2 启用")
+
+    def focus(self, target_id: str, payload: dict) -> dict:
+        return dict(ok=True, skipped=True)
+
+    def close(self) -> None:
+        self._helper.kill()
+
+    def shutdown(self) -> None:
+        self.close()
+
+
 # ─────────────────────────── 3. 全局可插拔后端注册表 ───────────────────────────
 
 _BACKENDS_LOCK = threading.Lock()
 _BUILTIN_BROWSER = BuiltinBrowserCdpBackend()
 _HOST_DESKTOP = HostDesktopBackend()
+_MAC_HOST_DESKTOP = MacHostDesktopBackend()
 _EXTRA_BACKENDS: dict[str, DesktopBackend] = {}
 atexit.register(_HOST_DESKTOP.close)
+atexit.register(_MAC_HOST_DESKTOP.close)
 
 
 def register_backend(name: str, backend: DesktopBackend) -> None:
@@ -621,8 +949,14 @@ def unregister_backend(name: str) -> DesktopBackend | None:
         return _EXTRA_BACKENDS.pop(str(name), None)
 
 
-def host_backend() -> HostDesktopBackend:
+def host_backend() -> DesktopBackend:
+    if sys.platform == "darwin":
+        return _MAC_HOST_DESKTOP
     return _HOST_DESKTOP
+
+
+def mac_host_backend() -> MacHostDesktopBackend:
+    return _MAC_HOST_DESKTOP
 
 
 def browser_backend() -> BuiltinBrowserCdpBackend:
@@ -632,7 +966,7 @@ def browser_backend() -> BuiltinBrowserCdpBackend:
 def all_backends() -> list[DesktopBackend]:
     with _BACKENDS_LOCK:
         extras = list(_EXTRA_BACKENDS.values())
-    return [_BUILTIN_BROWSER, *extras, _HOST_DESKTOP]
+    return [_BUILTIN_BROWSER, *extras, _HOST_DESKTOP, _MAC_HOST_DESKTOP]
 
 
 def resolve_backend(target_id: str) -> DesktopBackend | None:

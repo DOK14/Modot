@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sys
 import threading
 import time
 import uuid
@@ -87,7 +88,7 @@ def _trim_empty_query_targets(targets: list[dict], query: str = "") -> tuple[lis
         is_sensitive = _is_sensitive_window(title, app_name)
         if is_sensitive:
             item["sensitiveWindow"] = True
-        if has_query or item.get("backend") != "host_desktop":
+        if has_query or item.get("backend") not in {"host_desktop", "mac_host_desktop"}:
             out.append(item)
             continue
         if is_sensitive:
@@ -985,6 +986,14 @@ def route(method: str, parts: list[str], query: dict | None = None, body: dict |
             )
         except OSError as exc:
             return 500, dict(ok=False, error=str(exc))
+    if parts == ["permissions"] and method == "GET":
+        if sys.platform == "darwin":
+            return 200, DB.mac_host_backend().permissions()
+        return 200, dict(ok=True, platform=sys.platform, permissions=dict(accessibility=True, screenRecording=True))
+    if parts == ["open-permission-settings"] and method == "POST":
+        if sys.platform == "darwin":
+            return 200, DB.mac_host_backend().open_permission_settings(str(b.get("kind") or "accessibility"))
+        return 200, dict(ok=False, errorCode="unsupported_platform", error="仅 macOS 支持跳转系统隐私设置")
     if parts == ["monitor-frame"] and method == "GET":
         q_sid = (q.get("conversationId") or [""])[0] if isinstance(q.get("conversationId"), list) else q.get("conversationId")
         q_live = (q.get("live") or ["1"])[0] if isinstance(q.get("live"), list) else q.get("live")
@@ -996,7 +1005,7 @@ def route(method: str, parts: list[str], query: dict | None = None, body: dict |
         focus_state = _merge_coop_focus(sdir, _load_focus(sdir)) or {}
         target_id = str(focus_state.get("targetId") or "")
         live = str(q_live or "1") not in {"0", "false", "False"}
-        if live and target_id.startswith("win:") and focus_state.get("active") and focus_state.get("stage") != "cleared":
+        if live and target_id.startswith(("win:", "mac:")) and focus_state.get("active") and focus_state.get("stage") != "cleared":
             now = time.monotonic()
             cached = None
             stale_cached = None
@@ -1007,7 +1016,8 @@ def route(method: str, parts: list[str], query: dict | None = None, body: dict |
                     if (now - entry[0]) < 0.14:
                         cached = entry[1]
             if cached is None:
-                frame = DB.host_backend().capture_monitor_frame(target_id, max_width=784)
+                monitor_backend = DB.resolve_backend(target_id) or DB.host_backend()
+                frame = monitor_backend.capture_monitor_frame(target_id, max_width=784) if hasattr(monitor_backend, "capture_monitor_frame") else dict(ok=False)
                 if frame.get("ok"):
                     with _MONITOR_FRAME_LOCK:
                         _MONITOR_FRAME_CACHE[target_id] = (now, frame)
@@ -1087,6 +1097,8 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 cap_row["status"] = st.get("status", "ready")
                 if st.get("error"):
                     cap_row["error"] = st["error"]
+                if st.get("permissions"):
+                    cap_row["permissions"] = st["permissions"]
                 if backend.name == "builtin_browser_cdp":
                     builtin_status = str(st.get("status") or "ready")
                     builtin_error = str(st.get("error") or "")
@@ -1219,7 +1231,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 viewport=res.get("viewport"),
                 window_state=str(res.get("windowState") or ""),
                 image_data_url=(None if keep_existing_full else (img.get("data_url") if img else None)),
-                skip_backend_call=(backend.name == "host_desktop"),
+                skip_backend_call=(backend.name in {"host_desktop", "mac_host_desktop"}),
             )
         elif res.get("errorCode") == "window_minimized":
             res["focusVisual"] = _update_focus(
@@ -1338,7 +1350,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 element_id=element_id,
                 pointer_xy=prep_ptr,
                 relative_to_window=bool(relative_to_window) if prep_ptr is not None else False,
-                skip_backend_call=(backend.name == "host_desktop"),
+                skip_backend_call=(backend.name in {"host_desktop", "mac_host_desktop"}),
             )
 
         coop_status_file = _coop_status_path(session.dir) if uses_host_input else None
@@ -1401,7 +1413,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 relative_to_window=(False if has_abs_bounds else bool(relative_to_window)),
                 overlay_visibility=str(res.get("overlayVisibility") or ""),
                 pulse=True,
-                skip_backend_call=(is_builtin_cdp or backend.name == "host_desktop"),
+                skip_backend_call=(is_builtin_cdp or backend.name in {"host_desktop", "mac_host_desktop"}),
             )
         return res
 
@@ -1474,6 +1486,16 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
         - `elevated_uac`: 目标是管理员权限窗口时，征得用户同意后通过 Windows 原生 UAC 临时拉起高权限执行助手。
         """
         if mode == "elevated_uac":
+            if sys.platform == "darwin":
+                perms = DB.mac_host_backend().permissions()
+                return dict(
+                    ok=False,
+                    mode="elevated_uac",
+                    errorCode="macos_privacy_permissions_required",
+                    targetId=target_id,
+                    permissions=perms.get("permissions") or {},
+                    error="macOS 不使用 Windows UAC 提权；请在「系统设置 → 隐私与安全性」中为 Modot 勾选「辅助功能」与「屏幕录制」权限（若刚重新构建 Modot.app，需取消勾选后重新勾选）。",
+                )
             PERM.authorize(
                 dict(
                     kind="desktop-elevated-uac",
@@ -1565,7 +1587,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
             dict(
                 type="object",
                 properties=dict(
-                    target_id=dict(type="string", minLength=1, description="来自 desktop_list_targets 的 targetId（win:... 或 tab:...）"),
+                    target_id=dict(type="string", minLength=1, description="来自 desktop_list_targets 的 targetId（win:... / mac:... 或 tab:...）"),
                     capture=dict(type="string", enum=["none", "region", "window"], description="截图范围：none 仅控件树，region 局部裁剪（小区域自动放大），window 单窗画面"),
                     crop_bounds=dict(type="array", items=dict(type="integer"), minItems=4, maxItems=4, description="可选：capture=region 时窗口内相对裁剪区域 [x, y, w, h]"),
                     element_id=dict(type="string", description="可选：capture=region 时自动围绕该控件裁剪"),

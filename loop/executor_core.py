@@ -959,8 +959,9 @@ class ExecutorCore:
                     )
                 else:
                     text += (
-                        '\n需要打开、查看、点击或测试 Modot 内置浏览器网页时，'
-                        '调 use_tool_group(group="desktop") 加载内置浏览器操控工具与操作细则（当前平台仅开放内置浏览器标签页通道，不支持外置桌面窗口操控）。'
+                        '\n需要打开、查看、点击或测试 macOS 应用窗口或 Modot 内置浏览器网页时，'
+                        '调 use_tool_group(group="desktop") 加载桌面与内置浏览器操控工具（内置浏览器走独立通道不抢键鼠；'
+                        '外部 macOS 应用优先纯后台 AXUIElement/ScreenCaptureKit/Vision OCR，首次使用需在系统设置授权「辅助功能」与「屏幕录制」）。'
                     )
         if 'list_scheduled_tasks' in advertised_tools and 'schedules' in active_groups:
             text += '\n【定时任务工具已就绪（无需再开 schedules 工具组）】' + _SCHEDULES_PLAYBOOK
