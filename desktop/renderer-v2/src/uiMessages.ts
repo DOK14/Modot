@@ -1896,6 +1896,12 @@ export const english = {
   "尚未确认默认保存目录，点击「使用 Modot 默认目录」或「更改目录…」即可导入。": "Confirm a save folder first: click \"Use Modot default folder\" or \"Change folder…\".",
   "已恢复为 Modot 默认工作目录": "Restored Modot default workspace folder",
   "恢复默认目录": "Restore default folder",
+  "开启后，新会话的文件改动与终端命令默认先落入 macFUSE 隔离暂存，核对后再写回真实目录（默认关闭，直接作用于真实目录以获得原生速度与网络兼容性）。": "When enabled, edits and shell commands in new chats stage into a macFUSE copy-on-write sandbox first and write back after review (off by default for native speed and network compatibility).",
+  "开启后，新会话的文件改动与终端命令默认先落入 FUSE 隔离暂存，核对后再写回真实目录（默认关闭，直接作用于真实目录以获得原生速度与网络兼容性）。": "When enabled, edits and shell commands in new chats stage into a FUSE copy-on-write sandbox first and write back after review (off by default for native speed and network compatibility).",
+  "这条命令将以当前 macOS 用户身份运行，可访问项目外文件和网络。": "This command will run as your macOS user and can access files outside the project and the network.",
+  "这条命令将以当前本机用户身份运行，可访问项目外文件和网络。": "This command will run as your local OS user and can access files outside the project and the network.",
+  "沙箱草稿需要 macFUSE 与 Python mfusepy。请先安装 macFUSE 并重启系统后重试；也可在输入框权限菜单中关闭「沙箱草稿」以直接作用于项目目录。": "Sandbox draft requires macFUSE and Python mfusepy. Install macFUSE and restart macOS to retry, or turn off Sandbox Draft in the composer permissions menu to work directly in the project folder.",
+  "沙箱草稿需要 FUSE 3（/dev/fuse）与 Python mfusepy。请安装系统 libfuse3 与 mfusepy 后重试；也可在输入框权限菜单中关闭「沙箱草稿」以直接作用于项目目录。": "Sandbox draft requires FUSE 3 (/dev/fuse) and Python mfusepy. Install libfuse3 and mfusepy to retry, or turn off Sandbox Draft in the composer permissions menu to work directly in the project folder.",
 } as const;
 
 export type UiMessage = keyof typeof english;

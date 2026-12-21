@@ -105,6 +105,13 @@ module.exports = function lifecycle({
       if (!ico.isEmpty()) return ico;
     }
     const png = nativeImage.createFromPath(path.join(__dirname, "icons", "modot.png"));
+    if (process.platform === "darwin") {
+      const icon = png.isEmpty()
+        ? nativeImage.createFromBuffer(Buffer.from(ICON, "base64"))
+        : png.resize({ width: 18, height: 18 });
+      if (typeof icon.setTemplateImage === "function") icon.setTemplateImage(true);
+      return icon;
+    }
     return png.isEmpty() ? nativeImage.createFromBuffer(Buffer.from(ICON, "base64")) : png.resize({ width: 24 });
   }
   // 菜单由当前语言和窗口是否在后台决定。新建托盘或即将隐藏时可用 force 立即刷新。
@@ -136,8 +143,12 @@ module.exports = function lifecycle({
   function ensureTray({ sync = true } = {}) {
     if (!tray || tray.isDestroyed()) {
       tray = new Tray(createTrayIcon());
-      tray.on("click", show);
-      tray.on("double-click", show);
+      // On macOS a Tray with a contextMenu already opens the menu on left-click;
+      // binding click/double-click to show() fights the menu-bar dropdown.
+      if (process.platform !== "darwin") {
+        tray.on("click", show);
+        tray.on("double-click", show);
+      }
       trayState = "";
     }
     if (sync) syncTray();

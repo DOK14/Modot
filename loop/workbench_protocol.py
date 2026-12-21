@@ -729,7 +729,7 @@ obj(
     "EvidenceOutput",
     "text next hasMore complete",
     terminal=ref("ShellTranscript"),
-    requiredComponent={"enum": ["dokan2"]},
+    requiredComponent={"enum": ["dokan2", "macfuse", "fuse3"]},
     text=S,
     next=N,
     hasMore=B,

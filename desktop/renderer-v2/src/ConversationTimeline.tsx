@@ -307,6 +307,18 @@ function DokanInstall() {
   </div>;
 }
 
+function FuseGuide({component}: {component: "macfuse" | "fuse3"}) {
+  const { t } = useUiLanguage();
+  const isMac = component === "macfuse";
+  return <div>
+    <small role="status">{t(
+      isMac
+        ? "沙箱草稿需要 macFUSE 与 Python mfusepy。请先安装 macFUSE 并重启系统后重试；也可在输入框权限菜单中关闭「沙箱草稿」以直接作用于项目目录。"
+        : "沙箱草稿需要 FUSE 3（/dev/fuse）与 Python mfusepy。请安装系统 libfuse3 与 mfusepy 后重试；也可在输入框权限菜单中关闭「沙箱草稿」以直接作用于项目目录。",
+    )}</small>
+  </div>;
+}
+
 // 按会话、动作和当前读取范围加载工具原输出；轮询及滚动跟随与实际运行态绑定。
 function ToolCallLog({conversationId, actionId, accessVersion, running, tail}: {
   conversationId: string; actionId: string; accessVersion: string; running: boolean; tail: HTMLSpanElement | null;
@@ -380,6 +392,9 @@ function ToolCallLog({conversationId, actionId, accessVersion, running, tail}: {
     {page && !page.complete && <small>{running && !text ? t("执行中，等待可读取的输出。") : page.reason}</small>}
     {page?.complete && !text && <small>{t("工具没有文本输出。")}</small>}
     {page?.requiredComponent === "dokan2" && <DokanInstall/>}
+    {(page?.requiredComponent === "macfuse" || page?.requiredComponent === "fuse3") && (
+      <FuseGuide component={page.requiredComponent}/>
+    )}
     {terminal&&<footer><span>{terminal.timedOut ? t("已超时") : terminal.error}{terminal.pid ? ` · PID ${terminal.pid}` : ""}</span>
       <span>{typeof terminal.exitCode==="number" ? t("退出码 {n}",{n:terminal.exitCode}) : running ? t("执行中") : t("未记录退出码")}</span></footer>}
     {pages && output.hasNextPage && <button disabled={output.isFetchingNextPage} onClick={() => output.fetchNextPage()}>{t("加载更多输出")}</button>}

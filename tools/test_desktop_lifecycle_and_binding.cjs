@@ -70,9 +70,17 @@ function createLifecycleHarness({ platform = "win32", env = {}, systemLanguages 
       createFromPath: (filePath) => ({
         filePath,
         isEmpty: () => !fs.existsSync(filePath),
-        resize: (size) => ({ filePath, resized: size, isEmpty: () => false }),
+        resize: (size) => {
+          const img = { filePath, resized: size, template: false, isEmpty: () => false };
+          img.setTemplateImage = (flag) => { img.template = !!flag; };
+          return img;
+        },
       }),
-      createFromBuffer: (buf) => ({ buffer: buf, isEmpty: () => false }),
+      createFromBuffer: (buf) => {
+        const img = { buffer: buf, template: false, isEmpty: () => false };
+        img.setTemplateImage = (flag) => { img.template = !!flag; };
+        return img;
+      },
     },
     nativeTheme: { shouldUseDarkColors: false },
   };
@@ -348,4 +356,27 @@ test("desktop sends ordered visibility without acting on a stale idle response",
     { background: false, revision: 2 },
     { background: false, revision: 3 },
   ]);
+});
+
+test("macOS tray uses 18x18 template image and does not bind click handler over context menu", () => {
+  const h = createLifecycleHarness({ platform: "darwin" });
+  try {
+    const win = new h.FakeWindow();
+    h.setWindow(win);
+    h.instance.attach(win);
+
+    assert.equal(h.trays.length, 1);
+    const tray = h.trays[0];
+    assert.equal(tray.icon.resized.width, 18);
+    assert.equal(tray.icon.resized.height, 18);
+    assert.equal(tray.icon.template, true);
+    assert.equal(tray.listenerCount("click"), 0);
+    assert.equal(tray.listenerCount("double-click"), 0);
+    assert.deepEqual(
+      Array.from(tray.menu, (item) => item.label).filter(Boolean),
+      ["显示主窗口", "隐藏到后台", "结束并退出"],
+    );
+  } finally {
+    h.cleanup();
+  }
 });

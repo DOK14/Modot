@@ -97,7 +97,7 @@ const options = [
   ["models", "vision-core", "视觉核心模型", "任务核心 视觉 图片 投影 读图 模型 供应商"],
   ["models", "atlas-core", "图谱副核心模型", "图谱 副核心 白话 架构 解读 atlas 模型 供应商"],
   ["permissions", "permission", "默认权限", "批准 审批 完全访问"],
-  ["permissions", "sandbox-draft", "默认开启沙箱草稿", "沙箱 草稿 dokan 隔离 暂存 sandbox draft"],
+  ["permissions", "sandbox-draft", "默认开启沙箱草稿", "沙箱 草稿 dokan macfuse fuse 隔离 暂存 sandbox draft"],
   ["storage", "storage", "存储空间", "磁盘 容量 占用 刷新 storage"],
   ["storage", "archive", "已归档的会话", "历史 恢复 archive"],
   ["extensions", "extensions", "插件与外部工具", "MCP Skill Hook 连接"],
@@ -1038,7 +1038,13 @@ export function Settings({
             <label className="settings-line simple-switch" data-setting-item="sandbox-draft" data-highlight={highlight("sandbox-draft")}>
               <span className="settings-line-copy">
                 <strong>{t("默认开启沙箱草稿")}</strong>
-                <small>{t("开启后，新会话的文件改动与终端命令默认先落入 Dokan 隔离暂存，核对后再写回真实目录（默认关闭，直接作用于真实目录以获得原生速度与网络兼容性）。")}</small>
+                <small>{t(
+                  typeof navigator !== "undefined" && navigator.platform.startsWith("Mac")
+                    ? "开启后，新会话的文件改动与终端命令默认先落入 macFUSE 隔离暂存，核对后再写回真实目录（默认关闭，直接作用于真实目录以获得原生速度与网络兼容性）。"
+                    : typeof navigator !== "undefined" && !navigator.platform.startsWith("Win")
+                      ? "开启后，新会话的文件改动与终端命令默认先落入 FUSE 隔离暂存，核对后再写回真实目录（默认关闭，直接作用于真实目录以获得原生速度与网络兼容性）。"
+                      : "开启后，新会话的文件改动与终端命令默认先落入 Dokan 隔离暂存，核对后再写回真实目录（默认关闭，直接作用于真实目录以获得原生速度与网络兼容性）。",
+                )}</small>
               </span>
               <input
                 type="checkbox"

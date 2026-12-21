@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import sys
 from . import workbench as W, projects
 from .filelock import FileLock
 from .evidence_redaction import redact, redact_tool_arguments
@@ -957,9 +958,11 @@ def output(ident, aid, after, sv, *, readable=False, live=False, page_size=DEFAU
     if readable:
         result = json.loads(data)
         if isinstance(result, dict):
-            if (value.get("tool") in {"run_project_shell", "run_project_check", "read_check_output"}
-                    and result.get("ok") is False and result.get("code") == "project_driver_missing"):
-                required_component = "dokan2"
+            if value.get("tool") in {"run_project_shell", "run_project_check", "read_check_output"} and result.get("ok") is False:
+                if result.get("code") == "project_driver_missing":
+                    required_component = "dokan2"
+                elif result.get("code") == "project_fuse_missing":
+                    required_component = "macfuse" if sys.platform == "darwin" else "fuse3"
             logs = [(key, result[key]) for key in ("text", "stdout", "stderr", "output")
                     if isinstance(result.get(key), str) and result[key]]
             if shell is not None:

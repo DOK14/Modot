@@ -237,7 +237,13 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
   {!(composer && ((scope?.ssh && row.reason === "等待批准") || desktopAction || scheduledAction)) &&
     <p>{row.reviewer === "human" && (row.reason === "等待批准" || row.reason === "用户批准一次" || row.reason === "用户拒绝") ? t(row.reason) : row.reason}</p>}
   {detail.error&&<p role="alert">{t("具体动作暂不可读取，不能批准")}</p>}
-  {hostShell && <p>{t("这条命令将以当前 Windows 用户身份运行，可访问项目外文件和网络。")}</p>}
+  {hostShell && <p>{t(
+    typeof navigator !== "undefined" && navigator.platform.startsWith("Mac")
+      ? "这条命令将以当前 macOS 用户身份运行，可访问项目外文件和网络。"
+      : typeof navigator !== "undefined" && !navigator.platform.startsWith("Win")
+        ? "这条命令将以当前本机用户身份运行，可访问项目外文件和网络。"
+        : "这条命令将以当前 Windows 用户身份运行，可访问项目外文件和网络。",
+  )}</p>}
   {kind === "desktop-host-input" && <p>{t("执行期间请保持双手离开键鼠；移动鼠标或按 Esc 可随时立即刹车并收回控制权。")}</p>}
   {kind === "desktop-inplace-save" && <p>{t("外部应用直写将绕过沙箱草稿，无法由 Modot 回滚。如只需测试，可点拒绝并让它另存到测试目录。")}</p>}
   {kind === "desktop-elevated-uac" && <p>{t("将通过 Windows 原生 UAC 临时拉起高权限操作助手，仅作用于本轮任务，结束后自动退出。")}</p>}

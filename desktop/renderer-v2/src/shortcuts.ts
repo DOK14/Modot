@@ -7,7 +7,7 @@ export const DEFAULT_SHORTCUTS = {
   files: isMac ? "Meta+P" : "Ctrl+P",
   commands: isMac ? "Shift+Meta+P" : "Ctrl+Shift+P",
   terminal: "Ctrl+`",
-  send: "Ctrl+Enter",
+  send: isMac ? "Meta+Enter" : "Ctrl+Enter",
   save: isMac ? "Meta+S" : "Ctrl+S",
   previous: "Alt+ArrowLeft",
   next: "Alt+ArrowRight",
