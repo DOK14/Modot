@@ -590,12 +590,84 @@ func collectAXControls(winEl: AXUIElement, winBounds: [Int], maxNodes: Int) -> (
     return (controls, handleMap, roleMap, joinedText)
 }
 
-// MARK: - ScreenCaptureKit Single-Window Capture & Vision OCR
+// MARK: - ScreenCaptureKit Single-Window Capture (+ screencapture -l Fallback) & Vision OCR
 
-func captureWindowCGImage(windowNumber: UInt32, maxWidth: Int = 0) -> (CGImage?, String?) {
-    guard CGPreflightScreenCaptureAccess() else {
-        return (nil, "screen_recording_permission_required")
+final class CaptureFallbackState {
+    private let lock = NSLock()
+    private var preferCliUntil: Date? = nil
+
+    func shouldPreferCli() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if let until = preferCliUntil, Date() < until { return true }
+        return false
     }
+
+    func markPreferCli(seconds: TimeInterval = 300.0) {
+        lock.lock()
+        defer { lock.unlock() }
+        preferCliUntil = Date().addingTimeInterval(seconds)
+    }
+}
+
+let captureFallback = CaptureFallbackState()
+
+func overlayVisibilityForState(_ state: String) -> String {
+    if state == "visible_background" { return "occluded" }
+    if state == "minimized" { return "minimized" }
+    return "visible"
+}
+
+func scaleCGImage(_ img: CGImage, maxWidth: Int) -> CGImage {
+    guard maxWidth > 0 && img.width > maxWidth else { return img }
+    let ratio = Double(maxWidth) / Double(img.width)
+    let targetW = maxWidth
+    let targetH = max(1, Int((Double(img.height) * ratio).rounded()))
+    let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    guard let ctx = CGContext(
+        data: nil, width: targetW, height: targetH,
+        bitsPerComponent: 8, bytesPerRow: 0,
+        space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else { return img }
+    ctx.interpolationQuality = .medium
+    ctx.draw(img, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+    return ctx.makeImage() ?? img
+}
+
+func captureWindowViaScreencaptureCLI(windowNumber: UInt32, maxWidth: Int = 0) -> (CGImage?, String?) {
+    let tmpPath = (NSTemporaryDirectory() as NSString).appendingPathComponent("modot-win-\(windowNumber)-\(UUID().uuidString).png")
+    defer { try? FileManager.default.removeItem(atPath: tmpPath) }
+
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+    // -x silent, -o omit window shadow (exact 1:1 bounds match), -l capture single window by CGWindowID (works when occluded).
+    proc.arguments = ["-x", "-o", "-l", String(windowNumber), tmpPath]
+    proc.standardOutput = FileHandle.nullDevice
+    proc.standardError = FileHandle.nullDevice
+
+    let doneSem = DispatchSemaphore(value: 0)
+    proc.terminationHandler = { _ in doneSem.signal() }
+    do {
+        try proc.run()
+    } catch {
+        return (nil, "screencapture_cli_launch_failed: \(error.localizedDescription)")
+    }
+    if doneSem.wait(timeout: .now() + 4.0) == .timedOut {
+        proc.terminate()
+        return (nil, "screencapture_cli_timeout")
+    }
+    guard proc.terminationStatus == 0 else {
+        return (nil, "screencapture_cli_exit_\(proc.terminationStatus)")
+    }
+    let fileUrl = URL(fileURLWithPath: tmpPath)
+    guard let src = CGImageSourceCreateWithURL(fileUrl as CFURL, nil),
+          let rawImg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+        return (nil, "screencapture_cli_decode_failed")
+    }
+    return (scaleCGImage(rawImg, maxWidth: maxWidth), nil)
+}
+
+func captureWindowViaScreenCaptureKit(windowNumber: UInt32, maxWidth: Int = 0) -> (CGImage?, String?) {
     let sem = DispatchSemaphore(value: 0)
     var captured: CGImage? = nil
     var errMsg: String? = nil
@@ -641,10 +713,34 @@ func captureWindowCGImage(windowNumber: UInt32, maxWidth: Int = 0) -> (CGImage?,
         }
     }
 
-    if sem.wait(timeout: .now() + 6.0) == .timedOut {
+    if sem.wait(timeout: .now() + 2.5) == .timedOut {
         return (nil, "screen_capture_timeout")
     }
     return (captured, errMsg)
+}
+
+func captureWindowCGImage(windowNumber: UInt32, maxWidth: Int = 0) -> (CGImage?, String?, String) {
+    guard CGPreflightScreenCaptureAccess() else {
+        return (nil, "screen_recording_permission_required", "none")
+    }
+    if captureFallback.shouldPreferCli() {
+        let (cliImg, cliErr) = captureWindowViaScreencaptureCLI(windowNumber: windowNumber, maxWidth: maxWidth)
+        if let img = cliImg { return (img, nil, "screencapture_window") }
+        let (sckImg, sckErr) = captureWindowViaScreenCaptureKit(windowNumber: windowNumber, maxWidth: maxWidth)
+        if let img = sckImg { return (img, nil, "screen_capture_kit") }
+        return (nil, cliErr ?? sckErr ?? "screen_capture_failed", "none")
+    }
+    let (sckImg, sckErr) = captureWindowViaScreenCaptureKit(windowNumber: windowNumber, maxWidth: maxWidth)
+    if let img = sckImg {
+        return (img, nil, "screen_capture_kit")
+    }
+    // Automatic single-window fallback via macOS screencapture -x -o -l <windowNumber>.
+    let (cliImg, cliErr) = captureWindowViaScreencaptureCLI(windowNumber: windowNumber, maxWidth: maxWidth)
+    if let img = cliImg {
+        captureFallback.markPreferCli(seconds: 300.0)
+        return (img, nil, "screencapture_window")
+    }
+    return (nil, sckErr ?? cliErr ?? "screen_capture_failed", "none")
 }
 
 func encodeImage(_ cgImage: CGImage, jpegQuality: Double? = nil) -> (Data, String)? {
@@ -760,7 +856,7 @@ func handleCaptureFrame(_ params: [String: Any]) -> [String: Any] {
     guard let row = findWindowRow(pid: pid, windowNumber: windowNumber) else {
         return ["ok": false, "errorCode": "window_closed", "error": "目标窗口已关闭"]
     }
-    let (cgImg, capErr) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: maxWidth)
+    let (cgImg, capErr, capEngine) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: maxWidth)
     guard let img = cgImg else {
         let code = (capErr == "screen_recording_permission_required") ? "screen_recording_permission_required" : "capture_failed"
         return [
@@ -768,6 +864,7 @@ func handleCaptureFrame(_ params: [String: Any]) -> [String: Any] {
             "errorCode": code,
             "error": capErr ?? "无法抓取单窗实时画面",
             "windowState": row.state,
+            "overlayVisibility": overlayVisibilityForState(row.state),
             "windowBounds": row.bounds,
             "title": row.title,
             "permissions": permissionStatus(),
@@ -783,8 +880,10 @@ func handleCaptureFrame(_ params: [String: Any]) -> [String: Any] {
         "width": img.width,
         "height": img.height,
         "dataUrl": dataUrl,
+        "captureEngine": capEngine,
         "title": row.title,
         "windowState": row.state,
+        "overlayVisibility": overlayVisibilityForState(row.state),
         "windowBounds": row.bounds,
     ]
 }
@@ -841,6 +940,7 @@ func handleObserveWindow(_ params: [String: Any]) -> [String: Any] {
         "appName": row.appName,
         "bundleId": row.bundleId,
         "windowState": row.state,
+        "overlayVisibility": overlayVisibilityForState(row.state),
         "bounds": row.bounds,
         "windowBounds": windowBoundsDict(row.bounds),
         "viewport": ["width": row.bounds[2], "height": row.bounds[3], "w": row.bounds[2], "h": row.bounds[3]],
@@ -873,8 +973,9 @@ func handleObserveWindow(_ params: [String: Any]) -> [String: Any] {
     let wantsCapture = (capture == "window" || capture == "region")
     let wantsOcr = (ocrMode == "always") || (ocrMode == "auto" && (wantsCapture || controls.count < 6))
     if wantsCapture || wantsOcr {
-        let (cgImg, capErr) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: 0)
+        let (cgImg, capErr, capEngine) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: 0)
         if let fullImg = cgImg {
+            result["captureEngine"] = capEngine
             var targetImg = fullImg
             var originX = 0.0
             var originY = 0.0
@@ -1336,6 +1437,8 @@ func handleActAX(_ params: [String: Any]) -> [String: Any] {
             "deliveryMode": "background_pid",
             "inputOccupied": false,
             "focusStolenByApp": false,
+            "windowState": row.state,
+            "overlayVisibility": overlayVisibilityForState(row.state),
             "title": row.title,
             "pointerXY": [Int(cx.rounded()), Int(cy.rounded())],
             "windowBounds": windowBoundsDict(row.bounds),
@@ -1496,6 +1599,8 @@ func handleActAX(_ params: [String: Any]) -> [String: Any] {
         "deliveryMode": "ax_background",
         "inputOccupied": false,
         "focusStolenByApp": focusStolen,
+        "windowState": row.state,
+        "overlayVisibility": overlayVisibilityForState(row.state),
         "title": row.title,
         "elementBounds": elBounds,
         "pointerXY": ptrXY,
@@ -1655,6 +1760,8 @@ func handleActInput(_ params: [String: Any]) -> [String: Any] {
         "inputOccupied": forceForeground,
         "focusStolenByApp": broughtFg,
         "broughtToForeground": broughtFg,
+        "windowState": row.state,
+        "overlayVisibility": overlayVisibilityForState(row.state),
         "completedStepIndex": completed,
         "totalSteps": steps.count,
         "title": row.title,
@@ -1764,7 +1871,7 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
     let restoreFocus = paramBool(params, "restore_focus", defaultVal: true)
 
     let tOcr = Date()
-    let (fullImgOpt, capErr) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: 0)
+    let (fullImgOpt, capErr, capEngine) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: 0)
     guard let fullImg = fullImgOpt else {
         return ["ok": false, "errorCode": capErr ?? "capture_failed", "inputOccupied": false, "focusStolenByApp": false, "error": "无法抓取窗口画面：\(capErr ?? "unknown")"]
     }
@@ -1861,7 +1968,7 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
 
     if verifyVisual {
         usleep(160_000)
-        let (afterBgImg, _) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: 0)
+        let (afterBgImg, _, _) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: 0)
         screenChanged = imagesVisuallyDifferent(fullImg, afterBgImg)
         // If target app ignored background CGEventPostToPid and caller permits cooperative foreground fallback, run Tier 3.
         if !screenChanged && autoForeground {
@@ -1872,7 +1979,7 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
             usedForeground = true
             broughtFg = ctx.broughtForeground
             usleep(80_000)
-            let (afterFgImg, _) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: 0)
+            let (afterFgImg, _, _) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: 0)
             screenChanged = imagesVisuallyDifferent(fullImg, afterFgImg)
         }
     }
@@ -1883,11 +1990,14 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
         "ok": true,
         "status": hasTextInput ? "clicked_and_typed_live_text" : "clicked_live_text",
         "deliveryMode": usedForeground ? "cooperative_foreground" : "background_pid",
+        "captureEngine": capEngine,
         "liveVerified": true,
         "screenChanged": screenChanged,
         "inputOccupied": usedForeground,
         "focusStolenByApp": broughtFg,
         "broughtToForeground": broughtFg,
+        "windowState": row.state,
+        "overlayVisibility": overlayVisibilityForState(row.state),
         "matchedText": (chosen["matchedText"] as? String) ?? query,
         "lineText": (chosen["text"] as? String) ?? "",
         "relativeBounds": relBounds,
@@ -1952,7 +2062,7 @@ func handleActScrollRead(_ params: [String: Any]) -> [String: Any] {
     var reachedBoundary = false
 
     for pageIdx in 0..<pages {
-        let (fullImgOpt, capErr) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: 0)
+        let (fullImgOpt, capErr, _) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: 0)
         guard let fullImg = fullImgOpt else {
             if pagesRead == 0 {
                 return ["ok": false, "errorCode": capErr ?? "capture_failed", "inputOccupied": false, "focusStolenByApp": false, "error": "无法抓取窗口画面：\(capErr ?? "unknown")"]
@@ -2036,6 +2146,8 @@ func handleActScrollRead(_ params: [String: Any]) -> [String: Any] {
         "ocrEngine": "apple_vision",
         "inputOccupied": false,
         "focusStolenByApp": false,
+        "windowState": row.state,
+        "overlayVisibility": overlayVisibilityForState(row.state),
         "title": row.title,
         "pointerXY": [Int(scrollPt.x.rounded()), Int(scrollPt.y.rounded())],
         "windowBounds": windowBoundsDict(row.bounds),
@@ -2096,10 +2208,7 @@ func dispatchRequest(method: String, params: [String: Any]) -> [String: Any] {
     }
 }
 
-func runServer() {
-    // Pre-warm Apple Vision OCR models asynchronously when screen recording is available
-    // so first OCR observe avoids cold-start stall while list_targets/AX stay instant.
-    warmVisionOCRAsync()
+func runStdinLoop() {
     let stdin = FileHandle.standardInput
     var buffer = Data()
     while true {
@@ -2131,6 +2240,20 @@ func runServer() {
             }
         }
     }
+}
+
+func runServer() {
+    // Keep main DispatchQueue pumping (required by ScreenCaptureKit/AppKit XPC callbacks on macOS)
+    // while reading newline-delimited JSON-RPC on a dedicated background queue.
+    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0) {
+        warmVisionOCRAsync()
+    }
+    let readerQueue = DispatchQueue(label: "org.modot.macdesktop.stdin")
+    readerQueue.async {
+        runStdinLoop()
+        exit(0)
+    }
+    dispatchMain()
 }
 
 if CommandLine.arguments.contains("--permissions") {

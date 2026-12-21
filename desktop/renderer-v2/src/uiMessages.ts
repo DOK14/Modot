@@ -1922,6 +1922,16 @@ export const english = {
   "换包后旧授权可能已失效（ad-hoc 签名）": "Previous grant may not match this rebuild (ad-hoc signature)",
   "当前应用为临时 ad-hoc 签名，重打包会更换签名指纹。若系统设置已显示 Modot 开启但此处仍未生效，请先选中旧的 Modot 条目点「−」删除，再点「+」添加当前应用（{appPath}）并重启 Modot。运行一次 bash desktop/scripts/setup-macos-local-cert.sh 创建本机固定证书后，后续重打包可永久保留授权。": "This build uses a temporary ad-hoc signature whose fingerprint changes on rebuild. If System Settings already shows Modot enabled but this page still reports Not enabled, remove the old Modot entry with \"−\", add the current app ({appPath}) with \"+\", and relaunch Modot. Run `bash desktop/scripts/setup-macos-local-cert.sh` once to create a persistent local certificate so future rebuilds keep permissions.",
   "暂无法检测 macOS 桌面权限状态。": "Could not inspect macOS desktop permission status.",
+  "应用更新与旧版清理": "App update & legacy cleanup",
+  "固定证书 · 更新保留权限": "Fixed cert · keeps permissions",
+  "临时 ad-hoc 签名": "Temporary ad-hoc signature",
+  "选择新版 Modot.app 后自动退出旧进程、原地覆盖到 ~/Applications/Modot.app 并重新启动，保留用户数据与固定证书权限。": "Choose a newer Modot.app to quit the running instance, atomically replace ~/Applications/Modot.app, and relaunch while keeping user data and fixed-certificate permissions.",
+  "安装本地更新包…": "Install local update…",
+  "清理 {count} 个旧版目录": "Clean {count} legacy folders",
+  "已清理 {count} 个旧版 Modot-local-* 目录。": "Cleaned {count} legacy Modot-local-* folders.",
+  "未发现多余的旧版目录。": "No legacy Modot-local-* folders found.",
+  "正在退出并替换到最新应用，请稍候…": "Quitting and applying the update…",
+  "更新操作未完成。": "Update did not complete.",
 } as const;
 
 export type UiMessage = keyof typeof english;

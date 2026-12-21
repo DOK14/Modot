@@ -29,6 +29,22 @@ declare global {
         dismissed?: boolean;
         targetId?: string | null;
       }>;
+      macAppUpdate?: (command: Record<string, unknown>) => Promise<{
+        ok?: boolean;
+        cancelled?: boolean;
+        restarting?: boolean;
+        packaged?: boolean;
+        currentApp?: string | null;
+        stableApp?: string;
+        atStablePath?: boolean;
+        isAdhoc?: boolean;
+        signingMode?: string;
+        legacyApps?: string[];
+        legacyCount?: number;
+        removed?: string[];
+        errorCode?: string;
+        error?: string;
+      }>;
       onBrowserAgentOpened?: (callback: (info: { conversationId?: string | null; tabId: string; url?: string; title?: string; loadFailed?: boolean; updateOnly?: boolean; closed?: boolean }) => void) => () => void;
       openProjectOutput: (selection: {conversationId: string; id: string}) => Promise<void>;
       revealLocation?: (selection: {

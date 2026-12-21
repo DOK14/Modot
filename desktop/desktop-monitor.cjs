@@ -405,6 +405,7 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
       (stage === 'notice' || stage === 'yielding' || stage === 'borrowing' || stage === 'released')
         ? (String(current.focus?.label || '').trim() || stageLabels[stage])
         : (current.activity || stageLabels[stage] || (english ? 'Desktop monitor' : '正在操控桌面'));
+    const vis = String(current.focus?.overlayVisibility || '');
     const caption =
       stage === 'notice'
         ? (english ? 'Move / Esc to cancel' : '动鼠暂缓 / Esc 取消')
@@ -414,9 +415,11 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
             ? (english ? 'Input is yours' : '键鼠已还给你')
             : stage === 'released'
               ? (english ? 'Input returned' : '已归还键鼠')
-              : lastLive
-                ? (english ? 'Live view' : '桌面实时画面')
-                : (english ? 'Desktop monitor' : '桌面窗口监看');
+              : vis === 'occluded'
+                ? (english ? 'Background · No focus steal' : '后台执行 · 不抢焦点')
+                : lastLive
+                  ? (english ? 'Live view' : '桌面实时画面')
+                  : (english ? 'Desktop monitor' : '桌面窗口监看');
     const waiting = current.focus?.windowState === 'minimized'
       ? (english ? 'Window minimized — waiting for frame…' : '窗口已最小化 · 等待实时画面…')
       : (english ? 'Waiting for live window…' : '等待窗口实时画面…');
@@ -439,10 +442,11 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
     }
     if (!pinned && !showing && !immediate) {
       if (!autoShowTimer) {
+        const delayMs = String(current.focus?.overlayVisibility || '') === 'occluded' ? 120 : autoShowDelayMs;
         autoShowTimer = setTimeout(() => {
           autoShowTimer = null;
           render(true);
-        }, autoShowDelayMs);
+        }, delayMs);
       }
       return;
     }
@@ -458,6 +462,9 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
     if (!showing) {
       place(popup);
       popup.showInactive();
+      if (process.platform === 'darwin') {
+        try { popup.moveTop(); } catch {}
+      }
       showing = true;
     } else {
       dodgeIfCoveringTarget(popup);

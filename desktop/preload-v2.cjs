@@ -75,6 +75,7 @@ contextBridge.exposeInMainWorld(
       ipcRenderer.invoke("workbench:open-preview", selection),
     browser: (command) => ipcRenderer.invoke("workbench:browser",command),
     desktopMonitor: (command) => ipcRenderer.invoke("workbench:desktop-monitor", command),
+    macAppUpdate: (command) => ipcRenderer.invoke("workbench:mac-app-update", command),
     onBrowserAgentOpened: callback => {
       const listener = (_event, info) => callback(info);
       ipcRenderer.on("workbench:browser-agent-opened", listener);

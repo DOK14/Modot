@@ -736,6 +736,52 @@ module.exports = function install({
     // A native picker can remain open while paths change; validate again before launch.
     return externalEditor.open(executable,target(),args.line,base);
   });
+  // macOS 本地 .app 原子更新与旧版 Modot-local-* 目录清理
+  const macUpdater = require("./mac-updater.cjs");
+  ipcMain.handle("workbench:mac-app-update", async (event, body) => {
+    origin(event);
+    const op = String(body?.operation || "status");
+    const userDataDir = typeof app.getPath === "function" ? app.getPath("userData") : dataRoot;
+    if (op === "status") {
+      return macUpdater.getStatus({ userDataDir });
+    }
+    if (op === "cleanup-legacy") {
+      const cur = macUpdater.findCurrentAppBundle();
+      return macUpdater.cleanupLegacyApps({ currentApp: cur });
+    }
+    if (op === "install-local") {
+      if (process.platform !== "darwin") {
+        return { ok: false, errorCode: "unsupported_platform", error: "仅 macOS 支持安装本地 .app 更新包。" };
+      }
+      let sourceApp = typeof body?.sourceApp === "string" && body.sourceApp.trim() ? body.sourceApp.trim() : "";
+      if (!sourceApp) {
+        const host = getWindow?.();
+        const picked = await dialog.showOpenDialog(host || undefined, {
+          title: "选择新版 Modot.app 更新包",
+          defaultPath: path.join(os.homedir(), "Applications"),
+          properties: ["openFile"],
+          filters: [{ name: "macOS Application", extensions: ["app"] }],
+        });
+        if (picked.canceled || !picked.filePaths?.length) {
+          return { ok: false, cancelled: true };
+        }
+        sourceApp = picked.filePaths[0];
+      }
+      const res = macUpdater.scheduleLocalUpdate({
+        sourceApp,
+        userDataDir,
+        allowSignatureChange: Boolean(body?.allowSignatureChange),
+        cleanupLegacy: body?.cleanupLegacy !== false,
+      });
+      if (res.ok && res.restarting) {
+        setTimeout(() => {
+          try { app.quit(); } catch {}
+        }, 150);
+      }
+      return res;
+    }
+    return { ok: false, errorCode: "unknown_operation", error: `未知更新操作：${op}` };
+  });
   // 本地登录回调允许回环 HTTP；远端保持 HTTPS，且 URL 不接受内嵌凭据和片段。
   ipcMain.handle('workbench:open-oauth',(event,value)=>{
     origin(event);

@@ -83,6 +83,7 @@ const options = [
   ["general", "language", "界面语言", "language English 中文 语言 locale"],
   ["general", "close-window", "关闭窗口时", "退出 后台 托盘 保留"],
   ["general", "work-folders", "工作总目录", "文件夹 项目 会话 路径 保存 工作文件"],
+  ["general", "mac-app-update", "应用更新与旧版清理", "更新 升级 安装包 替换 旧版 Modot-local update"],
   ["appearance", "interface-mode", "界面模式", "正常模式 极简模式 低配电脑 性能 动画 绘制 interface mode normal minimal low-end performance animations"],
   ["appearance", "theme", "主题", "深色 浅色 颜色 跟随系统 高对比度 dark light"],
   ["appearance", "density", "紧凑密度", "密度 紧凑 舒适 间距 导航 compact density"],
@@ -350,6 +351,120 @@ function MacDesktopPermissionsCard({
           )}
         />
       )}
+    </div>
+  );
+}
+
+function MacAppUpdateCard({
+  visible,
+  highlighted,
+}: {
+  visible: boolean;
+  highlighted?: boolean;
+}) {
+  const { t } = useUiLanguage();
+  const isMac = typeof navigator !== "undefined" && navigator.platform.startsWith("Mac");
+  const bridge = typeof window !== "undefined" ? window.workbench?.macAppUpdate : undefined;
+  const [busy, setBusy] = useState<"" | "install" | "cleanup">("");
+  const [notice, setNotice] = useState<{ tone: "info" | "warning" | "danger"; text: string } | null>(null);
+
+  const statusQuery = useQuery({
+    queryKey: ["mac-app-update-status"],
+    queryFn: () => bridge!({ operation: "status" }),
+    enabled: isMac && visible && !!bridge,
+    staleTime: 0,
+    retry: false,
+  });
+
+  if (!isMac || !bridge) return null;
+  const st = statusQuery.data;
+  const legacyCount = Number(st?.legacyCount || 0);
+  const isFixedCert = st && !st.isAdhoc;
+
+  async function installLocalUpdate() {
+    if (busy || !bridge) return;
+    setBusy("install");
+    setNotice(null);
+    try {
+      const res = await bridge({ operation: "install-local", cleanupLegacy: true });
+      if (res?.cancelled) {
+        return;
+      }
+      if (res?.ok && res?.restarting) {
+        setNotice({ tone: "info", text: t("正在退出并替换到最新应用，请稍候…") });
+        return;
+      }
+      setNotice({ tone: res?.errorCode === "signature_mismatch" ? "warning" : "danger", text: res?.error || t("更新操作未完成。") });
+    } catch (err) {
+      setNotice({ tone: "danger", text: err instanceof Error ? err.message : t("更新操作未完成。") });
+    } finally {
+      setBusy("");
+      void statusQuery.refetch();
+    }
+  }
+
+  async function cleanupLegacy() {
+    if (busy || !bridge) return;
+    setBusy("cleanup");
+    setNotice(null);
+    try {
+      const res = await bridge({ operation: "cleanup-legacy" });
+      const count = res?.removed?.length ?? 0;
+      setNotice({
+        tone: "info",
+        text: count > 0 ? t("已清理 {count} 个旧版 Modot-local-* 目录。", { count }) : t("未发现多余的旧版目录。"),
+      });
+    } catch (err) {
+      setNotice({ tone: "danger", text: err instanceof Error ? err.message : t("更新操作未完成。") });
+    } finally {
+      setBusy("");
+      void statusQuery.refetch();
+    }
+  }
+
+  return (
+    <div
+      className="settings-card mac-desktop-perms-card"
+      data-setting-item="mac-app-update"
+      data-highlight={highlighted}
+    >
+      <div className="mac-desktop-perms-head">
+        <div className="mac-desktop-perms-title">
+          <strong>{t("应用更新与旧版清理")}</strong>
+          {st && (
+            <Badge tone={isFixedCert ? "success" : "warning"}>
+              {t(isFixedCert ? "固定证书 · 更新保留权限" : "临时 ad-hoc 签名")}
+            </Badge>
+          )}
+        </div>
+        <span className="mac-desktop-perms-actions">
+          <Button
+            variant="primary"
+            size="sm"
+            loading={busy === "install"}
+            disabled={!!busy}
+            onClick={() => void installLocalUpdate()}
+          >
+            {t("安装本地更新包…")}
+          </Button>
+          {legacyCount > 0 && (
+            <Button
+              variant="secondary"
+              size="sm"
+              loading={busy === "cleanup"}
+              disabled={!!busy}
+              onClick={() => void cleanupLegacy()}
+            >
+              {t("清理 {count} 个旧版目录", { count: legacyCount })}
+            </Button>
+          )}
+        </span>
+      </div>
+      <p className="mac-desktop-perms-summary">
+        {t("选择新版 Modot.app 后自动退出旧进程、原地覆盖到 ~/Applications/Modot.app 并重新启动，保留用户数据与固定证书权限。")}
+        {st?.currentApp ? ` (${st.currentApp})` : ""}
+      </p>
+      {notice && <InlineAlert tone={notice.tone} title={notice.text} />}
     </div>
   );
 }
@@ -945,6 +1060,7 @@ export function Settings({
           <div className="settings-card" data-setting-item="work-folders" data-highlight={highlight("work-folders")}>
             {tab === "general" && <WorkFolderSettings />}
           </div>
+          <MacAppUpdateCard visible={tab === "general"} highlighted={highlight("mac-app-update")} />
         </section>
 
         <section id="settings-conversation" role="tabpanel" aria-labelledby="tab-conversation" hidden={tab !== "conversation"}>

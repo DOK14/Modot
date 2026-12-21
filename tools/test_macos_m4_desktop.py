@@ -632,6 +632,10 @@ class MacHostDesktopBackendTests(unittest.TestCase):
             "AXManualAccessibility",
             "SCShareableContent",
             "SCScreenshotManager",
+            "captureWindowViaScreencaptureCLI",
+            "/usr/sbin/screencapture",
+            "overlayVisibilityForState",
+            "dispatchMain()",
             "VNRecognizeTextRequest",
             "warmVisionOCRAsync",
             "AXSecureTextField",
@@ -654,15 +658,18 @@ class MacHostDesktopBackendTests(unittest.TestCase):
 
         manifest = json.loads((ROOT / "desktop" / "release-files.json").read_text(encoding="utf-8"))
         self.assertIn("bin/modot-mac-desktop.swift", manifest["backend"])
+        self.assertIn("mac-updater.cjs", manifest["desktop"])
 
         build_js = (ROOT / "desktop" / "scripts" / "build-macos.cjs").read_text(encoding="utf-8")
         self.assertIn("compileMacDesktopHelper", build_js)
         self.assertIn("arm64-apple-macos14.0", build_js)
         self.assertIn("-swift-version", build_js)
+        self.assertIn("cleanupLegacyApps", build_js)
 
         monitor_js = (ROOT / "desktop" / "desktop-monitor.cjs").read_text(encoding="utf-8")
         self.assertIn("mac:", monitor_js)
         self.assertIn("setVisibleOnAllWorkspaces", monitor_js)
+        self.assertIn("后台执行 · 不抢焦点", monitor_js)
 
         dock_tsx = (ROOT / "desktop" / "renderer-v2" / "src" / "BackgroundTasksDock.tsx").read_text(encoding="utf-8")
         self.assertIn('startsWith("mac:")', dock_tsx)

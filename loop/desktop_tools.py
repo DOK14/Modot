@@ -1360,15 +1360,19 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
             elif first_step.get("x") is not None and first_step.get("y") is not None:
                 prep_ptr = [int(first_step["x"]), int(first_step["y"])]
         if (element_id or prep_ptr or is_visual_host_action) and not is_builtin_cdp:
+            prev_focus = _load_focus(session.dir) or {}
+            same_prev = prev_focus.get("targetId") == target_id
             _update_focus(
                 session.dir,
                 backend,
                 target_id,
                 stage="preparing",
                 label=highlight_label or action_l or "执行操作",
-                title=target_id,
+                title=(prev_focus.get("title") if same_prev else None) or target_id,
                 element_id=element_id,
                 pointer_xy=prep_ptr,
+                window_state=(str(prev_focus.get("windowState") or "") if same_prev else ""),
+                overlay_visibility=(str(prev_focus.get("overlayVisibility") or "") if same_prev else ""),
                 relative_to_window=bool(relative_to_window) if prep_ptr is not None else False,
                 skip_backend_call=(backend.name in {"host_desktop", "mac_host_desktop"}),
             )
@@ -1418,20 +1422,28 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
         elif res.get("ok"):
             done_stage = str(res.get("focusStage") or ("verified" if res.get("valueMatched") is True else "acted"))
             has_abs_bounds = bool(res.get("elementBounds")) or bool(res.get("pointerXY"))
+            done_win_state = str(res.get("windowState") or "")
+            done_overlay_vis = str(res.get("overlayVisibility") or "")
+            bg_label = highlight_label or (
+                f"后台执行 · {name or action_l}（不抢焦点）"
+                if (res.get("deliveryMode") == "ax_background" and (done_win_state == "visible_background" or done_overlay_vis == "occluded"))
+                else (action_l or "操作完成")
+            )
             res["focusVisual"] = _update_focus(
                 session.dir,
                 backend,
                 target_id,
                 stage=done_stage,
-                label=highlight_label or action_l or "操作完成",
+                label=bg_label,
                 title=res.get("title") or target_id,
                 element_id=element_id,
                 element_bounds=res.get("elementBounds"),
                 pointer_xy=res.get("pointerXY") or prep_ptr,
                 target_bounds=res.get("windowBounds"),
                 viewport=res.get("viewport"),
+                window_state=done_win_state,
                 relative_to_window=(False if has_abs_bounds else bool(relative_to_window)),
-                overlay_visibility=str(res.get("overlayVisibility") or ""),
+                overlay_visibility=done_overlay_vis,
                 pulse=True,
                 skip_backend_call=(is_builtin_cdp or backend.name in {"host_desktop", "mac_host_desktop"}),
             )

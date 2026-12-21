@@ -347,6 +347,7 @@
     "launch.cjs",
     "lifecycle-v2.cjs",
     "linked-file-actions.cjs",
+    "mac-updater.cjs",
     "main.js",
     "native-language-client.cjs",
     "preload-v2.cjs",

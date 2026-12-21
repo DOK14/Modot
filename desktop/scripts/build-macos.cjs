@@ -193,12 +193,25 @@ function main() {
       process.env.MODOT_STABLE_APP_PATH === "1" ||
       process.argv.includes("--stable");
     let product;
+    let wasRunningAtStable = false;
     if (useStablePath) {
       product = path.join(dest, "Modot.app");
       const {spawnSync} = require("node:child_process");
-      const running = spawnSync("/usr/bin/pgrep", ["-f", path.join(product, "Contents/MacOS/Modot")], {encoding: "utf8"});
-      if (running.status === 0 && running.stdout.trim()) {
-        throw Error("检测到 ~/Applications/Modot.app 正在运行，请先按 ⌘Q 退出后再重新构建覆盖。");
+      const isRunning = () => {
+        const probe = spawnSync("/usr/bin/pgrep", ["-f", path.join(product, "Contents/MacOS/Modot")], {encoding: "utf8"});
+        return probe.status === 0 && Boolean(probe.stdout.trim());
+      };
+      if (isRunning()) {
+        wasRunningAtStable = true;
+        console.log("检测到 ~/Applications/Modot.app 正在运行，正在礼貌请求退出以便原地更新…");
+        spawnSync("/usr/bin/osascript", ["-e", 'tell application id "org.modot.desktop.local" to quit'], {stdio: "ignore"});
+        const deadline = Date.now() + 6000;
+        while (Date.now() < deadline && isRunning()) {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
+        }
+        if (isRunning()) {
+          throw Error("检测到 ~/Applications/Modot.app 仍在运行未能自动退出，请先按 ⌘Q 退出后再重新构建覆盖。");
+        }
       }
       const stagedProduct = path.join(dest, `.Modot-installing-${process.pid}.app`);
       const backupProduct = path.join(dest, `.Modot-previous-${process.pid}.app`);
@@ -214,13 +227,25 @@ function main() {
         if (fs.existsSync(backupProduct) && !fs.existsSync(product)) fs.renameSync(backupProduct, product);
         throw err;
       }
+      // 自动清理旧的 Modot-local-* 目录（跳过仍在运行中的旧实例），避免系统隐私列表堆积重复条目
+      const macUpdater = require(path.join(desktop, "mac-updater.cjs"));
+      const cleaned = macUpdater.cleanupLegacyApps({homeDir: os.homedir(), currentApp: product});
+      if (cleaned.removed.length > 0) {
+        console.log(`已自动清理 ${cleaned.removed.length} 个旧版 Modot-local-* 目录`);
+      }
     } else {
       product = path.join(fs.mkdtempSync(path.join(dest, "Modot-local-")), "Modot.app");
       run("/usr/bin/ditto", [app, product]);
     }
     verify(product);
     console.log("构建完成  " + product);
-    run("/usr/bin/open", ["-R", product]);
+    const noRelaunch = process.argv.includes("--no-relaunch") || process.env.MODOT_NO_RELAUNCH === "1";
+    if (wasRunningAtStable && !noRelaunch) {
+      console.log("正在自动重新启动已更新的 " + product);
+      run("/usr/bin/open", [product]);
+    } else {
+      run("/usr/bin/open", ["-R", product]);
+    }
   } finally {
     fs.rmSync(work, {recursive: true, force: true});
   }
