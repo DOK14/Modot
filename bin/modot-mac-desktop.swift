@@ -618,6 +618,7 @@ final class CaptureFallbackState {
 
 let captureFallback = CaptureFallbackState()
 let captureGate = DispatchSemaphore(value: 1)
+let captureBgColor = CGColor(srgbRed: 0.098, green: 0.094, blue: 0.090, alpha: 1.0)
 
 struct ImageStats {
     let width: Int
@@ -802,7 +803,7 @@ func captureWindowViaScreenCaptureKit(windowNumber: UInt32, maxWidth: Int = 0, t
         cfg.showsCursor = false
         cfg.capturesAudio = false
         cfg.scalesToFit = true
-        cfg.backgroundColor = CGColor(srgbRed: 0.098, green: 0.094, blue: 0.090, alpha: 1.0)
+        cfg.backgroundColor = captureBgColor
 
         SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg) { cgImg, capErr in
             if let capErr = capErr {
@@ -991,10 +992,10 @@ func observationsToOCRLines(
         if text.isEmpty { continue }
         var box = obs.boundingBox
         // When searching for a shorter token inside a merged row (e.g. "5" inside "4 5 6"), refine click box to the token itself.
+        // Swift 5 SE-0230 flattens `try?` over `throws -> VNRectangleObservation?` into a single `VNRectangleObservation?`.
         if !trimmedQuery.isEmpty && text.count > trimmedQuery.count,
            let range = rawCand.range(of: trimmedQuery, options: .caseInsensitive),
-           let subRectOpt = try? cand.boundingBox(for: range),
-           let subRect = subRectOpt {
+           let subRect = try? cand.boundingBox(for: range) {
             let subBox = subRect.boundingBox
             if subBox.width > 0.001 && subBox.height > 0.001 {
                 box = subBox

@@ -708,12 +708,14 @@ class MacHostDesktopBackendTests(unittest.TestCase):
         ):
             self.assertIn(required, src, f"missing expected symbol/handler in Swift helper: {required}")
         # Never use non-existent SDK constant, private SPI, invalid Swift C-function call, untyped subscript `?? []`,
-        # or single-unwrapped `try? cand.boundingBox(for:` (returns VNRectangleObservation??)
+        # redundant double-unwrap on Swift 5 SE-0230 `try?`, or temporary CGColor on unowned(unsafe) backgroundColor
         self.assertNotIn("kAXDisclosedAttribute", src)
         self.assertNotIn("_AXUIElementGetWindow", src)
         self.assertNotIn("CGEventPostToPid(", src)
-        self.assertIn("let subRectOpt = try? cand.boundingBox(for:", src)
-        self.assertIn("let subRect = subRectOpt", src)
+        self.assertIn("let subRect = try? cand.boundingBox(for:", src)
+        self.assertNotIn("let subRect = subRectOpt", src)
+        self.assertIn("cfg.backgroundColor = captureBgColor", src)
+        self.assertNotIn("cfg.backgroundColor = CGColor(", src)
         self.assertIsNone(re.search(r'\]\s*\?\?\s*\[\]', src), "untyped `subscript ?? []` fails Swift type inference")
 
         manifest = json.loads((ROOT / "desktop" / "release-files.json").read_text(encoding="utf-8"))
