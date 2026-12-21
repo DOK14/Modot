@@ -340,7 +340,7 @@ func axChildren(_ el: AXUIElement) -> [AXUIElement] {
 func resolveAXWindow(pid: pid_t, row: WindowInfoRow) -> AXUIElement? {
     let appEl = AXUIElementCreateApplication(pid)
     // Enable Chromium/Electron accessibility tree automatically (harmless no-op on native apps).
-    AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
 
     let windows = (axCopyAttr(appEl, kAXWindowsAttribute as String) as? [AXUIElement]) ?? []
     if windows.isEmpty {
@@ -616,12 +616,12 @@ func runVisionOCR(_ cgImage: CGImage, originX: Double, originY: Double, refW: Do
 // MARK: - Observe & Capture Frame Handlers (M4.1)
 
 func handleCaptureFrame(_ params: [String: Any]) -> [String: Any] {
-    guard let pidVal = params["pid"] as? Int, let winNum = params["windowNumber"] as? Int else {
+    guard let pidVal = paramInt(params, "pid"), let winNum = paramInt(params, "windowNumber") else {
         return ["ok": false, "errorCode": "invalid_target", "error": "缺少目标窗口标识"]
     }
     let pid = pid_t(pidVal)
     let windowNumber = UInt32(winNum)
-    let maxWidth = (params["max_width"] as? Int) ?? 784
+    let maxWidth = paramInt(params, "max_width") ?? 784
     guard let row = findWindowRow(pid: pid, windowNumber: windowNumber) else {
         return ["ok": false, "errorCode": "window_closed", "error": "目标窗口已关闭"]
     }
@@ -655,17 +655,17 @@ func handleCaptureFrame(_ params: [String: Any]) -> [String: Any] {
 }
 
 func handleObserveWindow(_ params: [String: Any]) -> [String: Any] {
-    guard let pidVal = params["pid"] as? Int, let winNum = params["windowNumber"] as? Int else {
+    guard let pidVal = paramInt(params, "pid"), let winNum = paramInt(params, "windowNumber") else {
         return ["ok": false, "errorCode": "invalid_target", "error": "缺少目标窗口标识"]
     }
     let pid = pid_t(pidVal)
     let windowNumber = UInt32(winNum)
     let capture = ((params["capture"] as? String) ?? "none").lowercased()
     let ocrMode = ((params["ocr"] as? String) ?? "auto").lowercased()
-    let maxNodes = (params["max_nodes"] as? Int) ?? 160
-    let textOffset = max(0, (params["text_offset"] as? Int) ?? 0)
-    let maxTextChars = max(200, min((params["max_text_chars"] as? Int) ?? 6000, 20000))
-    let cropBounds = params["crop_bounds"] as? [Int]
+    let maxNodes = paramInt(params, "max_nodes") ?? 160
+    let textOffset = max(0, paramInt(params, "text_offset") ?? 0)
+    let maxTextChars = max(200, min(paramInt(params, "max_text_chars") ?? 6000, 20000))
+    let cropBounds = paramIntArray(params, "crop_bounds")
     let elementId = (params["element_id"] as? String) ?? ""
 
     guard let row = findWindowRow(pid: pid, windowNumber: windowNumber) else {
@@ -707,6 +707,7 @@ func handleObserveWindow(_ params: [String: Any]) -> [String: Any] {
         "bundleId": row.bundleId,
         "windowState": row.state,
         "bounds": row.bounds,
+        "windowBounds": windowBoundsDict(row.bounds),
         "viewport": ["width": row.bounds[2], "height": row.bounds[3], "w": row.bounds[2], "h": row.bounds[3]],
         "controlCount": controls.count,
         "controls": controls,
@@ -811,6 +812,1119 @@ func handleObserveWindow(_ params: [String: Any]) -> [String: Any] {
     return result
 }
 
+// MARK: - M4.2 Parameter & Image Helpers
+
+func paramInt(_ params: [String: Any], _ key: String) -> Int? {
+    guard let raw = params[key] else { return nil }
+    if CFGetTypeID(raw as AnyObject) == CFBooleanGetTypeID() { return nil }
+    if let n = raw as? NSNumber { return n.intValue }
+    if let i = raw as? Int { return i }
+    if let s = raw as? String, let i = Int(s) { return i }
+    return nil
+}
+
+func paramBool(_ params: [String: Any], _ key: String, defaultVal: Bool = false) -> Bool {
+    if let b = params[key] as? Bool { return b }
+    if let n = params[key] as? NSNumber { return n.boolValue }
+    return defaultVal
+}
+
+func paramIntArray(_ params: [String: Any], _ key: String) -> [Int]? {
+    guard let arr = params[key] as? [Any] else { return nil }
+    var out: [Int] = []
+    for item in arr {
+        if let n = item as? NSNumber {
+            out.append(n.intValue)
+        } else if let i = item as? Int {
+            out.append(i)
+        } else {
+            return nil
+        }
+    }
+    return out
+}
+
+func windowBoundsDict(_ b: [Int]) -> [String: Any] {
+    return ["x": b[0], "y": b[1], "w": b[2], "h": b[3]]
+}
+
+func thumbnailGray32(_ img: CGImage) -> [UInt8]? {
+    let w = 32
+    let h = 32
+    var buf = [UInt8](repeating: 0, count: w * h)
+    let colorSpace = CGColorSpaceCreateDeviceGray()
+    let ok = buf.withUnsafeMutableBytes { raw -> Bool in
+        guard let ptr = raw.baseAddress,
+              let ctx = CGContext(
+                  data: ptr, width: w, height: h,
+                  bitsPerComponent: 8, bytesPerRow: w,
+                  space: colorSpace, bitmapInfo: CGImageAlphaInfo.none.rawValue
+              ) else { return false }
+        ctx.interpolationQuality = .low
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return true
+    }
+    return ok ? buf : nil
+}
+
+func imagesVisuallyDifferent(_ a: CGImage?, _ b: CGImage?) -> Bool {
+    guard let imgA = a, let imgB = b,
+          let bufA = thumbnailGray32(imgA), let bufB = thumbnailGray32(imgB),
+          bufA.count == bufB.count, !bufA.isEmpty else {
+        return true
+    }
+    var changedPixels = 0
+    var sumDiff = 0
+    for i in 0..<bufA.count {
+        let d = abs(Int(bufA[i]) - Int(bufB[i]))
+        sumDiff += d
+        if d >= 10 { changedPixels += 1 }
+    }
+    let avgDiff = Double(sumDiff) / Double(bufA.count)
+    return changedPixels >= 4 || avgDiff >= 1.2
+}
+
+// MARK: - M4.2 Keycode Map & Event Delivery (Tier 2 CGEventPostToPid + Tier 3 Cooperative Foreground)
+
+let macKeyCodeMap: [String: CGKeyCode] = [
+    "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
+    "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17,
+    "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "equal": 24,
+    "9": 25, "7": 26, "-": 27, "minus": 27, "8": 28, "0": 29,
+    "]": 30, "rightbracket": 30, "o": 31, "u": 32, "[": 33, "leftbracket": 33,
+    "i": 34, "p": 35, "return": 36, "enter": 36, "l": 37, "j": 38, "'": 39, "quote": 39,
+    "k": 40, ";": 41, "semicolon": 41, "\\": 42, "backslash": 42, ",": 43, "comma": 43,
+    "/": 44, "slash": 44, "n": 45, "m": 46, ".": 47, "period": 47,
+    "tab": 48, "space": 49, "`": 50, "grave": 50,
+    "backspace": 51, "delete_backward": 51, "escape": 53, "esc": 53,
+    "f5": 96, "f6": 97, "f7": 98, "f3": 99, "f8": 100, "f9": 101,
+    "f11": 103, "f10": 109, "f12": 111, "home": 115, "pageup": 116, "page_up": 116,
+    "delete": 117, "forwarddelete": 117, "f4": 118, "end": 119, "f2": 120,
+    "pagedown": 121, "page_down": 121, "f1": 122,
+    "left": 123, "arrowleft": 123, "right": 124, "arrowright": 124,
+    "down": 125, "arrowdown": 125, "up": 126, "arrowup": 126,
+]
+
+func parseKeyCombo(_ raw: String) -> (CGKeyCode, CGEventFlags)? {
+    let tokens = raw.split(separator: "+").map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
+    guard !tokens.isEmpty else { return nil }
+    var flags: CGEventFlags = []
+    var mainKey: CGKeyCode? = nil
+    for tok in tokens {
+        switch tok {
+        case "cmd", "command", "meta", "super", "win":
+            flags.insert(.maskCommand)
+        case "ctrl", "control":
+            flags.insert(.maskControl)
+        case "alt", "option", "opt":
+            flags.insert(.maskAlternate)
+        case "shift":
+            flags.insert(.maskShift)
+        default:
+            if let code = macKeyCodeMap[tok] {
+                mainKey = code
+            } else {
+                return nil
+            }
+        }
+    }
+    guard let code = mainKey else { return nil }
+    return (code, flags)
+}
+
+func deliverCGEvent(_ event: CGEvent, pid: pid_t, foreground: Bool) {
+    if foreground {
+        event.post(tap: .cghidEventTap)
+    } else {
+        // Tier 2 pure-background delivery targeted directly at target PID (does not move cursor or steal focus).
+        event.postToPid(pid)
+    }
+}
+
+func sendKeyPress(pid: pid_t, keyCode: CGKeyCode, flags: CGEventFlags, foreground: Bool) {
+    let src = CGEventSource(stateID: .privateState)
+    guard let down = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true),
+          let up = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: false) else {
+        return
+    }
+    down.flags = flags
+    up.flags = flags
+    deliverCGEvent(down, pid: pid, foreground: foreground)
+    usleep(14_000)
+    deliverCGEvent(up, pid: pid, foreground: foreground)
+    usleep(8_000)
+}
+
+func sendUnicodeText(pid: pid_t, text: String, foreground: Bool) {
+    let src = CGEventSource(stateID: .privateState)
+    let lines = text.components(separatedBy: "\n")
+    for (lineIdx, segment) in lines.enumerated() {
+        if !segment.isEmpty {
+            let units: [UniChar] = Array(segment.utf16)
+            var idx = 0
+            while idx < units.count {
+                let end = min(idx + 16, units.count)
+                let slice = Array(units[idx..<end])
+                slice.withUnsafeBufferPointer { buf in
+                    guard let base = buf.baseAddress else { return }
+                    if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
+                       let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
+                        down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: base)
+                        up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: base)
+                        deliverCGEvent(down, pid: pid, foreground: foreground)
+                        usleep(10_000)
+                        deliverCGEvent(up, pid: pid, foreground: foreground)
+                        usleep(6_000)
+                    }
+                }
+                idx = end
+            }
+        }
+        if lineIdx + 1 < lines.count {
+            sendKeyPress(pid: pid, keyCode: 36, flags: [], foreground: foreground)
+        }
+    }
+}
+
+func sendMouseMove(pid: pid_t, pt: CGPoint, foreground: Bool) {
+    let src = CGEventSource(stateID: .privateState)
+    if let ev = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+        deliverCGEvent(ev, pid: pid, foreground: foreground)
+    }
+}
+
+func sendMouseClick(pid: pid_t, pt: CGPoint, right: Bool, clicks: Int, foreground: Bool) {
+    let src = CGEventSource(stateID: .privateState)
+    let downType: CGEventType = right ? .rightMouseDown : .leftMouseDown
+    let upType: CGEventType = right ? .rightMouseUp : .leftMouseUp
+    let button: CGMouseButton = right ? .right : .left
+    sendMouseMove(pid: pid, pt: pt, foreground: foreground)
+    usleep(12_000)
+    for clickIdx in 1...max(1, clicks) {
+        if let down = CGEvent(mouseEventSource: src, mouseType: downType, mouseCursorPosition: pt, mouseButton: button),
+           let up = CGEvent(mouseEventSource: src, mouseType: upType, mouseCursorPosition: pt, mouseButton: button) {
+            down.setIntegerValueField(.mouseEventClickState, value: Int64(clickIdx))
+            up.setIntegerValueField(.mouseEventClickState, value: Int64(clickIdx))
+            deliverCGEvent(down, pid: pid, foreground: foreground)
+            usleep(18_000)
+            deliverCGEvent(up, pid: pid, foreground: foreground)
+            if clickIdx < clicks { usleep(35_000) }
+        }
+    }
+}
+
+func sendMouseDrag(pid: pid_t, from: CGPoint, to: CGPoint, segments: Int, foreground: Bool) {
+    let src = CGEventSource(stateID: .privateState)
+    let segs = max(4, min(24, segments))
+    sendMouseMove(pid: pid, pt: from, foreground: foreground)
+    usleep(12_000)
+    if let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: from, mouseButton: .left) {
+        deliverCGEvent(down, pid: pid, foreground: foreground)
+    }
+    usleep(16_000)
+    for i in 1...segs {
+        let t = CGFloat(i) / CGFloat(segs)
+        let pt = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
+        if let drag = CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: pt, mouseButton: .left) {
+            deliverCGEvent(drag, pid: pid, foreground: foreground)
+        }
+        usleep(14_000)
+    }
+    if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: to, mouseButton: .left) {
+        deliverCGEvent(up, pid: pid, foreground: foreground)
+    }
+}
+
+func sendScrollWheel(pid: pid_t, pt: CGPoint, delta: Int, foreground: Bool) {
+    let src = CGEventSource(stateID: .privateState)
+    let lines: Int32
+    if delta == 0 {
+        lines = -3
+    } else if abs(delta) >= 40 {
+        lines = Int32(max(-20, min(20, delta / 40)))
+    } else {
+        lines = delta > 0 ? 1 : -1
+    }
+    sendMouseMove(pid: pid, pt: pt, foreground: foreground)
+    usleep(16_000)
+    if let ev = CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 1, wheel1: lines, wheel2: 0, wheel3: 0) {
+        ev.location = pt
+        deliverCGEvent(ev, pid: pid, foreground: foreground)
+    }
+}
+
+struct CooperativeContext {
+    let prevApp: NSRunningApplication?
+    let prevCursor: CGPoint?
+    let broughtForeground: Bool
+    let restoreCursor: Bool
+    let restoreFocus: Bool
+    let targetPid: pid_t
+
+    func restore() -> (Bool, Bool) {
+        var cursorRestored = false
+        var focusRestored = false
+        if restoreCursor, let pt = prevCursor {
+            _ = CGWarpMouseCursorPosition(pt)
+            cursorRestored = true
+        }
+        if broughtForeground && restoreFocus, let prev = prevApp, prev.processIdentifier != targetPid {
+            usleep(60_000)
+            focusRestored = prev.activate(options: [])
+        }
+        return (cursorRestored, focusRestored)
+    }
+}
+
+func beginCooperativeForeground(pid: pid_t, row: WindowInfoRow, restoreCursor: Bool, restoreFocus: Bool) -> CooperativeContext {
+    let prevApp = NSWorkspace.shared.frontmostApplication
+    let prevCursor = CGEvent(source: nil)?.location
+    let alreadyFront = (prevApp?.processIdentifier == pid)
+    var brought = false
+    if !alreadyFront {
+        if let targetApp = NSRunningApplication(processIdentifier: pid) {
+            brought = targetApp.activate(options: [])
+        }
+        if let winEl = resolveAXWindow(pid: pid, row: row) {
+            _ = AXUIElementPerformAction(winEl, kAXRaiseAction as CFString)
+        }
+        usleep(95_000)
+    }
+    return CooperativeContext(
+        prevApp: prevApp,
+        prevCursor: prevCursor,
+        broughtForeground: brought,
+        restoreCursor: restoreCursor,
+        restoreFocus: restoreFocus,
+        targetPid: pid
+    )
+}
+
+// MARK: - M4.2 Tier 1: Pure-Background AXUIElement Actions
+
+func findLiveAXElement(pid: pid_t, row: WindowInfoRow, aid: String, name: String) -> (AXUIElement?, String) {
+    guard let winEl = resolveAXWindow(pid: pid, row: row) else { return (nil, "") }
+    let targetAid = aid.trimmingCharacters(in: .whitespacesAndNewlines)
+    let targetName = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    var queue: [(AXUIElement, Int)] = [(winEl, 0)]
+    var head = 0
+    var visited = 0
+    let deadline = Date().addingTimeInterval(2.0)
+    var fuzzyMatch: (AXUIElement, String)? = nil
+
+    while head < queue.count && visited < 1500 && Date() < deadline {
+        let (el, depth) = queue[head]
+        head += 1
+        visited += 1
+        if depth > 0 {
+            let role = axString(el, kAXRoleAttribute as String)
+            let subrole = axString(el, kAXSubroleAttribute as String)
+            let effRole = (role == "AXSecureTextField" || subrole == "AXSecureTextField") ? "AXSecureTextField" : role
+            if !targetAid.isEmpty {
+                let elAid = axString(el, kAXIdentifierAttribute as String)
+                if elAid == targetAid { return (el, effRole) }
+            }
+            if !targetName.isEmpty {
+                let t = axString(el, kAXTitleAttribute as String).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let d = axString(el, kAXDescriptionAttribute as String).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let h = axString(el, kAXHelpAttribute as String).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if t == targetName || d == targetName || h == targetName {
+                    return (el, effRole)
+                }
+                if fuzzyMatch == nil && ((!t.isEmpty && t.contains(targetName)) || (!d.isEmpty && d.contains(targetName))) {
+                    fuzzyMatch = (el, effRole)
+                }
+            }
+        }
+        if depth < 14 {
+            for child in axChildren(el) { queue.append((child, depth + 1)) }
+        }
+    }
+    if let hit = fuzzyMatch { return (hit.0, hit.1) }
+    return (nil, "")
+}
+
+func handleActAX(_ params: [String: Any]) -> [String: Any] {
+    guard let pidVal = paramInt(params, "pid"), let winNum = paramInt(params, "windowNumber") else {
+        return ["ok": false, "errorCode": "invalid_target", "inputOccupied": false, "focusStolenByApp": false, "error": "缺少目标窗口标识"]
+    }
+    guard AXIsProcessTrusted() else {
+        return [
+            "ok": false,
+            "errorCode": "accessibility_permission_required",
+            "permissionRequired": "accessibility",
+            "inputOccupied": false,
+            "focusStolenByApp": false,
+            "permissions": permissionStatus(),
+            "error": "尚未授予 Modot「辅助功能」权限，无法执行 macOS 后台控件操作；请在「系统设置 → 隐私与安全性 → 辅助功能」勾选 Modot。",
+        ]
+    }
+    let pid = pid_t(pidVal)
+    let windowNumber = UInt32(winNum)
+    let action = ((params["action"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let snapVer = (params["snapshot_version"] as? String) ?? ""
+    let elementId = (params["element_id"] as? String) ?? ""
+    let aid = (params["aid"] as? String) ?? ""
+    let name = (params["name"] as? String) ?? ""
+    let value = (params["value"] as? String) ?? ""
+
+    guard let row = findWindowRow(pid: pid, windowNumber: windowNumber) else {
+        return ["ok": false, "errorCode": "window_closed", "inputOccupied": false, "focusStolenByApp": false, "error": "目标窗口已关闭"]
+    }
+
+    var targetEl: AXUIElement? = nil
+    var cachedRole = ""
+    if !elementId.isEmpty {
+        if !snapVer.isEmpty, let snap = snapshots.get(snapVer), snap.pid == pid && snap.windowNumber == windowNumber {
+            targetEl = snap.elements[elementId]
+            cachedRole = snap.roles[elementId] ?? ""
+        } else if let snap = snapshots.latest(pid: pid, windowNumber: windowNumber) {
+            targetEl = snap.elements[elementId]
+            cachedRole = snap.roles[elementId] ?? ""
+        }
+    }
+    if targetEl == nil && (!aid.isEmpty || !name.isEmpty) {
+        let (foundEl, foundRole) = findLiveAXElement(pid: pid, row: row, aid: aid, name: name)
+        targetEl = foundEl
+        cachedRole = foundRole
+    }
+
+    if targetEl == nil && action == "scroll" {
+        let cx = Double(row.bounds[0]) + Double(row.bounds[2]) / 2.0
+        let cy = Double(row.bounds[1]) + Double(row.bounds[3]) / 2.0
+        let delta = (value.lowercased() == "up") ? 160 : -160
+        sendScrollWheel(pid: pid, pt: CGPoint(x: cx, y: cy), delta: delta, foreground: false)
+        return [
+            "ok": true,
+            "status": "control_acted",
+            "action": "scroll",
+            "deliveryMode": "background_pid",
+            "inputOccupied": false,
+            "focusStolenByApp": false,
+            "title": row.title,
+            "pointerXY": [Int(cx.rounded()), Int(cy.rounded())],
+            "windowBounds": windowBoundsDict(row.bounds),
+        ]
+    }
+
+    guard let el = targetEl else {
+        return [
+            "ok": false,
+            "errorCode": "element_not_found",
+            "inputOccupied": false,
+            "focusStolenByApp": false,
+            "error": "未在当前窗口找到目标控件，请先重新调用 desktop_observe。",
+        ]
+    }
+
+    let role = axString(el, kAXRoleAttribute as String)
+    let subrole = axString(el, kAXSubroleAttribute as String)
+    let isSecure = (role == "AXSecureTextField" || subrole == "AXSecureTextField" || cachedRole == "AXSecureTextField")
+    if isSecure && action == "set_value" {
+        return [
+            "ok": false,
+            "errorCode": "secure_input_protected",
+            "inputOccupied": false,
+            "focusStolenByApp": false,
+            "error": "目标控件为 macOS 受保护密码框（AXSecureTextField），禁止自动写入；请使用 desktop_request_input 请用户手动输入。",
+        ]
+    }
+
+    if !axBool(el, kAXEnabledAttribute as String, defaultVal: true) {
+        return [
+            "ok": false,
+            "errorCode": "control_not_actionable",
+            "inputOccupied": false,
+            "focusStolenByApp": false,
+            "error": "目标控件已禁用，未执行操作。",
+        ]
+    }
+
+    let frontBefore = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+    var verifiedValue: String? = nil
+    var valueMatched: Bool? = nil
+    var axErr: AXError = .success
+
+    switch action {
+    case "invoke":
+        axErr = AXUIElementPerformAction(el, kAXPressAction as CFString)
+        if axErr != .success {
+            let acts = axActions(el)
+            if acts.contains("AXConfirm") {
+                axErr = AXUIElementPerformAction(el, "AXConfirm" as CFString)
+            } else if acts.contains("AXOpen") {
+                axErr = AXUIElementPerformAction(el, "AXOpen" as CFString)
+            }
+        }
+    case "toggle":
+        axErr = AXUIElementPerformAction(el, kAXPressAction as CFString)
+        if axErr != .success && axIsSettable(el, kAXValueAttribute as String) {
+            let cur = axBool(el, kAXValueAttribute as String, defaultVal: false)
+            axErr = AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, NSNumber(value: cur ? 0 : 1))
+        }
+        if axErr == .success {
+            usleep(25_000)
+            let v = axString(el, kAXValueAttribute as String)
+            if !v.isEmpty { verifiedValue = v }
+        }
+    case "set_value":
+        let settable = axIsSettable(el, kAXValueAttribute as String)
+        let editableRole = (role == "AXTextField" || role == "AXTextArea" || role == "AXComboBox" || subrole == "AXSearchField")
+        if !settable && !editableRole {
+            return [
+                "ok": false,
+                "errorCode": "not_editable",
+                "inputOccupied": false,
+                "focusStolenByApp": false,
+                "error": "该控件不是可直接设值的输入框，请先点击再输入文字。",
+            ]
+        }
+        axErr = AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, value as CFString)
+        if axErr == .attributeUnsupported || axErr == .cannotComplete {
+            return [
+                "ok": false,
+                "errorCode": "not_editable",
+                "inputOccupied": false,
+                "focusStolenByApp": false,
+                "error": "该控件不支持直接 AXValue 写入（AXError \(axErr.rawValue)），请改用点击后输入文字。",
+            ]
+        }
+        if axErr == .success {
+            usleep(35_000)
+            let readBack = axString(el, kAXValueAttribute as String)
+            verifiedValue = readBack
+            valueMatched = (readBack == value)
+        }
+    case "select":
+        if axIsSettable(el, kAXSelectedAttribute as String) {
+            axErr = AXUIElementSetAttributeValue(el, kAXSelectedAttribute as CFString, kCFBooleanTrue)
+        } else {
+            axErr = AXUIElementPerformAction(el, kAXPressAction as CFString)
+        }
+    case "expand", "collapse":
+        let wantOpen = (action == "expand")
+        if axIsSettable(el, kAXDisclosedAttribute as String) {
+            axErr = AXUIElementSetAttributeValue(el, kAXDisclosedAttribute as CFString, wantOpen ? kCFBooleanTrue : kCFBooleanFalse)
+        } else if axIsSettable(el, "AXExpanded") {
+            axErr = AXUIElementSetAttributeValue(el, "AXExpanded" as CFString, wantOpen ? kCFBooleanTrue : kCFBooleanFalse)
+        } else {
+            axErr = AXUIElementPerformAction(el, kAXPressAction as CFString)
+        }
+    case "scroll":
+        let dir = value.lowercased()
+        let actName: String
+        switch dir {
+        case "up": actName = "AXScrollUpByPage"
+        case "left": actName = "AXScrollLeftByPage"
+        case "right": actName = "AXScrollRightByPage"
+        default: actName = "AXScrollDownByPage"
+        }
+        let acts = axActions(el)
+        if acts.contains(actName) {
+            axErr = AXUIElementPerformAction(el, actName as CFString)
+        } else {
+            let f = axFrame(el) ?? row.bounds
+            let pt = CGPoint(x: Double(f[0]) + Double(f[2]) / 2.0, y: Double(f[1]) + Double(f[3]) / 2.0)
+            let delta = (dir == "up") ? 160 : -160
+            sendScrollWheel(pid: pid, pt: pt, delta: delta, foreground: false)
+            axErr = .success
+        }
+    default:
+        return [
+            "ok": false,
+            "errorCode": "unsupported_ax_action",
+            "inputOccupied": false,
+            "focusStolenByApp": false,
+            "error": "不支持的 macOS 控件动作：\(action)",
+        ]
+    }
+
+    let frontAfter = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+    let focusStolen = (frontBefore > 0 && frontAfter != frontBefore && frontAfter == pid)
+    if axErr != .success {
+        return [
+            "ok": false,
+            "errorCode": "control_not_actionable",
+            "axError": Int(axErr.rawValue),
+            "inputOccupied": false,
+            "focusStolenByApp": focusStolen,
+            "error": "AXUIElement 执行 \(action) 失败（AXError \(axErr.rawValue)），控件可能为自绘视图或不支持该动作。",
+        ]
+    }
+
+    let elBounds = axFrame(el) ?? row.bounds
+    let ptrXY = [elBounds[0] + elBounds[2] / 2, elBounds[1] + elBounds[3] / 2]
+    var res: [String: Any] = [
+        "ok": true,
+        "status": "control_acted",
+        "action": action,
+        "deliveryMode": "ax_background",
+        "inputOccupied": false,
+        "focusStolenByApp": focusStolen,
+        "title": row.title,
+        "elementBounds": elBounds,
+        "pointerXY": ptrXY,
+        "windowBounds": windowBoundsDict(row.bounds),
+    ]
+    if let vv = verifiedValue { res["verifiedValue"] = vv }
+    if let vm = valueMatched { res["valueMatched"] = vm }
+    return res
+}
+
+// MARK: - M4.2 Tier 2/3: Raw Input Steps (CGEventPostToPid + Optional Cooperative Foreground)
+
+func executeInputSteps(
+    pid: pid_t,
+    row: WindowInfoRow,
+    steps: [[String: Any]],
+    relativeToWindow: Bool,
+    foreground: Bool
+) -> (Bool, Int, [Int]?, [String: Any]?) {
+    let originX = relativeToWindow ? Double(row.bounds[0]) : 0.0
+    let originY = relativeToWindow ? Double(row.bounds[1]) : 0.0
+    var lastPtr: [Int]? = nil
+    var completed = 0
+
+    for (idx, step) in steps.enumerated() {
+        let kind = ((step["action"] as? String) ?? (step["type"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch kind {
+        case "move":
+            guard let x = paramInt(step, "x"), let y = paramInt(step, "y") else {
+                return (false, completed, lastPtr, ["ok": false, "errorCode": "invalid_step", "completedStepIndex": idx, "error": "move 缺少坐标 x/y"])
+            }
+            let pt = CGPoint(x: originX + Double(x), y: originY + Double(y))
+            sendMouseMove(pid: pid, pt: pt, foreground: foreground)
+            lastPtr = [Int(pt.x.rounded()), Int(pt.y.rounded())]
+        case "click", "click_at", "double_click", "right_click":
+            guard let x = paramInt(step, "x"), let y = paramInt(step, "y") else {
+                return (false, completed, lastPtr, ["ok": false, "errorCode": "invalid_step", "completedStepIndex": idx, "error": "\(kind) 缺少坐标 x/y"])
+            }
+            let pt = CGPoint(x: originX + Double(x), y: originY + Double(y))
+            let isRight = (kind == "right_click")
+            let clicks = (kind == "double_click") ? 2 : 1
+            sendMouseClick(pid: pid, pt: pt, right: isRight, clicks: clicks, foreground: foreground)
+            lastPtr = [Int(pt.x.rounded()), Int(pt.y.rounded())]
+        case "drag":
+            let fromArr = paramIntArray(step, "from")
+            let toArr = paramIntArray(step, "to")
+            let fx = paramInt(step, "from_x") ?? (fromArr?.count == 2 ? fromArr![0] : nil)
+            let fy = paramInt(step, "from_y") ?? (fromArr?.count == 2 ? fromArr![1] : nil)
+            let tx = paramInt(step, "to_x") ?? (toArr?.count == 2 ? toArr![0] : nil)
+            let ty = paramInt(step, "to_y") ?? (toArr?.count == 2 ? toArr![1] : nil)
+            guard let x1 = fx, let y1 = fy, let x2 = tx, let y2 = ty else {
+                return (false, completed, lastPtr, ["ok": false, "errorCode": "invalid_step", "completedStepIndex": idx, "error": "drag 缺少起点或终点坐标"])
+            }
+            let p1 = CGPoint(x: originX + Double(x1), y: originY + Double(y1))
+            let p2 = CGPoint(x: originX + Double(x2), y: originY + Double(y2))
+            let segs = paramInt(step, "steps") ?? 8
+            sendMouseDrag(pid: pid, from: p1, to: p2, segments: segs, foreground: foreground)
+            lastPtr = [Int(p2.x.rounded()), Int(p2.y.rounded())]
+        case "scroll_at":
+            let x = paramInt(step, "x") ?? (row.bounds[2] / 2)
+            let y = paramInt(step, "y") ?? (row.bounds[3] / 2)
+            let delta = paramInt(step, "delta") ?? -120
+            let pt = CGPoint(x: originX + Double(x), y: originY + Double(y))
+            sendScrollWheel(pid: pid, pt: pt, delta: delta, foreground: foreground)
+            lastPtr = [Int(pt.x.rounded()), Int(pt.y.rounded())]
+        case "type_text":
+            let txt = (step["text"] as? String) ?? ""
+            sendUnicodeText(pid: pid, text: txt, foreground: foreground)
+        case "keypress":
+            let rawKey = (step["key"] as? String) ?? (step["keys"] as? String) ?? ""
+            guard let (code, flags) = parseKeyCombo(rawKey) else {
+                return (false, completed, lastPtr, ["ok": false, "errorCode": "unknown_key", "completedStepIndex": idx, "error": "未识别按键：\(rawKey)"])
+            }
+            sendKeyPress(pid: pid, keyCode: code, flags: flags, foreground: foreground)
+        case "wait_ms":
+            let ms = max(0, min(5000, paramInt(step, "ms") ?? 100))
+            usleep(useconds_t(ms * 1000))
+        default:
+            return (false, completed, lastPtr, ["ok": false, "errorCode": "unsupported_input_step", "completedStepIndex": idx, "error": "不支持的键鼠动作：\(kind)"])
+        }
+        completed = idx + 1
+    }
+    return (true, completed, lastPtr, nil)
+}
+
+func handleActInput(_ params: [String: Any]) -> [String: Any] {
+    guard let pidVal = paramInt(params, "pid"), let winNum = paramInt(params, "windowNumber") else {
+        return ["ok": false, "errorCode": "invalid_target", "inputOccupied": false, "focusStolenByApp": false, "error": "缺少目标窗口标识"]
+    }
+    guard AXIsProcessTrusted() else {
+        return [
+            "ok": false,
+            "errorCode": "accessibility_permission_required",
+            "permissionRequired": "accessibility",
+            "inputOccupied": false,
+            "focusStolenByApp": false,
+            "permissions": permissionStatus(),
+            "error": "尚未授予 Modot「辅助功能」权限，无法向 macOS 应用投递键鼠事件；请在「系统设置 → 隐私与安全性 → 辅助功能」勾选 Modot。",
+        ]
+    }
+    let pid = pid_t(pidVal)
+    let windowNumber = UInt32(winNum)
+    let steps = (params["steps"] as? [[String: Any]]) ?? []
+    guard !steps.isEmpty else {
+        return ["ok": false, "errorCode": "invalid_arguments", "inputOccupied": false, "focusStolenByApp": false, "error": "缺少待执行的输入步骤 steps"]
+    }
+    guard let row = findWindowRow(pid: pid, windowNumber: windowNumber) else {
+        return ["ok": false, "errorCode": "window_closed", "inputOccupied": false, "focusStolenByApp": false, "error": "目标窗口已关闭"]
+    }
+
+    let snapVer = (params["snapshot_version"] as? String) ?? ""
+    if !snapVer.isEmpty, let snap = snapshots.get(snapVer) {
+        if abs(snap.bounds[2] - row.bounds[2]) > 24 || abs(snap.bounds[3] - row.bounds[3]) > 24 {
+            return [
+                "ok": false,
+                "errorCode": "stale_snapshot",
+                "staleSnapshot": true,
+                "inputOccupied": false,
+                "focusStolenByApp": false,
+                "error": "目标窗口尺寸较上次观测已变化，请先重新调用 desktop_observe。",
+            ]
+        }
+    }
+
+    let relToWin = paramBool(params, "relative_to_window", defaultVal: true)
+    let restoreCursor = paramBool(params, "restore_cursor", defaultVal: true)
+    let restoreFocus = paramBool(params, "restore_focus", defaultVal: true)
+    let forceForeground = paramBool(params, "force_foreground", defaultVal: false)
+
+    // Default to Tier 2 pure-background CGEventPostToPid; only use Tier 3 foreground if explicitly requested.
+    var coopCtx: CooperativeContext? = nil
+    if forceForeground {
+        coopCtx = beginCooperativeForeground(pid: pid, row: row, restoreCursor: restoreCursor, restoreFocus: restoreFocus)
+    }
+
+    let (ok, completed, lastPtr, errObj) = executeInputSteps(
+        pid: pid, row: row, steps: steps, relativeToWindow: relToWin, foreground: forceForeground
+    )
+
+    var cursorRestored = false
+    var focusRestored = false
+    if let ctx = coopCtx {
+        (cursorRestored, focusRestored) = ctx.restore()
+    }
+
+    if !ok, var err = errObj {
+        err["inputOccupied"] = forceForeground
+        err["focusStolenByApp"] = coopCtx?.broughtForeground ?? false
+        return err
+    }
+
+    let broughtFg = coopCtx?.broughtForeground ?? false
+    var res: [String: Any] = [
+        "ok": true,
+        "status": forceForeground ? "completed_by_foreground_input" : "completed_by_background_pid",
+        "deliveryMode": forceForeground ? "cooperative_foreground" : "background_pid",
+        "inputOccupied": forceForeground,
+        "focusStolenByApp": broughtFg,
+        "broughtToForeground": broughtFg,
+        "completedStepIndex": completed,
+        "totalSteps": steps.count,
+        "title": row.title,
+        "windowBounds": windowBoundsDict(row.bounds),
+    ]
+    if let p = lastPtr { res["pointerXY"] = p }
+    if cursorRestored { res["cursorRestored"] = true }
+    if focusRestored { res["focusRestored"] = true }
+    return res
+}
+
+// MARK: - M4.2 Vision OCR Matching, Click Text & Scroll Read
+
+func matchOCRLines(_ lines: [[String: Any]], query: String, regionBounds: [Int]?, exact: Bool) -> [[String: Any]] {
+    let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !q.isEmpty else { return [] }
+    var hits: [[String: Any]] = []
+    for line in lines {
+        guard let rawText = line["text"] as? String,
+              let bounds = line["bounds"] as? [Int], bounds.count == 4,
+              let center = line["center"] as? [Int], center.count == 2 else { continue }
+        if let reg = regionBounds, reg.count == 4 {
+            if center[0] < reg[0] || center[0] > reg[0] + reg[2] || center[1] < reg[1] || center[1] > reg[1] + reg[3] {
+                continue
+            }
+        }
+        let lower = rawText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let score: Double
+        if lower == q {
+            score = 100.0
+        } else if exact {
+            continue
+        } else if lower.hasPrefix(q) || lower.hasSuffix(q) {
+            score = 86.0 - min(12.0, Double(max(0, lower.count - q.count)) * 0.5)
+        } else if lower.contains(q) {
+            score = 72.0 - min(18.0, Double(max(0, lower.count - q.count)) * 0.4)
+        } else {
+            continue
+        }
+        hits.append([
+            "text": rawText,
+            "matchedText": query,
+            "bounds": bounds,
+            "center": center,
+            "score": score,
+        ])
+    }
+    hits.sort { a, b in
+        let sa = (a["score"] as? Double) ?? 0.0
+        let sb = (b["score"] as? Double) ?? 0.0
+        if abs(sa - sb) > 0.01 { return sa > sb }
+        let ab = (a["bounds"] as? [Int]) ?? [0, 0, 0, 0]
+        let bb = (b["bounds"] as? [Int]) ?? [0, 0, 0, 0]
+        if abs(ab[1] - bb[1]) > 8 { return ab[1] < bb[1] }
+        return ab[0] < bb[0]
+    }
+    return hits
+}
+
+func handleActClickText(_ params: [String: Any]) -> [String: Any] {
+    guard let pidVal = paramInt(params, "pid"), let winNum = paramInt(params, "windowNumber") else {
+        return ["ok": false, "errorCode": "invalid_target", "inputOccupied": false, "focusStolenByApp": false, "error": "缺少目标窗口标识"]
+    }
+    let perms = permissionStatus()
+    if !((perms["accessibility"] as? Bool) ?? false) {
+        return [
+            "ok": false,
+            "errorCode": "accessibility_permission_required",
+            "permissionRequired": "accessibility",
+            "inputOccupied": false,
+            "focusStolenByApp": false,
+            "permissions": perms,
+            "error": "尚未授予 Modot「辅助功能」权限，无法执行点击文字；请在「系统设置 → 隐私与安全性 → 辅助功能」勾选 Modot。",
+        ]
+    }
+    if !((perms["screenRecording"] as? Bool) ?? false) {
+        return [
+            "ok": false,
+            "errorCode": "screen_recording_permission_required",
+            "permissionRequired": "screen_recording",
+            "inputOccupied": false,
+            "focusStolenByApp": false,
+            "permissions": perms,
+            "error": "尚未授予 Modot「屏幕录制」权限，无法抓取单窗画面进行 Vision OCR 定位；请在「系统设置 → 隐私与安全性 → 屏幕录制」勾选 Modot。",
+        ]
+    }
+    let pid = pid_t(pidVal)
+    let windowNumber = UInt32(winNum)
+    let query = ((params["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !query.isEmpty else {
+        return ["ok": false, "errorCode": "invalid_arguments", "inputOccupied": false, "focusStolenByApp": false, "error": "click_text 需要指定目标文字 text"]
+    }
+    guard let row = findWindowRow(pid: pid, windowNumber: windowNumber) else {
+        return ["ok": false, "errorCode": "window_closed", "inputOccupied": false, "focusStolenByApp": false, "error": "目标窗口已关闭"]
+    }
+
+    let action = ((params["action"] as? String) ?? "click_text").lowercased()
+    let textToType = (params["type_text"] as? String) ?? ""
+    let pressEnter = paramBool(params, "press_enter", defaultVal: false)
+    let selectAll = paramBool(params, "select_all", defaultVal: false)
+    let regionBounds = paramIntArray(params, "region_bounds")
+    let occurrence = paramInt(params, "occurrence")
+    let exact = paramBool(params, "exact", defaultVal: false)
+    let autoForeground = paramBool(params, "auto_foreground", defaultVal: true)
+    let verifyVisual = paramBool(params, "verify_visual_change", defaultVal: true)
+    let restoreCursor = paramBool(params, "restore_cursor", defaultVal: true)
+    let restoreFocus = paramBool(params, "restore_focus", defaultVal: true)
+
+    let tOcr = Date()
+    let (fullImgOpt, capErr) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: 0)
+    guard let fullImg = fullImgOpt else {
+        return ["ok": false, "errorCode": capErr ?? "capture_failed", "inputOccupied": false, "focusStolenByApp": false, "error": "无法抓取窗口画面：\(capErr ?? "unknown")"]
+    }
+    var ocrImg = fullImg
+    var originX = 0.0
+    var originY = 0.0
+    var refW = Double(row.bounds[2])
+    var refH = Double(row.bounds[3])
+    if let reg = regionBounds, reg.count == 4, let cropped = cropImage(fullImg, winBounds: row.bounds, crop: reg) {
+        ocrImg = cropped
+        originX = Double(reg[0])
+        originY = Double(reg[1])
+        refW = Double(reg[2])
+        refH = Double(reg[3])
+    }
+    let (ocrLines, _) = runVisionOCR(ocrImg, originX: originX, originY: originY, refW: refW, refH: refH)
+    let ocrMs = Int(Date().timeIntervalSince(tOcr) * 1000)
+    let hits = matchOCRLines(ocrLines, query: query, regionBounds: regionBounds, exact: exact)
+    if hits.isEmpty {
+        let sample = ocrLines.prefix(20).compactMap { $0["text"] as? String }
+        return [
+            "ok": false,
+            "errorCode": "text_not_found",
+            "inputOccupied": false,
+            "focusStolenByApp": false,
+            "ocrElapsedMs": ocrMs,
+            "visibleSample": sample,
+            "error": "当前实时画面未找到文字「\(query)」，未执行点击。",
+        ]
+    }
+
+    let chosen: [String: Any]
+    if let occ = occurrence {
+        if occ < 0 || occ >= hits.count {
+            return [
+                "ok": false,
+                "errorCode": "occurrence_out_of_range",
+                "inputOccupied": false,
+                "focusStolenByApp": false,
+                "candidateCount": hits.count,
+                "error": "occurrence=\(occ) 超出范围，当前共找到 \(hits.count) 处「\(query)」。",
+            ]
+        }
+        chosen = hits[occ]
+    } else if hits.count > 1,
+              let s0 = hits[0]["score"] as? Double, let s1 = hits[1]["score"] as? Double, (s0 - s1) < 8.0,
+              let c0 = hits[0]["center"] as? [Int], let c1 = hits[1]["center"] as? [Int],
+              (abs(c0[0] - c1[0]) > 24 || abs(c0[1] - c1[1]) > 12) {
+        let cands: [[String: Any]] = hits.prefix(8).enumerated().map { idx, h in
+            [
+                "index": idx,
+                "text": (h["text"] as? String) ?? "",
+                "bounds": (h["bounds"] as? [Int]) ?? [Int](),
+                "center": (h["center"] as? [Int]) ?? [Int](),
+            ]
+        }
+        return [
+            "ok": false,
+            "errorCode": "text_ambiguous",
+            "inputOccupied": false,
+            "focusStolenByApp": false,
+            "candidates": cands,
+            "error": "当前画面找到多处「\(query)」，请通过 region_bounds 或 occurrence（从 0 开始）明确指定目标。",
+        ]
+    } else {
+        chosen = hits[0]
+    }
+
+    let relCenter = (chosen["center"] as? [Int]) ?? [row.bounds[2] / 2, row.bounds[3] / 2]
+    let relBounds = (chosen["bounds"] as? [Int]) ?? [0, 0, 0, 0]
+    let clickKind: String
+    switch action {
+    case "double_click_text": clickKind = "double_click"
+    case "right_click_text": clickKind = "right_click"
+    default: clickKind = "click_at"
+    }
+
+    let hasTextInput = !textToType.isEmpty || pressEnter || selectAll
+    var steps: [[String: Any]] = [["action": clickKind, "x": relCenter[0], "y": relCenter[1]]]
+    if hasTextInput {
+        steps.append(["action": "wait_ms", "ms": 110])
+        if selectAll { steps.append(["action": "keypress", "key": "cmd+a"]) }
+        if !textToType.isEmpty { steps.append(["action": "type_text", "text": textToType]) }
+        if pressEnter { steps.append(["action": "keypress", "key": "enter"]) }
+    }
+
+    // Attempt Tier 2 pure-background CGEventPostToPid first (0 focus steal, 0 cursor jump).
+    _ = executeInputSteps(pid: pid, row: row, steps: steps, relativeToWindow: true, foreground: false)
+    var usedForeground = false
+    var broughtFg = false
+    var cursorRestored = false
+    var focusRestored = false
+    var screenChanged = true
+
+    if verifyVisual {
+        usleep(160_000)
+        let (afterBgImg, _) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: 0)
+        screenChanged = imagesVisuallyDifferent(fullImg, afterBgImg)
+        // If target app ignored background CGEventPostToPid and caller permits cooperative foreground fallback, run Tier 3.
+        if !screenChanged && autoForeground {
+            let ctx = beginCooperativeForeground(pid: pid, row: row, restoreCursor: restoreCursor, restoreFocus: restoreFocus)
+            _ = executeInputSteps(pid: pid, row: row, steps: steps, relativeToWindow: true, foreground: true)
+            usleep(120_000)
+            (cursorRestored, focusRestored) = ctx.restore()
+            usedForeground = true
+            broughtFg = ctx.broughtForeground
+            usleep(80_000)
+            let (afterFgImg, _) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: 0)
+            screenChanged = imagesVisuallyDifferent(fullImg, afterFgImg)
+        }
+    }
+
+    let absBounds = [row.bounds[0] + relBounds[0], row.bounds[1] + relBounds[1], relBounds[2], relBounds[3]]
+    let absPtr = [row.bounds[0] + relCenter[0], row.bounds[1] + relCenter[1]]
+    var res: [String: Any] = [
+        "ok": true,
+        "status": hasTextInput ? "clicked_and_typed_live_text" : "clicked_live_text",
+        "deliveryMode": usedForeground ? "cooperative_foreground" : "background_pid",
+        "liveVerified": true,
+        "screenChanged": screenChanged,
+        "inputOccupied": usedForeground,
+        "focusStolenByApp": broughtFg,
+        "broughtToForeground": broughtFg,
+        "matchedText": (chosen["matchedText"] as? String) ?? query,
+        "lineText": (chosen["text"] as? String) ?? "",
+        "relativeBounds": relBounds,
+        "relativeCenter": relCenter,
+        "elementBounds": absBounds,
+        "pointerXY": absPtr,
+        "title": row.title,
+        "windowBounds": windowBoundsDict(row.bounds),
+        "ocrElapsedMs": ocrMs,
+    ]
+    if cursorRestored { res["cursorRestored"] = true }
+    if focusRestored { res["focusRestored"] = true }
+    if !textToType.isEmpty { res["typedText"] = textToType }
+    if pressEnter { res["pressedEnter"] = true }
+    if selectAll { res["selectedAll"] = true }
+    return res
+}
+
+func handleActScrollRead(_ params: [String: Any]) -> [String: Any] {
+    guard let pidVal = paramInt(params, "pid"), let winNum = paramInt(params, "windowNumber") else {
+        return ["ok": false, "errorCode": "invalid_target", "inputOccupied": false, "focusStolenByApp": false, "error": "缺少目标窗口标识"]
+    }
+    let perms = permissionStatus()
+    if !((perms["screenRecording"] as? Bool) ?? false) {
+        return [
+            "ok": false,
+            "errorCode": "screen_recording_permission_required",
+            "permissionRequired": "screen_recording",
+            "inputOccupied": false,
+            "focusStolenByApp": false,
+            "permissions": perms,
+            "error": "尚未授予 Modot「屏幕录制」权限，无法执行滚动阅读；请在「系统设置 → 隐私与安全性 → 屏幕录制」勾选 Modot。",
+        ]
+    }
+    let pid = pid_t(pidVal)
+    let windowNumber = UInt32(winNum)
+    guard let row = findWindowRow(pid: pid, windowNumber: windowNumber) else {
+        return ["ok": false, "errorCode": "window_closed", "inputOccupied": false, "focusStolenByApp": false, "error": "目标窗口已关闭"]
+    }
+
+    let direction = ((params["direction"] as? String) ?? "down").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let pages = max(1, min(10, paramInt(params, "pages") ?? 3))
+    let regionBounds = paramIntArray(params, "region_bounds")
+    let settleMs = max(80, min(1500, paramInt(params, "settle_ms") ?? 260))
+    let wheelDelta = paramInt(params, "wheel_delta") ?? ((direction == "up") ? 360 : -360)
+
+    let scrollRelX: Int
+    let scrollRelY: Int
+    if let reg = regionBounds, reg.count == 4 {
+        scrollRelX = reg[0] + reg[2] / 2
+        scrollRelY = reg[1] + reg[3] / 2
+    } else {
+        scrollRelX = row.bounds[2] / 2
+        scrollRelY = row.bounds[3] / 2
+    }
+    let scrollPt = CGPoint(x: Double(row.bounds[0] + scrollRelX), y: Double(row.bounds[1] + scrollRelY))
+
+    var mergedTexts: [String] = []
+    var mergedLines: [[String: Any]] = []
+    var prevPageTexts: [String] = []
+    var pagesRead = 0
+    var reachedBoundary = false
+
+    for pageIdx in 0..<pages {
+        let (fullImgOpt, capErr) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: 0)
+        guard let fullImg = fullImgOpt else {
+            if pagesRead == 0 {
+                return ["ok": false, "errorCode": capErr ?? "capture_failed", "inputOccupied": false, "focusStolenByApp": false, "error": "无法抓取窗口画面：\(capErr ?? "unknown")"]
+            }
+            break
+        }
+        var targetImg = fullImg
+        var ox = 0.0
+        var oy = 0.0
+        var rw = Double(row.bounds[2])
+        var rh = Double(row.bounds[3])
+        if let reg = regionBounds, reg.count == 4, let cropped = cropImage(fullImg, winBounds: row.bounds, crop: reg) {
+            targetImg = cropped
+            ox = Double(reg[0])
+            oy = Double(reg[1])
+            rw = Double(reg[2])
+            rh = Double(reg[3])
+        }
+        let (lines, _) = runVisionOCR(targetImg, originX: ox, originY: oy, refW: rw, refH: rh)
+        let texts = lines.compactMap { $0["text"] as? String }
+        pagesRead += 1
+
+        if pageIdx == 0 {
+            mergedTexts = texts
+            mergedLines = lines
+        } else if texts == prevPageTexts {
+            reachedBoundary = true
+            break
+        } else if direction == "up" {
+            // Scrolling up into older history: find longest suffix of `texts` matching prefix of `mergedTexts`.
+            var overlap = 0
+            let maxCheck = min(12, min(texts.count, mergedTexts.count))
+            if maxCheck > 0 {
+                for k in stride(from: maxCheck, through: 1, by: -1) {
+                    if Array(texts.suffix(k)) == Array(mergedTexts.prefix(k)) {
+                        overlap = k
+                        break
+                    }
+                }
+            }
+            let newCount = max(0, texts.count - overlap)
+            if newCount > 0 {
+                mergedTexts = Array(texts.prefix(newCount)) + mergedTexts
+                mergedLines = Array(lines.prefix(newCount)) + mergedLines
+            }
+        } else {
+            // Scrolling down: find longest suffix of `mergedTexts` matching prefix of `texts`.
+            var overlap = 0
+            let maxCheck = min(12, min(texts.count, mergedTexts.count))
+            if maxCheck > 0 {
+                for k in stride(from: maxCheck, through: 1, by: -1) {
+                    if Array(mergedTexts.suffix(k)) == Array(texts.prefix(k)) {
+                        overlap = k
+                        break
+                    }
+                }
+            }
+            if overlap < texts.count {
+                mergedTexts.append(contentsOf: texts[overlap...])
+                mergedLines.append(contentsOf: lines[overlap...])
+            }
+        }
+        prevPageTexts = texts
+
+        if pageIdx + 1 < pages {
+            sendScrollWheel(pid: pid, pt: scrollPt, delta: wheelDelta, foreground: false)
+            usleep(useconds_t(settleMs * 1000))
+        }
+    }
+
+    return [
+        "ok": true,
+        "status": "scroll_read_completed",
+        "deliveryMode": "background_pid",
+        "direction": direction,
+        "pagesRead": pagesRead,
+        "reachedBoundary": reachedBoundary,
+        "ocrLineCount": mergedLines.count,
+        "ocrLines": mergedLines,
+        "ocrText": mergedTexts.joined(separator: "\n"),
+        "ocrEngine": "apple_vision",
+        "inputOccupied": false,
+        "focusStolenByApp": false,
+        "title": row.title,
+        "pointerXY": [Int(scrollPt.x.rounded()), Int(scrollPt.y.rounded())],
+        "windowBounds": windowBoundsDict(row.bounds),
+    ]
+}
+
+func handleFocus(_ params: [String: Any]) -> [String: Any] {
+    if paramBool(params, "clear", defaultVal: false) {
+        return ["ok": true, "cleared": true]
+    }
+    if paramBool(params, "raise", defaultVal: false),
+       let pidVal = paramInt(params, "pid"),
+       let winNum = paramInt(params, "windowNumber"),
+       let row = findWindowRow(pid: pid_t(pidVal), windowNumber: UInt32(winNum)) {
+        let pid = pid_t(pidVal)
+        let activated = NSRunningApplication(processIdentifier: pid)?.activate(options: []) ?? false
+        if let winEl = resolveAXWindow(pid: pid, row: row) {
+            _ = AXUIElementPerformAction(winEl, kAXRaiseAction as CFString)
+        }
+        return ["ok": true, "raised": activated, "focusStolenByApp": activated]
+    }
+    return ["ok": true, "skipped": true]
+}
+
 // MARK: - Dispatch Loop
 
 func dispatchRequest(method: String, params: [String: Any]) -> [String: Any] {
@@ -827,8 +1941,16 @@ func dispatchRequest(method: String, params: [String: Any]) -> [String: Any] {
         return handleObserveWindow(params)
     case "capture_frame":
         return handleCaptureFrame(params)
+    case "act_ax":
+        return handleActAX(params)
+    case "act_input":
+        return handleActInput(params)
+    case "act_click_text":
+        return handleActClickText(params)
+    case "act_scroll_read":
+        return handleActScrollRead(params)
     case "focus":
-        return ["ok": true, "skipped": true]
+        return handleFocus(params)
     default:
         return ["ok": false, "errorCode": "unsupported_method", "error": "未知的 macOS 桌面助手方法：\(method)"]
     }
@@ -853,7 +1975,7 @@ func runServer() {
                 writer.send(["id": reqId, "result": ["ok": true]])
                 return
             }
-            let targetPid: pid_t? = (params["pid"] as? Int).map { pid_t($0) }
+            let targetPid: pid_t? = paramInt(params, "pid").map { pid_t($0) }
             // Monitor frame sampling runs concurrently so it never blocks behind an action on another app.
             let queue = (method == "capture_frame" || method == "list_targets" || method == "permissions" || method == "ping")
                 ? pidQueues.queue(for: nil)

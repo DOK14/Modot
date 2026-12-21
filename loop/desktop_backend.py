@@ -785,6 +785,11 @@ class _MacHelperSession:
                     proc.wait(timeout=1.0)
                 except Exception:
                     pass
+            try:
+                if proc.stdout:
+                    proc.stdout.close()
+            except OSError:
+                pass
         self._fail_all_pending("macOS 桌面助手已停止")
 
 
@@ -915,9 +920,97 @@ class MacHostDesktopBackend(DesktopBackend):
             )
 
     def act(self, target_id: str, **kwargs) -> dict:
-        return dict(ok=False, errorCode="not_implemented", error="macOS 外置窗口动作将在 M4.2 启用")
+        try:
+            pid, win_num = self.parse_target(target_id)
+        except ValueError as exc:
+            return dict(ok=False, errorCode="invalid_target", error=str(exc))
+        action_l = str(kwargs.get("action") or "").strip().lower()
+        coop_on = bool(kwargs.get("cooperative", True))
+        should_stop = kwargs.get("should_stop")
+        with self._pid_lock(pid):
+            if action_l in {"click_text", "double_click_text", "right_click_text"}:
+                return self._helper.call(
+                    "act_click_text",
+                    {
+                        "pid": pid,
+                        "windowNumber": win_num,
+                        "action": action_l,
+                        "text": str(kwargs.get("text") or kwargs.get("anchor_text") or kwargs.get("name") or ""),
+                        "type_text": str(kwargs.get("type_text") or ""),
+                        "press_enter": bool(kwargs.get("press_enter", False)),
+                        "select_all": bool(kwargs.get("select_all", False)),
+                        "region_bounds": kwargs.get("region_bounds"),
+                        "occurrence": kwargs.get("occurrence"),
+                        "exact": bool(kwargs.get("exact", False)),
+                        "snapshot_version": str(kwargs.get("snapshot_version") or ""),
+                        "auto_foreground": bool(kwargs.get("auto_foreground", coop_on)),
+                        "restore_cursor": bool(kwargs.get("restore_cursor", True)),
+                        "restore_focus": bool(kwargs.get("restore_focus", coop_on)),
+                        "verify_visual_change": bool(kwargs.get("verify_visual_change", True)),
+                    },
+                    timeout=float(kwargs.get("timeout") or 30.0),
+                    should_stop=should_stop,
+                )
+            if action_l == "scroll_read":
+                return self._helper.call(
+                    "act_scroll_read",
+                    {
+                        "pid": pid,
+                        "windowNumber": win_num,
+                        "direction": str(kwargs.get("direction") or kwargs.get("value") or "down"),
+                        "pages": int(kwargs.get("pages") or 3),
+                        "region_bounds": kwargs.get("region_bounds"),
+                        "wheel_delta": kwargs.get("delta"),
+                        "settle_ms": int(kwargs.get("settle_ms") or 260),
+                    },
+                    timeout=float(kwargs.get("timeout") or 50.0),
+                    should_stop=should_stop,
+                )
+            if kwargs.get("input_steps"):
+                return self._helper.call(
+                    "act_input",
+                    {
+                        "pid": pid,
+                        "windowNumber": win_num,
+                        "steps": kwargs["input_steps"],
+                        "relative_to_window": bool(kwargs.get("relative_to_window", True)),
+                        "snapshot_version": str(kwargs.get("snapshot_version") or ""),
+                        "restore_cursor": bool(kwargs.get("restore_cursor", True)),
+                        "restore_focus": bool(kwargs.get("restore_focus", coop_on)),
+                        "force_foreground": bool(kwargs.get("force_foreground", False)),
+                    },
+                    timeout=float(kwargs.get("timeout") or 45.0),
+                    should_stop=should_stop,
+                )
+            return self._helper.call(
+                "act_ax",
+                {
+                    "pid": pid,
+                    "windowNumber": win_num,
+                    "action": action_l,
+                    "snapshot_version": str(kwargs.get("snapshot_version") or ""),
+                    "element_id": str(kwargs.get("element_id") or ""),
+                    "aid": str(kwargs.get("aid") or ""),
+                    "name": str(kwargs.get("name") or ""),
+                    "value": str(kwargs.get("value") or ""),
+                },
+                timeout=float(kwargs.get("timeout") or 15.0),
+                should_stop=should_stop,
+            )
 
     def focus(self, target_id: str, payload: dict) -> dict:
+        if not self.available():
+            return dict(ok=True, skipped=True)
+        if isinstance(payload, dict) and payload.get("raise") and target_id:
+            try:
+                pid, win_num = self.parse_target(target_id)
+            except ValueError:
+                return dict(ok=True, skipped=True)
+            return self._helper.call(
+                "focus",
+                {"pid": pid, "windowNumber": win_num, "raise": True},
+                timeout=3.0,
+            )
         return dict(ok=True, skipped=True)
 
     def close(self) -> None:

@@ -1,0 +1,575 @@
+"""Tests for M4.1 + M4.2 macOS native Swift desktop backend, concurrency, permissions, and routes."""
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import textwrap
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from loop import desktop_backend as DB
+from loop import desktop_tools as DT
+
+
+MOCK_HELPER_CODE = textwrap.dedent(r"""
+import json
+import os
+import sys
+import threading
+import time
+
+state = {
+    "accessibility": True,
+    "screenRecording": True,
+    "targets": [
+        {
+            "targetId": "mac:101:202",
+            "backend": "mac_host_desktop",
+            "isolatedInput": False,
+            "pid": 101,
+            "windowNumber": 202,
+            "appName": "Calculator",
+            "bundleId": "com.apple.calculator",
+            "title": "Calculator",
+            "state": "visible_background",
+            "bounds": [100, 120, 320, 480],
+            "processExe": "/System/Applications/Calculator.app/Contents/MacOS/Calculator",
+        }
+    ],
+}
+
+write_lock = threading.Lock()
+
+
+def send(req_id, result):
+    line = json.dumps({"id": req_id, "result": result}, ensure_ascii=False) + "\n"
+    with write_lock:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+
+
+def perms():
+    return {
+        "accessibility": state["accessibility"],
+        "screenRecording": state["screenRecording"],
+        "accessibilitySettingsUrl": "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+        "screenRecordingSettingsUrl": "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+    }
+
+
+def handle(req_id, method, params):
+    if method == "ping":
+        send(req_id, {"ok": True, "platform": "darwin", "permissions": perms()})
+        return
+    if method == "set_mock_state":
+        for k, v in params.items():
+            state[k] = v
+        send(req_id, {"ok": True})
+        return
+    if method == "permissions":
+        send(req_id, {"ok": True, "permissions": perms()})
+        return
+    if method == "open_permission_settings":
+        kind = params.get("kind") or "accessibility"
+        url = (
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+            if kind in {"screen_recording", "screenRecording"}
+            else "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        )
+        send(req_id, {"ok": True, "opened": True, "url": url, "permissions": perms()})
+        return
+    if method == "list_targets":
+        send(req_id, {"ok": True, "targets": state["targets"], "permissions": perms()})
+        return
+    if method == "capture_frame":
+        send(req_id, {
+            "ok": True,
+            "mime": "image/jpeg",
+            "width": 320,
+            "height": 480,
+            "dataUrl": "data:image/jpeg;base64,/9j/4AAQSkZJRg==",
+            "title": "Calculator",
+            "windowState": "visible_background",
+            "windowBounds": [100, 120, 320, 480],
+        })
+        return
+    if method == "observe_window":
+        send(req_id, {
+            "ok": True,
+            "targetId": f"mac:{params['pid']}:{params['windowNumber']}",
+            "executionBackend": "mac_host_desktop",
+            "isolatedInput": False,
+            "snapshotVersion": "mac_0001",
+            "title": "Calculator",
+            "app": "Calculator",
+            "appName": "Calculator",
+            "windowState": "visible_background",
+            "bounds": [100, 120, 320, 480],
+            "windowBounds": {"x": 100, "y": 120, "w": 320, "h": 480},
+            "viewport": {"width": 320, "height": 480, "w": 320, "h": 480},
+            "controlCount": 2,
+            "controls": [
+                {"elementId": "mac_el_0", "role": "Button", "name": "2", "patterns": ["Invoke"], "bounds": [10, 200, 50, 50]},
+                {"elementId": "mac_el_1", "role": "PasswordEdit", "name": "Password", "isPassword": True, "patterns": ["Value"], "bounds": [10, 260, 180, 32]},
+            ],
+            "ocrLines": [{"text": "Calculator", "bounds": [10, 10, 120, 24], "center": [70, 22], "confidence": 0.99}],
+            "ocrLineCount": 1,
+            "ocrText": "Calculator",
+            "ocrEngine": "apple_vision",
+            "permissions": perms(),
+        })
+        return
+    if method == "act_ax":
+        t0 = time.monotonic()
+        act = params.get("action") or ""
+        if act == "slow_sleep":
+            time.sleep(float(params.get("value") or 0.25))
+        if params.get("element_id") == "mac_el_1" and act == "set_value":
+            send(req_id, {
+                "ok": False,
+                "errorCode": "secure_input_protected",
+                "inputOccupied": False,
+                "focusStolenByApp": False,
+                "error": "AXSecureTextField protected",
+            })
+            return
+        t1 = time.monotonic()
+        send(req_id, {
+            "ok": True,
+            "status": "control_acted",
+            "action": act,
+            "deliveryMode": "ax_background",
+            "inputOccupied": False,
+            "focusStolenByApp": False,
+            "verifiedValue": params.get("value") if act == "set_value" else None,
+            "valueMatched": True if act == "set_value" else None,
+            "startedAt": t0,
+            "finishedAt": t1,
+            "pid": params.get("pid"),
+            "windowNumber": params.get("windowNumber"),
+            "title": "Calculator",
+            "elementBounds": [110, 320, 50, 50],
+            "pointerXY": [135, 345],
+            "windowBounds": {"x": 100, "y": 120, "w": 320, "h": 480},
+        })
+        return
+    if method == "act_input":
+        fg = bool(params.get("force_foreground"))
+        send(req_id, {
+            "ok": True,
+            "status": "completed_by_foreground_input" if fg else "completed_by_background_pid",
+            "deliveryMode": "cooperative_foreground" if fg else "background_pid",
+            "inputOccupied": fg,
+            "focusStolenByApp": fg,
+            "completedStepIndex": len(params.get("steps") or []),
+            "totalSteps": len(params.get("steps") or []),
+            "stepsEcho": params.get("steps"),
+            "title": "Calculator",
+            "windowBounds": {"x": 100, "y": 120, "w": 320, "h": 480},
+        })
+        return
+    if method == "act_click_text":
+        send(req_id, {
+            "ok": True,
+            "status": "clicked_and_typed_live_text" if params.get("type_text") else "clicked_live_text",
+            "deliveryMode": "cooperative_foreground",
+            "liveVerified": True,
+            "screenChanged": True,
+            "inputOccupied": True,
+            "focusStolenByApp": True,
+            "broughtToForeground": True,
+            "focusRestored": True,
+            "cursorRestored": True,
+            "matchedText": params.get("text"),
+            "typedText": params.get("type_text"),
+            "selectedAll": bool(params.get("select_all")),
+            "pressedEnter": bool(params.get("press_enter")),
+            "title": "Notes",
+            "windowBounds": {"x": 100, "y": 120, "w": 600, "h": 500},
+        })
+        return
+    if method == "act_scroll_read":
+        send(req_id, {
+            "ok": True,
+            "status": "scroll_read_completed",
+            "deliveryMode": "background_pid",
+            "direction": params.get("direction"),
+            "pagesRead": int(params.get("pages") or 3),
+            "reachedBoundary": True,
+            "ocrLineCount": 2,
+            "ocrLines": [{"text": "Line 1"}, {"text": "Line 2"}],
+            "ocrText": "Line 1\nLine 2",
+            "ocrEngine": "apple_vision",
+            "inputOccupied": False,
+            "focusStolenByApp": False,
+            "title": "Notes",
+            "windowBounds": {"x": 100, "y": 120, "w": 600, "h": 500},
+        })
+        return
+    if method == "focus":
+        send(req_id, {"ok": True, "raised": bool(params.get("raise")), "focusStolenByApp": bool(params.get("raise"))})
+        return
+    send(req_id, {"ok": False, "errorCode": "unsupported_method", "error": method})
+
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    req_id = req.get("id", "")
+    method = req.get("method", "")
+    params = req.get("params") or {}
+    if method == "shutdown":
+        send(req_id, {"ok": True})
+        break
+    threading.Thread(target=handle, args=(req_id, method, params), daemon=True).start()
+""")
+
+
+class _CrossPlatformMockSession(DB._MacHelperSession):
+    """Spawns the mock Python helper script via real OS pipes on both POSIX and Windows."""
+
+    def __init__(self, script_path: Path):
+        super().__init__()
+        self._script_path = script_path
+
+    def _ensure_started(self):
+        if os.name == "posix":
+            return super()._ensure_started()
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return self._proc, None
+            proc = subprocess.Popen(
+                [sys.executable, "-u", str(self._script_path)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            self._proc = proc
+            reader = threading.Thread(target=self._read_loop, args=(proc,), daemon=True)
+            reader.start()
+            self._reader = reader
+            return proc, None
+
+
+class MacHostDesktopBackendTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._script = Path(self._tmp.name) / "mock_mac_desktop.py"
+        shebang = f"#!{sys.executable}\n" if os.name == "posix" else ""
+        self._script.write_text(shebang + MOCK_HELPER_CODE, encoding="utf-8")
+        if os.name == "posix":
+            self._script.chmod(self._script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        self._prev_env = os.environ.get("MODOT_MAC_DESKTOP_BIN")
+        os.environ["MODOT_MAC_DESKTOP_BIN"] = str(self._script)
+        self.session = _CrossPlatformMockSession(self._script)
+        self.backend = DB.MacHostDesktopBackend(helper=self.session)
+
+    def tearDown(self):
+        self.backend.close()
+        if self._prev_env is None:
+            os.environ.pop("MODOT_MAC_DESKTOP_BIN", None)
+        else:
+            os.environ["MODOT_MAC_DESKTOP_BIN"] = self._prev_env
+        self._tmp.cleanup()
+
+    def test_target_ownership_and_parsing(self):
+        self.assertTrue(self.backend.owns_target("mac:123:456"))
+        self.assertFalse(self.backend.owns_target("win:1a2b"))
+        self.assertFalse(self.backend.owns_target("tab:1"))
+        self.assertEqual(self.backend.parse_target("mac:123:456"), (123, 456))
+        for bad in ("", "win:123", "mac:123", "mac:0:1", "mac:1:0", "mac:-1:2", "mac:abc:def"):
+            with self.assertRaises(ValueError):
+                self.backend.parse_target(bad)
+        self.assertIs(DB.resolve_backend("mac:101:202"), DB.mac_host_backend())
+
+    def test_permission_status_matrix_and_deeplink(self):
+        with mock.patch.object(DB.sys, "platform", "darwin"):
+            self.assertTrue(self.backend.available())
+            for ax, sc, expected in (
+                (False, False, "permissions_missing"),
+                (False, True, "accessibility_missing"),
+                (True, False, "screen_recording_missing"),
+                (True, True, "ready"),
+            ):
+                self.session.call("set_mock_state", {"accessibility": ax, "screenRecording": sc})
+                items, st = self.backend.list_targets_with_status()
+                self.assertEqual(len(items), 1)
+                self.assertEqual(st["status"], expected)
+                self.assertEqual(st["permissions"]["accessibility"], ax)
+                self.assertEqual(st["permissions"]["screenRecording"], sc)
+
+            p = self.backend.permissions()
+            self.assertTrue(p["ok"])
+            self.assertIn("accessibilitySettingsUrl", p["permissions"])
+
+            opened_ax = self.backend.open_permission_settings("accessibility")
+            self.assertTrue(opened_ax["opened"])
+            self.assertIn("Privacy_Accessibility", opened_ax["url"])
+
+            opened_sc = self.backend.open_permission_settings("screen_recording")
+            self.assertTrue(opened_sc["opened"])
+            self.assertIn("Privacy_ScreenCapture", opened_sc["url"])
+
+    def test_observe_and_capture_monitor_frame(self):
+        with mock.patch.object(DB.sys, "platform", "darwin"):
+            obs = self.backend.observe("mac:101:202", capture="window", ocr="always")
+            self.assertTrue(obs["ok"])
+            self.assertEqual(obs["snapshotVersion"], "mac_0001")
+            self.assertEqual(obs["executionBackend"], "mac_host_desktop")
+            self.assertEqual(obs["ocrEngine"], "apple_vision")
+            self.assertEqual(obs["controlCount"], 2)
+
+            frame = self.backend.capture_monitor_frame("mac:101:202", max_width=784)
+            self.assertTrue(frame["ok"])
+            self.assertEqual(frame["mime"], "image/jpeg")
+            self.assertTrue(frame["dataUrl"].startswith("data:image/jpeg;base64,"))
+
+    def test_m42_action_routing_and_secure_field_guard(self):
+        with mock.patch.object(DB.sys, "platform", "darwin"):
+            # Tier 1 AX invoke
+            r_ax = self.backend.act("mac:101:202", action="invoke", snapshot_version="mac_0001", element_id="mac_el_0")
+            self.assertTrue(r_ax["ok"])
+            self.assertEqual(r_ax["deliveryMode"], "ax_background")
+            self.assertFalse(r_ax["focusStolenByApp"])
+
+            # Tier 1 AX set_value on AXSecureTextField refused
+            r_sec = self.backend.act(
+                "mac:101:202", action="set_value", snapshot_version="mac_0001", element_id="mac_el_1", value="secret"
+            )
+            self.assertFalse(r_sec["ok"])
+            self.assertEqual(r_sec["errorCode"], "secure_input_protected")
+
+            # Tier 2 background CGEventPostToPid input_steps
+            steps = [{"action": "click_at", "x": 50, "y": 60}, {"action": "type_text", "text": "hello"}]
+            r_inp = self.backend.act("mac:101:202", action="click_at", input_steps=steps)
+            self.assertTrue(r_inp["ok"])
+            self.assertEqual(r_inp["deliveryMode"], "background_pid")
+            self.assertFalse(r_inp["focusStolenByApp"])
+            self.assertEqual(r_inp["completedStepIndex"], 2)
+
+            # Tier 3 click_text cooperative foreground fallback honest reporting
+            r_txt = self.backend.act(
+                "mac:101:202",
+                action="click_text",
+                text="Search",
+                select_all=True,
+                type_text="Modot",
+                press_enter=True,
+            )
+            self.assertTrue(r_txt["ok"])
+            self.assertTrue(r_txt["focusStolenByApp"])
+            self.assertTrue(r_txt["focusRestored"])
+            self.assertTrue(r_txt["cursorRestored"])
+            self.assertTrue(r_txt["selectedAll"])
+            self.assertTrue(r_txt["pressedEnter"])
+
+            # Scroll read
+            r_sr = self.backend.act("mac:101:202", action="scroll_read", direction="up", pages=4)
+            self.assertTrue(r_sr["ok"])
+            self.assertEqual(r_sr["direction"], "up")
+            self.assertEqual(r_sr["pagesRead"], 4)
+            self.assertFalse(r_sr["focusStolenByApp"])
+
+            # Explicit raise vs non-intrusive focus
+            self.assertEqual(self.backend.focus("mac:101:202", {"clear": True}), {"ok": True, "skipped": True})
+            r_focus = self.backend.focus("mac:101:202", {"raise": True})
+            self.assertTrue(r_focus["ok"])
+            self.assertTrue(r_focus["raised"])
+
+    def test_cross_app_parallel_and_same_app_serial(self):
+        with mock.patch.object(DB.sys, "platform", "darwin"):
+            # Warm up helper process first
+            self.assertTrue(self.backend.permissions()["ok"])
+
+            # 1. Cross-app (different PIDs 201 vs 202) should overlap in time
+            results_diff: list[dict] = []
+            t0 = time.monotonic()
+
+            def run_call(tid, out):
+                out.append(self.backend.act(tid, action="slow_sleep", value="0.28"))
+
+            th1 = threading.Thread(target=run_call, args=("mac:201:1", results_diff))
+            th2 = threading.Thread(target=run_call, args=("mac:202:2", results_diff))
+            th1.start()
+            th2.start()
+            # Also verify capture_monitor_frame runs concurrently without blocking behind PID 201 lock!
+            time.sleep(0.05)
+            f0 = time.monotonic()
+            frame = self.backend.capture_monitor_frame("mac:201:1")
+            f_elapsed = time.monotonic() - f0
+            self.assertTrue(frame["ok"])
+            self.assertLess(f_elapsed, 0.20, "monitor frame must not stall behind slow action")
+            th1.join()
+            th2.join()
+            diff_elapsed = time.monotonic() - t0
+            self.assertEqual(len(results_diff), 2)
+            self.assertTrue(all(r.get("ok") for r in results_diff))
+            self.assertLess(diff_elapsed, 0.50, f"cross-app calls should run in parallel, took {diff_elapsed:.3f}s")
+
+            # 2. Same-app (same PID 301, two windows) MUST serialize via _pid_lock
+            results_same: list[dict] = []
+            s0 = time.monotonic()
+            th3 = threading.Thread(target=run_call, args=("mac:301:1", results_same))
+            th4 = threading.Thread(target=run_call, args=("mac:301:2", results_same))
+            th3.start()
+            th4.start()
+            th3.join()
+            th4.join()
+            same_elapsed = time.monotonic() - s0
+            self.assertEqual(len(results_same), 2)
+            self.assertGreaterEqual(same_elapsed, 0.50, f"same-PID calls must serialize, took {same_elapsed:.3f}s")
+            ordered = sorted(results_same, key=lambda r: r["startedAt"])
+            self.assertGreaterEqual(ordered[1]["startedAt"], ordered[0]["finishedAt"] - 0.02)
+
+    def test_should_stop_cancels_inflight_call(self):
+        with mock.patch.object(DB.sys, "platform", "darwin"):
+            self.assertTrue(self.backend.permissions()["ok"])
+            stop_flag = [False]
+
+            def trigger_stop():
+                time.sleep(0.12)
+                stop_flag[0] = True
+
+            threading.Thread(target=trigger_stop, daemon=True).start()
+            t0 = time.monotonic()
+            res = self.backend.act(
+                "mac:401:1",
+                action="slow_sleep",
+                value="4.0",
+                should_stop=lambda: stop_flag[0],
+            )
+            elapsed = time.monotonic() - t0
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["errorCode"], "stopped")
+            self.assertLess(elapsed, 1.2)
+
+    def test_desktop_tools_routes_and_privacy_trim(self):
+        raw_targets = [
+            {
+                "targetId": "mac:101:1",
+                "backend": "mac_host_desktop",
+                "appName": "1Password",
+                "title": "1Password Vault - Secret",
+                "state": "visible_background",
+                "pid": 101,
+                "processExe": "/Applications/1Password.app/Contents/MacOS/1Password",
+            },
+            {
+                "targetId": "mac:102:2",
+                "backend": "mac_host_desktop",
+                "appName": "Calculator",
+                "title": "Calculator",
+                "state": "visible",
+                "pid": 102,
+                "processExe": "/System/Applications/Calculator.app/Contents/MacOS/Calculator",
+            },
+        ]
+        trimmed, did_trim = DT._trim_empty_query_targets(raw_targets, "")
+        self.assertTrue(did_trim)
+        self.assertEqual(trimmed[0]["title"], DT._REDACTED_SENSITIVE_TITLE)
+        self.assertNotIn("pid", trimmed[0])
+        self.assertNotIn("processExe", trimmed[0])
+        self.assertEqual(trimmed[1]["title"], "Calculator")
+        self.assertEqual(trimmed[1]["pid"], 102)
+
+        with mock.patch.object(DB.sys, "platform", "darwin"), \
+             mock.patch.object(DT.sys, "platform", "darwin"), \
+             mock.patch.object(DB, "_MAC_HOST_DESKTOP", self.backend):
+            code, payload = DT.route("GET", ["permissions"], {}, {})
+            self.assertEqual(code, 200)
+            self.assertTrue(payload["ok"])
+            self.assertTrue(payload["permissions"]["accessibility"])
+
+            code2, payload2 = DT.route(
+                "POST", ["open-permission-settings"], {}, {"kind": "screen_recording"}
+            )
+            self.assertEqual(code2, 200)
+            self.assertTrue(payload2["opened"])
+            self.assertIn("Privacy_ScreenCapture", payload2["url"])
+
+            # Exercise full live monitor-frame route with an active mac: focus state
+            from loop import paths as P
+            data_root = Path(self._tmp.name) / "data"
+            sdir = data_root / "runs" / "conv-mac-1"
+            DT._save_focus(
+                sdir,
+                {
+                    "active": True,
+                    "stage": "acting",
+                    "targetId": "mac:101:202",
+                    "title": "Calculator",
+                },
+            )
+            with mock.patch.object(P, "data_root", return_value=data_root):
+                DT._MONITOR_FRAME_CACHE.clear()
+                code3, payload3 = DT.route(
+                    "GET", ["monitor-frame"], {"conversationId": ["conv-mac-1"], "live": ["1"]}, {}
+                )
+                self.assertEqual(code3, 200)
+                self.assertTrue(payload3["ok"])
+                self.assertTrue(payload3["live"])
+                self.assertEqual(payload3["mime"], "image/jpeg")
+                self.assertEqual(payload3["focus"]["overlayVisibility"], "occluded")
+
+                code4, payload4 = DT.route("GET", ["monitor-frame"], {}, {})
+                self.assertEqual(code4, 404)
+
+    def test_swift_source_and_packaging_invariants(self):
+        import re
+        swift_path = ROOT / "bin" / "modot-mac-desktop.swift"
+        self.assertTrue(swift_path.is_file())
+        src = swift_path.read_text(encoding="utf-8")
+        for required in (
+            "AXIsProcessTrusted",
+            "CGPreflightScreenCaptureAccess",
+            "AXManualAccessibility",
+            "SCShareableContent",
+            "SCScreenshotManager",
+            "VNRecognizeTextRequest",
+            "AXSecureTextField",
+            "secure_input_protected",
+            ".postToPid(",
+            "kAXPressAction",
+            "kAXValueAttribute",
+            "handleActAX",
+            "handleActInput",
+            "handleActClickText",
+            "handleActScrollRead",
+        ):
+            self.assertIn(required, src, f"missing expected symbol/handler in Swift helper: {required}")
+        # Never use private SPI or invalid Swift C-function call or untyped subscript `dict["k"] ?? []`
+        self.assertNotIn("_AXUIElementGetWindow", src)
+        self.assertNotIn("CGEventPostToPid(", src)
+        self.assertIsNone(re.search(r'\]\s*\?\?\s*\[\]', src), "untyped `subscript ?? []` fails Swift type inference")
+
+        manifest = json.loads((ROOT / "desktop" / "release-files.json").read_text(encoding="utf-8"))
+        self.assertIn("bin/modot-mac-desktop.swift", manifest["backend"])
+
+        build_js = (ROOT / "desktop" / "scripts" / "build-macos.cjs").read_text(encoding="utf-8")
+        self.assertIn("compileMacDesktopHelper", build_js)
+        self.assertIn("arm64-apple-macos14.0", build_js)
+        self.assertIn("-swift-version", build_js)
+
+        monitor_js = (ROOT / "desktop" / "desktop-monitor.cjs").read_text(encoding="utf-8")
+        self.assertIn("mac:", monitor_js)
+        self.assertIn("setVisibleOnAllWorkspaces", monitor_js)
+
+        dock_tsx = (ROOT / "desktop" / "renderer-v2" / "src" / "BackgroundTasksDock.tsx").read_text(encoding="utf-8")
+        self.assertIn('startsWith("mac:")', dock_tsx)
+
+
+if __name__ == "__main__":
+    unittest.main()
