@@ -536,6 +536,7 @@ def snapshot(ident, *, current_attachment_ids=None):
                 "path": r["path"],
                 "write": r["id"] == checkout_id or r.get("write", False),
                 "execute": r["id"] == checkout_id or r.get("execute", False),
+                **({"originResourceId": r["originResourceId"]} if r.get("originResourceId") else {}),
                 **({"mime": r["mime"]} if "mime" in r else {}),
                 **({"copiedFrom": r["copiedFrom"]} if "copiedFrom" in r else {}),
                 **({"storage": reference["storage"], "bytes": r["bytes"],
@@ -777,8 +778,23 @@ def active_code_id(thread, resource_id):
     return allocations.get(resource_id, resource_id)
 
 
+def resolve_subtask_resource_id(thread, resource_id):
+    """在隔离子任务已冻结的派生范围内，允许用父任务原资源 ID 映射到子任务派生资源 ID。"""
+    if not thread or not thread.get("subtaskOf") or not resource_id:
+        return resource_id
+    if resource_id in thread.get("resourceIds", []):
+        return resource_id
+    selected_scope = _scope(thread)
+    matches = [
+        item["id"] for item in selected_scope["resources"]
+        if item.get("originResourceId") == resource_id
+    ]
+    return matches[0] if len(matches) == 1 else resource_id
+
+
 def _read_scope(conversation_id, resource_id):
     t = conversation(conversation_id)
+    resource_id = resolve_subtask_resource_id(t, resource_id)
     from .subtasks import validate_child
     validate_child(conversation_id, resource_id)
     selected_scope = _scope(t)
@@ -822,6 +838,7 @@ def _read_document(ident, item, locator, offset):
 def read_resource(conversation_id, resource_id, path=None, offset=0, *, confirm=False, line=None, video=None,
                   image_only=False, view=None, text_page=None, stopped=None, defer_video=False, max_bytes=None):
     t, snap, r, root = _read_scope(conversation_id, resource_id)
+    resource_id = r["id"]
     historical_attachment = _is_historical_attachment(conversation_id, snap, r)
     result = _read_resource_inner(
         t, snap, r, root, conversation_id, resource_id, path, offset,

@@ -405,7 +405,7 @@ def tool_read(root, before=None, active_before=None):
             raise W.Problem("wrong_source", "项目动态需要当前会话身份", 403)
         project, resources = _scope(thread["id"], captured=True)
         if not project:
-            raise W.Problem("no_project", "当前会话未加入项目", 404)
+            raise W.Problem("no_project", "当前为独立会话（未加入项目），项目动态仅在项目会话中可用", 404)
         with database() as db:
             value = _run_rows(db, project, _cursor(before), _cursor(active_before), 8)
             notices = _pending(db, project, thread["id"], resources, 9)

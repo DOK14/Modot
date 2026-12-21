@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 
 from . import code_service as C, evidence, workbench as W
 from .tools import Tool
@@ -139,8 +140,36 @@ _ARTIFACTS_PLAYBOOK = (
     '省略 artifact_id 调 read_artifact() 可列出本会话全部已发布成果摘要；需要发布交付报告或产物版本时调用 publish_artifact。'
     '对已完成的 MP4 成果，调 read_artifact(artifact_id=..., video={start_seconds, end_seconds, frame_count}) 可抽帧自检画面。'
     '需要将满意成果落盘到项目时，调 export_artifact_to_project(artifact_id, relative_path) 走标准可回滚暂存写入（对 MP4 传 frame_seconds 可直接导出无水印单帧封面图，覆盖已有文件须显式 replace_existing=true）。'
-    '生图、生视频、查询或取消视频任务请按需打开 media 工具组。'
+    '如需图片变换（以及已配置对应模型时的生图/生视频），请按需打开 media 工具组。'
 )
+
+def _media_group_metadata(media_tools):
+    tools = set(media_tools or ())
+    has_img = 'generate_image' in tools
+    has_vid = 'generate_video' in tools
+    has_tx = 'transform_image' in tools
+    hint_parts = []
+    if has_img:
+        hint_parts.append('生图')
+    if has_vid:
+        hint_parts.append('生视频')
+    if has_tx:
+        hint_parts.append('改图（裁剪/缩放/转格式）')
+    hint = f'media={"/".join(hint_parts)}；' if hint_parts else ''
+    guide_parts = []
+    if has_img:
+        guide_parts.append('生图用 generate_image')
+    if has_vid:
+        guide_parts.append('生视频用 generate_video（查询进度用 read_video_generation，取消用 cancel_video_generation）')
+    if has_tx:
+        guide_parts.append('图片变换（裁剪/缩放/转格式，需传入已有附件或已发布成果引用，不直接覆盖本地原文件）用 transform_image')
+    missing = [label for flag, label in ((has_img, '生图'), (has_vid, '生视频')) if not flag]
+    guide = '；'.join(guide_parts) + '。' if guide_parts else ''
+    if missing:
+        guide += f'当前未配置{"/".join(missing)}模型，故未暴露对应生成工具（在设置中配置支持模型后可用）。'
+    guide += '需要将成果落盘到项目目录或对 MP4 抽帧自检时，请按需打开 artifacts 工具组使用 read_artifact / export_artifact_to_project。'
+    return hint, guide
+
 
 _MEDIA_PLAYBOOK = (
     '生图用 generate_image，生视频用 generate_video，改图（裁剪/缩放/转格式）用 transform_image；'
@@ -646,6 +675,13 @@ class ExecutorCore:
         media_tools = advertised & {'generate_image','generate_video','read_video_generation','cancel_video_generation','transform_image'}
         if media_tools:
             groups['media'] = media_tools
+        try:
+            from . import projects as _P, project_activity as _PA
+            _thread = _P.conversation(self.session.dir.name)
+            if not _PA.project_id(_thread):
+                groups['history'].discard('read_project_activity')
+        except W.Problem:
+            pass
         if getattr(self.session, 'continuous_delegation', False):
             groups.pop('subtasks')
         groups['workspace'].update(advertised & {
@@ -815,12 +851,13 @@ class ExecutorCore:
                     notice=('该工具组已就绪，定义已可用；实际调用仍核对当前授权。' if was_enabled
                             else '定义将在下次请求提供；实际调用仍核对当前授权。'),
                 )
+            media_hint_live, media_guide_live = _media_group_metadata(groups.get('media'))
             machine_guides = {
                 'applications': _APPLICATIONS_PLAYBOOK,
                 'debug': _DEBUG_PLAYBOOK,
                 'workroom': _WORKROOM_PLAYBOOK,
                 'artifacts': _ARTIFACTS_PLAYBOOK,
-                'media': _MEDIA_PLAYBOOK,
+                'media': media_guide_live or _MEDIA_PLAYBOOK,
                 'history': _HISTORY_PLAYBOOK,
                 'schedules': _SCHEDULES_PLAYBOOK,
             }
@@ -842,7 +879,7 @@ class ExecutorCore:
 
         worker_hint = '/委派' if 'inspect_worker_plugins' in advertised else ''
         skill_hint = 'skills=技能；' if local_skills else ''
-        media_hint = 'media=生图/视频与改图；' if 'media' in groups else ''
+        media_hint = _media_group_metadata(groups.get('media'))[0] if 'media' in groups else ''
         atlas_hint = '/图谱' if 'atlas_annotate' in advertised else ''
         subtasks_hint = 'subtasks=子 Agent 拆派；' if 'subtasks' in groups else ''
         fork_hint = '/跨会话' if 'fork_conversation' in advertised else ''
@@ -915,14 +952,21 @@ class ExecutorCore:
             if 'desktop' in active_groups:
                 text += '\n【桌面与内置浏览器已就绪（无需再开 desktop 工具组）】' + _DESKTOP_PLAYBOOK
             else:
-                text += (
-                    '\n需要查看、点击、测试 Windows 桌面应用、外部浏览器或 Modot 内置浏览器网页时，'
-                    '调 use_tool_group(group="desktop") 加载桌面操控工具与操作细则（勿声称无法操作桌面，也勿用终端搜安装目录代替观测）。'
-                )
+                if sys.platform == 'win32':
+                    text += (
+                        '\n需要查看、点击、测试 Windows 桌面应用、外部浏览器或 Modot 内置浏览器网页时，'
+                        '调 use_tool_group(group="desktop") 加载桌面操控工具与操作细则（勿声称无法操作桌面，也勿用终端搜安装目录代替观测）。'
+                    )
+                else:
+                    text += (
+                        '\n需要打开、查看、点击或测试 Modot 内置浏览器网页时，'
+                        '调 use_tool_group(group="desktop") 加载内置浏览器操控工具与操作细则（当前平台仅开放内置浏览器标签页通道，不支持外置桌面窗口操控）。'
+                    )
         if 'list_scheduled_tasks' in advertised_tools and 'schedules' in active_groups:
             text += '\n【定时任务工具已就绪（无需再开 schedules 工具组）】' + _SCHEDULES_PLAYBOOK
         if 'media' in active_groups and (set(budget_groups.get('media', ())) & advertised_tools):
-            text += '\n【媒体生成与改图工具已就绪（无需再开 media 工具组）】' + _MEDIA_PLAYBOOK
+            active_media = set(budget_groups.get('media', ())) & advertised_tools
+            text += '\n【媒体工具已就绪（无需再开 media 工具组）】' + (_media_group_metadata(active_media)[1] or _MEDIA_PLAYBOOK)
         if self.worker_options:
             text += ('\n任务核心用用户选定的另一模型补足父核心不擅长的专项能力。'
                      '子 Agent 沿用父核心的主模型配置，代劳父核心能做的耗时工作。'

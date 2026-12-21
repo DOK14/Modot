@@ -95,6 +95,7 @@ def context_resource(root, resource_id, capability=None, *, register_workspace=T
     if not source:
         raise W.Problem("identity_required", "代码工具需要实际动作身份", 403)
     thread = projects.conversation(source["sessionId"])
+    resource_id = projects.resolve_subtask_resource_id(thread, resource_id)
     from .subtasks import validate_child
 
     child_task = validate_child(thread["id"], resource_id)

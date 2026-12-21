@@ -616,7 +616,9 @@ module.exports=function browserController({getWindow,record,displayLanguage,publ
         }
         const def=cdpKeyDef(mainParts[0]||parts[parts.length-1]||'');
         await dbg.sendCommand('Input.dispatchKeyEvent',{type:'rawKeyDown',modifiers,key:def.key,code:def.code,windowsVirtualKeyCode:def.keyCode,nativeVirtualKeyCode:def.keyCode});
-        if(def.key.length===1&&!(modifiers&6)){
+        if(def.key==='Enter'&&!(modifiers&6)){
+          await dbg.sendCommand('Input.dispatchKeyEvent',{type:'char',modifiers,text:'\r',unmodifiedText:'\r',key:'Enter',code:'Enter',windowsVirtualKeyCode:13,nativeVirtualKeyCode:13});
+        }else if(def.key.length===1&&!(modifiers&6)){
           await dbg.sendCommand('Input.dispatchKeyEvent',{type:'char',modifiers,text:def.key,unmodifiedText:def.key});
         }
         await dbg.sendCommand('Input.dispatchKeyEvent',{type:'keyUp',modifiers,key:def.key,code:def.code,windowsVirtualKeyCode:def.keyCode,nativeVirtualKeyCode:def.keyCode});
@@ -712,14 +714,16 @@ module.exports=function browserController({getWindow,record,displayLanguage,publ
         const el=els[i];
         if(el.closest&&el.closest('#__modot_sim_focus_root'))continue;
         const r=el.getBoundingClientRect();
-        if(r.width<=0&&r.height<=0)continue;
+        const cs=getComputedStyle(el);
+        if(r.width<=0||r.height<=0||cs.display==='none'||cs.visibility==='hidden')continue;
         const tag=el.tagName.toLowerCase();
         const isPassword=tag==='input'&&String(el.type||'').toLowerCase()==='password';
         const role=el.getAttribute('role')||(tag==='a'?'Hyperlink':tag==='button'?'Button':tag==='canvas'?'Canvas':(tag==='input'||tag==='textarea')?'Edit':tag==='select'?'ComboBox':tag);
         const name=(el.getAttribute('aria-label')||el.innerText||(isPassword?'':el.value)||el.getAttribute('placeholder')||el.id||'').trim().slice(0,160);
         const pats=[];
         if(tag==='button'||tag==='a'||role==='button'||el.onclick)pats.push('Invoke');
-        if(tag==='input'||tag==='textarea'||el.isContentEditable)pats.push('Value');
+        const hasEditableChild=role==='combobox'&&!!el.querySelector('input:not([type="hidden"]),textarea,[contenteditable="true"],[contenteditable=""]');
+        if(tag==='input'||tag==='textarea'||el.isContentEditable||hasEditableChild)pats.push('Value');
         if(tag==='select'||tag==='option')pats.push('SelectionItem');
         if(tag==='canvas')pats.push('CanvasCoordinates');
         const modotId='modot_el_'+out.length;
@@ -876,24 +880,64 @@ module.exports=function browserController({getWindow,record,displayLanguage,publ
     const outcome=await wc.mainFrame.executeJavaScript(`((elId,action,value)=>{
       const el=elId?document.querySelector('[data-modot-el="'+CSS.escape(elId)+'"]'):null;
       if(!el)return {ok:false,errorCode:'element_not_found',error:'未在当前页面找到目标元素，请先重新观测'};
+      const isVisible=(node)=>{
+        if(!node)return false;
+        const rect=node.getBoundingClientRect();
+        const cs=getComputedStyle(node);
+        return rect.width>0&&rect.height>0&&cs.display!=='none'&&cs.visibility!=='hidden';
+      };
+      const isDisabled=(node)=>!!(node&&(node.disabled||node.getAttribute?.('aria-disabled')==='true'));
       const r=el.getBoundingClientRect();
       const elementBounds=[Math.round(r.left),Math.round(r.top),Math.round(r.width),Math.round(r.height)];
       const pointerXY=[Math.round(r.left+r.width/2),Math.round(r.top+r.height/2)];
       const viewport={width:window.innerWidth,height:window.innerHeight,w:window.innerWidth,h:window.innerHeight};
-      if(action==='invoke'||action==='toggle'){el.click();return {ok:true,status:'control_acted',action,elementBounds,pointerXY,viewport};}
+      if(action==='invoke'||action==='toggle'){
+        if(!isVisible(el))return {ok:false,errorCode:'element_not_visible',error:'目标控件当前不可见或尺寸为 0×0，未执行点击，请重新观测页面选择可见控件',elementBounds,pointerXY,viewport};
+        if(isDisabled(el))return {ok:false,errorCode:'element_disabled',error:'目标控件处于禁用状态，未执行点击',elementBounds,pointerXY,viewport};
+        el.click();
+        return {ok:true,status:'control_acted',action,elementBounds,pointerXY,viewport};
+      }
       if(action==='set_value'){
-        el.focus();
-        const proto=el.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;
-        const setter=Object.getOwnPropertyDescriptor(proto,'value')?.set;
-        if(setter)setter.call(el,String(value));else el.value=String(value);
-        el.dispatchEvent(new Event('input',{bubbles:true}));
-        el.dispatchEvent(new Event('change',{bubbles:true}));
-        const isPassword=el.tagName==='INPUT'&&String(el.type||'').toLowerCase()==='password';
-        return {ok:true,status:'control_acted',action,elementBounds,pointerXY,viewport,
-          ...(isPassword?{valueMatched:String(el.value||'')===String(value)}:{verifiedValue:String(el.value||''),valueMatched:String(el.value||'')===String(value)})};
+        let target=null;
+        if(el instanceof HTMLInputElement||el instanceof HTMLTextAreaElement||el.isContentEditable){
+          target=el;
+        }else{
+          const inner=el.querySelector?.('input:not([type="hidden"]),textarea,[contenteditable="true"],[contenteditable=""]');
+          if(inner)target=inner;
+        }
+        if(!target)return {ok:false,errorCode:'not_editable',error:'该控件不是可直接设值的输入框（如复合容器），请定位内部输入框或先点击再输入文字',elementBounds,pointerXY,viewport};
+        if(!isVisible(target))return {ok:false,errorCode:'element_not_visible',error:'目标输入框当前不可见或尺寸为 0×0，未写入内容，请先展开或重新观测页面',elementBounds,pointerXY,viewport};
+        if(isDisabled(target)||target.readOnly)return {ok:false,errorCode:'element_disabled',error:'目标输入框处于禁用或只读状态，未写入内容',elementBounds,pointerXY,viewport};
+        const tr=target.getBoundingClientRect();
+        const tBounds=[Math.round(tr.left),Math.round(tr.top),Math.round(tr.width),Math.round(tr.height)];
+        const tPointer=[Math.round(tr.left+tr.width/2),Math.round(tr.top+tr.height/2)];
+        try{
+          target.focus();
+          if(target instanceof HTMLTextAreaElement){
+            const setter=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value')?.set;
+            if(setter)setter.call(target,String(value));else target.value=String(value);
+          }else if(target instanceof HTMLInputElement){
+            const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')?.set;
+            if(setter)setter.call(target,String(value));else target.value=String(value);
+          }else if(target.isContentEditable){
+            target.textContent=String(value);
+          }else{
+            return {ok:false,errorCode:'not_editable',error:'该控件不支持直接设值，请改用点击后输入',elementBounds:tBounds,pointerXY:tPointer,viewport};
+          }
+          target.dispatchEvent(new Event('input',{bubbles:true}));
+          target.dispatchEvent(new Event('change',{bubbles:true}));
+          const isPassword=target instanceof HTMLInputElement&&String(target.type||'').toLowerCase()==='password';
+          const actual=target.isContentEditable?String(target.textContent||''):String(target.value||'');
+          return {ok:true,status:'control_acted',action,elementBounds:tBounds,pointerXY:tPointer,viewport,
+            ...(isPassword?{valueMatched:actual===String(value)}:{verifiedValue:actual,valueMatched:actual===String(value)})};
+        }catch(err){
+          return {ok:false,errorCode:'set_value_failed',error:'无法直接设置控件值，请改用点击后输入（'+(err?.message||String(err))+'）',elementBounds:tBounds,pointerXY:tPointer,viewport};
+        }
       }
       if(action==='select'){
-        if(el.tagName==='SELECT'){el.value=String(value);el.dispatchEvent(new Event('change',{bubbles:true}));}
+        if(!isVisible(el))return {ok:false,errorCode:'element_not_visible',error:'目标选项控件当前不可见或尺寸为 0×0，未执行选择',elementBounds,pointerXY,viewport};
+        if(isDisabled(el))return {ok:false,errorCode:'element_disabled',error:'目标选项控件处于禁用状态',elementBounds,pointerXY,viewport};
+        if(el instanceof HTMLSelectElement){el.value=String(value);el.dispatchEvent(new Event('change',{bubbles:true}));}
         else el.click();
         return {ok:true,status:'control_acted',action,elementBounds,pointerXY,viewport};
       }
@@ -903,7 +947,9 @@ module.exports=function browserController({getWindow,record,displayLanguage,publ
         return {ok:true,status:'control_acted',action,elementBounds,pointerXY,viewport};
       }
       return {ok:false,errorCode:'unsupported_action',error:'不支持的页面动作：'+action};
-    })(${JSON.stringify(elId)},${JSON.stringify(action)},${JSON.stringify(value)})`);
+    })(${JSON.stringify(elId)},${JSON.stringify(action)},${JSON.stringify(value)})`).catch(err=>({
+      ok:false,errorCode:'page_action_error',error:'页面控件操作失败：'+(err?.message||String(err)),
+    }));
     if(outcome&&outcome.ok){
       const doneStage=outcome.valueMatched===true?'verified':'acted';
       const ov=await setTabFocusOverlay(tab,{

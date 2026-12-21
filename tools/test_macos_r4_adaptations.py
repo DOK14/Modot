@@ -134,6 +134,60 @@ class MacOsR4UnitTests(unittest.TestCase):
         self.assertIn('(literal "/private/etc/gitconfig")', PS._SEATBELT)
         self.assertNotIn('(subpath "/private/etc")', PS._SEATBELT)
 
+    def test_signal_crash_blank_output_diagnostics_and_media_metadata(self):
+        from loop import executor_core as EC, tool_results as TR
+
+        raw = dict(
+            ok=False,
+            execution=dict(executed=True, state="failed", exitCode=134, timedOut=False, cancelled=False),
+            diagnostics=dict(testReport=dict(state="not_reported")),
+            process=dict(id="p1", state="failed", exitCode=134, isolation="seatbelt-task-copy"),
+            output="",
+        )
+        view = TR.check_receipt(raw, {})
+        self.assertIn("SIGABRT", view["summary"])
+        self.assertIn("隔离沙箱", view["summary"])
+        self.assertEqual(view["execution"]["signal"], "SIGABRT")
+        self.assertTrue(view["execution"]["sandboxAbortLikely"])
+
+        normal = dict(
+            execution=dict(executed=True, state="completed", exitCode=0, timedOut=False, cancelled=False),
+            diagnostics=dict(testReport=dict(state="not_reported")),
+            process=dict(id="p2", state="completed", exitCode=0),
+        )
+        self.assertEqual(TR.command_summary(normal), "命令退出码 0。未报告测试用例。")
+
+        hint_only_tx, guide_only_tx = EC._media_group_metadata({"transform_image"})
+        self.assertIn("改图", hint_only_tx)
+        self.assertNotIn("生图", hint_only_tx)
+        self.assertNotIn("生视频", hint_only_tx)
+        self.assertIn("当前未配置生图/生视频模型", guide_only_tx)
+
+        hint_all, guide_all = EC._media_group_metadata({"generate_image", "generate_video", "transform_image"})
+        self.assertIn("生图", hint_all)
+        self.assertIn("生视频", hint_all)
+        self.assertNotIn("未配置", guide_all)
+
+    def test_subtask_snapshot_exposes_origin_resource_id_and_resolves_alias(self):
+        from loop import projects
+
+        fake_thread = {"id": "child-1", "subtaskOf": "parent-1", "resourceIds": ["derived-1"]}
+        fake_scope = {
+            "projectId": "subproj",
+            "resources": [
+                {"id": "derived-1", "originResourceId": "parent-res-1", "name": "demo", "kind": "code",
+                 "permission": "read", "path": "/tmp/demo"},
+            ],
+        }
+        with patch.object(projects, "_scope", return_value=fake_scope):
+            self.assertEqual(projects.resolve_subtask_resource_id(fake_thread, "parent-res-1"), "derived-1")
+            self.assertEqual(projects.resolve_subtask_resource_id(fake_thread, "derived-1"), "derived-1")
+            self.assertEqual(projects.resolve_subtask_resource_id(fake_thread, "unrelated-id"), "unrelated-id")
+            self.assertEqual(
+                projects.resolve_subtask_resource_id({"id": "main-1", "resourceIds": ["a"]}, "parent-res-1"),
+                "parent-res-1",
+            )
+
 
 @unittest.skipUnless(os.name == "posix", "POSIX R4 sandbox, process-family, hooks and concurrent FUSE tests")
 class PosixR4RuntimeTests(ConversationFixture, unittest.TestCase):
