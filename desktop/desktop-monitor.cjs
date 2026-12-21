@@ -312,6 +312,7 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
           const overlay = computeOverlay(focus, resp.body.windowBounds);
           hasPicture = true;
           popup.webContents.send('monitor:picture', {
+            dataUrl: resp.body.dataUrl,
             bytes: parsed.bytes,
             mime: parsed.mime,
             overlay,
@@ -415,10 +416,10 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
             ? (english ? 'Input is yours' : '键鼠已还给你')
             : stage === 'released'
               ? (english ? 'Input returned' : '已归还键鼠')
-              : vis === 'occluded'
-                ? (english ? 'Background · No focus steal' : '后台执行 · 不抢焦点')
-                : lastLive
-                  ? (english ? 'Live view' : '桌面实时画面')
+              : lastLive
+                ? (english ? 'Live view' : '桌面实时画面')
+                : vis === 'occluded'
+                  ? (english ? 'Background · No focus steal' : '后台执行 · 不抢焦点')
                   : (english ? 'Desktop monitor' : '桌面窗口监看');
     const waiting = current.focus?.windowState === 'minimized'
       ? (english ? 'Window minimized — waiting for frame…' : '窗口已最小化 · 等待实时画面…')

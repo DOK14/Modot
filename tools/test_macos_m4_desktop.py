@@ -565,6 +565,7 @@ class MacHostDesktopBackendTests(unittest.TestCase):
             )
             with mock.patch.object(P, "data_root", return_value=data_root):
                 DT._MONITOR_FRAME_CACHE.clear()
+                DT._MONITOR_PREVIEW_SAVE_TS.clear()
                 code3, payload3 = DT.route(
                     "GET", ["monitor-frame"], {"conversationId": ["conv-mac-1"], "live": ["1"]}, {}
                 )
@@ -573,9 +574,53 @@ class MacHostDesktopBackendTests(unittest.TestCase):
                 self.assertTrue(payload3["live"])
                 self.assertEqual(payload3["mime"], "image/jpeg")
                 self.assertEqual(payload3["focus"]["overlayVisibility"], "occluded")
+                # Live monitor-frame must persist fallback preview so hasPreview / previewVersion populate
+                self.assertTrue(payload3["focus"].get("hasPreview"))
+                self.assertTrue(bool(payload3["focus"].get("previewVersion")))
+                stored_focus = DT._load_focus(sdir)
+                self.assertTrue(stored_focus and stored_focus.get("hasPreview"))
+                self.assertEqual(stored_focus.get("previewVersion"), payload3["focus"].get("previewVersion"))
+
+                code_prev, payload_prev = DT.route(
+                    "GET", ["preview"], {"conversationId": ["conv-mac-1"]}, {}
+                )
+                self.assertEqual(code_prev, 200)
+                self.assertTrue(payload_prev["ok"])
+                self.assertEqual(payload_prev["mime"], "image/jpeg")
+                self.assertEqual(payload_prev["version"], payload3["focus"]["previewVersion"])
+
+                code_fb, payload_fb = DT.route(
+                    "GET", ["monitor-frame"], {"conversationId": ["conv-mac-1"], "live": ["0"]}, {}
+                )
+                self.assertEqual(code_fb, 200)
+                self.assertTrue(payload_fb["ok"])
+                self.assertFalse(payload_fb["live"])
+                self.assertEqual(payload_fb["mime"], "image/jpeg")
 
                 code4, payload4 = DT.route("GET", ["monitor-frame"], {}, {})
                 self.assertEqual(code4, 404)
+
+    def test_readable_chinese_action_labels_for_background_and_foreground(self):
+        self.assertEqual(
+            DT._format_desktop_action_label("invoke", target_label="5", delivery_mode="ax_background", focus_stolen=False),
+            "后台点击「5」（不抢焦点）",
+        )
+        self.assertEqual(
+            DT._format_desktop_action_label("invoke", delivery_mode="ax_background", focus_stolen=False),
+            "后台点击（不抢焦点）",
+        )
+        self.assertEqual(
+            DT._format_desktop_action_label("invoke", target_label="5", preparing=True),
+            "准备点击「5」",
+        )
+        self.assertEqual(
+            DT._format_desktop_action_label("click_text", target_label="5", delivery_mode="cooperative_foreground", focus_stolen=True),
+            "前台点击文字「5」（完成后归还焦点）",
+        )
+        self.assertEqual(
+            DT._format_desktop_action_label("invoke", highlight_label="自定义说明", delivery_mode="ax_background"),
+            "自定义说明",
+        )
 
     def test_vision_ocr_cold_start_timeout_and_retry_hint(self):
         seen_timeouts: list[float] = []
@@ -634,9 +679,17 @@ class MacHostDesktopBackendTests(unittest.TestCase):
             "SCScreenshotManager",
             "captureWindowViaScreencaptureCLI",
             "/usr/sbin/screencapture",
+            "captureGate",
+            "analyzeImageStats",
+            "flattenOpaqueRGB",
+            "capture_blank_frame",
+            "capture_busy",
+            "clearPreferCli",
             "overlayVisibilityForState",
             "dispatchMain()",
             "VNRecognizeTextRequest",
+            "minimumTextHeight",
+            "boundingBox(for:",
             "warmVisionOCRAsync",
             "AXSecureTextField",
             "secure_input_protected",
@@ -644,16 +697,23 @@ class MacHostDesktopBackendTests(unittest.TestCase):
             "kAXPressAction",
             "kAXValueAttribute",
             '"AXExpanded"',
+            "controlName",
+            "ax_text_fallback",
+            "ocrError",
+            "imageStats",
             "handleActAX",
             "handleActInput",
             "handleActClickText",
             "handleActScrollRead",
         ):
             self.assertIn(required, src, f"missing expected symbol/handler in Swift helper: {required}")
-        # Never use non-existent SDK constant, private SPI, invalid Swift C-function call, or untyped subscript `?? []`
+        # Never use non-existent SDK constant, private SPI, invalid Swift C-function call, untyped subscript `?? []`,
+        # or single-unwrapped `try? cand.boundingBox(for:` (returns VNRectangleObservation??)
         self.assertNotIn("kAXDisclosedAttribute", src)
         self.assertNotIn("_AXUIElementGetWindow", src)
         self.assertNotIn("CGEventPostToPid(", src)
+        self.assertIn("let subRectOpt = try? cand.boundingBox(for:", src)
+        self.assertIn("let subRect = subRectOpt", src)
         self.assertIsNone(re.search(r'\]\s*\?\?\s*\[\]', src), "untyped `subscript ?? []` fails Swift type inference")
 
         manifest = json.loads((ROOT / "desktop" / "release-files.json").read_text(encoding="utf-8"))
@@ -670,6 +730,15 @@ class MacHostDesktopBackendTests(unittest.TestCase):
         self.assertIn("mac:", monitor_js)
         self.assertIn("setVisibleOnAllWorkspaces", monitor_js)
         self.assertIn("后台执行 · 不抢焦点", monitor_js)
+        self.assertIn("dataUrl: resp.body.dataUrl", monitor_js)
+
+        monitor_html = (ROOT / "desktop" / "browser-monitor.html").read_text(encoding="utf-8")
+        self.assertIn("img-src blob: data:", monitor_html)
+
+        monitor_preload = (ROOT / "desktop" / "browser-monitor-preload.cjs").read_text(encoding="utf-8")
+        self.assertIn("hasLoadedPicture", monitor_preload)
+        self.assertIn("bytesToDataUrl", monitor_preload)
+        self.assertIn("payload.dataUrl", monitor_preload)
 
         dock_tsx = (ROOT / "desktop" / "renderer-v2" / "src" / "BackgroundTasksDock.tsx").read_text(encoding="utf-8")
         self.assertIn('startsWith("mac:")', dock_tsx)

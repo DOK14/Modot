@@ -290,6 +290,58 @@ _FOCUS_TARGET_LOCK = threading.Lock()
 _LAST_FOCUS_BY_SESSION: dict[str, str] = {}
 _MONITOR_FRAME_LOCK = threading.Lock()
 _MONITOR_FRAME_CACHE: dict[str, tuple[float, dict]] = {}
+_MONITOR_PREVIEW_SAVE_TS: dict[str, float] = {}
+
+_ACTION_LABELS: dict[str, str] = {
+    "invoke": "点击",
+    "set_value": "输入",
+    "toggle": "切换",
+    "select": "选择",
+    "expand": "展开",
+    "collapse": "收起",
+    "scroll": "滚动",
+    "scroll_at": "滚动",
+    "scroll_read": "滚动阅读",
+    "navigate": "导航",
+    "click": "点击",
+    "click_at": "点击",
+    "double_click": "双击",
+    "right_click": "右键",
+    "click_text": "点击文字",
+    "double_click_text": "双击文字",
+    "right_click_text": "右键文字",
+    "type_text": "输入文字",
+    "keypress": "按键",
+    "drag": "拖拽",
+    "move": "移动",
+}
+
+
+def _format_desktop_action_label(
+    action_l: str,
+    *,
+    highlight_label: str = "",
+    target_label: str = "",
+    delivery_mode: str = "",
+    focus_stolen: bool = False,
+    preparing: bool = False,
+) -> str:
+    hl = str(highlight_label or "").strip()
+    if hl:
+        return hl[:100]
+    verb = _ACTION_LABELS.get(str(action_l or "").strip().lower(), str(action_l or "").strip() or "操作")
+    subj = str(target_label or "").strip()
+    if len(subj) > 24:
+        subj = subj[:23].rstrip() + "…"
+    core = f"{verb}「{subj}」" if subj else verb
+    if preparing:
+        return f"准备{core}"[:100]
+    mode = str(delivery_mode or "").strip().lower()
+    if mode in {"ax_background", "background_pid"} and not focus_stolen:
+        return f"后台{core}（不抢焦点）"[:100]
+    if mode == "cooperative_foreground" or focus_stolen:
+        return f"前台{core}（完成后归还焦点）"[:100]
+    return core[:100]
 
 
 def _focus_dir(session_dir: Path) -> Path:
@@ -328,25 +380,70 @@ def _load_focus(session_dir: Path) -> dict | None:
         return None
 
 
+def _read_focus_preview(session_dir: Path) -> tuple[bytes, str] | None:
+    fdir = _focus_dir(session_dir)
+    old = _load_focus(session_dir) or {}
+    pref_mime = str(old.get("previewMime") or "")
+    candidates = [
+        (fdir / "latest.jpg", "image/jpeg"),
+        (fdir / "latest.png", "image/png"),
+    ] if pref_mime == "image/jpeg" else [
+        (fdir / "latest.png", "image/png"),
+        (fdir / "latest.jpg", "image/jpeg"),
+    ]
+    for path, mime in candidates:
+        if path.is_file():
+            try:
+                return path.read_bytes(), mime
+            except OSError:
+                continue
+    return None
+
+
+def _write_focus_preview_bytes(session_dir: Path, image_data_url: str) -> tuple[str, str] | None:
+    if not isinstance(image_data_url, str):
+        return None
+    if image_data_url.startswith("data:image/png;base64,"):
+        mime, fname, stale = "image/png", "latest.png", "latest.jpg"
+    elif image_data_url.startswith("data:image/jpeg;base64,"):
+        mime, fname, stale = "image/jpeg", "latest.jpg", "latest.png"
+    else:
+        return None
+    try:
+        raw = base64.b64decode(image_data_url.split(",", 1)[1])
+        if not raw:
+            return None
+        fdir = _focus_dir(session_dir)
+        fdir.mkdir(parents=True, exist_ok=True)
+        prev_path = fdir / fname
+        tmp = prev_path.with_suffix(".tmp")
+        tmp.write_bytes(raw)
+        os.replace(tmp, prev_path)
+        try:
+            (fdir / stale).unlink(missing_ok=True)
+        except OSError:
+            pass
+        return hashlib.sha1(raw).hexdigest()[:12], mime
+    except Exception:
+        return None
+
+
 def _save_focus(session_dir: Path, state: dict, image_data_url: str | None = None) -> dict:
     fdir = _focus_dir(session_dir)
     fdir.mkdir(parents=True, exist_ok=True)
-    prev_path = fdir / "latest.png"
-    if image_data_url and isinstance(image_data_url, str) and image_data_url.startswith("data:image/png;base64,"):
-        try:
-            raw = base64.b64decode(image_data_url.split(",", 1)[1])
-            tmp = prev_path.with_suffix(".tmp")
-            tmp.write_bytes(raw)
-            os.replace(tmp, prev_path)
-            state["hasPreview"] = True
-            state["previewVersion"] = hashlib.sha1(raw).hexdigest()[:12]
-        except Exception:
-            pass
-    elif prev_path.is_file() and state.get("targetId"):
+    written = _write_focus_preview_bytes(session_dir, image_data_url) if image_data_url else None
+    if written is not None:
+        ver, mime = written
+        state["hasPreview"] = True
+        state["previewVersion"] = ver
+        state["previewMime"] = mime
+    elif ((fdir / "latest.png").is_file() or (fdir / "latest.jpg").is_file()) and state.get("targetId"):
         old = _load_focus(session_dir) or {}
         if old.get("targetId") == state.get("targetId") and old.get("hasPreview"):
             state["hasPreview"] = True
             state["previewVersion"] = old.get("previewVersion") or ""
+            if old.get("previewMime"):
+                state["previewMime"] = old["previewMime"]
         else:
             state["hasPreview"] = False
     else:
@@ -370,6 +467,7 @@ def _update_focus(
     target_bounds=None,
     viewport=None,
     window_state: str = "",
+    delivery_mode: str = "",
     pulse: bool = False,
     relative_to_window: bool = False,
     overlay_visibility: str = "",
@@ -431,6 +529,7 @@ def _update_focus(
             label=str(label or "")[:100],
             overlayVisibility=overlay_vis,
             windowState=window_state or ("visible" if overlay_vis == "visible" else overlay_vis),
+            **({"deliveryMode": delivery_mode} if delivery_mode else {}),
             targetBounds=eff_win,
             elementBounds=eff_bounds,
             pointerXY=eff_ptr,
@@ -438,7 +537,7 @@ def _update_focus(
         ),
         image_data_url=image_data_url,
     )
-    return dict(
+    out = dict(
         stage=saved["stage"],
         label=saved["label"],
         overlayVisibility=saved["overlayVisibility"],
@@ -449,6 +548,9 @@ def _update_focus(
         hasPreview=bool(saved.get("hasPreview")),
         previewVersion=saved.get("previewVersion") or "",
     )
+    if saved.get("deliveryMode"):
+        out["deliveryMode"] = saved["deliveryMode"]
+    return out
 
 
 def clear_focus(session_dir: Path | None = None) -> None:
@@ -973,19 +1075,16 @@ def route(method: str, parts: list[str], query: dict | None = None, body: dict |
             return 404, dict(ok=False, error="缺少 conversationId")
         from . import paths
         sdir = paths.data_root() / "runs" / sid.strip()
-        prev_path = _focus_dir(sdir) / "latest.png"
-        if not prev_path.is_file():
+        loaded = _read_focus_preview(sdir)
+        if loaded is None:
             return 404, dict(ok=False, error="当前没有可用的桌面局部预览画面")
-        try:
-            raw = prev_path.read_bytes()
-            return 200, dict(
-                ok=True,
-                mime="image/png",
-                version=hashlib.sha1(raw).hexdigest()[:12],
-                dataUrl="data:image/png;base64," + base64.b64encode(raw).decode("ascii"),
-            )
-        except OSError as exc:
-            return 500, dict(ok=False, error=str(exc))
+        raw, mime = loaded
+        return 200, dict(
+            ok=True,
+            mime=mime,
+            version=hashlib.sha1(raw).hexdigest()[:12],
+            dataUrl=f"data:{mime};base64," + base64.b64encode(raw).decode("ascii"),
+        )
     if parts == ["permissions"] and method == "GET":
         if sys.platform == "darwin":
             return 200, DB.mac_host_backend().permissions()
@@ -1042,7 +1141,7 @@ def route(method: str, parts: list[str], query: dict | None = None, body: dict |
                         if len(_MONITOR_FRAME_CACHE) > 8:
                             _MONITOR_FRAME_CACHE.pop(next(iter(_MONITOR_FRAME_CACHE)), None)
                     cached = frame
-                elif frame.get("busy") and stale_cached and stale_cached.get("ok"):
+                elif (frame.get("busy") or frame.get("errorCode") == "capture_blank_frame") and stale_cached and stale_cached.get("ok"):
                     cached = stale_cached
             if cached and cached.get("ok"):
                 live_focus = dict(focus_state)
@@ -1058,25 +1157,46 @@ def route(method: str, parts: list[str], query: dict | None = None, body: dict |
                         live_focus["overlayVisibility"] = "minimized"
                 if cached.get("title"):
                     live_focus["title"] = str(cached["title"])[:140]
+                # 将最新实时帧低频落盘为回退预览，保证 hasPreview / previewVersion 与抽屉预览同步可用。
+                if cached.get("dataUrl"):
+                    should_persist = not bool(focus_state.get("hasPreview"))
+                    with _MONITOR_FRAME_LOCK:
+                        last_saved = _MONITOR_PREVIEW_SAVE_TS.get(sid.strip(), 0.0)
+                        if should_persist or (now - last_saved) >= 2.0:
+                            _MONITOR_PREVIEW_SAVE_TS[sid.strip()] = now
+                            should_persist = True
+                    if should_persist:
+                        written = _write_focus_preview_bytes(sdir, str(cached["dataUrl"]))
+                        if written is not None:
+                            ver, mime = written
+                            live_focus["hasPreview"] = True
+                            live_focus["previewVersion"] = ver
+                            live_focus["previewMime"] = mime
+                            try:
+                                stored = _load_focus(sdir)
+                                if stored and stored.get("targetId") == target_id:
+                                    stored["hasPreview"] = True
+                                    stored["previewVersion"] = ver
+                                    stored["previewMime"] = mime
+                                    atomic_json(_focus_dir(sdir) / "latest.json", stored)
+                            except Exception:
+                                pass
                 return 200, dict(
                     cached,
                     live=True,
                     focus=live_focus,
                 )
-        prev_path = _focus_dir(sdir) / "latest.png"
-        if prev_path.is_file():
-            try:
-                raw = prev_path.read_bytes()
-                return 200, dict(
-                    ok=True,
-                    live=False,
-                    mime="image/png",
-                    version=hashlib.sha1(raw).hexdigest()[:12],
-                    dataUrl="data:image/png;base64," + base64.b64encode(raw).decode("ascii"),
-                    focus=focus_state,
-                )
-            except OSError as exc:
-                return 500, dict(ok=False, error=str(exc))
+        loaded = _read_focus_preview(sdir)
+        if loaded is not None:
+            raw, mime = loaded
+            return 200, dict(
+                ok=True,
+                live=False,
+                mime=mime,
+                version=hashlib.sha1(raw).hexdigest()[:12],
+                dataUrl=f"data:{mime};base64," + base64.b64encode(raw).decode("ascii"),
+                focus=focus_state,
+            )
         return 200, dict(ok=False, error="当前没有可用的实时画面", focus=focus_state)
     raise W.Problem("not_found", "没有此桌面接口", 404)
 
@@ -1362,12 +1482,18 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
         if (element_id or prep_ptr or is_visual_host_action) and not is_builtin_cdp:
             prev_focus = _load_focus(session.dir) or {}
             same_prev = prev_focus.get("targetId") == target_id
+            prep_label = _format_desktop_action_label(
+                action_l,
+                highlight_label=highlight_label,
+                target_label=(name or text or anchor_text or ""),
+                preparing=True,
+            )
             _update_focus(
                 session.dir,
                 backend,
                 target_id,
                 stage="preparing",
-                label=highlight_label or action_l or "执行操作",
+                label=prep_label,
                 title=(prev_focus.get("title") if same_prev else None) or target_id,
                 element_id=element_id,
                 pointer_xy=prep_ptr,
@@ -1424,11 +1550,22 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
             has_abs_bounds = bool(res.get("elementBounds")) or bool(res.get("pointerXY"))
             done_win_state = str(res.get("windowState") or "")
             done_overlay_vis = str(res.get("overlayVisibility") or "")
-            bg_label = highlight_label or (
-                f"后台执行 · {name or action_l}（不抢焦点）"
-                if (res.get("deliveryMode") == "ax_background" and (done_win_state == "visible_background" or done_overlay_vis == "occluded"))
-                else (action_l or "操作完成")
+            done_delivery = str(res.get("deliveryMode") or "")
+            done_subject = str(res.get("controlName") or name or res.get("matchedText") or text or anchor_text or "")
+            bg_label = _format_desktop_action_label(
+                action_l,
+                highlight_label=highlight_label,
+                target_label=done_subject,
+                delivery_mode=done_delivery,
+                focus_stolen=bool(res.get("focusStolenByApp")),
             )
+            cached_preview_url = None
+            cur_focus = _load_focus(session.dir) or {}
+            if not (cur_focus.get("targetId") == target_id and cur_focus.get("hasPreview")):
+                with _MONITOR_FRAME_LOCK:
+                    c_entry = _MONITOR_FRAME_CACHE.get(target_id)
+                if c_entry and (time.monotonic() - c_entry[0]) < 8.0 and c_entry[1].get("ok") and c_entry[1].get("dataUrl"):
+                    cached_preview_url = str(c_entry[1]["dataUrl"])
             res["focusVisual"] = _update_focus(
                 session.dir,
                 backend,
@@ -1442,8 +1579,10 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 target_bounds=res.get("windowBounds"),
                 viewport=res.get("viewport"),
                 window_state=done_win_state,
+                delivery_mode=done_delivery,
                 relative_to_window=(False if has_abs_bounds else bool(relative_to_window)),
                 overlay_visibility=done_overlay_vis,
+                image_data_url=cached_preview_url,
                 pulse=True,
                 skip_backend_call=(is_builtin_cdp or backend.name in {"host_desktop", "mac_host_desktop"}),
             )

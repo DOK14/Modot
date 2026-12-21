@@ -608,9 +608,101 @@ final class CaptureFallbackState {
         defer { lock.unlock() }
         preferCliUntil = Date().addingTimeInterval(seconds)
     }
+
+    func clearPreferCli() {
+        lock.lock()
+        defer { lock.unlock() }
+        preferCliUntil = nil
+    }
 }
 
 let captureFallback = CaptureFallbackState()
+let captureGate = DispatchSemaphore(value: 1)
+
+struct ImageStats {
+    let width: Int
+    let height: Int
+    let minLuma: Int
+    let maxLuma: Int
+    let meanLuma: Int
+    let maxAlpha: Int
+    let isBlank: Bool
+
+    func asDict() -> [String: Any] {
+        return [
+            "width": width,
+            "height": height,
+            "minLuma": minLuma,
+            "maxLuma": maxLuma,
+            "meanLuma": meanLuma,
+            "maxAlpha": maxAlpha,
+            "isBlank": isBlank,
+        ]
+    }
+}
+
+func analyzeImageStats(_ img: CGImage) -> ImageStats {
+    let w = img.width
+    let h = img.height
+    if w < 8 || h < 8 {
+        return ImageStats(width: w, height: h, minLuma: 0, maxLuma: 0, meanLuma: 0, maxAlpha: 0, isBlank: true)
+    }
+    let sw = 32
+    let sh = 32
+    var buf = [UInt8](repeating: 0, count: sw * sh * 4)
+    let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    let drawn = buf.withUnsafeMutableBytes { raw -> Bool in
+        guard let ptr = raw.baseAddress,
+              let ctx = CGContext(
+                  data: ptr, width: sw, height: sh,
+                  bitsPerComponent: 8, bytesPerRow: sw * 4,
+                  space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else { return false }
+        ctx.interpolationQuality = .low
+        ctx.clear(CGRect(x: 0, y: 0, width: sw, height: sh))
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: sw, height: sh))
+        return true
+    }
+    guard drawn else {
+        return ImageStats(width: w, height: h, minLuma: 0, maxLuma: 255, meanLuma: 128, maxAlpha: 255, isBlank: false)
+    }
+    var minL = 255
+    var maxL = 0
+    var sumL = 0
+    var maxA = 0
+    let count = sw * sh
+    for i in 0..<count {
+        let base = i * 4
+        let r = Int(buf[base])
+        let g = Int(buf[base + 1])
+        let b = Int(buf[base + 2])
+        let a = Int(buf[base + 3])
+        if a > maxA { maxA = a }
+        let luma = (r * 77 + g * 150 + b * 29) >> 8
+        if luma < minL { minL = luma }
+        if luma > maxL { maxL = luma }
+        sumL += luma
+    }
+    let meanL = sumL / max(1, count)
+    let blank = (maxA < 8) || ((maxL - minL) <= 4)
+    return ImageStats(width: w, height: h, minLuma: minL, maxLuma: maxL, meanLuma: meanL, maxAlpha: maxA, isBlank: blank)
+}
+
+func flattenOpaqueRGB(_ img: CGImage) -> CGImage {
+    let w = img.width
+    let h = img.height
+    guard w > 0 && h > 0 else { return img }
+    let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    guard let ctx = CGContext(
+        data: nil, width: w, height: h,
+        bitsPerComponent: 8, bytesPerRow: 0,
+        space: cs, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+    ) else { return img }
+    ctx.setFillColor(red: 0.098, green: 0.094, blue: 0.090, alpha: 1.0)
+    ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+    ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+    return ctx.makeImage() ?? img
+}
 
 func overlayVisibilityForState(_ state: String) -> String {
     if state == "visible_background" { return "occluded" }
@@ -627,8 +719,10 @@ func scaleCGImage(_ img: CGImage, maxWidth: Int) -> CGImage {
     guard let ctx = CGContext(
         data: nil, width: targetW, height: targetH,
         bitsPerComponent: 8, bytesPerRow: 0,
-        space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        space: cs, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
     ) else { return img }
+    ctx.setFillColor(red: 0.098, green: 0.094, blue: 0.090, alpha: 1.0)
+    ctx.fill(CGRect(x: 0, y: 0, width: targetW, height: targetH))
     ctx.interpolationQuality = .medium
     ctx.draw(img, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
     return ctx.makeImage() ?? img
@@ -643,7 +737,12 @@ func captureWindowViaScreencaptureCLI(windowNumber: UInt32, maxWidth: Int = 0) -
     // -x silent, -o omit window shadow (exact 1:1 bounds match), -l capture single window by CGWindowID (works when occluded).
     proc.arguments = ["-x", "-o", "-l", String(windowNumber), tmpPath]
     proc.standardOutput = FileHandle.nullDevice
-    proc.standardError = FileHandle.nullDevice
+    let errPipe = Pipe()
+    proc.standardError = errPipe
+    defer {
+        try? errPipe.fileHandleForReading.close()
+        try? errPipe.fileHandleForWriting.close()
+    }
 
     let doneSem = DispatchSemaphore(value: 0)
     proc.terminationHandler = { _ in doneSem.signal() }
@@ -657,7 +756,10 @@ func captureWindowViaScreencaptureCLI(windowNumber: UInt32, maxWidth: Int = 0) -
         return (nil, "screencapture_cli_timeout")
     }
     guard proc.terminationStatus == 0 else {
-        return (nil, "screencapture_cli_exit_\(proc.terminationStatus)")
+        let errRaw = errPipe.fileHandleForReading.readDataToEndOfFile()
+        let errTxt = (String(data: errRaw, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let suffix = errTxt.isEmpty ? "" : ": \(String(errTxt.prefix(160)))"
+        return (nil, "screencapture_cli_exit_\(proc.terminationStatus)\(suffix)")
     }
     let fileUrl = URL(fileURLWithPath: tmpPath)
     guard let src = CGImageSourceCreateWithURL(fileUrl as CFURL, nil),
@@ -667,7 +769,7 @@ func captureWindowViaScreencaptureCLI(windowNumber: UInt32, maxWidth: Int = 0) -
     return (scaleCGImage(rawImg, maxWidth: maxWidth), nil)
 }
 
-func captureWindowViaScreenCaptureKit(windowNumber: UInt32, maxWidth: Int = 0) -> (CGImage?, String?) {
+func captureWindowViaScreenCaptureKit(windowNumber: UInt32, maxWidth: Int = 0, timeoutSeconds: TimeInterval = 4.0) -> (CGImage?, String?) {
     let sem = DispatchSemaphore(value: 0)
     var captured: CGImage? = nil
     var errMsg: String? = nil
@@ -700,6 +802,7 @@ func captureWindowViaScreenCaptureKit(windowNumber: UInt32, maxWidth: Int = 0) -
         cfg.showsCursor = false
         cfg.capturesAudio = false
         cfg.scalesToFit = true
+        cfg.backgroundColor = CGColor(srgbRed: 0.098, green: 0.094, blue: 0.090, alpha: 1.0)
 
         SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg) { cgImg, capErr in
             if let capErr = capErr {
@@ -713,46 +816,91 @@ func captureWindowViaScreenCaptureKit(windowNumber: UInt32, maxWidth: Int = 0) -
         }
     }
 
-    if sem.wait(timeout: .now() + 2.5) == .timedOut {
+    if sem.wait(timeout: .now() + timeoutSeconds) == .timedOut {
         return (nil, "screen_capture_timeout")
     }
     return (captured, errMsg)
 }
 
-func captureWindowCGImage(windowNumber: UInt32, maxWidth: Int = 0) -> (CGImage?, String?, String) {
+func captureWindowCGImage(
+    windowNumber: UInt32,
+    maxWidth: Int = 0,
+    timeoutSeconds: TimeInterval = 4.0,
+    nonBlocking: Bool = false
+) -> (CGImage?, String?, String, ImageStats?) {
     guard CGPreflightScreenCaptureAccess() else {
-        return (nil, "screen_recording_permission_required", "none")
+        return (nil, "screen_recording_permission_required", "none", nil)
     }
+    if nonBlocking {
+        if captureGate.wait(timeout: .now()) != .success {
+            return (nil, "capture_busy", "none", nil)
+        }
+    } else {
+        captureGate.wait()
+    }
+    defer { captureGate.signal() }
+
+    func trySck() -> (CGImage?, String?, ImageStats?) {
+        let (img, err) = captureWindowViaScreenCaptureKit(windowNumber: windowNumber, maxWidth: maxWidth, timeoutSeconds: timeoutSeconds)
+        guard let cg = img else { return (nil, err, nil) }
+        return (cg, nil, analyzeImageStats(cg))
+    }
+
+    func tryCli() -> (CGImage?, String?, ImageStats?) {
+        let (img, err) = captureWindowViaScreencaptureCLI(windowNumber: windowNumber, maxWidth: maxWidth)
+        guard let cg = img else { return (nil, err, nil) }
+        return (cg, nil, analyzeImageStats(cg))
+    }
+
     if captureFallback.shouldPreferCli() {
-        let (cliImg, cliErr) = captureWindowViaScreencaptureCLI(windowNumber: windowNumber, maxWidth: maxWidth)
-        if let img = cliImg { return (img, nil, "screencapture_window") }
-        let (sckImg, sckErr) = captureWindowViaScreenCaptureKit(windowNumber: windowNumber, maxWidth: maxWidth)
-        if let img = sckImg { return (img, nil, "screen_capture_kit") }
-        return (nil, cliErr ?? sckErr ?? "screen_capture_failed", "none")
+        let (cliImg, cliErr, cliStats) = tryCli()
+        if let img = cliImg, let st = cliStats, !st.isBlank {
+            return (img, nil, "screencapture_window", st)
+        }
+        let (sckImg, sckErr, sckStats) = trySck()
+        if let img = sckImg, let st = sckStats, !st.isBlank {
+            captureFallback.clearPreferCli()
+            return (img, nil, "screen_capture_kit", st)
+        }
+        if let img = sckImg, let st = sckStats {
+            return (img, nil, "screen_capture_kit", st)
+        }
+        if let img = cliImg, let st = cliStats {
+            return (img, nil, "screencapture_window", st)
+        }
+        return (nil, cliErr ?? sckErr ?? "screen_capture_failed", "none", nil)
     }
-    let (sckImg, sckErr) = captureWindowViaScreenCaptureKit(windowNumber: windowNumber, maxWidth: maxWidth)
-    if let img = sckImg {
-        return (img, nil, "screen_capture_kit")
+
+    let (sckImg, sckErr, sckStats) = trySck()
+    if let img = sckImg, let st = sckStats, !st.isBlank {
+        return (img, nil, "screen_capture_kit", st)
     }
-    // Automatic single-window fallback via macOS screencapture -x -o -l <windowNumber>.
-    let (cliImg, cliErr) = captureWindowViaScreencaptureCLI(windowNumber: windowNumber, maxWidth: maxWidth)
-    if let img = cliImg {
+    // Primary ScreenCaptureKit failed or produced a blank frame — fall back to single-window screencapture CLI.
+    let (cliImg, cliErr, cliStats) = tryCli()
+    if let img = cliImg, let st = cliStats, !st.isBlank {
         captureFallback.markPreferCli(seconds: 300.0)
-        return (img, nil, "screencapture_window")
+        return (img, nil, "screencapture_window", st)
     }
-    return (nil, sckErr ?? cliErr ?? "screen_capture_failed", "none")
+    if let img = sckImg, let st = sckStats {
+        return (img, nil, "screen_capture_kit", st)
+    }
+    if let img = cliImg, let st = cliStats {
+        return (img, nil, "screencapture_window", st)
+    }
+    return (nil, sckErr ?? cliErr ?? "screen_capture_failed", "none", nil)
 }
 
 func encodeImage(_ cgImage: CGImage, jpegQuality: Double? = nil) -> (Data, String)? {
     let data = NSMutableData()
     let uti: CFString = (jpegQuality != nil) ? (UTType.jpeg.identifier as CFString) : (UTType.png.identifier as CFString)
     let mime = (jpegQuality != nil) ? "image/jpeg" : "image/png"
+    let sourceImage = (jpegQuality != nil) ? flattenOpaqueRGB(cgImage) : cgImage
     guard let dest = CGImageDestinationCreateWithData(data, uti, 1, nil) else { return nil }
     var props: [CFString: Any] = [:]
     if let q = jpegQuality {
         props[kCGImageDestinationLossyCompressionQuality] = q
     }
-    CGImageDestinationAddImage(dest, cgImage, props as CFDictionary)
+    CGImageDestinationAddImage(dest, sourceImage, props as CFDictionary)
     guard CGImageDestinationFinalize(dest) else { return nil }
     return (data as Data, mime)
 }
@@ -786,20 +934,25 @@ func makeVisionWarmupImage() -> CGImage? {
     return ctx.makeImage()
 }
 
-func performVisionOCR(_ cgImage: CGImage) -> [VNRecognizedTextObservation] {
+func performVisionOCR(
+    _ cgImage: CGImage,
+    accurate: Bool = true,
+    languageCorrection: Bool = true
+) -> ([VNRecognizedTextObservation], String?) {
     visionLock.lock()
     defer { visionLock.unlock() }
     let request = VNRecognizeTextRequest()
-    request.recognitionLevel = .accurate
-    request.usesLanguageCorrection = true
+    request.recognitionLevel = accurate ? .accurate : .fast
+    request.usesLanguageCorrection = languageCorrection
     request.recognitionLanguages = ["zh-Hans", "en-US"]
+    request.minimumTextHeight = 0.0
     let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
     do {
         try handler.perform([request])
     } catch {
-        return []
+        return ([], error.localizedDescription)
     }
-    return request.results ?? []
+    return (request.results ?? [], nil)
 }
 
 func warmVisionOCRAsync() {
@@ -812,27 +965,48 @@ func warmVisionOCRAsync() {
     }
 }
 
-func runVisionOCR(_ cgImage: CGImage, originX: Double, originY: Double, refW: Double, refH: Double) -> ([[String: Any]], String) {
-    let observations = performVisionOCR(cgImage)
+func visionBoxToWindowBounds(_ box: CGRect, originX: Double, originY: Double, refW: Double, refH: Double) -> ([Int], [Int]) {
+    let bx = Int((originX + Double(box.origin.x) * refW).rounded())
+    let by = Int((originY + (1.0 - Double(box.origin.y) - Double(box.size.height)) * refH).rounded())
+    let bw = max(1, Int((Double(box.size.width) * refW).rounded()))
+    let bh = max(1, Int((Double(box.size.height) * refH).rounded()))
+    return ([bx, by, bw, bh], [bx + bw / 2, by + bh / 2])
+}
+
+func observationsToOCRLines(
+    _ observations: [VNRecognizedTextObservation],
+    originX: Double,
+    originY: Double,
+    refW: Double,
+    refH: Double,
+    subQuery: String? = nil
+) -> ([[String: Any]], String) {
     guard !observations.isEmpty else { return ([], "") }
     var lines: [[String: Any]] = []
-    var rawTexts: [String] = []
+    let trimmedQuery = (subQuery ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     for obs in observations {
         guard let cand = obs.topCandidates(1).first else { continue }
-        let text = cand.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawCand = cand.string
+        let text = rawCand.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty { continue }
-        let box = obs.boundingBox
-        let bx = Int((originX + Double(box.origin.x) * refW).rounded())
-        let by = Int((originY + (1.0 - Double(box.origin.y) - Double(box.size.height)) * refH).rounded())
-        let bw = max(1, Int((Double(box.size.width) * refW).rounded()))
-        let bh = max(1, Int((Double(box.size.height) * refH).rounded()))
+        var box = obs.boundingBox
+        // When searching for a shorter token inside a merged row (e.g. "5" inside "4 5 6"), refine click box to the token itself.
+        if !trimmedQuery.isEmpty && text.count > trimmedQuery.count,
+           let range = rawCand.range(of: trimmedQuery, options: .caseInsensitive),
+           let subRectOpt = try? cand.boundingBox(for: range),
+           let subRect = subRectOpt {
+            let subBox = subRect.boundingBox
+            if subBox.width > 0.001 && subBox.height > 0.001 {
+                box = subBox
+            }
+        }
+        let (bounds, center) = visionBoxToWindowBounds(box, originX: originX, originY: originY, refW: refW, refH: refH)
         lines.append([
             "text": text,
-            "bounds": [bx, by, bw, bh],
-            "center": [bx + bw / 2, by + bh / 2],
+            "bounds": bounds,
+            "center": center,
             "confidence": Double((Double(cand.confidence) * 1000.0).rounded() / 1000.0),
         ])
-        rawTexts.append(text)
     }
     // Sort top-to-bottom, left-to-right for natural reading order.
     lines.sort { a, b in
@@ -842,6 +1016,51 @@ func runVisionOCR(_ cgImage: CGImage, originX: Double, originY: Double, refW: Do
         return ab[0] < bb[0]
     }
     return (lines, lines.compactMap { $0["text"] as? String }.joined(separator: "\n"))
+}
+
+func runVisionOCR(
+    _ cgImage: CGImage,
+    originX: Double,
+    originY: Double,
+    refW: Double,
+    refH: Double,
+    subQuery: String? = nil
+) -> ([[String: Any]], String, String?, Int) {
+    var passes = 1
+    let (obs1, err1) = performVisionOCR(cgImage, accurate: true, languageCorrection: true)
+    var (lines, joined) = observationsToOCRLines(obs1, originX: originX, originY: originY, refW: refW, refH: refH, subQuery: subQuery)
+    var lastErr = err1
+    if !lines.isEmpty {
+        return (lines, joined, lastErr, passes)
+    }
+    // Retry on normalized 8-bit opaque sRGB with language correction disabled (fixes 16-bit Display P3 / isolated digit drops).
+    passes += 1
+    let flatImg = flattenOpaqueRGB(cgImage)
+    let (obs2, err2) = performVisionOCR(flatImg, accurate: true, languageCorrection: false)
+    (lines, joined) = observationsToOCRLines(obs2, originX: originX, originY: originY, refW: refW, refH: refH, subQuery: subQuery)
+    if err2 != nil { lastErr = err2 }
+    if !lines.isEmpty {
+        return (lines, joined, lastErr, passes)
+    }
+    // Final fallback pass with fast recognizer in case accurate model returned empty on stylized UI glyphs.
+    passes += 1
+    let (obs3, err3) = performVisionOCR(flatImg, accurate: false, languageCorrection: false)
+    (lines, joined) = observationsToOCRLines(obs3, originX: originX, originY: originY, refW: refW, refH: refH, subQuery: subQuery)
+    if err3 != nil { lastErr = err3 }
+    return (lines, joined, lastErr, passes)
+}
+
+func normalizeRegionBounds(_ reg: [Int], winBounds: [Int]) -> [Int] {
+    guard reg.count == 4 && winBounds.count == 4 else { return reg }
+    // If caller passed screen-absolute coords instead of window-relative coords, convert safely.
+    if reg[0] >= winBounds[0] && reg[1] >= winBounds[1] && (reg[0] >= winBounds[2] || reg[1] >= winBounds[3]) {
+        let rx = reg[0] - winBounds[0]
+        let ry = reg[1] - winBounds[1]
+        if rx >= 0 && ry >= 0 && rx < winBounds[2] && ry < winBounds[3] {
+            return [rx, ry, reg[2], reg[3]]
+        }
+    }
+    return reg
 }
 
 // MARK: - Observe & Capture Frame Handlers (M4.1)
@@ -856,7 +1075,23 @@ func handleCaptureFrame(_ params: [String: Any]) -> [String: Any] {
     guard let row = findWindowRow(pid: pid, windowNumber: windowNumber) else {
         return ["ok": false, "errorCode": "window_closed", "error": "目标窗口已关闭"]
     }
-    let (cgImg, capErr, capEngine) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: maxWidth)
+    let (cgImg, capErr, capEngine, imgStats) = captureWindowCGImage(
+        windowNumber: windowNumber,
+        maxWidth: maxWidth,
+        timeoutSeconds: 2.5,
+        nonBlocking: true
+    )
+    if capErr == "capture_busy" {
+        return [
+            "ok": false,
+            "busy": true,
+            "errorCode": "capture_busy",
+            "windowState": row.state,
+            "overlayVisibility": overlayVisibilityForState(row.state),
+            "windowBounds": row.bounds,
+            "title": row.title,
+        ]
+    }
     guard let img = cgImg else {
         let code = (capErr == "screen_recording_permission_required") ? "screen_recording_permission_required" : "capture_failed"
         return [
@@ -870,11 +1105,24 @@ func handleCaptureFrame(_ params: [String: Any]) -> [String: Any] {
             "permissions": permissionStatus(),
         ]
     }
+    if let st = imgStats, st.isBlank {
+        return [
+            "ok": false,
+            "errorCode": "capture_blank_frame",
+            "error": "抓到的单窗画面为空白/全黑帧，已跳过展示",
+            "captureEngine": capEngine,
+            "imageStats": st.asDict(),
+            "windowState": row.state,
+            "overlayVisibility": overlayVisibilityForState(row.state),
+            "windowBounds": row.bounds,
+            "title": row.title,
+        ]
+    }
     guard let (encoded, mime) = encodeImage(img, jpegQuality: 0.78) else {
         return ["ok": false, "errorCode": "encode_failed", "error": "画面编码失败"]
     }
     let dataUrl = "data:\(mime);base64," + encoded.base64EncodedString()
-    return [
+    var res: [String: Any] = [
         "ok": true,
         "mime": mime,
         "width": img.width,
@@ -886,6 +1134,8 @@ func handleCaptureFrame(_ params: [String: Any]) -> [String: Any] {
         "overlayVisibility": overlayVisibilityForState(row.state),
         "windowBounds": row.bounds,
     ]
+    if let st = imgStats { res["imageStats"] = st.asDict() }
+    return res
 }
 
 func handleObserveWindow(_ params: [String: Any]) -> [String: Any] {
@@ -973,9 +1223,10 @@ func handleObserveWindow(_ params: [String: Any]) -> [String: Any] {
     let wantsCapture = (capture == "window" || capture == "region")
     let wantsOcr = (ocrMode == "always") || (ocrMode == "auto" && (wantsCapture || controls.count < 6))
     if wantsCapture || wantsOcr {
-        let (cgImg, capErr, capEngine) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: 0)
+        let (cgImg, capErr, capEngine, imgStats) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: 0, timeoutSeconds: 4.0)
         if let fullImg = cgImg {
             result["captureEngine"] = capEngine
+            if let st = imgStats { result["imageStats"] = st.asDict() }
             var targetImg = fullImg
             var originX = 0.0
             var originY = 0.0
@@ -984,7 +1235,7 @@ func handleObserveWindow(_ params: [String: Any]) -> [String: Any] {
             var usedCrop: [Int]? = nil
 
             if capture == "region" {
-                var rect = (cropBounds?.count == 4) ? cropBounds : nil
+                var rect = (cropBounds?.count == 4) ? normalizeRegionBounds(cropBounds!, winBounds: row.bounds) : nil
                 if rect == nil && !elementId.isEmpty {
                     if let hit = controls.first(where: { ($0["elementId"] as? String) == elementId }),
                        let b = hit["bounds"] as? [Int], b.count == 4 {
@@ -1003,11 +1254,12 @@ func handleObserveWindow(_ params: [String: Any]) -> [String: Any] {
             }
 
             if wantsOcr {
-                let (ocrLines, ocrText) = runVisionOCR(targetImg, originX: originX, originY: originY, refW: refW, refH: refH)
+                let (ocrLines, ocrText, ocrErr, _) = runVisionOCR(targetImg, originX: originX, originY: originY, refW: refW, refH: refH)
                 result["ocrLines"] = ocrLines
                 result["ocrLineCount"] = ocrLines.count
                 result["ocrText"] = ocrText
                 result["ocrEngine"] = "apple_vision"
+                if let oe = ocrErr { result["ocrError"] = oe }
             }
 
             if wantsCapture {
@@ -1592,6 +1844,11 @@ func handleActAX(_ params: [String: Any]) -> [String: Any] {
 
     let elBounds = axFrame(el) ?? row.bounds
     let ptrXY = [elBounds[0] + elBounds[2] / 2, elBounds[1] + elBounds[3] / 2]
+    let elTitle = axString(el, kAXTitleAttribute as String).trimmingCharacters(in: .whitespacesAndNewlines)
+    let elDesc = axString(el, kAXDescriptionAttribute as String).trimmingCharacters(in: .whitespacesAndNewlines)
+    let elHelp = axString(el, kAXHelpAttribute as String).trimmingCharacters(in: .whitespacesAndNewlines)
+    let elAid = axString(el, kAXIdentifierAttribute as String).trimmingCharacters(in: .whitespacesAndNewlines)
+    let controlDisplayName = !elTitle.isEmpty ? elTitle : (!elDesc.isEmpty ? elDesc : (!elHelp.isEmpty ? elHelp : (!name.isEmpty ? name : elAid)))
     var res: [String: Any] = [
         "ok": true,
         "status": "control_acted",
@@ -1606,6 +1863,7 @@ func handleActAX(_ params: [String: Any]) -> [String: Any] {
         "pointerXY": ptrXY,
         "windowBounds": windowBoundsDict(row.bounds),
     ]
+    if !controlDisplayName.isEmpty { res["controlName"] = String(controlDisplayName.prefix(80)) }
     if let vv = verifiedValue { res["verifiedValue"] = vv }
     if let vm = valueMatched { res["valueMatched"] = vm }
     return res
@@ -1871,7 +2129,8 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
     let restoreFocus = paramBool(params, "restore_focus", defaultVal: true)
 
     let tOcr = Date()
-    let (fullImgOpt, capErr, capEngine) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: 0)
+    let normRegion: [Int]? = (regionBounds?.count == 4) ? normalizeRegionBounds(regionBounds!, winBounds: row.bounds) : nil
+    let (fullImgOpt, capErr, capEngine, imgStats) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: 0, timeoutSeconds: 4.0)
     guard let fullImg = fullImgOpt else {
         return ["ok": false, "errorCode": capErr ?? "capture_failed", "inputOccupied": false, "focusStolenByApp": false, "error": "无法抓取窗口画面：\(capErr ?? "unknown")"]
     }
@@ -1880,27 +2139,73 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
     var originY = 0.0
     var refW = Double(row.bounds[2])
     var refH = Double(row.bounds[3])
-    if let reg = regionBounds, reg.count == 4, let cropped = cropImage(fullImg, winBounds: row.bounds, crop: reg) {
+    if let reg = normRegion, reg.count == 4, let cropped = cropImage(fullImg, winBounds: row.bounds, crop: reg) {
         ocrImg = cropped
         originX = Double(reg[0])
         originY = Double(reg[1])
         refW = Double(reg[2])
         refH = Double(reg[3])
     }
-    let (ocrLines, _) = runVisionOCR(ocrImg, originX: originX, originY: originY, refW: refW, refH: refH)
+    let ocrFirst = runVisionOCR(ocrImg, originX: originX, originY: originY, refW: refW, refH: refH, subQuery: query)
+    var ocrLines = ocrFirst.0
+    var ocrErr = ocrFirst.2
+    var ocrPasses = ocrFirst.3
+    var hits = matchOCRLines(ocrLines, query: query, regionBounds: normRegion, exact: exact)
+    // If initial language-corrected OCR found lines but missed a short token/digit (e.g. "5", "+"), run a no-language-correction pass.
+    if hits.isEmpty && ocrPasses == 1 {
+        ocrPasses += 1
+        let flatImg = flattenOpaqueRGB(ocrImg)
+        let (obsNoLc, errNoLc) = performVisionOCR(flatImg, accurate: true, languageCorrection: false)
+        if errNoLc != nil { ocrErr = errNoLc }
+        let (altLines, _) = observationsToOCRLines(obsNoLc, originX: originX, originY: originY, refW: refW, refH: refH, subQuery: query)
+        let altHits = matchOCRLines(altLines, query: query, regionBounds: normRegion, exact: exact)
+        if !altHits.isEmpty {
+            ocrLines = altLines
+            hits = altHits
+        } else if ocrLines.isEmpty && !altLines.isEmpty {
+            ocrLines = altLines
+        }
+    }
+    var locatorMode = "vision_ocr"
+    // Only when live capture + Vision OCR succeeded (ocrLines non-empty) yet missed a stylized glyph/digit on a native app,
+    // allow matching a visible AX control by exact/substring name without masking broken capture/OCR pipelines.
+    if hits.isEmpty && !ocrLines.isEmpty && normRegion == nil && AXIsProcessTrusted() {
+        let (axElOpt, _) = findLiveAXElement(pid: pid, row: row, aid: "", name: query)
+        if let axEl = axElOpt, let f = axFrame(axEl), f[2] > 0 && f[3] > 0 {
+            let rx = max(0, f[0] - row.bounds[0])
+            let ry = max(0, f[1] - row.bounds[1])
+            let axTitle = axString(axEl, kAXTitleAttribute as String).trimmingCharacters(in: .whitespacesAndNewlines)
+            let axDesc = axString(axEl, kAXDescriptionAttribute as String).trimmingCharacters(in: .whitespacesAndNewlines)
+            let matchedLabel = !axTitle.isEmpty ? axTitle : (!axDesc.isEmpty ? axDesc : query)
+            hits = [[
+                "text": matchedLabel,
+                "matchedText": query,
+                "bounds": [rx, ry, f[2], f[3]],
+                "center": [rx + f[2] / 2, ry + f[3] / 2],
+                "score": 95.0,
+            ]]
+            locatorMode = "ax_text_fallback"
+        }
+    }
     let ocrMs = Int(Date().timeIntervalSince(tOcr) * 1000)
-    let hits = matchOCRLines(ocrLines, query: query, regionBounds: regionBounds, exact: exact)
     if hits.isEmpty {
         let sample = ocrLines.prefix(20).compactMap { $0["text"] as? String }
-        return [
+        var failRes: [String: Any] = [
             "ok": false,
             "errorCode": "text_not_found",
             "inputOccupied": false,
             "focusStolenByApp": false,
+            "captureEngine": capEngine,
+            "imageSize": [ocrImg.width, ocrImg.height],
+            "ocrLineCount": ocrLines.count,
+            "ocrPasses": ocrPasses,
             "ocrElapsedMs": ocrMs,
             "visibleSample": sample,
             "error": "当前实时画面未找到文字「\(query)」，未执行点击。",
         ]
+        if let st = imgStats { failRes["imageStats"] = st.asDict() }
+        if let oe = ocrErr { failRes["ocrError"] = oe }
+        return failRes
     }
 
     let chosen: [String: Any]
@@ -1968,7 +2273,7 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
 
     if verifyVisual {
         usleep(160_000)
-        let (afterBgImg, _, _) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: 0)
+        let (afterBgImg, _, _, _) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: 0, timeoutSeconds: 4.0)
         screenChanged = imagesVisuallyDifferent(fullImg, afterBgImg)
         // If target app ignored background CGEventPostToPid and caller permits cooperative foreground fallback, run Tier 3.
         if !screenChanged && autoForeground {
@@ -1979,7 +2284,7 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
             usedForeground = true
             broughtFg = ctx.broughtForeground
             usleep(80_000)
-            let (afterFgImg, _, _) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: 0)
+            let (afterFgImg, _, _, _) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: 0, timeoutSeconds: 4.0)
             screenChanged = imagesVisuallyDifferent(fullImg, afterFgImg)
         }
     }
@@ -1991,6 +2296,8 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
         "status": hasTextInput ? "clicked_and_typed_live_text" : "clicked_live_text",
         "deliveryMode": usedForeground ? "cooperative_foreground" : "background_pid",
         "captureEngine": capEngine,
+        "locator": locatorMode,
+        "ocrLineCount": ocrLines.count,
         "liveVerified": true,
         "screenChanged": screenChanged,
         "inputOccupied": usedForeground,
@@ -2062,7 +2369,7 @@ func handleActScrollRead(_ params: [String: Any]) -> [String: Any] {
     var reachedBoundary = false
 
     for pageIdx in 0..<pages {
-        let (fullImgOpt, capErr, _) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: 0)
+        let (fullImgOpt, capErr, _, _) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: 0, timeoutSeconds: 4.0)
         guard let fullImg = fullImgOpt else {
             if pagesRead == 0 {
                 return ["ok": false, "errorCode": capErr ?? "capture_failed", "inputOccupied": false, "focusStolenByApp": false, "error": "无法抓取窗口画面：\(capErr ?? "unknown")"]
@@ -2074,14 +2381,17 @@ func handleActScrollRead(_ params: [String: Any]) -> [String: Any] {
         var oy = 0.0
         var rw = Double(row.bounds[2])
         var rh = Double(row.bounds[3])
-        if let reg = regionBounds, reg.count == 4, let cropped = cropImage(fullImg, winBounds: row.bounds, crop: reg) {
-            targetImg = cropped
-            ox = Double(reg[0])
-            oy = Double(reg[1])
-            rw = Double(reg[2])
-            rh = Double(reg[3])
+        if let reg = regionBounds, reg.count == 4 {
+            let nr = normalizeRegionBounds(reg, winBounds: row.bounds)
+            if let cropped = cropImage(fullImg, winBounds: row.bounds, crop: nr) {
+                targetImg = cropped
+                ox = Double(nr[0])
+                oy = Double(nr[1])
+                rw = Double(nr[2])
+                rh = Double(nr[3])
+            }
         }
-        let (lines, _) = runVisionOCR(targetImg, originX: ox, originY: oy, refW: rw, refH: rh)
+        let (lines, _, _, _) = runVisionOCR(targetImg, originX: ox, originY: oy, refW: rw, refH: rh)
         let texts = lines.compactMap { $0["text"] as? String }
         pagesRead += 1
 
