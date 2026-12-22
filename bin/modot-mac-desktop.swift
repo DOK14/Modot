@@ -1293,6 +1293,7 @@ final class WindowStreamManager {
         windowNumber: UInt32,
         maxWidth: Int,
         preferFresh: Bool,
+        minCapturedAt: Date? = nil,
         timeoutSeconds: TimeInterval
     ) -> (CGImage?, String?, ImageStats?) {
         let (slotOpt, err) = ensureStream(windowNumber: windowNumber, timeoutSeconds: timeoutSeconds)
@@ -1301,16 +1302,24 @@ final class WindowStreamManager {
         }
         let (existingImg, existingStats, existingAt, seq, isStopped, stopErr) = slot.snapshot()
         if !isStopped, let img = existingImg, let st = existingStats, let at = existingAt {
+            let meetsMinTime = (minCapturedAt == nil) || (at >= minCapturedAt!)
             let age = Date().timeIntervalSince(at)
-            if !preferFresh || age <= 0.35 {
+            if meetsMinTime && (!preferFresh || age <= 0.35) {
                 let finalImg = scaleCGImage(img, maxWidth: maxWidth)
                 return (finalImg, nil, maxWidth > 0 && finalImg.width != img.width ? analyzeImageStats(finalImg) : st)
             }
-            // Wait briefly for the next 4fps frame when caller explicitly wants a fresh post-action view.
-            let (nextImg, nextStats, _, _, _) = slot.waitForFrame(afterSeq: seq, timeoutSeconds: 0.35)
+            // Wait for a strictly newer 4fps frame when caller wants a fresh or post-action view.
+            let waitBudget: TimeInterval = (minCapturedAt != nil) ? 0.55 : 0.35
+            let (nextImg, nextStats, nextAt, _, _) = slot.waitForFrame(afterSeq: seq, timeoutSeconds: waitBudget)
             if let ni = nextImg, let ns = nextStats {
-                let finalImg = scaleCGImage(ni, maxWidth: maxWidth)
-                return (finalImg, nil, maxWidth > 0 && finalImg.width != ni.width ? analyzeImageStats(finalImg) : ns)
+                if minCapturedAt == nil || (nextAt != nil && nextAt! >= minCapturedAt!) {
+                    let finalImg = scaleCGImage(ni, maxWidth: maxWidth)
+                    return (finalImg, nil, maxWidth > 0 && finalImg.width != ni.width ? analyzeImageStats(finalImg) : ns)
+                }
+            }
+            if minCapturedAt != nil {
+                // Fall back to one-shot SCScreenshotManager so post-action visual diff always sees an up-to-date frame.
+                return (nil, "sc_stream_no_new_frame", nil)
             }
             if age <= 2.5 {
                 let finalImg = scaleCGImage(img, maxWidth: maxWidth)
@@ -1341,7 +1350,8 @@ func captureWindowCGImage(
     maxWidth: Int = 0,
     timeoutSeconds: TimeInterval = 4.0,
     nonBlocking: Bool = false,
-    allowRecentCache: Bool = false
+    allowRecentCache: Bool = false,
+    minCapturedAt: Date? = nil
 ) -> (CGImage?, String?, String, ImageStats?) {
     guard CGPreflightScreenCaptureAccess() else {
         return (nil, "screen_recording_permission_required", "none", nil)
@@ -1352,6 +1362,7 @@ func captureWindowCGImage(
         windowNumber: windowNumber,
         maxWidth: maxWidth,
         preferFresh: !allowRecentCache,
+        minCapturedAt: minCapturedAt,
         timeoutSeconds: timeoutSeconds
     )
     if let img = streamImg, let st = streamStats, !st.isBlank {
@@ -1359,7 +1370,7 @@ func captureWindowCGImage(
         return (img, nil, "sc_stream_live", st)
     }
 
-    if allowRecentCache, let cached = captureFallback.recentFrame(windowNumber: windowNumber, maxWidth: maxWidth, maxAge: 0.40) {
+    if allowRecentCache && minCapturedAt == nil, let cached = captureFallback.recentFrame(windowNumber: windowNumber, maxWidth: maxWidth, maxAge: 0.40) {
         return (cached.image, nil, cached.engine, cached.stats)
     }
     if nonBlocking {
@@ -1889,9 +1900,9 @@ func windowBoundsDict(_ b: [Int]) -> [String: Any] {
     return ["x": b[0], "y": b[1], "w": b[2], "h": b[3]]
 }
 
-func thumbnailGray32(_ img: CGImage) -> [UInt8]? {
-    let w = 32
-    let h = 32
+func thumbnailGray64(_ img: CGImage) -> [UInt8]? {
+    let w = 64
+    let h = 64
     var buf = [UInt8](repeating: 0, count: w * h)
     let colorSpace = CGColorSpaceCreateDeviceGray()
     let ok = buf.withUnsafeMutableBytes { raw -> Bool in
@@ -1910,7 +1921,7 @@ func thumbnailGray32(_ img: CGImage) -> [UInt8]? {
 
 func imagesVisuallyDifferent(_ a: CGImage?, _ b: CGImage?) -> Bool {
     guard let imgA = a, let imgB = b,
-          let bufA = thumbnailGray32(imgA), let bufB = thumbnailGray32(imgB),
+          let bufA = thumbnailGray64(imgA), let bufB = thumbnailGray64(imgB),
           bufA.count == bufB.count, !bufA.isEmpty else {
         return true
     }
@@ -1922,7 +1933,7 @@ func imagesVisuallyDifferent(_ a: CGImage?, _ b: CGImage?) -> Bool {
         if d >= 10 { changedPixels += 1 }
     }
     let avgDiff = Double(sumDiff) / Double(bufA.count)
-    return changedPixels >= 4 || avgDiff >= 1.2
+    return changedPixels >= 4 || avgDiff >= 0.6
 }
 
 // MARK: - M4.2 Keycode Map & Event Delivery (Tier 2 CGEventPostToPid + Tier 3 Cooperative Foreground)
@@ -3093,6 +3104,7 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
         )
         if let axHit = axHitOpt {
             let frontBefore = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+            let axActionAt = Date()
             let axErr = performAXPress(axHit)
             if axErr == .success {
                 let frontAfter = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
@@ -3107,7 +3119,12 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
                 var screenChangedAx = true
                 if verifyVisual {
                     usleep(120_000)
-                    let (afterAxImg, _, _, _) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: 0, timeoutSeconds: 2.5)
+                    let (afterAxImg, _, _, _) = captureWindowCGImage(
+                        windowNumber: windowNumber,
+                        maxWidth: 0,
+                        timeoutSeconds: 2.5,
+                        minCapturedAt: axActionAt
+                    )
                     if afterAxImg != nil {
                         screenChangedAx = imagesVisuallyDifferent(fullImg, afterAxImg)
                     }
@@ -3157,6 +3174,7 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
     }
 
     // Attempt Tier 2 pure-background window-tagged CGEventPostToPid (0 focus steal, 0 cursor jump).
+    let bgActionAt = Date()
     _ = executeInputSteps(pid: pid, row: row, steps: steps, relativeToWindow: true, foreground: false)
     var usedForeground = false
     var broughtFg = false
@@ -3166,19 +3184,30 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
 
     if verifyVisual {
         usleep(160_000)
-        let (afterBgImg, _, _, _) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: 0, timeoutSeconds: 4.0)
+        let (afterBgImg, _, _, _) = captureWindowCGImage(
+            windowNumber: windowNumber,
+            maxWidth: 0,
+            timeoutSeconds: 4.0,
+            minCapturedAt: bgActionAt
+        )
         screenChanged = imagesVisuallyDifferent(fullImg, afterBgImg)
         if !screenChanged {
             if autoForeground {
                 // Explicit opt-in only: caller explicitly passed auto_foreground=true.
                 let ctx = beginCooperativeForeground(pid: pid, row: row, restoreCursor: restoreCursor, restoreFocus: restoreFocus)
+                let fgActionAt = Date()
                 _ = executeInputSteps(pid: pid, row: row, steps: steps, relativeToWindow: true, foreground: true)
                 usleep(120_000)
                 (cursorRestored, focusRestored) = ctx.restore()
                 usedForeground = true
                 broughtFg = ctx.broughtForeground
                 usleep(80_000)
-                let (afterFgImg, _, _, _) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: 0, timeoutSeconds: 4.0)
+                let (afterFgImg, _, _, _) = captureWindowCGImage(
+                    windowNumber: windowNumber,
+                    maxWidth: 0,
+                    timeoutSeconds: 4.0,
+                    minCapturedAt: fgActionAt
+                )
                 screenChanged = imagesVisuallyDifferent(fullImg, afterFgImg)
             } else {
                 // Strict non-focus-stealing policy: refuse to activate the app or steal focus.

@@ -283,6 +283,7 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request, 
     const isDirectMac = Boolean(current.targetId.startsWith('mac:') && macDesktopHost?.available?.());
     try {
       let body = null;
+      let directWindowClosed = false;
       if (isDirectMac) {
         const direct = await macDesktopHost.captureFrame(current.targetId, { maxWidth: 784 });
         if (direct?.ok && direct.dataUrl) {
@@ -299,9 +300,16 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request, 
           }
           if (direct.title) liveFocus.title = String(direct.title).slice(0, 140);
           body = { ...direct, live: true, focus: liveFocus };
+        } else if (direct?.errorCode === 'window_closed') {
+          directWindowClosed = true;
+          if (hasPicture || lastLive) {
+            hasPicture = false;
+            lastLive = false;
+            pushHeaderState(true);
+          }
         }
       }
-      if (!body) {
+      if (!body && !directWindowClosed) {
         const resp = await request({
           path: `/api/v2/desktop/monitor-frame?conversationId=${encodeURIComponent(current.conversationId)}&live=1`,
           method: 'GET',
@@ -515,6 +523,8 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request, 
       visible: Boolean(showing && popup && !popup.isDestroyed()),
       folded,
       pinned,
+      hasPicture,
+      live: lastLive,
       dismissed: Boolean(dismissedKey && dismissedKey === runKey()),
       targetId: current.targetId || null,
     };
