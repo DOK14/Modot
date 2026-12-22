@@ -1,6 +1,9 @@
 /* Modot Application Settings — S3 Rebuild (100% Semantic Tokens) */
 
 .application-shell .settings-page {
+  position: relative;
+  z-index: var(--z-sticky);
+  isolation: isolate;
   grid-column: 2;
   grid-row: 2;
   min-width: 0;
@@ -9,6 +12,13 @@
   background: var(--bg-canvas);
   color: var(--fg-default);
   container-type: inline-size;
+}
+
+/* Override descendants (.agent-sidebar / .conversation-side-tabs) that set visibility: visible */
+.application-shell[data-settings-open="true"] > .application-surface,
+.application-shell[data-settings-open="true"] > .application-surface :is(.agent-sidebar, .conversation-side-tabs) {
+  visibility: hidden !important;
+  pointer-events: none !important;
 }
 
 .focused-settings [hidden] {
