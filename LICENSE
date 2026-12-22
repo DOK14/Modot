@@ -1,56 +1,84 @@
-Modot Source-Available License 1.0
+Modot Source-Available License 1.1 (Non-Commercial & Internal-Use)
 
-Copyright (c) 2026 Modot contributors
+Copyright (c) 2026 lq755467102-art (Modot Author).
+All rights reserved except as expressly granted below.
 
 1. Covered material
 
-These terms apply to the Modot code and documentation supplied under this
-license, to the extent the Modot copyright holders can license them. They do
-not affect permissions already received under earlier licenses. Third-party
-components remain available under their own licenses.
+These terms apply to the Modot source code, compiled binaries, user interface
+assets, and documentation supplied under this license ("Covered Material").
+This license does not revoke permissions already received under earlier
+licenses solely for prior commits expressly published under those licenses.
+Third-party components remain governed by their own respective licenses.
 
-2. Use and free distribution
+2. Permitted personal and internal self-use
 
-You may use, copy, and modify the covered material for personal use or for
-your organization's internal work, including internal work at a for-profit
-organization. You may also copy and modify the material to distribute free
-copies or variants, or to offer their functionality to others at no charge.
-You may publish a free variant's source or keep your additions closed source.
+Subject to the restrictions in Section 3, the copyright holder grants you a
+non-exclusive, non-transferable, non-sublicensable license to:
 
-For any distribution that contains covered material, retain the copyright
-notice and a copy of this license. Credit Modot and link to the upstream
-repository in a place recipients can find, such as the README, an About
-screen, or the download page. Give equivalent credit when providing hosted
-access. You may choose terms for your additions, subject to this license for
-the Modot material they contain.
+  (a) Use, copy, study, and modify the Covered Material for personal,
+      non-commercial purposes;
+  (b) Use and modify the Covered Material strictly inside your own
+      organization for your organization's own internal work (including
+      internal operational workflows at a for-profit organization), solely
+      for internal personnel and not for external distribution or client-facing
+      deployment;
+  (c) Share non-commercial source forks, improvements, or patches publicly
+      solely for personal learning, academic research, community study, or
+      contributing pull requests back to the upstream Modot repository,
+      provided that you retain this copyright notice, this license text in
+      full, and prominent attribution linking to the upstream Modot
+      repository, and do not publish or distribute standalone derivative
+      builds or competing products/services restricted under Section 3.
 
-3. Separate written permission
+Using Modot internally to create independent work product (such as code,
+reports, or creative media) is permitted. Fees paid directly to independent
+model providers for your own model usage are outside these terms.
 
-Obtain written permission from the relevant Modot copyright holders before
-selling or reselling the software or a variant, charging others for access
-to its functionality, or including it as part of a paid product or service.
-This includes making Modot functionality available in a paid closed-source
-product. Access that requires a purchase or paid subscription counts as
-paid access.
+3. External derivative distribution, commercial use, and restricted uses require separate written permission
 
-Using Modot internally to create work you sell is permitted. Fees charged by
-an independent model provider for your own model usage are outside these
-terms. Distributing the software or supplying its functionality to clients
-remains subject to the rules above. Contact the Modot maintainers for
-written permission.
+The copyright holder expressly reserves the right to grant or refuse any
+authorization request at their sole discretion. You MUST obtain prior written
+permission from the copyright holder before doing any of the following,
+directly or indirectly:
 
-4. Rights retained
+  (a) Selling, reselling, renting, leasing, transferring, or sublicensing
+      the Covered Material or any modified, wrapped, or embedded variant;
+  (b) Charging any fee for access to the Covered Material's functionality, or
+      incorporating it into any paid product, paid service, or subscription
+      (including closed-source or hybrid applications);
+  (c) Publishing, distributing, bundling, white-labeling, or offering any
+      standalone derivative version, modified binary/installer, closed-source
+      variant, client delivery, or hosted/SaaS service containing the Covered
+      Material to external third parties or the general public — whether
+      commercial, promotional/freemium, or offered at no charge;
+  (d) Packaging, modifying, or distributing the Covered Material or any
+      variant as a third-party API relay/proxy client, account-pool
+      distribution wrapper, tool to circumvent upstream provider rate limits,
+      billing, or anti-abuse controls, or for any gray-market or unlawful
+      purpose — whether free or paid (the copyright holder reserves the right
+      to deny such requests outright);
+  (e) Removing or obscuring copyright notices, license files, or upstream
+      attribution.
 
-The licenses of third-party components govern those components, including
-any right to study, modify, reverse engineer for debugging, and replace
-libraries that those licenses provide. Attribution does not grant use of
-Modot branding to imply sponsorship or endorsement.
+Internal use of Modot within an organization (including integration with an
+organization's internal tools or workbenches) does NOT transfer copyright,
+does NOT convert Modot into a work-for-hire, and does NOT grant any right to
+sell, sublicense, or externally distribute Modot or any bundled application
+containing it.
+
+4. Rights retained and branding
+
+All rights not expressly granted under this license are reserved by the
+copyright holder. The licenses of third-party components independently govern
+those components. Attribution does not grant any right to use the Modot name,
+logo, or trademarks to imply sponsorship or endorsement.
 
 5. Warranty and liability
 
-THE COVERED MATERIAL IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+THE COVERED MATERIAL IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
 FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+COPYRIGHT HOLDER OR AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE COVERED MATERIAL OR ITS USE.
