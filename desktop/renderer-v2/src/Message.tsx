@@ -233,18 +233,41 @@ const components: Components = {
 };
 const ordinaryPlugins: Options["remarkPlugins"] = [remarkGfm];
 const evidencePlugins: Options["remarkPlugins"] = [remarkGfm, actionReferences];
+const softBreaksToHardBreaks: Plugin<[], MarkdownTree> = () => (tree) => {
+  function visit(node: { type?: string; value?: string; children?: unknown[] }) {
+    if (!Array.isArray(node.children)) return;
+    if (node.type === "code" || node.type === "inlineCode" || node.type === "html") return;
+    for (let i = 0; i < node.children.length; i += 1) {
+      const child = node.children[i] as { type?: string; value?: string; children?: unknown[] };
+      if (child.type === "text" && typeof child.value === "string" && /\r?\n/.test(child.value)) {
+        const parts = child.value.split(/\r?\n/);
+        const replacement: Array<{ type: string; value?: string }> = [];
+        for (let j = 0; j < parts.length; j += 1) {
+          if (parts[j]) replacement.push({ type: "text", value: parts[j] });
+          if (j < parts.length - 1) replacement.push({ type: "break" });
+        }
+        node.children.splice(i, 1, ...replacement);
+        i += replacement.length - 1;
+      } else {
+        visit(child);
+      }
+    }
+  }
+  visit(tree as unknown as { type?: string; value?: string; children?: unknown[] });
+};
 const useParsedTree: Plugin<[MarkdownTree], MarkdownTree> = function (tree) {
   // Keep the stored tree intact when remark plugins transform its nodes.
   this.parser = () => structuredClone(tree);
 };
 
-const MarkdownBody = memo(function MarkdownBody({ text, tree, streaming, evidence, fadeOrigin }: {
-  text?: string; tree?: MarkdownTree; streaming: boolean; evidence: boolean; fadeOrigin?:number;
+const MarkdownBody = memo(function MarkdownBody({ text, tree, streaming, evidence, preserveLineBreaks = false, fadeOrigin }: {
+  text?: string; tree?: MarkdownTree; streaming: boolean; evidence: boolean; preserveLineBreaks?: boolean; fadeOrigin?:number;
 }) {
   const plugins = evidence ? evidencePlugins : ordinaryPlugins;
   const files=useContext(ReplyIndex);
   const remarkPlugins: Options["remarkPlugins"] = [...plugins];
   if(tree)remarkPlugins.push([useParsedTree,tree]);
+  if(preserveLineBreaks)remarkPlugins.push(softBreaksToHardBreaks);
   if(files)remarkPlugins.push([fileReferences,files]);
   return <CodeStreaming.Provider value={streaming}><Markdown
     remarkPlugins={remarkPlugins}
@@ -268,12 +291,14 @@ export function Message({
   streaming=false,
   fade=false,
   liveCaret=false,
+  preserveLineBreaks=false,
 }: {
   text: string;
   markdownSuffix?:string;
   streaming?:boolean;
   fade?:boolean;
   liveCaret?:boolean;
+  preserveLineBreaks?:boolean;
   onEvidence?: (id: string) => void;
 }) {
   const files=useContext(ReplyFiles);
@@ -294,12 +319,13 @@ export function Message({
   const evidence = !!onEvidence;
   const stable = live?.stable;
   const stableBodies = useMemo(() => stable?.map(part =>
-    <MarkdownBody key={part.start} tree={part.tree} streaming={false} evidence={evidence}/>
-  ) ?? [], [stable, evidence]);
+    <MarkdownBody key={part.start} tree={part.tree} streaming={false} evidence={evidence} preserveLineBreaks={preserveLineBreaks}/>
+  ) ?? [], [stable, evidence, preserveLineBreaks]);
   return <ReplyIndex.Provider value={index}><EvidenceAction.Provider value={onEvidence}><ProsePaint.Provider value={fade?paint:undefined}><div className="message-reading" data-streaming={liveCaret || undefined}>
     {live ? [...stableBodies,
       <MarkdownBody key={live.tail.start} tree={live.tail.tree} streaming={streaming} evidence={evidence}
+        preserveLineBreaks={preserveLineBreaks}
         fadeOrigin={streaming && fade ? live.tail.origin : undefined}/>
-    ] : <MarkdownBody key={0} text={text} streaming={false} evidence={evidence}/>}
+    ] : <MarkdownBody key={0} text={text} streaming={false} evidence={evidence} preserveLineBreaks={preserveLineBreaks}/>}
   </div></ProsePaint.Provider></EvidenceAction.Provider></ReplyIndex.Provider>;
 }

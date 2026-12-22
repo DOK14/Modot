@@ -12,6 +12,7 @@ import { RetainedDialog } from "./RetainedDialog";
 import { Dialog } from "./Dialog";
 import { LegacyContextButton } from "./LegacyRunStatus";
 import { ComposerModel, modelInputCeiling, useComposerModel } from "./ComposerModel";
+import { handleComposerEnterKey } from "./composerShortcuts";
 import { parentEvent, pendingQuestion, recordedNativeRuns } from "./conversationProjection";
 import { TurnProgressNav } from "./TurnProgressNav";
 import { CodeReviewDrawer } from "./CodeReviewDrawer";
@@ -1379,8 +1380,12 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         }}
         onKeyDown={e=>{
           if((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.key.toLowerCase()==='v'){plainPasteUntil.current=Date.now()+400;return;}
-          if(e.nativeEvent.isComposing||composing.current||e.keyCode===229)return;
-          if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send();}
+          handleComposerEnterKey(e,{
+            value:draft,
+            composing:composing.current,
+            onChange:value=>{setDrafts(old=>({...old,[selected]:value}));if(errors[selected])setError("",selected);},
+            onSend:()=>{send();},
+          });
         }}
         onChange={e=>{const value=e.target.value;setDrafts(old=>({...old,[selected]:value}));if(errors[selected])setError("",selected);}}/>
       </div>

@@ -3,6 +3,7 @@ import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { AtlasFile } from "../../../atlas-ui/viewer.js";
 import type { AtlasSidecarQuestion, AtlasSidecarUpdate, NativeAtlasSidecarStatus } from "./generated";
 import { Message } from "./Panels";
+import { handleComposerEnterKey } from "./composerShortcuts";
 import { Button, Textarea, UiIcon, type UiIconName } from "./ui";
 import { useUiLanguage } from "./UiLanguage";
 import { updateAtlasSidecar, type AtlasOwner } from "./workroomAtlasData";
@@ -162,10 +163,11 @@ export function AtlasSidecar({ owner, open, status, issue, files, revision, path
         placeholder={t(details?.questions.some(row => row.path === selected) ? "继续问这个文件…" : "这个文件是做什么的？")}
         value={draft} onChange={event => setDrafts({ ...drafts, [selected]: event.target.value })}
         onKeyDown={event => {
-          if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
-            event.preventDefault();
-            if (canAsk) void askOrStop();
-          }
+          handleComposerEnterKey(event, {
+            value: draft,
+            onChange: next => setDrafts({ ...drafts, [selected]: next }),
+            onSend: () => { if (canAsk) void askOrStop(); },
+          });
         }} />
       <div className="atlas-ask-actions">
         <small>{t("Enter 发送 · Shift+Enter 换行")}</small>

@@ -293,15 +293,29 @@ def _context_limit_error(error):
     code=str(error.get('code','')).lower()
     message=str(error.get('message',''))
     if code not in {'context_length_exceeded','context_window_exceeded','input_too_long','prompt_too_long'} and not re.search(
-            r'maximum context length|context (?:length|window).*(?:exceed|too (?:long|large))|超过.*上下文|上下文.*超',message,re.I):return None
-    def number(keys,pattern):
+            r'maximum context length|context (?:length|window).*(?:exceed|too (?:long|large))'
+            r'|(?:prompt|input)\s+(?:is\s+)?too\s+long'
+            r'|range of input length'
+            r'|input\s+token\s+count.*exceed|exceeds?\s+(?:the\s+)?(?:model[\'’]s\s+)?(?:context|input)\s+(?:limit|window|length)'
+            r'|超过.*上下文|上下文.*超',message,re.I):return None
+    def number(keys,patterns):
         for key in keys:
             value=error.get(key)
             if type(value) is int and value>0:return value
-        match=re.search(pattern,message,re.I)
-        return int(match[1]) if match else None
-    return dict(kind='api_context_limit',limit=number(('context_window','max_context_tokens','context_length'),r'maximum context length is\s*(\d+)'),
-                inputTokens=number(('input_tokens','prompt_tokens'),r'(\d+)\s+in (?:the )?(?:messages|prompt|input)'))
+        for pattern in patterns:
+            match=re.search(pattern,message,re.I)
+            if match:return int(match[1])
+        return None
+    return dict(kind='api_context_limit',
+                limit=number(('context_window','max_context_tokens','context_length'),
+                             (r'maximum context length is\s*(\d+)',
+                              r'>\s*(\d+)\s+maximum',
+                              r'range of input length should be \[\d+,\s*(\d+)\]',
+                              r'allowed\s*\((\d+)\)')),
+                inputTokens=number(('input_tokens','prompt_tokens'),
+                                   (r'(\d+)\s+in (?:the )?(?:messages|prompt|input)',
+                                    r'(?:prompt|input)\s+is\s+too\s+long:\s*(\d+)\s+tokens',
+                                    r'input\s+token\s+count\s*\((\d+)\)')))
 
 
 def _output_limit_rejected(error):
@@ -1511,6 +1525,9 @@ class OpenAICompatProvider(Provider):
                 body["reasoning_effort"] = effort
         if tools:
             body["tools"] = [{"type": "function", "function": t} for t in tools]
+            if (owner and getattr(owner[0], "context_summary_active", False)
+                    and getattr(owner[0], "_summary_tool_choice_none", False)):
+                body["tool_choice"] = "none"
         if stream:
             body["stream"] = True
             # ★ 不写这句，流式下最后一个 chunk 不带 usage，账本就只能靠估。

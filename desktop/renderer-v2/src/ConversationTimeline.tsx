@@ -623,7 +623,7 @@ export function PendingMessageBubble({message,conversationId,localPreviews,expel
           <MessageAttachments conversationId={conversationId} items={message.attachments} localPreviews={localPreviews}/>}
         {!!message.localFiles?.length &&
           <LocalFileChips files={message.localFiles}/>}
-        {message.text.trim() && <Message text={message.text}/>}
+        {message.text.trim() && <Message text={message.text} preserveLineBreaks />}
       </div>
     </div>
   </article>;
@@ -780,7 +780,7 @@ function UserMessageBody({
       )}
       {text.trim() && (
         <div className={longRelayed && !expanded ? "user-bubble-collapsible is-collapsed" : "user-bubble-collapsible"}>
-          <Message text={text} />
+          <Message text={text} preserveLineBreaks />
         </div>
       )}
       {longRelayed && (

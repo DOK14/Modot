@@ -339,7 +339,7 @@ export function RelatedChatPane({ chat, visible, onRead }: { chat: Conversation;
     {history.history.error && <p role="alert">暂时无法读取关联聊天。</p>}
     {history.visibleHistory?.events.filter(event => ["user", "say", "ask_human"].includes(event.act) && event.text)
       .map((event, index) => <article key={event.sourceOffset ?? index} data-conversation-item-id={event.sourceOffset ?? index}>
-        <small>{event.act === "user" ? "你" : "Agent"}</small><Message text={String(event.text)}/>
+        <small>{event.act === "user" ? "你" : "Agent"}</small><Message text={String(event.text)} preserveLineBreaks={event.act === "user"}/>
       </article>)}
   </section>;
 }
