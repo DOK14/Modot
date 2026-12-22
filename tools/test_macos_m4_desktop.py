@@ -205,17 +205,20 @@ def handle(req_id, method, params):
         })
         return
     if method == "act_click_text":
+        auto_fg = bool(params.get("auto_foreground"))
         send(req_id, {
             "ok": True,
             "status": "clicked_and_typed_live_text" if params.get("type_text") else "clicked_live_text",
-            "deliveryMode": "cooperative_foreground",
+            "deliveryMode": "cooperative_foreground" if auto_fg else "ax_background",
+            "locator": "vision_ocr" if auto_fg else "vision_ocr_ax_hit",
+            "autoForegroundEcho": auto_fg,
             "liveVerified": True,
             "screenChanged": True,
-            "inputOccupied": True,
-            "focusStolenByApp": True,
-            "broughtToForeground": True,
-            "focusRestored": True,
-            "cursorRestored": True,
+            "inputOccupied": auto_fg,
+            "focusStolenByApp": auto_fg,
+            "broughtToForeground": auto_fg,
+            "focusRestored": auto_fg,
+            "cursorRestored": auto_fg,
             "matchedText": params.get("text"),
             "typedText": params.get("type_text"),
             "selectedAll": bool(params.get("select_all")),
@@ -402,7 +405,22 @@ class MacHostDesktopBackendTests(unittest.TestCase):
             self.assertFalse(r_inp["focusStolenByApp"])
             self.assertEqual(r_inp["completedStepIndex"], 2)
 
-            # Tier 3 click_text cooperative foreground fallback honest reporting
+            # Visual OCR click_text (including region_bounds) MUST default to auto_foreground=False (never steal focus)
+            r_ocr_bg = self.backend.act(
+                "mac:101:202",
+                action="click_text",
+                text="7",
+                region_bounds=[0, 120, 230, 288],
+                cooperative=True,
+            )
+            self.assertTrue(r_ocr_bg["ok"])
+            self.assertFalse(r_ocr_bg["autoForegroundEcho"])
+            self.assertEqual(r_ocr_bg["deliveryMode"], "ax_background")
+            self.assertEqual(r_ocr_bg["locator"], "vision_ocr_ax_hit")
+            self.assertFalse(r_ocr_bg["focusStolenByApp"])
+            self.assertFalse(r_ocr_bg["broughtToForeground"])
+
+            # Explicit opt-in auto_foreground=True still forwards cooperative foreground fallback when requested
             r_txt = self.backend.act(
                 "mac:101:202",
                 action="click_text",
@@ -410,8 +428,10 @@ class MacHostDesktopBackendTests(unittest.TestCase):
                 select_all=True,
                 type_text="Modot",
                 press_enter=True,
+                auto_foreground=True,
             )
             self.assertTrue(r_txt["ok"])
+            self.assertTrue(r_txt["autoForegroundEcho"])
             self.assertTrue(r_txt["focusStolenByApp"])
             self.assertTrue(r_txt["focusRestored"])
             self.assertTrue(r_txt["cursorRestored"])
@@ -840,6 +860,12 @@ class MacHostDesktopBackendTests(unittest.TestCase):
             "modot_mac_desktop_shutdown",
             "in_process_dylib",
             "ax_semantic",
+            "vision_ocr_ax_hit",
+            "coordinate_ax_hit",
+            "findAXElementAtPoint",
+            "AXUIElementCopyElementAtPosition",
+            "tagBackgroundMouseWindow",
+            "background_click_rejected",
             "requirePressable",
             "ScreenCaptureProbeCache",
             "captureWindowViaScreencaptureCLI",
@@ -891,6 +917,8 @@ class MacHostDesktopBackendTests(unittest.TestCase):
         self.assertIsNone(re.search(r'\]\s*\?\?\s*\[\]', src), "untyped `subscript ?? []` fails Swift type inference")
         # -parse-as-library forbids top-level statements even inside inactive #if/#else branches (Swift 6.4+):
         self.assertIn("func runMacDesktopCLI()", src)
+        self.assertIn('paramBool(params, "auto_foreground", defaultVal: false)', src)
+        self.assertNotIn('paramBool(params, "auto_foreground", defaultVal: true)', src)
         self.assertIsNone(
             re.search(r'^(?:if|for|while|switch|do|guard|exit|runServer)\b', src, flags=re.MULTILINE),
             "modot-mac-desktop.swift must contain zero top-level executable statements for -parse-as-library builds",

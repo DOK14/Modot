@@ -2027,25 +2027,40 @@ func sendUnicodeText(pid: pid_t, text: String, foreground: Bool) {
     }
 }
 
-func sendMouseMove(pid: pid_t, pt: CGPoint, foreground: Bool) {
+func tagBackgroundMouseWindow(_ event: CGEvent, windowNumber: UInt32, foreground: Bool) {
+    guard !foreground && windowNumber > 0 else { return }
+    // Attach WindowServer target window ID fields (kCGMouseEventWindowUnderMousePointer / ThatCanHandleThisEvent)
+    // so CGEvent.postToPid delivers window-attributed mouse events even when the window is occluded.
+    if let f1 = CGEventField(rawValue: 91) {
+        event.setIntegerValueField(f1, value: Int64(windowNumber))
+    }
+    if let f2 = CGEventField(rawValue: 92) {
+        event.setIntegerValueField(f2, value: Int64(windowNumber))
+    }
+}
+
+func sendMouseMove(pid: pid_t, pt: CGPoint, foreground: Bool, windowNumber: UInt32 = 0) {
     let src = CGEventSource(stateID: .privateState)
     if let ev = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+        tagBackgroundMouseWindow(ev, windowNumber: windowNumber, foreground: foreground)
         deliverCGEvent(ev, pid: pid, foreground: foreground)
     }
 }
 
-func sendMouseClick(pid: pid_t, pt: CGPoint, right: Bool, clicks: Int, foreground: Bool) {
+func sendMouseClick(pid: pid_t, pt: CGPoint, right: Bool, clicks: Int, foreground: Bool, windowNumber: UInt32 = 0) {
     let src = CGEventSource(stateID: .privateState)
     let downType: CGEventType = right ? .rightMouseDown : .leftMouseDown
     let upType: CGEventType = right ? .rightMouseUp : .leftMouseUp
     let button: CGMouseButton = right ? .right : .left
-    sendMouseMove(pid: pid, pt: pt, foreground: foreground)
+    sendMouseMove(pid: pid, pt: pt, foreground: foreground, windowNumber: windowNumber)
     usleep(12_000)
     for clickIdx in 1...max(1, clicks) {
         if let down = CGEvent(mouseEventSource: src, mouseType: downType, mouseCursorPosition: pt, mouseButton: button),
            let up = CGEvent(mouseEventSource: src, mouseType: upType, mouseCursorPosition: pt, mouseButton: button) {
             down.setIntegerValueField(.mouseEventClickState, value: Int64(clickIdx))
             up.setIntegerValueField(.mouseEventClickState, value: Int64(clickIdx))
+            tagBackgroundMouseWindow(down, windowNumber: windowNumber, foreground: foreground)
+            tagBackgroundMouseWindow(up, windowNumber: windowNumber, foreground: foreground)
             deliverCGEvent(down, pid: pid, foreground: foreground)
             usleep(18_000)
             deliverCGEvent(up, pid: pid, foreground: foreground)
@@ -2054,12 +2069,13 @@ func sendMouseClick(pid: pid_t, pt: CGPoint, right: Bool, clicks: Int, foregroun
     }
 }
 
-func sendMouseDrag(pid: pid_t, from: CGPoint, to: CGPoint, segments: Int, foreground: Bool) {
+func sendMouseDrag(pid: pid_t, from: CGPoint, to: CGPoint, segments: Int, foreground: Bool, windowNumber: UInt32 = 0) {
     let src = CGEventSource(stateID: .privateState)
     let segs = max(4, min(24, segments))
-    sendMouseMove(pid: pid, pt: from, foreground: foreground)
+    sendMouseMove(pid: pid, pt: from, foreground: foreground, windowNumber: windowNumber)
     usleep(12_000)
     if let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: from, mouseButton: .left) {
+        tagBackgroundMouseWindow(down, windowNumber: windowNumber, foreground: foreground)
         deliverCGEvent(down, pid: pid, foreground: foreground)
     }
     usleep(16_000)
@@ -2067,16 +2083,18 @@ func sendMouseDrag(pid: pid_t, from: CGPoint, to: CGPoint, segments: Int, foregr
         let t = CGFloat(i) / CGFloat(segs)
         let pt = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
         if let drag = CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: pt, mouseButton: .left) {
+            tagBackgroundMouseWindow(drag, windowNumber: windowNumber, foreground: foreground)
             deliverCGEvent(drag, pid: pid, foreground: foreground)
         }
         usleep(14_000)
     }
     if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: to, mouseButton: .left) {
+        tagBackgroundMouseWindow(up, windowNumber: windowNumber, foreground: foreground)
         deliverCGEvent(up, pid: pid, foreground: foreground)
     }
 }
 
-func sendScrollWheel(pid: pid_t, pt: CGPoint, delta: Int, foreground: Bool) {
+func sendScrollWheel(pid: pid_t, pt: CGPoint, delta: Int, foreground: Bool, windowNumber: UInt32 = 0) {
     let src = CGEventSource(stateID: .privateState)
     let lines: Int32
     if delta == 0 {
@@ -2086,10 +2104,11 @@ func sendScrollWheel(pid: pid_t, pt: CGPoint, delta: Int, foreground: Bool) {
     } else {
         lines = delta > 0 ? 1 : -1
     }
-    sendMouseMove(pid: pid, pt: pt, foreground: foreground)
+    sendMouseMove(pid: pid, pt: pt, foreground: foreground, windowNumber: windowNumber)
     usleep(16_000)
     if let ev = CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 1, wheel1: lines, wheel2: 0, wheel3: 0) {
         ev.location = pt
+        tagBackgroundMouseWindow(ev, windowNumber: windowNumber, foreground: foreground)
         deliverCGEvent(ev, pid: pid, foreground: foreground)
     }
 }
@@ -2199,6 +2218,139 @@ func findLiveAXElement(
     return (nil, "")
 }
 
+func isPressableAXElement(_ el: AXUIElement) -> Bool {
+    guard axBool(el, kAXEnabledAttribute as String, defaultVal: true) else { return false }
+    let acts = axActions(el)
+    return acts.contains(kAXPressAction as String) || acts.contains("AXConfirm") || acts.contains("AXOpen")
+}
+
+func performAXPress(_ el: AXUIElement) -> AXError {
+    var axErr = AXUIElementPerformAction(el, kAXPressAction as CFString)
+    if axErr != .success {
+        let acts = axActions(el)
+        if acts.contains("AXConfirm") {
+            axErr = AXUIElementPerformAction(el, "AXConfirm" as CFString)
+        } else if acts.contains("AXOpen") {
+            axErr = AXUIElementPerformAction(el, "AXOpen" as CFString)
+        }
+    }
+    return axErr
+}
+
+func rectIntersectionArea(_ a: [Int], _ b: [Int]) -> Int {
+    guard a.count == 4 && b.count == 4 else { return 0 }
+    let x1 = max(a[0], b[0])
+    let y1 = max(a[1], b[1])
+    let x2 = min(a[0] + a[2], b[0] + b[2])
+    let y2 = min(a[1] + a[3], b[1] + b[3])
+    if x2 <= x1 || y2 <= y1 { return 0 }
+    return (x2 - x1) * (y2 - y1)
+}
+
+func frameContainsPoint(_ f: [Int], _ pt: CGPoint, margin: Double = 3.0) -> Bool {
+    guard f.count == 4 && f[2] > 0 && f[3] > 0 else { return false }
+    let x = Double(pt.x)
+    let y = Double(pt.y)
+    return x >= Double(f[0]) - margin && x <= Double(f[0] + f[2]) + margin &&
+           y >= Double(f[1]) - margin && y <= Double(f[1] + f[3]) + margin
+}
+
+func findAXElementAtPoint(
+    pid: pid_t,
+    row: WindowInfoRow,
+    absPoint: CGPoint,
+    targetRect: [Int]? = nil,
+    queryHint: String = "",
+    requirePressable: Bool = true
+) -> (AXUIElement?, [Int]?) {
+    // 1. Occlusion-proof BFS spatial hit-test scoped strictly to the target window's AX tree.
+    if let winEl = resolveAXWindow(pid: pid, row: row) {
+        let qLower = queryHint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var queue: [(AXUIElement, Int)] = [(winEl, 0)]
+        var head = 0
+        var visited = 0
+        let deadline = Date().addingTimeInterval(2.0)
+
+        var bestEl: AXUIElement? = nil
+        var bestFrame: [Int]? = nil
+        var bestScore = -Double.greatestFiniteMagnitude
+
+        while head < queue.count && visited < 1500 && Date() < deadline {
+            let (el, depth) = queue[head]
+            head += 1
+            visited += 1
+            if depth > 0, let f = axFrame(el), f[2] > 0 && f[3] > 0 {
+                let isWindowSized = (f[2] >= row.bounds[2] - 4 && f[3] >= row.bounds[3] - 4)
+                let containsPt = frameContainsPoint(f, absPoint, margin: 3.0)
+                let overlap = (targetRect != nil) ? rectIntersectionArea(f, targetRect!) : 0
+                if !isWindowSized && (containsPt || overlap > 0) {
+                    let eligible = requirePressable ? isPressableAXElement(el) : axBool(el, kAXEnabledAttribute as String, defaultVal: true)
+                    if eligible {
+                        let area = max(1.0, Double(f[2] * f[3]))
+                        var score = containsPt ? 1000.0 : 200.0
+                        // Prefer the tightest matching control (e.g. 48x48 button over enclosing container).
+                        score += 1_000_000.0 / (area + 100.0)
+                        if overlap > 0 {
+                            score += min(400.0, Double(overlap) / max(1.0, Double((targetRect?[2] ?? 1) * (targetRect?[3] ?? 1))) * 300.0)
+                        }
+                        let cx = Double(f[0]) + Double(f[2]) / 2.0
+                        let cy = Double(f[1]) + Double(f[3]) / 2.0
+                        let dist = hypot(cx - Double(absPoint.x), cy - Double(absPoint.y))
+                        score -= dist * 1.5
+                        if !qLower.isEmpty {
+                            let t = axString(el, kAXTitleAttribute as String).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                            let d = axString(el, kAXDescriptionAttribute as String).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                            let h = axString(el, kAXHelpAttribute as String).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                            if t == qLower || d == qLower || h == qLower {
+                                score += 600.0
+                            } else if (!t.isEmpty && t.contains(qLower)) || (!d.isEmpty && d.contains(qLower)) {
+                                score += 250.0
+                            }
+                        }
+                        if score > bestScore {
+                            bestScore = score
+                            bestEl = el
+                            bestFrame = f
+                        }
+                    }
+                }
+            }
+            if depth < 14 {
+                for child in axChildren(el) { queue.append((child, depth + 1)) }
+            }
+        }
+        if let hit = bestEl {
+            return (hit, bestFrame)
+        }
+    }
+
+    // 2. Fallback for deep trees (>1500 nodes / >14 levels, e.g. Chromium/Electron):
+    //    direct per-PID AX hit-test with parent-chain promotion (AXStaticText -> AXButton).
+    let appEl = AXUIElementCreateApplication(pid)
+    _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    var rawHit: AXUIElement? = nil
+    if AXUIElementCopyElementAtPosition(appEl, Float(absPoint.x), Float(absPoint.y), &rawHit) == .success,
+       let leaf = rawHit {
+        var cur: AXUIElement = leaf
+        for _ in 0..<5 {
+            if let f = axFrame(cur), f[2] > 0 && f[3] > 0 {
+                let isWindowSized = (f[2] >= row.bounds[2] - 4 && f[3] >= row.bounds[3] - 4)
+                let okAction = requirePressable ? isPressableAXElement(cur) : axBool(cur, kAXEnabledAttribute as String, defaultVal: true)
+                if !isWindowSized && okAction && frameContainsPoint(f, absPoint, margin: 4.0) {
+                    return (cur, f)
+                }
+            }
+            if let parentVal = axCopyAttr(cur, kAXParentAttribute as String),
+               CFGetTypeID(parentVal) == AXUIElementGetTypeID() {
+                cur = (parentVal as! AXUIElement)
+            } else {
+                break
+            }
+        }
+    }
+    return (nil, nil)
+}
+
 func handleActAX(_ params: [String: Any]) -> [String: Any] {
     guard let pidVal = paramInt(params, "pid"), let winNum = paramInt(params, "windowNumber") else {
         return ["ok": false, "errorCode": "invalid_target", "inputOccupied": false, "focusStolenByApp": false, "error": "缺少目标窗口标识"]
@@ -2248,7 +2400,7 @@ func handleActAX(_ params: [String: Any]) -> [String: Any] {
         let cx = Double(row.bounds[0]) + Double(row.bounds[2]) / 2.0
         let cy = Double(row.bounds[1]) + Double(row.bounds[3]) / 2.0
         let delta = (value.lowercased() == "up") ? 160 : -160
-        sendScrollWheel(pid: pid, pt: CGPoint(x: cx, y: cy), delta: delta, foreground: false)
+        sendScrollWheel(pid: pid, pt: CGPoint(x: cx, y: cy), delta: delta, foreground: false, windowNumber: windowNumber)
         return [
             "ok": true,
             "status": "control_acted",
@@ -2383,7 +2535,7 @@ func handleActAX(_ params: [String: Any]) -> [String: Any] {
             let f = axFrame(el) ?? row.bounds
             let pt = CGPoint(x: Double(f[0]) + Double(f[2]) / 2.0, y: Double(f[1]) + Double(f[3]) / 2.0)
             let delta = (dir == "up") ? 160 : -160
-            sendScrollWheel(pid: pid, pt: pt, delta: delta, foreground: false)
+            sendScrollWheel(pid: pid, pt: pt, delta: delta, foreground: false, windowNumber: windowNumber)
             axErr = .success
         }
     default:
@@ -2458,7 +2610,7 @@ func executeInputSteps(
                 return (false, completed, lastPtr, ["ok": false, "errorCode": "invalid_step", "completedStepIndex": idx, "error": "move 缺少坐标 x/y"])
             }
             let pt = CGPoint(x: originX + Double(x), y: originY + Double(y))
-            sendMouseMove(pid: pid, pt: pt, foreground: foreground)
+            sendMouseMove(pid: pid, pt: pt, foreground: foreground, windowNumber: row.windowNumber)
             lastPtr = [Int(pt.x.rounded()), Int(pt.y.rounded())]
         case "click", "click_at", "double_click", "right_click":
             guard let x = paramInt(step, "x"), let y = paramInt(step, "y") else {
@@ -2467,7 +2619,7 @@ func executeInputSteps(
             let pt = CGPoint(x: originX + Double(x), y: originY + Double(y))
             let isRight = (kind == "right_click")
             let clicks = (kind == "double_click") ? 2 : 1
-            sendMouseClick(pid: pid, pt: pt, right: isRight, clicks: clicks, foreground: foreground)
+            sendMouseClick(pid: pid, pt: pt, right: isRight, clicks: clicks, foreground: foreground, windowNumber: row.windowNumber)
             lastPtr = [Int(pt.x.rounded()), Int(pt.y.rounded())]
         case "drag":
             let fromArr = paramIntArray(step, "from")
@@ -2482,14 +2634,14 @@ func executeInputSteps(
             let p1 = CGPoint(x: originX + Double(x1), y: originY + Double(y1))
             let p2 = CGPoint(x: originX + Double(x2), y: originY + Double(y2))
             let segs = paramInt(step, "steps") ?? 8
-            sendMouseDrag(pid: pid, from: p1, to: p2, segments: segs, foreground: foreground)
+            sendMouseDrag(pid: pid, from: p1, to: p2, segments: segs, foreground: foreground, windowNumber: row.windowNumber)
             lastPtr = [Int(p2.x.rounded()), Int(p2.y.rounded())]
         case "scroll_at":
             let x = paramInt(step, "x") ?? (row.bounds[2] / 2)
             let y = paramInt(step, "y") ?? (row.bounds[3] / 2)
             let delta = paramInt(step, "delta") ?? -120
             let pt = CGPoint(x: originX + Double(x), y: originY + Double(y))
-            sendScrollWheel(pid: pid, pt: pt, delta: delta, foreground: foreground)
+            sendScrollWheel(pid: pid, pt: pt, delta: delta, foreground: foreground, windowNumber: row.windowNumber)
             lastPtr = [Int(pt.x.rounded()), Int(pt.y.rounded())]
         case "type_text":
             let txt = (step["text"] as? String) ?? ""
@@ -2554,6 +2706,50 @@ func handleActInput(_ params: [String: Any]) -> [String: Any] {
     let restoreCursor = paramBool(params, "restore_cursor", defaultVal: true)
     let restoreFocus = paramBool(params, "restore_focus", defaultVal: true)
     let forceForeground = paramBool(params, "force_foreground", defaultVal: false)
+
+    // Non-focus-stealing Tier 1B for single left click_at: if a pressable AX control sits at that coordinate,
+    // trigger pure-background AXPress instead of mouse CGEvent (works even on 100% occluded windows).
+    if !forceForeground && steps.count == 1,
+       let kind = ((steps[0]["action"] as? String) ?? (steps[0]["type"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+       (kind == "click" || kind == "click_at"),
+       let sx = paramInt(steps[0], "x"), let sy = paramInt(steps[0], "y") {
+        let originX = relToWin ? Double(row.bounds[0]) : 0.0
+        let originY = relToWin ? Double(row.bounds[1]) : 0.0
+        let absPt = CGPoint(x: originX + Double(sx), y: originY + Double(sy))
+        let hitRect = [Int(absPt.x.rounded()) - 4, Int(absPt.y.rounded()) - 4, 8, 8]
+        let (axHitOpt, axFrameOpt) = findAXElementAtPoint(pid: pid, row: row, absPoint: absPt, targetRect: hitRect, requirePressable: true)
+        if let axHit = axHitOpt {
+            let frontBefore = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+            let axErr = performAXPress(axHit)
+            if axErr == .success {
+                let frontAfter = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+                let focusStolen = (frontBefore > 0 && frontAfter != frontBefore && frontAfter == pid)
+                let elBounds = axFrameOpt ?? axFrame(axHit) ?? row.bounds
+                let elTitle = axString(axHit, kAXTitleAttribute as String).trimmingCharacters(in: .whitespacesAndNewlines)
+                let elDesc = axString(axHit, kAXDescriptionAttribute as String).trimmingCharacters(in: .whitespacesAndNewlines)
+                let ctrlName = !elTitle.isEmpty ? elTitle : elDesc
+                var axRes: [String: Any] = [
+                    "ok": true,
+                    "status": "completed_by_ax_background",
+                    "deliveryMode": "ax_background",
+                    "locator": "coordinate_ax_hit",
+                    "inputOccupied": false,
+                    "focusStolenByApp": focusStolen,
+                    "broughtToForeground": false,
+                    "windowState": row.state,
+                    "overlayVisibility": overlayVisibilityForState(row.state),
+                    "completedStepIndex": 1,
+                    "totalSteps": 1,
+                    "title": row.title,
+                    "elementBounds": elBounds,
+                    "pointerXY": [Int(absPt.x.rounded()), Int(absPt.y.rounded())],
+                    "windowBounds": windowBoundsDict(row.bounds),
+                ]
+                if !ctrlName.isEmpty { axRes["controlName"] = String(ctrlName.prefix(80)) }
+                return axRes
+            }
+        }
+    }
 
     // Default to Tier 2 pure-background CGEventPostToPid; only use Tier 3 foreground if explicitly requested.
     var coopCtx: CooperativeContext? = nil
@@ -2679,7 +2875,8 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
     let regionBounds = paramIntArray(params, "region_bounds")
     let occurrence = paramInt(params, "occurrence")
     let exact = paramBool(params, "exact", defaultVal: false)
-    let autoForeground = paramBool(params, "auto_foreground", defaultVal: true)
+    // Strict non-focus-stealing policy on macOS: never auto-activate target apps unless explicitly opted in.
+    let autoForeground = paramBool(params, "auto_foreground", defaultVal: false)
     let verifyVisual = paramBool(params, "verify_visual_change", defaultVal: true)
     let restoreCursor = paramBool(params, "restore_cursor", defaultVal: true)
     let restoreFocus = paramBool(params, "restore_focus", defaultVal: true)
@@ -2879,6 +3076,71 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
 
     let relCenter = (chosen["center"] as? [Int]) ?? [row.bounds[2] / 2, row.bounds[3] / 2]
     let relBounds = (chosen["bounds"] as? [Int]) ?? [0, 0, 0, 0]
+    let absBounds = [row.bounds[0] + relBounds[0], row.bounds[1] + relBounds[1], relBounds[2], relBounds[3]]
+    let absPtr = [row.bounds[0] + relCenter[0], row.bounds[1] + relCenter[1]]
+
+    // Tier 1B (Visual OCR -> AX Spatial Hit-Test): after Vision OCR locates the text (including region_bounds /
+    // occurrence), trigger the underlying pressable AX control via pure-background AXPress (0 focus steal, works occluded).
+    if action == "click_text" && !hasTextInput && AXIsProcessTrusted() {
+        let absPt = CGPoint(x: Double(absPtr[0]), y: Double(absPtr[1]))
+        let (axHitOpt, axFrameOpt) = findAXElementAtPoint(
+            pid: pid,
+            row: row,
+            absPoint: absPt,
+            targetRect: absBounds,
+            queryHint: query,
+            requirePressable: true
+        )
+        if let axHit = axHitOpt {
+            let frontBefore = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+            let axErr = performAXPress(axHit)
+            if axErr == .success {
+                let frontAfter = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+                let focusStolen = (frontBefore > 0 && frontAfter != frontBefore && frontAfter == pid)
+                let hitBounds = axFrameOpt ?? axFrame(axHit) ?? absBounds
+                let hitRelBounds = [max(0, hitBounds[0] - row.bounds[0]), max(0, hitBounds[1] - row.bounds[1]), hitBounds[2], hitBounds[3]]
+                let hitRelCenter = [hitRelBounds[0] + hitRelBounds[2] / 2, hitRelBounds[1] + hitRelBounds[3] / 2]
+                let hitAbsPtr = [hitBounds[0] + hitBounds[2] / 2, hitBounds[1] + hitBounds[3] / 2]
+                let axTitle = axString(axHit, kAXTitleAttribute as String).trimmingCharacters(in: .whitespacesAndNewlines)
+                let axDesc = axString(axHit, kAXDescriptionAttribute as String).trimmingCharacters(in: .whitespacesAndNewlines)
+                let matchedLabel = !axTitle.isEmpty ? axTitle : (!axDesc.isEmpty ? axDesc : ((chosen["text"] as? String) ?? query))
+                var screenChangedAx = true
+                if verifyVisual {
+                    usleep(120_000)
+                    let (afterAxImg, _, _, _) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: 0, timeoutSeconds: 2.5)
+                    if afterAxImg != nil {
+                        screenChangedAx = imagesVisuallyDifferent(fullImg, afterAxImg)
+                    }
+                }
+                return [
+                    "ok": true,
+                    "status": "clicked_live_text",
+                    "deliveryMode": "ax_background",
+                    "captureEngine": capEngine,
+                    "locator": "vision_ocr_ax_hit",
+                    "ocrLineCount": ocrLines.count,
+                    "liveVerified": true,
+                    "screenChanged": screenChangedAx,
+                    "inputOccupied": false,
+                    "focusStolenByApp": focusStolen,
+                    "broughtToForeground": false,
+                    "windowState": row.state,
+                    "overlayVisibility": overlayVisibilityForState(row.state),
+                    "matchedText": (chosen["matchedText"] as? String) ?? query,
+                    "controlName": String(matchedLabel.prefix(80)),
+                    "lineText": (chosen["text"] as? String) ?? String(matchedLabel.prefix(80)),
+                    "relativeBounds": hitRelBounds,
+                    "relativeCenter": hitRelCenter,
+                    "elementBounds": hitBounds,
+                    "pointerXY": hitAbsPtr,
+                    "title": row.title,
+                    "windowBounds": windowBoundsDict(row.bounds),
+                    "ocrElapsedMs": ocrMs,
+                ]
+            }
+        }
+    }
+
     let clickKind: String
     switch action {
     case "double_click_text": clickKind = "double_click"
@@ -2894,7 +3156,7 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
         if pressEnter { steps.append(["action": "keypress", "key": "enter"]) }
     }
 
-    // Attempt Tier 2 pure-background CGEventPostToPid first (0 focus steal, 0 cursor jump).
+    // Attempt Tier 2 pure-background window-tagged CGEventPostToPid (0 focus steal, 0 cursor jump).
     _ = executeInputSteps(pid: pid, row: row, steps: steps, relativeToWindow: true, foreground: false)
     var usedForeground = false
     var broughtFg = false
@@ -2906,22 +3168,49 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
         usleep(160_000)
         let (afterBgImg, _, _, _) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: 0, timeoutSeconds: 4.0)
         screenChanged = imagesVisuallyDifferent(fullImg, afterBgImg)
-        // If target app ignored background CGEventPostToPid and caller permits cooperative foreground fallback, run Tier 3.
-        if !screenChanged && autoForeground {
-            let ctx = beginCooperativeForeground(pid: pid, row: row, restoreCursor: restoreCursor, restoreFocus: restoreFocus)
-            _ = executeInputSteps(pid: pid, row: row, steps: steps, relativeToWindow: true, foreground: true)
-            usleep(120_000)
-            (cursorRestored, focusRestored) = ctx.restore()
-            usedForeground = true
-            broughtFg = ctx.broughtForeground
-            usleep(80_000)
-            let (afterFgImg, _, _, _) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: 0, timeoutSeconds: 4.0)
-            screenChanged = imagesVisuallyDifferent(fullImg, afterFgImg)
+        if !screenChanged {
+            if autoForeground {
+                // Explicit opt-in only: caller explicitly passed auto_foreground=true.
+                let ctx = beginCooperativeForeground(pid: pid, row: row, restoreCursor: restoreCursor, restoreFocus: restoreFocus)
+                _ = executeInputSteps(pid: pid, row: row, steps: steps, relativeToWindow: true, foreground: true)
+                usleep(120_000)
+                (cursorRestored, focusRestored) = ctx.restore()
+                usedForeground = true
+                broughtFg = ctx.broughtForeground
+                usleep(80_000)
+                let (afterFgImg, _, _, _) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: 0, timeoutSeconds: 4.0)
+                screenChanged = imagesVisuallyDifferent(fullImg, afterFgImg)
+            } else {
+                // Strict non-focus-stealing policy: refuse to activate the app or steal focus.
+                return [
+                    "ok": false,
+                    "errorCode": "background_click_rejected",
+                    "deliveryMode": "background_pid",
+                    "captureEngine": capEngine,
+                    "locator": locatorMode,
+                    "ocrLineCount": ocrLines.count,
+                    "liveVerified": true,
+                    "screenChanged": false,
+                    "inputOccupied": false,
+                    "focusStolenByApp": false,
+                    "broughtToForeground": false,
+                    "windowState": row.state,
+                    "overlayVisibility": overlayVisibilityForState(row.state),
+                    "matchedText": (chosen["matchedText"] as? String) ?? query,
+                    "lineText": (chosen["text"] as? String) ?? "",
+                    "relativeBounds": relBounds,
+                    "relativeCenter": relCenter,
+                    "elementBounds": absBounds,
+                    "pointerXY": absPtr,
+                    "title": row.title,
+                    "windowBounds": windowBoundsDict(row.bounds),
+                    "ocrElapsedMs": ocrMs,
+                    "error": "已在后台通过 Vision OCR 定位到「\(query)」并尝试无焦点点击，但目标处无可用 AX 控件且该窗口在后台态忽略了鼠标事件；按严格不抢焦点策略未切前台。请改用 desktop_observe 读取控件树后执行 invoke，或由用户手动点击。",
+                ]
+            }
         }
     }
 
-    let absBounds = [row.bounds[0] + relBounds[0], row.bounds[1] + relBounds[1], relBounds[2], relBounds[3]]
-    let absPtr = [row.bounds[0] + relCenter[0], row.bounds[1] + relCenter[1]]
     var res: [String: Any] = [
         "ok": true,
         "status": hasTextInput ? "clicked_and_typed_live_text" : "clicked_live_text",
@@ -3069,7 +3358,7 @@ func handleActScrollRead(_ params: [String: Any]) -> [String: Any] {
         prevPageTexts = texts
 
         if pageIdx + 1 < pages {
-            sendScrollWheel(pid: pid, pt: scrollPt, delta: wheelDelta, foreground: false)
+            sendScrollWheel(pid: pid, pt: scrollPt, delta: wheelDelta, foreground: false, windowNumber: windowNumber)
             usleep(useconds_t(settleMs * 1000))
         }
     }

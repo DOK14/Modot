@@ -1129,7 +1129,8 @@ class MacHostDesktopBackend(DesktopBackend):
                     "occurrence": kwargs.get("occurrence"),
                     "exact": bool(kwargs.get("exact", False)),
                     "snapshot_version": str(kwargs.get("snapshot_version") or ""),
-                    "auto_foreground": bool(kwargs.get("auto_foreground", coop_on)),
+                    # macOS 严格不抢焦点策略：即使走视觉 OCR 兜底也默认禁止临时切前台，由原生侧优先 AX 坐标命中或定向后台投递
+                    "auto_foreground": bool(kwargs.get("auto_foreground", False)),
                     "restore_cursor": bool(kwargs.get("restore_cursor", True)),
                     "restore_focus": bool(kwargs.get("restore_focus", coop_on)),
                     "verify_visual_change": bool(kwargs.get("verify_visual_change", True)),
