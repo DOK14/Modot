@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "channel": "clihub",
+  "productName": "Modot CLI Hub",
+  "version": "1.1.16",
+  "tag": "clihub-v1.1.16",
+  "publishedAt": "2026-12-22T04:05:07.425Z",
+  "releaseUrl": "https://github.com/lq755467102-art/Modot/releases/tag/clihub-v1.1.16",
+  "notes": "## Modot CLI Hub v1.1.16\n\n本版本修复了自动上下文压缩不稳定、输入框 `Alt+Enter` 误发送、多行用户消息在正文折叠成一行三项问题（同步修复于开源 Modot Harness），并新增应用内检查更新与侧栏视觉重整。\n\n### 核心更新\n\n1. **自动上下文压缩稳定性加固**（`loop/context_view.py`、`loop/context_manager.py`、`loop/provider.py`）\n   - **新增会话附件不再作废已有压缩检查点**：经不可变检查点核验非附件可读资料不变且旧附件未被撤销/改路径时，继续复用已有摘要检查点，避免粘贴/附带 `.md` 等资料时把旧历史整段灌回触发超限拦截。\n   - **动态放宽尾部保留与多段收敛**：当最近并行工具组或新轮次超过 `retainTokens` 导致切不出边界或摘要无缩减收益时，逐档放宽 `retain_tokens` 至 `0`（始终保护当前用户输入 `currentSend`），收敛重试同步放宽并支持长历史多段分批压缩。\n   - **摘要调用防误触工具与冷启动上界校准**：模型在摘要调用中误返回 `tool_calls` 时自动以 `tool_choice=\"none\"` 重试一次；冷上界前缀拟合统一改用 `_cold_token_bound`（修复中文 3 倍 UTF-8 字节过度裁切）；用摘要调用的真实 `prompt_tokens` 收紧冷启动/切模型后的 `dialogue_input_meter.overhead`；扩展上游超限文案正则识别常见接口报错。\n\n2. **输入栏 `Alt+Enter`（macOS `Option+Enter`）换行支持**（`desktop/renderer-v2/src/composerShortcuts.ts` 等）\n   - 统一主会话、工作间侧栏、新建会话与 Atlas 旁问输入框的回车键行为：`Enter` 发送，`Shift+Enter` 原生换行，`Alt+Enter` / `Option+Enter` 阻止默认提交并在当前选区/光标处插入换行并保持光标位置。\n\n3. **用户多行消息在对话正文保留换行**（`desktop/renderer-v2/src/Message.tsx`、`ConversationTimeline.tsx` 等）\n   - 为用户气泡新增 `preserveLineBreaks` 与 `softBreaksToHardBreaks` remark 插件，将普通文本节点内的单换行转为 `<br />`，完整保留代码块、行内代码与 Agent 标准 Markdown 渲染。\n\n4. **应用内检查更新（零服务器）**\n   - 新增「设置 → 常规 → 版本与更新」与「关于 Modot」真实版本号，支持启动时静默检查、标题栏新版本提示、下载进度与 SHA-256 校验后安装。\n   - 更新清单托管于 `lq755467102-art/Modot` 的 GitHub Pages（`updates/clihub.json`），失败时依次回退到 `gh-pages` 原始文件与 GitHub Releases（仅匹配 `clihub-v*` 标签），CLI Hub 与开源 Harness 两个频道严格隔离，互不串包。\n\n5. **侧栏视觉重整（总控 + 子任务）**\n   - 总控会话保留双行（引擎标识 + `总控 · N`），展开后的子任务改为单行：彩色引擎微标 + 完整任务名 + 右侧轻量状态 / 改动数。\n   - 子任务标题自动去掉与引擎标识重复的 `Codex:` / `WorkBuddy:` 等前缀（原标题仍在悬停提示与重命名中保留）。\n   - 已完成的总控默认收起，只有包含运行中 / 待审批 / 失败 / 当前选中子任务时才自动展开；手动展开或收起后保持你的选择。\n   - 去掉粗描边胶囊与 `已… · +26 -3` 的截断挤压，树形连线与缩进更轻。\n\n### 验证摘要\n\n- 后端：`test_compaction_stability_regressions.py`（8/8）+ 12 套上下文/压缩/预算/回归测试共 **156 / 156** 项通过（1 skipped）。\n- 前端：`test_composer_and_multiline_render.cjs`、`test_markdown_paste.mjs`（8/8）、`test_streaming_markdown_render.cjs`、`test_sidebar_title_format.cjs`（9/9）与 `tsc --noEmit && vite build` 全部通过；打包内置后端完整性自检（`verifyReleaseBackend`）通过。\n- 更新器：`test_app_updater.cjs`（7/7，含频道隔离、SHA-256 校验与回退链路）。\n- 安装程序：`Modot-CLI-Hub-1.1.16-x64-Setup.exe`（`196,523,121 bytes`），SHA-256 见同一 Release 下的 `SHA256SUMS.txt`。",
+  "platforms": {
+    "win32-x64": {
+      "fileName": "Modot-CLI-Hub-1.1.16-x64-Setup.exe",
+      "url": "https://github.com/lq755467102-art/Modot/releases/download/clihub-v1.1.16/Modot-CLI-Hub-1.1.16-x64-Setup.exe",
+      "mirrors": [],
+      "sha256": "4f07c185053a0d4d8552e35dfcf4a16f660682b591bd2783c6e373d29f9a30b3",
+      "size": 196523121
+    }
+  }
+}
