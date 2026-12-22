@@ -22,6 +22,10 @@ export function ConversationSettings({id,defaults,onDefaults,display,onDisplay}:
     queryClient.setQueryData(['execution',id],saved);
     await execution.refetch();return saved.next;
   }
+  const activeCfg = editDefaults ? defaults : execution.data?.next;
+  const runSummaryPill = activeCfg
+    ? (activeCfg.maxTurns > 0 ? `${activeCfg.maxTurns} 轮上限` : "不限步数")
+    : "默认";
   return <>
     <label className="settings-line">
       <span className="settings-line-copy">
@@ -44,15 +48,30 @@ export function ConversationSettings({id,defaults,onDefaults,display,onDisplay}:
         <option value="hide">隐藏思考</option>
       </select>
     </label>
-    <details className="conversation-run-advanced"><summary>高级运行设置</summary>
-      {!!id&&<label className="settings-line">{t("应用范围")}<select aria-label={t("应用范围")} value={scope} onChange={e=>setScope(e.target.value as typeof scope)}>
-        <option value="conversation">{t("当前会话")}{owner?.title ? " · "+owner.title : ""}</option>
-        <option value="defaults">{t("新会话默认值")}</option>
-      </select></label>}
-      {editDefaults ? <ExecutionControl key="default" draftKey="defaults" initial={defaults} disabled={false} onSave={async config=>{const value=executorConfig(config);onDefaults(value);return value;}}/> : <>
-        {execution.error&&<p role="alert">暂时无法读取最新运行设置，已有内容与未保存的选择保留。<button onClick={()=>execution.refetch()}>重试</button></p>}
-        {!execution.data&&!execution.error&&<p role="status">读取中…</p>}
-        {execution.data&&<ExecutionControl key={id} draftKey={'conversation:'+id} view={execution.data} initial={execution.data.next} disabled={!owner||!!owner.readonlyEvidence||!!owner.subtaskOf||!!owner.archived} onSave={save}/>}</>}
+    <details className="conversation-run-advanced settings-disclosure">
+      <summary>
+        <span className="settings-disclosure-copy">
+          <strong>运行限制与后台子任务</strong>
+          <small>设置单轮最大步数以及后台子任务的汇报方式</small>
+        </span>
+        <span className="settings-disclosure-pill">{runSummaryPill}</span>
+      </summary>
+      <div className="settings-disclosure-body">
+        {!!id&&<label className="settings-line">
+          <span className="settings-line-copy">
+            <strong>{t("应用范围")}</strong>
+            <small>选择仅调整当前会话，还是修改之后新会话的默认设置。</small>
+          </span>
+          <select aria-label={t("应用范围")} value={scope} onChange={e=>setScope(e.target.value as typeof scope)}>
+            <option value="conversation">{t("当前会话")}{owner?.title ? " · "+owner.title : ""}</option>
+            <option value="defaults">{t("新会话默认值")}</option>
+          </select>
+        </label>}
+        {editDefaults ? <ExecutionControl key="default" draftKey="defaults" initial={defaults} disabled={false} onSave={async config=>{const value=executorConfig(config);onDefaults(value);return value;}}/> : <>
+          {execution.error&&<p role="alert">暂时无法读取最新运行设置，已有内容与未保存的选择保留。<button onClick={()=>execution.refetch()}>重试</button></p>}
+          {!execution.data&&!execution.error&&<p role="status">读取中…</p>}
+          {execution.data&&<ExecutionControl key={id} draftKey={'conversation:'+id} view={execution.data} initial={execution.data.next} disabled={!owner||!!owner.readonlyEvidence||!!owner.subtaskOf||!!owner.archived} onSave={save}/>}</>}
+      </div>
     </details>
     {owner&&!owner.readonlyEvidence&&!owner.subtaskOf&&!owner.archived&&<ContextPreferenceSettings id={id}/>}
   </>;

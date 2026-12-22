@@ -6,6 +6,7 @@ import {useState} from 'react';
 import {createPortal} from 'react-dom';
 import {useConversationDock} from './ConversationDock';
 import {permissionOptions} from './ComposerPermissions';
+import {UiIcon} from './UiIcon';
 import {useQuery, useQueryClient} from '@tanstack/react-query';
 import {api, APIError} from './client';
 import './repository-import.css';
@@ -472,12 +473,27 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
 }
 function RequestDetails({row,busy,onDecide}:{row:Request;busy:boolean;onDecide:(row:Request,decision:string,note?:string,extra?:Record<string,unknown>)=>void}){
   const { t } = useUiLanguage();
- const [open,setOpen]=useState(row.state==='pending'||row.state==='reviewing');
- if(row.state==="unavailable")return <p role="status">{t("此会话权限暂不可读取")} · {row.sessionId}</p>;
- return <details open={open} onToggle={e=>setOpen(e.currentTarget.open)}>
-  <summary>{labels[row.state] ? t(labels[row.state]!) : row.state} · {row.sessionId.slice(0,10)} · {t(reviewerLabel(row.reviewer))}</summary>
-  <RequestAction row={row} enabled={open} busy={busy} onDecide={onDecide}/>
- </details>;
+  const [open,setOpen]=useState(row.state==='pending'||row.state==='reviewing');
+  if(row.state==="unavailable")return <p className="permission-review-unavailable" role="status">{t("此会话权限暂不可读取")} · {row.sessionId}</p>;
+  const stateLabel = labels[row.state] ? t(labels[row.state]!) : row.state;
+  const actionObj = row.action && typeof row.action === "object" ? (row.action as { kind?: unknown; summary?: unknown; title?: unknown }) : undefined;
+  const actionTitle = typeof actionObj?.summary === "string" && actionObj.summary.trim()
+    ? actionObj.summary.trim()
+    : typeof actionObj?.title === "string" && actionObj.title.trim()
+      ? actionObj.title.trim()
+      : typeof actionObj?.kind === "string"
+        ? actionObj.kind
+        : row.sessionId.slice(0, 10);
+  return <details className="permission-review-item" data-state={row.state} open={open} onToggle={e=>setOpen(e.currentTarget.open)}>
+    <summary>
+      <span className="permission-state-badge" data-state={row.state}>{stateLabel}</span>
+      <span className="permission-review-title">{actionTitle}</span>
+      <small className="permission-review-meta">{t(reviewerLabel(row.reviewer))}</small>
+    </summary>
+    <div className="permission-review-body">
+      <RequestAction row={row} enabled={open} busy={busy} onDecide={onDecide}/>
+    </div>
+  </details>;
 }
 export function ComposerApproval({row,refetch}:{row:Request;refetch:()=>Promise<unknown>}){
   const { t } = useUiLanguage();
@@ -493,11 +509,42 @@ export function ComposerApproval({row,refetch}:{row:Request;refetch:()=>Promise<
 }
 export function PermissionReview({visible}:{visible:boolean}){
   const { t } = useUiLanguage();
- const data=usePermissionRequests(visible);
- const {busy,error,decide}=usePermissionDecision(data.refetch);
- return <div className="permission-review">
-  {data.error&&<p role="alert">{t("批准记录暂不可读取")}</p>}{error&&<p role="alert">{error}</p>}
-  {!data.isPending&&data.data?.requests?.length===0&&<p>{t("暂无批准请求")}</p>}
-  {data.data?.requests?.map((row:Request)=><RequestDetails key={row.id} row={row} busy={!!busy} onDecide={(r,d,n,x)=>void decide(r,d,n,x)}/>)}
- </div>;
+  const data=usePermissionRequests(visible);
+  const {busy,error,decide}=usePermissionDecision(data.refetch);
+  const requests = data.data?.requests ?? [];
+  const pendingCount = requests.filter((row: Request) => row.state === "pending" || row.state === "reviewing").length;
+  return <div className="settings-card permission-review">
+    <div className="settings-card-header">
+      <span className="settings-card-title-group">
+        <UiIcon name="shield" size="sm" />
+        <h3>审批记录</h3>
+        {pendingCount > 0 ? (
+          <span className="permission-count-pill is-pending">{pendingCount} 条待处理</span>
+        ) : (
+          <span className="permission-count-pill">{requests.length}</span>
+        )}
+      </span>
+      <button type="button" onClick={() => void data.refetch()} disabled={data.isFetching}>
+        <UiIcon name="reload" size="sm" />
+        {data.isFetching ? "刷新中…" : "刷新"}
+      </button>
+    </div>
+    {data.error&&<p role="alert">{t("批准记录暂不可读取")}</p>}
+    {error&&<p role="alert">{error}</p>}
+    {data.isPending && !data.data && <p className="permission-review-loading" role="status">正在读取审批记录…</p>}
+    {!data.isPending && requests.length === 0 && (
+      <div className="permission-review-empty">
+        <span className="permission-review-empty-icon" aria-hidden="true">
+          <UiIcon name="shield" size="md" />
+        </span>
+        <strong>{t("暂无批准请求")}</strong>
+        <small>当 AI 申请执行高风险命令、修改受限目录或跨项目操作时，待确认与历史审批记录会显示在这里。</small>
+      </div>
+    )}
+    {requests.length > 0 && (
+      <div className="permission-review-list">
+        {requests.map((row:Request)=><RequestDetails key={row.id} row={row} busy={!!busy} onDecide={(r,d,n,x)=>void decide(r,d,n,x)}/>)}
+      </div>
+    )}
+  </div>;
 }

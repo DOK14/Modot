@@ -10,9 +10,14 @@ export const conversationCrews = [
 ] as const;
 
 export const defaultExecution:ExecutionConfig={revision:1,crew:'l0',maxTurns:0,modelCalls:0,charter:'off',compactThresholdPercent:80};
-const guards={unlimited:{name:'不限调用次数',maxTurns:0,modelCalls:0},short:{name:'较短',maxTurns:10,modelCalls:16},standard:{name:'标准',maxTurns:20,modelCalls:32},extended:{name:'较长',maxTurns:40,modelCalls:120}};
-const crewLabel=(crew:ExecutionConfig['crew'])=>({l0:'L0 仅执行',l4:'持续委托'}[crew]);
-const limits=(config:ExecutionConfig)=>(config.maxTurns>0?config.maxTurns+' 轮':'轮数不限')+' · '+(config.modelCalls>0?config.modelCalls+' 次调用':'调用次数不限');
+const guards={
+  unlimited:{name:'不限制（推荐）',maxTurns:0,modelCalls:0},
+  short:{name:'轻量（最多 10 轮）',maxTurns:10,modelCalls:16},
+  standard:{name:'标准（最多 20 轮）',maxTurns:20,modelCalls:32},
+  extended:{name:'长任务（最多 40 轮）',maxTurns:40,modelCalls:120},
+};
+const crewLabel=(crew:ExecutionConfig['crew'])=>({l0:'标准执行',l4:'持续委托'}[crew]);
+const limits=(config:ExecutionConfig)=>(config.maxTurns>0?`${config.maxTurns} 轮 / ${config.modelCalls} 次调用`:'步数与调用不限');
 // 使用 `useExecutionDraft.ts` 保存下一次运行偏好；当前运行状态只从后端运行记录读出。
 export function ExecutionControl({view,initial,onSave,disabled,draftKey}:{view?:ExecutionView;initial:ExecutionConfig;onSave:(config:ExecutionConfig)=>Promise<ExecutionConfig>;disabled:boolean;draftKey?:string}){
   const {form:recorded,dirty,saving,error,change,discard,save}=useExecutionDraft(draftKey,initial,config=>onSave(executorConfig(config)));
@@ -21,34 +26,48 @@ export function ExecutionControl({view,initial,onSave,disabled,draftKey}:{view?:
   const selected=Object.entries(guards).find(([,p])=>p.maxTurns===form.maxTurns&&p.modelCalls===form.modelCalls)?.[0]||'custom';
   const current=view?.current;
   return <section className="execution-control l0-run-presentation">
-    {current&&<details className="l0-recorded-config"><summary>已记录运行配置</summary>
-      {current?.config?<><p>{crewLabel(current.config.crew)} · {limits(current.config)}</p>
-        {(current.config.backgroundPlanner||current.config.parallelRoles)&&<p>记录的后台偏好：{current.config.backgroundPlanner?'后台规划 ':''}{current.config.parallelRoles?'独立复核':''}</p>}
-        <small>来自该次运行保存的配置，后续偏好在下方单独保存。</small></>:
-        <p>{current?.reason||'未提供运行配置；下一轮偏好不代表已经运行的设置。'}</p>}
-    </details>}
-    <fieldset disabled={disabled||saving}>
-      <legend>{view?'当前会话下一轮偏好':'新对话默认偏好'}</legend>
-      <p className="l0-next-config">{crewLabel(form.crew)} · {limits(form)}</p>
-      <label>任务推进范围<select aria-label="任务推进范围" value={selected} onChange={e=>{const p=guards[e.target.value as keyof typeof guards];if(p)change({...form,maxTurns:p.maxTurns,modelCalls:p.modelCalls});}}>
-        {selected==='custom'&&<option value="custom">保留现有设置</option>}
-        {Object.entries(guards).map(([id,p])=><option key={id} value={id}>{p.name}</option>)}
-      </select></label>
-      <label>委派存续方式<select aria-label="委派存续方式" value={form.workerContinuation??'parent-run'} onChange={e=>change({...form,workerContinuation:e.target.value as ExecutionConfig['workerContinuation']})}>
-        <option value="parent-run">随本轮结束</option>
-        <option value="manual">后台完成，下次继续时收回</option>
-        <option value="wake">后台完成，有新成果时唤醒</option>
-      </select></label>
-      {form.workerContinuation==='wake'&&(form.maxTurns>0||form.modelCalls>0)&&<small>已设置轮数或调用额度时，成果留待手动续接。</small>}
-      {migration&&<p role="status">下一次新运行使用执行者。保存偏好或发送新任务时会核对版本，已记录运行保持原配置。</p>}
-      <small>{view?'保存仅影响本会话后续运行。':'保存用于之后创建的新对话。'}轮数与调用次数的 0 表示不限；当前运行保持原配置。</small>
-      {stale&&<p role="alert">设置已变化，未保存的选择已保留。请重新载入后核对。</p>}
-      {dirty&&<p role="status">{saving?'正在保存运行偏好…':'未保存的选择在本次使用期间保留，保存后才生效。'}</p>}
-      <button type="button" disabled={(!dirty&&!migration)||stale} onClick={()=>{if(!dirty)change(form);void save();}}>保存运行偏好</button>
-      {dirty&&<button type="button" onClick={discard}>{stale?'重新载入设置':'放弃未保存的选择'}</button>}
+    <fieldset className="settings-plain-fieldset" disabled={disabled||saving}>
+      <label className="settings-line">
+        <span className="settings-line-copy">
+          <strong>单轮步数上限</strong>
+          <small>控制 AI 单次任务最多自动推进多少轮，避免复杂任务无限循环或过度消耗额度。</small>
+        </span>
+        <select aria-label="任务推进范围" value={selected} onChange={e=>{const p=guards[e.target.value as keyof typeof guards];if(p)change({...form,maxTurns:p.maxTurns,modelCalls:p.modelCalls});}}>
+          {selected==='custom'&&<option value="custom">自定义（{limits(form)}）</option>}
+          {Object.entries(guards).map(([id,p])=><option key={id} value={id}>{p.name}</option>)}
+        </select>
+      </label>
+      <label className="settings-line">
+        <span className="settings-line-copy">
+          <strong>后台子任务汇报方式</strong>
+          <small>当本轮派出后台子任务时，决定主回复结束后如何接收结果。</small>
+        </span>
+        <select aria-label="委派存续方式" value={form.workerContinuation??'parent-run'} onChange={e=>change({...form,workerContinuation:e.target.value as ExecutionConfig['workerContinuation']})}>
+          <option value="parent-run">随本轮一同结束</option>
+          <option value="manual">后台跑完，下次对话时汇总</option>
+          <option value="wake">后台跑完后自动提醒我</option>
+        </select>
+      </label>
+      {form.workerContinuation==='wake'&&(form.maxTurns>0||form.modelCalls>0)&&<p className="settings-sub-hint">设置了步数上限时，后台成果会保留到下次你主动继续时再汇总。</p>}
+      {migration&&<p className="settings-sub-hint" role="status">下一轮将自动切换到标准执行模式。</p>}
+      {stale&&<p role="alert">配置已在别处更新，当前未保存的修改已保留，请重新载入后再保存。</p>}
+      <div className="settings-inline-actions">
+        <button type="button" className={dirty||migration ? "primary" : undefined} disabled={(!dirty&&!migration)||stale} onClick={()=>{if(!dirty)change(form);void save();}}>
+          {saving ? '保存中…' : '保存更改'}
+        </button>
+        {dirty&&<button type="button" onClick={discard}>{stale?'重新载入':'还原修改'}</button>}
+        <span className="settings-action-note">
+          {dirty ? '有未保存更改 · 保存后从下一轮生效' : (view ? '保存后仅影响本会话后续轮次' : '保存后将应用于之后新建的对话')}
+        </span>
+      </div>
     </fieldset>
+    {current&&<details className="l0-recorded-config"><summary>查看上一轮实际运行配置</summary>
+      {current?.config?<p>{crewLabel(current.config.crew)} · {limits(current.config)}
+        {(current.config.backgroundPlanner||current.config.parallelRoles)?`（${current.config.backgroundPlanner?'后台规划 ':''}${current.config.parallelRoles?'独立复核':''}）`:''}</p>:
+        <p>{current?.reason||'暂无已记录的运行配置。'}</p>}
+    </details>}
     {error&&<p role="alert">{error}</p>}
-    {!!current?.reviewerReserve&&<small>已记录运行中，测试者已用 {current.byRole?.reviewer??0} / {current.reviewerReserve} 次独立调用。</small>}
-    {current?.state==='exhausted'&&<p role="status">已记录运行有角色达到调用上限。</p>}
+    {!!current?.reviewerReserve&&<p className="settings-sub-hint">上一轮复核已使用 {current.byRole?.reviewer??0} / {current.reviewerReserve} 次独立调用。</p>}
+    {current?.state==='exhausted'&&<p className="settings-sub-hint" role="status">上一轮运行已达到设定的调用上限。</p>}
   </section>;
 }
