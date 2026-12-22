@@ -266,7 +266,7 @@ module.exports = function install({
     return prepareGitHub();
   });
   const githubViews=path.join(dataRoot,'runs','workbench','github-views');
-  const browser=require('./browser-view.cjs')({getWindow,displayLanguage,publishGitHub:(id,value)=>{
+  const browser=require('./browser-view.cjs')({getWindow,displayLanguage,macDesktopHost,publishGitHub:(id,value)=>{
     const file=path.join(githubViews,id+'.json');
     if(value===null){try{fs.unlinkSync(file);}catch{}return;}
     const temporary=file+'.tmp';

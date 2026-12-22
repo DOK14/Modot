@@ -6,7 +6,7 @@ const path = require('node:path');
 const width = 392, height = 268, bar = 42;
 const hostEvents = ['focus', 'blur', 'minimize', 'restore', 'show', 'hide'];
 
-module.exports = function browserMonitor({ isOnScreen, displayLanguage }) {
+module.exports = function browserMonitor({ isOnScreen, displayLanguage, macDesktopHost = null }) {
   let host, target, run, dismissed, popup, lastPosition;
   let folded = false, ready = false, showing = false, activity = '', english = false;
   let timer, revision = 0;
@@ -82,9 +82,19 @@ module.exports = function browserMonitor({ isOnScreen, displayLanguage }) {
     const win = new BrowserWindow({
       width, height, show: false, frame: false, resizable: false, focusable: false,
       alwaysOnTop: true, skipTaskbar: true, fullscreenable: false, backgroundColor: '#191817',
+      ...(process.platform === 'darwin' ? { type: 'panel', acceptFirstMouse: true } : {}),
       webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false,
         preload: path.join(__dirname, 'browser-monitor-preload.cjs') },
     });
+    if (process.platform === 'darwin') {
+      try {
+        win.setAlwaysOnTop(true, 'floating');
+        win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+      } catch {}
+      if (typeof macDesktopHost?.configureNonActivatingPanel === 'function') {
+        void Promise.resolve(macDesktopHost.configureNonActivatingPanel(win)).catch(() => {});
+      }
+    }
     popup = win;
     place(win);
     win.on('moved', () => { lastPosition = win.getBounds(); });
@@ -131,6 +141,12 @@ module.exports = function browserMonitor({ isOnScreen, displayLanguage }) {
     popup.webContents.send('monitor:state', { activity, site, folded, reset: !timer, english });
     if (!showing) {
       popup.showInactive();
+      if (process.platform === 'darwin') {
+        try { popup.moveTop(); } catch {}
+        if (typeof macDesktopHost?.configureNonActivatingPanel === 'function') {
+          void Promise.resolve(macDesktopHost.configureNonActivatingPanel(popup)).catch(() => {});
+        }
+      }
       showing = true;
     }
     if (!folded && !timer) timer = setTimeout(() => sample(revision), 0);

@@ -3431,6 +3431,62 @@ func handleFocus(_ params: [String: Any]) -> [String: Any] {
     return ["ok": true, "skipped": true]
 }
 
+func handleConfigureNonActivatingPanel(_ params: [String: Any]) -> [String: Any] {
+    let targetWinNum = paramInt(params, "windowNumber") ?? 0
+    let targetViewPtr: UInt64? = (params["viewPtr"] as? String).flatMap { UInt64($0) }
+    let applyBlock: () -> [String: Any] = {
+        let windows = NSApplication.shared.windows
+        var matched: NSWindow? = nil
+        if let wantPtr = targetViewPtr, wantPtr > 0 {
+            for w in windows {
+                if let cv = w.contentView {
+                    let addr = UInt64(UInt(bitPattern: Unmanaged.passUnretained(cv).toOpaque()))
+                    if addr == wantPtr {
+                        matched = w
+                        break
+                    }
+                }
+            }
+        }
+        if matched == nil && targetWinNum > 0 {
+            matched = windows.first(where: { $0.windowNumber == targetWinNum })
+        }
+        guard let win = matched else {
+            return ["ok": false, "errorCode": "window_not_found", "error": "未找到对应的 Electron 监控窗口"]
+        }
+        win.hidesOnDeactivate = false
+        win.level = .floating
+        win.collectionBehavior.insert([.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle])
+        let isPanel = (win is NSPanel)
+        var becomesKeyOnlyIfNeeded = false
+        if let panel = win as? NSPanel {
+            if !panel.styleMask.contains(.nonactivatingPanel) {
+                panel.styleMask.insert(.nonactivatingPanel)
+            }
+            panel.isFloatingPanel = true
+            panel.hidesOnDeactivate = false
+            panel.becomesKeyOnlyIfNeeded = true
+            panel.worksWhenModal = true
+            becomesKeyOnlyIfNeeded = panel.becomesKeyOnlyIfNeeded
+        }
+        return [
+            "ok": true,
+            "windowNumber": win.windowNumber,
+            "isPanel": isPanel,
+            "hasNonActivatingMask": win.styleMask.contains(.nonactivatingPanel),
+            "hidesOnDeactivate": win.hidesOnDeactivate,
+            "becomesKeyOnlyIfNeeded": becomesKeyOnlyIfNeeded,
+            "canBecomeKey": win.canBecomeKey,
+            "canBecomeMain": win.canBecomeMain,
+            "level": win.level.rawValue,
+        ]
+    }
+    if Thread.isMainThread {
+        return applyBlock()
+    }
+    return DispatchQueue.main.sync(execute: applyBlock)
+}
+
 // MARK: - Dispatch Loop
 
 func dispatchRequest(method: String, params: [String: Any]) -> [String: Any] {
@@ -3469,6 +3525,8 @@ func dispatchRequest(method: String, params: [String: Any]) -> [String: Any] {
         return handleActScrollRead(params)
     case "focus":
         return handleFocus(params)
+    case "configure_nonactivating_panel":
+        return handleConfigureNonActivatingPanel(params)
     default:
         return ["ok": false, "errorCode": "unsupported_method", "error": "未知的 macOS 桌面助手方法：\(method)"]
     }
@@ -3483,6 +3541,7 @@ func queueForRequest(method: String, params: [String: Any]) -> DispatchQueue {
         method == "permissions" ||
         method == "request_permission" ||
         method == "open_permission_settings" ||
+        method == "configure_nonactivating_panel" ||
         method == "ping"
     )
     return isGeneral ? pidQueues.queue(for: nil) : pidQueues.queue(for: targetPid)

@@ -140,6 +140,26 @@ module.exports = function createMacDesktopHost({ packageRoot = '', loader = null
     return call('stop_stream', parsed ? { windowNumber: parsed.windowNumber } : {});
   }
 
+  async function configureNonActivatingPanel(win) {
+    if (!win || win.isDestroyed?.() || !available()) {
+      return { ok: false, skipped: true };
+    }
+    let viewPtr = '';
+    try {
+      const h = win.getNativeWindowHandle?.();
+      if (Buffer.isBuffer(h) && h.length >= 8) {
+        viewPtr = h.readBigUInt64LE(0).toString();
+      }
+    } catch {}
+    let windowNumber = 0;
+    try {
+      const mid = String(win.getMediaSourceId?.() || '');
+      const m = mid.match(/^window:(\d+):/);
+      if (m) windowNumber = Number.parseInt(m[1], 10) || 0;
+    } catch {}
+    return call('configure_nonactivating_panel', { windowNumber, viewPtr });
+  }
+
   function shutdown() {
     if (addon && typeof addon.shutdown === 'function') {
       try {
@@ -154,6 +174,7 @@ module.exports = function createMacDesktopHost({ packageRoot = '', loader = null
     call,
     captureFrame,
     stopStream,
+    configureNonActivatingPanel,
     shutdown,
     parseMacTarget,
   };

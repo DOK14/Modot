@@ -25,11 +25,11 @@ function githubPage(value) {
   return {repository,number:Number(number),section:section||'conversation',checkId,url:safeUrl};
 }
 const signInPage=value=>/^\/(login|logout|session|sessions|settings|account|accounts|signup|two-factor|orgs\/[^/]+\/sso)(?:\/|$)/i.test(githubUrl(value)?.pathname||'');
-module.exports=function browserController({getWindow,record,displayLanguage,publishGitHub=()=>{},onAgentTabOpened=()=>{}}){
+module.exports=function browserController({getWindow,record,displayLanguage,macDesktopHost=null,publishGitHub=()=>{},onAgentTabOpened=()=>{}}){
   const tabs=new Map();
   let clearingGitHub=false;
   let host=null,visible=null;
-  const monitor=require('./browser-monitor.cjs')({displayLanguage,isOnScreen:tab=>visible===tab});
+  const monitor=require('./browser-monitor.cjs')({displayLanguage,macDesktopHost,isOnScreen:tab=>visible===tab});
   const log=(tab,value)=>{
     if(tab.github)value={operation:value.operation,id:tab.id,url:githubPage(value.url)?.url||'https://github.com/'};
     try{record(value);}catch{tab.notice='浏览操作记录未保存，请核对磁盘空间；未报告引用已留痕';}

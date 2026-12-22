@@ -77,6 +77,7 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request, 
   let sampling = false;
   let hasPicture = false;
   let lastLive = false;
+  let panelMeta = null;
   let revision = 0;
 
   let current = {
@@ -214,6 +215,19 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request, 
     return `${current.conversationId}:${current.runId || current.targetId}`;
   }
 
+  function applyMacNonActivatingPanel(win) {
+    if (process.platform !== 'darwin' || !win || win.isDestroyed()) return;
+    if (typeof macDesktopHost?.configureNonActivatingPanel === 'function') {
+      void Promise.resolve(macDesktopHost.configureNonActivatingPanel(win))
+        .then((res) => {
+          if (res?.ok && popup === win && !win.isDestroyed()) {
+            panelMeta = res;
+          }
+        })
+        .catch(() => {});
+    }
+  }
+
   function create() {
     const win = new BrowserWindow({
       width,
@@ -226,6 +240,7 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request, 
       skipTaskbar: true,
       fullscreenable: false,
       backgroundColor: '#191817',
+      ...(process.platform === 'darwin' ? { type: 'panel', acceptFirstMouse: true } : {}),
       webPreferences: {
         sandbox: true,
         contextIsolation: true,
@@ -240,6 +255,8 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request, 
       } catch {}
     }
     popup = win;
+    panelMeta = null;
+    applyMacNonActivatingPanel(win);
     place(win);
     win.on('moved', () => {
       if (!win.isDestroyed()) lastPosition = win.getBounds();
@@ -263,6 +280,7 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request, 
       if (popup === win) {
         pause();
         popup = null;
+        panelMeta = null;
         ready = false;
         showing = false;
       }
@@ -507,6 +525,7 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request, 
       popup.showInactive();
       if (process.platform === 'darwin') {
         try { popup.moveTop(); } catch {}
+        applyMacNonActivatingPanel(popup);
       }
       showing = true;
     } else {
@@ -527,6 +546,7 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request, 
       live: lastLive,
       dismissed: Boolean(dismissedKey && dismissedKey === runKey()),
       targetId: current.targetId || null,
+      panelMeta,
     };
   }
 

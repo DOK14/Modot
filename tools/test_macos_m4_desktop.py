@@ -869,6 +869,11 @@ class MacHostDesktopBackendTests(unittest.TestCase):
             "minCapturedAt",
             "sc_stream_no_new_frame",
             "thumbnailGray64",
+            "handleConfigureNonActivatingPanel",
+            "configure_nonactivating_panel",
+            ".nonactivatingPanel",
+            "hidesOnDeactivate",
+            "becomesKeyOnlyIfNeeded",
             "requirePressable",
             "ScreenCaptureProbeCache",
             "captureWindowViaScreencaptureCLI",
@@ -956,6 +961,13 @@ class MacHostDesktopBackendTests(unittest.TestCase):
         bridge_js = (ROOT / "desktop" / "bridge-v2.cjs").read_text(encoding="utf-8")
         self.assertIn("mac-desktop-host.cjs", bridge_js)
         self.assertIn("/mac-desktop/call", bridge_js)
+        self.assertIn("/desktop-monitor/status", bridge_js)
+
+        for mon_file in ("desktop-monitor.cjs", "browser-monitor.cjs"):
+            mon_js = (ROOT / "desktop" / mon_file).read_text(encoding="utf-8")
+            self.assertIn("type: 'panel'", mon_js, f"{mon_file} must use macOS panel window type")
+            self.assertIn("acceptFirstMouse: true", mon_js, f"{mon_file} must enable acceptFirstMouse on macOS panel")
+            self.assertIn("configureNonActivatingPanel", mon_js, f"{mon_file} must harden AppKit NSPanel flags")
         self.assertIn("macDesktopHost.shutdown()", bridge_js)
 
         monitor_js = (ROOT / "desktop" / "desktop-monitor.cjs").read_text(encoding="utf-8")
