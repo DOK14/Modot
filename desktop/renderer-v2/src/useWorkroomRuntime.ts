@@ -71,6 +71,8 @@ export function useWorkroomRuntime({
     queryKey: ["checks", workspace],
     queryFn: () => api(base + "/checks"),
     enabled: visible && !!workspace,
+    staleTime: 2000,
+    placeholderData: (prev) => prev,
     refetchInterval: visible ? 2000 : false,
   });
   const currentRun = selectedRun?.workspaceId === workspaceId

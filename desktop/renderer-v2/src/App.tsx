@@ -4,7 +4,7 @@
 
 import { useCallback, lazy,Suspense,useEffect,useMemo,useRef,useState} from "react";
 import {useQuery, useQueryClient} from '@tanstack/react-query';
-import {api, loadJSON,saveJSON,workbenchBootstrapPath} from "./client";
+import {api, loadJSON,saveJSON} from "./client";
 import {DEFAULT_SHORTCUTS,bound,type ShortcutName} from "./shortcuts";
 import {ApplicationSettings,useApplicationSettings} from "./ApplicationSettings";
 import type {ReadingWidth} from "./Settings";
@@ -36,7 +36,7 @@ import type {ResourceTarget} from "./resourceOpeners";
 import {BrowserPane} from "./BrowserPane";
 import { ATLAS_SIDECAR_CHANGED_EVENT, readAtlasSidecarActivity, type AtlasActivity, type AtlasFocusRequest, type AtlasOpenTarget } from "./workroomAtlasData";
 import type { AtlasSharedOpened, Conversation, Project } from "./generated";
-import type { WorkroomBindingRequest } from "./useProjectWorkroomBinding";
+import { prefetchWorkroomPipeline, type WorkroomBindingRequest } from "./useProjectWorkroomBinding";
 import { installScopedSelectAll, performScopedSelectAll } from "./scopedSelectAll";
 import { persistentDraftOwner } from "./workroomWindowDrafts";
 import "./project-workroom.css";
@@ -155,48 +155,63 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
     if (!settingsPage && pluginSurface && catalog.complete && !activeApp) openCatalog({page:'packages'});
   }, [settingsPage,pluginSurface,catalog.complete,activeApp]);
   const [toolsVisited, setToolsVisited] = useState(false);
+  useEffect(() => { void persistentDraftOwner(); }, []);
   const workroomChunkPreloaded = useRef(false);
-  const preloadWorkroom = useCallback(() => {
-    if (!workroomChunkPreloaded.current) {
-      workroomChunkPreloaded.current = true;
-      void import("./WorkroomPage").catch(() => {
-        workroomChunkPreloaded.current = false;
-      });
-    }
+  const editorChunkPreloaded = useRef(false);
+  const preloadEditorChunk = useCallback(() => {
+    if (editorChunkPreloaded.current) return;
+    editorChunkPreloaded.current = true;
+    void import("./EditorView").catch(() => {
+      editorChunkPreloaded.current = false;
+    });
+  }, []);
+  const preloadWorkroom = useCallback((eagerEditor = false) => {
+    const chunkPromise = workroomChunkPreloaded.current
+      ? Promise.resolve()
+      : (() => {
+          workroomChunkPreloaded.current = true;
+          return import("./WorkroomPage").catch(() => {
+            workroomChunkPreloaded.current = false;
+          });
+        })();
     void persistentDraftOwner();
-    void queryClient.prefetchQuery({
-      queryKey: ["policy-v2"],
-      queryFn: () => api(workbenchBootstrapPath),
-      staleTime: 3000,
-    }).catch(() => undefined);
-    void queryClient.prefetchQuery({
-      queryKey: ["workroom-projects"],
-      queryFn: () => api("/api/v2/projects"),
-      staleTime: 5000,
-    }).catch(() => undefined);
-    const selection = loadJSON<string>("workroom-selection", "follow");
-    const source: Record<string, string> = selection === "follow"
-      ? (conversationId ? { conversationId } : {})
-      : { projectId: selection };
-    void queryClient.prefetchQuery({
-      queryKey: ["workroom-context", JSON.stringify(source), undefined],
-      queryFn: () => api("/api/v2/workroom?" + new URLSearchParams(source).toString()),
-      staleTime: 2000,
-    }).catch(() => undefined);
-  }, [conversationId, queryClient]);
+    void prefetchWorkroomPipeline(queryClient, conversationId).then(wsId => {
+      if (!wsId) return;
+      const savedLayout = loadJSON<{ activeFile?: string } | null>("workroom-layout:" + wsId, null);
+      const savedTabs = loadJSON<unknown[]>("workroom-tabs:" + wsId, []);
+      if (eagerEditor || savedLayout?.activeFile || savedTabs.length > 0) {
+        void chunkPromise.then(() => preloadEditorChunk());
+      }
+    });
+    if (eagerEditor) {
+      void chunkPromise.then(() => preloadEditorChunk());
+    }
+  }, [conversationId, queryClient, preloadEditorChunk]);
   useEffect(() => {
-    if (toolsVisited) return;
+    if (surface === "workbench") return;
     const idleApi = window as Window & {
       requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
       cancelIdleCallback?: (id: number) => void;
     };
+    let editorTimer: number | undefined;
+    const run = () => {
+      preloadWorkroom(false);
+      // 首屏稳定后再静默预热 CodeMirror，打开文件或恢复标签时零卡顿。
+      editorTimer = window.setTimeout(() => preloadEditorChunk(), 900);
+    };
     if (typeof idleApi.requestIdleCallback === "function") {
-      const id = idleApi.requestIdleCallback(() => preloadWorkroom(), { timeout: 2000 });
-      return () => idleApi.cancelIdleCallback?.(id);
+      const id = idleApi.requestIdleCallback(run, { timeout: 1800 });
+      return () => {
+        idleApi.cancelIdleCallback?.(id);
+        if (editorTimer !== undefined) window.clearTimeout(editorTimer);
+      };
     }
-    const timer = window.setTimeout(() => preloadWorkroom(), 1200);
-    return () => window.clearTimeout(timer);
-  }, [preloadWorkroom, toolsVisited]);
+    const timer = window.setTimeout(run, 900);
+    return () => {
+      window.clearTimeout(timer);
+      if (editorTimer !== undefined) window.clearTimeout(editorTimer);
+    };
+  }, [preloadWorkroom, preloadEditorChunk, surface]);
   const [leftOpen, setLeftOpen] = useState(() => loadJSON("conversation-left-open", !matchMedia("(max-width: 780px)").matches));
   const [command, setCommand] = useState<ChromeCommand>();
   const [newChatBlockedReason, setNewChatBlockedReason] = useState("");
@@ -660,7 +675,7 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
   ];
   const navigation=<ApplicationNavigation surface={surface} theme={theme} settingsOpen={!!settingsPage}
     atlasBusy={!!atlasSidecarActivity.data?.active} atlasStatusMessage={atlasSidecarActivity.data?.message || ""}
-    onSelect={switchSurface} onPreload={id => { if (id === "workbench") preloadWorkroom(); }} onSettings={()=>{setMenu("");openSettingsAt('appearance');}}
+    onSelect={switchSurface} onPreload={id => { if (id === "workbench") preloadWorkroom(true); }} onSettings={()=>{setMenu("");openSettingsAt('appearance');}}
     applications={shortcuts} onSelectApplication={openApplication} onApplications={()=>openCatalog({page:'applications'})}/>;
   return (
     <ResourceLinks owner={conversationId} scope={conversationId+":"+surface+":"+!!settingsPage}
@@ -777,7 +792,29 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
           </div>)}
         </nav>}
         <div className="workroom-file-view" hidden={!!activeWorkroomPage}>
-        <PanelBoundary><Suspense fallback={<div className="workroom-suspense-shell" role="status" aria-live="polite"><div className="workroom-suspense-bar" aria-hidden="true"/><div className="workroom-loading-shell"><div className="workroom-loading-sidebar" aria-hidden="true"/><div className="workroom-loading-main"><span>{t("正在打开工作间…")}</span></div></div></div>}><WorkroomPage conversationId={conversationId} chromeCommand={command}
+        <PanelBoundary><Suspense fallback={
+          <div className="workroom-suspense-shell" role="status" aria-live="polite">
+            <div className="workroom-suspense-bar" aria-hidden="true">
+              <span className="workroom-skeleton-pill" style={{ width: 132 }}/>
+              <span className="workroom-skeleton-pill" style={{ width: 76, marginInlineStart: "auto" }}/>
+              <span className="workroom-skeleton-pill" style={{ width: 58 }}/>
+            </div>
+            <div className="workroom-loading-shell">
+              <div className="workroom-loading-sidebar" aria-hidden="true">
+                <div className="workroom-skeleton-row" style={{ width: "54%" }}/>
+                <div className="workroom-skeleton-row" style={{ width: "78%" }}/>
+                <div className="workroom-skeleton-row" style={{ width: "64%" }}/>
+                <div className="workroom-skeleton-row" style={{ width: "86%" }}/>
+                <div className="workroom-skeleton-row" style={{ width: "48%" }}/>
+                <div className="workroom-skeleton-row" style={{ width: "70%" }}/>
+              </div>
+              <div className="workroom-loading-main">
+                <span className="workroom-loading-pill"><i className="workroom-loading-dot" aria-hidden="true"/>{t("正在打开工作间…")}</span>
+              </div>
+            </div>
+            <div className="workroom-loading-statusbar" aria-hidden="true"/>
+          </div>
+        }><WorkroomPage conversationId={conversationId} chromeCommand={command}
           fileRequest={workroomFile} rootRequest={sharedRoot?.conversationId === conversationId ? sharedRoot : undefined}
           onClearFileRequest={()=>{setWorkroomFile(undefined);setSharedRoot(undefined)}} onOpenConversation={()=>switchSurface('agent')}
           onOpenFile={openWorkroomFile} onOpenFullAtlas={openAtlasApp}
