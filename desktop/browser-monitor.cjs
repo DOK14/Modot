@@ -12,6 +12,23 @@ module.exports = function browserMonitor({ isOnScreen, displayLanguage, macDeskt
   let timer, revision = 0;
   let renderWindow, renderedTab = null, wasThrottled;
 
+  function useNativeMacPanel() {
+    return Boolean(
+      (process.platform === 'darwin' || macDesktopHost?.forceNativePanel) &&
+      macDesktopHost?.available?.() &&
+      typeof macDesktopHost.monitorPanelSync === 'function'
+    );
+  }
+
+  function computeRect() {
+    const area = screen.getDisplayMatching(lastPosition || host.getBounds()).workArea;
+    const h = folded ? bar : height;
+    const right = area.x + area.width - width, bottom = area.y + area.height - h;
+    const x = Math.max(area.x, Math.min(right, lastPosition?.x ?? right - 20));
+    const y = Math.max(area.y, Math.min(bottom, lastPosition?.y ?? bottom - 20));
+    return { x, y, width, height: h };
+  }
+
   function pause() {
     ++revision;
     clearTimeout(timer);
@@ -61,21 +78,41 @@ module.exports = function browserMonitor({ isOnScreen, displayLanguage, macDeskt
       if (version !== revision || image.isEmpty()) return;
       const frame = image.getSize().width > width * 2
         ? image.resize({ width: width * 2, quality: 'good' }) : image;
-      popup.webContents.send('monitor:picture', frame.toJPEG(82));
+      const jpeg = frame.toJPEG(82);
+      if (useNativeMacPanel()) {
+        const res = await macDesktopHost.monitorPanelSync({
+          panelId: 'browser',
+          runKey: String(run || ''),
+          show: true,
+          live: true,
+          imageBase64: jpeg.toString('base64'),
+        });
+        if (res?.dismissed) {
+          dismissed = run;
+          showing = false;
+          pause();
+          return;
+        }
+        if (typeof res?.folded === 'boolean') folded = res.folded;
+        if (Array.isArray(res?.bounds) && res.bounds.length === 4) {
+          lastPosition = { x: res.bounds[0], y: res.bounds[1], width: res.bounds[2], height: res.bounds[3] };
+        }
+      } else {
+        popup.webContents.send('monitor:picture', jpeg);
+      }
     } catch {
-      if (version === revision) popup.webContents.send('monitor:picture', null);
+      if (version === revision && !useNativeMacPanel() && popup && !popup.isDestroyed()) {
+        popup.webContents.send('monitor:picture', null);
+      }
     } finally {
-      if (version === revision) timer = setTimeout(() => sample(version), 160);
+      if (version === revision && showing && (useNativeMacPanel() || !folded)) {
+        timer = setTimeout(() => sample(version), 160);
+      }
     }
   }
 
   function place(win) {
-    const area = screen.getDisplayMatching(lastPosition || host.getBounds()).workArea;
-    const h = folded ? bar : height;
-    const right = area.x + area.width - width, bottom = area.y + area.height - h;
-    const x = Math.max(area.x, Math.min(right, lastPosition?.x ?? right - 20));
-    const y = Math.max(area.y, Math.min(bottom, lastPosition?.y ?? bottom - 20));
-    win.setBounds({ x, y, width, height: h });
+    win.setBounds(computeRect());
   }
 
   function create() {
@@ -129,15 +166,38 @@ module.exports = function browserMonitor({ isOnScreen, displayLanguage, macDeskt
     if (foreground || dismissed === run) {
       if (showing) {
         pause();
-        popup.hide();
+        if (useNativeMacPanel()) {
+          void macDesktopHost.monitorPanelHide({ panelId: 'browser', destroy: false, resetDismissed: false }).catch(() => {});
+        } else if (popup && !popup.isDestroyed()) {
+          popup.hide();
+        }
         showing = false;
       }
       return;
     }
-    if (!popup) create();
-    if (!ready) return;
     const wc = target.view.webContents;
     const site = URL.parse(wc.getURL())?.hostname || wc.getTitle();
+    if (useNativeMacPanel()) {
+      const wasShowing = showing;
+      const rect = computeRect();
+      showing = true;
+      void macDesktopHost.monitorPanelSync({
+        panelId: 'browser',
+        runKey: String(run || ''),
+        show: true,
+        resetFrame: !timer,
+        forcePlace: !wasShowing,
+        bounds: [rect.x, rect.y, rect.width, rect.height],
+        activity: activity || (english ? 'Browser monitor' : '正在操作网页'),
+        site,
+        caption: english ? 'Live view' : '网页实时画面',
+        waiting: english ? 'Waiting for live page…' : '等待网页画面…',
+      }).catch(() => {});
+      if (!timer) timer = setTimeout(() => sample(revision), 0);
+      return;
+    }
+    if (!popup) create();
+    if (!ready) return;
     popup.webContents.send('monitor:state', { activity, site, folded, reset: !timer, english });
     if (!showing) {
       popup.showInactive();
@@ -173,6 +233,9 @@ module.exports = function browserMonitor({ isOnScreen, displayLanguage, macDeskt
     for (const event of hostEvents) host.removeListener(event, sync);
     renderInBackground(null);
     target = host = null;
+    if (useNativeMacPanel()) {
+      void macDesktopHost.monitorPanelHide({ panelId: 'browser', destroy: false, resetDismissed: true }).catch(() => {});
+    }
     if (popup) popup.destroy();
     ready = showing = folded = false;
   }

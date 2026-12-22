@@ -654,7 +654,7 @@ class _MacHelperSession:
                         "-framework", "Foundation", "-framework", "AppKit",
                         "-framework", "ApplicationServices", "-framework", "CoreGraphics",
                         "-framework", "CoreImage", "-framework", "CoreMedia", "-framework", "CoreVideo",
-                        "-framework", "ImageIO", "-framework", "ScreenCaptureKit",
+                        "-framework", "ImageIO", "-framework", "QuartzCore", "-framework", "ScreenCaptureKit",
                         "-framework", "UniformTypeIdentifiers", "-framework", "Vision",
                         "-o", str(tmp_bin), str(swift_src), str(cli_main),
                     ],

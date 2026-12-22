@@ -341,7 +341,7 @@ module.exports = function install({
       else if(req.url==='/cdp/focus'&&typeof browser.cdpFocus==='function')out=await browser.cdpFocus(body.id,body);
       else if(req.url==='/mac-desktop/status')out=macDesktopHost.status();
       else if(req.url==='/mac-desktop/call')out=await macDesktopHost.call(body.method||'',body.params||{});
-      else if(req.url==='/desktop-monitor/status')out={ok:true,...desktopMonitor.status()};
+      else if(req.url==='/desktop-monitor/status')out={ok:true,...(typeof desktopMonitor.statusAsync==='function'?await desktopMonitor.statusAsync():desktopMonitor.status())};
       else{res.writeHead(404,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:false,error:'not_found'}));return;}
       res.writeHead(200,{'Content-Type':'application/json; charset=utf-8'});
       res.end(JSON.stringify(out));

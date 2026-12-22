@@ -149,8 +149,8 @@ function compileMacDesktopHelper(unpacked) {
   const swiftFrameworks = [
     "-framework", "Foundation", "-framework", "AppKit", "-framework", "ApplicationServices",
     "-framework", "CoreGraphics", "-framework", "CoreImage", "-framework", "CoreMedia",
-    "-framework", "CoreVideo", "-framework", "ImageIO", "-framework", "ScreenCaptureKit",
-    "-framework", "UniformTypeIdentifiers", "-framework", "Vision",
+    "-framework", "CoreVideo", "-framework", "ImageIO", "-framework", "QuartzCore",
+    "-framework", "ScreenCaptureKit", "-framework", "UniformTypeIdentifiers", "-framework", "Vision",
   ];
 
   // 1. Build in-process Swift shared library hosted directly inside Modot.app Electron main process.
@@ -285,7 +285,11 @@ function main() {
       if (fs.existsSync(product)) fs.renameSync(product, backupProduct);
       try {
         fs.renameSync(stagedProduct, product);
-        fs.rmSync(backupProduct, {recursive: true, force: true});
+        try {
+          fs.rmSync(backupProduct, {recursive: true, force: true});
+        } catch (cleanErr) {
+          console.warn("提示：已成功替换到最新版 Modot.app，旧备份目录清理受限（可稍后手动删除）：" + backupProduct + " (" + cleanErr.message + ")");
+        }
       } catch (err) {
         if (fs.existsSync(backupProduct) && !fs.existsSync(product)) fs.renameSync(backupProduct, product);
         throw err;
@@ -310,7 +314,11 @@ function main() {
       run("/usr/bin/open", ["-R", product]);
     }
   } finally {
-    fs.rmSync(work, {recursive: true, force: true});
+    try {
+      fs.rmSync(work, {recursive: true, force: true});
+    } catch (cleanErr) {
+      console.warn("提示：临时构建目录清理受限（可稍后手动删除）：" + work + " (" + cleanErr.message + ")");
+    }
   }
 }
 

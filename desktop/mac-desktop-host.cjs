@@ -160,6 +160,26 @@ module.exports = function createMacDesktopHost({ packageRoot = '', loader = null
     return call('configure_nonactivating_panel', { windowNumber, viewPtr });
   }
 
+  async function monitorPanelSync(params = {}) {
+    if (!available()) return { ok: false, skipped: true };
+    return call('monitor_panel_sync', params);
+  }
+
+  async function monitorPanelSample(params = {}) {
+    if (!available()) return { ok: false, skipped: true };
+    return call('monitor_panel_sample', params);
+  }
+
+  async function monitorPanelHide(params = {}) {
+    if (!addon) return { ok: true, skipped: true };
+    return call('monitor_panel_hide', params);
+  }
+
+  async function monitorPanelStatus(panelId = 'desktop') {
+    if (!available()) return { ok: false, skipped: true };
+    return call('monitor_panel_status', { panelId });
+  }
+
   function shutdown() {
     if (addon && typeof addon.shutdown === 'function') {
       try {
@@ -175,6 +195,10 @@ module.exports = function createMacDesktopHost({ packageRoot = '', loader = null
     captureFrame,
     stopStream,
     configureNonActivatingPanel,
+    monitorPanelSync,
+    monitorPanelSample,
+    monitorPanelHide,
+    monitorPanelStatus,
     shutdown,
     parseMacTarget,
   };

@@ -871,6 +871,14 @@ class MacHostDesktopBackendTests(unittest.TestCase):
             "thumbnailGray64",
             "handleConfigureNonActivatingPanel",
             "configure_nonactivating_panel",
+            "ModotNonActivatingPanel",
+            "NativeMonitorPanelManager",
+            "monitor_panel_sync",
+            "monitor_panel_sample",
+            "monitor_panel_hide",
+            "monitor_panel_status",
+            "isReleasedWhenClosed = false",
+            "acceptsFirstMouse",
             ".nonactivatingPanel",
             "hidesOnDeactivate",
             "becomesKeyOnlyIfNeeded",
@@ -967,7 +975,8 @@ class MacHostDesktopBackendTests(unittest.TestCase):
             mon_js = (ROOT / "desktop" / mon_file).read_text(encoding="utf-8")
             self.assertIn("type: 'panel'", mon_js, f"{mon_file} must use macOS panel window type")
             self.assertIn("acceptFirstMouse: true", mon_js, f"{mon_file} must enable acceptFirstMouse on macOS panel")
-            self.assertIn("configureNonActivatingPanel", mon_js, f"{mon_file} must harden AppKit NSPanel flags")
+            self.assertIn("monitorPanelSync", mon_js, f"{mon_file} must delegate macOS monitor to native NSPanel")
+            self.assertIn("monitorPanelHide", mon_js, f"{mon_file} must support native NSPanel hide")
         self.assertIn("macDesktopHost.shutdown()", bridge_js)
 
         monitor_js = (ROOT / "desktop" / "desktop-monitor.cjs").read_text(encoding="utf-8")

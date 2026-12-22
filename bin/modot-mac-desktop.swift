@@ -11,6 +11,7 @@ import CoreImage
 import CoreMedia
 import CoreVideo
 import ImageIO
+import QuartzCore
 import ScreenCaptureKit
 import UniformTypeIdentifiers
 import Vision
@@ -3487,6 +3488,776 @@ func handleConfigureNonActivatingPanel(_ params: [String: Any]) -> [String: Any]
     return DispatchQueue.main.sync(execute: applyBlock)
 }
 
+// MARK: - Native Non-Activating AppKit NSPanel Floating Monitor
+
+func runOnMainSync<T>(_ work: () -> T) -> T {
+    if Thread.isMainThread {
+        return work()
+    }
+    return DispatchQueue.main.sync(execute: work)
+}
+
+func primaryDisplayHeight() -> CGFloat {
+    return NSScreen.screens.first?.frame.height ?? 900.0
+}
+
+func topLeftRectToAppKit(_ b: [Int]) -> NSRect {
+    let ph = primaryDisplayHeight()
+    let x = CGFloat(b[0])
+    let y = CGFloat(b[1])
+    let w = CGFloat(max(40, b[2]))
+    let h = CGFloat(max(28, b[3]))
+    return NSRect(x: x, y: ph - y - h, width: w, height: h)
+}
+
+func appKitRectToTopLeft(_ r: NSRect) -> [Int] {
+    let ph = primaryDisplayHeight()
+    return [
+        Int(r.origin.x.rounded()),
+        Int((ph - r.origin.y - r.size.height).rounded()),
+        Int(r.size.width.rounded()),
+        Int(r.size.height.rounded()),
+    ]
+}
+
+final class ModotNonActivatingPanel: NSPanel {
+    override var canBecomeKey: Bool { return false }
+    override var canBecomeMain: Bool { return false }
+}
+
+final class MonitorIconButtonView: NSView {
+    enum Kind {
+        case fold
+        case close
+    }
+
+    let kind: Kind
+    var isFolded: Bool = false {
+        didSet { needsDisplay = true }
+    }
+    var onClick: (() -> Void)? = nil
+    private var hovered: Bool = false {
+        didSet { needsDisplay = true }
+    }
+    private var pressed: Bool = false {
+        didSet { needsDisplay = true }
+    }
+    private var tracking: NSTrackingArea? = nil
+
+    init(frame: NSRect, kind: Kind) {
+        self.kind = kind
+        super.init(frame: frame)
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) {
+        return nil
+    }
+
+    override var isFlipped: Bool { return true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { return true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let t = tracking { removeTrackingArea(t) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovered = true }
+    override func mouseExited(with event: NSEvent) {
+        hovered = false
+        pressed = false
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        pressed = true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let wasPressed = pressed
+        pressed = false
+        let pt = convert(event.locationInWindow, from: nil)
+        if wasPressed && bounds.contains(pt) {
+            onClick?()
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if hovered || pressed {
+            let bgColor: NSColor
+            if kind == .close {
+                bgColor = NSColor(srgbRed: 0.725, green: 0.212, blue: 0.188, alpha: pressed ? 0.95 : 0.85)
+            } else {
+                bgColor = NSColor(srgbRed: 0.216, green: 0.200, blue: 0.188, alpha: pressed ? 1.0 : 0.85)
+            }
+            bgColor.setFill()
+            NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
+        }
+
+        let strokeColor = (hovered || pressed)
+            ? NSColor.white
+            : NSColor(srgbRed: 0.827, green: 0.808, blue: 0.784, alpha: 1.0)
+        strokeColor.setStroke()
+
+        let path = NSBezierPath()
+        path.lineWidth = 1.6
+        path.lineCapStyle = .round
+        path.lineJoinStyle = .round
+
+        let cx = bounds.midX
+        let cy = bounds.midY
+        switch kind {
+        case .fold:
+            if isFolded {
+                // Downward chevron (expand)
+                path.move(to: NSPoint(x: cx - 5, y: cy - 2.5))
+                path.line(to: NSPoint(x: cx, y: cy + 2.5))
+                path.line(to: NSPoint(x: cx + 5, y: cy - 2.5))
+            } else {
+                // Upward chevron (collapse)
+                path.move(to: NSPoint(x: cx - 5, y: cy + 2.5))
+                path.line(to: NSPoint(x: cx, y: cy - 2.5))
+                path.line(to: NSPoint(x: cx + 5, y: cy + 2.5))
+            }
+        case .close:
+            path.move(to: NSPoint(x: cx - 4.5, y: cy - 4.5))
+            path.line(to: NSPoint(x: cx + 4.5, y: cy + 4.5))
+            path.move(to: NSPoint(x: cx + 4.5, y: cy - 4.5))
+            path.line(to: NSPoint(x: cx - 4.5, y: cy + 4.5))
+        }
+        path.stroke()
+    }
+}
+
+final class MonitorBrandBadgeView: NSView {
+    override var isFlipped: Bool { return true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { return true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor(srgbRed: 1.0, green: 0.478, blue: 0.102, alpha: 1.0).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
+        let ringRect = NSRect(x: bounds.midX - 6.5, y: bounds.midY - 6.5, width: 13, height: 13)
+        NSColor(srgbRed: 0.063, green: 0.059, blue: 0.055, alpha: 1.0).setFill()
+        NSBezierPath(ovalIn: ringRect).fill()
+        let dotRect = NSRect(x: bounds.midX - 3.0, y: bounds.midY - 3.0, width: 6, height: 6)
+        NSColor.white.setFill()
+        NSBezierPath(ovalIn: dotRect).fill()
+    }
+}
+
+final class MonitorHeaderDragView: NSView {
+    var onDragged: ((NSRect) -> Void)? = nil
+    private var dragging: Bool = false
+    private var dragStartMouse: NSPoint = .zero
+    private var dragStartOrigin: NSPoint = .zero
+
+    override var isFlipped: Bool { return true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { return true }
+
+    override func mouseDown(with event: NSEvent) {
+        dragStartMouse = NSEvent.mouseLocation
+        dragStartOrigin = window?.frame.origin ?? .zero
+        dragging = true
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard dragging, let win = window else { return }
+        let cur = NSEvent.mouseLocation
+        let nx = dragStartOrigin.x + (cur.x - dragStartMouse.x)
+        let ny = dragStartOrigin.y + (cur.y - dragStartMouse.y)
+        win.setFrameOrigin(NSPoint(x: nx, y: ny))
+        onDragged?(win.frame)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        dragging = false
+    }
+}
+
+final class MonitorStageView: NSView {
+    let waitingLabel: NSTextField
+    let imageLayer: CALayer
+    let focusBoxLayer: CALayer
+    let focusDotLayer: CALayer
+    private var lastImageSize: CGSize = .zero
+    private var lastOverlay: [String: Any]? = nil
+
+    override init(frame: NSRect) {
+        waitingLabel = NSTextField(labelWithString: "等待窗口实时画面…")
+        imageLayer = CALayer()
+        focusBoxLayer = CALayer()
+        focusDotLayer = CALayer()
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.backgroundColor = CGColor(srgbRed: 0.051, green: 0.047, blue: 0.043, alpha: 1.0)
+        layer?.masksToBounds = true
+
+        waitingLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
+        waitingLabel.textColor = NSColor(srgbRed: 0.733, green: 0.706, blue: 0.671, alpha: 1.0)
+        waitingLabel.alignment = .center
+        waitingLabel.lineBreakMode = .byTruncatingTail
+        waitingLabel.frame = NSRect(x: 12, y: max(0, (frame.height - 20) / 2), width: max(40, frame.width - 24), height: 20)
+        addSubview(waitingLabel)
+
+        imageLayer.contentsGravity = .resizeAspect
+        imageLayer.isHidden = true
+        layer?.addSublayer(imageLayer)
+
+        focusBoxLayer.borderWidth = 2.0
+        focusBoxLayer.borderColor = CGColor(srgbRed: 1.0, green: 0.478, blue: 0.102, alpha: 1.0)
+        focusBoxLayer.backgroundColor = CGColor(srgbRed: 1.0, green: 0.478, blue: 0.102, alpha: 0.14)
+        focusBoxLayer.cornerRadius = 4.0
+        focusBoxLayer.isHidden = true
+        layer?.addSublayer(focusBoxLayer)
+
+        focusDotLayer.backgroundColor = CGColor(srgbRed: 1.0, green: 0.478, blue: 0.102, alpha: 1.0)
+        focusDotLayer.borderWidth = 2.0
+        focusDotLayer.borderColor = CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+        focusDotLayer.cornerRadius = 6.0
+        focusDotLayer.isHidden = true
+        layer?.addSublayer(focusDotLayer)
+    }
+
+    required init?(coder: NSCoder) {
+        return nil
+    }
+
+    override var isFlipped: Bool { return true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { return true }
+    override func mouseDown(with event: NSEvent) {}
+
+    private func fittedImageRect() -> CGRect {
+        let stageW = bounds.width
+        let stageH = bounds.height
+        guard stageW > 0 && stageH > 0 && lastImageSize.width > 0 && lastImageSize.height > 0 else {
+            return bounds
+        }
+        let scale = min(stageW / lastImageSize.width, stageH / lastImageSize.height)
+        let rw = lastImageSize.width * scale
+        let rh = lastImageSize.height * scale
+        return CGRect(x: (stageW - rw) / 2.0, y: (stageH - rh) / 2.0, width: rw, height: rh)
+    }
+
+    func setWaitingText(_ text: String) {
+        waitingLabel.stringValue = text
+    }
+
+    func clearImage() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        imageLayer.contents = nil
+        imageLayer.isHidden = true
+        focusBoxLayer.isHidden = true
+        focusDotLayer.isHidden = true
+        CATransaction.commit()
+        lastImageSize = .zero
+        waitingLabel.isHidden = false
+    }
+
+    func setImage(_ cgImage: CGImage) {
+        lastImageSize = CGSize(width: CGFloat(cgImage.width), height: CGFloat(cgImage.height))
+        let imgRect = fittedImageRect()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        imageLayer.frame = imgRect
+        imageLayer.contents = cgImage
+        imageLayer.isHidden = false
+        CATransaction.commit()
+        waitingLabel.isHidden = true
+        applyOverlay(lastOverlay)
+    }
+
+    func applyOverlay(_ overlay: [String: Any]?) {
+        lastOverlay = overlay
+        guard !imageLayer.isHidden, lastImageSize.width > 0, lastImageSize.height > 0 else {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            focusBoxLayer.isHidden = true
+            focusDotLayer.isHidden = true
+            CATransaction.commit()
+            return
+        }
+        let imgRect = fittedImageRect()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if let box = overlay?["box"] as? [String: Any],
+           let lp = (box["leftPct"] as? NSNumber)?.doubleValue,
+           let tp = (box["topPct"] as? NSNumber)?.doubleValue,
+           let wp = (box["widthPct"] as? NSNumber)?.doubleValue,
+           let hp = (box["heightPct"] as? NSNumber)?.doubleValue,
+           wp > 0 && hp > 0 {
+            let bx = imgRect.origin.x + CGFloat(lp / 100.0) * imgRect.width
+            let by = imgRect.origin.y + CGFloat(tp / 100.0) * imgRect.height
+            let bw = CGFloat(wp / 100.0) * imgRect.width
+            let bh = CGFloat(hp / 100.0) * imgRect.height
+            focusBoxLayer.frame = CGRect(x: bx, y: by, width: bw, height: bh)
+            focusBoxLayer.isHidden = false
+        } else {
+            focusBoxLayer.isHidden = true
+        }
+        if let ptr = overlay?["pointer"] as? [String: Any],
+           let lp = (ptr["leftPct"] as? NSNumber)?.doubleValue,
+           let tp = (ptr["topPct"] as? NSNumber)?.doubleValue {
+            let px = imgRect.origin.x + CGFloat(lp / 100.0) * imgRect.width
+            let py = imgRect.origin.y + CGFloat(tp / 100.0) * imgRect.height
+            focusDotLayer.frame = CGRect(x: px - 6.0, y: py - 6.0, width: 12.0, height: 12.0)
+            focusDotLayer.isHidden = false
+        } else {
+            focusDotLayer.isHidden = true
+        }
+        CATransaction.commit()
+    }
+}
+
+final class MonitorRootView: NSView {
+    override var isFlipped: Bool { return true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { return true }
+    override func mouseDown(with event: NSEvent) {}
+}
+
+final class NativeMonitorPanelSlot {
+    let panelId: String
+    let panelWidth: CGFloat = 392
+    let expandedHeight: CGFloat = 268
+    let headerHeight: CGFloat = 42
+    let footerHeight: CGFloat = 28
+
+    var panel: ModotNonActivatingPanel? = nil
+    var headerView: MonitorHeaderDragView? = nil
+    var activityLabel: NSTextField? = nil
+    var foldButton: MonitorIconButtonView? = nil
+    var closeButton: MonitorIconButtonView? = nil
+    var stageView: MonitorStageView? = nil
+    var footerView: NSView? = nil
+    var siteLabel: NSTextField? = nil
+    var captionLabel: NSTextField? = nil
+
+    var visible: Bool = false
+    var folded: Bool = false
+    var hasPicture: Bool = false
+    var live: Bool = false
+    var runKey: String = ""
+    var dismissedRunKey: String = ""
+    var userDragged: Bool = false
+    var lastFrameTopLeft: [Int]? = nil
+    var activeTargetWindowNumber: UInt32 = 0
+
+    init(panelId: String) {
+        self.panelId = panelId
+    }
+
+    func ensureCreated(initialBounds: [Int]?) {
+        if panel != nil { return }
+        let startH = Int(folded ? headerHeight : expandedHeight)
+        let initRect: NSRect
+        if let b = initialBounds, b.count == 4 {
+            initRect = topLeftRectToAppKit([b[0], b[1], Int(panelWidth), startH])
+        } else if let b = lastFrameTopLeft, b.count == 4 {
+            initRect = topLeftRectToAppKit([b[0], b[1], Int(panelWidth), startH])
+        } else {
+            let area = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            initRect = NSRect(x: area.maxX - panelWidth - 20, y: area.minY + 20, width: panelWidth, height: CGFloat(startH))
+        }
+
+        let p = ModotNonActivatingPanel(
+            contentRect: initRect,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.isFloatingPanel = true
+        p.hidesOnDeactivate = false
+        p.becomesKeyOnlyIfNeeded = true
+        p.worksWhenModal = true
+        p.isReleasedWhenClosed = false
+        p.isOpaque = false
+        p.backgroundColor = NSColor.clear
+        p.hasShadow = true
+        p.level = .floating
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        p.isMovable = false
+
+        let root = MonitorRootView(frame: NSRect(x: 0, y: 0, width: panelWidth, height: CGFloat(startH)))
+        root.wantsLayer = true
+        root.layer?.backgroundColor = CGColor(srgbRed: 0.098, green: 0.094, blue: 0.090, alpha: 1.0)
+        root.layer?.cornerRadius = 10.0
+        root.layer?.masksToBounds = true
+        root.layer?.borderWidth = 1.0
+        root.layer?.borderColor = CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.12)
+
+        let hdr = MonitorHeaderDragView(frame: NSRect(x: 0, y: 0, width: panelWidth, height: headerHeight))
+        hdr.onDragged = { [weak self] newFrame in
+            guard let self = self else { return }
+            self.userDragged = true
+            self.lastFrameTopLeft = appKitRectToTopLeft(newFrame)
+        }
+
+        let badge = MonitorBrandBadgeView(frame: NSRect(x: 12, y: 10.5, width: 21, height: 21))
+        hdr.addSubview(badge)
+
+        let actLabel = NSTextField(labelWithString: "正在查看窗口")
+        actLabel.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        actLabel.textColor = NSColor(srgbRed: 0.980, green: 0.973, blue: 0.961, alpha: 1.0)
+        actLabel.lineBreakMode = .byTruncatingTail
+        actLabel.frame = NSRect(x: 41, y: 12, width: panelWidth - 114, height: 18)
+        hdr.addSubview(actLabel)
+
+        let foldBtn = MonitorIconButtonView(frame: NSRect(x: panelWidth - 68, y: 6.5, width: 29, height: 29), kind: .fold)
+        foldBtn.isFolded = folded
+        foldBtn.onClick = { [weak self] in
+            self?.toggleFoldOnMain()
+        }
+        hdr.addSubview(foldBtn)
+
+        let closeBtn = MonitorIconButtonView(frame: NSRect(x: panelWidth - 35, y: 6.5, width: 29, height: 29), kind: .close)
+        closeBtn.onClick = { [weak self] in
+            self?.closeByUserOnMain()
+        }
+        hdr.addSubview(closeBtn)
+        root.addSubview(hdr)
+
+        let stageH = expandedHeight - headerHeight - footerHeight
+        let stg = MonitorStageView(frame: NSRect(x: 0, y: headerHeight, width: panelWidth, height: stageH))
+        stg.isHidden = folded
+        root.addSubview(stg)
+
+        let ftr = MonitorRootView(frame: NSRect(x: 0, y: expandedHeight - footerHeight, width: panelWidth, height: footerHeight))
+        let dot = MonitorRootView(frame: NSRect(x: 12, y: 11, width: 6, height: 6))
+        dot.wantsLayer = true
+        dot.layer?.backgroundColor = CGColor(srgbRed: 1.0, green: 0.580, blue: 0.282, alpha: 1.0)
+        dot.layer?.cornerRadius = 3.0
+        ftr.addSubview(dot)
+
+        let sLabel = NSTextField(labelWithString: "")
+        sLabel.font = NSFont.systemFont(ofSize: 12, weight: .regular)
+        sLabel.textColor = NSColor(srgbRed: 0.773, green: 0.749, blue: 0.725, alpha: 1.0)
+        sLabel.lineBreakMode = .byTruncatingTail
+        sLabel.frame = NSRect(x: 24, y: 6, width: 185, height: 16)
+        ftr.addSubview(sLabel)
+
+        let cLabel = NSTextField(labelWithString: "桌面窗口监看")
+        cLabel.font = NSFont.systemFont(ofSize: 12, weight: .regular)
+        cLabel.textColor = NSColor(srgbRed: 0.671, green: 0.651, blue: 0.631, alpha: 1.0)
+        cLabel.alignment = .right
+        cLabel.lineBreakMode = .byTruncatingTail
+        cLabel.frame = NSRect(x: 212, y: 6, width: panelWidth - 224, height: 16)
+        ftr.addSubview(cLabel)
+        ftr.isHidden = folded
+        root.addSubview(ftr)
+
+        p.contentView = root
+        panel = p
+        headerView = hdr
+        activityLabel = actLabel
+        foldButton = foldBtn
+        closeButton = closeBtn
+        stageView = stg
+        footerView = ftr
+        siteLabel = sLabel
+        captionLabel = cLabel
+        lastFrameTopLeft = appKitRectToTopLeft(p.frame)
+    }
+
+    func toggleFoldOnMain() {
+        folded = !folded
+        foldButton?.isFolded = folded
+        stageView?.isHidden = folded
+        footerView?.isHidden = folded
+        guard let p = panel else { return }
+        let newH = folded ? headerHeight : expandedHeight
+        let topY = p.frame.maxY
+        let newFrame = NSRect(x: p.frame.origin.x, y: topY - newH, width: panelWidth, height: newH)
+        p.setFrame(newFrame, display: true)
+        p.contentView?.frame = NSRect(x: 0, y: 0, width: panelWidth, height: newH)
+        lastFrameTopLeft = appKitRectToTopLeft(p.frame)
+    }
+
+    func closeByUserOnMain() {
+        if !runKey.isEmpty {
+            dismissedRunKey = runKey
+        }
+        visible = false
+        hasPicture = false
+        live = false
+        stageView?.clearImage()
+        panel?.orderOut(nil)
+        if activeTargetWindowNumber > 0 {
+            let wid = activeTargetWindowNumber
+            activeTargetWindowNumber = 0
+            DispatchQueue.global(qos: .utility).async {
+                streamManager.stopWindow(wid)
+            }
+        }
+    }
+
+    func panelMetaDict() -> [String: Any]? {
+        guard let p = panel else { return nil }
+        return [
+            "ok": true,
+            "windowNumber": p.windowNumber,
+            "isPanel": ((p as NSWindow) is NSPanel),
+            "hasNonActivatingMask": p.styleMask.contains(.nonactivatingPanel),
+            "hidesOnDeactivate": p.hidesOnDeactivate,
+            "becomesKeyOnlyIfNeeded": p.becomesKeyOnlyIfNeeded,
+            "canBecomeKey": p.canBecomeKey,
+            "canBecomeMain": p.canBecomeMain,
+            "level": p.level.rawValue,
+        ]
+    }
+
+    func statusDict() -> [String: Any] {
+        let isDismissed = !dismissedRunKey.isEmpty && !runKey.isEmpty && dismissedRunKey == runKey
+        var out: [String: Any] = [
+            "ok": true,
+            "visible": visible && (panel?.isVisible ?? false),
+            "folded": folded,
+            "hasPicture": hasPicture,
+            "live": live,
+            "dismissed": isDismissed,
+            "dismissedRunKey": dismissedRunKey,
+            "runKey": runKey,
+        ]
+        if let b = lastFrameTopLeft { out["bounds"] = b }
+        if let pm = panelMetaDict() { out["panelMeta"] = pm }
+        return out
+    }
+}
+
+final class NativeMonitorPanelManager {
+    private var slots: [String: NativeMonitorPanelSlot] = [:]
+
+    private func slot(for panelId: String) -> NativeMonitorPanelSlot {
+        let key = panelId.isEmpty ? "desktop" : panelId
+        if let existing = slots[key] { return existing }
+        let created = NativeMonitorPanelSlot(panelId: key)
+        slots[key] = created
+        return created
+    }
+
+    func handleSync(_ params: [String: Any]) -> [String: Any] {
+        let panelId = (params["panelId"] as? String) ?? "desktop"
+        let runKey = (params["runKey"] as? String) ?? ""
+        let clearDismissed = paramBool(params, "clearDismissed", defaultVal: false)
+        let show = paramBool(params, "show", defaultVal: true)
+        let resetFrame = paramBool(params, "resetFrame", defaultVal: false)
+        let forcePlace = paramBool(params, "forcePlace", defaultVal: false)
+        let bounds = paramIntArray(params, "bounds")
+        let activity = params["activity"] as? String
+        let site = params["site"] as? String
+        let caption = params["caption"] as? String
+        let waiting = params["waiting"] as? String
+        let overlay = params["overlay"] as? [String: Any]
+        let hasOverlayKey = params.keys.contains("overlay")
+        let winNum = paramInt(params, "targetWindowNumber") ?? 0
+        let imageBase64 = params["imageBase64"] as? String
+        var decodedImg: CGImage? = nil
+        if let b64 = imageBase64, !b64.isEmpty, let imgData = Data(base64Encoded: b64),
+           let src = CGImageSourceCreateWithData(imgData as CFData, nil) {
+            decodedImg = CGImageSourceCreateImageAtIndex(src, 0, nil)
+        }
+
+        return runOnMainSync {
+            let s = self.slot(for: panelId)
+            if !runKey.isEmpty { s.runKey = runKey }
+            if clearDismissed { s.dismissedRunKey = "" }
+            if winNum > 0 { s.activeTargetWindowNumber = UInt32(winNum) }
+
+            let isDismissed = !s.dismissedRunKey.isEmpty && !s.runKey.isEmpty && s.dismissedRunKey == s.runKey
+            if !show || isDismissed {
+                s.visible = false
+                s.panel?.orderOut(nil)
+                return s.statusDict()
+            }
+
+            s.ensureCreated(initialBounds: bounds)
+            if let act = activity { s.activityLabel?.stringValue = act }
+            if let st = site { s.siteLabel?.stringValue = st }
+            if let cap = caption { s.captionLabel?.stringValue = cap }
+            if let wt = waiting { s.stageView?.setWaitingText(wt) }
+
+            if resetFrame {
+                s.hasPicture = false
+                s.live = false
+                s.stageView?.clearImage()
+            }
+            if let img = decodedImg {
+                s.stageView?.setImage(img)
+                s.hasPicture = true
+                s.live = paramBool(params, "live", defaultVal: true)
+            }
+            if hasOverlayKey {
+                s.stageView?.applyOverlay(overlay)
+            }
+
+            if let p = s.panel {
+                if let b = bounds, b.count == 4, (forcePlace || !s.userDragged) {
+                    let h = Int(s.folded ? s.headerHeight : s.expandedHeight)
+                    let rect = topLeftRectToAppKit([b[0], b[1], Int(s.panelWidth), h])
+                    p.setFrame(rect, display: true)
+                    p.contentView?.frame = NSRect(x: 0, y: 0, width: s.panelWidth, height: CGFloat(h))
+                    s.lastFrameTopLeft = appKitRectToTopLeft(p.frame)
+                }
+                if !s.visible || !p.isVisible {
+                    p.orderFrontRegardless()
+                    s.visible = true
+                }
+            }
+            return s.statusDict()
+        }
+    }
+
+    func handleSample(_ params: [String: Any]) -> [String: Any] {
+        let panelId = (params["panelId"] as? String) ?? "desktop"
+        guard let pidVal = paramInt(params, "pid"), let winNum = paramInt(params, "windowNumber") else {
+            return ["ok": false, "errorCode": "invalid_target", "error": "缺少目标窗口标识"]
+        }
+        let pid = pid_t(pidVal)
+        let windowNumber = UInt32(winNum)
+        let maxWidth = paramInt(params, "max_width") ?? 784
+        let overlay = params["overlay"] as? [String: Any]
+        let hasOverlayKey = params.keys.contains("overlay")
+        let caption = params["caption"] as? String
+
+        // Skip capture if panel is hidden, folded, or dismissed by user.
+        let canSample: (Bool, [String: Any]) = runOnMainSync {
+            let s = self.slot(for: panelId)
+            let isDismissed = !s.dismissedRunKey.isEmpty && !s.runKey.isEmpty && s.dismissedRunKey == s.runKey
+            let active = s.visible && !s.folded && !isDismissed && (s.panel?.isVisible ?? false)
+            return (active, s.statusDict())
+        }
+        if !canSample.0 {
+            var res = canSample.1
+            res["skipped"] = true
+            return res
+        }
+
+        guard let row = findWindowRow(pid: pid, windowNumber: windowNumber) else {
+            streamManager.stopWindow(windowNumber)
+            return runOnMainSync {
+                let s = self.slot(for: panelId)
+                s.hasPicture = false
+                s.live = false
+                s.stageView?.clearImage()
+                var out = s.statusDict()
+                out["ok"] = false
+                out["errorCode"] = "window_closed"
+                return out
+            }
+        }
+
+        let (cgImg, capErr, capEngine, _) = captureWindowCGImage(
+            windowNumber: windowNumber,
+            maxWidth: maxWidth,
+            timeoutSeconds: 3.0,
+            nonBlocking: true,
+            allowRecentCache: true
+        )
+        if capErr == "capture_busy" {
+            return ["ok": false, "busy": true, "errorCode": "capture_busy"]
+        }
+        guard let img = cgImg else {
+            return [
+                "ok": false,
+                "errorCode": capErr ?? "capture_failed",
+                "windowState": row.state,
+                "overlayVisibility": overlayVisibilityForState(row.state),
+                "windowBounds": row.bounds,
+                "title": row.title,
+            ]
+        }
+
+        return runOnMainSync {
+            let s = self.slot(for: panelId)
+            if !s.visible || s.folded {
+                var out = s.statusDict()
+                out["skipped"] = true
+                return out
+            }
+            s.activeTargetWindowNumber = windowNumber
+            s.stageView?.setImage(img)
+            if hasOverlayKey {
+                s.stageView?.applyOverlay(overlay)
+            }
+            s.siteLabel?.stringValue = row.title
+            if let cap = caption {
+                s.captionLabel?.stringValue = cap
+            }
+            s.hasPicture = true
+            s.live = true
+            var out = s.statusDict()
+            out["captureEngine"] = capEngine
+            out["width"] = img.width
+            out["height"] = img.height
+            out["title"] = row.title
+            out["windowState"] = row.state
+            out["overlayVisibility"] = overlayVisibilityForState(row.state)
+            out["windowBounds"] = row.bounds
+            return out
+        }
+    }
+
+    func handleHide(_ params: [String: Any]) -> [String: Any] {
+        let panelId = (params["panelId"] as? String) ?? "desktop"
+        let destroy = paramBool(params, "destroy", defaultVal: false)
+        let resetDismissed = paramBool(params, "resetDismissed", defaultVal: false)
+        return runOnMainSync {
+            let s = self.slot(for: panelId)
+            s.visible = false
+            s.hasPicture = false
+            s.live = false
+            s.stageView?.clearImage()
+            s.panel?.orderOut(nil)
+            if resetDismissed { s.dismissedRunKey = "" }
+            if destroy {
+                s.panel?.close()
+                s.panel = nil
+                s.headerView = nil
+                s.activityLabel = nil
+                s.foldButton = nil
+                s.closeButton = nil
+                s.stageView = nil
+                s.footerView = nil
+                s.siteLabel = nil
+                s.captionLabel = nil
+                s.userDragged = false
+            }
+            return s.statusDict()
+        }
+    }
+
+    func handleStatus(_ params: [String: Any]) -> [String: Any] {
+        let panelId = (params["panelId"] as? String) ?? "desktop"
+        return runOnMainSync {
+            return self.slot(for: panelId).statusDict()
+        }
+    }
+
+    func hideAll() {
+        let work = {
+            for (_, s) in self.slots {
+                s.visible = false
+                s.hasPicture = false
+                s.live = false
+                s.panel?.orderOut(nil)
+            }
+        }
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
+        }
+    }
+}
+
+let nativeMonitorPanels = NativeMonitorPanelManager()
+
 // MARK: - Dispatch Loop
 
 func dispatchRequest(method: String, params: [String: Any]) -> [String: Any] {
@@ -3527,6 +4298,14 @@ func dispatchRequest(method: String, params: [String: Any]) -> [String: Any] {
         return handleFocus(params)
     case "configure_nonactivating_panel":
         return handleConfigureNonActivatingPanel(params)
+    case "monitor_panel_sync":
+        return nativeMonitorPanels.handleSync(params)
+    case "monitor_panel_sample":
+        return nativeMonitorPanels.handleSample(params)
+    case "monitor_panel_hide":
+        return nativeMonitorPanels.handleHide(params)
+    case "monitor_panel_status":
+        return nativeMonitorPanels.handleStatus(params)
     default:
         return ["ok": false, "errorCode": "unsupported_method", "error": "未知的 macOS 桌面助手方法：\(method)"]
     }
@@ -3542,6 +4321,10 @@ func queueForRequest(method: String, params: [String: Any]) -> DispatchQueue {
         method == "request_permission" ||
         method == "open_permission_settings" ||
         method == "configure_nonactivating_panel" ||
+        method == "monitor_panel_sync" ||
+        method == "monitor_panel_sample" ||
+        method == "monitor_panel_hide" ||
+        method == "monitor_panel_status" ||
         method == "ping"
     )
     return isGeneral ? pidQueues.queue(for: nil) : pidQueues.queue(for: targetPid)
@@ -3595,6 +4378,7 @@ public func modot_mac_desktop_call_async(
 
 @_cdecl("modot_mac_desktop_shutdown")
 public func modot_mac_desktop_shutdown() {
+    nativeMonitorPanels.hideAll()
     streamManager.stopAll()
 }
 #else
