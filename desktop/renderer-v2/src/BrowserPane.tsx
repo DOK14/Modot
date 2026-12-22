@@ -9,6 +9,8 @@ import {browserAddress} from './browserAddress';
 import type {WebSource} from './ConversationSideTabs';
 import type {GitHubPageReference} from './ConversationDock';
 import {useUiLanguage} from './UiLanguage';
+import './browser-pane.css';
+
 // `id` 是宿主视图的实例标识，其余字段来自桥接层的导航状态。
 // 初始化时为空，打开成功后才有可操作的视图。
 type State={id?:string;url?:string;title?:string;loading?:boolean;canBack?:boolean;canForward?:boolean;loadFailed?:boolean;notice?:string};
@@ -20,12 +22,26 @@ export type GitHubBrowserPointer = {
 
 export type AgentBrowserTabSummary = { tabId: string; title?: string; url?: string };
 
-export function BrowserPane({conversationId,visible,initialUrl,attachedTabId,onManualPage,agentTabs,onSelectAgentTab,onCloseAgentTab,onClose,onQuote,github,browserPointer,navigation}:{
+function formatUrlHost(raw?: string): string {
+  if (!raw) return '';
+  try {
+    const u = new URL(raw);
+    return u.hostname || '';
+  } catch {
+    return '';
+  }
+}
+
+export function BrowserPane({
+  conversationId,visible,initialUrl,attachedTabId,onManualPage,agentTabs,
+  onSelectAgentTab,onCloseAgentTab,onNewTab,onClose,onQuote,github,browserPointer,navigation,
+}:{
   conversationId:string;visible:boolean;initialUrl?:string;attachedTabId?:string;
   onManualPage?:(page:AgentBrowserTabSummary, retain:()=>void)=>()=>void;
   agentTabs?:readonly AgentBrowserTabSummary[];
   onSelectAgentTab?:(tabId:string)=>void;
   onCloseAgentTab?:(tabId:string)=>void;
+  onNewTab?:()=>void;
   onClose:()=>void;onQuote?:(text:string,source:WebSource)=>void;
   github?:{owner:string;pluginId:string;pluginRevision:number};
   browserPointer?:MutableRefObject<GitHubBrowserPointer|null>;
@@ -34,9 +50,16 @@ export function BrowserPane({conversationId,visible,initialUrl,attachedTabId,onM
   const {t}=useUiLanguage();
   const [state,setState]=useState<State>({}),[address,setAddress]=useState(initialUrl??''),[error,setError]=useState('');
   const [opening,setOpening]=useState(false),openingRef=useRef(false);
+  const [copiedUrl,setCopiedUrl]=useState(false);
   const addressInput=useRef<HTMLInputElement>(null);
+  const tabScrollRef=useRef<HTMLDivElement>(null);
   const region=useRef<HTMLDivElement>(null),id=useRef(''),generation=useRef(0),managedByAgent=useRef(false);
   useEffect(()=>{if(state.url)setAddress(state.url);},[state.url]);
+  useEffect(()=>{
+    if(!copiedUrl)return;
+    const timer=setTimeout(()=>setCopiedUrl(false),1300);
+    return()=>clearTimeout(timer);
+  },[copiedUrl]);
   useLayoutEffect(()=>{
     if(state.id && id.current === state.id && !attachedTabId && !managedByAgent.current) {
       return onManualPage?.({tabId:state.id, title:state.title, url:state.url}, () => {
@@ -45,6 +68,15 @@ export function BrowserPane({conversationId,visible,initialUrl,attachedTabId,onM
       });
     }
   },[state.id,state.title,state.url,attachedTabId,onManualPage]);
+  useEffect(()=>{
+    const scroller=tabScrollRef.current;
+    const activeEl=scroller?.querySelector<HTMLElement>('[data-active="true"]');
+    if(scroller&&activeEl){
+      const sb=scroller.getBoundingClientRect(),ab=activeEl.getBoundingClientRect();
+      if(ab.right>sb.right)scroller.scrollLeft+=ab.right-sb.right+8;
+      else if(ab.left<sb.left)scroller.scrollLeft-=sb.left-ab.left+8;
+    }
+  },[attachedTabId,state.id,agentTabs?.length]);
   const previews=useQuery<{previews:ApplicationPreview[]}>({queryKey:['browser-previews',conversationId],queryFn:()=>api(`/api/v2/conversations/threads/${conversationId}/previews`),enabled:visible&&!!conversationId,refetchInterval:4000});
   // 桥接层返回网页状态或引用正文。切换或卸载后到达的打开回执由这里关闭，避免留下无主视图。
   async function act(operation:string,extra:Record<string,unknown>={}) {
@@ -84,7 +116,7 @@ export function BrowserPane({conversationId,visible,initialUrl,attachedTabId,onM
       managedByAgent.current=false;
       void act('open',{url:initialUrl});
     }else if(managedByAgent.current){
-      // 网页自行关掉最后一个子标签后，不再向已释放的视图轮询状态。
+      // 网页自行关掉最后一个子标签或用户点击「+」新建空白页时，停止轮询旧视图并展示新标签页。
       managedByAgent.current=false;
       setState({});setAddress('');setError('');
     }
@@ -143,37 +175,172 @@ export function BrowserPane({conversationId,visible,initialUrl,attachedTabId,onM
     window.addEventListener('resize',update);document.addEventListener('scroll',update,true);update();
     return()=>{alive=false;observer.disconnect();modals.disconnect();clearInterval(timer);window.removeEventListener('resize',update);document.removeEventListener('scroll',update,true);hide();};
   },[state.id,visible,attachedTabId]);
+
   const readyPreviews=previews.data?.previews.filter(preview=>preview.state==='ready')??[];
-  return <aside className="browser-pane" aria-label="浏览器" onKeyDown={e=>{if(e.key==='Escape'){e.stopPropagation();onClose();}}}>
-    <header>
-      <h2>{state.id?(state.title||'浏览器'):'新标签页'}</h2>
-      <button type="button" onClick={onClose} aria-label="收起浏览器" title="收起浏览器"><UiIcon name="close"/></button>
-    </header>
-    <div className={state.id?'browser-toolbar':'browser-new-tab'}>
-      <form onSubmit={e=>{e.preventDefault();const url=browserAddress(address);if(!url){setError('请输入有效的 HTTP 或 HTTPS 网页地址');return;}void act(state.id?'navigate':'open',{url:url.href});}}>
-        {state.id&&<nav aria-label="网页导航">
-          <button type="button" disabled={!state.canBack} onClick={()=>act('back')} title="后退" aria-label="后退"><UiIcon name="back"/></button>
-          <button type="button" disabled={!state.canForward} onClick={()=>act('forward')} title="前进" aria-label="前进"><UiIcon name="forward"/></button>
-          <button type="button" onClick={()=>act('refresh')} title="刷新" aria-label="刷新"><UiIcon name="reload"/></button>
-        </nav>}
-        <input ref={addressInput} aria-label="网页地址" inputMode="url" spellCheck={false} value={address} onChange={e=>setAddress(e.target.value)} placeholder="输入网页地址" required/>
-        {state.id?onQuote&&<button type="button" disabled={state.loading||state.loadFailed} onClick={()=>act('quote')} title="引用页面或选中文字" aria-label="引用页面或选中文字">引用</button>:<button disabled={opening}>{opening?'正在打开…':'打开'}</button>}
-      </form>
-      {agentTabs&&agentTabs.length>1&&<div style={{display:'flex',gap:'6px',alignItems:'center'}}>
-        <select aria-label={t('切换已打开网页')} value={attachedTabId||state.id||''} onChange={e=>{if(e.target.value)onSelectAgentTab?.(e.target.value);}}>
-          {agentTabs.map((item,idx)=><option key={item.tabId} value={item.tabId}>{`#${idx+1} ${item.title||item.url||item.tabId.slice(0,8)}`}</option>)}
-        </select>
-        {onCloseAgentTab&&(attachedTabId||state.id)&&<button type="button" onClick={()=>onCloseAgentTab(attachedTabId||state.id!)} title={t('关闭当前网页标签')} aria-label={t('关闭当前网页标签')}>{t('关闭当前页')}</button>}
-      </div>}
-      {readyPreviews.length>0&&<select aria-label="选择本地预览" defaultValue="" onChange={e=>{const previewId=e.target.value;if(previewId)void act('open',{preview:{conversationId,previewId}});e.target.value='';}}>
-        <option value="">打开本地预览</option>{readyPreviews.map(p=><option key={p.id} value={p.id}>{p.port} · {p.revision.slice(0,10)}</option>)}
-      </select>}
-      {state.notice&&<p role="status">{state.notice}</p>}{error&&<p role="alert">{error} {initialUrl&&!state.id&&!github&&<button type="button" onClick={()=>window.open(initialUrl,'_blank')}>在系统浏览器中打开</button>}</p>}
-      {github&&<button type="button" className="github-browser-external" onClick={()=>{
-        const target=browserAddress(address);
-        if(target&&!target.username&&!target.password)window.open(target.href,'_blank');
-      }}>{t("在系统浏览器中打开")}</button>}
+  const activeTabKey=attachedTabId||state.id||'';
+  const showTabStrip=!!(agentTabs&&agentTabs.length>0);
+  const currentHost=formatUrlHost(state.url||address);
+  const isHttps=(state.url||address).trim().toLowerCase().startsWith('https://');
+  const openExternal=()=>{
+    const target=browserAddress(state.url||address);
+    if(target&&!target.username&&!target.password)window.open(target.href,'_blank');
+  };
+  const copyAddress=async()=>{
+    const val=(state.url||address).trim();
+    if(!val)return;
+    try{await navigator.clipboard.writeText(val);setCopiedUrl(true);}catch{}
+  };
+  const submitAddress=(e:React.FormEvent)=>{
+    e.preventDefault();
+    const url=browserAddress(address);
+    if(!url){setError('请输入有效的 HTTP 或 HTTPS 网页地址');return;}
+    addressInput.current?.blur();
+    void act(state.id?'navigate':'open',{url:url.href});
+  };
+
+  return <aside className="browser-pane" aria-label="浏览器" onKeyDown={e=>{if(e.key==='Escape'&&document.activeElement!==addressInput.current){e.stopPropagation();onClose();}}}>
+    <div className="browser-chrome">
+      {showTabStrip ? (
+        <div className="browser-tabstrip" role="tablist" aria-label={t('切换已打开网页')}>
+          <div ref={tabScrollRef} className="browser-tabs-scroll">
+            {agentTabs!.map((item,idx)=>{
+              const active=item.tabId===activeTabKey;
+              const label=(active&&state.title?state.title:item.title)||formatUrlHost(active&&state.url?state.url:item.url)||`#${idx+1}`;
+              return <div key={item.tabId} className="browser-tab-pill" data-active={active||undefined}>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  className="browser-tab-trigger"
+                  title={item.title||item.url||label}
+                  onClick={()=>onSelectAgentTab?.(item.tabId)}
+                >
+                  <UiIcon name="browser" size="sm"/>
+                  <span>{label}</span>
+                </button>
+                {onCloseAgentTab&&<button
+                  type="button"
+                  className="browser-tab-close"
+                  title={t('关闭当前网页标签')}
+                  aria-label={`${t('关闭当前网页标签')} ${label}`}
+                  onClick={e=>{e.stopPropagation();onCloseAgentTab(item.tabId);}}
+                >
+                  <UiIcon name="close" size="sm"/>
+                </button>}
+              </div>;
+            })}
+            {onNewTab&&<button
+              type="button"
+              className="browser-icon-btn"
+              title={t('新建网页标签')}
+              aria-label={t('新建网页标签')}
+              onClick={onNewTab}
+            >
+              <UiIcon name="plus" size="sm"/>
+            </button>}
+          </div>
+          <button type="button" className="browser-icon-btn" onClick={onClose} aria-label="收起浏览器" title={t('收起浏览器')}>
+            <UiIcon name="close" size="sm"/>
+          </button>
+        </div>
+      ) : (
+        <header className="browser-titlebar">
+          <div className="browser-titlebar-main">
+            <UiIcon name="browser" size="sm"/>
+            <h2 title={state.title||state.url||undefined}>{state.id?(state.title||currentHost||t('浏览器')):t('新标签页')}</h2>
+            {state.id&&currentHost&&state.title&&!state.title.includes(currentHost)&&<span className="browser-host-pill">{currentHost}</span>}
+          </div>
+          <button type="button" className="browser-icon-btn" onClick={onClose} aria-label="收起浏览器" title={t('收起浏览器')}>
+            <UiIcon name="close" size="sm"/>
+          </button>
+        </header>
+      )}
+
+      {state.id && (
+        <div className="browser-toolbar">
+          <div className="browser-nav-row">
+            <nav className="browser-nav-actions" aria-label="网页导航">
+              <button type="button" className="browser-icon-btn" disabled={!state.canBack} onClick={()=>act('back')} title="后退" aria-label="后退"><UiIcon name="back" size="sm"/></button>
+              <button type="button" className="browser-icon-btn" disabled={!state.canForward} onClick={()=>act('forward')} title="前进" aria-label="前进"><UiIcon name="forward" size="sm"/></button>
+              <button type="button" className="browser-icon-btn" data-spinning={state.loading||undefined} onClick={()=>act('refresh')} title="刷新" aria-label="刷新"><UiIcon name="reload" size="sm"/></button>
+            </nav>
+            <form className="browser-omnibox" onSubmit={submitAddress}>
+              <span className="browser-omnibox-icon" data-secure={isHttps||undefined} aria-hidden="true">
+                <UiIcon name={isHttps?'shield':'browser'} size="sm"/>
+              </span>
+              <input
+                ref={addressInput}
+                aria-label="网页地址"
+                inputMode="url"
+                spellCheck={false}
+                value={address}
+                onChange={e=>setAddress(e.target.value)}
+                onFocus={e=>e.currentTarget.select()}
+                onKeyDown={e=>{if(e.key==='Escape'){e.stopPropagation();setAddress(state.url||'');e.currentTarget.blur();}}}
+                placeholder={t('输入网址或 localhost:端口')}
+                required
+              />
+            </form>
+            <div className="browser-end-actions">
+              {onQuote&&<button type="button" className="browser-pill-btn" disabled={state.loading||state.loadFailed} onClick={()=>act('quote')} title={t('引用页面或选中文字')} aria-label="引用页面或选中文字">
+                <UiIcon name="sparkles" size="sm"/><span>{t('引用')}</span>
+              </button>}
+              <button type="button" className="browser-icon-btn" onClick={()=>void copyAddress()} title={copiedUrl?t('已复制'):t('复制链接')} aria-label={t('复制链接')}>
+                <UiIcon name={copiedUrl?'check':'copy'} size="sm"/>
+              </button>
+              <button type="button" className={github?'browser-icon-btn github-browser-external':'browser-icon-btn'} onClick={openExternal} title={t('在系统浏览器中打开')} aria-label={t('在系统浏览器中打开')}>
+                <UiIcon name="open" size="sm"/>
+              </button>
+              {readyPreviews.length>0&&<select className="browser-preview-select" aria-label="选择本地预览" defaultValue="" onChange={e=>{const previewId=e.target.value;if(previewId)void act('open',{preview:{conversationId,previewId}});e.target.value='';}}>
+                <option value="">{t('打开本地预览')}</option>
+                {readyPreviews.map(p=><option key={p.id} value={p.id}>{p.port} · {p.revision.slice(0,10)}</option>)}
+              </select>}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {state.loading&&<div className="browser-loading-bar" aria-hidden="true"/>}
+      {state.notice&&<p className="browser-banner" role="status">{state.notice}</p>}
+      {error&&<p className="browser-banner" role="alert">
+        <span>{error}</span>
+        {initialUrl&&!state.id&&!github&&<button type="button" className="browser-pill-btn" onClick={()=>window.open(initialUrl,'_blank')}>{t('在系统浏览器中打开')}</button>}
+      </p>}
     </div>
-    {state.id&&<div ref={region} className="browser-content" aria-label="隔离网页区域"/>}
+
+    {!state.id ? (
+      <div className="browser-new-tab">
+        <div className="browser-new-tab-head">
+          <span className="browser-new-tab-badge"><UiIcon name="browser" size="md"/></span>
+          <div>
+            <h3>{t('新标签页')}</h3>
+            <p>{t('输入网址或 localhost:端口')}</p>
+          </div>
+        </div>
+        <form className="browser-new-tab-form" onSubmit={submitAddress}>
+          <div className="browser-omnibox">
+            <span className="browser-omnibox-icon" aria-hidden="true"><UiIcon name="search" size="sm"/></span>
+            <input
+              ref={addressInput}
+              aria-label="网页地址"
+              inputMode="url"
+              spellCheck={false}
+              value={address}
+              onChange={e=>setAddress(e.target.value)}
+              placeholder="https://… 或 localhost:3000"
+              required
+            />
+          </div>
+          <button type="submit" className="browser-open-btn" disabled={opening}>{opening?t('正在打开…'):t('打开')}</button>
+        </form>
+        {readyPreviews.length>0&&<div className="browser-preview-chips">
+          {readyPreviews.map(p=><button key={p.id} type="button" className="browser-pill-btn" onClick={()=>void act('open',{preview:{conversationId,previewId:p.id}})}>
+            <UiIcon name="play" size="sm"/><span>localhost:{p.port}</span>
+          </button>)}
+        </div>}
+      </div>
+    ) : (
+      <div ref={region} className="browser-content" aria-label="隔离网页区域"/>
+    )}
   </aside>;
 }

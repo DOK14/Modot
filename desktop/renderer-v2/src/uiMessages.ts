@@ -1932,6 +1932,20 @@ export const english = {
   "未发现多余的旧版目录。": "No legacy Modot-local-* folders found.",
   "正在退出并替换到最新应用，请稍候…": "Quitting and applying the update…",
   "更新操作未完成。": "Update did not complete.",
+  "新建网页标签": "New browser tab",
+  "打开本地预览": "Open local preview",
+  "引用页面或选中文字": "Quote page or selection",
+  "引用": "Quote",
+  "收起浏览器": "Hide browser",
+  "新建真实终端": "New terminal",
+  "重启终端": "Restart terminal",
+  "正在重启…": "Restarting…",
+  "结束进程": "Stop process",
+  "正在结束…": "Stopping…",
+  "交互终端": "Interactive terminal",
+  "已结束": "Exited",
+  "已中断": "Stopped",
+  "该目录已有运行中的交互终端，已自动切回；如需全新会话可点「重启终端」。": "An active terminal is already running here and has been reattached. Click \"Restart terminal\" for a fresh shell.",
 } as const;
 
 export type UiMessage = keyof typeof english;

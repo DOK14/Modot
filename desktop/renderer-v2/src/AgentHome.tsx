@@ -1620,7 +1620,22 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         <div key={owner} className="side-tab-body" hidden={owner !== selected || visibleTab !== "browser"}>
           <BrowserPane
             conversationId={owner}
-            onManualPage={(view, retain) => registerManualPage(owner, "browser", view, retain)}
+            onManualPage={(view, retain) => {
+              // 若标签栏里已有页面（例如用户点了「+」新建页后打开了网址），直接并入标签栏并切为当前页，避免切换时丢掉新页。
+              if (agentBrowserTabs[owner]?.tabs.length) {
+                retain();
+                setAgentBrowserTabs(old => {
+                  const cur = old[owner] ?? { tabs: [] };
+                  const exists = cur.tabs.some(item => item.tabId === view.tabId);
+                  const nextTabs = exists
+                    ? cur.tabs.map(item => (item.tabId === view.tabId ? { ...item, ...view } : item))
+                    : [...cur.tabs, view];
+                  return { ...old, [owner]: { active: view.tabId, tabs: nextTabs } };
+                });
+                return () => {};
+              }
+              return registerManualPage(owner, "browser", view, retain);
+            }}
             attachedTabId={agentBrowserTabs[owner]?.active}
             agentTabs={agentBrowserTabs[owner]?.tabs}
             visible={visible&&owner===selected&&visibleTab==="browser"}
@@ -1628,6 +1643,11 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
               const cur = old[owner];
               if (!cur) return old;
               return { ...old, [owner]: { ...cur, active: tabId } };
+            })}
+            onNewTab={() => setAgentBrowserTabs(old => {
+              const cur = old[owner];
+              if (!cur) return old;
+              return { ...old, [owner]: { ...cur, active: undefined } };
             })}
             onCloseAgentTab={tabId => {
               void window.workbench?.browser?.({ operation: "close", id: tabId }).catch(() => {});

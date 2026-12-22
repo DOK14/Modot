@@ -13,6 +13,7 @@ export function TerminalPane({
   onError,
   onAttach,
   onNavigate,
+  onStateChange,
   visible=true,
   attachLabel='附到当前任务',
 }: {
@@ -20,6 +21,7 @@ export function TerminalPane({
   onError: (e: unknown) => void;
   onAttach?: (text: string) => void;
   onNavigate?: (path: string, line: number) => void;
+  onStateChange?: (state: string) => void;
   visible?:boolean;
   attachLabel?:string;
 }) {
@@ -30,6 +32,7 @@ export function TerminalPane({
   const instance = useRef<Terminal | null>(null);
   const fitting = useRef<FitAddon | null>(null);
   const navigation=useRef(onNavigate);navigation.current=onNavigate;
+  const stateListener=useRef(onStateChange);stateListener.current=onStateChange;
   const shown=useRef(visible);shown.current=visible;
   const {theme,preferences}=useApplicationSettings();
   useEffect(() => {
@@ -97,8 +100,10 @@ export function TerminalPane({
         });
         cursor = result.next;
         setState(result.process.state);
+        stateListener.current?.(result.process.state);
+        if (result.process.state !== "running" && result.process.state !== "starting") setStopping(false);
         if (result.outputNotice) setOutputNotice(result.outputNotice);
-        if (result.process.state === "running" || result.hasMore)
+        if (result.process.state === "running" || result.process.state === "starting" || result.hasMore)
           timer = setTimeout(poll, 250);
       } catch (error) {
         if (!ended) {
@@ -152,16 +157,24 @@ export function TerminalPane({
         lines.join("\n"),
     );
   }
+  const stateLabel = state === "running" || state === "starting"
+    ? "运行中"
+    : state === "completed" ? "已结束"
+    : state === "interrupted" || state === "stopped" ? "已中断"
+    : state === "failed" ? "失败"
+    : state;
   return (
     <div className="terminal-pane">
       <div className="tool-title">
         <span>
-          {run.kind === "terminal" ? "交互终端" : "检查输出"} · {state}
+          <span className="terminal-status-dot" data-state={state} aria-hidden="true" />
+          {run.kind === "terminal" ? "交互终端" : "检查输出"} · {stateLabel}
+          {run.pid ? ` · PID ${run.pid}` : ""}
         </span>
-        <button disabled={!onAttach} onClick={attach}>
+        {onAttach && <button onClick={attach}>
           {attachLabel}
-        </button>
-        {state === "running" && run.state === "running" && <button disabled={stopping} onClick={async () => {
+        </button>}
+        {(state === "running" || state === "starting") && <button disabled={stopping} onClick={async () => {
           setStopping(true);
           try { await api("/api/v2/processes/" + run.id + "/stop", {}); }
           catch (error) { setStopping(false); onError(error); }
