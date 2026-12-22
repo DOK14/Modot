@@ -1,7 +1,7 @@
 // 解析工作间的项目和实际检出目录，按资料范围版本确认打开结果。
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, loadJSON, saveJSON } from "./client";
+import { api, loadJSON, saveJSON, workbenchBootstrapPath, wsPath } from "./client";
 import type { ConversationScope, Project, WorkroomContext, WorkroomOpened } from "./generated";
 import type { WorkroomFileTarget } from "./WorkroomChangeLink";
 
@@ -49,12 +49,19 @@ export function useProjectWorkroomBinding(
     : selection === "follow" ? (conversationId ? { conversationId } : {}) : { projectId: selection };
   const sourceKey = JSON.stringify(source);
   const projects = useQuery<{ projects: Project[] }>({
-    queryKey: ["workroom-projects"], queryFn: () => api("/api/v2/projects"), enabled: visible,
+    queryKey: ["workroom-projects"],
+    queryFn: () => api("/api/v2/projects"),
+    enabled: visible,
+    staleTime: 5000,
+    placeholderData: (prev) => prev,
   });
   const view = useQuery<WorkroomContext>({
     queryKey: ["workroom-context", sourceKey, bindingRequest?.scopeRevision],
     queryFn: () => api("/api/v2/workroom?" + new URLSearchParams(source).toString()),
-    enabled: visible, refetchInterval: visible ? 2500 : false,
+    enabled: visible,
+    staleTime: 2000,
+    placeholderData: (prev) => prev,
+    refetchInterval: visible ? 2500 : false,
   });
   const context = view.data;
   const chatSource = { conversationId };
@@ -129,7 +136,37 @@ export function useProjectWorkroomBinding(
     if (!visible || !bindingContext || bindingContext.status !== "ready" || !root || opened?.key === key && !error) return;
     setError("");
     api<WorkroomOpened>("/api/v2/workroom/open", { ...bindingSource, resourceId: root.resourceId, scopeRevision: bindingContext.scopeRevision })
-      .then(value => { if (live) setOpened({ key, targetKey, value }); })
+      .then(async value => {
+        if (!live) return;
+        const boot = queryClient.getQueryData<{ workspaces?: { id: string }[] }>(["policy-v2"]);
+        const prefetchTasks: Promise<unknown>[] = [];
+        if (!boot?.workspaces?.some(ws => ws.id === value.workspaceId)) {
+          prefetchTasks.push(
+            queryClient
+              .fetchQuery({
+                queryKey: ["policy-v2"],
+                queryFn: () => api(workbenchBootstrapPath),
+              })
+              .catch(() => undefined),
+          );
+        }
+        if (!queryClient.getQueryData(["files", value.workspaceId, ""])) {
+          prefetchTasks.push(
+            queryClient
+              .prefetchQuery({
+                queryKey: ["files", value.workspaceId, ""],
+                queryFn: () => api(wsPath(value.workspaceId) + "/files?path="),
+                staleTime: 2000,
+              })
+              .catch(() => undefined),
+          );
+        }
+        if (prefetchTasks.length) {
+          await Promise.all(prefetchTasks);
+        }
+        if (!live) return;
+        setOpened({ key, targetKey, value });
+      })
       .catch(reason => { if (live) setError(reason instanceof Error ? reason.message : String(reason)); });
     return () => { live = false; };
   }, [key, targetKey, visible, retry]);

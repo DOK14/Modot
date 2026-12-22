@@ -59,11 +59,17 @@ export function ProjectWorkroom({conversationId,visible,children,projectRequest=
       {headerEnd}
     </header>
     {bindingError!==undefined?<p role="alert">{bindingError}</p>:
-      !context?<p role="status">{t("正在读取项目范围…")}</p>:
+      !context?<div className="workroom-loading-shell" role="status" aria-live="polite">
+        <div className="workroom-loading-sidebar" aria-hidden="true"/>
+        <div className="workroom-loading-main"><span>{t("正在读取项目范围…")}</span></div>
+      </div>:
       locationUnavailable?<p role="alert">{bindingRequest?.kind==="conversation-record" ?
         t("此会话的记录目录暂不可用。") : t("目标检出目录已变化，请重新打开原链接或改动。")}<button type="button" onClick={onClearBindingRequest}>{t("返回工作间选择")}</button></p>:
       context.status!=='ready'?(renderUnavailable?renderUnavailable({context,createConversationFolder,selectProject,followConversation}):<p role="status">{context.notice}{context.status==='no_project'&&conversationId?<button onClick={createConversationFolder}>{t("创建会话工作文件夹")}</button>:t("可新建会话，或在上方选择已有项目。")}</p>):
-      !readyBinding?<p role="status">{t("正在打开项目实际目录…")}</p>:null}
+      !readyBinding?<div className="workroom-loading-shell" role="status" aria-live="polite">
+        <div className="workroom-loading-sidebar" aria-hidden="true"/>
+        <div className="workroom-loading-main"><span>{t("正在打开项目实际目录…")}</span></div>
+      </div>:null}
     {readyBinding&&<FormattingScope.Provider value={{conversation:readyBinding.context.conversationId||'', project:readyBinding.opened.projectId||'', resource:readyBinding.opened.resourceId, scope:readyBinding.opened.scopeRevision}}>
       {children(readyBinding.opened,readyBinding.context,()=>{followConversation();picker.current?.removeAttribute('open');})}
     </FormattingScope.Provider>}
