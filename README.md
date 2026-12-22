@@ -11,13 +11,14 @@
 *源码公开、本地优先、不绑定厂商的 AI 工程 Agent —— 看得清模型改了什么、花了哪些上下文，也随时能插手接管。*
 
 <p>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Source--Available-ff7a1a?style=flat-square" alt="Modot Source-Available License 1.0" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Source--Available%201.1-ff7a1a?style=flat-square" alt="Modot Source-Available License 1.1" /></a>
   <img src="https://img.shields.io/badge/Platform-Windows%20x64-242433?style=flat-square" alt="Windows x64" />
   <img src="https://img.shields.io/badge/Providers-25%2B%20Official%20%26%20Local-242433?style=flat-square" alt="25+ Providers" />
   <img src="https://img.shields.io/badge/Protocol-MCP%20%7C%20Skills%20%7C%20Atlas%204D-242433?style=flat-square" alt="MCP Skills Atlas" />
 </p>
 
 <p>
+  <a href="#版本选择modot-harness-与-modot-cli-hub">版本选择</a> ·
   <a href="#核心特性">核心特性</a> ·
   <a href="#实测工程表现">实测成绩</a> ·
   <a href="#快速开始">快速开始</a> ·
@@ -25,7 +26,9 @@
   <a href="#架构与二次开发">架构与扩展</a>
 </p>
 
-[下载 Modot 1.1.4 · Windows x64](https://github.com/lq755467102-art/Modot/releases/download/v1.1.4/Modot-1.1.4-x64-Setup.exe) · [SHA256](https://github.com/lq755467102-art/Modot/releases/download/v1.1.4/SHA256SUMS.txt) · [发布与对应源码](https://github.com/lq755467102-art/Modot/releases/tag/v1.1.4)
+**Modot CLI Hub（免费桌面端 · 多官方 CLI 集群编排）**：[下载 v1.1.16 · Windows x64](https://github.com/lq755467102-art/Modot/releases/download/clihub-v1.1.16/Modot-CLI-Hub-1.1.16-x64-Setup.exe) · [SHA256](https://github.com/lq755467102-art/Modot/releases/download/clihub-v1.1.16/SHA256SUMS.txt) · [发布说明](https://github.com/lq755467102-art/Modot/releases/tag/clihub-v1.1.16)
+
+**Modot Harness（本仓库源码公开版）**：[下载 v1.1.4 · Windows x64](https://github.com/lq755467102-art/Modot/releases/download/v1.1.4/Modot-1.1.4-x64-Setup.exe) · [SHA256](https://github.com/lq755467102-art/Modot/releases/download/v1.1.4/SHA256SUMS.txt) · [发布与对应源码](https://github.com/lq755467102-art/Modot/releases/tag/v1.1.4)
 
 <br />
 
@@ -36,6 +39,20 @@
 </picture>
 
 </div>
+
+---
+
+## 版本选择：Modot Harness 与 Modot CLI Hub
+
+本仓库同时提供**源码公开的底层工作台（Modot Harness）**与**免费可安装的增强桌面端（Modot CLI Hub）**，两者共享同一套工作间、4D 架构图谱、内置浏览器与本地优先架构，按你的使用场景二选一即可：
+
+| 对比维度 | **Modot CLI Hub（免费桌面安装包）** | **Modot Harness（本仓库源码公开版）** |
+| :--- | :--- | :--- |
+| **源码与发布形式** | 闭源打包，免费下载安装（安装包与校验码同仓托管于 Releases） | 本仓库完整源码公开（[Modot Source-Available License 1.1](LICENSE)），支持非商业学习、组织内部自用与向上游提交改进 |
+| **核心能力** | 包含 Harness 全套工作台能力 + **本机官方 CLI 集群编排**（AGY / Codex / Grok 等真账号真订阅，不走中转、不劫持登录态） | 独立 Agent 工作台：25+ 官方 API 与本地模型、代码工作间、4D 白话图谱、内置浏览器、双树记忆、Skill / MCP / 副核心 |
+| **多引擎协同** | 会话内热切 CLI 与 API、一句话多路 Worktree 并行、5 小时/周剩余额度实时看板、团队排班（省钱编组 / 全明星）、暖池驾驶舱 | 主核心 + 视觉/图谱专项副核心 + 子 Agent 委派 |
+| **版本升级** | 内置零服务器应用内检查更新（`设置 → 常规 → 版本与更新`，含 SHA-256 校验） | 独立开源频道更新检查 / GitHub Releases / 源码拉取 |
+| **最新版本** | **[Modot CLI Hub v1.1.16（Windows x64）](https://github.com/lq755467102-art/Modot/releases/tag/clihub-v1.1.16)** | **[Modot Harness v1.1.4（Windows x64）](https://github.com/lq755467102-art/Modot/releases/tag/v1.1.4)** |
 
 ---
 
@@ -137,7 +154,10 @@ Modot 不绑定任何单一模型或云端套餐，采用 **「主核心 + 专�
 
 ### Windows x64 安装
 
-下载并运行 [Modot 1.1.4 安装包](https://github.com/lq755467102-art/Modot/releases/download/v1.1.4/Modot-1.1.4-x64-Setup.exe)。覆盖升级前关闭 Modot，安装后可以继续使用原有项目、会话和设置。需要核对文件或从源码运行时，见 [安装说明](docs/install.md)。
+- **想开箱使用多 CLI 集群编排与实时额度看板**：下载并运行 **[Modot CLI Hub v1.1.16 安装包](https://github.com/lq755467102-art/Modot/releases/download/clihub-v1.1.16/Modot-CLI-Hub-1.1.16-x64-Setup.exe)**（[SHA256](https://github.com/lq755467102-art/Modot/releases/download/clihub-v1.1.16/SHA256SUMS.txt) · [发布说明](https://github.com/lq755467102-art/Modot/releases/tag/clihub-v1.1.16)）。`v1.1.16` 起内置应用内检查更新（**设置 → 常规 → 版本与更新**），后续版本自动核对 SHA-256。
+- **想使用纯净源码公开版 / 内部定制或提交改进**：下载并运行 [Modot Harness v1.1.4 安装包](https://github.com/lq755467102-art/Modot/releases/download/v1.1.4/Modot-1.1.4-x64-Setup.exe) 或直接从本仓库源码运行。
+
+覆盖升级前关闭正在运行的 Modot，安装后原有项目、会话和设置完整保留。核对文件或从源码运行时见 [安装说明](docs/install.md)。
 
 ### 3 步上手
 
@@ -197,5 +217,6 @@ flowchart LR
 
 ## 许可证与致谢
 
-- 本仓库的发布源码采用 **[Modot Source-Available License 1.0](LICENSE)**：个人使用和组织（含企业）内部使用免费；销售 Modot、收费提供其功能或将其纳入收费产品，须事先取得书面授权。此前的 MIT 授权继续有效。 [中文译文](LICENSE.zh-CN.md) · [历史 MIT 声明](docs/licenses/previous-modot-mit.txt)
+- 本仓库公开的是 **Modot Harness** 源码，采用 **[Modot Source-Available License 1.1](LICENSE)**：个人非商业使用、组织（含营利企业）内部员工自用以及向上游贡献非商业改进（PR）免费；**对外发布/分发任何衍生版本或安装包（无论收费还是免费）、销售转售、商业捆绑/托管服务，以及用作第三方 API 中转/号池包装或灰色用途，均须事先取得著作权人书面授权（著作权人保留批准或直接拒绝的权利）**。此前的历史版本许可仅对相应历史版本有效。[中文译文](LICENSE.zh-CN.md) · [历史 MIT 声明](docs/licenses/previous-modot-mit.txt)
+- 本仓库 Releases 中同步提供的 **Modot CLI Hub** 为免费闭源桌面安装包，同样面向个人与组织内部自用免费；未经书面授权不得转售、二次打包分发、对外提供托管服务或用于中转/灰产包装。
 - 离线内置字体（Noto Sans SC Variable、Inter Variable，SIL OFL 1.1）、厂商矢量图标（`@lobehub/icons-static-svg`）及其他开源组件授权声明见 **[第三方声明](desktop/THIRD_PARTY.md)**。
