@@ -1610,6 +1610,13 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
               onAsk={text => appendComposerDraft(page.owner, text)}/></Suspense> :
             page.kind==="web"?<BrowserPane conversationId={page.owner} initialUrl={page.url} visible={visible&&shown}
               onManualPage={(view, retain) => registerManualPage(page.owner, tab, view, retain)}
+              onNewTab={() => {
+                setAgentBrowserTabs(old => {
+                  const cur = old[page.owner];
+                  return cur ? { ...old, [page.owner]: { ...cur, active: undefined } } : old;
+                });
+                openSideTab("browser");
+              }}
             onClose={()=>closeSideTab(tab)} onQuote={(text, source)=>quoteWeb(page.owner,text,source)}/>:
             <Suspense fallback={<p role="status">正在打开文件审查…</p>}><LinkedFileReview key={page.target.line??"preview"} target={page.target}
               onReview={page.target.review?.conversationId===selected?openCodeReview:undefined}
@@ -1644,11 +1651,23 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
               if (!cur) return old;
               return { ...old, [owner]: { ...cur, active: tabId } };
             })}
-            onNewTab={() => setAgentBrowserTabs(old => {
-              const cur = old[owner];
-              if (!cur) return old;
-              return { ...old, [owner]: { ...cur, active: undefined } };
-            })}
+            onNewTab={() => {
+              // 若此前仅在浏览器面板手动开了 1 个页面（尚未进入多标签数组），先保留并收入标签栏再切空白新页。
+              const manual = [...manualPages.current.values()].find(item => item.owner === owner && item.tab === "browser");
+              manual?.retain();
+              setAgentBrowserTabs(old => {
+                const cur = old[owner];
+                if (cur) {
+                  const hasManual = !manual || cur.tabs.some(item => item.tabId === manual.page.tabId);
+                  const tabs = hasManual ? cur.tabs : [...cur.tabs, manual.page];
+                  return { ...old, [owner]: { active: undefined, tabs } };
+                }
+                if (manual) {
+                  return { ...old, [owner]: { active: undefined, tabs: [manual.page] } };
+                }
+                return old;
+              });
+            }}
             onCloseAgentTab={tabId => {
               void window.workbench?.browser?.({ operation: "close", id: tabId }).catch(() => {});
               removeBrowserTab(owner, tabId);

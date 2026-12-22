@@ -34,6 +34,18 @@
   background: color-mix(in srgb, var(--bg-sidebar, var(--panel)) 82%, var(--bg-canvas, #000) 18%);
 }
 
+.browser-chrome-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  padding-bottom: 3px;
+}
+
+.browser-titlebar .browser-chrome-actions {
+  padding-bottom: 0;
+}
+
 .browser-tabs-scroll {
   display: flex;
   align-items: flex-end;

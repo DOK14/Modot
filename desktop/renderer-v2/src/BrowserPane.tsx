@@ -198,6 +198,22 @@ export function BrowserPane({
     void act(state.id?'navigate':'open',{url:url.href});
   };
 
+  const handleNewTabClick=()=>{
+    if(!onNewTab)return;
+    const cur=id.current;
+    onNewTab();
+    if(initialUrl)return;
+    if(cur){
+      window.workbench.browser({operation:'bounds',id:cur,x:0,y:0,width:0,height:0,visible:false,active:false}).catch(()=>{});
+    }
+    id.current='';
+    managedByAgent.current=false;
+    setState({});
+    setAddress('');
+    setError('');
+    requestAnimationFrame(()=>addressInput.current?.focus());
+  };
+
   return <aside className="browser-pane" aria-label="浏览器" onKeyDown={e=>{if(e.key==='Escape'&&document.activeElement!==addressInput.current){e.stopPropagation();onClose();}}}>
     <div className="browser-chrome">
       {showTabStrip ? (
@@ -229,19 +245,21 @@ export function BrowserPane({
                 </button>}
               </div>;
             })}
+          </div>
+          <div className="browser-chrome-actions">
             {onNewTab&&<button
               type="button"
               className="browser-icon-btn"
               title={t('新建网页标签')}
               aria-label={t('新建网页标签')}
-              onClick={onNewTab}
+              onClick={handleNewTabClick}
             >
               <UiIcon name="plus" size="sm"/>
             </button>}
+            <button type="button" className="browser-icon-btn" onClick={onClose} aria-label="收起浏览器" title={t('收起浏览器')}>
+              <UiIcon name="close" size="sm"/>
+            </button>
           </div>
-          <button type="button" className="browser-icon-btn" onClick={onClose} aria-label="收起浏览器" title={t('收起浏览器')}>
-            <UiIcon name="close" size="sm"/>
-          </button>
         </div>
       ) : (
         <header className="browser-titlebar">
@@ -250,9 +268,20 @@ export function BrowserPane({
             <h2 title={state.title||state.url||undefined}>{state.id?(state.title||currentHost||t('浏览器')):t('新标签页')}</h2>
             {state.id&&currentHost&&state.title&&!state.title.includes(currentHost)&&<span className="browser-host-pill">{currentHost}</span>}
           </div>
-          <button type="button" className="browser-icon-btn" onClick={onClose} aria-label="收起浏览器" title={t('收起浏览器')}>
-            <UiIcon name="close" size="sm"/>
-          </button>
+          <div className="browser-chrome-actions">
+            {state.id&&onNewTab&&<button
+              type="button"
+              className="browser-icon-btn"
+              title={t('新建网页标签')}
+              aria-label={t('新建网页标签')}
+              onClick={handleNewTabClick}
+            >
+              <UiIcon name="plus" size="sm"/>
+            </button>}
+            <button type="button" className="browser-icon-btn" onClick={onClose} aria-label="收起浏览器" title={t('收起浏览器')}>
+              <UiIcon name="close" size="sm"/>
+            </button>
+          </div>
         </header>
       )}
 
