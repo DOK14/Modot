@@ -12,6 +12,4 @@ status: accepted
 
 工作间、记忆与大核贡献区分可复用逻辑和宿主适配。先在 Modot 内完成实现、健壮性与稳定性验证，再优先适配 DSH，其后 Codex；不同时兼容三家，也不承诺 MCP 或相似的插件清单等于整包可移植。复用现有安装、注册、存储和工具体系，新增的是公开能力契约，而非另一套插件生态。
 
-这是对 [ADR-0002](0002-default-l0-and-extension-contracts.md) 的细化，不取代其默认 L0、授权与数据归属约定。架构见[大核与跨生态边界](../worker-plugin-architecture.md)，实施顺序见[改造规格](../../.scratch/worker-plugin-foundation/spec.md)。本决策记录方向，相关运行能力尚未因此实现。
-
-后续术语与专项模型选择见 [ADR-0004](0004-task-cores-use-user-selected-models.md)。
+当前运行边界见[模块说明](../modules.md#任务核心与委派)。后续术语与专项模型选择见 [ADR-0004](0004-task-cores-use-user-selected-models.md)。[样例与验收入口](../official-worker-examples.md)

@@ -99,13 +99,10 @@ Modot 的首条正文取界面第一次呈现，Codex 取 CLI 首条已完成正
 
 随附 JSON 提供二十次纳入对照的脱敏运行记录，可重算两组的验收、用时、token 和费用。三题同权限复测另附评分器和提交物的 SHA-256。权限排查及原始试跑回执保存在本地评测归档。 [脱敏结构化数据](modot-2026-11-23-results.json)
 
-原始双产品复跑使用第一次评测归档中的冻结题面、依赖和评分脚本。Windows 侧使用产品安装版和本机 Node，Linux 评分使用 QEMU/WHPX 上的 Docker。准备好原归档后，在同权限复测脚本的独立副本中运行以下命令。
+在仓库根目录运行以下命令，直接从上述逐题记录重算成绩、时间和用量，只需要 Python 标准库。完整重跑两套产品还需要对应的模型、评测环境、题面和上游评分器。本仓库提供公开数据与评分口径，原始私有交互日志留在测试机。
 
 ```powershell
-& 'C:/Program Files/Modot Pilot/resources/app.asar.unpacked/python/python.exe' -B -I ./prepare.py
-node.exe ./run.cjs
-./score.ps1
-./verify-and-publish.ps1
+python tools/scorecard.py
 ```
 
 ## 附录 · Terminal-Bench 2.1 异步任务取消诊断

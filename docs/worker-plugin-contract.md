@@ -2,7 +2,7 @@
 
 [English](worker-plugin-contract.en.md)
 
-当前实现使用 `modot.worker/1-draft`。[官方样例、视觉核心预设](official-worker-examples.md)和第三方包共用原生 L0 与这份公开草案。稳定版本仍需后续生命周期验证。架构见[委派架构](worker-plugin-architecture.md)，机器可读声明见 [Schema](schemas/worker-plugin-v1.schema.json)。
+当前实现使用 `modot.worker/1-draft`。[官方样例、视觉核心预设](official-worker-examples.md)和第三方包共用原生 L0 与这份公开草案。稳定版本仍需后续生命周期验证。架构见[任务核心与委派](modules.md#任务核心与委派)，机器可读声明见 [Schema](schemas/worker-plugin-v1.schema.json)。
 
 ## 1. 包声明与注册
 
@@ -133,6 +133,4 @@
 | 身份/寿命 | worker_owner、worker_result、worker_lifetime、parent_owner_lost | 核对归属、ID类型及支持范围 |
 | 容量/额度 | worker_capacity、task_record_large、insufficient_budget | 保留证据；通过已支持的显式操作处理 |
 
-最小验证包可采用上面的纯数据示例，不必复制内核类。固定契约测试位于 [test_worker_plugins.py](../tools/test_worker_plugins.py)，真实 Electron 路径位于 [accept_worker_contract.cjs](../tools/accept_worker_contract.cjs)。两者覆盖同一公开安装、注册和委派入口；测试夹具不是规划者或探路者官方样例。
-
-公开契约和跨运行测试覆盖范围见 [P1 报告](../.scratch/worker-plugin-foundation/report-p1.md) 和 [P3 报告](../.scratch/worker-plugin-foundation/report-p3.md)。
+最小验证包可采用上面的纯数据示例。公开契约有固定的清单、注册、授权和结果用例。[契约测试](../tools/test_worker_plugins.py) · [规划者](../examples/worker-planner/) · [探路者](../examples/worker-scout/)

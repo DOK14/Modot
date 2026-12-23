@@ -18,9 +18,9 @@
 
 一个最小的附件输入是 `{"name":"sample.csv","data":"YSxiCjEsMgo="}`。这表示有两列的 CSV。导入成功后可按返回的 ID 和 `sheet-1-row-2` 读取数据行。动作已完成、文件已读、图像进入本次模型请求是三个可独立核对的事实。
 
-在仓库根目录运行以下命令，可检查生成的工作间协议是否与源码一致，再验证附件入口。用开发指南准备好的 Python 环境执行。[开发指南](frontend-preview.md)
+在仓库根目录运行以下命令，可检查生成的工作间协议是否与源码一致，再验证附件入口。用开发指南准备好的 Python 环境执行。[开发指南](install.md)
 
 ```powershell
 python tools/generate_workbench_protocol.py --check
-python -m unittest tools.test_documents tools.test_image_event_cards tools.test_attachments
+python -m unittest tools.test_documents tools.test_image_event_cards tools.test_public_preview
 ```
