@@ -18,6 +18,14 @@ _ENGINE_LABELS: dict[str, str] = {
     "agy": "AGY",
     "workbuddy": "WorkBuddy",
     "grok": "Grok",
+    "claude": "Claude Code",
+    "cursor": "Cursor CLI",
+    "gemini": "Gemini CLI",
+    "copilot": "GitHub Copilot CLI",
+    "kimi": "Kimi Code CLI",
+    "qwen": "Qwen Code CLI",
+    "opencode": "OpenCode CLI",
+    "qoder": "Qoder CLI",
 }
 
 _SCOPE_LABELS: dict[str, str] = {

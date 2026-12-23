@@ -113,13 +113,13 @@ TOOL_CATALOG: list[dict[str, Any]] = [
     _tool_spec(
         "modot_create_subtask",
         "supervision",
-        "派发一次性隔离子 Agent 任务（不占左栏，适合调研、单点补丁或代码复核）。支持指定 engine（api/agy/codex/workbuddy）、model、effort 与 kind（report/code）。",
+        "派发一次性隔离子 Agent 任务（不占左栏，适合调研、单点补丁或代码复核）。支持指定 engine（api/agy/codex/workbuddy/grok/claude/cursor/gemini/copilot/kimi/qwen/opencode/qoder）、model、effort 与 kind（report/code）。",
         {
             "goal": {"type": "string", "minLength": 1, "description": "子任务清晰目标与完成标准"},
             "kind": {"type": "string", "enum": ["report", "code"], "description": "report=轻量调研/审阅，code=隔离改码"},
-            "engine": {"type": "string", "description": "可选：目标引擎（api / agy / codex / workbuddy / grok），默认继承当前主引擎"},
+            "engine": {"type": "string", "description": "可选：目标引擎（api / agy / codex / workbuddy / grok / claude / cursor / gemini / copilot / kimi / qwen / opencode / qoder），默认继承当前主引擎"},
             "model": {"type": "string", "description": "可选：模型名或 API 档案 ID/名称（如 deepseek、grok-4.7、gemini-4-neon）"},
-            "effort": {"type": "string", "description": "可选：思考强度（none / low / medium / high / xhigh / max）"},
+            "effort": {"type": "string", "description": "可选：思考强度（按目标引擎与模型规则，如 off / none / minimal / low / medium / high / xhigh / max / ultra / persistent；留空跟随 CLI 默认）"},
             "resource_ids": {"type": "array", "items": {"type": "string"}, "description": "可选：允许访问的资源 ID 列表"},
         },
         required=["goal"],
@@ -131,9 +131,9 @@ TOOL_CATALOG: list[dict[str, Any]] = [
         {
             "title": {"type": "string", "minLength": 1, "maxLength": 100, "description": "子会话简明标题"},
             "task": {"type": "string", "minLength": 1, "description": "交给子会话执行的完整任务要求与验收口径"},
-            "engine": {"type": "string", "description": "可选：执行引擎（api / agy / codex / workbuddy / grok）"},
+            "engine": {"type": "string", "description": "可选：执行引擎（api / agy / codex / workbuddy / grok / claude / cursor / gemini / copilot / kimi / qwen / opencode / qoder）"},
             "model": {"type": "string", "description": "可选：模型名或 API 档案名称/ID（例如 deepseek）"},
-            "effort": {"type": "string", "description": "可选：思考强度（none / low / medium / high / xhigh / max）"},
+            "effort": {"type": "string", "description": "可选：思考强度（按目标引擎与模型规则，如 off / none / minimal / low / medium / high / xhigh / max / ultra / persistent；留空跟随 CLI 默认）"},
             "project_id": {"type": "string", "description": "可选：跨项目派单时指定目标项目 ID（跨项目强制人工审批）"},
             "mode": {"type": "string", "enum": ["handoff", "fork"], "description": "默认 handoff（干净交接）；fork=同项目冻结分支"},
             "worktree": {"type": "boolean", "description": "是否强制分配独立 Git Worktree 防止互踩代码，默认 true"},

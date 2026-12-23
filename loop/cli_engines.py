@@ -56,6 +56,14 @@ from .engines.agy import (
 )
 from .engines.workbuddy import WorkBuddyAdapter
 from .engines.grok import GrokAdapter, _prepare_grok_workspace_mcp
+from .engines.claude import ClaudeAdapter
+from .engines.cursor import CursorAdapter
+from .engines.gemini import GeminiAdapter
+from .engines.copilot import CopilotAdapter
+from .engines.kimi import KimiAdapter
+from .engines.qwen import QwenAdapter
+from .engines.opencode import OpenCodeAdapter
+from .engines.qoder import QoderAdapter
 from .engines.mcp_bridge import dispatch_mcp_call
 from .engines.cockpit_routes import (
     _build_team_cockpit_payload, _enriched_warm_pool_status, route,
@@ -110,6 +118,14 @@ _ADAPTER_CLASSES: dict[str, type[CliEngineAdapter]] = {
     "agy": AgyAdapter,
     "workbuddy": WorkBuddyAdapter,
     "grok": GrokAdapter,
+    "claude": ClaudeAdapter,
+    "cursor": CursorAdapter,
+    "gemini": GeminiAdapter,
+    "copilot": CopilotAdapter,
+    "kimi": KimiAdapter,
+    "qwen": QwenAdapter,
+    "opencode": OpenCodeAdapter,
+    "qoder": QoderAdapter,
 }
 _ADAPTERS: dict[str, CliEngineAdapter] = {k: cls() for k, cls in _ADAPTER_CLASSES.items()}
 
@@ -167,8 +183,26 @@ def _apply_cfg_overlay(row: dict[str, Any], ecfg: dict[str, Any], eid: str) -> d
     else:
         eff_default_model = models[0]["id"] if models else ""
     eff_options = list(_EFFORT_OPTIONS.get(eid, []))
-    saved_effort = str(ecfg.get("defaultEffort") or "").strip()
-    eff_default_effort = saved_effort if saved_effort in eff_options else (eff_options[0] if eff_options else "")
+    selected_model_obj = next(
+        (m for m in models if isinstance(m, dict) and str(m.get("id") or "") == eff_default_model),
+        None,
+    )
+    model_efforts = (
+        selected_model_obj.get("efforts")
+        if isinstance(selected_model_obj, dict) and isinstance(selected_model_obj.get("efforts"), list)
+        else None
+    )
+    valid_efforts = model_efforts if model_efforts is not None else eff_options
+    # 关键修复：空串 "" 表示「跟随 CLI 官方默认（不覆盖传参）」，绝不可强行回落为 eff_options[0]（如把 Grok 默认锁死为 low）
+    saved_effort = str(ecfg.get("defaultEffort") or "").strip().lower()
+    if isinstance(selected_model_obj, dict) and selected_model_obj.get("effortEmbedded"):
+        eff_default_effort = ""
+    elif not saved_effort:
+        eff_default_effort = ""
+    elif saved_effort in valid_efforts:
+        eff_default_effort = saved_effort
+    else:
+        eff_default_effort = ""
     out["enabled"] = bool(ecfg.get("enabled", True))
     out["configuredPath"] = str(ecfg.get("executablePath") or "")
     out["defaultModel"] = eff_default_model
@@ -954,10 +988,17 @@ def _parse_terminal_result(engine_id: str, raw_line: str) -> tuple[bool, bool]:
         if ev == "turn.failed":
             return True, True
         return False, False
-    if eid == "workbuddy":
+    if eid in {"workbuddy", "claude", "cursor", "gemini", "qwen", "qoder", "kimi"}:
         if ev == "result":
             sub = str(obj.get("subtype") or "").strip().lower()
-            is_err = bool(obj.get("is_error") or obj.get("error")) or sub.startswith("error")
+            st = str(obj.get("status") or "").strip().lower()
+            is_err = bool(obj.get("is_error") or obj.get("error")) or sub.startswith("error") or st == "error"
+            return True, is_err
+        return False, False
+    if eid == "copilot":
+        if ev in {"result", "session.idle", "turn.completed"}:
+            data = obj.get("data") if isinstance(obj.get("data"), dict) else obj
+            is_err = bool(data.get("is_error") or data.get("error"))
             return True, is_err
         return False, False
     if eid == "grok":
@@ -1543,6 +1584,11 @@ def run_cli_turn(
                 and os.environ.get("MODOT_CODEX_WARM_DISABLED") != "1"
                 and os.environ.get("MODOT_CODEX_WARM", "1") != "0"
             )
+            or (
+                eid == "claude"
+                and os.environ.get("MODOT_CLAUDE_WARM_DISABLED") != "1"
+                and os.environ.get("MODOT_CLAUDE_WARM", "1") != "0"
+            )
         )
     )
     if _warm_engine_enabled and mcp_endpoint and mcp_token:
@@ -1605,7 +1651,15 @@ def run_cli_turn(
             extra_read_dirs=extra_read_dirs,
         )
 
-        env = ensure_subprocess_env(exe, extra_env={"MODOT_CONVERSATION_ID": conversation_id})
+        adapter_env = adapter.turn_env(
+            cwd=cwd_str,
+            model=eff_model,
+            effort=eff_effort,
+            permission_mode=permission_mode,
+            mcp_bridge_cmd=mcp_cmd,
+            mcp_bridge_env=mcp_env,
+        )
+        env = ensure_subprocess_env(exe, extra_env={**adapter_env, "MODOT_CONVERSATION_ID": conversation_id})
         proc_exited_at: float | None = None
         finished_by_terminal_result = False
 
@@ -1881,11 +1935,26 @@ def resolve_engine_choice(engine: str = "", model: str = "", effort: str = "") -
     if e in ENGINE_IDS or e in custom_ids:
         return {"kind": "cli", "engine": e, "model": m, "effort": ef}
 
-    # 别名兼容：比如用户/模型直接传 engine="gemini" 且本机装了 agy
-    if e in {"antigravity"}:
-        return {"kind": "cli", "engine": "agy", "model": m, "effort": ef}
-    if e in {"codebuddy", "cbc"}:
-        return {"kind": "cli", "engine": "workbuddy", "model": m, "effort": ef}
+    # 别名兼容
+    alias_map = {
+        "antigravity": "agy",
+        "codebuddy": "workbuddy",
+        "cbc": "workbuddy",
+        "claude-code": "claude",
+        "claudecode": "claude",
+        "cursor-agent": "cursor",
+        "cursor-cli": "cursor",
+        "gemini-cli": "gemini",
+        "github-copilot": "copilot",
+        "gh-copilot": "copilot",
+        "kimi-code": "kimi",
+        "kimi-cli": "kimi",
+        "qwen-code": "qwen",
+        "qodercli": "qoder",
+        "iflow": "qoder",
+    }
+    if e in alias_map:
+        return {"kind": "cli", "engine": alias_map[e], "model": m, "effort": ef}
 
     # API 档案解析（支持传 profile id、档案名或模型名片段，如 "deepseek" / "grok" / "gemini"）
     from . import models as M
@@ -1926,7 +1995,7 @@ def list_all_engines_summary(*, origin: str = "", include_quota: bool = False, f
         cid = str(custom.get("id") or "")
         if cid:
             target_ids.append((cid, False))
-    with ThreadPoolExecutor(max_workers=max(1, min(6, len(target_ids)))) as pool:
+    with ThreadPoolExecutor(max_workers=max(1, min(12, len(target_ids)))) as pool:
         futs = [pool.submit(probe_engine, eid, force=force, include_quota=inc_q) for eid, inc_q in target_ids]
         cli_rows = [f.result() for f in futs]
 

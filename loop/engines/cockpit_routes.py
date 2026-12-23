@@ -192,7 +192,7 @@ def _build_team_cockpit_payload(sv) -> dict[str, Any]:
             "roleNote": str(ecfg.get("roleNote") or ""),
             "costTier": str(ecfg.get("costTier") or ""),
             "warmSupported": eid in warm_engines_map,
-            "warmProtocol": str(w_eng.get("protocol") or ("oneshot" if eid == "grok" else "")),
+            "warmProtocol": str(w_eng.get("protocol") or ("oneshot" if eid not in warm_engines_map else "")),
             "warmCount": int(w_eng.get("count") or 0),
             "warmBusy": int(w_eng.get("busyCount") or 0),
             "warmIdle": int(w_eng.get("idleCount") or 0),

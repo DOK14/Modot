@@ -244,8 +244,9 @@ class WorkBuddyAdapter(CliEngineAdapter):
                 pass
         return 0, "unknown"
 
-    def list_models(self, exe_path: str) -> list[dict[str, str]]:
-        out = list(_DEFAULT_MODELS["workbuddy"])
+    def list_models(self, exe_path: str) -> list[dict[str, Any]]:
+        out = [dict(m) for m in _DEFAULT_MODELS["workbuddy"]]
+        seen = {m["id"] for m in out}
         for mfile in self._models_files():
             if not mfile.is_file():
                 continue
@@ -253,11 +254,27 @@ class WorkBuddyAdapter(CliEngineAdapter):
                 raw = json.loads(mfile.read_text(encoding="utf-8", errors="replace"))
                 for row in (raw.get("models") or []) if isinstance(raw, dict) else []:
                     if isinstance(row, dict) and row.get("id"):
-                        mid = str(row["id"])
-                        if not any(x["id"] == mid for x in out):
-                            out.append({"id": mid, "label": str(row.get("name") or mid)})
+                        mid = str(row["id"]).strip()
+                        if mid and mid not in seen:
+                            seen.add(mid)
+                            entry: dict[str, Any] = {"id": mid, "label": str(row.get("name") or mid)}
+                            rs = row.get("reasoning") if isinstance(row.get("reasoning"), dict) else {}
+                            supp = rs.get("supportedEfforts")
+                            if isinstance(supp, list) and supp:
+                                entry["efforts"] = [str(x).strip().lower() for x in supp if str(x).strip()]
+                            out.append(entry)
             except (OSError, ValueError):
                 pass
+        if exe_path:
+            rc, h_out, _ = _run_quick_cmd(_wrap_windows_argv([exe_path, "--help"]), exe_path=exe_path, timeout=8.0)
+            if rc == 0 and h_out:
+                m = re.search(r"Currently supported:\s*\(([^)]+)\)", h_out, re.I)
+                if m:
+                    for tok in m.group(1).split(","):
+                        mid = tok.strip()
+                        if mid and mid not in seen:
+                            seen.add(mid)
+                            out.append({"id": mid, "label": mid})
         return out
 
     def _local_session_files(self) -> list[Path]:

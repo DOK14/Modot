@@ -1,12 +1,23 @@
-"""Modular external CLI engines package (ACP thin base + per-engine thin adapters + MCP bridge)."""
+"""Modular external CLI engines package (ACP thin base + 12 per-engine thin adapters + MCP bridge)."""
 from .acp_base import AcpStdioClient, acp_list_sessions, normalize_acp_cwd, translate_acp_notification
-from .agy import AgyAdapter
+from .agy import AgyAdapter, prepare_workspace_json_overlay
+from .claude import ClaudeAdapter
 from .codex import CodexAdapter
 from .common import CliEngineAdapter, ENGINE_IDS
+from .copilot import CopilotAdapter
+from .cursor import CursorAdapter
+from .gemini import GeminiAdapter
 from .grok import GrokAdapter
+from .kimi import KimiAdapter
+from .opencode import OpenCodeAdapter
+from .qoder import QoderAdapter
+from .qwen import QwenAdapter
 from .workbuddy import WorkBuddyAdapter
 
 __all__ = [
     "AcpStdioClient", "acp_list_sessions", "normalize_acp_cwd", "translate_acp_notification",
-    "AgyAdapter", "CodexAdapter", "CliEngineAdapter", "ENGINE_IDS", "GrokAdapter", "WorkBuddyAdapter",
+    "AgyAdapter", "ClaudeAdapter", "CodexAdapter", "CopilotAdapter", "CursorAdapter",
+    "GeminiAdapter", "GrokAdapter", "KimiAdapter", "OpenCodeAdapter", "QoderAdapter",
+    "QwenAdapter", "WorkBuddyAdapter", "CliEngineAdapter", "ENGINE_IDS",
+    "prepare_workspace_json_overlay",
 ]

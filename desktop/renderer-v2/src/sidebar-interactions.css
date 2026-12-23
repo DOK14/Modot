@@ -564,6 +564,14 @@
   color: var(--fg-muted);
   background: color-mix(in srgb, var(--fg-default) 9%, transparent);
 }
+.sidebar-engine-badge[data-tone="claude"] { color: var(--warning-text); }
+.sidebar-engine-badge[data-tone="cursor"],
+.sidebar-engine-badge[data-tone="gemini"],
+.sidebar-engine-badge[data-tone="kimi"] { color: var(--info-text); }
+.sidebar-engine-badge[data-tone="copilot"],
+.sidebar-engine-badge[data-tone="opencode"] { color: var(--success-text); }
+.sidebar-engine-badge[data-tone="qwen"],
+.sidebar-engine-badge[data-tone="qoder"] { color: var(--accent-text); }
 .sidebar-engine-badge[data-tone="api"] {
   color: var(--warning-text);
 }
@@ -701,6 +709,14 @@
   color: var(--fg-muted);
   background: color-mix(in srgb, var(--fg-default) 10%, transparent);
 }
+.sidebar-child-engine[data-tone="claude"] { color: var(--warning-text); }
+.sidebar-child-engine[data-tone="cursor"],
+.sidebar-child-engine[data-tone="gemini"],
+.sidebar-child-engine[data-tone="kimi"] { color: var(--info-text); }
+.sidebar-child-engine[data-tone="copilot"],
+.sidebar-child-engine[data-tone="opencode"] { color: var(--success-text); }
+.sidebar-child-engine[data-tone="qwen"],
+.sidebar-child-engine[data-tone="qoder"] { color: var(--accent-text); }
 .sidebar-child-engine[data-state="running"] {
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--success-text) 34%, transparent);
 }

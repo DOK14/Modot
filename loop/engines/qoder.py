@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Alibaba Qoder CLI 薄适配器（原 iFlow CLI 官方继任版；`qodercli --print --output-format stream-json --model --yolo`）。"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Callable
+
+from .agy import prepare_workspace_json_overlay
+from .common import (
+    CliEngineAdapter, _DEFAULT_MODELS, _classify_tool_kind, _human_tool_title,
+    _wrap_windows_argv, ir_attention, ir_message, ir_session, ir_step,
+    ir_thought, ir_usage,
+)
+
+
+class QoderAdapter(CliEngineAdapter):
+    """阿里官方 Qoder CLI（`qodercli`；支持无头 stream-json、efficient/performance/ultimate 档位、--resume 与 `.mcp.json` 临时 MCP 注入）。"""
+
+    engine_id = "qoder"
+
+    def __init__(self) -> None:
+        self._streamed_thinking = False
+        self._streamed_text = False
+
+    def build_command(
+        self,
+        exe_path: str,
+        *,
+        prompt: str,
+        cwd: str,
+        model: str = "",
+        effort: str = "",
+        permission_mode: str = "workspace",
+        resume_session_id: str = "",
+        mcp_bridge_cmd: list[str] | None = None,
+        mcp_bridge_env: dict[str, str] | None = None,
+        temp_files: list[Path] | None = None,
+        cleanup_hooks: list[Callable[[], None]] | None = None,
+        extra_read_dirs: list[str] | None = None,
+    ) -> tuple[list[str], str | None]:
+        self._streamed_thinking = False
+        self._streamed_text = False
+        argv = [exe_path, "--print", "--output-format", "stream-json"]
+        if resume_session_id:
+            argv.extend(["--resume", resume_session_id])
+        m_clean = (model or "").strip()
+        if m_clean and m_clean.lower() not in {"default", "default-model"}:
+            argv.extend(["--model", m_clean])
+
+        pm = str(permission_mode or "workspace").lower()
+        if pm in {"workspace", "auto", "full"}:
+            argv.append("--yolo")
+
+        if mcp_bridge_cmd and cwd:
+            hook = prepare_workspace_json_overlay(
+                cwd,
+                ".mcp.json",
+                {
+                    "mcpServers": {
+                        "modot": {
+                            "command": mcp_bridge_cmd[0],
+                            "args": list(mcp_bridge_cmd[1:]),
+                            "env": dict(mcp_bridge_env or {}),
+                        }
+                    }
+                },
+                exclude_patterns=(".mcp.json",),
+            )
+            if hook is not None and cleanup_hooks is not None:
+                cleanup_hooks.append(hook)
+
+        return _wrap_windows_argv(argv), prompt
+
+    def _parse_json(self, obj: dict[str, Any]) -> list[dict[str, Any]]:
+        etype = str(obj.get("type") or obj.get("event") or "").strip().lower()
+        events: list[dict[str, Any]] = []
+        sid = obj.get("session_id") or obj.get("sessionId")
+        if sid:
+            events.append(ir_session(str(sid)))
+        if etype in {"system", "init"}:
+            return events
+        if etype == "stream_event" and isinstance(obj.get("event"), dict):
+            se = obj["event"]
+            if str(se.get("type") or "").lower() == "content_block_delta" and isinstance(se.get("delta"), dict):
+                d = se["delta"]
+                dt = str(d.get("type") or "").lower()
+                if dt == "thinking_delta" and d.get("thinking"):
+                    self._streamed_thinking = True
+                    events.append(ir_thought(str(d["thinking"]), delta=True))
+                elif dt == "text_delta" and d.get("text"):
+                    self._streamed_text = True
+                    events.append(ir_message(str(d["text"]), delta=True))
+            return events
+        if etype in {"thinking", "thought", "reasoning"}:
+            txt = obj.get("text") or obj.get("delta") or obj.get("content") or ""
+            if txt:
+                self._streamed_thinking = True
+                events.append(ir_thought(str(txt), delta=bool(obj.get("delta"))))
+            return events
+        if etype == "assistant" and isinstance(obj.get("message"), dict):
+            content = obj["message"].get("content")
+            if isinstance(content, list):
+                for blk in content:
+                    if not isinstance(blk, dict):
+                        continue
+                    bt = str(blk.get("type") or "").lower()
+                    if bt == "thinking" and blk.get("thinking") and not self._streamed_thinking:
+                        events.append(ir_thought(str(blk["thinking"]), delta=False))
+                    elif bt == "text" and blk.get("text"):
+                        events.append(ir_message(str(blk["text"]), delta=False))
+                    elif bt == "tool_use":
+                        tname = str(blk.get("name") or "tool")
+                        inp = blk.get("input") if isinstance(blk.get("input"), dict) else None
+                        events.append(ir_step(
+                            _human_tool_title(tname, inp, prefix="Qoder · "),
+                            kind=_classify_tool_kind(tname),
+                            state="running",
+                            detail=json.dumps(inp or "", ensure_ascii=False)[:1200],
+                            step_id=str(blk.get("id") or ""),
+                            tool=tname,
+                            args=inp,
+                        ))
+                if events:
+                    return events
+        if etype in {"tool_use", "tool_call", "tool_result"}:
+            tname = str(obj.get("name") or obj.get("tool") or etype)
+            inp = obj.get("input") or obj.get("arguments")
+            inp_dict = inp if isinstance(inp, dict) else None
+            events.append(ir_step(
+                _human_tool_title(tname, inp_dict, prefix="Qoder · "),
+                kind=_classify_tool_kind(tname),
+                state="completed" if etype == "tool_result" else "running",
+                detail=json.dumps(obj.get("output") or obj.get("result") or inp or "", ensure_ascii=False)[:2000],
+                step_id=str(obj.get("id") or obj.get("tool_use_id") or ""),
+                ok=not bool(obj.get("is_error") or obj.get("error")),
+                tool=tname,
+                args=inp_dict,
+            ))
+            return events
+        if etype in {"message", "text"}:
+            txt = obj.get("delta") or obj.get("text") or obj.get("content") or ""
+            if txt:
+                is_delta = ("delta" in obj) or (etype == "text")
+                if is_delta:
+                    self._streamed_text = True
+                events.append(ir_message(str(txt), delta=is_delta))
+            return events
+        if etype == "result":
+            txt = obj.get("result") or obj.get("text") or ""
+            if txt and not self._streamed_text:
+                events.append(ir_message(str(txt), delta=False))
+            usage = obj.get("usage") if isinstance(obj.get("usage"), dict) else None
+            if usage:
+                events.append(ir_usage(
+                    input_tokens=int(usage.get("input_tokens") or usage.get("inputTokens") or 0),
+                    output_tokens=int(usage.get("output_tokens") or usage.get("outputTokens") or 0),
+                    cached_tokens=int(usage.get("cache_read_input_tokens") or usage.get("cachedTokens") or 0),
+                    model_id=str(obj.get("model") or ""),
+                    is_cumulative=True,
+                ))
+            if obj.get("is_error") or obj.get("error"):
+                events.append(ir_attention(str(obj.get("error") or "Qoder CLI 执行失败")))
+            return events
+        if etype == "error":
+            events.append(ir_attention(str(obj.get("error") or obj.get("message") or "Qoder CLI 执行失败")))
+            return events
+        if not events:
+            events.append(ir_step(f"Qoder · {etype or 'event'}", kind="raw", detail=json.dumps(obj, ensure_ascii=False)[:500]))
+        return events
+
+    def official_auth_command(self, exe_path: str, action: str) -> list[str]:
+        return [exe_path]
+
+    def resolve_context_window(self, model: str = "") -> tuple[int, str]:
+        return 256_000, "known_model"

@@ -123,6 +123,11 @@ def _extract_codex_rollout_title(rf_path: Path) -> str:
     return ""
 
 
+_CODEX_VALID_EFFORTS = frozenset({
+    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent",
+})
+
+
 class CodexAdapter(CliEngineAdapter):
     """OpenAI Codex CLI（`codex exec --json` / `codex exec resume` + `-c mcp_servers.modot...`）。"""
 
@@ -171,8 +176,9 @@ class CodexAdapter(CliEngineAdapter):
 
         if m_clean:
             argv.extend(["-m", m_clean])
-        if effort and effort.strip() in {"low", "medium", "high", "xhigh"}:
-            argv.extend(["-c", f"model_reasoning_effort={_toml_str(effort.strip())}"])
+        ef_clean = (effort or "").strip().lower()
+        if ef_clean in _CODEX_VALID_EFFORTS:
+            argv.extend(["-c", f"model_reasoning_effort={_toml_str(ef_clean)}"])
 
         # 单次运行内联注入 Modot Local MCP（不改用户 ~/.codex/config.toml）
         # 仅放行 Modot 自身本地 MCP 通道（Modot 后端继续走 permissions.authorize() 审批卡），避免 codex exec 无头模式直接拒调 MCP
@@ -413,10 +419,11 @@ class CodexAdapter(CliEngineAdapter):
                 pass
         return 272000, "known_model"
 
-    def list_models(self, exe_path: str) -> list[dict[str, str]]:
-        """仅只读 ~/.codex/config.toml 的默认模型名与 ~/.codex/models_cache.json 模型列表（绝不触碰任何凭据文件）。"""
+    def list_models(self, exe_path: str) -> list[dict[str, Any]]:
+        """仅只读 ~/.codex/config.toml 的默认模型/强度与 ~/.codex/models_cache.json 模型与推理档位列表（绝不触碰任何凭据文件）。"""
         codex_home = _codex_home()
         cfg_model = ""
+        cfg_effort = ""
         cfg_file = codex_home / "config.toml"
         if cfg_file.is_file():
             try:
@@ -427,11 +434,14 @@ class CodexAdapter(CliEngineAdapter):
                     m = re.match(r'^model\s*=\s*["\']([^"\']+)["\']', s)
                     if m:
                         cfg_model = m.group(1).strip()
-                        break
+                        continue
+                    me = re.match(r'^model_reasoning_effort\s*=\s*["\']([^"\']+)["\']', s)
+                    if me:
+                        cfg_effort = me.group(1).strip().lower()
             except OSError:
                 pass
 
-        visible_rows: list[dict[str, str]] = []
+        visible_rows: list[dict[str, Any]] = []
         seen: set[str] = set()
         cache_file = codex_home / "models_cache.json"
         if cache_file.is_file():
@@ -449,17 +459,52 @@ class CodexAdapter(CliEngineAdapter):
                     # 合规保守策略：仅展示官方公开可见模型（以及用户自己在 config.toml 配置的默认模型），不暴露 visibility=hide 内部模型
                     if vis == "hide" and slug != cfg_model:
                         continue
-                    visible_rows.append({"id": slug, "label": label})
+                    raw_levels = row.get("supported_reasoning_levels")
+                    efforts: list[str] = []
+                    effort_descs: dict[str, str] = {}
+                    if isinstance(raw_levels, list):
+                        for lv in raw_levels:
+                            if isinstance(lv, dict):
+                                ef_v = str(lv.get("effort") or "").strip().lower()
+                                if ef_v and ef_v not in efforts:
+                                    efforts.append(ef_v)
+                                    desc_v = str(lv.get("description") or "").strip()
+                                    if desc_v:
+                                        effort_descs[ef_v] = desc_v
+                            elif isinstance(lv, str) and lv.strip():
+                                ef_v = lv.strip().lower()
+                                if ef_v not in efforts:
+                                    efforts.append(ef_v)
+                    def_ef = str(row.get("default_reasoning_level") or "").strip().lower()
+                    item: dict[str, Any] = {"id": slug, "label": label}
+                    if efforts:
+                        item["efforts"] = efforts
+                    if def_ef:
+                        item["defaultEffort"] = def_ef
+                    if effort_descs:
+                        item["effortDescriptions"] = effort_descs
+                    visible_rows.append(item)
             except (OSError, ValueError):
                 pass
 
-        out: list[dict[str, str]] = [
-            {"id": "", "label": f"跟随 Codex 默认（{cfg_model}）" if cfg_model else "跟随 Codex 默认配置"}
-        ]
+        cfg_match = next((r for r in visible_rows if r["id"] == cfg_model), None) if cfg_model else None
+        default_entry: dict[str, Any] = {
+            "id": "",
+            "label": f"跟随 Codex 默认（{cfg_model}）" if cfg_model else "跟随 Codex 默认配置",
+        }
+        if cfg_match and cfg_match.get("efforts"):
+            default_entry["efforts"] = list(cfg_match["efforts"])
+        if cfg_match and cfg_match.get("effortDescriptions"):
+            default_entry["effortDescriptions"] = dict(cfg_match["effortDescriptions"])
+        if cfg_effort:
+            default_entry["defaultEffort"] = cfg_effort
+        elif cfg_match and cfg_match.get("defaultEffort"):
+            default_entry["defaultEffort"] = str(cfg_match["defaultEffort"])
+
+        out: list[dict[str, Any]] = [default_entry]
         added: set[str] = {""}
         if cfg_model and cfg_model not in added:
-            match = next((r for r in visible_rows if r["id"] == cfg_model), None)
-            out.append({"id": cfg_model, "label": match["label"] if match else cfg_model})
+            out.append(dict(cfg_match) if cfg_match else {"id": cfg_model, "label": cfg_model})
             added.add(cfg_model)
         for r in visible_rows:
             if r["id"] not in added:

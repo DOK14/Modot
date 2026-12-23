@@ -72,6 +72,72 @@ def _ensure_git_info_exclude(root: Path, patterns: tuple[str, ...]) -> None:
         pass
 
 
+def _deep_merge_json(dst: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+    out = dict(dst)
+    for k, v in patch.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge_json(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def prepare_workspace_json_overlay(
+    cwd: str | Path,
+    rel_path: str,
+    patch: dict[str, Any],
+    *,
+    exclude_patterns: tuple[str, ...] | None = None,
+) -> Callable[[], None] | None:
+    """线程安全地将临时 JSON 覆盖项（MCP / 推理配置）合并写入 `<workspace>/<rel_path>`，并写入 `.git/info/exclude`，轮次结束原样还原。"""
+    if not cwd or not rel_path or not isinstance(patch, dict) or not patch:
+        return None
+    root = Path(cwd)
+    if not root.is_dir():
+        return None
+    norm_rel = str(rel_path).replace("\\", "/")
+    while norm_rel.startswith("./"):
+        norm_rel = norm_rel[2:]
+    norm_rel = norm_rel.lstrip("/")
+    _ensure_git_info_exclude(root, exclude_patterns or (norm_rel,))
+    lock = _agy_workspace_lock(root)
+    cfg_path = root / norm_rel
+    parent_dir = cfg_path.parent
+    with lock:
+        dir_existed = parent_dir.is_dir()
+        file_existed = cfg_path.is_file()
+        orig_bytes = cfg_path.read_bytes() if file_existed else None
+        existing_obj: dict[str, Any] = {}
+        if orig_bytes is not None:
+            try:
+                parsed = json.loads(orig_bytes.decode("utf-8", errors="replace"))
+                if isinstance(parsed, dict):
+                    existing_obj = parsed
+            except ValueError:
+                existing_obj = {}
+        merged = _deep_merge_json(existing_obj, patch)
+        parent_dir.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(json.dumps(merged, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    def _cleanup() -> None:
+        with lock:
+            try:
+                if file_existed and orig_bytes is not None:
+                    cfg_path.write_bytes(orig_bytes)
+                else:
+                    cfg_path.unlink(missing_ok=True)
+                    if not dir_existed and parent_dir != root and parent_dir.is_dir():
+                        try:
+                            if not any(parent_dir.iterdir()):
+                                parent_dir.rmdir()
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+
+    return _cleanup
+
+
 def _prepare_agy_workspace_mcp(
     cwd: str | Path,
     mcp_bridge_cmd: list[str],
@@ -184,8 +250,49 @@ def _parse_agy_conversations_list_text(text: str, *, limit: int = 40) -> list[di
     return rows
 
 
-def _parse_agy_models_output(text: str) -> list[dict[str, str]]:
-    """解析 `agy models` 输出（同时兼容纯文本列表与潜在 JSON）。"""
+_AGY_EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+_AGY_SUFFIX_RE = re.compile(r"^(?P<base>.+)-(?P<tier>none|minimal|low|medium|high|xhigh|max)$", re.I)
+
+
+def _annotate_agy_model_efforts(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """根据 `agy models` 真实返回的带后缀模型族，自动生成每个模型的兄弟档位映射（effortTierMap），既兼容原生 slug 又支持精确按模型切强度且绝不触发 --effort 冲突。"""
+    tiers_by_base: dict[str, dict[str, str]] = {}
+    for row in models:
+        mid = str(row.get("id") or "").strip()
+        if not mid or "orchestrator" in mid.lower():
+            continue
+        m = _AGY_SUFFIX_RE.match(mid)
+        if m:
+            base = m.group("base").lower()
+            tier = m.group("tier").lower()
+            tiers_by_base.setdefault(base, {})[tier] = mid
+
+    enriched: list[dict[str, Any]] = []
+    for row in models:
+        item = dict(row)
+        mid = str(item.get("id") or "").strip()
+        if "orchestrator" in mid.lower():
+            item["efforts"] = []
+            enriched.append(item)
+            continue
+        m = _AGY_SUFFIX_RE.match(mid)
+        if m:
+            base = m.group("base").lower()
+            tier = m.group("tier").lower()
+            tmap = tiers_by_base.get(base) or {tier: mid}
+            ordered = [t for t in _AGY_EFFORT_ORDER if t in tmap]
+            item["effortEmbedded"] = True
+            item["embeddedEffort"] = tier
+            item["efforts"] = ordered
+            item["effortTierMap"] = {t: tmap[t] for t in ordered}
+        else:
+            item["efforts"] = ["none", "low", "medium", "high", "xhigh", "max"]
+        enriched.append(item)
+    return enriched
+
+
+def _parse_agy_models_output(text: str) -> list[dict[str, Any]]:
+    """解析 `agy models` 输出（同时兼容纯文本列表与潜在 JSON，并按模型族补齐档位映射）。"""
     raw = (text or "").strip()
     if not raw:
         return []
@@ -198,10 +305,10 @@ def _parse_agy_models_output(text: str) -> list[dict[str, str]]:
             if isinstance(r, dict) and (r.get("id") or r.get("slug") or r.get("name"))
         ]
         if parsed:
-            return parsed
+            return _annotate_agy_model_efforts(parsed)
     except ValueError:
         pass
-    out: list[dict[str, str]] = []
+    out: list[dict[str, Any]] = []
     seen: set[str] = set()
     slug_re = re.compile(r"\b((?:gemini|claude|gpt|orchestrator)[a-z0-9._-]{2,64})\b", re.I)
     for ln in raw.splitlines():
@@ -228,7 +335,7 @@ def _parse_agy_models_output(text: str) -> list[dict[str, str]]:
         cols = [c.strip() for c in re.split(r"\s{2,}", cleaned) if c.strip()]
         label = cols[1] if len(cols) >= 2 else (cols[0] if cols else mid)
         out.append({"id": mid, "label": label[:80]})
-    return out
+    return _annotate_agy_model_efforts(out)
 
 
 class AgyAdapter(CliEngineAdapter):
@@ -264,8 +371,8 @@ class AgyAdapter(CliEngineAdapter):
             re.search(r"-(?:none|minimal|low|medium|high|xhigh|max)$", m_clean, re.I)
             or "orchestrator" in m_clean.lower()
         )
-        if effort and effort.strip() in {"low", "medium", "high", "xhigh", "max"} and not model_has_effort:
-            argv.extend(["--effort", effort.strip()])
+        if effort and effort.strip().lower() in {"none", "low", "medium", "high", "xhigh", "max"} and not model_has_effort:
+            argv.extend(["--effort", effort.strip().lower()])
         pm = str(permission_mode or "workspace").lower()
         if pm == "readonly":
             argv.extend(["--mode", "plan", "--sandbox"])

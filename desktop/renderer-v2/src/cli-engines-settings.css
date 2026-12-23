@@ -825,10 +825,27 @@
 
 
 /* ── P3: 团队编组预设与多引擎总控驾驶舱 / 暖池监控 ── */
-.cli-engine-pill[data-engine="grok"] {
+.cli-engine-pill[data-engine="grok"],
+.cli-engine-pill[data-engine="claude"] {
   background: var(--warning-subtle);
   color: var(--warning-text);
   border-color: color-mix(in srgb, var(--warning-text) 30%, transparent);
+}
+.cli-engine-pill[data-engine="cursor"],
+.cli-engine-pill[data-engine="gemini"],
+.cli-engine-pill[data-engine="kimi"] {
+  background: var(--info-subtle);
+  color: var(--info-text);
+}
+.cli-engine-pill[data-engine="copilot"],
+.cli-engine-pill[data-engine="opencode"] {
+  background: var(--success-subtle);
+  color: var(--success-text);
+}
+.cli-engine-pill[data-engine="qwen"],
+.cli-engine-pill[data-engine="qoder"] {
+  background: var(--accent-subtle);
+  color: var(--accent-text);
 }
 .cli-preset-bar {
   display: grid;

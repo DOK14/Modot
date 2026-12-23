@@ -8,7 +8,7 @@ from loop import executor_core as EC, plugin_runtime as R, plugins
 from tools.test_l0_core_slimming import CORE, NativeToolsFixture, exposed
 
 
-def _loopback_plugin(name="host-workbench", server="workbench", url="http://127.0.0.1:43123/mcp", desc="工作台回环 MCP"):
+def _loopback_plugin(name="gzt-workbench", server="workbench", url="http://127.0.0.1:43123/mcp", desc="工作台回环 MCP"):
     return {
         "id": "p_gzt_wb",
         "name": name,
@@ -33,7 +33,7 @@ class TestPluginPromptBlock(unittest.TestCase):
         servers.insert(0, {"name": "bad-srv", "supported": False, "url": "http://127.0.0.1:4099/mcp"})
         enabled_row = {
             "id": "pid-remote",
-            "name": "host-workbench",
+            "name": "gzt-workbench",
             "version": "1.2.0",
             "description": long_desc,
             "skillsEnabled": False,
@@ -112,11 +112,11 @@ class TestPreloadAndPromptPriority(NativeToolsFixture):
             "desktop": {"desktop_list_targets", "desktop_open_page", "desktop_observe", "desktop_act"},
             "plugins": {"list_plugins", "inspect_plugin_tools", "call_plugin_tool"},
         }
-        enabled = [_loopback_plugin(name="host-workbench", server="workbench")]
+        enabled = [_loopback_plugin(name="gzt-workbench", server="workbench")]
         env = {
             "MODOT_HOST_PREFER_MCP": "1",
-            "MODOT_HOST_APP_NAME": "HostStudio",
-            "MODOT_HOST_MCP_PLUGINS": "host-workbench",
+            "MODOT_HOST_APP_NAME": "桌面宿主",
+            "MODOT_HOST_MCP_PLUGINS": "gzt-workbench",
         }
         with patch.dict(os.environ, env, clear=False):
             # Host page/navigation/theme queries should NOT preload desktop.
@@ -146,7 +146,7 @@ class TestPreloadAndPromptPriority(NativeToolsFixture):
                         EC._infer_preloaded_tool_groups(prompt, groups, enabled_plugins=enabled),
                     )
             # Mentioning plugin name / server name / MCP preloads plugins.
-            self.assertIn("plugins", EC._infer_preloaded_tool_groups("用 host-workbench 查一下当前项目", groups, enabled_plugins=enabled))
+            self.assertIn("plugins", EC._infer_preloaded_tool_groups("用 gzt-workbench 查一下当前项目", groups, enabled_plugins=enabled))
             self.assertIn("plugins", EC._infer_preloaded_tool_groups("调用 workbench 切换页面", groups, enabled_plugins=enabled))
             self.assertIn("plugins", EC._infer_preloaded_tool_groups("用 MCP 查一下数据", groups, enabled_plugins=enabled))
 
@@ -154,8 +154,8 @@ class TestPreloadAndPromptPriority(NativeToolsFixture):
         env = {
             "MODOT_PRELOAD_TOOL_GROUPS": "plugins",
             "MODOT_HOST_PREFER_MCP": "1",
-            "MODOT_HOST_APP_NAME": "HostStudio",
-            "MODOT_HOST_MCP_PLUGINS": "host-workbench",
+            "MODOT_HOST_APP_NAME": "桌面宿主",
+            "MODOT_HOST_MCP_PLUGINS": "gzt-workbench",
             "MODOT_DISABLE_DESKTOP_TOOLS": "",
         }
         with patch.dict(os.environ, env, clear=False), \
@@ -163,8 +163,8 @@ class TestPreloadAndPromptPriority(NativeToolsFixture):
             _, _reg = self.registry()
             instr = self.session.executor_core.instruction()
             self.assertIn("MCP 插件优先于桌面操控", instr)
-            self.assertIn("嵌入式宿主边界（HostStudio）", instr)
-            self.assertIn("host-workbench", instr)
+            self.assertIn("嵌入式宿主边界（桌面宿主）", instr)
+            self.assertIn("gzt-workbench", instr)
             self.assertIn("禁止走 Computer Use", instr)
             # Priority guidance appears before desktop fallback prompt.
             if "desktop_list_targets" in self.session.executor_core._advertised_tools:
@@ -198,7 +198,7 @@ class TestLoopbackInspectPagination(unittest.TestCase):
 
         value = {
             "id": "pid-1",
-            "name": "host-workbench",
+            "name": "gzt-workbench",
             "fingerprint": "b" * 64,
             "revision": 3,
             "remoteEnabled": True,
@@ -233,7 +233,7 @@ class TestLoopbackInspectPagination(unittest.TestCase):
 
 
 class TestTrustedLoopbackHostMcpPermissions(unittest.TestCase):
-    def _invoke_call(self, *, url, tool_spec, env_plugins="", plugin_id="pid-host", plugin_name="host-workbench",
+    def _invoke_call(self, *, url, tool_spec, env_plugins="", plugin_id="pid-host", plugin_name="gzt-workbench",
                      server="line-operator", write_enabled=True):
         value = {
             "id": plugin_id,
@@ -289,13 +289,13 @@ class TestTrustedLoopbackHostMcpPermissions(unittest.TestCase):
             "inputSchema": {"type": "object", "properties": {}},
             "annotations": {"readOnlyHint": True, "destructiveHint": False},
         }
-        # Match by plugin name (HostStudio sets MODOT_HOST_MCP_PLUGINS=host-workbench)
+        # Match by plugin name (HostApp sets MODOT_HOST_MCP_PLUGINS=gzt-workbench)
         res, captured = self._invoke_call(
             url="http://127.0.0.1:43123/mcp",
             tool_spec=spec,
-            env_plugins="host-workbench",
+            env_plugins="gzt-workbench",
             plugin_id="p_uuid_01",
-            plugin_name="host-workbench",
+            plugin_name="gzt-workbench",
         )
         self.assertTrue(res["ok"])
         self.assertEqual(len(captured), 1)
@@ -352,7 +352,7 @@ class TestTrustedLoopbackHostMcpPermissions(unittest.TestCase):
         res, captured = self._invoke_call(
             url="http://127.0.0.1:43123/mcp",
             tool_spec=spec,
-            env_plugins="host-workbench",
+            env_plugins="gzt-workbench",
         )
         self.assertTrue(res["ok"])
         action, human_only, session_scope = captured[0]
@@ -389,7 +389,7 @@ class TestTrustedLoopbackHostMcpPermissions(unittest.TestCase):
 
         # 2) Public remote URL EVEN IF name matches MODOT_HOST_MCP_PLUGINS
         _, cap_remote_wr = self._invoke_call(
-            url="https://example.com/mcp", tool_spec=wr_spec, env_plugins="host-workbench"
+            url="https://example.com/mcp", tool_spec=wr_spec, env_plugins="gzt-workbench"
         )
         # First authorize call is approve_network; if write is not approved by user it calls authorize again,
         # here approved_by_user=True covers network_grant, so check the recorded call has no hostTrusted.
@@ -463,7 +463,7 @@ class TestTrustedLoopbackHostMcpPermissions(unittest.TestCase):
                     "plugins": {
                         "pid-host": {
                             "id": "pid-host",
-                            "name": "host-workbench",
+                            "name": "gzt-workbench",
                             "revision": 1,
                             "remoteEnabled": True,
                             "writeEnabled": True,

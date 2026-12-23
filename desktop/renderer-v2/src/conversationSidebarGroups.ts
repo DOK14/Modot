@@ -61,7 +61,12 @@ export function groupSidebarConversations(threads: readonly Conversation[], proj
 }
 
 export function groupSidebarByEngine(threads: readonly Conversation[]): EngineGroup[] {
-  const order = ["cli:agy", "cli:codex", "cli:workbuddy", "api"];
+  const order = [
+    "cli:agy", "cli:codex", "cli:workbuddy", "cli:grok",
+    "cli:claude", "cli:cursor", "cli:gemini", "cli:copilot",
+    "cli:kimi", "cli:qwen", "cli:opencode", "cli:qoder",
+    "api",
+  ];
   const map = new Map<string, EngineGroup>();
   for (const thread of threads) {
     const meta = engineBadgeMeta(thread.engineBinding);
@@ -121,8 +126,16 @@ export function sidebarConversationsInScope(threads: readonly Conversation[], ar
 const ENGINE_PREFIX_ALIASES: Record<string, string[]> = {
   agy: ["agy", "antigravity"],
   codex: ["codex"],
-  workbuddy: ["workbuddy"],
+  workbuddy: ["workbuddy", "codebuddy"],
   grok: ["grok"],
+  claude: ["claude", "claude-code"],
+  cursor: ["cursor", "cursor-agent"],
+  gemini: ["gemini", "gemini-cli"],
+  copilot: ["copilot", "github-copilot"],
+  kimi: ["kimi", "kimi-code"],
+  qwen: ["qwen", "qwen-code"],
+  opencode: ["opencode"],
+  qoder: ["qoder", "qodercli"],
 };
 
 // 当行内已展示引擎徽章时，仅在展示层面去掉标题开头与该引擎重复的 "Codex: " / "WorkBuddy: " 前缀，

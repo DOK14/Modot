@@ -19,6 +19,8 @@ import {
   engineBadgeMeta,
   launchCliOfficialAuth,
   releaseWarmPool,
+  resolveCliModelEffortMeta,
+  sortCliEnginesForDisplay,
   useCliEngineQuotas,
   useCliEngines,
   useWarmPoolStatus,
@@ -1126,11 +1128,15 @@ export function ConversationSidebar({
               title={eng.installed ? `${eng.name} (${eng.defaultModel || eng.id})` : `未检测到 ${eng.name}，请在设置安装或指定路径`}
               onClick={event => {
                 closeMenu(event.currentTarget.closest("details"), false);
+                const effortMeta = resolveCliModelEffortMeta(eng, eng.defaultModel);
+                const initEffort = effortMeta.supported && !effortMeta.embedded && eng.defaultEffort && effortMeta.efforts.includes(eng.defaultEffort)
+                  ? eng.defaultEffort
+                  : "";
                 const binding: EngineBinding = {
                   kind: "cli",
                   engine: eng.id,
                   model: eng.defaultModel || "",
-                  effort: eng.supportsEffort === false ? "" : (eng.defaultEffort || ""),
+                  effort: initEffort,
                 };
                 if (onStartNewChatWithEngine) onStartNewChatWithEngine(binding, current?.projectId ?? null);
                 else onStartNewChat(current?.projectId ?? null);
@@ -1284,7 +1290,7 @@ export function ConversationSidebar({
               ) : null}
             </div>
           )}
-          {(cliEngines.data?.engines ?? []).map(eng => {
+          {sortCliEnginesForDisplay(cliEngines.data?.engines ?? []).map(eng => {
             const authState = !eng.installed
               ? "missing"
               : eng.authStatus?.authenticated === true
@@ -1352,7 +1358,7 @@ export function ConversationSidebar({
         onClick={() => setEngineBarOpen(v => !v)}
       >
         <span className="sidebar-engine-bar-dots">
-          {(cliEngines.data?.engines ?? []).slice(0, 4).map(eng => {
+          {sortCliEnginesForDisplay(cliEngines.data?.engines ?? []).slice(0, 4).map(eng => {
             const authState = !eng.installed
               ? "missing"
               : eng.authStatus?.authenticated === true
