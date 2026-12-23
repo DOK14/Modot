@@ -26,9 +26,9 @@
   <a href="#architecture-and-extensions">Architecture</a>
 </p>
 
-**Modot CLI Hub (Free Desktop App · Multi-CLI Orchestration):** [Download v1.1.16 for Windows x64](https://github.com/lq755467102-art/Modot/releases/download/clihub-v1.1.16/Modot-CLI-Hub-1.1.16-x64-Setup.exe) · [SHA256](https://github.com/lq755467102-art/Modot/releases/download/clihub-v1.1.16/SHA256SUMS.txt) · [Release notes](https://github.com/lq755467102-art/Modot/releases/tag/clihub-v1.1.16)
+**Modot CLI Hub (Free Desktop App · Multi-CLI Orchestration):** [Download v1.1.16 for Windows x64](https://github.com/DOK14/Modot/releases/download/clihub-v1.1.16/Modot-CLI-Hub-1.1.16-x64-Setup.exe) · [SHA256](https://github.com/DOK14/Modot/releases/download/clihub-v1.1.16/SHA256SUMS.txt) · [Release notes](https://github.com/DOK14/Modot/releases/tag/clihub-v1.1.16)
 
-**Modot Harness (Source-Available Core in this Repo):** [Download v1.1.4 for Windows x64](https://github.com/lq755467102-art/Modot/releases/download/v1.1.4/Modot-1.1.4-x64-Setup.exe) · [SHA256](https://github.com/lq755467102-art/Modot/releases/download/v1.1.4/SHA256SUMS.txt) · [Release and matching source](https://github.com/lq755467102-art/Modot/releases/tag/v1.1.4)
+**Modot Harness (Source-Available Core in this Repo):** [Download v1.1.4 for Windows x64](https://github.com/DOK14/Modot/releases/download/v1.1.4/Modot-1.1.4-x64-Setup.exe) · [SHA256](https://github.com/DOK14/Modot/releases/download/v1.1.4/SHA256SUMS.txt) · [Release and matching source](https://github.com/DOK14/Modot/releases/tag/v1.1.4)
 
 <br />
 
@@ -52,7 +52,7 @@ This repository hosts the **source-available standalone agent workbench (Modot H
 | **Core Capabilities** | Everything in Harness + **local official CLI orchestration** (Antigravity CLI / Codex / Grok using your real local accounts — no proxies, no token hijacking) | Standalone desktop agent: 25+ BYO API & local model presets, Code Workroom, 4D Atlas code map, built-in browser, two-tree memory, Skills / MCP / task cores |
 | **Multi-Engine Workflow** | Mid-thread hot-swap across CLIs & APIs, 1-prompt parallel Git worktrees, live 5h/weekly quota meter, cost-aware team routing (Budget Squad / All-Star), warm-pool cockpit | Main L0 core + specialist Vision/Atlas secondary cores + child agent delegation |
 | **Updates** | Built-in zero-server update checker (`Settings → General → Version & Updates`, SHA-256 verified) | Dedicated Harness channel update check / GitHub Releases / source checkout |
-| **Latest Release** | **[Modot CLI Hub v1.1.16 (Windows x64)](https://github.com/lq755467102-art/Modot/releases/tag/clihub-v1.1.16)** | **[Modot Harness v1.1.4 (Windows x64)](https://github.com/lq755467102-art/Modot/releases/tag/v1.1.4)** |
+| **Latest Release** | **[Modot CLI Hub v1.1.16 (Windows x64)](https://github.com/DOK14/Modot/releases/tag/clihub-v1.1.16)** | **[Modot Harness v1.1.4 (Windows x64)](https://github.com/DOK14/Modot/releases/tag/v1.1.4)** |
 
 ---
 
@@ -154,8 +154,8 @@ On one Windows 11 machine, three desktop clients fixed the same generated file i
 
 ### Install on Windows x64
 
-- **Multi-CLI orchestration + live quota tracking (Recommended out of the box):** download and run the **[Modot CLI Hub v1.1.16 installer](https://github.com/lq755467102-art/Modot/releases/download/clihub-v1.1.16/Modot-CLI-Hub-1.1.16-x64-Setup.exe)** ([SHA256](https://github.com/lq755467102-art/Modot/releases/download/clihub-v1.1.16/SHA256SUMS.txt) · [Release notes](https://github.com/lq755467102-art/Modot/releases/tag/clihub-v1.1.16)). Starting in `v1.1.16`, in-app SHA-256 verified update checks are built into **Settings → General → Version & Updates**.
-- **Pure source-available Harness (BYO API / local models / internal customization & PRs):** download and run the [Modot Harness v1.1.4 installer](https://github.com/lq755467102-art/Modot/releases/download/v1.1.4/Modot-1.1.4-x64-Setup.exe) or run directly from source.
+- **Multi-CLI orchestration + live quota tracking (Recommended out of the box):** download and run the **[Modot CLI Hub v1.1.16 installer](https://github.com/DOK14/Modot/releases/download/clihub-v1.1.16/Modot-CLI-Hub-1.1.16-x64-Setup.exe)** ([SHA256](https://github.com/DOK14/Modot/releases/download/clihub-v1.1.16/SHA256SUMS.txt) · [Release notes](https://github.com/DOK14/Modot/releases/tag/clihub-v1.1.16)). Starting in `v1.1.16`, in-app SHA-256 verified update checks are built into **Settings → General → Version & Updates**.
+- **Pure source-available Harness (BYO API / local models / internal customization & PRs):** download and run the [Modot Harness v1.1.4 installer](https://github.com/DOK14/Modot/releases/download/v1.1.4/Modot-1.1.4-x64-Setup.exe) or run directly from source.
 
 Close Modot before upgrading in place; your projects, chats and settings carry over. To verify the files or run from source, see the [installation guide](docs/install.md).
 

@@ -26,9 +26,9 @@
   <a href="#架构与二次开发">架构与扩展</a>
 </p>
 
-**Modot CLI Hub（免费桌面端 · 多官方 CLI 集群编排）**：[下载 v1.1.16 · Windows x64](https://github.com/lq755467102-art/Modot/releases/download/clihub-v1.1.16/Modot-CLI-Hub-1.1.16-x64-Setup.exe) · [SHA256](https://github.com/lq755467102-art/Modot/releases/download/clihub-v1.1.16/SHA256SUMS.txt) · [发布说明](https://github.com/lq755467102-art/Modot/releases/tag/clihub-v1.1.16)
+**Modot CLI Hub（免费桌面端 · 多官方 CLI 集群编排）**：[下载 v1.1.16 · Windows x64](https://github.com/DOK14/Modot/releases/download/clihub-v1.1.16/Modot-CLI-Hub-1.1.16-x64-Setup.exe) · [SHA256](https://github.com/DOK14/Modot/releases/download/clihub-v1.1.16/SHA256SUMS.txt) · [发布说明](https://github.com/DOK14/Modot/releases/tag/clihub-v1.1.16)
 
-**Modot Harness（本仓库源码公开版）**：[下载 v1.1.4 · Windows x64](https://github.com/lq755467102-art/Modot/releases/download/v1.1.4/Modot-1.1.4-x64-Setup.exe) · [SHA256](https://github.com/lq755467102-art/Modot/releases/download/v1.1.4/SHA256SUMS.txt) · [发布与对应源码](https://github.com/lq755467102-art/Modot/releases/tag/v1.1.4)
+**Modot Harness（本仓库源码公开版）**：[下载 v1.1.4 · Windows x64](https://github.com/DOK14/Modot/releases/download/v1.1.4/Modot-1.1.4-x64-Setup.exe) · [SHA256](https://github.com/DOK14/Modot/releases/download/v1.1.4/SHA256SUMS.txt) · [发布与对应源码](https://github.com/DOK14/Modot/releases/tag/v1.1.4)
 
 <br />
 
@@ -52,7 +52,7 @@
 | **核心能力** | 包含 Harness 全套工作台能力 + **本机官方 CLI 集群编排**（AGY / Codex / Grok 等真账号真订阅，不走中转、不劫持登录态） | 独立 Agent 工作台：25+ 官方 API 与本地模型、代码工作间、4D 白话图谱、内置浏览器、双树记忆、Skill / MCP / 副核心 |
 | **多引擎协同** | 会话内热切 CLI 与 API、一句话多路 Worktree 并行、5 小时/周剩余额度实时看板、团队排班（省钱编组 / 全明星）、暖池驾驶舱 | 主核心 + 视觉/图谱专项副核心 + 子 Agent 委派 |
 | **版本升级** | 内置零服务器应用内检查更新（`设置 → 常规 → 版本与更新`，含 SHA-256 校验） | 独立开源频道更新检查 / GitHub Releases / 源码拉取 |
-| **最新版本** | **[Modot CLI Hub v1.1.16（Windows x64）](https://github.com/lq755467102-art/Modot/releases/tag/clihub-v1.1.16)** | **[Modot Harness v1.1.4（Windows x64）](https://github.com/lq755467102-art/Modot/releases/tag/v1.1.4)** |
+| **最新版本** | **[Modot CLI Hub v1.1.16（Windows x64）](https://github.com/DOK14/Modot/releases/tag/clihub-v1.1.16)** | **[Modot Harness v1.1.4（Windows x64）](https://github.com/DOK14/Modot/releases/tag/v1.1.4)** |
 
 ---
 
@@ -154,8 +154,8 @@ Modot 不绑定任何单一模型或云端套餐，采用 **「主核心 + 专�
 
 ### Windows x64 安装
 
-- **想开箱使用多 CLI 集群编排与实时额度看板**：下载并运行 **[Modot CLI Hub v1.1.16 安装包](https://github.com/lq755467102-art/Modot/releases/download/clihub-v1.1.16/Modot-CLI-Hub-1.1.16-x64-Setup.exe)**（[SHA256](https://github.com/lq755467102-art/Modot/releases/download/clihub-v1.1.16/SHA256SUMS.txt) · [发布说明](https://github.com/lq755467102-art/Modot/releases/tag/clihub-v1.1.16)）。`v1.1.16` 起内置应用内检查更新（**设置 → 常规 → 版本与更新**），后续版本自动核对 SHA-256。
-- **想使用纯净源码公开版 / 内部定制或提交改进**：下载并运行 [Modot Harness v1.1.4 安装包](https://github.com/lq755467102-art/Modot/releases/download/v1.1.4/Modot-1.1.4-x64-Setup.exe) 或直接从本仓库源码运行。
+- **想开箱使用多 CLI 集群编排与实时额度看板**：下载并运行 **[Modot CLI Hub v1.1.16 安装包](https://github.com/DOK14/Modot/releases/download/clihub-v1.1.16/Modot-CLI-Hub-1.1.16-x64-Setup.exe)**（[SHA256](https://github.com/DOK14/Modot/releases/download/clihub-v1.1.16/SHA256SUMS.txt) · [发布说明](https://github.com/DOK14/Modot/releases/tag/clihub-v1.1.16)）。`v1.1.16` 起内置应用内检查更新（**设置 → 常规 → 版本与更新**），后续版本自动核对 SHA-256。
+- **想使用纯净源码公开版 / 内部定制或提交改进**：下载并运行 [Modot Harness v1.1.4 安装包](https://github.com/DOK14/Modot/releases/download/v1.1.4/Modot-1.1.4-x64-Setup.exe) 或直接从本仓库源码运行。
 
 覆盖升级前关闭正在运行的 Modot，安装后原有项目、会话和设置完整保留。核对文件或从源码运行时见 [安装说明](docs/install.md)。
 
