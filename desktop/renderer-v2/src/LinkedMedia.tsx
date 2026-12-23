@@ -27,8 +27,18 @@ export function LinkedMedia({target,visible}:{target:LinkedFileTarget;visible:bo
     <FileTypeIcon path={file.path} filled/>
     {page.error && <p role="alert">{page.error.message}</p>}
     <span>{t("此文件可用本机应用打开")}</span>
-    <button type="button" onClick={event=>actions?.nativeFile(event,target,file.defaultOpen?"open":"choose")}>
-      {t(file.defaultOpen?"使用默认应用打开":"选择应用打开…")}
-    </button>
+    <code className="linked-binary-path">{file.absolutePath}</code>
+    <div className="linked-binary-actions">
+      <button type="button" className="linked-binary-primary"
+        onClick={event=>actions?.nativeFile(event,target,file.defaultOpen?"open":"choose")}>
+        {t(file.defaultOpen?"使用默认应用打开":"选择应用打开…")}
+      </button>
+      <button type="button" onClick={event=>actions?.nativeFile(event,target,"reveal")}>
+        {t("在资源管理器中定位")}
+      </button>
+      {file.defaultOpen && <button type="button" onClick={event=>actions?.nativeFile(event,target,"choose")}>
+        {t("选择应用打开…")}
+      </button>}
+    </div>
   </div>;
 }

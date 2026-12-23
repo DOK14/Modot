@@ -1,5 +1,4 @@
 """Host v1 declarative application pages and authorize selected draft examples."""
-# 主要引用方包括 `plugin_contributions.py` 和 `plugin_runtime.py`。
 from pathlib import Path
 import re
 

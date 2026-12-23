@@ -95,6 +95,9 @@ def validate_call(ident, body, receipt_id=None):
         "subtask-create": "create_subtask",
         "conversation-fork": "fork_conversation",
         "conversation-relay": "send_to_conversation",
+        "conversation-diff": "inspect_conversation_diff",
+        "conversation-wait": "wait_for_conversations",
+        "engines-list": "list_available_engines",
         "schedule-list": "list_scheduled_tasks",
         "schedule-create": "create_scheduled_task",
         "schedule-run-now": "run_scheduled_task_now",
@@ -244,6 +247,33 @@ def dispatch(ident, body, validate_live=lambda: None, server=None):
             if server is None:
                 raise W.Problem("host_required", "跨会话发送消息需要运行中的宿主", 503)
             return shared_conversations.relay(ident, body["args"], server, validate_live)
+        if operation == "conversation-diff":
+            from . import shared_conversations
+
+            validate_live()
+            args = body["args"]
+            return shared_conversations.inspect_diff(
+                ident,
+                str(args.get("conversation_id") or ""),
+                max_patch_chars=int(args.get("max_patch_chars") or 8000),
+                include_untracked=bool(args.get("include_untracked", True)),
+            )
+        if operation == "conversation-wait":
+            from . import shared_conversations
+
+            validate_live()
+            args = body["args"]
+            return shared_conversations.wait_for_conversations(
+                ident,
+                list(args.get("conversation_ids") or []),
+                timeout_ms=int(args.get("timeout_ms") or 90000),
+                wait_all=bool(args.get("wait_all", False)),
+            )
+        if operation == "engines-list":
+            from . import cli_engines
+
+            validate_live()
+            return cli_engines.list_all_engines_summary(origin=str(origin or ""), include_quota=False)
         if operation.startswith("schedule-"):
             from . import scheduled_tasks
 

@@ -1,5 +1,4 @@
 """Read-only, bounded representations for the workroom file viewer."""
-# 主要引用方包括 `workbench.py`。
 
 import base64
 from io import BytesIO

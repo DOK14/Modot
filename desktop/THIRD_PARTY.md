@@ -1,19 +1,38 @@
-# Third-party components in Modot Preview
+# Local experimental distribution
 
-The terms for Modot's own source are in [LICENSE](../LICENSE) and its [Chinese translation](../LICENSE.zh-CN.md). Earlier MIT grants remain in effect for the material they covered. The [historical MIT notice](../docs/licenses/previous-modot-mit.txt) is also included under `licenses` in the application archive. Each dependency retains its own license, copyright notices and upstream terms.
+This private build includes Electron 45.0.0 (with its original LICENSE and
+LICENSES.chromium.html), CPython 3.13 (python/LICENSE.txt), pywinpty 3.1.2,
+debugpy 1.8.22, Pillow 12.3.0 and pypdf 6.21.4. Each Python distribution's
+original metadata/license files remain under python/Lib/site-packages.
+The SSH repository reader uses Dulwich 1.2.21 (Apache-2.0 option) and
+urllib3 2.8.0 (MIT). Their distribution license files are copied with the packages.
+MinGit retains its original git/LICENSE.txt and component notices. The signed Dokan 2 x64 installer is included for project commands. Component pins, licenses and the corresponding source bundle are documented in [Windows components](installer/WINDOWS-COMPONENTS.md).
 
-| Delivered component | Where to find the version, source and notices |
-| --- | --- |
-| Electron 45 and Chromium | The install directory contains `LICENSE.electron.txt` and `LICENSES.chromium.html`. [Electron](https://github.com/electron/electron) |
-| CPython 3.13 on Windows x64 | The unpacked runtime includes `python/LICENSE.txt`, the standard library and its notices. [CPython](https://github.com/python/cpython) |
-| Python distributions | The installer ships pywinpty, debugpy, Pillow, pypdf, openpyxl, et_xmlfile, defusedxml, PyYAML, tzdata, Dulwich and urllib3. Versions are [pinned](requirements-release.txt). Each distribution keeps its metadata and license files in `python/Lib/site-packages`. |
-| Renderer and Node.js declarations | The [renderer lockfile](renderer-v2/package-lock.json) and [desktop lockfile](package-lock.json) name the dependencies. The app archive includes `licenses/renderer-components.json` and upstream license files under `licenses/renderer`. It uses Shiki with the GitHub Light and Dark themes. The TS/JS plugin ships the TypeScript declarations and MIT notices for `@types/node` and `undici-types` in `workroom-typescript-libs`. |
-| Atlas TypeScript compiler | The compiler pinned by the renderer lockfile supports local analysis. Its standard declarations, license and third-party notices ship under `backend/atlas-core/compiler`. [TypeScript](https://github.com/microsoft/TypeScript) |
-| Git for Windows | Setup includes the complete upstream MinGit 2.56.1 file tree. The build verifies the [original ZIP](installer/windows-components.json). The installed Git tree includes `git/LICENSE.txt` and component notices. [Git for Windows](https://github.com/git-for-windows/git/releases) |
-| Dokan 2.3.1.1000 | The signed x64 MSI is under `dokan`. It retains its upstream licenses. Source archives, build recipes, license files and package mappings for Dokan and MinGit accompany the installer in the [Windows component source bundle](installer/WINDOWS-COMPONENTS.md). |
-| PyAV and video FFmpeg | The installer bundles a [SHA-256-pinned PyAV 19.0.2 wheel](installer/video-runtime.json) built against FFmpeg 9.0.2 under LGPL 2.1 or later, with dav1d software AV1 decoding. The wheel includes its license files. Additional runtime notices are under `licenses/video` in the application archive. Download the matching `Modot-<version>-Video-Sources-and-Notices.zip` alongside the installer for the exact source archives, configuration, build scripts and separate Electron FFmpeg materials. The shared libraries use their normal names and can be replaced by ABI-compatible builds under the applicable LGPL terms. [PyAV](https://pypi.org/project/av/) · [FFmpeg license information](https://ffmpeg.org/legal.html) |
+Renderer dependency versions and upstream license identifiers are recorded in
+desktop/renderer-v2/package-lock.json; desktop build tools in
+desktop/package-lock.json. A generated release-manifest.json records SHA-256
+for every staged file. Runtime and build output are never committed.
 
-The app archive contains the staging inventory in `release-manifest.json`. It records the bundled file hashes, the video wheel and its corresponding source archive, and the pinned MinGit and Dokan inputs. Release asset SHA-256 values are recorded separately with the download.
+Upstreams: https://github.com/electron/electron,
+https://github.com/python/cpython, https://github.com/andfoy/pywinpty,
+https://github.com/microsoft/debugpy, https://github.com/python-pillow/Pillow,
+https://github.com/py-pdf/pypdf, https://github.com/git-for-windows/git.
+
+Local Pilot installers use the existing Modot Pilot application identity.
+
+Syntax highlighting uses the locked Shiki packages with the MIT-licensed
+GitHub Light and Dark themes and a local chat palette. The legacy renderer
+uses its local highlighter. C++ source uses the C grammar in this build.
+Upstream grammar and theme notices are under licenses/renderer/@shikijs.
+Time zone data and PyYAML carry their distribution notices in site-packages.
+
+The optional TS/JS workroom plugin reads Node.js declarations from
+@types/node and undici-types (both MIT). The release carries the locked
+declarations and their original licenses under workroom-typescript-libs.
+
+The native Atlas uses the TypeScript compiler pinned in renderer-v2/package-lock.json.
+Its compiler, standard declarations, license and third-party notices are staged
+under backend/atlas-core/compiler.
 
 Bundled desktop UI webfonts under desktop/renderer-v2/public/fonts include Inter
 Variable (SIL Open Font License 1.1; notice at desktop/renderer-v2/public/fonts/inter/LICENSE)

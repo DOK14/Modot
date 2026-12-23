@@ -1,6 +1,5 @@
-appId: org.modot.preview.desktop
-productName: Modot Preview
-artifactName: Modot-${version}-${arch}-Setup.${ext}
+appId: com.harness.desktop
+productName: Harness
 electronDist: node_modules/electron/dist
 asar: true
 # build-release.cjs supplies fresh app/output directories. No broad repo glob.
@@ -33,16 +32,9 @@ asarUnpack:
 win:
   target: nsis
   icon: icons/modot.ico
-  signtoolOptions:
-    signingHashAlgorithms:
-      - sha256
 nsis:
+  include: installer/driver-install.nsh
   oneClick: false
-  allowElevation: false
-  perMachine: false
-  deleteAppDataOnUninstall: false
-  runAfterFinish: false
-  include: installer/public.nsh
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: always
   createStartMenuShortcut: true

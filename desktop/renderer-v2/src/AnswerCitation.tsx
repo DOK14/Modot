@@ -1,5 +1,3 @@
-// 在正文中解析并呈现工具引用，按需读取对应的原始证据。
-// 主要引用方包括 `ConversationTimeline.tsx` 和 `Message.tsx`。
 import {createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode} from "react";
 import {createPortal} from "react-dom";
 import { usePanelQuery } from "./PanelVisibility";

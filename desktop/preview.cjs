@@ -13,13 +13,18 @@ async function main(){
  const env={...process.env};
  const runtimeNames=['HARNESS_PYTHON','HARNESS_SANDBOX_PYTHON_ROOT','HARNESS_GIT'];
  for(const name of Object.keys(env))if(name.startsWith('HARNESS_')&&!runtimeNames.includes(name))delete env[name];
- const localPython=path.join(root,'.venv','Scripts','python.exe');
- if(!env.HARNESS_PYTHON && !fs.existsSync(path.join(__dirname,'python-path.txt')) && fs.existsSync(localPython))env.HARNESS_PYTHON=localPython;
+ const candidates=[
+  path.join(process.env.USERPROFILE||os.homedir(),'.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe'),
+  path.join(local,'harness-public-benchmark/expanded-paired-v1/parallel-test-runtime/python/python.exe'),
+ ];
+ if(!env.HARNESS_PYTHON&&!fs.existsSync(path.join(__dirname,'python-path.txt')))env.HARNESS_PYTHON=candidates.find(p=>fs.existsSync(p));
  if(env.HARNESS_PYTHON){process.env.HARNESS_PYTHON=env.HARNESS_PYTHON;}
  const python=require('./find-python.cjs').findPython();
  if(!python)throw Error('Python 3.10+ is required. Set desktop/python-path.txt to a real interpreter.');
  env.HARNESS_PYTHON=python.exe;
  if(!env.HARNESS_SANDBOX_PYTHON_ROOT&&fs.existsSync(path.join(path.dirname(python.exe),'Lib/os.py')))env.HARNESS_SANDBOX_PYTHON_ROOT=path.dirname(python.exe);
+ const deps=path.join(local,'harness-public-benchmark/deps');
+ if(fs.existsSync(deps))env.PYTHONPATH=[env.PYTHONPATH,deps].filter(Boolean).join(path.delimiter);
  env.PYTHONUTF8='1';env.PYTHONIOENCODING='utf-8';
  env.HARNESS_DATA=path.join(home,'data');env.HARNESS_USER_DATA=path.join(home,'profile');
  Object.assign(env,{

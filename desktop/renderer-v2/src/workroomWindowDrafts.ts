@@ -1,5 +1,3 @@
-// 按工作区与桌面窗口保存文件标签和未提交的编辑草稿。
-// 主要引用方包括 `WorkroomPage.tsx`。
 import { loadJSON, saveJSON } from './client';
 import type { WorkroomFile } from './WorkroomFileTabs';
 import { useEffect, useState } from 'react';

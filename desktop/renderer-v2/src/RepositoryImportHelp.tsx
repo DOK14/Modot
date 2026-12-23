@@ -1,5 +1,3 @@
-// 根据会话中的导入失败回执提供目录授权、SSH 身份和同源重试入口。
-// 主要引用方包括 `AgentHome.tsx`。
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, APIError } from "./client";

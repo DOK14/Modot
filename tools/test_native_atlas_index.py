@@ -108,9 +108,12 @@ class NativeAtlasIndexTests(ConversationFixture, unittest.TestCase):
             projects.route("POST", permission, {"permission": "none"})
             return graph
 
-        with patch.object(preview, "build_graph", side_effect=revoke):
+        # 未改动的检出会复用首图。改另一份文件触发真正的重建，保留 api.py 供撤权后回读。
+        (path / "added.py").write_text("def added(): return 1\n", encoding="utf-8")
+        with patch.object(preview, "build_graph", side_effect=revoke) as rebuilding:
             with self.assertRaises(W.Problem) as caught:
                 self.document(owner)
+        rebuilding.assert_called_once()
         self.assertEqual(caught.exception.code, "resource_denied")
         with self.assertRaises(W.Problem) as caught:
             self.snippet(owner, first, "api.py#entry")

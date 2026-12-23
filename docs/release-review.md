@@ -44,18 +44,18 @@
 
 - 在聊天中下载公开文件时，Modot 按当前权限档批准或询问，再使用宿主的网络连接写入本轮暂存区。中途撤权会保留项目原件。[下载用例](../tools/test_project_download.py)
 - 大文件按可用磁盘空间分块写回。收尾答复会区分已下载、已通过测试和已写回，并在写回失败时给出具体原因。[分块写回用例](../tools/test_large_project_files.py) · [写回回执用例](../tools/test_project_delivery.py)
-- 流式回复和旧会话正文会隐藏 DeepSeek 以文字返回的工具标记，保留相邻正文。只有结构化工具调用能触发动作。[正文与下载回执用例](../tools/test_download_answers.py) · [Windows 预发布](https://github.com/lq755467102-art/Modot/releases/tag/v0.2.0-preview.17)
+- 流式回复和旧会话正文会隐藏 DeepSeek 以文字返回的工具标记，保留相邻正文。只有结构化工具调用能触发动作。[正文与下载回执用例](../tools/test_download_answers.py) · [Windows 预发布](https://github.com/DOK14/Modot/releases/tag/v0.2.0-preview.17)
 
 ## Windows x64 预览 .16
 
 - Windows x64 安装包内置 MinGit 2.56.1 和 Dokan 2.3.1 的官方签名 MSI。断网、没有 Git 下载缓存的安装用例通过，随包 Git 能初始化仓库、暂存文件和查询状态。[组件来源及复建方法](../desktop/installer/WINDOWS-COMPONENTS.md)
-- 已安装兼容驱动时，安装器直接继续。缺驱动时可在交互安装时确认，也可稍后在会话的命令日志里补装。三档权限都验证了缺驱动时返回的提示，以及驱动就绪后项目命令的执行。首次在干净 Windows 上安装驱动仍待实机覆盖。[回归用例](../tools/test_windows_components.py) · [Windows 预发布和校验文件](https://github.com/lq755467102-art/Modot/releases/tag/v0.2.0-preview.16)
+- 已安装兼容驱动时，安装器直接继续。缺驱动时可在交互安装时确认，也可稍后在会话的命令日志里补装。三档权限都验证了缺驱动时返回的提示，以及驱动就绪后项目命令的执行。首次在干净 Windows 上安装驱动仍待实机覆盖。[回归用例](../tools/test_windows_components.py) · [Windows 预发布和校验文件](https://github.com/DOK14/Modot/releases/tag/v0.2.0-preview.16)
 
 ## Windows x64 预览 .15
 
 - 聊天框的权限档决定已选项目主目录和当前工作树的读写、运行授权。已有项目沿用这套规则。额外关联的目录继续使用各自的授权，撤权在操作和回写时重新检查。[权限用例](../tools/test_checkout_permissions.py)
 - 项目工具从原目录按需读取。编辑器、终端及子进程共享本任务写入的文件，通过测试并成功收尾时才回写。测试失败、暂存期间撤权和强退恢复均核对原文件和其他任务的暂存。[暂存与恢复用例](../tools/test_project_transaction.py) · [工具与终端用例](../tools/test_project_overlay_actions.py)
-- Windows 项目命令使用单独安装的 Dokan 2 驱动。安装包、校验文件、许可与对应源码随本版发布。[安装要求](install.md) · [Windows 预发布](https://github.com/lq755467102-art/Modot/releases/tag/v0.2.0-preview.15)
+- Windows 项目命令使用单独安装的 Dokan 2 驱动。安装包、校验文件、许可与对应源码随本版发布。[安装要求](install.md) · [Windows 预发布](https://github.com/DOK14/Modot/releases/tag/v0.2.0-preview.15)
 
 ## Windows x64 预览 .14
 
@@ -63,11 +63,11 @@
 - 当前问题和本次选择的附件一起计入输入预算。首问与追问覆盖双图、撤权和超限提示。两张图片各自保留来源动作，便于核对实际请求。[用例](../tools/test_send_attachments_context.py)
 - 大项目文本支持分块搜索和按行只读。续查使用位置和文件版本，并重新检查权限。[用例](../tools/test_project_text.py)
 
-[Windows 发行说明与校验文件](https://github.com/lq755467102-art/Modot/releases/tag/v0.2.0-preview.14)
+[Windows 发行说明与校验文件](https://github.com/DOK14/Modot/releases/tag/v0.2.0-preview.14)
 
 ## Windows x64 预览 .13
 
-`.13` 发布源码快照为 `6e6fb8437c7cf9827c001ec66473aee55fee5d0d`，与验收安装包采用同一源码树。安装包通过 Windows 覆盖升级和 213 项相关回归。安装包、SHA256、许可证和对应源码随 .13 维护。[Windows 预发布](https://github.com/lq755467102-art/Modot/releases/tag/v0.2.0-preview.13)
+`.13` 发布源码快照为 `6e6fb8437c7cf9827c001ec66473aee55fee5d0d`，与验收安装包采用同一源码树。安装包通过 Windows 覆盖升级和 213 项相关回归。安装包、SHA256、许可证和对应源码随 .13 维护。[Windows 预发布](https://github.com/DOK14/Modot/releases/tag/v0.2.0-preview.13)
 
 ## 早期工作间候选审查
 

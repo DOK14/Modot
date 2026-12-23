@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import subprocess
 import time
+import urllib.parse
 import uuid
 
 from .filelock import FileLock
@@ -112,8 +113,340 @@ def _local_once_allowed(conversation_id, scope_revision, resolved):
     )
 
 
-def _validate_local_file_path(conversation_id, raw_path):
-    """校验本机绝对文件路径本身是否合法、存在、非网络位置、未触及硬底线且所属会话允许查看。"""
+def _same_resolved_path(a: Path, b: Path) -> bool:
+    return os.path.normcase(str(a)) == os.path.normcase(str(b))
+
+
+def _is_owned_attachment_file(conversation_id, candidate):
+    """仅当路径精确匹配当前会话已登记的合法上传附件文件时返回 True，绝不放开 runs/ 下其他内部记录。"""
+    try:
+        thread = projects.conversation(conversation_id)
+    except Exception:
+        return False
+    atts = thread.get('attachments') or {}
+    if not isinstance(atts, dict) or not atts:
+        return False
+    try:
+        cand_res = Path(candidate).resolve(strict=False)
+    except OSError:
+        return False
+    att_root = W.home().resolve() / 'attachments' / str(conversation_id)
+    for rid, meta in atts.items():
+        if not isinstance(meta, dict) or meta.get('status') != 'ready':
+            continue
+        fname = str(meta.get('file') or meta.get('name') or '').strip()
+        if fname:
+            expected = (att_root / str(rid) / fname).resolve(strict=False)
+            if _same_resolved_path(cand_res, expected):
+                return True
+        raw_p = str(meta.get('path') or '').strip()
+        if raw_p:
+            p_obj = Path(raw_p).resolve(strict=False)
+            if _same_resolved_path(cand_res, p_obj) or (fname and _same_resolved_path(cand_res, (p_obj / fname).resolve(strict=False))):
+                return True
+    return False
+
+
+def _find_owned_attachment_by_name(conversation_id, filename):
+    """当模型用裸文件名（如 `image.png`）引用本会话上传的附件时，仅在本会话自身 ready 附件中按最新上传时间定位。"""
+    name_clean = str(filename or '').strip()
+    if not name_clean or '/' in name_clean or '\\' in name_clean:
+        return None
+    try:
+        thread = projects.conversation(conversation_id)
+    except Exception:
+        return None
+    atts = thread.get('attachments') or {}
+    if not isinstance(atts, dict) or not atts:
+        return None
+    att_root = W.home().resolve() / 'attachments' / str(conversation_id)
+    hits = []
+    norm_name = os.path.normcase(name_clean)
+    for rid, meta in atts.items():
+        if not isinstance(meta, dict) or meta.get('status') != 'ready':
+            continue
+        fname = str(meta.get('file') or meta.get('name') or '').strip()
+        disp = str(meta.get('name') or fname).strip()
+        if os.path.normcase(fname) != norm_name and os.path.normcase(disp) != norm_name:
+            continue
+        cand = None
+        raw_p = str(meta.get('path') or '').strip()
+        if raw_p:
+            p_obj = Path(raw_p)
+            if p_obj.is_file():
+                cand = p_obj
+            elif fname and (p_obj / fname).is_file():
+                cand = p_obj / fname
+        if cand is None and fname:
+            alt = att_root / str(rid) / fname
+            if alt.is_file():
+                cand = alt
+        if cand is not None:
+            hits.append((float(meta.get('uploadedAt') or 0.0), cand))
+    if not hits:
+        return None
+    hits.sort(key=lambda item: item[0], reverse=True)
+    return hits[0][1]
+
+
+def _is_local_drive_path(resolved: Path) -> bool:
+    if os.name != 'nt':
+        return True
+    import ctypes
+    from . import repository_staging
+    return repository_staging._kernel().GetDriveTypeW(ctypes.c_wchar_p(resolved.anchor)) in {2, 3, 5, 6}
+
+
+_FILE_URI_RE = re.compile(
+    r'file:///([^\s"\'`<>()[\]{}，。；：、！？（）【】《》“”‘’]+)',
+    re.IGNORECASE,
+)
+_QUOTED_LOCAL_PATH_RE = re.compile(
+    r'["\'`]((?:[A-Za-z]:[\\/]|/(?:Users|home|Volumes|mnt|tmp|var|opt|private|srv|data|media|workspace)/)[^"\'`\r\n<>|?*]{1,380})["\'`]'
+)
+_WIN_LOCAL_PATH_RE = re.compile(
+    r'(?<![A-Za-z0-9_])([A-Za-z]:[\\/][^\r\n\t"\'`<>|?*，。；：、！？（）【】《》“”‘’]{1,380})'
+)
+_POSIX_LOCAL_PATH_RE = re.compile(
+    r'(?:(?<=^)|(?<=[\s(\[{=:,]))(/(?:Users|home|Volumes|mnt|tmp|var|opt|private|srv|data|media|workspace)/[^\r\n\t"\'`<>|?*，。；：、！？（）【】《》“”‘’]{1,380})'
+)
+_SKIP_EVENT_KEYS = frozenset({'png', 'data', 'base64', 'image', 'bytes', 'hash', 'signature', 'stdout_b64', 'stderr_b64'})
+_MAX_CANDIDATE_DIRS = 24
+_EVENTS_TAIL_BYTES = 512 * 1024
+
+
+def _trim_path_token(raw: str) -> str:
+    cleaned = str(raw or '').strip().rstrip('.,;:!?)]}>')
+    cleaned = re.sub(r'(?:#L[1-9]\d*|:[1-9]\d*(?::[1-9]\d*)?)$', '', cleaned, flags=re.IGNORECASE)
+    return cleaned.strip()
+
+
+def _probe_path_to_dir(raw: str):
+    cleaned = _trim_path_token(raw)
+    if not cleaned or '..' in Path(cleaned).parts:
+        return None
+    attempts = [cleaned]
+    if ' ' in cleaned or '\t' in cleaned:
+        cur = cleaned
+        for _ in range(4):
+            idx = max(cur.rfind(' '), cur.rfind('\t'))
+            if idx <= 2:
+                break
+            cur = _trim_path_token(cur[:idx])
+            if cur and cur not in attempts:
+                attempts.append(cur)
+        first = _trim_path_token(cleaned.split()[0])
+        if first and first not in attempts:
+            attempts.append(first)
+    for item in attempts:
+        try:
+            p = Path(item)
+            if not p.is_absolute() or '..' in p.parts:
+                continue
+            if p.is_dir():
+                return p
+            if p.is_file():
+                return p.parent
+        except OSError:
+            continue
+    for item in (attempts[0], attempts[-1]):
+        try:
+            p = Path(item)
+            if p.is_absolute() and '..' not in p.parts and p.parent != p and p.parent.is_dir():
+                return p.parent
+        except OSError:
+            continue
+    return None
+
+
+def _extract_local_dirs_from_text(text: str):
+    if not isinstance(text, str) or not text:
+        return []
+    if len(text) > 16384:
+        text = text[:8192] + '\n' + text[-8192:]
+    raw_hits = []
+    for match in _FILE_URI_RE.finditer(text):
+        decoded = urllib.parse.unquote(match.group(1))
+        if decoded and not re.match(r'^[A-Za-z]:[/\\]', decoded) and not decoded.startswith('/'):
+            decoded = '/' + decoded
+        raw_hits.append(decoded)
+    for pattern in (_QUOTED_LOCAL_PATH_RE, _WIN_LOCAL_PATH_RE, _POSIX_LOCAL_PATH_RE):
+        for match in pattern.finditer(text):
+            raw_hits.append(match.group(1))
+            if len(raw_hits) >= 64:
+                break
+        if len(raw_hits) >= 64:
+            break
+    dirs = []
+    for raw in raw_hits:
+        found = _probe_path_to_dir(raw)
+        if found is not None:
+            dirs.append(found)
+    return dirs
+
+
+def _collect_event_strings(obj, out, *, depth=0):
+    if depth > 4 or len(out) >= 64:
+        return
+    if isinstance(obj, str):
+        if len(obj) >= 3 and (':\\' in obj or ':/' in obj or '/' in obj):
+            out.append(obj)
+        return
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if key in _SKIP_EVENT_KEYS:
+                continue
+            _collect_event_strings(value, out, depth=depth + 1)
+            if len(out) >= 64:
+                return
+    elif isinstance(obj, list):
+        for item in obj[:32]:
+            _collect_event_strings(item, out, depth=depth + 1)
+            if len(out) >= 64:
+                return
+
+
+def _conversation_candidate_dirs(conversation_id):
+    """收集当前会话合法引用过的外部本机目录（仅限本会话附件来源、会话工作目录、已授权目录及本会话事件中显式出现的本地路径）。"""
+    try:
+        thread = projects.conversation(conversation_id)
+    except Exception:
+        return []
+    if thread.get('readonlyEvidence') or thread.get('subtaskOf'):
+        return []
+
+    att_store_root = (W.home().resolve() / 'attachments').resolve(strict=False)
+    runs_root = (W.P.data_root().resolve() / 'runs').resolve(strict=False)
+    dirs = []
+    seen = set()
+
+    def add_dir(raw_dir):
+        if len(dirs) >= _MAX_CANDIDATE_DIRS or raw_dir is None:
+            return
+        try:
+            p = Path(raw_dir).expanduser()
+            if not p.is_absolute() or '..' in p.parts:
+                return
+            resolved = p.resolve(strict=True)
+            if not resolved.is_dir():
+                return
+            if resolved.is_relative_to(att_store_root) or resolved.is_relative_to(runs_root):
+                return
+            if not _is_local_drive_path(resolved):
+                return
+            if baseline.hit('read', resolved):
+                return
+            key = os.path.normcase(str(resolved))
+            if key in seen:
+                return
+            seen.add(key)
+            dirs.append(resolved)
+        except (OSError, RuntimeError, ValueError):
+            return
+
+    # 1. 本会话 ready 附件的外部原始目录（如用户从本地文件夹拖入/引用的文件所在目录），按最新上传优先。
+    atts = thread.get('attachments') or {}
+    if isinstance(atts, dict) and atts:
+        ready_atts = [
+            meta for meta in atts.values()
+            if isinstance(meta, dict) and meta.get('status') == 'ready'
+        ]
+        ready_atts.sort(key=lambda item: float(item.get('uploadedAt') or 0.0), reverse=True)
+        for meta in ready_atts:
+            for field in ('path', 'copiedFrom'):
+                val = str(meta.get(field) or '').strip()
+                if not val:
+                    continue
+                p_obj = Path(val)
+                if p_obj.is_dir():
+                    add_dir(p_obj)
+                elif p_obj.is_file():
+                    add_dir(p_obj.parent)
+                elif p_obj.parent != p_obj and p_obj.parent.is_dir():
+                    add_dir(p_obj.parent)
+
+    # 2. 本会话已显式授权的目录（session_grants 中的 local-dir-read），按最新授权优先。
+    try:
+        with permissions.database() as db:
+            rows = db.execute(
+                "SELECT target FROM session_grants WHERE session=? AND kind='local-dir-read' ORDER BY created_at DESC LIMIT 12",
+                (conversation_id,),
+            ).fetchall()
+        for (target_dir,) in rows:
+            add_dir(target_dir)
+    except Exception:
+        pass
+
+    # 3. 本会话工作目录与已落盘的会话资产目录（纯只读查询，绝不修改 registry 或新建目录）。
+    work_res = thread.get('workResource')
+    if isinstance(work_res, dict) and work_res.get('path'):
+        add_dir(work_res['path'])
+    saved_sdir = thread.get('sessionDir')
+    if isinstance(saved_sdir, str) and saved_sdir:
+        sdir = Path(saved_sdir)
+        if sdir.is_dir():
+            add_dir(sdir)
+            if (sdir / 'assets').is_dir():
+                add_dir(sdir / 'assets')
+
+    # 4. 本会话自身 events.jsonl 中显式出现过的本地路径所在目录（倒序扫描尾部 512 KiB，最新优先）。
+    events_path = W.P.data_root() / 'runs' / str(conversation_id) / 'events.jsonl'
+    if events_path.is_file() and len(dirs) < _MAX_CANDIDATE_DIRS:
+        try:
+            size = events_path.stat().st_size
+            with events_path.open('rb') as stream:
+                if size > _EVENTS_TAIL_BYTES:
+                    stream.seek(size - _EVENTS_TAIL_BYTES)
+                    stream.readline()
+                raw_lines = stream.read().decode('utf-8', errors='replace').splitlines()
+            for line in reversed(raw_lines[-240:]):
+                if len(dirs) >= _MAX_CANDIDATE_DIRS:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                texts = []
+                _collect_event_strings(row, texts)
+                for text in texts:
+                    for found_dir in _extract_local_dirs_from_text(text):
+                        add_dir(found_dir)
+                        if len(dirs) >= _MAX_CANDIDATE_DIRS:
+                            break
+                    if len(dirs) >= _MAX_CANDIDATE_DIRS:
+                        break
+        except OSError:
+            pass
+
+    return dirs
+
+
+def _find_conversation_external_path(conversation_id, target: Path):
+    """按本会话合法关联过的外部目录查找相对/裸文件名路径，严格防越界与底线拦截。"""
+    if target.is_absolute() or not target.parts or '..' in target.parts:
+        return None
+    if any(part.lower() == '.git' for part in target.parts):
+        return None
+    for base in _conversation_candidate_dirs(conversation_id):
+        try:
+            cand = (base / target).resolve(strict=True)
+            if not cand.is_relative_to(base):
+                continue
+            if not (cand.is_file() or cand.is_dir()):
+                continue
+            if baseline.hit('read', cand):
+                continue
+            return cand
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return None
+
+
+def _validate_local_file_path(conversation_id, raw_path, *, allow_dir=True):
+    """校验本机绝对文件或目录路径本身是否合法、存在、非网络位置、未触及硬底线且所属会话允许查看。"""
     if not isinstance(raw_path, str) or not raw_path or len(raw_path) > 4096 or any(ord(c) < 32 for c in raw_path):
         raise W.Problem('invalid_file_link', '文件链接须包含会话和有效路径')
     target = Path(raw_path).expanduser()
@@ -123,21 +456,24 @@ def _validate_local_file_path(conversation_id, raw_path):
         if (len(target.drive) != 2 or target.drive[1:] != ':'
                 or any(os.path.isreserved(part) or ':' in part for part in target.parts[1:])):
             raise W.Problem('invalid_file_link', '请提供普通本机文件的绝对路径', 403)
+    owned_att = _is_owned_attachment_file(conversation_id, target)
+    att_store_root = (W.home().resolve() / 'attachments').resolve(strict=False)
+    target_res = target.resolve(strict=False)
+    if target_res.is_relative_to(att_store_root) and not owned_att:
+        raise W.Problem('resource_denied', '附件仅限所属会话只读查看，禁止跨会话打开', 403)
     # 在探测文件是否存在之前先过一次硬底线检查，避免通过 404/403 差异反推敏感文件是否存在。
-    if hit := baseline.hit('read', target.resolve(strict=False)):
+    if hit := baseline.hit('read', target_res, scoped_app_resource=owned_att):
         raise W.Problem('resource_denied', f"路径触及安全底线（{hit.get('why', '受保护路径')}），禁止打开", 403)
     try:
         resolved = target.resolve(strict=True)
     except OSError:
         raise W.Problem('file_link_unavailable', '所给本机文件不存在或不可访问', 404) from None
-    if os.name == 'nt':
-        import ctypes
-        from . import repository_staging
-        if repository_staging._kernel().GetDriveTypeW(ctypes.c_wchar_p(resolved.anchor)) not in {2, 3, 5, 6}:
-            raise W.Problem('network_path', '这是网络位置，不能作为本机文件直接打开', 403)
-    if not resolved.is_file():
+    if not _is_local_drive_path(resolved):
+        raise W.Problem('network_path', '这是网络位置，不能作为本机文件直接打开', 403)
+    if not (resolved.is_file() or (allow_dir and resolved.is_dir())):
         raise W.Problem('file_link_unavailable', '所给本机路径不是普通文件', 404)
-    if hit := baseline.hit('read', resolved):
+    owned_att = _is_owned_attachment_file(conversation_id, resolved)
+    if hit := baseline.hit('read', resolved, scoped_app_resource=owned_att):
         raise W.Problem('resource_denied', f"路径触及安全底线（{hit.get('why', '受保护路径')}），禁止打开", 403)
     thread = projects.conversation(conversation_id)
     if thread.get('readonlyEvidence') or thread.get('subtaskOf'):
@@ -146,15 +482,17 @@ def _validate_local_file_path(conversation_id, raw_path):
 
 
 def _resolve_local_file(conversation_id, raw_path, *, scope_revision='local', allow_authorize=False):
-    """在完全访问、帮我批准或本会话已授权时，允许以只读方式解析本机任意非底线绝对文件路径。"""
-    resolved = _validate_local_file_path(conversation_id, raw_path)
+    """在完全访问、帮我批准或本会话已授权时，允许以只读方式解析本机任意非底线绝对文件或目录路径。"""
+    resolved = _validate_local_file_path(conversation_id, raw_path, allow_dir=True)
+    owned_att = _is_owned_attachment_file(conversation_id, resolved)
     mode = permissions.effective_mode() if allow_authorize else permissions.profile(conversation_id)['mode']
-    parent = str(resolved.parent)
-    scope = dict(kind='local-dir-read', target=parent, label=f"本会话允许查看目录 {resolved.parent.name or parent}")
+    grant_dir = resolved if resolved.is_dir() else resolved.parent
+    parent = str(grant_dir)
+    scope = dict(kind='local-dir-read', target=parent, label=f"本会话允许查看目录 {grant_dir.name or parent}")
     if scope_revision != 'local':
         if not _local_once_allowed(conversation_id, scope_revision, resolved):
             raise W.Problem('file_link_unavailable', '本次批准不适用于这个文件', 404)
-    elif mode == 'ask' and not permissions.has_session_grant(conversation_id, scope):
+    elif mode == 'ask' and not owned_att and not permissions.has_session_grant(conversation_id, scope):
         if allow_authorize:
             approved = permissions.authorize(
                 dict(kind='open-local-file', path=str(resolved), directory=parent),
@@ -167,11 +505,12 @@ def _resolve_local_file(conversation_id, raw_path, *, scope_revision='local', al
         else:
             # 保持 404（不向被动 GET 暴露未批准文件），并用明确错误码让用户手点链接时可弹出确认。
             raise W.Problem('local_file_approval_required', '该本机文件不在当前项目目录内，确认后可只读打开', 404)
-    return scope_revision, {'resourceId': 'local', 'path': parent}, str(resolved), resolved
+    root_path = str(resolved) if resolved.is_dir() else str(resolved.parent)
+    return scope_revision, {'resourceId': 'local', 'path': root_path}, str(resolved), resolved
 
 
 def authorize_linked_file(body):
-    """用户手动点击外部文件链接后，在「请求批准」档下签发单次只读句柄或本会话目录只读白名单。"""
+    """用户手动点击外部文件或目录链接后，在「请求批准」档下签发单次只读句柄或本会话目录只读白名单。"""
     if (not isinstance(body, dict)
             or set(body) - {'conversationId', 'path', 'scope', '_request_id'}
             or not isinstance(body.get('conversationId'), str) or not body['conversationId']
@@ -181,8 +520,19 @@ def authorize_linked_file(body):
     if grant_scope not in {'once', 'session'}:
         raise W.Problem('workroom_arguments', '授权范围须为 once 或 session')
     conversation_id = body['conversationId']
-    resolved = _validate_local_file_path(conversation_id, body['path'])
-    parent = str(resolved.parent)
+    raw_path = body['path']
+    target = Path(raw_path).expanduser()
+    if not target.is_absolute():
+        if ('..' in target.parts or (target.anchor and not target.is_absolute())
+                or any(':' in piece for piece in target.parts if piece != target.anchor)):
+            raise W.Problem('invalid_file_link', '请提供有效的本机文件路径', 403)
+        found = _find_conversation_external_path(conversation_id, target)
+        if found is None:
+            raise W.Problem('file_link_unavailable', '当前会话未定位到该本机文件或目录', 404)
+        raw_path = str(found)
+    resolved = _validate_local_file_path(conversation_id, raw_path, allow_dir=True)
+    grant_dir = resolved if resolved.is_dir() else resolved.parent
+    parent = str(grant_dir)
     current_prof = permissions.profile(conversation_id)
     if current_prof['mode'] != 'ask':
         return linked_file(conversation_id, str(resolved), 'local', 'local')
@@ -190,7 +540,7 @@ def authorize_linked_file(body):
     grant_id = uuid.uuid4().hex
     action = dict(kind='open-local-file', path=str(resolved), directory=parent)
     encoded = json.dumps(action, sort_keys=True, ensure_ascii=False, allow_nan=False)
-    scope_obj = dict(kind='local-dir-read', target=parent, label=f"本会话允许查看目录 {resolved.parent.name or parent}")
+    scope_obj = dict(kind='local-dir-read', target=parent, label=f"本会话允许查看目录 {grant_dir.name or parent}")
     row = dict(
         id=grant_id,
         runId='manual-link-open',
@@ -237,6 +587,7 @@ def _linked_path(conversation_id, path, resource_id=None, scope_revision=None, *
     if scope_revision is not None and scope_revision != view['scopeRevision']:
         raise W.Problem('workroom_changed', '会话检出目录已变化，请重新打开链接', 409)
     matches = []
+    dir_matches = []
     if view['status'] == 'ready':
         for root in view['roots']:
             if resource_id is not None and root['resourceId'] != resource_id:
@@ -251,12 +602,31 @@ def _linked_path(conversation_id, path, resource_id=None, scope_revision=None, *
                 file = W.file_path_from_root(base, relative)
                 if file.is_file():
                     matches.append((root, relative, file))
+                elif file.is_dir():
+                    dir_matches.append((root, relative, file))
             except (W.Problem, OSError, RuntimeError):
                 continue
     if not matches:
-        # 路径不在当前绑定目录里时，如果是本机绝对路径且当前档位/授权允许，则作为本机标签页打开（受硬底线保护）。
+        if dir_matches:
+            if target.is_absolute():
+                dir_matches.sort(key=lambda match: len(Path(match[0]['path']).parts), reverse=True)
+                return view['scopeRevision'], *dir_matches[0]
+            if len(dir_matches) == 1:
+                return view['scopeRevision'], *dir_matches[0]
+            raise W.Problem('ambiguous_file_link', '多个检出目录中有同名目录，请使用完整路径', 409)
+        # 路径不在当前绑定目录里时，如果是本机绝对路径且当前档位/授权允许，则作为本机文件或目录打开（受硬底线保护）。
         if resource_id is None and target.is_absolute():
             return _resolve_local_file(conversation_id, path, allow_authorize=allow_authorize)
+        # 若模型以裸文件名（如 image.png）引用当前会话自己上传的附件，允许在所属会话的 ready 附件中定位打开。
+        if resource_id is None and not target.is_absolute() and len(target.parts) == 1:
+            owned_by_name = _find_owned_attachment_by_name(conversation_id, target.parts[0])
+            if owned_by_name is not None:
+                return _resolve_local_file(conversation_id, str(owned_by_name), allow_authorize=allow_authorize)
+        # 若模型以裸文件名或相对路径引用本会话关联过的外部目录中的文件或目录，按相同权限档位定位打开。
+        if resource_id is None and not target.is_absolute():
+            found_external = _find_conversation_external_path(conversation_id, target)
+            if found_external is not None:
+                return _resolve_local_file(conversation_id, str(found_external), allow_authorize=allow_authorize)
         if view['status'] != 'ready':
             raise W.Problem('file_link_unavailable', view['notice'], 403)
         raise W.Problem('file_link_unavailable', '当前检出目录没有这个可读取文件', 404)
@@ -269,7 +639,8 @@ def _linked_path(conversation_id, path, resource_id=None, scope_revision=None, *
 
 def _check_link_scope(conversation_id, scope_revision, base, relative, file):
     if scope_revision == 'local' or scope_revision.startswith('local:'):
-        if baseline.hit('read', file) or not file.is_file():
+        owned_att = _is_owned_attachment_file(conversation_id, file)
+        if baseline.hit('read', file, scoped_app_resource=owned_att) or not (file.is_file() or file.is_dir()):
             raise W.Problem('file_link_unavailable', '本机文件已不可读取', 403)
         return
     if (context(conversation_id)['scopeRevision'] != scope_revision
@@ -279,15 +650,24 @@ def _check_link_scope(conversation_id, scope_revision, base, relative, file):
 
 # Shell association must only open data. Source and script files can be viewed
 # in Modot or passed to an application explicitly selected by the user.
-_DEFAULT_OPEN = frozenset(('txt log md markdown csv tsv json ts tsx css xml yaml yml toml '
-                           'pdf rtf docx xlsx pptx odt ods odp png jpg jpeg gif webp bmp ico tif tiff '
-                           'mp3 wav ogg flac m4a mp4 webm mov mkv').split())
+_DEFAULT_OPEN = frozenset(('txt log md markdown csv tsv json ts tsx css xml yaml yml toml ini cfg conf '
+                           'html htm svg epub srt ass vtt sha256 sha1 md5 '
+                           'pdf rtf doc docx xls xlsx ppt pptx odt ods odp '
+                           'zip rar 7z tar gz tgz bz2 xz '
+                           'png jpg jpeg gif webp bmp ico tif tiff avif '
+                           'mp3 wav ogg flac m4a aac mp4 webm mov mkv avi m4v').split())
 
 
 def linked_file(conversation_id, path, resource_id=None, scope_revision=None, *, allow_authorize=False):
     scope_revision, root, relative, file = _linked_path(
         conversation_id, path, resource_id, scope_revision, allow_authorize=allow_authorize,
     )
+    if file.is_dir():
+        read_rel = '.' if root['resourceId'] == 'local' else relative
+        _check_link_scope(conversation_id, scope_revision, root['path'], read_rel, file)
+        return dict(conversationId=conversation_id, resourceId=root['resourceId'], path=relative,
+                    scopeRevision=scope_revision, revision='', mode='directory', mimeType='inode/directory',
+                    absolutePath=str(file), defaultOpen=True)
     workspace = {'path': root['path']}
     read_rel = file.name if root['resourceId'] == 'local' else relative
     revision = ''
@@ -329,6 +709,8 @@ def linked_file_content(conversation_id, path, resource_id, scope_revision, abso
     scope_revision, root, relative, file = _linked_path(conversation_id, lookup_path, resource_id, scope_revision)
     if Path(absolute_path).resolve() != file:
         raise W.Problem('workroom_changed', '文件位置已变化，请重新打开链接', 409)
+    if file.is_dir():
+        raise W.Problem('file_link_unavailable', '目录不能按文件内容读取，请在文件管理器中打开', 400)
     read_rel = file.name if root['resourceId'] == 'local' else relative
     workspace = {'path': root['path']}
     try:

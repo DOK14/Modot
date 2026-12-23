@@ -2,7 +2,7 @@ import { useUiLanguage } from "./UiLanguage";
 import type { PermissionMode } from "./ComposerPermissions";
 import { useLayoutEffect, useRef, type ReactNode, type RefObject } from "react";
 import { useApplicationSettings } from "./ApplicationSettings";
-import type { Project } from "./generated";
+import type { EngineBinding, Project } from "./generated";
 import { groupSidebarConversations } from "./conversationSidebarGroups";
 import { UiIcon, type UiIconName } from "./UiIcon";
 import { ModotBrandMark } from "./ModotBrandMark";
@@ -19,7 +19,7 @@ export type ConversationSetup = {
 };
 export type CreationAttempt = {
   id: string;
-  body: ConversationSetup & { permissionMode?: PermissionMode; confirmFullAccess?: boolean; sandboxDraft?: boolean };
+  body: ConversationSetup & { permissionMode?: PermissionMode; confirmFullAccess?: boolean; sandboxDraft?: boolean; engineBinding?: EngineBinding };
   worktreeResourceId?: string;
   worktreeSource?: WorktreeSource;
   firstMessage?: string;

@@ -117,3 +117,18 @@
   opacity: 0.5;
   cursor: not-allowed;
 }
+
+.context-cli-footer {
+  display: grid;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border-hairline);
+  text-align: start;
+}
+
+.context-cli-footer small {
+  color: var(--fg-muted);
+  font-size: var(--text-2xs);
+  line-height: 1.45;
+}

@@ -173,18 +173,33 @@ async function run() {
     assert.ok(thumbLoaded, "pasted PNG thumbnail must load without CSP block");
     await js("document.querySelector('.legacy-composer .message-attachment[data-kind=\"image\"]:not([data-pending=\"true\"]) button.attachment-thumbnail').click()");
     const fullLoaded = await wait(() => js(`(() => {
-      const dialog = document.querySelector('dialog.legacy-tool-dialog[open]');
+      const dialog = document.querySelector('dialog.is-floating-viewer[open]');
       const img = dialog?.querySelector('.image-viewport img');
+      const dock = dialog?.querySelector('.image-floating-dock');
       const alert = dialog?.querySelector('[role="alert"]');
       if (alert) return {error: alert.textContent};
-      return img && img.complete && img.naturalWidth === 8 ? {ok: true, src: img.src} : null;
+      if (!dialog || !img || !dock || !img.complete || img.naturalWidth !== 8) return null;
+      const dialogStyle = getComputedStyle(dialog);
+      const dockRect = dock.getBoundingClientRect();
+      return {
+        ok: true,
+        src: img.src,
+        backgroundColor: dialogStyle.backgroundColor,
+        borderTopWidth: dialogStyle.borderTopWidth,
+        hasHeader: !!dialog.querySelector('header'),
+        dockNearBottom: dockRect.bottom > window.innerHeight * 0.65,
+      };
     })()`), 10000);
     assert.equal(fullLoaded.ok, true, "pasted PNG full preview must load cleanly: " + JSON.stringify(fullLoaded));
-    await js("document.querySelector('dialog.legacy-tool-dialog[open] .tool-title-close').click()");
-    await wait(() => js("!document.querySelector('dialog.legacy-tool-dialog[open]')"));
+    assert.equal(fullLoaded.backgroundColor, "rgba(0, 0, 0, 0)", "floating image viewer must be frameless and transparent");
+    assert.equal(fullLoaded.borderTopWidth, "0px");
+    assert.equal(fullLoaded.hasHeader, false, "floating image viewer must not render a boxed modal header");
+    assert.equal(fullLoaded.dockNearBottom, true, "floating controls dock must sit near the bottom");
+    await js("document.querySelector('dialog.is-floating-viewer[open] .image-floating-close').click()");
+    await wait(() => js("!document.querySelector('dialog.is-floating-viewer[open]')"));
     await js("document.querySelector('.legacy-composer .message-attachment[data-kind=\"image\"] .attachment-remove').click()");
     await wait(() => js("!document.querySelector('.legacy-composer .message-attachment[data-kind=\"image\"]')"));
-    console.log("PASS pasted PNG thumbnail and full preview render cleanly under CSP");
+    console.log("PASS pasted PNG thumbnail and frameless floating preview render cleanly under CSP");
 
     // 3. 验证复制渲染态 HTML（含标题、表格、代码块和语言标签/复制按钮）粘贴后自动还原为 GFM Markdown 并正确排版预览。
     const copiedSource = 'message = """first  \n\n\nlast"""';

@@ -41,6 +41,7 @@ class StandaloneRunner(unittest.TestCase):
         self.session = self.data / "runs" / "cli-explicit"
         self.requests = []
         self.catalogue_requests = 0
+        self.catalogue = {"id": MODEL, "context_window": 131072, "max_output_tokens": 1024}
         self.responses = deque()
 
         test = self
@@ -49,8 +50,8 @@ class StandaloneRunner(unittest.TestCase):
             def log_message(self, *_):
                 pass
 
-            def send(self, content_type, body):
-                self.send_response(200)
+            def send(self, content_type, body, status=200):
+                self.send_response(status)
                 self.send_header("Content-Type", content_type)
                 self.end_headers()
                 self.wfile.write(body.encode("utf-8"))
@@ -60,9 +61,7 @@ class StandaloneRunner(unittest.TestCase):
                     self.send_error(404)
                     return
                 test.catalogue_requests += 1
-                self.send("application/json", json.dumps({"data": [
-                    {"id": MODEL, "context_window": 131072, "max_output_tokens": 1024},
-                ]}))
+                self.send("application/json", json.dumps({"data": [test.catalogue]}))
 
             def do_POST(self):
                 if self.path != "/v1/chat/completions":
@@ -70,10 +69,18 @@ class StandaloneRunner(unittest.TestCase):
                     return
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 test.requests.append(body)
+                ceiling = test.catalogue["max_output_tokens"]
+                if body.get("max_tokens", 0) > ceiling:
+                    self.send("application/json", json.dumps({"error": {
+                        "type": "invalid_request_error", "message": f"max_tokens must be <= {ceiling}",
+                    }}), 400)
+                    return
                 if not test.responses:
                     self.send_error(400, "Unexpected extra model call")
                     return
                 delta = test.responses.popleft()
+                if callable(delta):
+                    delta = delta()
                 finish = "tool_calls" if "tool_calls" in delta else "stop"
                 if body.get("stream"):
                     frame = {"model": MODEL, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
@@ -185,6 +192,33 @@ class StandaloneRunner(unittest.TestCase):
         self.assertTrue((self.root / "follow-up.json").is_file())
         self.assertTrue(any(row.get("run_id") == current["run_id"] and row.get("act") == "say"
                             and row.get("text") == response for row in self.events(self.session)))
+
+    def test_output_limit_changes_after_write_retries_only_rejected_request(self):
+        self.task.write_text("生成一次文件，并报告结果。", encoding="utf-8")
+        self.env["HARNESS_MAXTOK"] = "16384"
+        self.catalogue["max_output_tokens"] = 8192
+
+        def write_then_change_catalogue():
+            self.catalogue.update(context_window=65536, max_output_tokens=2048)
+            return tool_call("fixture-write", "write_file", path="once.txt", content="only once")
+
+        self.responses.extend([write_then_change_catalogue, {"content": "写入成功。"}])
+        self.cli("--task", self.task, "--session", self.session, "--cwd", self.work,
+                 "--out", self.work / "answer.md")
+        self.assertEqual([req["max_tokens"] for req in self.requests], [8192, 8192, 2048])
+        self.assertEqual(self.requests[1]["messages"], self.requests[2]["messages"])
+        receipts = [m for m in self.requests[2]["messages"] if m.get("tool_call_id") == "fixture-write"]
+        self.assertEqual(len(receipts), 1)
+        writes = [event for event in self.events(self.session)
+                  if event.get("act") == "tool" and event.get("tool") == "write_file"]
+        self.assertEqual(len(writes), 1)
+        self.assertTrue(writes[0]["ok"])
+        self.assertEqual((self.work / "once.txt").read_text("utf-8"), "only once")
+        self.assertEqual(self.catalogue_requests, 2)
+        self.responses.append({"content": "重开成功。"})
+        self.cli("--task", self.task, "--cwd", self.work, "--out", self.work / "again.md", "--no-stream")
+        self.assertEqual(self.catalogue_requests, 2)
+        self.assertEqual(self.requests[-1]["max_tokens"], 2048)
 
     def test_two_sessions_share_one_cold_catalogue_lookup_but_send_separate_prompts(self):
         self.task.write_text("核对连接。", encoding="utf-8")

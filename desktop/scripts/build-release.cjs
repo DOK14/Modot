@@ -3,16 +3,20 @@
 const path = require("node:path");
 const fs = require("node:fs");
 const { spawnSync } = require("node:child_process");
-const { prepare } = require("./prepare-python.cjs");
+const { prepare, loadProductConfig } = require("./prepare-python.cjs");
 const { verifyReleaseBackend } = require("./verify-release-backend.cjs");
 const desktop = path.resolve(__dirname, "..");
-const signed = process.argv.includes("--signed");
-const thumbprint = process.env.MODOT_SIGNING_THUMBPRINT || "";
-if (signed && !/^[0-9a-f]{40}$/i.test(thumbprint)) throw Error("Set the intended code-signing certificate thumbprint for a public build.");
+const pilot = process.argv.includes("--pilot");
+function argValue(flag) {
+  const idx = process.argv.indexOf(flag);
+  return idx >= 0 && idx + 1 < process.argv.length ? process.argv[idx + 1] : null;
+}
+const explicitProductPath = argValue("--product-config");
+const productConfig = explicitProductPath ? loadProductConfig(explicitProductPath) : null;
 const renderer = path.join(desktop, "renderer-v2");
 for (const args of [
   [path.join(renderer, "node_modules", "typescript", "bin", "tsc"), "--noEmit"],
-  [path.join(renderer, "node_modules", "vite", "bin", "vite.js"), "build", "--configLoader", "runner"],
+  [path.join(renderer, "node_modules", "vite", "bin", "vite.js"), "build"],
 ]) {
   const result = spawnSync(process.execPath, args, {
     cwd: renderer,
@@ -29,10 +33,13 @@ fs.mkdirSync(outputParent, { recursive: true });
 const output = fs.mkdtempSync(
   path.join(outputParent, "release-build-"),
 );
-const stage = prepare(false, output);
+const stage = prepare({ pilot, productConfig, releaseOutput: output });
 const mode = process.argv.includes("--nsis")
   ? ["--win", "nsis", "--x64"]
   : ["--dir", "--win", "--x64"];
+const builderCfg = productConfig?.builderConfig
+  ? path.resolve(desktop, productConfig.builderConfig)
+  : path.join(desktop, pilot ? "electron-builder.pilot.yml" : "electron-builder.yml");
 const args = [
   path.join(
     desktop,
@@ -45,7 +52,7 @@ const args = [
   ...mode,
   "--publish", "never",
   "--config",
-  path.join(desktop, "electron-builder.yml"),
+  builderCfg,
   "--config.directories.app=" + stage,
   "--config.directories.output=" + output,
 ];
@@ -53,9 +60,7 @@ if (process.env.HARNESS_ELECTRON_DIST)
   args.push(
     "--config.electronDist=" + path.resolve(process.env.HARNESS_ELECTRON_DIST),
   );
-if (signed) args.push("--config.forceCodeSigning=true", "--config.win.signtoolOptions.certificateSha1=" + thumbprint,
-  "--config.win.signtoolOptions.rfc3161TimeStampServer=https://timestamp.digicert.com");
-else args.push("--config.win.signtoolOptions.sign=" + path.join(__dirname, "unsigned-build.cjs"));
+const exeName = productConfig?.exeName || (pilot ? "Modot Pilot.exe" : "Harness.exe");
 const result = spawnSync(process.execPath, ["--require", path.join(__dirname, "windows-package-io.cjs"), ...args], {
   cwd: desktop,
   env: {
@@ -65,27 +70,18 @@ const result = spawnSync(process.execPath, ["--require", path.join(__dirname, "w
       path.delimiter +
       (process.env.PATH || ""),
     CSC_IDENTITY_AUTO_DISCOVERY: "false",
-    HARNESS_BUILD_EXE: path.join(output, "win-unpacked", "Modot Preview.exe"),
+    HARNESS_BUILD_EXE: path.join(output, "win-unpacked", exeName),
   },
   stdio: "inherit",
   windowsHide: true,
 });
 if (result.status === 0)
-  verifyReleaseBackend(path.join(output, "win-unpacked", "resources", "app.asar.unpacked"));
+  verifyReleaseBackend(path.join(output, "win-unpacked", "resources", "app.asar.unpacked"), undefined, {
+    extraLoopModules: productConfig?.extraVerifyModules || [],
+  });
 fs.writeFileSync(
   path.join(output, "build-source.json"),
   JSON.stringify({ stage, exitCode: result.status }, null, 2),
 );
-if (signed && result.status === 0) {
-  const files = [path.join(output, "win-unpacked", "Modot Preview.exe"),
-    ...fs.readdirSync(output).filter(name => name.endsWith("-Setup.exe")).map(name => path.join(output, name))];
-  if (files.length !== 2) throw Error("Expected both the application and installer");
-  for (const file of files) {
-    const verify = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-File",
-      path.join(__dirname, "verify-signature.ps1"), "-Path", file, "-Thumbprint", thumbprint],
-      { stdio: "inherit", windowsHide: true });
-    if (verify.status !== 0) throw Error("Publisher verification failed");
-  }
-}
 console.log(JSON.stringify({ stage, output, exitCode: result.status }));
 process.exitCode = result.status || (result.error ? 1 : 0);

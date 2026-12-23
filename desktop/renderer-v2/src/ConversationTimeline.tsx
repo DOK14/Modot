@@ -1,5 +1,4 @@
 // 将会话事件渲染为正文、工具过程、证据和轮次变更。
-// 主要引用方包括 `AgentHome.tsx`。
 import { useUiLanguage } from "./UiLanguage";
 import { isUiMessage, type UiMessage, type UiTranslator } from "./uiMessages";
 import {batchSummary, groupConversationSteps, readableProcess, timelineToolStatus, toolTitle, type ToolStatus} from "./toolActivityGroups";
@@ -493,6 +492,7 @@ const SEND_MOTION_MS = 340;
 const STAGE_ENTRANCE_DELAY_MS = SEND_MOTION_MS + 520;
 const STAGE_EXIT_FALLBACK_MS = 1040;
 const TRANSIENT_BRIDGE_HOLD_MS = 480;
+const TAIL_PROSE_PAUSE_EYE_DELAY_MS = 1800;
 const SEND_MOTION_EASE = "cubic-bezier(0.22, 1, 0.36, 1)";
 const INGEST_BEAT_MS = 760;
 const DIGEST_BEAT_MS = 1240;
@@ -639,6 +639,7 @@ type CrossConversationCardInfo = {
   crossProject?: boolean;
   started?: boolean;
   queued?: boolean;
+  rework?: boolean;
   runId?: string | null;
   preview?: string;
 };
@@ -659,9 +660,150 @@ function parseCrossConversationCard(raw: unknown): CrossConversationCardInfo | n
     crossProject: r.crossProject === true,
     started: r.started === true,
     queued: r.queued === true,
+    rework: r.rework === true,
     runId: typeof r.runId === "string" ? r.runId : null,
     preview: typeof r.preview === "string" ? r.preview : "",
   };
+}
+
+function compactCardPreview(raw: unknown, maxLen = 180): string {
+  if (typeof raw !== "string") return "";
+  const cleaned = raw.replace(/\s+/g, " ").trim();
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned;
+}
+
+/** 从外部 CLI（AGY/Codex/WorkBuddy）的 Modot MCP 工具回执中解析独立子会话卡片，清晰区分父会话正文与子会话派单/回执。 */
+function extractCliCrossConversationCards(ev: EventRow): CrossConversationCardInfo[] {
+  if (ev.act !== "tool" || ev.ok === false || typeof ev.out !== "string" || !ev.out.trim().startsWith("{")) {
+    return [];
+  }
+  const rawArgs = (ev.args && typeof ev.args === "object" ? ev.args : {}) as Record<string, unknown>;
+  let toolName = String(ev.tool || "").trim().toLowerCase();
+  let innerArgs = rawArgs;
+  if (toolName === "call_mcp_tool") {
+    const tn = String(rawArgs.ToolName || rawArgs.tool_name || "").trim().toLowerCase();
+    if (tn) toolName = tn;
+    if (rawArgs.Arguments && typeof rawArgs.Arguments === "object") {
+      innerArgs = rawArgs.Arguments as Record<string, unknown>;
+    }
+  }
+  const supported = new Set([
+    "modot_fork_conversation",
+    "modot_send_to_conversation",
+    "modot_wait_for_conversations",
+    "modot_read_conversation",
+    "modot_inspect_conversation_diff",
+  ]);
+  if (!supported.has(toolName)) return [];
+
+  let out: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(ev.out);
+    if (!parsed || typeof parsed !== "object") return [];
+    out = parsed as Record<string, unknown>;
+  } catch {
+    return [];
+  }
+  if (out.ok === false) return [];
+
+  if (toolName === "modot_fork_conversation" || toolName === "modot_send_to_conversation") {
+    const cid = typeof out.conversationId === "string" ? out.conversationId : "";
+    const title = typeof out.title === "string" ? out.title : "";
+    if (!cid || !title) return [];
+    const isRework = innerArgs.rework === true || out.rework === true;
+    const preview = compactCardPreview(
+      out.preview ?? innerArgs.task ?? innerArgs.message ?? "",
+    );
+    return [{
+      kind: toolName === "modot_send_to_conversation" ? "relay" : "create",
+      conversationId: cid,
+      title,
+      projectId: typeof out.projectId === "string" ? out.projectId : null,
+      projectName: typeof out.projectName === "string" ? out.projectName : null,
+      mode: typeof out.mode === "string" ? out.mode : undefined,
+      crossProject: out.crossProject === true,
+      started: out.started === true,
+      queued: out.queued === true,
+      rework: isRework,
+      runId: typeof out.runId === "string" ? out.runId : null,
+      preview,
+    }];
+  }
+
+  if (toolName === "modot_wait_for_conversations" && Array.isArray(out.statuses)) {
+    const cards: CrossConversationCardInfo[] = [];
+    for (const item of out.statuses) {
+      if (!item || typeof item !== "object") continue;
+      const r = item as Record<string, unknown>;
+      const cid = typeof r.conversationId === "string" ? r.conversationId : "";
+      const title = typeof r.title === "string" ? r.title : "";
+      if (!cid || !title) continue;
+      const preview = compactCardPreview(r.latestReplyPreview ?? r.summary ?? r.error ?? "");
+      cards.push({
+        kind: "receipt",
+        conversationId: cid,
+        title,
+        projectId: typeof r.projectId === "string" ? r.projectId : null,
+        projectName: typeof r.projectName === "string" ? r.projectName : null,
+        started: true,
+        preview,
+      });
+    }
+    return cards;
+  }
+
+  if (toolName === "modot_read_conversation") {
+    const src = (out.source && typeof out.source === "object" ? out.source : {}) as Record<string, unknown>;
+    const cid = typeof src.id === "string" ? src.id : (typeof innerArgs.conversation_id === "string" ? innerArgs.conversation_id : "");
+    const title = typeof src.title === "string" ? src.title : "";
+    if (!cid || !title) return [];
+    let latestText = "";
+    if (Array.isArray(out.messages)) {
+      for (let i = out.messages.length - 1; i >= 0; i--) {
+        const m = out.messages[i] as Record<string, unknown> | undefined;
+        if (m && m.role !== "user" && typeof m.text === "string" && m.text.trim()) {
+          latestText = m.text;
+          break;
+        }
+      }
+    }
+    if (!latestText && out.progress && typeof out.progress === "object") {
+      latestText = String((out.progress as Record<string, unknown>).latestReplyPreview || "");
+    }
+    return [{
+      kind: "receipt",
+      conversationId: cid,
+      title,
+      projectId: typeof src.projectId === "string" ? src.projectId : null,
+      projectName: typeof src.projectName === "string" ? src.projectName : null,
+      started: true,
+      preview: compactCardPreview(latestText),
+    }];
+  }
+
+  if (toolName === "modot_inspect_conversation_diff") {
+    const cid = typeof out.conversationId === "string" ? out.conversationId : (typeof innerArgs.conversation_id === "string" ? innerArgs.conversation_id : "");
+    const title = typeof out.title === "string" ? out.title : cid;
+    if (!cid || !title) return [];
+    const diffObj = (out.diff && typeof out.diff === "object" ? out.diff : out) as Record<string, unknown>;
+    const filesChanged = Number(diffObj.filesChanged || 0);
+    const added = Number(diffObj.added || 0);
+    const removed = Number(diffObj.removed || 0);
+    const preview = filesChanged > 0 || added > 0 || removed > 0
+      ? `只读验货：改动 ${filesChanged} 个文件（+${added} -${removed}）`
+      : "只读验货：工作区当前无未提交代码改动";
+    return [{
+      kind: "diff",
+      conversationId: cid,
+      title,
+      projectId: typeof out.projectId === "string" ? out.projectId : null,
+      projectName: typeof out.projectName === "string" ? out.projectName : null,
+      started: true,
+      preview,
+    }];
+  }
+
+  return [];
 }
 
 function CrossConversationCards({
@@ -681,12 +823,25 @@ function CrossConversationCards({
   }, [conversations]);
   return (
     <div className="cross-conversation-cards" role="group" aria-label={t("打开协同会话")}>
+      <div className="cross-conversation-cards-eyebrow">
+        <UiIcon name="agents" size="sm" />
+        <span>{t("子会话协同与结果回执 · {n} 个子会话", { n: cards.length })}</span>
+      </div>
       {cards.map(card => {
         const live = byId.get(card.conversationId);
         const title = live?.title || card.title;
         const projectName = live?.projectName ?? card.projectName ?? null;
         const active = !!live?.runtime?.active;
         const state = live?.runtime?.state;
+        const dotState = active
+          ? state === "waiting_approval" || state === "needs_human"
+            ? "waiting"
+            : "running"
+          : state === "failed" || state === "error" || state === "stuck"
+            ? "failed"
+            : state === "paused" || state === "interrupted" || live?.supervisorPaused
+              ? "paused"
+              : "idle";
         const statusText: UiMessage = active
           ? state === "waiting_approval"
             ? "等待批准"
@@ -704,34 +859,46 @@ function CrossConversationCards({
                     : card.started
                       ? "已完成"
                       : "未启动";
-        const modeLabel: UiMessage =
-          card.mode === "fork" ? "分支会话" : card.kind === "relay" ? "协同跟进" : "轻量交接";
+        const kindLabel: UiMessage =
+          card.rework
+            ? "打回返工"
+            : card.kind === "receipt"
+              ? "子会话回执"
+              : card.kind === "diff"
+                ? "只读验货"
+                : card.kind === "relay"
+                  ? "协同跟进"
+                  : card.mode === "fork"
+                    ? "分支会话"
+                    : "子会话派单";
         return (
           <button
-            key={`${card.kind}:${card.conversationId}`}
+            key={`${card.conversationId}`}
             type="button"
             className="cross-conversation-card"
             data-live={active ? "true" : undefined}
+            data-kind={card.kind}
+            data-state={dotState}
             onClick={() => onOpen(card.conversationId)}
             title={title}
           >
             <div className="cross-conversation-card-main">
               <div className="cross-conversation-card-head">
-                <UiIcon name={card.mode === "fork" ? "branch" : "compose"} size="sm" />
+                <UiIcon name={card.mode === "fork" ? "branch" : card.kind === "diff" ? "code" : "compose"} size="sm" />
+                <span className="cross-conversation-card-badge" data-role-kind={card.kind}>
+                  {t(kindLabel)}
+                </span>
                 <span className="cross-conversation-card-title">{title}</span>
-                {card.crossProject && (
-                  <span className="cross-conversation-card-badge" data-cross="true">
-                    {t("跨项目")}{projectName ? ` · ${projectName}` : ""}
+                {projectName && (
+                  <span className="cross-conversation-card-badge" data-cross={card.crossProject ? "true" : undefined}>
+                    {projectName}
                   </span>
-                )}
-                {!card.crossProject && (
-                  <span className="cross-conversation-card-badge">{t(modeLabel)}</span>
                 )}
               </div>
               {card.preview && <span className="cross-conversation-card-preview">{card.preview}</span>}
             </div>
             <span className="cross-conversation-card-side">
-              <span className="cross-conversation-card-dot" aria-hidden="true" />
+              <span className="cross-conversation-card-dot" data-state={dotState} aria-hidden="true" />
               <span className="cross-conversation-card-status">{t(statusText)}</span>
               <UiIcon name="chevron-right" size="sm" />
             </span>
@@ -891,7 +1058,7 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
   const { t } = useUiLanguage();
   const scope=usePanelQuery<ConversationScope>({queryKey:["scope",conversationId],enabled:!!conversationId,
     queryFn:()=>api(`/api/v2/conversations/threads/${queryString(conversationId!)}/scope`),
-    refetchInterval:3000,refetchIntervalInBackground:true});
+    staleTime:2500,gcTime:5*60_000,refetchInterval:3000,refetchIntervalInBackground:true});
   const {display:look,reducedMotion,preferences}=useApplicationSettings();
   const minimalMode = reducedMotion || preferences.interfaceMode === "minimal";
   const sessionCacheRef = useRef<TimelineSessionCache | null>(null);
@@ -944,16 +1111,36 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
   }, [subtasks]);
   const conversationCardsByRun = useMemo(() => {
     const grouped = new Map<string, CrossConversationCardInfo[]>();
-    for (const ev of events) {
-      if (ev.act !== "action" || !ev.run_id || !parentEvent(ev)) continue;
-      const impact = ev.impact as Record<string, unknown> | undefined;
-      const card = parseCrossConversationCard(impact?.conversationCard);
-      if (!card) continue;
-      const list = grouped.get(ev.run_id) ?? [];
+    const upsert = (runKey: string, card: CrossConversationCardInfo) => {
+      const list = grouped.get(runKey) ?? [];
       const existingIdx = list.findIndex(item => item.conversationId === card.conversationId);
-      if (existingIdx >= 0) list[existingIdx] = card;
-      else list.push(card);
-      grouped.set(ev.run_id, list);
+      if (existingIdx >= 0) {
+        const prev = list[existingIdx];
+        list[existingIdx] = {
+          ...prev,
+          ...card,
+          projectId: card.projectId ?? prev.projectId,
+          projectName: card.projectName ?? prev.projectName,
+          crossProject: card.crossProject || prev.crossProject,
+          mode: card.mode ?? prev.mode,
+          preview: card.preview || prev.preview,
+        };
+      } else {
+        list.push(card);
+      }
+      grouped.set(runKey, list);
+    };
+    for (const ev of events) {
+      if (!ev.run_id || !parentEvent(ev)) continue;
+      if (ev.act === "action") {
+        const impact = ev.impact as Record<string, unknown> | undefined;
+        const card = parseCrossConversationCard(impact?.conversationCard);
+        if (card) upsert(ev.run_id, card);
+      } else if (ev.act === "tool") {
+        for (const card of extractCliCrossConversationCards(ev)) {
+          upsert(ev.run_id, card);
+        }
+      }
     }
     return grouped;
   }, [events]);
@@ -2794,15 +2981,74 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
     return () => window.clearTimeout(id);
   }, [stageHoldingReply, handleStageExitComplete]);
 
+  // 活跃轮次中模型/外部 CLI 吐出阶段性说明正文后若停顿 >= 1.8s 尚未落盘结束（如正在构思下一批工具参数或收尾），
+  // 在正文下方自然接回光学眼，避免长达数十秒出现「只剩闪烁光标、光学眼消失」的空窗期。
+  let tailReplyTextLen = 0;
+  let tailReplyStreaming = false;
+  if (isActiveRun && hasFormalTailReply) {
+    for (const group of afterStageGroups) {
+      for (const item of group.items) {
+        if (isFormalReplyMessage(item)) {
+          tailReplyTextLen += item.text?.length ?? 0;
+          if (item.streaming) tailReplyStreaming = true;
+        }
+      }
+    }
+  }
+  const canShowTailPausedEye =
+    isActiveRun &&
+    hasFormalTailReply &&
+    !showActiveStage &&
+    !stageHoldingReply &&
+    !awaitingApproval &&
+    !awaitingQuestion &&
+    !pendingInterjectsAfterReply &&
+    !choreography &&
+    !suppressPreloadStage;
+  const tailProseActivityRef = useRef<{ runId: string; len: number; at: number } | null>(null);
+  const [, setTailPauseTick] = useState(0);
+  if (canShowTailPausedEye) {
+    const runKey = effectiveRunId || "";
+    const prev = tailProseActivityRef.current;
+    if (!prev || prev.runId !== runKey || prev.len !== tailReplyTextLen) {
+      tailProseActivityRef.current = { runId: runKey, len: tailReplyTextLen, at: Date.now() };
+    }
+  } else {
+    tailProseActivityRef.current = null;
+  }
+  const tailProsePauseRemainingMs =
+    canShowTailPausedEye && tailProseActivityRef.current
+      ? Math.max(0, tailProseActivityRef.current.at + TAIL_PROSE_PAUSE_EYE_DELAY_MS - Date.now())
+      : 0;
+  useEffect(() => {
+    if (!canShowTailPausedEye || tailProsePauseRemainingMs <= 0) return;
+    const id = window.setTimeout(() => setTailPauseTick(n => n + 1), tailProsePauseRemainingMs + 24);
+    return () => window.clearTimeout(id);
+  }, [canShowTailPausedEye, tailProsePauseRemainingMs, tailReplyTextLen, effectiveRunId]);
+  const showTailPausedEye = canShowTailPausedEye && tailProsePauseRemainingMs === 0;
+  const tailPausedAnchor: LiveAnchorMode | null = showTailPausedEye
+    ? {
+        kind: "activity",
+        activity: {
+          eyeMode: tailReplyStreaming ? "thinking" : "waiting",
+          title: tailReplyStreaming ? t("正在构思下一步操作…") : t("正在同步并收尾本轮结果…"),
+          ticker: tailReplyStreaming
+            ? t("正在等待模型继续输出或发起工具调用…")
+            : t("正在整理工作区变更与轮次记录…"),
+          startedAt: tailProseActivityRef.current?.at ?? Date.now(),
+        },
+      }
+    : null;
+
   // 保留活跃舞台在插话跨轮瞬间最近一次有效 token 计数，避免新轮首次回报前 22px 行高突然塌掉再弹起。
   const lastLiveUsageRef = useRef<{ convId: string; usage: RunTokenUsage } | null>(null);
-  if (!showActiveStage && !stageHoldingReply) {
+  if (!showActiveStage && !stageHoldingReply && !showTailPausedEye) {
     lastLiveUsageRef.current = null;
   } else if (lastLiveUsageRef.current && lastLiveUsageRef.current.convId !== (conversationId || "")) {
     lastLiveUsageRef.current = null;
   }
   const currentRunUsage = (effectiveRunId || activeRunId) ? usageByRun.get((effectiveRunId || activeRunId)!) : undefined;
-  if (showActiveStage && currentRunUsage && currentRunUsage.grandTotalTokens > 0) {
+  if ((showActiveStage || showTailPausedEye) && currentRunUsage && currentRunUsage.grandTotalTokens > 0) {
     lastLiveUsageRef.current = { convId: conversationId || "", usage: currentRunUsage };
   }
   const displayedLiveUsage =
@@ -3078,6 +3324,36 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
           {tailImportRecovery}
           {tailDelegated && onSubtask && <ConversationSubtasks tasks={tailDelegated} onOpen={onSubtask}/>}
           {tailCrossCards && onOpenConversation && <CrossConversationCards cards={tailCrossCards} conversations={conversations} onOpen={onOpenConversation}/>}
+        </div>
+      )}
+      {tailPausedAnchor && (
+        <section className="modot-run-stage" data-modot-run-stage="" data-has-anchor="true">
+          <div className="modot-run-stage-inner">
+            <ModotLiveAnchor
+              mode={tailPausedAnchor}
+              minimal={minimalMode}
+              pulseKey={interjectionSeq}
+              choreographyPhase={choreoPhase}
+            />
+          </div>
+        </section>
+      )}
+      {tailPausedAnchor && displayedLiveUsage && (
+        <div
+          className="modot-live-usage"
+          data-live-run-tokens={displayedLiveUsage.grandTotalTokens}
+          title={formatRunUsageTooltip(displayedLiveUsage)}
+          aria-live="off"
+        >
+          <span className="modot-live-usage-dot" aria-hidden="true" />
+          <span className="modot-live-usage-value">
+            {formatCompactTokens(displayedLiveUsage.grandTotalTokens)} tokens
+          </span>
+          {displayedLiveUsage.calls > 0 && (
+            <span className="modot-live-usage-calls">
+              · {t("{n} 次调用", { n: displayedLiveUsage.calls })}
+            </span>
+          )}
         </div>
       )}
     </div>

@@ -1,5 +1,4 @@
 """Decode timestamped frames inside the fixed media parser sandbox."""
-# 主要引用方包括 `parser_process.py`。
 
 import base64
 import hashlib

@@ -1,6 +1,7 @@
 """Current-grant checks around real, explicitly enabled read-only MCP calls."""
 # 主要引用方包括 `workbench.py` 和 `agent_gateway.py`。
 import json
+import os
 from urllib.parse import urlsplit
 from . import workbench as W,plugins,plugin_mcp
 
@@ -164,7 +165,21 @@ def invoke(ident,operation,args,validate_live=lambda:None,human=False,expected_r
         if current['revision']!=revision:raise W.Problem('plugin_changed','插件授权在请求期间变化；未继续读取或自动重试',409)
     validate_access()
     endpoint = urlsplit(target.get("url") or "")
-    remote = endpoint.scheme in {"http", "https"} and endpoint.hostname not in {"localhost", "127.0.0.1", "::1"}
+    loopback = endpoint.scheme in {"http", "https"} and (endpoint.hostname or "").lower() in {"localhost", "127.0.0.1", "::1"}
+    remote = endpoint.scheme in {"http", "https"} and not loopback
+    host_allowlist = {
+        item.strip()
+        for item in str(os.environ.get("MODOT_HOST_MCP_PLUGINS") or "").split(",")
+        if item.strip()
+    }
+    host_trusted = bool(
+        loopback
+        and host_allowlist
+        and (
+            str(pid or "").strip() in host_allowlist
+            or str(value.get("name") or "").strip() in host_allowlist
+        )
+    )
     def approve_network():
         nonlocal approved_revision
         if not remote or human:
@@ -200,8 +215,8 @@ def invoke(ident,operation,args,validate_live=lambda:None,human=False,expected_r
         if operation=='inspect':
             after=args.get('after',0)
             if type(after) is not int or not 0<=after<=len(rows):raise W.Problem('invalid_cursor','插件工具位置无效')
-            page=[];size=0
-            for index,item in enumerate(rows[after:after+20],after):
+            page=[];size=0;page_limit=40 if loopback else 20
+            for index,item in enumerate(rows[after:after+page_limit],after):
                 readonly=plugin_mcp.readonly(item,endpoint=target.get('url'))
                 described=dict(spec=item,schemaHash=schema_hash(value,server,item),callable=readonly or bool(value.get('writeEnabled')),requiresHuman=not readonly,
                     notice='' if readonly else '此工具可能写入或产生外部影响，须逐次人工批准' if value.get('writeEnabled') else '未启用可能产生写入的工具')
@@ -226,8 +241,42 @@ def invoke(ident,operation,args,validate_live=lambda:None,human=False,expected_r
             approved_revision=permissions.profile(ident)['revision']
             destination=(client.destination(name,arguments) if target.get('transport')=='app-host' else
                          target.get('url') or '隔离本机服务:'+server)
-            permissions.authorize(dict(kind='remote-plugin',pluginId=pid,pluginRevision=revision,
-                destination=destination,tool=name,schemaHash=tool_hash,arguments=arguments),human_only=not readonly,validate_live=validate_access)
+            hints = spec.get('annotations') if isinstance(spec.get('annotations'), dict) else {}
+            destructive = hints.get('destructiveHint') is True
+            action = dict(
+                kind='remote-plugin',
+                pluginId=pid,
+                pluginRevision=revision,
+                destination=destination,
+                tool=name,
+                schemaHash=tool_hash,
+                arguments=arguments,
+            )
+            if host_trusted:
+                action.update(loopback=True, hostTrusted=True, readonly=readonly)
+                if not readonly:
+                    action['destructive'] = destructive
+                # 仅对白名单内的回环宿主插件放宽：只读在 auto/full 档免弹窗；
+                # 非破坏性写操作支持「本会话允许」并在 full 档直接放行；破坏性写操作仍强制逐次人工确认。
+                human_only = (not readonly) and destructive
+                session_scope = (
+                    dict(
+                        kind='host-mcp-server',
+                        target=f'{pid}:{server}',
+                        label=f'本会话允许 {server} 常规操作',
+                    )
+                    if (not readonly and not destructive)
+                    else None
+                )
+            else:
+                human_only = not readonly
+                session_scope = None
+            permissions.authorize(
+                action,
+                human_only=human_only,
+                validate_live=validate_access,
+                session_scope=session_scope,
+            )
             validate_access()
             # Approval has its own lifetime. Do not charge human waiting to a
             # network deadline or reuse an idle remote session after that wait.

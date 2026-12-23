@@ -22,7 +22,7 @@ const anchorSelector = "[data-conversation-item-id]";
 
 function mountDesktop() {
   const {app, BrowserWindow, dialog, ipcMain} = require("electron");
-  const evidence = {electron:process.versions.electron, windows:[], shown:0, nativeDialogs:0, sends:0};
+  const evidence = {electron:process.versions.electron, windows:[], shown:0, nativeDialogs:0, sends:0, firstOlderRead:{}};
   for (const action of ["show","showInactive"]) {
     BrowserWindow.prototype[action] = () => {evidence.shown++;throw Error("Visible test window blocked");};
   }
@@ -49,6 +49,11 @@ function mountDesktop() {
   };
   const handle = ipcMain.handle.bind(ipcMain);
   ipcMain.handle = (name, callback) => handle(name, name === "workbench:request" ? (event, args) => {
+    if (args?.path?.includes("/events?")) {
+      const url = new URL(args.path, "http://localhost");
+      const before = url.searchParams.get("before_offset");
+      if (before !== null) evidence.firstOlderRead[url.pathname] ??= Number(before);
+    }
     if (args?.method === "POST" && args.path?.endsWith("/send")) {
       evidence.sends++;
       throw Error("Sending messages is forbidden in this layout test");
@@ -161,6 +166,16 @@ async function exercise(driver, data, report) {
   await viewport(1360);
   if (await driver.evaluate("document.documentElement.lang") !== "zh-CN") {
     await driver.evaluate("window.workbench.displayLanguage('zh-CN')");
+  }
+  const mode = process.env.MODOT_CHAT_LAYOUT_MODE || "normal";
+  if (mode === "minimal") {
+    await click(".application-settings-trigger");
+    await click("#tab-appearance");
+    const picker=node('[data-setting-item="interface-mode"] select');
+    await check(picker+"?.checkVisibility()", "Interface mode is available");
+    await driver.evaluate(picker+".value='minimal';"+picker+".dispatchEvent(new Event('change',{bubbles:true}))");
+    await check("document.documentElement.dataset.interfaceMode==='minimal'", "Apply minimal mode");
+    await click(".settings-dialog header button");
   }
   const a = await driver.request(threadsRoute,{title:"布局迁移验收甲"});
   const b = await driver.request(threadsRoute,{title:"布局迁移验收乙"});
@@ -348,6 +363,173 @@ async function exercise(driver, data, report) {
   await verifyDraft(dockDraft);
   await verifyPosition(beforeDock);
   report.cases.push("The same feed and composer move into the project workroom and back, retaining its draft and reading anchor");
+
+  const history = await driver.request(threadsRoute,{title:"长历史阅读"});
+  assert.equal(history.status,200);
+  const directory = path.join(data,"runs",history.body.id);
+  fs.mkdirSync(directory,{recursive:true});
+  const records = [];
+  for (let i=1;i<=220;i++) {
+    const add = (act,role,text,extra={}) => records.push({
+      act,role,text,...extra,seq:records.length+1,run_id:"reading-"+i,turn:1,
+      ts:new Date(Date.UTC(2026,11,1,8,0,i)).toISOString(),
+    });
+    add("user","user","第 "+i+" 轮问题");
+    add("agent_thought_chunk","executor",("思考 "+i+" **保留格式**\n\n").repeat(12),
+      {sessionUpdate:"agent_thought_chunk",kind:"think"});
+    const long = i===101 || i===102;
+    add("say","executor","ANSWER_"+i+"\n\n"+(long ? "长回复的下一行\n".repeat(380) : "正文 **内容**\n\n".repeat(4)));
+  }
+  fs.appendFileSync(path.join(directory,"events.jsonl"),records.map(JSON.stringify).join("\n")+"\n");
+  // The initial 500-event response already contains the first several pages.
+  report.tailBoundary = {
+    path: threadsRoute+"/"+history.body.id+"/events",
+    offset: Buffer.byteLength(records.slice(0,-500).map(JSON.stringify).join("\n")+"\n"),
+  };
+  await driver.evaluate("localStorage.setItem('workbench-v2-legacy-display',JSON.stringify({output:'type',think:'expand'}))");
+  await driver.page.call("Page.reload");
+  await check(input+"?.checkVisibility()","Reload with completed thoughts");
+  if (!await driver.evaluate(node(selectors.sidebar)+"?.checkVisibility()")) await click(nativeToggle);
+  await click('[data-conversation-id="'+history.body.id+'"] > button');
+  await check(text(selectors.feed,"ANSWER_220"),"Open the latest answer");
+  const box = "window.__thought";
+  await driver.evaluate(`(()=>{
+    const t=${box}=[...document.querySelectorAll('#feed .thought-block')].at(-1);
+    t.scrollIntoView({block:'center'}); t.scrollTop=t.scrollHeight;
+  })()`);
+  await check(box+".scrollTop>0","A completed thought can scroll");
+  const wheel = async () => {
+    const point = await driver.evaluate(`(()=>{const t=${box},r=t.getBoundingClientRect();
+      const x=Math.round(r.left+r.width/2),y=Math.round(r.top+r.height/2);
+      return {x,y,inside:t.contains(document.elementFromPoint(x,y))};})()`);
+    assert.ok(point.inside);
+    await driver.page.call("Input.dispatchMouseEvent",{type:"mouseWheel",x:point.x,y:point.y,deltaX:0,deltaY:-48});
+  };
+  const before = await driver.evaluate("["+feed+".scrollTop,"+box+".scrollTop]");
+  await wheel();
+  await check(box+".scrollTop<"+before[1],"Wheel scrolls the thought first");
+  assert.equal(await driver.evaluate(feed+".scrollTop"),before[0]);
+  await driver.evaluate(box+".scrollTop=0");
+  await draft("保持原文和阅读位置");
+  await check(box+".isConnected && "+box+".scrollTop===0 && "+feed+".scrollTop==="+before[0],"Typing retains thought and feed");
+  await wheel();
+  await check(feed+".scrollTop<"+before[0],"Wheel at the thought boundary reaches the conversation");
+  report.cases.push("Completed thoughts scroll independently, keep their position on input and hand off the wheel at the edge");
+
+  // Walk both ways. Every previous page must meet the next one without a missing or repeated turn.
+  const ids = `[...${feed}.querySelectorAll('article[data-role=user]')].map(n=>Number(n.dataset.historyRun.split('-').at(-1)))`;
+  for (const older of [true,false]) {
+    const seen = new Set(), answers = new Set();
+    for (;;) {
+      const runs = await driver.evaluate(ids);
+      assert.ok(runs.length);
+      assert.ok(runs.every((n,i)=>n===runs[0]+i));
+      if (seen.size) assert.ok(runs.some(n=>seen.has(n)),"Adjacent pages share a reading anchor");
+      runs.forEach(n=>seen.add(n));
+      const bodies = await driver.evaluate(`[...${feed}.querySelectorAll('.msg.agent .body')].map(n=>n.textContent.match(/ANSWER_(\\d+)/)?.[1]).filter(Boolean)`);
+      bodies.forEach(n=>answers.add(n));
+      const end = older ? runs[0] : runs.at(-1);
+      if (end===(older?1:220)) break;
+      await driver.evaluate(`(()=>{const f=${feed};f.scrollTop=${older?"0":"f.scrollHeight"};
+        f.dispatchEvent(new WheelEvent("wheel",{deltaY:${older?-10:10},bubbles:true}));})()`);
+      await check(ids+".at("+(older?0:-1)+")"+(older?"<":">")+end,"Advance through long history");
+    }
+    assert.equal(seen.size,220);
+    assert.equal(answers.size,220);
+  }
+  await verifyDraft("保持原文和阅读位置");
+  report.cases.push("All 220 turns remain reachable in both directions after paging long thoughts and answers");
+  await click(".history-rail-control[aria-label='本轮角色进度']");
+  const progress = 'dialog[open][aria-label="本轮角色进度"]';
+  await check(node(progress+" .turn-progress-step")+"?.checkVisibility()", "Open progress after paging");
+  await click(progress+" .tool-title-close");
+  await check("!"+node(progress),"Return from progress to the conversation");
+  await verifyDraft("保持原文和阅读位置");
+  report.cases.push("Opening progress for the first time after paging shows the current steps and retains the draft");
+
+  // The reader is in the first answer while a new reply pushes it past the line budget.
+  const reading = await driver.request(threadsRoute,{title:"阅读时收到新答复"});
+  assert.equal(reading.status,200);
+  const file = path.join(data,"runs",reading.body.id,"events.jsonl");
+  fs.mkdirSync(path.dirname(file),{recursive:true});
+  let seq = 0;
+  const answer = i => "REPLY_"+i+"\n\n"+"正文 **内容**\n\n".repeat(5)+"END_"+i;
+  function append(i, thoughts = 1, paragraphs = 12) {
+    const rows = [];
+    const add = (act,role,text) => rows.push({act,role,text,seq:++seq,turn:1,run_id:"reading-tail-"+i,at:Date.now()/1000});
+    add("user","user","阅读测试第 "+i+" 问");
+    for (let j=0;j<thoughts;j++) add("agent_thought_chunk","executor",thoughts>1?"思考中。":"思考段落\n\n".repeat(paragraphs));
+    add("say","executor",answer(i));
+    fs.appendFileSync(file,rows.map(JSON.stringify).join("\n")+"\n");
+  }
+  for (let i=1;i<=10;i++) append(i);
+  await driver.evaluate("localStorage.setItem('workbench-v2-legacy-display',JSON.stringify({output:'type',think:'collapse'}))");
+  await driver.page.call("Page.reload");
+  await check(input+"?.checkVisibility()","Reload for folded thoughts");
+  await click('[data-conversation-id="'+reading.body.id+'"] > button');
+  await check(text(selectors.feed,"END_10"),"The initial answers loaded");
+  const first = "window.__readingAnswer";
+  await driver.evaluate("(()=>{const b="+first+"="+feed+".querySelector('.msg.agent .body');"+
+    "b.scrollIntoView({block:'center'});getSelection().selectAllChildren(b.querySelector('p'))})()");
+  await check("getSelection().toString()==='REPLY_1'","Select text inside the first reply");
+  const position = await driver.evaluate(feed+".scrollTop");
+  append(11);
+  await check(node(".composer-latest")+"?.checkVisibility()","Notify about the new answer without replacing the selection");
+  assert.equal(await driver.evaluate("getSelection().toString()"),"REPLY_1");
+  assert.equal(await driver.evaluate(feed+".scrollTop"),position);
+  // Capture the Markdown at the clipboard boundary without touching the user's clipboard.
+  await driver.evaluate("(()=>{Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async s=>window.__copy=s}});"+
+    first+".closest('article').querySelector('[aria-label=\"复制 Markdown 原文\"]').click();delete navigator.clipboard})()");
+  assert.equal(await driver.evaluate("window.__copy"),answer(1));
+  await click(".composer-latest");
+  const atBottom = feed+".scrollHeight-"+feed+".scrollTop-"+feed+".clientHeight < 2";
+  await check(text(selectors.feed,"END_11")+" && "+atBottom,"Return to the actual latest reply");
+  append(12,510);
+  await check(text(selectors.feed,"END_12")+" && "+atBottom,"Keep following while a long thought arrives in two pages");
+  report.cases.push("An incoming reply preserves selected text and Markdown copy, returning to the bottom resumes following");
+
+  const jump = async i => {
+    await click('.history-rail-mark[aria-label*="阅读测试第 '+i+' 问"]');
+    await check(text(selectors.feed,"END_"+i),"A jump to the question includes its answer without a manual scroll");
+    await check("(()=>{const f="+feed+",r=f.getBoundingClientRect();return [...f.querySelectorAll('.msg.agent .body')].some(n=>"+
+      "n.innerText.includes('END_"+i+"')&&n.getBoundingClientRect().top<r.bottom&&n.getBoundingClientRect().bottom>r.top)})()",
+      "The requested reply is in view");
+  };
+  await jump(5);
+  await click('.history-rail-control[aria-label="回到最新轮次"]');
+  await check(text(selectors.feed,"END_12")+" && "+atBottom,"Return from the older question");
+  for (let i=13;i<=22;i++) append(i);
+  append(23,1,180);
+  await check(text(selectors.feed,"END_23")+" && "+atBottom,"Receive the next replies");
+  await driver.page.call("Page.reload");
+  await check(text(selectors.feed,"END_23"),"Reload with only the last 500 events cached");
+  assert.equal(await driver.evaluate(text(selectors.feed,"END_12")),false);
+  await jump(12);
+  report.cases.push("History navigation lands on the requested reply even when more than 500 thought events precede it");
+  await jump(20);
+  await driver.evaluate(feed+".dispatchEvent(new WheelEvent('wheel',{bubbles:true,deltaY:120}))");
+  await check(text(selectors.feed,"END_21")+" && "+text(selectors.feed,"END_20"),"Keep the overlap at a narrow tail");
+  await driver.evaluate(feed+".scrollTop="+feed+".scrollHeight;"+feed+".dispatchEvent(new WheelEvent('wheel',{bubbles:true,deltaY:120}))");
+  await check(text(selectors.feed,"END_23")+" && "+atBottom+" && !"+node(".composer-latest"),"Follow after reading the intervening replies");
+  report.cases.push("A long final thought does not skip intervening replies on the first wheel after a jump");
+
+  // One folded execution can span several API pages. It must not displace
+  // the only answer while the user scrolls towards the preceding question.
+  append(24,4050);
+  await driver.page.call("Page.reload");
+  await check(text(selectors.feed,"END_24"),"Open the answer after a long folded execution",20000);
+  const earlier=text(selectors.feed,"END_23");
+  const later=text(selectors.feed,"END_24");
+  await driver.evaluate("window.__blank=false; window.__watch=new MutationObserver(()=>{if(!("+earlier+"||"+later+"))window.__blank=true});"+
+    "window.__watch.observe("+feed+",{childList:true,subtree:true});"+
+    feed+".scrollTop=0;"+feed+".dispatchEvent(new WheelEvent('wheel',{bubbles:true,deltaY:-100}))");
+  await check(earlier,"A single scroll crosses the folded activity and reaches the preceding answer");
+  assert.equal(await driver.evaluate("window.__watch.disconnect();window.__blank"),false,"A folded process must not displace all answers");
+  assert.ok(await driver.evaluate(later),"Keep the answer on the far side of the fold");
+  await click(".history-rail-control[aria-label='回到最新轮次']");
+  await check(later+" && "+atBottom,"Return to the latest answer");
+  assert.equal(await driver.evaluate("document.documentElement.dataset.interfaceMode || 'normal'"),mode);
+  report.cases.push("Scrolling over 4050 folded thought chunks keeps the answer visible and reaches the preceding turn");
 }
 
 function compareGeometry(actual, expected) {
@@ -378,6 +560,7 @@ async function run() {
     out, entry:__filename,
     env:{
       HARNESS_DATA:data, HARNESS_UI:"v2", HARNESS_PYTHON:python,
+      HARNESS_SANDBOX_LIFECYCLE_ROOT:path.join(out,"lifecycle"),
       HARNESS_GIT:process.env.HARNESS_GIT, HARNESS_BASE_URL:"http://127.0.0.1:9/v1",
       HARNESS_MODEL:"not-configured", HARNESS_API_KEY:"",
       PYTHONUTF8:"1", PYTHONDONTWRITEBYTECODE:"1",
@@ -389,6 +572,9 @@ async function run() {
     await exercise(driver,data,report);
     await driver.close();
     report.offscreen = JSON.parse(fs.readFileSync(path.join(out,"offscreen.json"),"utf8"));
+    const firstRead = report.offscreen.firstOlderRead[report.tailBoundary.path];
+    assert.equal(firstRead,report.tailBoundary.offset,"Read earlier records from the cached boundary without re-fetching visible history");
+    report.cases.push("Opening older pages consumes cached events before requesting the adjacent history");
     assert.ok(report.offscreen.windows.length);
     assert.ok(report.offscreen.windows.every(window => window.offscreen && !window.visible));
     assert.equal(report.offscreen.shown+report.offscreen.nativeDialogs+report.offscreen.sends,0);

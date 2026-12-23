@@ -4,7 +4,7 @@ const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 
 // Run the shipped interpreter against the shipped backend, including lazy context imports.
-function verifyReleaseBackend(resourceRoot, interpreter) {
+function verifyReleaseBackend(resourceRoot, interpreter, { extraLoopModules = [] } = {}) {
   const root = fs.realpathSync(resourceRoot);
   const backend = path.join(root, "backend");
   const compiler = path.join(backend, "atlas-core", "compiler");
@@ -18,17 +18,21 @@ function verifyReleaseBackend(resourceRoot, interpreter) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     !/^(HARNESS_|MODOT_|PYTHON)/i.test(key)));
   Object.assign(env, { HARNESS_APP: backend, HARNESS_DATA: profile });
+  const loopModules = [
+    "archived_conversations", "context_manager", "context_view", "conversation_recovery", "history_groups", "input_budget", "session_folders",
+    "desktop_backend", "desktop_coop", "desktop_cursor", "desktop_ocr", "desktop_tools",
+    "atlas_annotations", "atlas_observations", "atlas_shared", "atlas_sidecar", "native_atlas", "native_atlas_preview",
+    "wire_protocols",
+    ...extraLoopModules.filter((m) => typeof m === "string" && /^[A-Za-z0-9_]+$/.test(m)),
+  ];
+  const uniqueLoop = Array.from(new Set(loopModules));
   const program = [
     "import sys; from pathlib import Path",
     "root = Path(sys.argv[1]).resolve(); sys.path.insert(0, str(root))",
     "from bin import server",
-    "from loop import archived_conversations, context_manager, context_view, conversation_recovery, history_groups, input_budget, session_folders",
-    "from loop import desktop_backend, desktop_coop, desktop_cursor, desktop_ocr, desktop_tools",
-    "from loop import atlas_annotations, atlas_observations, atlas_shared, atlas_sidecar, native_atlas, native_atlas_preview",
+    `from loop import ${uniqueLoop.join(", ")}`,
     "from atlas_core import annotations, boundaries, clustering, engine, git_compare, graph, python_extractor, shared_projects, ts_extractor, turns",
-    "modules = (server, archived_conversations, context_manager, context_view, conversation_recovery, history_groups, input_budget, session_folders,",
-    "           desktop_backend, desktop_coop, desktop_cursor, desktop_ocr, desktop_tools,",
-    "           atlas_annotations, atlas_observations, atlas_shared, atlas_sidecar, native_atlas, native_atlas_preview,",
+    `modules = (server, ${uniqueLoop.join(", ")},`,
     "           annotations, boundaries, clustering, engine, git_compare, graph, python_extractor, shared_projects, ts_extractor, turns)",
     "for module in modules:",
     "    if not Path(module.__file__).resolve().is_relative_to(root):",

@@ -139,10 +139,13 @@ def context_resource(root, resource_id, capability=None, *, register_workspace=T
     ):
         raise W.Problem("resource_denied", "代码资源不在本轮授权范围内", 403)
     if capability:
+        is_executor_call = (
+            (source.get("nativeExecutor") and source.get("role") == "executor")
+            or source.get("mcpOrigin") == "cli_engine"
+        )
         inherit_checkout = (
             scope.get("checkoutAccess", {}).get("resourceId") == resource_id
-            and source.get("nativeExecutor")
-            and source.get("role") == "executor"
+            and is_executor_call
             and (mode or effective_sandbox()) != "read-only"
         )
         capabilities = projects.run_code_permissions(scope, resource, captured, inherit_checkout=inherit_checkout)

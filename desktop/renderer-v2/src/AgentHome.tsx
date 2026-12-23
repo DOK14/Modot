@@ -58,12 +58,14 @@ import { appendDraftText, type DraftTarget, type PendingHandoff, type WriteActiv
 import type {
   Conversation,
   ConversationScope,
+  EngineBinding,
   RestorationPlan,
   EvidenceAction,
   ExecutionView,
   ExecutionConfig,
   Delegation,
 } from "./generated";
+import { engineBadgeMeta, setConversationEngine, toggleConversationTakeover } from "./cliEnginesApi";
 import {NewFolderProject} from './NewFolderProject';
 import { NewConversationHome } from "./NewConversationSetup";
 import { WorkroomChangeLinks, type WorkroomFileTarget } from "./WorkroomChangeLink";
@@ -374,6 +376,8 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     queryFn: () =>
       api(base + "/threads/" + encodeURIComponent(selected) + "/scope"),
     enabled: !!selected && (conversationVisible || workflowVisible),
+    staleTime: 2500,
+    gcTime: 5 * 60_000,
     refetchInterval: 3000,
     refetchIntervalInBackground: !!selected,
   });
@@ -383,6 +387,10 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     const before = checkedRun.current;
     const run = thread?.runtime?.run_id;
     const active = thread?.runtime?.active;
+    if (before?.owner === selected && before.active && !active) {
+      // 轮次刚结束时同步释放内置浏览器监看浮窗与页内模拟指针，避免外部 CLI/代理结束后仍残留「正在操作网页」
+      void window.workbench?.browser?.({ operation: "clear-focus" }).catch(() => {});
+    }
     if (conversationVisible && thread?.projectId && !active && before?.owner === selected &&
         (before.active || (run && run !== before.run))) {
       void queryClient.invalidateQueries({ queryKey: ["scope", selected], exact: true });
@@ -604,7 +612,11 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   );
   useEffect(() => {
     if (nativeEnd?.run_id && thread?.runtime?.active) void conversations.refetch();
-  }, [nativeEnd?.run_id, thread?.runtime?.active, conversations.refetch]);
+    if (nativeEnd?.run_id && selected) {
+      void queryClient.invalidateQueries({ queryKey: ["context-usage", selected] });
+      void queryClient.invalidateQueries({ queryKey: ["run-changes", selected, nativeEnd.run_id] });
+    }
+  }, [nativeEnd?.run_id, thread?.runtime?.active, selected, conversations.refetch, queryClient]);
   const lastVisible = visibleHistory?.events.at(-1);
   const scroll = useConversationScroll(messageElement, selected,
     `${visibleHistory?.generation}:${lastVisible?.sourceOffset}:${lastVisible?.seq}:${pendingMessage?.id??""}:${thread?.runtime?.run_id??""}:${thread?.runtime?.active?1:0}`, settingsVisible, historyBefore === 0);
@@ -663,9 +675,12 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       window.removeEventListener("workbench-storage-error", warn);
     };
   }, []);
-  const modelUnavailable = modelControl.pendingMessage || (models.isPending ? t("正在读取模型设置…")
-    : models.error || models.data?.error ? t("模型设置读取失败，请在模型入口核对。") : "");
-  const firstSendBlocked = modelUnavailable || (!models.data?.effective?.main?.model ? t("请先选择可用模型。") : "");
+  const [newChatEngine, setNewChatEngine] = useState<EngineBinding | null>(null);
+  const [takeoverBusy, setTakeoverBusy] = useState(false);
+  const activeEngineIsCli = selected ? thread?.engineBinding?.kind === "cli" : newChatEngine?.kind === "cli";
+  const modelUnavailable = activeEngineIsCli ? "" : (modelControl.pendingMessage || (models.isPending ? t("正在读取模型设置…")
+    : models.error || models.data?.error ? t("模型设置读取失败，请在模型入口核对。") : ""));
+  const firstSendBlocked = activeEngineIsCli ? "" : (modelUnavailable || (!models.data?.effective?.main?.model ? t("请先选择可用模型。") : ""));
   const { creatingChat, revealedChat, chosenWorktree, worktreePending, rememberWorktree, confirmNewChat, retryNewWorktree } =
     useNewConversationCreation({
       selected, selectionRef, currentScope, destination, composer: composerDrafts, defaultExecution: newExecution, sendComposerMessage,
@@ -677,6 +692,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         for (const uploadedId of ids) addAttachmentSelection(owner, uploadedId, true);
       },
       discardAttachmentSelection,
+      engineBinding: newChatEngine,
     });
   // 统一核对会话是否可发送、运行收尾和资料范围。
   const hasDraftAttachments = Boolean(
@@ -805,8 +821,48 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   useEffect(() => onNewChatBlockedReason(newChatBlockedReason), [newChatBlockedReason, onNewChatBlockedReason]);
 
   function startNewChat(projectId: string | null = null) {
-    if (!getNewChatBlockedReason()) showNewChatSetup(projectId);
+    if (!getNewChatBlockedReason()) {
+      setNewChatEngine(null);
+      showNewChatSetup(projectId);
+    }
   }
+  function startNewChatWithEngine(binding: EngineBinding, projectId: string | null = null) {
+    if (!getNewChatBlockedReason()) {
+      setNewChatEngine(binding);
+      showNewChatSetup(projectId);
+    }
+  }
+  async function handleChangeThreadEngine(binding: EngineBinding | null) {
+    if (!selected) {
+      setNewChatEngine(binding);
+      return;
+    }
+    await setConversationEngine(selected, binding);
+    await conversations.refetch();
+  }
+  async function handleToggleTakeover(paused: boolean) {
+    if (!selected || takeoverBusy) return;
+    setTakeoverBusy(true);
+    try {
+      await toggleConversationTakeover(selected, paused);
+      await conversations.refetch();
+      toast({
+        title: paused ? "已人工接管该子会话，自动监督与打回已暂停" : "已恢复父会话监督",
+        tone: "info",
+        durationMs: 2800,
+      });
+    } catch (err) {
+      toast({ title: err instanceof Error ? err.message : "切换接管状态失败", tone: "danger", durationMs: 3200 });
+    } finally {
+      setTakeoverBusy(false);
+    }
+  }
+  const supervisedWorkers = useMemo(() => {
+    if (!selected) return [];
+    return sidebarThreads.filter(row =>
+      !row.archived && (row.handoffFrom?.conversationId === selected || row.forkOf?.conversationId === selected),
+    );
+  }, [selected, sidebarThreads]);
   const chromeHandled=useRef(0);
   useEffect(()=>{
     if(!chromeCommand||chromeCommand.serial===chromeHandled.current)return;
@@ -994,12 +1050,12 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       </small>}
       <button type="button" onClick={()=>openScheduledPage(thread.scheduledPlanId)}>{t("计划设置")}</button>
     </div>}
-    {thread?.projectId&&!thread.readonlyEvidence&&<ProjectActivity key={selected + thread.projectId} conversationId={selected}
+    {thread?.projectId&&!thread.readonlyEvidence&&<ProjectActivity conversationId={selected}
       open={dockedProjectPanel==="activity"}
       onOpenChange={next=>setDockedProjectPanel(next?"activity":"")}
       onSelect={(owner,id)=>{showConversation(owner);historyNavigation.jumpToRound(owner,id);}}/>}
     {thread&&!thread.readonlyEvidence&&
-      <ProjectWork key={selected} conversationId={selected}
+      <ProjectWork conversationId={selected}
         hasProject={Boolean(thread.projectId || currentScope.data?.resources.some(resource=>resource.kind==="code"))}
         scopeRevision={availableScope?.revision} runId={runIdForOverview} active={!!thread.runtime?.active}
         open={dockedProjectPanel==="work"}
@@ -1188,7 +1244,9 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     onRemoveProject={openProjectRemoval}
     onRestoreProject={project=>changeProjectVisibility(project, false)}
     onDeleteProject={project => { setDeleteProjectChats(false); openProjectDeletion(project); }}
-    onStartNewChat={startNewChat} revealedChat={revealedChat} onSelect={selectFromSidebar}
+    onStartNewChat={startNewChat} onStartNewChatWithEngine={startNewChatWithEngine}
+    onOpenEngineSettings={() => openSettingsAt("engines")}
+    revealedChat={revealedChat} onSelect={selectFromSidebar}
     onConversationDeleted={onConversationDeleted}
     conversationActive={chatActive}
     onCloseDrawer={sidebarDrawerOpen?onHideSidebar:undefined} onManageProjects={openProjectCreation}
@@ -1276,8 +1334,12 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         : "send";
   const stopActiveRun = () =>
     api(`${base}/threads/${selected}/stop`, {}).then(() => conversations.refetch()).catch(fail);
+  const activeCliEngine = activeEngineIsCli
+    ? ((selected ? thread?.engineBinding?.engine : newChatEngine?.engine) ?? "")
+    : "";
   const permissionControl = !thread?.scheduledPlanId && !thread?.subtaskOf && <ComposerPermissions key={"permissions:" + inputOwner} policy={permissionMode} readOnly={!!readOnlyPermission}
     sandboxDraft={sandboxDraft}
+    cliEngine={activeCliEngine}
     count={runtime?.active ? approvals.data?.requests.filter(row=>row.state==="pending" && row.runId===runtime.run_id).length ?? 0 : 0}
     pending={profile.isPending && !profile.errorUpdatedAt} disabled={!!(thread?.archived || thread?.readonlyEvidence || (!selected && (busy || setup.attempt)))}
     onChange={changePolicy} onToggleSandboxDraft={toggleSandboxDraft} onRetry={()=>void profile.refetch()} onSettings={()=>openSettingsAt('permissions')}/>;
@@ -1402,6 +1464,9 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         {permissionControl}
         <span className="cspacer"/>
         <ComposerModel key={"composer-model:" + selected} control={modelControl} onSettings={openSettings}
+          onOpenCliSettings={() => openSettingsAt("engines")}
+          engineBinding={thread?.engineBinding ?? null}
+          onEngineBindingChange={handleChangeThreadEngine}
           sessionBudget={execution.data && !execution.error ? chosen.contextLimit ?? 0 : undefined}
           budgetDisabled={scopeBusy||!!thread?.subtaskOf||!!thread?.readonlyEvidence||!!thread?.archived||!!selected&&!execution.data}
           onResetSessionBudget={() => saveContextLimit(0)}
@@ -1412,6 +1477,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         <LegacyContextButton key={selected} id={selected} runId={thread?.runtime?.run_id} limit={chosen.contextLimit||0}
           compactPercent={chosen.compactThresholdPercent??80}
           modelWindow={modelInputCeiling(models.data?.effective?.main?.capabilities)}
+          engineBinding={thread?.engineBinding ?? null}
           active={!!(runtime?.active&&!nativeEnd)}
           disabled={projectBusy||!!thread?.subtaskOf||!!thread?.readonlyEvidence||!!thread?.archived||!!selected&&!execution.data}
           onLimitChange={saveContextLimit} onCompactPercentChange={saveCompactPercent} onExecutionPatch={saveExecutionPatch} onDetails={()=>{
@@ -1501,9 +1567,15 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     ? related.find(chat => chat.id === tab.slice(5))?.title || "侧边聊天"
     : t(sideLabels[tab as keyof typeof sideLabels]);
   const hasActivityDock = !!selected && !!thread?.projectId && !thread.readonlyEvidence;
-  const hasWorkDock = !!selected && !!thread && !thread.readonlyEvidence &&
-    (!!thread.projectId || !!currentScope.data?.resources.some(resource=>resource.kind==="code"));
+  const hasWorkDock = !!selected && !!thread && !thread.readonlyEvidence;
   const dockedPanelOpen = (dockedProjectPanel === "activity" && hasActivityDock) || (dockedProjectPanel === "work" && hasWorkDock);
+  useEffect(() => {
+    if (!selected) {
+      setDockedProjectPanel("");
+    } else if (dockedProjectPanel === "activity" && !thread?.projectId) {
+      setDockedProjectPanel("");
+    }
+  }, [selected, dockedProjectPanel, thread?.projectId]);
   return <PanelVisible value={conversationVisible}><WorkroomChangeLinks onOpen={onOpenWorkroomFile} active={conversationVisible?selected:""}><div className="application-surface" hidden={!chatActive} inert={settingsVisible} data-surface="agent"><ConversationLayout sidebarOpen={sidebarOpen} sidebarDrawerOpen={sidebarDrawerOpen} onHideSidebar={onHideSidebar} theme={theme} compact={preferences.compact} fontSize={preferences.fontSize} feedRef={messageElement} reviewOpen={!!selected && !!visibleTab} dockedPanelOpen={dockedPanelOpen} chatSetup={!selected}
     conversationDock={conversationDock} onFeedMoved={scroll.viewportMoved}
     history={selected&&<ConversationHistoryRail key={selected} conversation={selected} feed={messageElement} revision={`${historyBefore}:${lastVisible?.seq}:${visibleHistory?.generation}`} running={!!thread?.runtime?.active}
@@ -1528,7 +1600,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
               input.accept = accept;
               input.click();
             }} onAttach={() => {}} onAppend={(_owner, value) => setDrafts(old => ({ ...old, [inputOwner]: appendDraftText(old[inputOwner], value) }))} />}
-            permissions={permissionControl} model={<ComposerModel control={modelControl} onSettings={openSettings} sessionBudget={newExecution.contextLimit ?? 0} budgetDisabled={busy || !!setup.attempt} onResetSessionBudget={() => saveContextLimit(0)}/>}
+            permissions={permissionControl} model={<ComposerModel control={modelControl} onSettings={openSettings} onOpenCliSettings={() => openSettingsAt("engines")} engineBinding={newChatEngine} onEngineBindingChange={binding => setNewChatEngine(binding)} sessionBudget={newExecution.contextLimit ?? 0} budgetDisabled={busy || !!setup.attempt} onResetSessionBudget={() => saveContextLimit(0)}/>}
             onChange={destination.update}
             onText={text=>setDrafts(old=>({...old,[inputOwner]:text}))} onConfirm={sendFirst=>void confirmNewChat(sendFirst)}
             onReturn={setupRoute.returnTo && sidebarThreads.some(row=>row.id===setupRoute.returnTo) ? ()=>{
@@ -1536,22 +1608,82 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
               focusReader(setupRoute.returnTo);
             } : undefined}>{recoverDrafts}</NewConversationHome></> : <div className={`conversation-reading think-${look.think} output-${look.output}`}>
             {thread?.forkOf && <ForkOrigin key={"origin:"+selected} chat={thread} onOpen={showConversation}/>}
-            {thread?.handoffFrom && !(visibleHistory?.events?.some(ev => ev.act === "user" && !!ev.relayedFrom)) && (
-              <div className="relayed-origin-banner is-standalone">
-                <UiIcon name="compose" size="sm" />
-                <span>{t("由 Modot 交接自")}</span>
+            {thread?.handoffFrom && (
+              <div className="supervision-banner" data-paused={thread.supervisorPaused ? "true" : "false"}>
+                <div className="supervision-banner-main">
+                  <UiIcon name="agents" size="sm" />
+                  <span>由</span>
+                  <button
+                    type="button"
+                    className="supervision-parent-link"
+                    onClick={() => showConversation(thread.handoffFrom!.conversationId)}
+                    title={thread.handoffFrom.title}
+                  >
+                    {thread.handoffFrom.title}
+                  </button>
+                  <span>派发监督</span>
+                  {thread.engineBinding && (
+                    <span className="sidebar-engine-badge" data-tone={engineBadgeMeta(thread.engineBinding).tone}>
+                      {engineBadgeMeta(thread.engineBinding).detailLabel}
+                    </span>
+                  )}
+                  {(thread.reworkCount ?? 0) > 0 && (
+                    <span className="sidebar-sub-rework">返工 #{thread.reworkCount}</span>
+                  )}
+                  {thread.supervisorPaused && (
+                    <span className="sidebar-sub-paused">已人工接管</span>
+                  )}
+                </div>
                 <button
                   type="button"
-                  className="relayed-origin-link"
-                  onClick={() => showConversation(thread.handoffFrom!.conversationId)}
-                  title={thread.handoffFrom.title}
+                  className="supervision-takeover-btn"
+                  disabled={takeoverBusy}
+                  onClick={() => void handleToggleTakeover(!thread.supervisorPaused)}
                 >
-                  {thread.handoffFrom.title}
+                  <UiIcon name="hand" size="sm" />
+                  <span>{thread.supervisorPaused ? "恢复自动监督" : "人工接管"}</span>
                 </button>
-                {thread.handoffFrom.projectName && (
-                  <span className="relayed-origin-project">{thread.handoffFrom.projectName}</span>
-                )}
-                {t("发起") && <span>{t("发起")}</span>}
+              </div>
+            )}
+            {supervisedWorkers.length > 0 && (
+              <div className="supervision-workers-strip" aria-label="正在监督的子会话">
+                <span className="supervision-workers-label">
+                  <UiIcon name="agents" size="sm" />
+                  <span>监督中 ({supervisedWorkers.length})</span>
+                </span>
+                <div className="supervision-workers-chips">
+                  {supervisedWorkers.map(worker => {
+                    const meta = engineBadgeMeta(worker.engineBinding);
+                    const wDiff = worker.lastDiffSummary;
+                    return (
+                      <button
+                        key={worker.id}
+                        type="button"
+                        className="supervision-worker-chip"
+                        onClick={() => showConversation(worker.id)}
+                        title={`点击跳转到子会话「${worker.title}」`}
+                      >
+                        <span className="sidebar-status-dot" data-state={
+                          worker.runtime?.state === "waiting_approval" || worker.runtime?.state === "needs_human" ? "waiting"
+                          : worker.supervisorPaused || worker.runtime?.state === "paused" ? "paused"
+                          : worker.runtime?.active ? "running"
+                          : worker.runtime?.state === "failed" || worker.runtime?.state === "error" || worker.runtime?.state === "stuck" ? "failed"
+                          : worker.runtime?.state === "interrupted" ? "stopped"
+                          : "idle"
+                        } />
+                        <span className="sidebar-engine-badge" data-tone={meta.tone}>{meta.shortLabel}</span>
+                        <span className="supervision-worker-title">{worker.title}</span>
+                        {wDiff?.available && (wDiff.added > 0 || wDiff.removed > 0) && (
+                          <span className="sidebar-sub-diff">
+                            <span className="diff-add">+{wDiff.added}</span>
+                            <span className="diff-del">-{wDiff.removed}</span>
+                          </span>
+                        )}
+                        {(worker.reworkCount ?? 0) > 0 && <span className="sidebar-sub-rework">#{worker.reworkCount}</span>}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             )}
             <HistoryControls state={historyState}/>

@@ -10,4 +10,4 @@ The [example](example.json) contains a valid pair of `input` and `output` values
 
 To build your own version, copy this directory and replace the package and contribution names. Adapt the method and both schemas to the task, then update the example. Preview and install the package with its new fingerprint. Use a fixed task to confirm that you can retrieve the result, then disable the contribution and check that it disappears from the catalog.
 
-See the delegation examples for resuming, canceling, recording a disposition, and handling errors. [Development and verification guide](../../docs/protocols.en.md) · [Delegation examples](../../docs/official-worker-examples.en.md)
+See the delegation examples for resuming, canceling, recording a disposition, and handling errors. [Development and verification guide](../../docs/official-worker-examples.en.md)

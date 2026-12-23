@@ -3,7 +3,6 @@
 The workroom owns the draft and the save action. The Agent and the editor can
 request the same preview. Only the editor that supplied it can accept it.
 """
-# 主要引用方包括 `app_hosted_extensions.py` 和 `extension_host.py`。
 
 # 供 `app_hosted_extensions.py` 挂接格式化槽位。编辑器与 Agent 使用同一份预览，保存仍由工作间处理。
 import contextvars

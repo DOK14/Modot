@@ -3,8 +3,6 @@
  *
  * 将「信任档位（请求批准 / 帮我批准 / 完全访问权限）」与「沙箱草稿（Dokan 隔离暂存）」正交解耦：
  * 任何权限档位下都可按需开启或关闭沙箱草稿。
- *
- * 主要引用方包括 `AgentHome.tsx`、`NewConversationSetup.tsx` 和 `ScheduledTasks.tsx`。
  */
 import { useEffect, useRef, useState } from "react";
 import { useUiLanguage } from "./UiLanguage";
@@ -21,6 +19,7 @@ type Props = {
   policy?: string;
   readOnly?: boolean;
   sandboxDraft?: boolean;
+  cliEngine?: string;
   pending: boolean;
   count: number;
   disabled?: boolean;
@@ -30,10 +29,13 @@ type Props = {
   onSettings: () => void;
 };
 
+const BIDIRECTIONAL_APPROVAL_CLIS = new Set(["codex", "agy", "workbuddy"]);
+
 export function ComposerPermissions({
   policy,
   readOnly,
   sandboxDraft = false,
+  cliEngine = "",
   pending,
   count,
   disabled,
@@ -102,12 +104,21 @@ export function ComposerPermissions({
           (index + (e.key === "ArrowUp" ? -1 : 1) + buttons.length) % buttons.length;
         buttons[next]?.focus();
       }}>
-      {permissionOptions.map(([value, name, description, icon]) =>
-        <button type="button" key={value} data-mode={value} aria-label={t(name)} role="menuitemradio"
+      {permissionOptions.map(([value, name, description, icon]) => {
+        const eid = cliEngine.trim().toLowerCase();
+        const effDesc = value === "ask" && eid
+          ? (BIDIRECTIONAL_APPROVAL_CLIS.has(eid)
+              ? "修改文件或运行命令前将在 Modot 弹出审批卡询问你，支持本会话允许"
+              : eid === "grok"
+                ? "Grok CLI 无头模式暂不支持逐次确认（仅只读与 Modot 工具）；改代码/跑命令请选「帮我批准」"
+                : "外部 CLI 无头模式暂不支持逐次确认（仅只读与 Modot 工具）；改代码/跑命令请选「帮我批准」")
+          : description;
+        return <button type="button" key={value} data-mode={value} aria-label={t(name)} role="menuitemradio"
           aria-checked={!readOnly && policy === value} onClick={() => void choose(value)}>
-          <UiIcon name={icon}/><span className="permission-copy"><span>{t(name)}</span><small>{t(description)}</small></span>
+          <UiIcon name={icon}/><span className="permission-copy"><span>{t(name)}</span><small>{t(effDesc)}</small></span>
           {policy === value && !readOnly && <UiIcon name="check" size="sm"/>}
-        </button>)}
+        </button>;
+      })}
       {onToggleSandboxDraft && !readOnly && (
         <button
           type="button"

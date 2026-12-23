@@ -3,6 +3,52 @@
 
 import { validateReply } from "./validate";
 import type { LinkedWorkroomFile } from "./generated";
+
+export type AppUpdateAsset = {
+  fileName: string;
+  url: string;
+  mirrors: string[];
+  sha256: string;
+  size: number;
+};
+
+export type AppUpdateState = {
+  channel: "harness" | "clihub";
+  productName: string;
+  currentVersion: string;
+  platform: string;
+  repo: string;
+  releaseUrl: string;
+  autoCheck: boolean;
+  dismissedVersion: string;
+  lastCheckedAt: number;
+  status: "idle" | "checking" | "up-to-date" | "available" | "downloading" | "downloaded" | "error";
+  latest: {
+    version: string;
+    tag: string;
+    publishedAt: string;
+    releaseUrl: string;
+    notes: string;
+  } | null;
+  asset: AppUpdateAsset | null;
+  source: string;
+  progress: { received: number; total: number; percent: number } | null;
+  downloadedPath: string;
+  downloadedSha256: string;
+  error: string;
+};
+
+export type AppUpdateCommand =
+  | { action: "status" }
+  | { action: "check" }
+  | { action: "download" }
+  | { action: "cancel-download" }
+  | { action: "install" }
+  | { action: "reveal" }
+  | { action: "open-release" }
+  | { action: "set-auto-check"; enabled: boolean }
+  | { action: "dismiss"; version?: string };
+
 declare global {
   interface Window {
     workbench: {
@@ -10,6 +56,8 @@ declare global {
       chromeTheme:(theme:string)=>Promise<{theme:string}>;
       interfaceZoom:(percent?:number)=>Promise<import("./InterfaceZoom").InterfaceZoomSetting>;
       closeBehavior:(value?:"background"|"quit")=>Promise<"background"|"quit">;
+      appUpdate?: (command: AppUpdateCommand) => Promise<AppUpdateState | { ok: boolean; path?: string; url?: string }>;
+      onAppUpdateState?: (callback: (state: AppUpdateState) => void) => () => void;
       edit:(command:"undo"|"redo"|"cut"|"copy"|"paste"|"selectAll")=>Promise<void>;
       onSelectAll?: (callback: (source?: string) => void) => () => void;
       reconnect: () => Promise<{ connected: boolean; restarted: boolean }>;

@@ -12,20 +12,14 @@ export function StepDisclosure({open,onOpen,summary,children,className,live,fold
   const root=useRef<HTMLDetailsElement>(null);
   const previous=useRef(retained);
   const motion=useRef<Animation[]>([]);
-  const motionTimeout=useRef<number|undefined>(undefined);
-  function cancelMotion() {
-    window.clearTimeout(motionTimeout.current);
-    motionTimeout.current=undefined;
-    for(const animation of motion.current)animation.cancel();
-    motion.current=[];
-  }
   const effectiveOpen=interactive&&open;
   const present=interactive&&(open||retained);
   useLayoutEffect(()=>{
     const el=root.current;
     if(!el)return;
     if(!interactive){
-      cancelMotion();
+      for(const anim of motion.current)anim.cancel();
+      motion.current=[];
       delete el.dataset.folding;
       el.open=false;
       previous.current=false;
@@ -42,7 +36,8 @@ export function StepDisclosure({open,onOpen,summary,children,className,live,fold
     }
     // 直接使用原生展开状态，不为取消掉的动画读取两次布局。
     if(reducedMotion||matchMedia("(prefers-reduced-motion: reduce)").matches){
-      cancelMotion();
+      for(const anim of motion.current)anim.cancel();
+      motion.current=[];
       content.inert=!effectiveOpen;
       delete el.dataset.folding;
       setRetained(effectiveOpen);
@@ -52,7 +47,8 @@ export function StepDisclosure({open,onOpen,summary,children,className,live,fold
     const closed=label.offsetHeight;
     const from=effectiveOpen&&!reversing?closed:el.getBoundingClientRect().height;
     const opacity=reversing?Number(getComputedStyle(content).opacity):effectiveOpen?0:1;
-    cancelMotion();
+    for(const anim of motion.current)anim.cancel();
+    motion.current=[];
     content.inert=!effectiveOpen;
     const to=effectiveOpen?el.getBoundingClientRect().height:closed;
     el.dataset.folding="";
@@ -62,22 +58,19 @@ export function StepDisclosure({open,onOpen,summary,children,className,live,fold
       {duration,easing:"cubic-bezier(0.22, 1, 0.36, 1)",fill:"both"});
     const fade=content.animate([{opacity},{opacity:effectiveOpen?1:0}],{duration:Math.round(duration * 0.8),easing:"ease-out",fill:"both"});
     motion.current=[size,fade];
-    const settle=()=>{
+    void size.finished.then(()=>{
       if(motion.current[0]!==size)return;
+      motion.current=[];delete el.dataset.folding;
       // Close natively before clearing the animated height to avoid a one-frame rebound.
       el.open=effectiveOpen;
       if (!effectiveOpen) {
         const feed = el.closest("#feed") as HTMLElement | null;
         if (feed) feed.dataset.modotStageCollapsedAt = String(performance.now());
       }
-      delete el.dataset.folding;
-      cancelMotion();setRetained(effectiveOpen);
-    };
-    // Electron can stop advancing the animation when the window is occluded.
-    motionTimeout.current=window.setTimeout(settle,duration+90);
-    void size.finished.then(settle,()=>{});
+      size.cancel();fade.cancel();setRetained(effectiveOpen);
+    },()=>{});
   },[effectiveOpen,interactive,reducedMotion]);
-  useLayoutEffect(()=>cancelMotion,[]);
+  useLayoutEffect(()=>()=>{for(const anim of motion.current)anim.cancel();motion.current=[];},[]);
   return <details className={className} ref={root} open={present} data-expanded={effectiveOpen}
     data-static-anchor={!interactive||undefined}
     data-live-step={live||undefined} onClick={e=>{

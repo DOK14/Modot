@@ -1,5 +1,4 @@
 """Read one approved repository over SSH. Git objects are checked out in the import sandbox."""
-# 主要引用方包括 `repository_import.py` 和 `ssh_identities.py`。
 
 import os
 from pathlib import Path

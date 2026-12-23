@@ -1,0 +1,15 @@
+{
+  "format": 1,
+  "baseline": "release-metrics-1793787117203 (10 fresh processes, 50000 events and actual publish_artifact evidence)",
+  "cpu": "Intel(R) Core(TM) i7-10700 CPU @ 2.90GHz",
+  "firstScreenP95Ms": 3000,
+  "firstHistoryIndexMs": 30000,
+  "indexedHistoryP95Ms": 1000,
+  "auditOpenP95Ms": 500,
+  "switchP95Ms": 750,
+  "applicationWorkingSetP95Bytes": 671088640,
+  "rendererHeapP95Bytes": 33554432,
+  "fortySwitchHeapGrowthBytes": 8388608,
+  "domNodesAfterSwitches": 6000,
+  "definition": "Post-first-integrated-baseline acceptance on this fixture/hardware, fresh app process with warm OS cache; not a general SLA or a visible compositor/OS-cache-cold measurement. Working set sums Electron and the actual owned Python controller/member, including shared pages. Human applications may be running concurrently. Changing hardware or fixtures requires a new recorded baseline, never silent threshold inflation."
+}

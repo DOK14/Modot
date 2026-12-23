@@ -6,7 +6,6 @@ import {createPortal} from 'react-dom';
 import { isolateHistory } from '@codemirror/commands';
 import { StateField, Transaction } from '@codemirror/state';
 import type { EditorView } from '@codemirror/view';
-import { useUiLanguage } from './UiLanguage';
 import { api, APIError } from './client';
 import { documentLanguage } from './editorSnippets';
 import { formattingSlot, useAppChildren, workroomApp, type HostedChild } from './applicationTesting';
@@ -34,7 +33,6 @@ type Props = { value: string; path: string; view: () => EditorView | undefined; 
 
 // 按范围、路径、包和授权版本区分格式化面板。这些标识变化时，从新的编辑器登记开始。
 export function DocumentFormatting(props: Props) {
-  const { t } = useUiLanguage();
   const scope = useContext(FormattingScope);
   const listing = useAppChildren(workroomApp);
   const [selected, setSelected] = useState('');
@@ -47,12 +45,12 @@ export function DocumentFormatting(props: Props) {
   return (
     <div className="workroom-format">
       {(listing.isError || !hostReady) && (
-        <section className="workroom-format-readiness" aria-label={t('格式化槽位')}>
+        <section className="workroom-format-readiness" aria-label="格式化槽位">
           <span role={listing.isError ? 'alert' : 'status'}>
-            {t(listing.isError ? '格式化槽位读取失败。' : '格式化宿主未就绪。')}
+            {listing.isError ? '格式化槽位读取失败。' : '格式化宿主未就绪。'}
           </span>
           <button type="button" disabled={listing.isFetching} onClick={refresh}>
-            {t(listing.isFetching ? '正在重读…' : '重试读取槽位')}
+            {listing.isFetching ? '正在重读…' : '重试读取槽位'}
           </button>
         </section>
       )}

@@ -6,20 +6,23 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const {execFileSync, spawnSync} = require("node:child_process");
 const {signingOrder, verify} = require("../desktop/scripts/macos-sign.cjs");
-const {checkRuntime} = require("../desktop/scripts/build-macos.cjs");
+const {checkRuntime, resolveMacProductMeta} = require("../desktop/scripts/build-macos.cjs");
 
-if (!process.argv[2]) throw Error("Usage: node tools/test_macos_build.cjs /path/to/Modot.app");
+if (!process.argv[2]) throw Error("Usage: node tools/test_macos_build.cjs /path/to/Modot.app|Modot\\ CLI\\ Hub.app");
 const app = fs.realpathSync(process.argv[2]);
+const isCliHub = path.basename(app).toLowerCase().includes("cli hub");
+const meta = resolveMacProductMeta(isCliHub ? "clihub/product.json" : "");
 const contents = path.join(app, "Contents");
 const resources = path.join(contents, "Resources");
 const root = path.join(resources, "app.asar.unpacked");
-const executable = path.join(contents, "MacOS/Modot");
+const executable = path.join(contents, "MacOS", meta.productName);
 const info = path.join(contents, "Info.plist");
 const plist = process.platform === "darwin"
   ? execFileSync("/usr/bin/plutil", ["-convert", "xml1", "-o", "-", info], {encoding: "utf8"})
   : fs.readFileSync(info, "utf8");
-assert.match(plist, /<key>CFBundleIdentifier<\/key>\s*<string>org\.modot\.desktop\.local<\/string>/);
-assert.match(plist, /<key>CFBundleExecutable<\/key>\s*<string>Modot<\/string>/);
+const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+assert.match(plist, new RegExp(`<key>CFBundleIdentifier<\\/key>\\s*<string>${escRe(meta.appId)}<\\/string>`));
+assert.match(plist, new RegExp(`<key>CFBundleExecutable<\\/key>\\s*<string>${escRe(meta.productName)}<\\/string>`));
 assert.ok(!fs.existsSync(path.join(resources, "default_app.asar")));
 const icon = plist.match(/<key>CFBundleIconFile<\/key>\s*<string>([^<]+)<\/string>/);
 assert.ok(icon);
@@ -79,20 +82,20 @@ assert.ok(targets.includes(fs.realpathSync(path.join(root, "backend/bin/libmodot
 assert.ok(targets.includes(fs.realpathSync(path.join(root, "backend/bin/mac-desktop-native.node"))));
 const bundles = targets.filter(file => fs.statSync(file).isDirectory());
 const binaries = targets.filter(file => !bundles.includes(file));
-assert.ok(bundles.some(file => file.endsWith("Modot Helper (Renderer).app")));
+assert.ok(bundles.some(file => file.endsWith(`${meta.productName} Helper (Renderer).app`)));
 assert.ok(bundles.some(file => file.endsWith("Electron Framework.framework")));
 for (const file of binaries) assert.ok(hasArm64(file), file);
 for (const bundle of bundles)
   for (const target of targets.filter(file => file.startsWith(bundle + "/")))
     assert.ok(targets.indexOf(target) < targets.indexOf(bundle), target);
-console.log("PASS bundle metadata, ASAR, backend, arm64 binaries and signing order", {binaries:binaries.length, bundles:bundles.length});
+console.log("PASS bundle metadata, ASAR, backend, arm64 binaries and signing order", {product:meta.productName, appId:meta.appId, binaries:binaries.length, bundles:bundles.length});
 
 if (process.platform === "darwin") {
   verify(app);
   const signature = spawnSync("/usr/bin/codesign", ["--display", "--verbose=2", app], {encoding: "utf8"});
   assert.equal(signature.status, 0, signature.stderr);
   assert.match(signature.stderr, /Signature=adhoc|flags=.*adhoc|Authority=/i);
-  checkRuntime(root);
+  checkRuntime(root, meta);
   // Use the installed backend and interpreter, keeping the fixture outside signed resources.
   function testBackend(script) {
     execFileSync(path.join(root, "python/bin/python3"), [

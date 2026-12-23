@@ -1,5 +1,4 @@
 """Remove private-key material before bytes are published, paginated or replayed."""
-# 主要引用方包括 `provider.py`、`tool_results.py` 和 `workbench.py`。
 
 import re
 from functools import lru_cache

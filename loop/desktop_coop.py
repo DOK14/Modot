@@ -353,25 +353,51 @@ def find_deepest_child_at_screen_point(hwnd: int, screen_x: int, screen_y: int, 
     return cur
 
 
-def send_background_wheel(hwnd: int, screen_x: int, screen_y: int, delta: int, *, user32=None) -> bool:
-    """向目标窗口（及其深层子窗口）投递纯后台 WM_MOUSEWHEEL，不移动系统鼠标、不抢前台焦点。"""
+def send_background_wheel(
+    hwnd: int,
+    screen_x: int,
+    screen_y: int,
+    delta: int,
+    *,
+    user32=None,
+    tick_delay_sec: float = 0.012,
+) -> bool:
+    """向目标窗口（及其深层子窗口）投递离散 120 刻度纯后台 WM_MOUSEWHEEL，防止 Qt/微信把单次大 delta 合并成一步。"""
     if not IS_WINDOWS or not hwnd:
         return False
     u32 = user32 or _user32
     target = find_deepest_child_at_screen_point(hwnd, screen_x, screen_y, user32=u32)
-    wparam = ((int(delta) & 0xFFFF) << 16)
     lparam = ((int(screen_y) & 0xFFFF) << 16) | (int(screen_x) & 0xFFFF)
-    sent = False
-    try:
-        sent = bool(u32.PostMessageW(target, WM_MOUSEWHEEL, wparam, lparam))
-    except Exception:
-        sent = False
-    if target != hwnd:
+    total = int(delta or 0)
+    if total == 0:
+        return False
+    sign = 1 if total > 0 else -1
+    rem = abs(total)
+    ticks: list[int] = []
+    if rem <= 120:
+        ticks.append(total)
+    else:
+        while rem > 0 and len(ticks) < 10:
+            step = min(120, rem)
+            ticks.append(sign * step)
+            rem -= step
+    sent_any = False
+    for idx, t_delta in enumerate(ticks):
+        wparam = ((int(t_delta) & 0xFFFF) << 16)
+        sent_tick = False
         try:
-            sent = bool(u32.PostMessageW(int(hwnd), WM_MOUSEWHEEL, wparam, lparam)) or sent
+            sent_tick = bool(u32.PostMessageW(target, WM_MOUSEWHEEL, wparam, lparam))
         except Exception:
-            pass
-    return sent
+            sent_tick = False
+        if target != hwnd:
+            try:
+                sent_tick = bool(u32.PostMessageW(int(hwnd), WM_MOUSEWHEEL, wparam, lparam)) or sent_tick
+            except Exception:
+                pass
+        sent_any = sent_any or sent_tick
+        if idx + 1 < len(ticks) and tick_delay_sec > 0:
+            time.sleep(tick_delay_sec)
+    return sent_any
 
 
 def activate_window_briefly(hwnd: int, *, user32=None, kernel32=None) -> bool:

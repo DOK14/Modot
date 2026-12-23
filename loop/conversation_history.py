@@ -1,5 +1,4 @@
 """Discover retained actions in the current conversation or a named project peer."""
-# 主要引用方包括 `tools.py`。
 import json
 from . import context_archive as archive, event_index, evidence, projects, shared_conversations, workbench as W
 from .context_manager import fingerprint

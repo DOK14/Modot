@@ -1,5 +1,4 @@
 """Native L0 project shell with per-conversation access and command approvals."""
-# 主要引用方包括 `executor_core.py`。
 
 from contextlib import ExitStack, contextmanager
 import hashlib

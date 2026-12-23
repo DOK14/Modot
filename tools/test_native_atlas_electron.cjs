@@ -16,7 +16,8 @@ const draftMount = process.argv.includes("--draft") && process.platform !== "win
 const marker = "ATLAS_NATIVE_CHECK_COMPLETE";
 const stepTitle = "核对加法实际通过";
 const original = "# Atlas source fixture\n\ndef atlas_add_alpha(a, b):\n    return a - b\n";
-const corrected = original.replace("a - b", "a + b");
+// 已有测试调用的改动函数和新增且没有调用方的函数，分别验证改动与孤立筛选。
+const corrected = original.replace("a - b", "a + b") + "\ndef atlas_unused_alpha():\n    return 0\n";
 const q = JSON.stringify;
 
 if (process.type === "browser") {
@@ -66,8 +67,21 @@ function installGuard(file) {
   const handle = ipcMain.handle.bind(ipcMain);
   ipcMain.handle = (method, callback) => handle(method, method !== "workbench:request" ? callback : async (event, args) => {
     const route = String(args?.path ?? "");
+    if (/\/(?:atlas-preview|atlas\/shared-projects)(?:[?\/]|$)/.test(route)) {
+      (report.atlasStarts ??= []).push(route);
+      save();
+    }
+    // Pause only a selected overview before dispatch, while a newer graph is published.
+    if (route.startsWith("/api/v2/atlas/shared-projects/")) {
+      const query = new URL(route, "http://localhost").searchParams;
+      if (query.get("section") === "overview") {
+        const gate = file + ".hold-" + query.get("revision");
+        await wait(() => !fs.existsSync(gate), 15000);
+      }
+    }
     const result = await callback(event, args);
     const item = { path: route, status: result?.status };
+    if (/\/atlas\/shared-projects\//.test(route)) (report.sharedRequests ??= []).push(item);
     if (/\/atlas-preview(?:\?|$)/.test(route)) report.atlasRequests.push(item);
     if (/\/evidence\//.test(route)) report.evidenceRequests.push(item);
     if (report.atlasRequests.length || report.evidenceRequests.length) save();
@@ -273,10 +287,12 @@ async function run({ makeProvider = localProvider, exercise } = {}) {
     const bound = node(".workroom-project-picker summary strong");
     await expect(visible(toggle) + " && " + bound + "?.textContent===" + q(expectedProject),
                  "Wait for the native workroom control in " + expectedProject);
-    // 工作间已与图谱解耦：不再存在左侧「图谱」标签，点击顶部「图谱」按钮直接跳到专属图谱页。
+    // 图谱只在本窗口首次打开时确认，后续从工作间返回会复用原画布。
     assert.equal(await js("!!document.querySelector('[data-workroom-atlas-nav]')"), false,
       "Workroom must no longer embed a duplicate Atlas sidebar tab");
+    const firstVisit = await js("!document.querySelector('[data-surface=atlas]')");
     await click(toggle, "Jump from Workroom to dedicated Atlas page");
+    if (firstVisit) await click(node("[data-atlas-entry-confirm]"), "Confirm the first Atlas load");
     await expect(visible(node('[data-surface="atlas"]')) + " && " + visible(host),
                  "Wait for the dedicated Atlas surface to mount");
   }
@@ -288,15 +304,40 @@ async function run({ makeProvider = localProvider, exercise } = {}) {
     return JSON.parse(page.chunk);
   }
 
+  const searchRow = (root, name) => "Array.from((" + root + ")?.querySelectorAll('[data-atlas-search-result]') ?? [])" +
+    ".find(element=>element.querySelector('.av-search-name')?.textContent===" + q(name) + ")";
+
   async function searchSymbol(name) {
     const search = atlas("[data-atlas-search]");
     await expect(visible(search), "Show graph search");
     await js("(()=>{const input=" + search + ";input.blur();input.focus();input.value=" + q(name) +
       ";input.dispatchEvent(new Event('input',{bubbles:true}));})()");
-    const row = "Array.from((" + viewer + ")?.shadowRoot?.querySelectorAll('[data-atlas-search-result]') ?? [])" +
-      ".find(element=>element.querySelector('.av-search-name')?.textContent===" + q(name) + ")";
+    const row = searchRow(viewer + "?.shadowRoot", name);
     await expect(visible(row), "Find symbol " + name);
     return row;
+  }
+
+  async function checkEmptyFilters(root) {
+    const row = name => searchRow(root, name);
+    const chip = label => "Array.from((" + root + ").querySelectorAll('.av-search-chips button'))" +
+      ".find(button=>button.textContent===" + q(label) + ")";
+    const search = root + ".querySelector('[data-atlas-search]')";
+    await js("(()=>{const input=" + search + ";input.focus();input.value='';" +
+      "input.dispatchEvent(new Event('input',{bubbles:true}));})()");
+    await expect(visible(row("test_atlas_math.py")), "All results include the unchanged test file");
+    await click(chip("仅改动"), "Filter changed items with an empty query");
+    await expect(visible(row("atlas_add_alpha")) + " && " + visible(row("atlas_unused_alpha")) +
+      " && !(" + row("test_atlas_math.py") + ")", "Only changed functions, without the unchanged test file");
+    assert.match(await js("(" + row("atlas_add_alpha") + ").textContent"), /calc\.py:3/);
+    await click(chip("孤立符号"), "Filter orphan symbols with an empty query");
+    await expect(visible(row("atlas_unused_alpha")) + " && !(" + row("atlas_add_alpha") + ")",
+      "Orphan results exclude the function called by the test");
+    assert.deepEqual(await js("Array.from((" + root + ").querySelectorAll('[data-atlas-search-result] .av-search-name')," +
+      "el=>el.textContent)"), ["atlas_unused_alpha"]);
+    assert.match(await js("(" + row("atlas_unused_alpha") + ").textContent"), /calc\.py:6/);
+    assert.equal(await js(search + ".value"), "");
+    await click(chip("全部"), "Reset the search filter");
+    await expect(visible(row("test_atlas_math.py")), "Restore the unchanged test file");
   }
 
   try {
@@ -344,6 +385,7 @@ async function run({ makeProvider = localProvider, exercise } = {}) {
       await showAtlas();
       const alpha = await searchSymbol("atlas_add_alpha");
       assert.match(await js("(" + alpha + ").textContent"), /calc\.py:3/);
+      await checkEmptyFilters(viewer + "?.shadowRoot");
       await showChat(b);
       await expect(input + "?.value===''", "New conversation starts with no inherited draft");
       await driver.type(draftB);
@@ -452,7 +494,7 @@ async function run({ makeProvider = localProvider, exercise } = {}) {
       await capture("atlas-narrow-700-float");
       await click(atlas('[data-atlas-inspector-dock="right"]'), "Switch inspector back to right");
       await expect(atlas(".av-body") + "?.dataset.inspectorDock==='right'", "Restore right inspector dock");
-      // 同步验证共享项目库：A5 回归（预览甲后乙在后台重发布产生 409 版本冲突，再点乙必须清空甲画布且顶栏/错误均归属乙）。
+      // 乙在后台重发布后，旧列表切到乙应自动重读新图，同时清空甲画布。
       await driver.page.call("Emulation.setDeviceMetricsOverride", {width:1440,height:950,deviceScaleFactor:1,mobile:false});
       await click(node("[data-atlas-shared-projects]"), "Open shared projects library");
       await expect(visible(node("[data-atlas-shared-project]")), "Show shared projects selector");
@@ -462,23 +504,113 @@ async function run({ makeProvider = localProvider, exercise } = {}) {
       assert.ok(sharedA && sharedB, "Both A and B must be present in shared library");
       await click(node(`[data-atlas-shared-project="${sharedA.id}"]`), "Preview shared project A");
       await expect(visible(node("[data-atlas-shared-preview]")) + " && " + visible(node("[data-atlas-shared-path]")), "Load shared project A preview");
-      await expect(`((${node("[data-atlas-shared-preview]")})?.shadowRoot?.textContent || "").includes("calc.py") || ((${node("[data-atlas-shared-preview]")})?.shadowRoot?.textContent || "").includes("atlas_add_alpha")`, "Confirm A graph rendered in shared canvas");
+      const sharedRoot = node("[data-atlas-shared-preview]") + "?.shadowRoot";
+      const sharedInput = sharedRoot + "?.querySelector('[data-atlas-search]')";
+      const sharedReads = (project, section) => JSON.parse(fs.readFileSync(guard, "utf8")).sharedRequests.filter(row =>
+        row.path.includes("/" + project.id + "?") && row.path.includes("section=" + section));
+      const searches = project => sharedReads(project, "search").map(row => {
+        const params = new URL(row.path, "http://localhost").searchParams;
+        return [params.get("query"), params.get("filter") || "all", row.status];
+      });
+      async function showSharedFiles(project, filename, symbol) {
+        // 小图空搜索应补出首图没有的函数，不能为此读全仓的符号分页。
+        await expect(sharedRoot + "?.textContent.includes('核心代码')", "Wait for the shared overview");
+        await js("(()=>{const input=" + sharedInput + ";input.blur();input.focus()})()");
+        await expect(sharedRoot + "?.textContent.includes(" + q(filename) + ")", "Show " + filename + " from the shared overview");
+        const suggested = searchRow(sharedRoot, symbol);
+        await expect(visible(suggested), "Suggest " + symbol + " without typing");
+        assert.equal(await js(sharedInput + ".value"), "");
+        assert.ok((await js("(" + suggested + ").textContent")).includes(filename + ":"));
+        assert.deepEqual(searches(project), [["", "all", 200]]);
+        assert.equal(sharedReads(project, "symbols").length, 0);
+      }
+      await showSharedFiles(sharedA, "calc.py", "atlas_add_alpha");
       await capture("atlas-shared-1440");
+      await checkEmptyFilters(sharedRoot);
+      assert.deepEqual(searches(sharedA), [["", "all", 200], ["", "changed", 200], ["", "orphan", 200]]);
+      assert.equal(sharedReads(sharedA, "symbols").length, 0);
       // 在共享列表已加载后，给乙新增函数并同步重发布乙，使前端列表里乙的 revision 过期（触发 409 版本冲突）。
       fs.writeFileSync(path.join(roots.b, "other.py"), "def atlas_beta_only():\n    return 1\n\ndef atlas_beta_v2():\n    return 2026\n", "utf8");
       await graphOverview(b);
       const updatedSharedB = (await api("/api/v2/atlas/shared-projects")).projects.find(p => p.id === sharedB.id);
       assert.notEqual(updatedSharedB?.revision, sharedB.revision, "Shared B revision must advance before clicking stale list entry");
-      // 打开顶部单行选择器切换到乙，确认顶栏显示乙路径、出现版本冲突提示，且旧画布甲的独有文件/符号被彻底收起。
+      // 切换项目时，顶栏、搜索和画布必须属于同一检出目录。
       await js(`(()=>{const d = document.querySelector(".atlas-shared-picker"); if (d) { d.open = true; d.dispatchEvent(new Event("toggle")); }})()`);
       await click(node(`[data-atlas-shared-project="${sharedB.id}"]`), "Switch to stale-revision shared project B");
       await expect(`(${node("[data-atlas-shared-path]")})?.textContent?.toLowerCase() === ${q(roots.b.toLowerCase())}`, "Header switches to B path");
-      await expect(`((${node("[data-atlas-shared-preview]")})?.shadowRoot?.querySelector(".av-status-msg")?.classList.contains("is-error"))`, "Show B version conflict error");
+      await showSharedFiles(sharedB, "other.py", "atlas_beta_v2");
+      assert.deepEqual(sharedReads(sharedB, "overview").map(row => row.status), [409, 200]);
       const staleLeak = await js(`(()=>{
         const txt = (${node("[data-atlas-shared-preview]")})?.shadowRoot?.textContent || "";
         return txt.includes("atlas_add_alpha") || txt.includes("calc.py");
       })()`);
       assert.equal(staleLeak, false, "Stale project A nodes/files leaked after switching to conflicting shared project B");
+      await js(sharedInput + ".focus()");
+      await expect(visible(sharedRoot + "?.querySelector('[data-atlas-search-result]')"), "Show local matches on focus");
+      assert.deepEqual(searches(sharedB), [["", "all", 200]]);
+      fs.appendFileSync(path.join(roots.b, "other.py"), "\ndef atlas_beta_v3():\n    return 3\n", "utf8");
+      await graphOverview(b);
+      await driver.page.call("Input.insertText", {text:"atlas_beta_v3"});
+      const match = searchRow(sharedRoot, "atlas_beta_v3");
+      await expect(visible(match), "Find the new symbol itself, not just its filename or summary");
+      assert.equal(await js(sharedInput + ".value"), "atlas_beta_v3");
+      assert.deepEqual(searches(sharedB), [
+        ["", "all", 200], ["atlas_beta_v3", "all", 409], ["atlas_beta_v3", "all", 200],
+      ]);
+      await click(match, "Open one file from the refreshed symbol search");
+      await expect(visible(sharedRoot + "?.querySelector('.av-sym-node')"), "Read the selected file's symbols");
+      assert.deepEqual(sharedReads(sharedB, "fileSymbols").map(row => row.status), [200]);
+      assert.equal(sharedReads(sharedB, "symbols").length, 0);
+
+      // 同一项目的总览和自动刷新都赶上下一次发布，旧版函数不能挂在新版项目下。
+      const refresh = sharedRoot + "?.querySelector('[data-atlas-refresh]')";
+      async function publishBeta(version) {
+        fs.appendFileSync(path.join(roots.b, "other.py"), "\ndef atlas_beta_v" + version + "():\n    return " + version + "\n", "utf8");
+        await graphOverview(b);
+        const list = await api("/api/v2/atlas/shared-projects");
+        return list.projects.find(p => p.id === sharedB.id).revision;
+      }
+      const pending = new Set();
+      const hold = revision => {
+        pending.add(revision);
+        fs.writeFileSync(guard + ".hold-" + revision, "");
+      };
+      const release = revision => {
+        fs.unlinkSync(guard + ".hold-" + revision);
+        pending.delete(revision);
+      };
+      const waitForOverview = revision => wait(() =>
+        JSON.parse(fs.readFileSync(guard, "utf8")).atlasStarts.some(route =>
+          route.includes("/" + sharedB.id + "?") && route.includes("section=overview") && route.includes(revision)), 10000);
+      try {
+        const v4 = await publishBeta(4);
+        hold(v4);
+        await click(refresh, "Refresh the shared project with a function selected");
+        await waitForOverview(v4);
+        const v5 = await publishBeta(5);
+        hold(v5);
+        release(v4);
+        await waitForOverview(v5);
+        assert.equal(await js(sharedInput + ".value"), "atlas_beta_v3", "Keep the query during automatic recovery");
+        await publishBeta(6);
+        release(v5);
+        await expect(sharedRoot + "?.textContent.includes('共享图谱已更新') && !" + refresh + "?.disabled",
+                     "Leave the conflict visible and allow manual refresh");
+        assert.deepEqual(sharedReads(sharedB, "overview").slice(-2).map(row => row.status), [409, 409]);
+        assert.equal(await js("!!" + sharedRoot + "?.querySelector('.av-sym-node,.av-inspector.is-open')"), false,
+                     "Do not show old symbols or details after conflicting revisions");
+      } finally {
+        for (const revision of pending) release(revision);
+      }
+      await click(refresh, "Refresh after both conflicts");
+      await expect(sharedRoot + "?.textContent.includes('核心代码')", "Recover the current shared graph");
+      await js("(()=>{const input=" + sharedInput + ";input.blur();input.focus();input.value='atlas_beta_v6';" +
+        "input.dispatchEvent(new Event('input',{bubbles:true}));})()");
+      await click(searchRow(sharedRoot, "atlas_beta_v6"), "Find the latest shared function after retry");
+      await expect(visible(sharedRoot + "?.querySelector('.av-sym-node')") +
+        " && " + sharedRoot + "?.textContent.includes('atlas_beta_v6')", "Read the latest file and symbol");
+      assert.deepEqual(sharedReads(sharedB, "fileSymbols").map(row => row.status), [200, 200]);
+      assert.equal(sharedReads(sharedB, "symbols").length, 0);
       await click(node("[data-atlas-shared-projects]"), "Return from shared projects to live Atlas");
       await expect(visible(node("[data-modot-atlas-preview]")) + " && " + visible(node("[data-atlas-edit-summary]")),
                    "Return to live Atlas canvas and finish loading");

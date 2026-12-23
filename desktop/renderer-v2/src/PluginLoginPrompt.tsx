@@ -1,5 +1,3 @@
-// 呈现 GitHub 设备授权码和浏览器入口，登录状态由调用方的连接流程维护。
-// 主要引用方包括 `CatalogPackageManagement.tsx` 和 `PluginApplicationHome.tsx`。
 import {useState} from 'react';
 import type {PluginLogin} from './usePluginLogin';
 

@@ -367,7 +367,7 @@ export default function AtlasApplicationPage({
         headerEnd={
           <div className="atlas-header-actions">
             <button type="button" className="atlas-header-pill" data-atlas-shared-projects aria-pressed={showShared}
-              onClick={() => setShowShared(true)}>{t("共享项目")}</button>
+              onClick={() => setShowShared(true)}>{t("共享仓库")}</button>
           </div>
         }
         renderUnavailable={({ context, createConversationFolder, followConversation }) => {

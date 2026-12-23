@@ -11,13 +11,14 @@
 *A source-available, local-first and vendor-neutral AI engineering agent. See what the model changed and where its context went, and step in whenever you need to.*
 
 <p>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Source--Available-ff7a1a?style=flat-square" alt="Modot Source-Available License 1.0" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Source--Available%201.1-ff7a1a?style=flat-square" alt="Modot Source-Available License 1.1" /></a>
   <img src="https://img.shields.io/badge/Platform-Windows%20x64-242433?style=flat-square" alt="Windows x64" />
   <img src="https://img.shields.io/badge/Providers-25%2B%20Official%20%26%20Local-242433?style=flat-square" alt="25+ Providers" />
   <img src="https://img.shields.io/badge/Protocol-MCP%20%7C%20Skills%20%7C%20Atlas%204D-242433?style=flat-square" alt="MCP Skills Atlas" />
 </p>
 
 <p>
+  <a href="#choose-your-edition-modot-harness-vs-modot-cli-hub">Editions</a> ·
   <a href="#key-features">Features</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#quick-start">Quick start</a> ·
@@ -25,7 +26,9 @@
   <a href="#architecture-and-extensions">Architecture</a>
 </p>
 
-[Download Modot 1.1.4 for Windows x64](https://github.com/lq755467102-art/Modot/releases/download/v1.1.4/Modot-1.1.4-x64-Setup.exe) · [SHA256](https://github.com/lq755467102-art/Modot/releases/download/v1.1.4/SHA256SUMS.txt) · [Release and matching source](https://github.com/lq755467102-art/Modot/releases/tag/v1.1.4)
+**Modot CLI Hub (Free Desktop App · Multi-CLI Orchestration):** [Download v1.1.16 for Windows x64](https://github.com/DOK14/Modot/releases/download/clihub-v1.1.16/Modot-CLI-Hub-1.1.16-x64-Setup.exe) · [SHA256](https://github.com/DOK14/Modot/releases/download/clihub-v1.1.16/SHA256SUMS.txt) · [Release notes](https://github.com/DOK14/Modot/releases/tag/clihub-v1.1.16)
+
+**Modot Harness (Source-Available Core in this Repo):** [Download v1.1.4 for Windows x64](https://github.com/DOK14/Modot/releases/download/v1.1.4/Modot-1.1.4-x64-Setup.exe) · [SHA256](https://github.com/DOK14/Modot/releases/download/v1.1.4/SHA256SUMS.txt) · [Release and matching source](https://github.com/DOK14/Modot/releases/tag/v1.1.4)
 
 <br />
 
@@ -36,6 +39,20 @@
 </picture>
 
 </div>
+
+---
+
+## Choose Your Edition: Modot Harness vs. Modot CLI Hub
+
+This repository hosts the **source-available standalone agent workbench (Modot Harness)** alongside verified installers for the **free desktop multi-CLI edition (Modot CLI Hub)**. Both share the same Workroom, 4D Atlas, built-in browser, and local-first architecture:
+
+| Aspect | **Modot CLI Hub (Free Desktop Installer)** | **Modot Harness (Source-Available Core)** |
+| :--- | :--- | :--- |
+| **Distribution & Source** | Free closed-source desktop installer (with `SHA256SUMS.txt` on GitHub Releases) | Full source published in this repo ([Modot Source-Available License 1.1](LICENSE)); free for personal use, internal org work, and upstream PR contributions |
+| **Core Capabilities** | Everything in Harness + **local official CLI orchestration** (Antigravity CLI / Codex / Grok using your real local accounts — no proxies, no token hijacking) | Standalone desktop agent: 25+ BYO API & local model presets, Code Workroom, 4D Atlas code map, built-in browser, two-tree memory, Skills / MCP / task cores |
+| **Multi-Engine Workflow** | Mid-thread hot-swap across CLIs & APIs, 1-prompt parallel Git worktrees, live 5h/weekly quota meter, cost-aware team routing (Budget Squad / All-Star), warm-pool cockpit | Main L0 core + specialist Vision/Atlas secondary cores + child agent delegation |
+| **Updates** | Built-in zero-server update checker (`Settings → General → Version & Updates`, SHA-256 verified) | Dedicated Harness channel update check / GitHub Releases / source checkout |
+| **Latest Release** | **[Modot CLI Hub v1.1.16 (Windows x64)](https://github.com/DOK14/Modot/releases/tag/clihub-v1.1.16)** | **[Modot Harness v1.1.4 (Windows x64)](https://github.com/DOK14/Modot/releases/tag/v1.1.4)** |
 
 ---
 
@@ -137,11 +154,16 @@ On one Windows 11 machine, three desktop clients fixed the same generated file i
 
 ### Install on Windows x64
 
-Download and run the [Modot 1.1.4 installer](https://github.com/lq755467102-art/Modot/releases/download/v1.1.4/Modot-1.1.4-x64-Setup.exe). Close Modot before upgrading in place; your projects, chats and settings carry over. To verify the files or run from source, see the [installation guide](docs/install.md).
+- **Multi-CLI orchestration + live quota tracking (Recommended out of the box):** download and run the **[Modot CLI Hub v1.1.16 installer](https://github.com/DOK14/Modot/releases/download/clihub-v1.1.16/Modot-CLI-Hub-1.1.16-x64-Setup.exe)** ([SHA256](https://github.com/DOK14/Modot/releases/download/clihub-v1.1.16/SHA256SUMS.txt) · [Release notes](https://github.com/DOK14/Modot/releases/tag/clihub-v1.1.16)). Starting in `v1.1.16`, in-app SHA-256 verified update checks are built into **Settings → General → Version & Updates**.
+- **Pure source-available Harness (BYO API / local models / internal customization & PRs):** download and run the [Modot Harness v1.1.4 installer](https://github.com/DOK14/Modot/releases/download/v1.1.4/Modot-1.1.4-x64-Setup.exe) or run directly from source.
+
+Close Modot before upgrading in place; your projects, chats and settings carry over. To verify the files or run from source, see the [installation guide](docs/install.md).
 
 ### Get going in 3 steps
 
-1. **Connect a model:** open **Settings → Providers & API keys** in the bottom-left corner, pick a service you use, enter the key, fetch the models and set a default.
+1. **Connect a model (or use your signed-in local CLIs):**
+   - **Modot CLI Hub users:** if you already have official local CLIs signed in (Antigravity / Codex / Grok, etc.), CLI Hub auto-detects them in the bottom-left panel with live quotas — **no API key required to get started**;
+   - **BYO API / Modot Harness users:** open **Settings → Providers & API keys** in the bottom-left corner, pick a service (DeepSeek, Gemini, OpenAI, local Ollama/Qwen, etc.), enter your key, fetch models, and set a default.
 2. **Bind a project:** click **New chat** and pick a local code folder. A plain folder works; a Git repository also unlocks diffs and worktrees.
 3. **Send your first task:** try:
    > `Find this project's entry point, map the core modules it calls with file paths, and stay read-only for now.`
@@ -196,5 +218,6 @@ flowchart LR
 
 ## License and acknowledgements
 
-- The release source in this repository is licensed under the **[Modot Source-Available License 1.0](LICENSE)**. Personal use and internal use within organizations, including businesses, are free. Selling Modot, charging for access to its functionality, or including it in a paid product requires written permission. Earlier MIT grants remain in force. [Chinese translation](LICENSE.zh-CN.md) · [Previous MIT notice](docs/licenses/previous-modot-mit.txt)
+- The release source in this repository is **Modot Harness**, licensed under the **[Modot Source-Available License 1.1](LICENSE)**. Personal non-commercial use, internal work within organizations (including businesses), and non-commercial upstream PR contributions are free. **Prior written permission from the copyright holder (who reserves the right to approve or refuse requests) is required for external distribution of derivative builds/installers (free or paid), selling/reselling, commercial bundling/hosting, or packaging as a third-party API relay/proxy client, account-pool wrapper, or gray-market tool.** Earlier licenses remain in force solely for prior versions published under them. [Chinese translation](LICENSE.zh-CN.md) · [Previous MIT notice](docs/licenses/previous-modot-mit.txt)
+- The **Modot CLI Hub** desktop installers published in this repository's Releases are free closed-source distributions for personal and internal organizational use; resale, external redistribution, hosted offerings, or relay/gray-market packaging require prior written permission.
 - The bundled offline fonts (Noto Sans SC Variable and Inter Variable, SIL OFL 1.1), vendor vector icons (`@lobehub/icons-static-svg`) and other open-source components are listed in the **[third-party notices](desktop/THIRD_PARTY.md)**.

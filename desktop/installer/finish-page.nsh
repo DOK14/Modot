@@ -1,3 +1,5 @@
+!include "${PROJECT_DIR}\installer\driver-install.nsh"
+
 !macro customFinishPage
   Function ModotStartApp
     ${If} ${isUpdated}

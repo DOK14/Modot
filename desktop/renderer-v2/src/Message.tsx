@@ -111,11 +111,11 @@ const fileReferences:Plugin<[ReplyFileIndex],Parent> = files => tree => {
         output.push(url?{type:"link",url,children:[child]}:child);
         continue;
       }
-      if(child.type==="text" && child.value.includes(".")){
+      if(child.type==="text" && (child.value.includes(".") || /[A-Za-z]:[\\/]/.test(child.value))){
         let last=0;
         for(const match of child.value.matchAll(/\$\$[\s\S]*?\$\$|\$[^$\n]*\$|[^$\s，。；：、！？（）【】《》“”‘’<>()[\]{},;]+/gu)){
           const path=match[0].replace(/[.:!?]+$/,"");
-          if(!path.includes("."))continue;
+          if(!path.includes(".") && !/^[A-Za-z]:[\\/]/.test(path))continue;
           const url=replyFileHref(path,files);
           if(!url)continue;
           const start=match.index!;

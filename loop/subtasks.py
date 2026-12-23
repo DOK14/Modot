@@ -444,6 +444,9 @@ def create(parent, body, sv, schedule=True, *, worker=None, validate_live=lambda
         "expected_revision",
         "work_item_id",
         "write_paths",
+        "engine",
+        "model",
+        "effort",
     }
     if (
         set(body) - allowed
@@ -454,6 +457,16 @@ def create(parent, body, sv, schedule=True, *, worker=None, validate_live=lambda
         or body.get("kind") not in {"code", "report"}
     ):
         raise W.Problem("invalid_subtask", "须提供明确目标、请求键、种类和资料范围")
+    sub_engine_binding = None
+    if any(body.get(k) for k in ("engine", "model", "effort")):
+        from . import cli_engines as _ce
+        sub_engine_binding = _ce.resolve_engine_choice(
+            str(body.get("engine") or ""),
+            str(body.get("model") or ""),
+            str(body.get("effort") or ""),
+        )
+        if sub_engine_binding is None:
+            raise W.Problem("invalid_engine", "子任务指定的 engine / model 不可用，请先核对可用引擎列表")
     ids = body.get("resource_ids")
     if (
         not isinstance(ids, list)
@@ -465,6 +478,7 @@ def create(parent, body, sv, schedule=True, *, worker=None, validate_live=lambda
     # `projects.scope` 提供实时资源。
     # 只从父运行快照与现有授权的交集选取资料，随后给子会话建立自己的范围。
     scope = projects.scope(parent)
+    checkout_id = (scope.get("checkoutAccess") or {}).get("resourceId")
     selected = {r["id"]: r for r in scope["resources"]}
     captured = {
         r["id"]: r for r in thread.get("resourceSnapshot", {}).get("resources", [])
@@ -472,12 +486,15 @@ def create(parent, body, sv, schedule=True, *, worker=None, validate_live=lambda
     resources = []
     for rid in ids:
         r, snap = selected.get(rid), captured.get(rid)
+        eff_write = bool(r and (r["id"] == checkout_id or r.get("write")))
+        eff_exec = bool(r and (r["id"] == checkout_id or r.get("execute")))
         if (
             not r
             or not snap
             or r["permission"] != "read"
             or r.get("path") != snap.get("path")
-            or any(bool(r.get(k)) != bool(snap.get(k)) for k in ("write", "execute"))
+            or eff_write != bool(snap.get("write"))
+            or eff_exec != bool(snap.get("execute"))
         ):
             raise W.Problem("resource_denied", "资料不在父轮次既有授权内", 403)
         if r.get("kind") == "attachment":
@@ -486,7 +503,7 @@ def create(parent, body, sv, schedule=True, *, worker=None, validate_live=lambda
                 "附件请由父任务提取必要文字后明确写入子目标；不复制附件索引",
                 409,
             )
-        resources.append(dict(r))
+        resources.append(dict(r, write=eff_write, execute=eff_exec))
     code = [r for r in resources if r["kind"] == "code"]
     if body["kind"] == "code" and (
         len(code) != 1 or not code[0].get("write") or not body.get("expected_revision")
@@ -511,6 +528,14 @@ def create(parent, body, sv, schedule=True, *, worker=None, validate_live=lambda
             raise W.Problem("subtask_work_scope", "代码子任务必须绑定可执行验收项和明确的写入文件", 409)
         write_paths = sorted({os.path.normcase(relative_path(path)) for path in paths})
     target = Path(d) / "execution-runs" / (source["runId"] + ".json")
+    if not target.is_file() and source.get("mcpOrigin"):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        atomic_json(target, dict(
+            runId=source["runId"],
+            config=dict(crew="l0", purpose="execute", modelCalls=0),
+            spent=0,
+            reservations={},
+        ))
     ledger = B._read(target)
     if ledger.get("config", {}).get("purpose") != "execute":
         raise W.Problem("draft_only", "起草轮次不能派生执行任务", 403)
@@ -651,12 +676,15 @@ def create(parent, body, sv, schedule=True, *, worker=None, validate_live=lambda
                 row.update(workItemId=work_item, writePaths=write_paths)
             if worker:
                 row['worker']=worker
+            if sub_engine_binding:
+                row["engineBinding"] = sub_engine_binding
             W.change_registry(
                 lambda data: data["threads"][child["id"]].update(
                     subtaskOf=dict(
                         parentId=parent, taskId=ident, runId=source["runId"]
                     ),
                     resourceIds=[],
+                    **({"engineBinding": sub_engine_binding} if sub_engine_binding else {}),
                 )
             )
             save(row)

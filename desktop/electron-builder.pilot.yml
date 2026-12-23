@@ -1,0 +1,16 @@
+extends: ./electron-builder.yml
+appId: com.modot.desktop.pilot
+productName: Modot Pilot
+artifactName: Modot-Pilot-${version}-${arch}-Setup.${ext}
+nsis:
+  perMachine: false
+  createStartMenuShortcut: true
+  runAfterFinish: true
+  deleteAppDataOnUninstall: false
+  installerIcon: icons/modot.ico
+  uninstallerIcon: icons/modot.ico
+  include: installer/finish-page.nsh
+  installerLanguages:
+    - en_US
+    - zh_CN
+    - zh_TW

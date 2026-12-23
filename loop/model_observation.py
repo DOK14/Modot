@@ -26,7 +26,8 @@ _current = ContextVar('model_response_observation', default=None)
 _lock = threading.RLock()
 _signals = ('phase', 'end_turn', 'finish_reason', 'stop_reason', 'status')
 _private = {'reasoning', 'reasoning_content', 'reasoning_details', 'thinking',
-            'analysis', 'chain_of_thought', 'encrypted_content'}
+            'analysis', 'chain_of_thought', 'encrypted_content',
+            'signature', 'redacted_thinking', '_provider_state'}
 _credentials = re.compile(r'(?i)headers?|cookies?|set-cookie')
 _protocol = {
     'root': {'id','response_id','object','created','model','choices','usage','error'},

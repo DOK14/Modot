@@ -848,7 +848,8 @@ def _generate(job):
         annotations_before = len(annotations)
         repair_rejection = ""
         calls = assistant_tool_calls(reply.tool_calls, turn)
-        messages.append(Msg("assistant", reply.text, tool_calls=calls, reasoning=reply.reasoning))
+        messages.append(Msg("assistant", reply.text, tool_calls=calls, reasoning=reply.reasoning,
+                            provider_state=getattr(reply, "provider_state", None)))
         for call, wire in zip(reply.tool_calls, calls):
             guard()
             name = call.get("name")

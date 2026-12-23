@@ -225,6 +225,26 @@ def model_request_parameters(payload, *, protocol="chat_completions"):
         if type(budget) is int and budget >= -1:
             result["thinkingBudget"] = budget
         limit = config.get("maxOutputTokens")
+    elif protocol == "openai_responses":
+        reasoning = payload.get("reasoning") or {}
+        effort = reasoning.get("effort")
+        if effort in ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"):
+            result["reasoningEffort"] = effort
+        if reasoning.get("summary"):
+            result["reasoningSummary"] = str(reasoning["summary"])
+        limit = payload.get("max_output_tokens")
+    elif protocol == "anthropic_messages":
+        thinking = payload.get("thinking") or {}
+        mode = thinking.get("type")
+        if mode in ("adaptive", "enabled", "disabled"):
+            result["thinkingMode"] = mode
+        budget = thinking.get("budget_tokens")
+        if type(budget) is int and budget > 0:
+            result["thinkingBudget"] = budget
+        effort = (payload.get("output_config") or {}).get("effort")
+        if effort in ("low", "medium", "high", "xhigh", "max"):
+            result["reasoningEffort"] = effort
+        limit = payload.get("max_tokens")
     else:
         google_thinking = ((payload.get("extra_body") or {}).get("google") or {}).get("thinking_config") or {}
         effort = payload.get("reasoning_effort") or google_thinking.get("thinking_level")

@@ -241,6 +241,7 @@ test("main.js sets AppUserModelID, passes owner-pid without duplicate -I, and fo
     },
     "./stdio-guard.cjs": () => {},
     "./lifecycle-v2.cjs": () => ({}),
+    "./app-updater.cjs": { createUpdater: () => ({ scheduleStartupCheck() {}, handleCommand() {}, dispose() {} }) },
     "./bridge-v2.cjs": (opts) => { bridgeOpts = opts; return {}; },
     [path.join(desktop, "find-python.cjs")]: {},
   };
@@ -288,6 +289,7 @@ test("Mac source desktop keeps credentials, API token and chats under one profil
     path: path.posix,
     "./stdio-guard.cjs": () => {},
     "./lifecycle-v2.cjs": () => ({show() {}}),
+    "./app-updater.cjs": { createUpdater: () => ({ scheduleStartupCheck() {}, handleCommand() {}, dispose() {} }) },
     "./bridge-v2.cjs": () => ({}),
     [checkout + "/find-python.cjs"]: {},
   };
@@ -411,7 +413,7 @@ test("macOS main.js, updater, and build script preserve regular Dock activation 
   const updater = require(path.join(desktop, "mac-updater.cjs"));
   assert.match(updater.buildUpdateHelperScript(), /\/usr\/bin\/open -a "\$TARGET_APP"/);
   const buildSrc = fs.readFileSync(path.join(desktop, "scripts", "build-macos.cjs"), "utf8");
-  assert.match(buildSrc, /run\("\/usr\/bin\/open",\s*\["-a",\s*product\]\)/);
+  assert.match(buildSrc, /run\("\/usr\/bin\/open",\s*\["-a",\s*product\](?:,\s*[^)]+)?\)/);
 
   // Hidden/test runs must NOT force Dock activation.
   const hHidden = createLifecycleHarness({ platform: "darwin", env: { HARNESS_START_HIDDEN: "1" } });

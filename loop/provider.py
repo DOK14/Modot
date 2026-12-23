@@ -580,7 +580,8 @@ def _recover_context(provider,body,error,attempt,should_stop):
 class Msg:
     """一条消息。够用就好，不做多模态。"""
     def __init__(self, role: str, content: str = "", tool_calls=None,
-                 tool_call_id: str = "", reasoning: str = "", context_parts=(), image_action=None):
+                 tool_call_id: str = "", reasoning: str = "", context_parts=(), image_action=None,
+                 provider_state=None):
         self.role = role
         self.content = private_keys.clean(content)
         self.tool_calls = private_keys.clean(tool_calls) if tool_calls else []
@@ -593,6 +594,7 @@ class Msg:
             # A marker split across two contextual spans has only one safe projection.
             self.context_parts = ()
         self.image_action = image_action
+        self.provider_state = provider_state if isinstance(provider_state, dict) and provider_state else None
 
     def to_dict(self) -> dict:
         # ★ 带 tool_calls 的 assistant 消息，content 必须是 null 而不是 ""，
@@ -630,7 +632,8 @@ class Msg:
                 "tool_call_id": self.tool_call_id or "",
                 "reasoning": self.reasoning or "",
                 **({"context_spans": spans} if spans else {}),
-                **({"image_action": self.image_action} if self.image_action else {})}
+                **({"image_action": self.image_action} if self.image_action else {}),
+                **({"provider_state": self.provider_state} if self.provider_state else {})}
 
     @classmethod
     def load(cls, d: dict) -> "Msg":
@@ -644,13 +647,15 @@ class Msg:
                    tool_calls=d.get("tool_calls") or [],
                    tool_call_id=d.get("tool_call_id") or "",
                    reasoning=d.get("reasoning") or "",
-                   context_parts=parts, image_action=d.get("image_action"))
+                   context_parts=parts, image_action=d.get("image_action"),
+                   provider_state=d.get("provider_state"))
 
 
 class Reply:
     """模型的一次回应。要么要调工具，要么给最终话。"""
     def __init__(self, text: str = "", tool_calls=None, reasoning: str = "",
-                 usage: dict | None = None, finish_reason: str = ""):
+                 usage: dict | None = None, finish_reason: str = "",
+                 provider_state: dict | None = None):
         self.text = private_keys.text(tool_markup.public_text(text))
         self.only_tool_markup = bool(text and text.strip() and not self.text.strip())
         self.tool_calls = []
@@ -670,9 +675,9 @@ class Reply:
         # 只供显式支持断点续写的调用方使用，不把丢失的结束信号伪装成 length 或 stop。
         self.stream_interrupted = False
         self.input_image_urls = None
-        self.input_image_actions = None
         self.video_deliveries = ()
         self.recovered_transport = None
+        self.provider_state = provider_state if isinstance(provider_state, dict) and provider_state else None
 
     @property
     def wants_tool(self) -> bool:
@@ -817,6 +822,7 @@ class StreamAcc:
         self._calls_by_index: dict[int, dict] = {}
         self._finish = ""
         self._usage: dict = {}
+        self._provider_state: dict | None = None
         self.done = False
         self._in_thought_tag = False
         self._thought_tag_buf = ""
@@ -977,6 +983,8 @@ class StreamAcc:
         add = {"text": "", "reasoning": "", "tool": "", "tool_args": "", "progress": False}
         if obj.get("usage"):
             self._usage = obj["usage"]
+        if isinstance(obj.get("_provider_state"), dict) and obj["_provider_state"]:
+            self._provider_state = obj["_provider_state"]
         for ch in obj.get("choices") or []:
             d = ch.get("delta") or {}
             extra_content = d.get("extra_content")
@@ -1040,7 +1048,7 @@ class StreamAcc:
             self._thought_tag_buf = ""
         return Reply(text="".join(self._text), tool_calls=calls,
                      reasoning="".join(self._reason), usage=self._usage,
-                     finish_reason=self._finish)
+                     finish_reason=self._finish, provider_state=self._provider_state)
 
 
 def stream_reply(lines, on_delta=None, acc=None, *, strict=False, observation=None, progress=None) -> Reply:
@@ -1177,6 +1185,9 @@ _HOST_TURN_BOUNDARY = (
 def _needs_non_assistant_tail(provider, body: dict) -> bool:
     """判断当前模型/端点是否拒绝以普通 assistant 结尾（Gemini/Claude 官方与中转，或已触发过 400 自愈）。"""
     if getattr(provider, "_assistant_tail_rejected", False):
+        return True
+    active_proto = getattr(provider, "_active_wire_protocol", None)
+    if callable(active_proto) and active_proto() == "anthropic_messages":
         return True
     from .model_catalog import model_source
     service = model_source(getattr(provider, "base_url", "")) or {}
@@ -1324,6 +1335,14 @@ class OpenAICompatProvider(Provider):
                   or reasoning_profile.get("reasoningEffort", cred.get(pre + "REASONING", "")))
         )
         self.model_capabilities = reasoning_profile.get("capabilities") or {}
+        from .wire_protocols import normalize_wire_api
+        self.wire_api = normalize_wire_api(
+            matched_profile.get("wire_api")
+            if _override
+            else (os.environ.get(pre + "WIRE_API")
+                  or matched_profile.get("wire_api")
+                  or cred.get(pre + "WIRE_API", ""))
+        )
         self.adaptive_efforts = (tuple(self.model_capabilities.get("reasoningEfforts", ()))
                                  if self.reasoning_effort == "adaptive" and reasoning_profile.get("adaptiveReasoning")
                                  else ())
@@ -1470,15 +1489,10 @@ class OpenAICompatProvider(Provider):
             for message in wire_messages:
                 if message["role"] == "assistant":
                     message.setdefault("reasoning_content", "")
-        parts = {i: m.context_parts for i, m in enumerate(messages) if getattr(m, "context_parts", ())}
-        for i, message in enumerate(messages):
-            marker = getattr(message, "image_action", None)
-            if marker:
-                parts[i] = (*parts.get(i, ()), ("imageAction", marker["id"]))
         body = RequestBody({
             "model": self.model,
             "messages": wire_messages,
-        }, parts)
+        }, {i: m.context_parts for i, m in enumerate(messages) if getattr(m, "context_parts", ())})
         output = self.max_tokens
         output_from_default = False
         if max_tokens is not None:
@@ -1535,6 +1549,15 @@ class OpenAICompatProvider(Provider):
             #   那时把这一行去掉，代价是流式下没有精确用量。
             body["stream_options"] = {"include_usage": True}
         body.video_frames = video_frames
+        from .wire_protocols import message_state_key
+        provider_states = {}
+        for m, wire_msg in zip(messages, wire_messages):
+            state = getattr(m, "provider_state", None)
+            if state:
+                key = message_state_key(wire_msg)
+                if key is not None:
+                    provider_states[key] = state
+        body.provider_states = provider_states
         return body
 
     def _project_video(self, owner, messages):
@@ -1595,6 +1618,11 @@ class OpenAICompatProvider(Provider):
         deliveries = [dict(marker, mode="local_frames", bytes=byte_count)
                       for marker, _, byte_count in frames]
         if not markers and not frames:
+            if getattr(source, "provider_states", None) and not getattr(body, "provider_states", None):
+                try:
+                    body.provider_states = source.provider_states
+                except AttributeError:
+                    pass
             yield self._request(body), deliveries, False
             return
 
@@ -1612,6 +1640,11 @@ class OpenAICompatProvider(Provider):
         for marker in markers + [value[0] for value in frames]:
             authorize(marker)
         if not markers:
+            if getattr(source, "provider_states", None) and not getattr(body, "provider_states", None):
+                try:
+                    body.provider_states = source.provider_states
+                except AttributeError:
+                    pass
             yield self._request(body), deliveries, False
             return
 
@@ -1637,6 +1670,70 @@ class OpenAICompatProvider(Provider):
                               if marker["id"] in req._gemini_video_ids)
             yield req, deliveries, True
 
+    def _active_wire_protocol(self) -> str:
+        from .wire_protocols import OPENAI_RESPONSES, protocol_for
+        if getattr(self, "_responses_fallback", False):
+            return OPENAI_RESPONSES
+        return protocol_for(
+            getattr(self, "base_url", ""),
+            explicit_protocol=getattr(self, "wire_api", ""),
+        )
+
+    def _wire_options(self) -> dict:
+        return {
+            "disable_summary": getattr(self, "_responses_summary_rejected", False),
+            "disable_include": getattr(self, "_responses_include_rejected", False),
+            "disable_store": getattr(self, "_responses_store_rejected", False),
+            "disable_reasoning": getattr(self, "_responses_reasoning_rejected", False),
+            "anthropic_thinking_fallback": getattr(self, "_anthropic_thinking_fallback", None),
+            "disable_cache_control": getattr(self, "_anthropic_cache_rejected", False),
+        }
+
+    def _apply_wire_self_heal(self, protocol: str, wire_payload: dict, error: "ProviderError") -> bool:
+        from .wire_protocols import (
+            ANTHROPIC_MESSAGES,
+            CHAT_COMPLETIONS,
+            OPENAI_RESPONSES,
+            anthropic_option_rejection,
+            chat_completions_requires_responses,
+            responses_optional_rejection,
+        )
+
+        if protocol == OPENAI_RESPONSES:
+            rej = responses_optional_rejection(wire_payload, error)
+            if rej == "summary" and not getattr(self, "_responses_summary_rejected", False):
+                self._responses_summary_rejected = True
+                return True
+            if rej == "include" and not getattr(self, "_responses_include_rejected", False):
+                self._responses_include_rejected = True
+                return True
+            if rej == "store" and not getattr(self, "_responses_store_rejected", False):
+                self._responses_store_rejected = True
+                return True
+            if rej == "reasoning" and not getattr(self, "_responses_reasoning_rejected", False):
+                self._responses_reasoning_rejected = True
+                return True
+            return False
+
+        if protocol == ANTHROPIC_MESSAGES:
+            rej = anthropic_option_rejection(wire_payload, error)
+            if rej == "enabled" and getattr(self, "_anthropic_thinking_fallback", None) is None:
+                self._anthropic_thinking_fallback = "enabled"
+                return True
+            if rej == "omit" and getattr(self, "_anthropic_thinking_fallback", None) != "omit":
+                self._anthropic_thinking_fallback = "omit"
+                return True
+            if rej == "no_cache" and not getattr(self, "_anthropic_cache_rejected", False):
+                self._anthropic_cache_rejected = True
+                return True
+            return False
+
+        if protocol == CHAT_COMPLETIONS:
+            if not getattr(self, "_responses_fallback", False) and chat_completions_requires_responses(error):
+                self._responses_fallback = True
+                return True
+        return False
+
     def _request(self, body: dict) -> urllib.request.Request:
         from .attachments import check_submission_access
         check_submission_access(body)
@@ -1645,17 +1742,32 @@ class OpenAICompatProvider(Provider):
             guard()
         from .completion_review import before_request
         before_request()
-        from .context_inspection import capture
-        reference = capture(self, body)
-        from .model_catalog import request_headers
+        from .context_inspection import capture, model_request_parameters
+        from .model_catalog import model_source
+        from .wire_protocols import CHAT_COMPLETIONS, build_wire_request, provider_tag
+
+        protocol = self._active_wire_protocol()
+        service = model_source(self.base_url) or {}
         wire_body = _wire_body_without_assistant_tail(body, force=_needs_non_assistant_tail(self, body))
-        req = urllib.request.Request(
-            self.base_url + "/chat/completions",
-            data=json.dumps(wire_body).encode("utf-8"),
-            headers={"Content-Type": "application/json",
-                     **request_headers(self.base_url, self.api_key)},
+        provider_states = getattr(body, "provider_states", None)
+        tag = provider_tag(protocol, self.base_url, self.model, getattr(self, "api_key", "")) if protocol != CHAT_COMPLETIONS else None
+        req, wire_payload = build_wire_request(
+            self.base_url,
+            self.api_key,
+            wire_body,
+            protocol=protocol,
+            service=service,
+            capabilities=getattr(self, "model_capabilities", None),
+            provider_states=provider_states,
+            expected_tag=tag,
+            options=self._wire_options(),
         )
+        req_params = model_request_parameters(wire_payload, protocol=protocol) if protocol != CHAT_COMPLETIONS else None
+        reference = capture(self, body, request_parameters=req_params)
         req._context_observation = reference
+        req._wire_protocol = protocol
+        req._wire_payload = wire_payload
+        req._provider_tag = tag
         return req
 
     def _first_progress_timeout(self) -> float:
@@ -1763,17 +1875,28 @@ class OpenAICompatProvider(Provider):
             recovery.check()
             observation = None
             native = False
+            wire_protocol = "chat_completions"
+            wire_payload = body
             progress = StreamProgress()
             recovery.begin_attempt(progress)
             dispatch = ExitStack()
             try:
                 req, deliveries, native = dispatch.enter_context(self._dispatch(body, source, recovery.check))
+                wire_protocol = "gemini_generate_content" if native else getattr(req, "_wire_protocol", "chat_completions")
+                wire_payload = getattr(req, "_wire_payload", body)
+                provider_tag = getattr(req, "_provider_tag", None)
                 req._stream_progress = progress
                 observation = begin(req, self, recovery, 'json')
                 d = self._once(req, recovery.check_in_flight)
                 if native:
                     from .gemini_video import normalize_response
                     d = normalize_response(d, model=self.model)
+                elif wire_protocol == "openai_responses":
+                    from .wire_protocols import normalize_responses_json
+                    d = normalize_responses_json(d, tag=provider_tag)
+                elif wire_protocol == "anthropic_messages":
+                    from .wire_protocols import normalize_anthropic_json
+                    d = normalize_anthropic_json(d, tag=provider_tag)
                 observation.received(d)
                 observation.model_progress()
                 if not isinstance(d, dict):
@@ -1844,6 +1967,8 @@ class OpenAICompatProvider(Provider):
                     and not getattr(self, "_assistant_tail_rejected", False)):
                 self._assistant_tail_rejected = True
                 continue
+            if self._apply_wire_self_heal(wire_protocol, wire_payload, error):
+                continue
             revised=_recover_context(self,body,error,context_attempt,recovery.check)
             if revised is not None:
                 body=revised;context_attempt+=1;continue
@@ -1884,11 +2009,11 @@ class OpenAICompatProvider(Provider):
         result = Reply(text=_txt, tool_calls=calls,
                      reasoning=_rsn,
                      usage=d.get("usage") or {},
-                     finish_reason=_fr)
+                     finish_reason=_fr,
+                     provider_state=d.get("_provider_state"))
         result.recovered_transport = recovery.success()
-        from .image_evidence import request_image_actions, request_image_urls
+        from .image_evidence import request_image_urls
         from .subtasks import request_deliveries
-        result.input_image_actions = request_image_actions(body)
         result.input_subtask_deliveries = request_deliveries(body)
         result.input_image_urls = request_image_urls(body["messages"])
         result.video_deliveries = deliveries
@@ -2058,28 +2183,41 @@ class OpenAICompatProvider(Provider):
             recovery.check()
             acc = StreamAcc(accept_partial=accept_partial)
             native = False
+            wire_protocol = "chat_completions"
+            wire_payload = body
             observation = lines = None
             progress = StreamProgress()
             recovery.begin_attempt(progress)
             dispatch = ExitStack()
             try:
                 req, deliveries, native = dispatch.enter_context(self._dispatch(body, source, recovery.check))
+                wire_protocol = "gemini_generate_content" if native else getattr(req, "_wire_protocol", "chat_completions")
+                wire_payload = getattr(req, "_wire_payload", body)
+                provider_tag = getattr(req, "_provider_tag", None)
                 req._stream_progress = progress
                 observation = begin(req, self, recovery, 'sse')
                 req._stream_acc = acc
                 lines = self._iter_lines(req, recovery.check_in_flight)
                 if native:
                     from .gemini_video import normalize_stream
-                result = stream_reply(normalize_stream(lines, model=self.model) if native else lines, on_delta, acc,
+                    normalized_lines = normalize_stream(lines, model=self.model)
+                elif wire_protocol == "openai_responses":
+                    from .wire_protocols import normalize_responses_stream
+                    normalized_lines = normalize_responses_stream(lines, tag=provider_tag)
+                elif wire_protocol == "anthropic_messages":
+                    from .wire_protocols import normalize_anthropic_stream
+                    normalized_lines = normalize_anthropic_stream(lines, tag=provider_tag)
+                else:
+                    normalized_lines = lines
+                result = stream_reply(normalized_lines, on_delta, acc,
                                       strict=True, observation=observation, progress=progress)
                 recovery.check_cancel_only()
                 if not result.stream_interrupted:
                     result.recovered_transport = recovery.success()
                 from .context_manager import record_usage
                 record_usage(self,body,result.usage)
-                from .image_evidence import request_image_actions, request_image_urls
+                from .image_evidence import request_image_urls
                 from .subtasks import request_deliveries
-                result.input_image_actions = request_image_actions(body)
                 result.input_subtask_deliveries = request_deliveries(body)
                 result.input_image_urls = request_image_urls(body["messages"])
                 result.video_deliveries = deliveries
@@ -2139,6 +2277,8 @@ class OpenAICompatProvider(Provider):
             if (_assistant_tail_rejected_error(body, error) and acc.empty()
                     and not getattr(self, "_assistant_tail_rejected", False)):
                 self._assistant_tail_rejected = True
+                continue
+            if acc.empty() and self._apply_wire_self_heal(wire_protocol, wire_payload, error):
                 continue
             revised=_recover_context(self,body,error,context_attempt,recovery.check) if acc.empty() else None
             if revised is not None:

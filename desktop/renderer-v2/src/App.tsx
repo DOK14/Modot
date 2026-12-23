@@ -2,9 +2,9 @@
 // 执行和授权结果由后端提供，本地存储保留界面状态及用户尚未提交的内容。
 // 主要引用方包括 `main.tsx` 和 `AgentHome.tsx`。
 
-import { useCallback, lazy,Suspense,useEffect,useMemo,useRef,useState} from "react";
+import { useCallback, lazy,Suspense,useEffect,useMemo,useRef,useState,type CSSProperties} from "react";
 import {useQuery, useQueryClient} from '@tanstack/react-query';
-import {api, loadJSON,saveJSON} from "./client";
+import {api, loadJSON,saveJSON, type AppUpdateState} from "./client";
 import {DEFAULT_SHORTCUTS,bound,type ShortcutName} from "./shortcuts";
 import {ApplicationSettings,useApplicationSettings} from "./ApplicationSettings";
 import type {ReadingWidth} from "./Settings";
@@ -64,7 +64,8 @@ export function App() {
     window.addEventListener("hashchange", sync);
     return () => window.removeEventListener("hashchange", sync);
   }, []);
-  const [conversationId,setConversationId]=useState("");
+  const [conversationId,setConversationId]=useState(()=>loadJSON<string>('conversation-selected',''));
+  useEffect(()=>saveJSON('conversation-selected',conversationId),[conversationId]);
   function clearDeletedConversation(id:string) {
     setConversationId(current=>current===id?"":current);
   }
@@ -217,6 +218,23 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
   const [newChatBlockedReason, setNewChatBlockedReason] = useState("");
   const [menu, setMenu] = useState<"" | keyof typeof menus>("");
   const [help, setHelp] = useState<"" | keyof typeof helpPages>("");
+  const [appUpdateState, setAppUpdateState] = useState<AppUpdateState | null>(null);
+  useEffect(() => {
+    let active = true;
+    const apiCall = window.workbench.appUpdate;
+    if (!apiCall) return;
+    void apiCall({ action: "status" })
+      .then(res => { if (active && res && "currentVersion" in res) setAppUpdateState(res); })
+      .catch(() => {});
+    const off = window.workbench.onAppUpdateState?.(next => { if (active) setAppUpdateState(next); });
+    return () => { active = false; off?.(); };
+  }, []);
+  const showUpdatePill = !!(
+    appUpdateState &&
+    (appUpdateState.status === "available" || appUpdateState.status === "downloaded") &&
+    appUpdateState.latest?.version &&
+    appUpdateState.latest.version !== appUpdateState.dismissedVersion
+  );
   const [paletteOpen, setPaletteOpen] = useState(false);
   const paletteConversations = useQuery<{ threads: Conversation[] }>({
     queryKey: conversationsKey,
@@ -647,8 +665,8 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
     },
     ...(
       [
-        ["standard", "标准 (760px)"],
-        ["wide", "宽屏 (980px)"],
+        ["standard", "标准 (850px)"],
+        ["wide", "宽屏 (1020px)"],
         ["xwide", "超宽 (1200px)"],
         ["full", "自适应铺满"],
       ] as readonly [ReadingWidth, UiMessage][]
@@ -704,8 +722,8 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
                   value={preferences.readingWidth ?? "standard"}
                   onChange={event => updatePreferences({ readingWidth: event.currentTarget.value as ReadingWidth })}
                 >
-                  <option value="standard">{t("标准 (760px)")}</option>
-                  <option value="wide">{t("宽屏 (980px)")}</option>
+                  <option value="standard">{t("标准 (850px)")}</option>
+                  <option value="wide">{t("宽屏 (1020px)")}</option>
                   <option value="xwide">{t("超宽 (1200px)")}</option>
                   <option value="full">{t("自适应铺满")}</option>
                 </select>
@@ -730,6 +748,48 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
           <span className="global-palette-trigger-label">{t("搜索命令或跳转…")}</span>
           <Kbd>Ctrl K</Kbd>
         </button>
+        {showUpdatePill && appUpdateState?.latest && (
+          <span
+            className="app-update-pill"
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 4,
+              marginInlineStart: 6,
+              padding: "2px 8px",
+              borderRadius: 999,
+              fontSize: "var(--text-xs)",
+              background: "var(--accent-soft, rgba(217,119,6,0.14))",
+              color: "var(--accent-text, var(--accent))",
+              border: "1px solid var(--border-subtle)",
+              WebkitAppRegion: "no-drag",
+            } as CSSProperties}
+          >
+            <button
+              type="button"
+              style={{ all: "unset", cursor: "pointer", fontWeight: 500 }}
+              onClick={() => {
+                setMenu("");
+                openSettingsAt("general");
+              }}
+            >
+              {appUpdateState.status === "downloaded"
+                ? t("更新已就绪 v{version}", { version: appUpdateState.latest.version })
+                : t("新版本 v{version}", { version: appUpdateState.latest.version })}
+            </button>
+            <button
+              type="button"
+              aria-label={t("暂时隐藏本次更新提示")}
+              title={t("暂时隐藏本次更新提示")}
+              style={{ all: "unset", cursor: "pointer", opacity: 0.75, paddingInlineStart: 2, lineHeight: 1 }}
+              onClick={() => {
+                void window.workbench.appUpdate?.({ action: "dismiss", version: appUpdateState.latest?.version });
+              }}
+            >
+              ×
+            </button>
+          </span>
+        )}
       </header>
       {navigation}
       {github && visitedGitHub === github.id && <div className="application-surface" data-surface={githubSurface}
@@ -848,27 +908,43 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
           <div className="application-about-hero">
             <span className="application-about-mark" aria-hidden="true"><ModotBrandMark framed/></span>
             <div className="application-about-meta">
-              <strong>Modot</strong>
-              <p className="application-help-version">Modot {desktopPackage.version}</p>
+              <strong>{appUpdateState?.productName || "Modot"}</strong>
+              <p className="application-help-version">
+                {(appUpdateState?.productName || "Modot") + " " + (appUpdateState?.currentVersion || desktopPackage.version)}
+              </p>
             </div>
+            {window.workbench.appUpdate && (
+              <Button
+                variant="secondary"
+                size="sm"
+                style={{ marginInlineStart: "auto" }}
+                onClick={() => {
+                  setHelp("");
+                  openSettingsAt("general");
+                  void window.workbench.appUpdate?.({ action: "check" });
+                }}
+              >
+                {t("检查更新")}
+              </Button>
+            )}
           </div>
           <p className="application-about-desc">{t("面向工程任务与长期项目的本地优先 AI 桌面工作台，内置可核验执行证据、可控工作间与 4D 代码架构图谱。")}</p>
           <div className="application-about-links" aria-label={t("开源仓库")}>
-            <a className="application-about-link" href="https://github.com/lq755467102-art/Modot" target="_blank" rel="noreferrer">
+            <a className="application-about-link" href="https://github.com/DOK14/Modot" target="_blank" rel="noreferrer">
               <span className="application-about-link-icon"><UiIcon name="code" size="sm"/></span>
               <span className="application-about-link-copy">
                 <strong>{t("Modot 主仓库")}</strong>
                 <small>{t("桌面端工作台、任务编排、证据审查与模型路由")}</small>
-                <code>github.com/lq755467102-art/Modot</code>
+                <code>github.com/DOK14/Modot</code>
               </span>
               <UiIcon name="open" size="sm"/>
             </a>
-            <a className="application-about-link" href="https://github.com/lq755467102-art/modot-atlas" target="_blank" rel="noreferrer">
+            <a className="application-about-link" href="https://github.com/DOK14/modot-atlas" target="_blank" rel="noreferrer">
               <span className="application-about-link-icon"><UiIcon name="atlas" size="sm"/></span>
               <span className="application-about-link-copy">
                 <strong>{t("Modot Atlas 图谱")}</strong>
                 <small>{t("四层代码架构图谱与独立副核心语义解读引擎")}</small>
-                <code>github.com/lq755467102-art/modot-atlas</code>
+                <code>github.com/DOK14/modot-atlas</code>
               </span>
               <UiIcon name="open" size="sm"/>
             </a>

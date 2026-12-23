@@ -166,6 +166,172 @@ class AsyncCheckToolTests(ConversationFixture,unittest.TestCase):
         return S.query(self.execution_root,self.context,dict(resource_id=self.r['id'],
             process_id=value['processId'],**args))
 
+    def _auto_checkout(self):
+        from loop import managed_checkouts
+
+        trees = patch.object(managed_checkouts, 'checkout_root', return_value=self.root / 'trees')
+        trees.start()
+        self.addCleanup(trees.stop)
+        managed_checkouts.manage(self.execution_root, 'auto', resource_id=self.r['id'])
+
+    def test_first_isolated_check_uses_the_checkout_that_was_read(self):
+        from loop import projects
+
+        self._auto_checkout()
+        (self.code / 'calc.py').write_text('local edits', encoding='utf8')
+        (self.code / 'new.txt').write_text('new file', encoding='utf8')
+        seen = projects.tool_read(self.execution_root, self.r['id'], 'calc.py')
+        _, launches = self.launcher(immediate=True)
+        started = self.start()
+        self._wait_for_background_checks()
+        checked = Path(W.workspace(launches[0]['workspaceId'])['path'])
+        self.assertEqual(checked, self.code)
+        self.assertEqual((checked / 'calc.py').read_text(encoding='utf8'), seen['text'])
+        self.assertEqual((checked / 'new.txt').read_text(encoding='utf8'), 'new file')
+        self.assertEqual(self.query(started)['execution']['state'], 'completed')
+        self.assertFalse(projects.conversation(self.t['id']).get('codeWorktrees'))
+
+    def _allocate_before_check(self):
+        # 先按首次写入路径分树。模型仍可用本轮开头收到的原编号发起检查。
+        from loop import managed_checkouts
+
+        self._auto_checkout()
+        thread, resource, _, _ = C.context_resource(self.execution_root, self.r['id'], 'write')
+        assigned = managed_checkouts.ensure_for_action(thread, resource)
+        self.assertNotEqual(assigned, self.r['id'])
+
+    def test_auto_check_uses_both_start_and_assigned_ids_after_switch(self):
+        from loop import managed_checkouts
+
+        self._allocate_before_check()
+        release, launches = self.launcher()
+        started = self.start()
+        oid, pid = started['operationId'], started['processId']
+        assigned = C.operation(self.t['id'], oid)['resourceId']
+        self.assertNotEqual(assigned, self.r['id'])
+        self.assertEqual(self.query(started)['processId'], pid)
+        second = managed_checkouts.manage(self.execution_root, 'create', resource_id=self.r['id'], name='B')
+        for stop in (False, True):
+            with self.assertRaises(W.Problem) as denied:
+                S.query(self.execution_root, self.context,
+                        dict(operation_id=oid, resource_id=second['current']), stop=stop)
+            self.assertEqual(denied.exception.code, 'wrong_source')
+        for state in ('running', 'completed'):
+            for rid in (self.r['id'], assigned):
+                for target in (dict(process_id=pid), dict(operation_id=oid)):
+                    value = S.query(self.execution_root, self.context, dict(target, resource_id=rid))
+                    self.assertEqual(value['execution']['state'], state, value)
+                    self.assertEqual(value['execution']['processId'], pid, value)
+            if state == 'running':
+                release.set()
+                self._wait_for_background_checks()
+        self.assertEqual(len(launches), 1)
+
+    def test_explicit_checkout_check_does_not_accept_the_parent_id(self):
+        from loop import managed_checkouts
+
+        self._auto_checkout()
+        checkout = managed_checkouts.manage(self.execution_root, 'create', resource_id=self.r['id'], name='A')
+        _, launches = self.launcher()
+        started = self.start(resource_id=checkout['current'])
+        for stop in (False, True):
+            with self.assertRaises(W.Problem) as denied:
+                S.query(self.execution_root, self.context,
+                        dict(resource_id=self.r['id'], operation_id=started['operationId']), stop=stop)
+            self.assertEqual(denied.exception.code, 'wrong_source')
+        stopped = S.query(self.execution_root, self.context,
+                          dict(resource_id=checkout['current'], process_id=started['processId']), stop=True)
+        self.assertEqual(stopped['processId'], launches[0]['id'])
+
+    def test_auto_check_accepts_assigned_id_while_preparing_and_stops(self):
+        self._stop_preparing_auto_check(C, '_locked_preflight')
+
+    def test_auto_check_accepts_assigned_id_before_workspace_registration(self):
+        self._stop_preparing_auto_check(S.Job, 'bind_checkout')
+
+    def _stop_preparing_auto_check(self, module, name):
+        from loop import projects
+
+        self._allocate_before_check()
+        _, launches = self.launcher()
+        entered, resume = threading.Event(), threading.Event()
+        stage = getattr(module, name)
+
+        def paused(*args, **kwargs):
+            entered.set()
+            resume.wait(10)
+            return stage(*args, **kwargs)
+
+        with patch.object(module, name, paused):
+            try:
+                pending = self.start(yield_time_ms=0)
+                self.assertTrue(entered.wait(5), pending)
+                assigned = projects.active_code_id(projects.conversation(self.t['id']), self.r['id'])
+                self.assertNotEqual(assigned, self.r['id'])
+                for rid in (self.r['id'], assigned):
+                    args = dict(operation_id=pending['operationId'], resource_id=rid)
+                    self.assertTrue(S.task_owns_check('check-output', self.context, args))
+                    value = S.query(self.execution_root, self.context, args)
+                    self.assertEqual(value['execution']['state'], 'starting', value)
+                stopped = S.query(self.execution_root, self.context, args, stop=True)
+                self.assertEqual(stopped['state'], 'stopping')
+            finally:
+                resume.set()
+            self._wait_for_background_checks()
+        self.assertEqual(launches, [])
+        for rid in (self.r['id'], assigned):
+            cancelled = S.query(self.execution_root, self.context, dict(args, resource_id=rid))
+            self.assertEqual(cancelled['execution']['state'], 'cancelled', cancelled)
+
+    def _switch_during_check(self):
+        from loop import managed_checkouts
+
+        release, launches = self.launcher(text='only the original checkout\n')
+        pending = self.start()
+        self.assertEqual(pending['execution']['state'], 'running', pending)
+        with patch.object(managed_checkouts, 'checkout_root', return_value=self.root / 'trees'):
+            second = managed_checkouts.manage(self.execution_root, 'create', resource_id=self.r['id'], name='B')
+        original = dict(resource_id=self.r['id'], operation_id=pending['operationId'])
+        return release, launches, pending, original, second['current']
+
+    def test_switch_keeps_the_running_check_and_its_durable_output(self):
+        release, launches, pending, original, second = self._switch_during_check()
+        current = S.query(self.execution_root, self.context, dict(original, wait_ms=500, after=0))
+        self.assertEqual(current['execution']['state'], 'running', current)
+        self.assertEqual(current['processId'], pending['processId'])
+        with self.assertRaises(W.Problem) as denied:
+            S.query(self.execution_root, self.context, dict(original, resource_id=second))
+        self.assertEqual(denied.exception.code, 'wrong_source')
+        refused = S.start(self.execution_root, dict(self.context, actionId=uuid.uuid4().hex),
+                          dict(resource_id=self.r['id'], script='assert True'), self.session.dir)
+        self.assertEqual(refused.get('code'), 'resource_denied', refused)
+        self.assertEqual(len(launches), 1)
+        release.set()
+        self._wait_for_background_checks()
+        finished = self.query(pending)
+        self.assertEqual(finished['execution']['state'], 'completed', finished)
+        self.assertEqual(finished['execution']['processId'], pending['processId'])
+        self.assertIn('only the original checkout', finished['text'])
+
+    def test_switch_keeps_the_original_stop_target(self):
+        _, _, pending, original, second = self._switch_during_check()
+        with self.assertRaises(W.Problem):
+            S.query(self.execution_root, self.context, dict(original, resource_id=second), stop=True)
+        stopped = S.query(self.execution_root, self.context, original, stop=True)
+        self.assertEqual(stopped['processId'], pending['processId'])
+        self._wait_for_background_checks()
+        self.assertTrue(self.query(pending)['execution']['cancelled'])
+
+    def test_switch_still_stops_a_check_when_the_directory_grant_is_revoked(self):
+        _, _, pending, _, _ = self._switch_during_check()
+        self.assertEqual(self.grant(permission='none', write=False, execute=False, confirm=True)[0], 200)
+        self._wait_for_background_checks()
+        operation = C.operation(self.t['id'], pending['operationId'])
+        self.assertTrue(operation['result']['execution']['cancelled'], operation)
+        with self.assertRaises(W.Problem) as denied:
+            self.query(pending)
+        self.assertEqual(denied.exception.code, 'resource_denied')
+
     def test_replay_starts_a_new_check_and_verifies_the_recorded_script(self):
         _, launches = self.launcher(immediate=True)
         args = dict(resource_id=self.r['id'],yield_time_ms=5000)
@@ -195,6 +361,27 @@ class AsyncCheckToolTests(ConversationFixture,unittest.TestCase):
         self.assertEqual(run(script_operation_id=oid).get('code'),'resource_denied')
         self.assertEqual(len(launches),3)
 
+    def test_check_output_with_launch_id_in_process_field_follows_only_this_check(self):
+        release, launches = self.launcher()
+        pending = self.start()
+        lookup = dict(resource_id=self.r['id'], process_id=pending['operationId'])
+        active = S.query(self.execution_root, self.context, lookup)
+        self.assertEqual(active['processId'], pending['processId'])
+        self.assertEqual(active['execution']['state'], 'running')
+        with self.assertRaises(W.Problem) as denied:
+            S.query(self.execution_root, self.context, dict(lookup, resource_id='other'))
+        self.assertEqual(denied.exception.code, 'wrong_source')
+        with self.assertRaises(W.Problem) as invalid:
+            S.query(self.execution_root, self.context, lookup, stop=True)
+        self.assertEqual(invalid.exception.code, 'not_found')
+        self.assertFalse(release.is_set())
+        release.set()
+        self._wait_for_background_checks()
+        done = S.query(self.execution_root, self.context, lookup)
+        self.assertEqual(done['execution']['state'], 'completed')
+        self.assertEqual(done['operationId'], pending['operationId'])
+        self.assertEqual(len(launches), 1)
+
     def test_initial_wait_is_bounded_before_the_worker_has_an_operation_or_pid(self):
         release, launches = self.launcher()
         preparing, proceed = threading.Event(), threading.Event()
@@ -214,6 +401,8 @@ class AsyncCheckToolTests(ConversationFixture,unittest.TestCase):
                 self.assertNotIn('processId', pending)
                 query = dict(resource_id=self.r['id'], operation_id=pending['operationId'])
                 self.assertEqual(S.query(self.execution_root, self.context, query)['execution']['state'], 'starting')
+                copied = dict(resource_id=self.r['id'], process_id=pending['operationId'])
+                self.assertEqual(S.query(self.execution_root, self.context, copied)['execution']['state'], 'starting')
                 started = time.monotonic()
                 waiting = S.query(self.execution_root, self.context, dict(query, wait_ms=80))
                 self.assertEqual(waiting.get('waitReason'), 'wait_timeout', waiting)

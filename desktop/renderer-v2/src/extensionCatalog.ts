@@ -163,19 +163,7 @@ const contributionKinds = new Map([
   ['skill', '技能'], ['mcp', 'MCP'], ['hook', 'Hook'], ['context-store', '会话状态'],
   ['memory-provider', '记忆实现'], ['worker', '委派贡献'], ['runtime-fact', '运行事实'], ['page', '页面声明'],
 ]);
-const packageCategories = [
-  ['skill', '技能'], ['mcp', '工具'], ['worker', '委派'],
-  ['memory-provider', '记忆'], ['page', '应用'],
-] as const;
-export const packageKinds = packageCategories.map(([,label])=>label);
-
-// Filters describe where a package is useful. Keep its complete contribution
-// labels for inspection and searches by the underlying protocol vocabulary.
-export function packageCategoryLabels(pkg: CatalogPackage, hasApplication: boolean) {
-  const kinds = new Set(pkg.contributions.map(item=>item.kind));
-  if (hasApplication) kinds.add('page');
-  return packageCategories.filter(([kind])=>kinds.has(kind)).map(([,label])=>label);
-}
+export const packageKinds = [...contributionKinds.values()];
 // 把后端贡献类型转为界面可展示的条目摘要。
 export function contributions(pkg: CatalogPackage) {
   const kinds = new Set(pkg.contributions.map(item => item.kind));

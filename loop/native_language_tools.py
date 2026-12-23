@@ -1,5 +1,4 @@
 """Discover existing editor services, or install just the missing components in a private prefix."""
-# 主要引用方包括 `workroom_language.py`。
 import hashlib
 import json
 import os

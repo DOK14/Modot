@@ -3,7 +3,7 @@
 import {useCallback,useEffect,useId,useRef,useState,type CSSProperties} from "react";
 import { usePanelQuery } from "./PanelVisibility";
 import {api} from "./client";
-import type {ContextManualCompactResult,ContextView} from "./generated";
+import type {ContextManualCompactResult,ContextView,EngineBinding} from "./generated";
 import {useUiLanguage} from "./UiLanguage";
 import "./context-popover.css";
 
@@ -49,10 +49,21 @@ const contextCategories = [
   ["请求格式与开销","#8b909c",["protocol"]],
 ] as const;
 
+const windowSourceLabels:Record<string,string> = {
+  "cli_reported": "CLI 实报窗口",
+  "models_cache": "CLI 缓存窗口",
+  "known_model": "模型参考窗口",
+};
+const cliEngineDisplayNames:Record<string,string> = {
+  "agy": "AGY CLI",
+  "codex": "Codex CLI",
+  "workbuddy": "WorkBuddy CLI",
+};
+
 // 按会话和当前运行读取请求用量。只有实际记录了多个角色，才提供角色筛选。
 // `AgentHome.tsx` 提供会话与运行 ID、执行设置及保存回调，工作间挂载的也是同一个控件。
-export function LegacyContextButton({id,runId,limit,compactPercent=defaultCompactPercent,modelWindow,active=false,disabled,onLimitChange,onCompactPercentChange,onExecutionPatch,onDetails}:{
-  id:string;runId?:string;limit:number;compactPercent?:number;modelWindow?:number;active?:boolean;disabled:boolean;
+export function LegacyContextButton({id,runId,limit,compactPercent=defaultCompactPercent,modelWindow,engineBinding,active=false,disabled,onLimitChange,onCompactPercentChange,onExecutionPatch,onDetails}:{
+  id:string;runId?:string;limit:number;compactPercent?:number;modelWindow?:number;engineBinding?:EngineBinding|null;active?:boolean;disabled:boolean;
   onLimitChange:(value:number)=>Promise<unknown>;
   onCompactPercentChange?:(value:number)=>Promise<unknown>;
   onExecutionPatch?:(patch:{contextLimit?:number;compactThresholdPercent?:number})=>Promise<unknown>;
@@ -195,6 +206,12 @@ export function LegacyContextButton({id,runId,limit,compactPercent=defaultCompac
   const visibleArc=ratio>0?Math.max(0.06,Math.min(1,ratio)):0;
   const cacheHitRate=typeof request?.cacheHitRate==="number"?request.cacheHitRate:undefined;
   const continuationLabel=request?.continuationMode?continuationLabels[request.continuationMode]||request.continuationMode:undefined;
+  const isCliMode=engineBinding?.kind==="cli"||request?.engineKind==="cli";
+  const cliEngineKey=(request?.cliEngine||engineBinding?.engine||"").toLowerCase();
+  const cliEngineName=cliEngineDisplayNames[cliEngineKey]||(cliEngineKey?`${cliEngineKey.toUpperCase()} CLI`:"外部 CLI");
+  const windowSourceLabel=request?.contextWindowSource?windowSourceLabels[request.contextWindowSource]:undefined;
+  const cliOutputTokens=typeof request?.outputTokens==="number"&&request.outputTokens>0?request.outputTokens:0;
+  const cliReasoningTokens=typeof request?.reasoningTokens==="number"&&request.reasoningTokens>0?request.reasoningTokens:0;
   // 优先展示模型接口返回的实测输入 token，未返回前使用校准纯输入估算；输出预留与安全垫单独说明，不混入已占上文。
   const percent=(n:number)=>`${(n*100).toFixed(1)}%`;
   const usageLabel=isObservedUsage?"实际占用":"估算占用";
@@ -202,7 +219,9 @@ export function LegacyContextButton({id,runId,limit,compactPercent=defaultCompac
   const raw=capacity?.breakdown;
   const rawBreakdown=raw?contextCategories.map(([name,color,keys])=>({
     name,color,rawAmount:keys.reduce<number>((sum,key)=>sum+(raw[key]??0),0),
-  })).filter(item=>item.rawAmount>0):capacity?[
+  })).filter(item=>item.rawAmount>0):isCliMode&&usedTokens>0?[
+    {name:"本轮上下文输入",rawAmount:usedTokens,color:"var(--accent)"},
+  ]:capacity?[
     {name:"请求消息（旧记录）",rawAmount:capacity.inputTokens,color:"#e6a129"},
     {name:"工具定义",rawAmount:capacity.toolTokens,color:"#12ae87"},
     {name:"请求格式与开销",rawAmount:capacity.protocolTokens,color:"#8b909c"},
@@ -278,25 +297,39 @@ export function LegacyContextButton({id,runId,limit,compactPercent=defaultCompac
         </select>}
         {request&&<small>{requestLabel??'最近请求'} · {request.model.name}</small>}
       </div>}
-      {(cacheHitRate!==undefined||continuationLabel)&&<div className="context-cache-row">
+      {(cacheHitRate!==undefined||continuationLabel||windowSourceLabel||cliOutputTokens>0||cliReasoningTokens>0)&&<div className="context-cache-row">
+        {isCliMode&&<span className="context-cache-pill">{cliEngineName}</span>}
+        {windowSourceLabel&&<span className="context-cache-pill">{windowSourceLabel}</span>}
         {continuationLabel&&<span className="context-cache-pill">{continuationLabel}</span>}
         {cacheHitRate!==undefined&&<span className="context-cache-pill" title={request?.cacheHitTokens!==undefined&&request?.promptTokens!==undefined?`缓存命中 ${request.cacheHitTokens.toLocaleString()} / ${request.promptTokens.toLocaleString()} token`:undefined}>KV 缓存命中 {(cacheHitRate*100).toFixed(0)}%</span>}
+        {cliOutputTokens>0&&<span className="context-cache-pill">输出 {compactTokens.format(cliOutputTokens)}</span>}
+        {cliReasoningTokens>0&&<span className="context-cache-pill">思考 {compactTokens.format(cliReasoningTokens)}</span>}
       </div>}
       {windowSize?<><div className="context-total"><b>{percent(ratio)}</b><small>{usageLabel} {compactTokens.format(usedTokens)} / {compactTokens.format(windowSize)}</small></div>
-      </>:<small role={view.error?"alert":"status"}>{view.error?"暂时无法读取用量":view.isFetching?"正在读取用量…":hasUsage?`${usageLabel} ${compactTokens.format(usedTokens)}，模型窗口未知`:role?"当前轮次暂无该角色的模型请求":"发送消息后显示用量"}</small>}
+      </>:<small role={view.error?"alert":"status"}>{view.error?"暂时无法读取用量":view.isFetching?"正在读取用量…":hasUsage?`${usageLabel} ${compactTokens.format(usedTokens)}，模型窗口未知`:role?"当前轮次暂无该角色的模型请求":isCliMode?`${cliEngineName} 完成一轮对话后显示实测上下文占用与窗口大小`:"发送消息后显示用量"}</small>}
       {!!basis&&<><div className="context-usage-track">
         <div className="context-usage-bar" role="img" aria-label={text}>{breakdown.map(item=><span key={item.name} style={{background:item.color,width:percent(item.amount/barBasis)}}/>)}</div>
-        {triggerTickPct!==undefined&&<i className="context-usage-trigger-tick" style={{left:`${triggerTickPct.toFixed(1)}%`}}
+        {!isCliMode&&triggerTickPct!==undefined&&<i className="context-usage-trigger-tick" style={{left:`${triggerTickPct.toFixed(1)}%`}}
           title={`自动整理触发线：${compactTokens.format(snapshotTrigger)} token (${Math.round(triggerTickPct)}%)`} aria-hidden="true"/>}
       </div>
-        <ul>{breakdown.map(item=><li key={item.name}><i aria-hidden="true" style={{background:item.color}}/>{item.name}<span title={isObservedUsage?`约 ${item.amount.toLocaleString()} token（按结构占比折算）`:`${item.amount.toLocaleString()} 估算 token`}>{item.amount/basis<.001?"<0.1%":percent(item.amount/basis)}</span></li>)}</ul>
+        {!isCliMode&&<ul>{breakdown.map(item=><li key={item.name}><i aria-hidden="true" style={{background:item.color}}/>{item.name}<span title={isObservedUsage?`约 ${item.amount.toLocaleString()} token（按结构占比折算）`:`${item.amount.toLocaleString()} 估算 token`}>{item.amount/basis<.001?"<0.1%":percent(item.amount/basis)}</span></li>)}</ul>}
         <small className="context-usage-footnote">
-          {isObservedUsage?"总用量来自接口实测输入，分项按请求结构折算":windowSize?"请求前校准估算，模型返回账单后切为实测":"占本次输入用量的比例"}
-          {capacity&&(capacity.outputReservationKnown||capacity.safetyReserve>0)
+          {isCliMode
+            ? `实测输入来自 ${cliEngineName} 本轮返回账单；上下文窗口与自动压缩由外部 CLI 自行管理。`
+            : isObservedUsage?"总用量来自接口实测输入，分项按请求结构折算":windowSize?"请求前校准估算，模型返回账单后切为实测":"占本次输入用量的比例"}
+          {!isCliMode&&capacity&&(capacity.outputReservationKnown||capacity.safetyReserve>0)
             ? ` · 另预留输出 ${capacity.outputReservationKnown?compactTokens.format(capacity.reservedOutput):"未知"}${capacity.safetyReserve>0?`、安全垫 ${compactTokens.format(capacity.safetyReserve)}`:""}（不计入已占上文）`
             : ""}
         </small>
       </>}
+      {isCliMode ? (
+        <div className="context-cli-footer">
+          <small>{`外部 CLI（${cliEngineName}）的上下文长度与自动压缩策略由官方 CLI 原生控制，不使用 Modot API 预算滑块。`}</small>
+          {id&&<div className="context-popover-actions">
+            <button type="button" className="context-details-link" onClick={()=>{close();onDetails();}}>{t("查看详细记录")}</button>
+          </div>}
+        </div>
+      ) : (
       <div className="context-limit-control">
         <label htmlFor={panelId+"-limit"}>{value?t("{capacity} 上下文",{capacity:capacityLabel}):t("自动 · {capacity}",{capacity:formatCompactCap(effectiveAutoCap)})}</label>
         <input id={panelId+"-limit"} type="range" aria-label={t("上下文上限")} aria-valuetext={value?`${value} token`:t("自动 · {capacity}",{capacity:formatCompactCap(effectiveAutoCap)})}
@@ -341,6 +374,7 @@ export function LegacyContextButton({id,runId,limit,compactPercent=defaultCompac
           <button type="button" className="context-details-link" onClick={()=>{close();onDetails();}}>{t("查看详细记录")}</button>
         </div>}
       </div>
+      )}
     </section>}
   </div>;
 }

@@ -1,5 +1,3 @@
-// 解析流式 Markdown，复用已稳定的正文块并处理仍在生长的尾部。
-// 主要引用方包括 `Message.tsx` 和 `StreamingMessage.tsx`。
 import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import { unified } from "unified";

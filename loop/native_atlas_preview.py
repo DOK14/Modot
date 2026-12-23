@@ -20,7 +20,7 @@ from atlas_core.boundaries import BoundaryError, CONFIG_NAME, parse_boundaries
 from atlas_core.engine import AtlasEngine, ScanLimits, Snapshot, _source_text, source_digest
 from atlas_core.git_compare import local_master_revision, symbol_unified_diff, unified_source_diff
 from atlas_core.graph import build_graph
-from atlas_core.shared_projects import SharedProjects, shared_cache_root, symbol_chunks
+from atlas_core.shared_projects import SharedProjects, resolve_git_repository, shared_cache_root, symbol_chunks
 from atlas_core.ts_extractor import TypeScriptExtractionError, TypeScriptExtractor
 from atlas_core.turns import (
     baseline_is_current, merge_turn_bundle, repository_turns, resolve_repository_turn, same_repository,
@@ -426,9 +426,52 @@ class _RetainedChanges:
         return result
 
 
+_HEX_RUN_ID_RE = re.compile(r"^[0-9a-f]{16,}$", re.IGNORECASE)
+_RUN_LABEL_TAIL_MARKERS = (
+    "\n用日常语言直接回答所问。",
+    "\n这是独立的只读证据追问。",
+    "\n\n本轮可读取的资料",
+    "\n本轮可读取的资料",
+    "\n当前用户消息实际附带的文件：",
+    "\n\n[跨引擎",
+)
+
+
+def _clean_run_summary_text(raw) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    cut = len(text)
+    for marker in _RUN_LABEL_TAIL_MARKERS:
+        pos = text.find(marker)
+        if 0 <= pos < cut:
+            cut = pos
+    text = text[:cut].strip()
+    first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+    if not first_line:
+        return ""
+    return first_line if len(first_line) <= 34 else first_line[:33].rstrip() + "…"
+
+
+def _human_run_label(run_id: str, meta: dict | None, changed_paths: list[str]) -> str:
+    info = meta or {}
+    for candidate in (info.get("task"), info.get("title")):
+        cleaned = _clean_run_summary_text(candidate)
+        if cleaned and cleaned != run_id and not _HEX_RUN_ID_RE.fullmatch(cleaned):
+            return cleaned
+    if changed_paths:
+        first_name = Path(changed_paths[0]).name or changed_paths[0]
+        if len(changed_paths) == 1:
+            return f"改动 {first_name}"
+        return f"改动 {first_name} 等 {len(changed_paths)} 个文件"
+    short_id = run_id[:6] if _HEX_RUN_ID_RE.fullmatch(run_id) else run_id
+    return f"运行 {short_id}"
+
+
 def _retained_scopes(auth):
     owner = auth["conversationId"], auth["resourceId"]
     history = defaultdict(_RetainedChanges)  # None 汇总这棵检出的整个任务，包括没有 runId 的手动操作。
+    run_meta: dict[str, dict] = {}
     with change_history.database() as db:
         task = db.execute("SELECT 1 FROM baselines WHERE thread=? AND resource=?", owner).fetchone()
         runs = {run for (run,) in db.execute(
@@ -462,15 +505,32 @@ def _retained_scopes(auth):
                     scope.include(started, finished)
         if not (task or runs):
             return []
-        for run, started, finished in db.execute(
-            """SELECT run, started, finished FROM activity_runs
+        for run, title, task_txt, started, finished in db.execute(
+            """SELECT run, title, task, started, finished FROM activity_runs
                WHERE thread=? AND run IN (SELECT value FROM json_each(?))""",
             (auth["conversationId"], json.dumps(list(runs)))):
+            run_meta[run] = {"title": title, "task": task_txt}
             history[run].include(started, finished, "run")
             history[None].include(started, finished, "run")
-    result = [{"id": "task", "label": "本任务累计", **history[None].summary()}]
+
+    task_changed = [p for p, (a, b) in history[None].versions.items() if not change_ranges.equivalent(a, b)]
+    result = [{
+        "id": "task",
+        "label": "本任务累计",
+        "changedFileCount": len(task_changed),
+        "changedFiles": [Path(p).name for p in task_changed[:3]],
+        **history[None].summary(),
+    }]
     for run in sorted(runs, key=lambda key: (history[key].latest or 0, key), reverse=True):
-        result.append({"id": f"run:{run}", "label": f"运行 {run}", "runId": run, **history[run].summary()})
+        changed_paths = [p for p, (a, b) in history[run].versions.items() if not change_ranges.equivalent(a, b)]
+        result.append({
+            "id": f"run:{run}",
+            "label": _human_run_label(run, run_meta.get(run), changed_paths),
+            "runId": run,
+            "changedFileCount": len(changed_paths),
+            "changedFiles": [Path(p).name for p in changed_paths[:3]],
+            **history[run].summary(),
+        })
     return result
 
 
@@ -689,11 +749,12 @@ def _make_view(auth, scope="working", *, previous=None):
     version = None
     branch = ""
     cache = shared_cache_root()
-    shared = SharedProjects(cache) if scope == "working" else None
+    shared = None
     source = auth
     if scope in {"working", "master"}:
         root = Path(auth["path"])
         checkout = _live_inputs(auth, scope)
+        shared = SharedProjects(cache) if (scope == "working" and checkout.has_git) else None
         version = checkout.version()
         can_compare_master = scope == "master" or bool(checkout.has_git and _master_revision(root))
         if shared and checkout.head:
@@ -740,9 +801,11 @@ def _make_view(auth, scope="working", *, previous=None):
         changed = graph["overview"]["impact"]["changedFileCount"]
         timeline = _timeline(auth, scope, can_compare_master, changed, ledger, sources,
                              live_revision=live_revision, has_git=workspace.has_git)
+        repo_info = resolve_git_repository(root) if workspace.has_git else None
+        display_repo_name = repo_info["repoName"] if repo_info else root.name
         graph.update(
             runId=auth["conversationId"], revision=revision, activeScope=scope,
-            projectName=root.name, hasGit=workspace.has_git,
+            projectName=display_repo_name, hasGit=workspace.has_git,
             canCompareMaster=can_compare_master, notice=workspace.notice,
             timeline=timeline,
         )

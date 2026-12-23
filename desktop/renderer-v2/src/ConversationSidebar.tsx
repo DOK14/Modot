@@ -1,15 +1,30 @@
 // 按项目 ID 组织会话入口，项目内保留置顶、搜索、改名与归档。
-// 主要引用方包括 `AgentHome.tsx`。
 import { useUiLanguage } from "./UiLanguage";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { UiIcon } from "./UiIcon";
 import { useToast } from "./ui";
 import { ArchiveDeleteDialog, deleteArchivedConversation } from "./ArchiveDeleteDialog";
-import type { Conversation, Project } from "./generated";
+import type { Conversation, EngineBinding, Project } from "./generated";
 import { api, loadJSON, queryString, saveJSON } from "./client";
 import { copyLocationPath, revealLocation, type LocationTarget } from "./workFolders";
-import { groupSidebarConversations, sidebarConversationsInScope } from "./conversationSidebarGroups";
+import {
+  buildSupervisionTree,
+  formatSidebarThreadTitle,
+  groupSidebarByEngine,
+  groupSidebarConversations,
+  sidebarConversationsInScope,
+} from "./conversationSidebarGroups";
+import {
+  engineBadgeMeta,
+  launchCliOfficialAuth,
+  releaseWarmPool,
+  useCliEngineQuotas,
+  useCliEngines,
+  useWarmPoolStatus,
+} from "./cliEnginesApi";
+import { formatCompactQuotaPill, LocalSessionsAttachDialog } from "./CliEnginesSettings";
+import { TeamCockpitDialog } from "./TeamCockpitDialog";
 import "./sidebar-interactions.css";
 
 type ConversationLocationSummary = {
@@ -34,7 +49,12 @@ type ConversationLocationSummary = {
 type RenameDraft = { id: string; title: string; revision: number; token: number };
 const scopes = [["all", "全部会话"], ["project", "仅项目会话"], ["ordinary", "仅普通会话"]] as const;
 type SidebarScope = typeof scopes[number][0];
+type SidebarGroupMode = "project" | "engine";
+type SidebarDensity = "dual" | "compact";
 const expansionKey = "conversation-project-expansion";
+export const SIDEBAR_GROUP_MODE_KEY = "conversation-sidebar-group-mode";
+export const SIDEBAR_DENSITY_KEY = "conversation-sidebar-density";
+export const SIDEBAR_PREFS_EVENT = "modot:sidebar-prefs-changed";
 const emptyProjects: readonly Project[] = [];
 const rowSelector = (id: string) => '[data-conversation-id="' + CSS.escape(id) + '"]';
 const projectSelector = (id: string) => '[data-project-group="' + CSS.escape(id) + '"]';
@@ -54,9 +74,10 @@ function initialExpansion() {
 function threadStatus(thread: Conversation, pendingApprovalFor?: string): { state: string; text: import('./uiMessages').UiMessage } | undefined {
   const runtime = thread.runtime;
   if (thread.id === pendingApprovalFor || runtime?.state === "waiting_approval" || runtime?.state === "needs_human") return { state: "waiting", text: "待回应" };
+  if (thread.supervisorPaused || runtime?.state === "paused") return { state: "paused", text: "已暂停" };
   if (runtime?.state === "unknown") return { state: "unknown", text: "状态待核对" };
   if (runtime?.active) return { state: "running", text: "运行中" };
-  if (runtime?.state === "failed") return { state: "failed", text: "运行失败" };
+  if (runtime?.state === "failed" || runtime?.state === "error" || runtime?.state === "stuck") return { state: "failed", text: "运行失败" };
   if (runtime?.state === "interrupted") return { state: "stopped", text: "已停止" };
 }
 
@@ -65,7 +86,7 @@ function StatusDot({ state, text }: { state: string; text: string }) {
 }
 
 export function ConversationSidebar({
-  threads, selected, onSelect, onStartNewChat, revealedChat, scopeBusy, newChatBlockedReason, seen, onChanged,
+  threads, selected, onSelect, onStartNewChat, onStartNewChatWithEngine, onOpenEngineSettings, revealedChat, scopeBusy, newChatBlockedReason, seen, onChanged,
   onConversationDeleted, pendingApprovalFor,
   error, onSkills, entries, projects = emptyProjects, removedProjects = emptyProjects,
   onManageProjects, onRemoveProject, onRestoreProject, onDeleteProject, onCloseDrawer, conversationActive = true,
@@ -75,6 +96,8 @@ export function ConversationSidebar({
   pendingApprovalFor?: string;
   onSelect: (id: string) => void;
   onStartNewChat: (projectId: string | null) => void;
+  onStartNewChatWithEngine?: (binding: EngineBinding, projectId?: string | null) => void;
+  onOpenEngineSettings?: () => void;
   revealedChat?: Pick<Conversation, "id" | "projectId">;
   scopeBusy: boolean;
   newChatBlockedReason: string;
@@ -102,6 +125,32 @@ export function ConversationSidebar({
   const [scope, setScope] = useState<SidebarScope>("all");
   const [archived, setArchived] = useState(false);
   const [onlyActive, setOnlyActive] = useState(false);
+  const [groupMode, setGroupMode] = useState<SidebarGroupMode>(() => {
+    const saved = loadJSON<string>(SIDEBAR_GROUP_MODE_KEY, "project");
+    return saved === "engine" ? "engine" : "project";
+  });
+  const [rowDensity, setRowDensity] = useState<SidebarDensity>(() => {
+    const saved = loadJSON<string>(SIDEBAR_DENSITY_KEY, "dual");
+    return saved === "compact" ? "compact" : "dual";
+  });
+  // 用户手动展开/收起过的总控会话；未操作过的按「有运行中/待审批/当前选中子任务才展开」的默认策略。
+  const [parentExpansion, setParentExpansion] = useState<Map<string, boolean>>(() => new Map());
+  const [engineBarOpen, setEngineBarOpen] = useState(false);
+  const [cockpitOpen, setCockpitOpen] = useState(false);
+  const [cockpitTab, setCockpitTab] = useState<"teams" | "warm">("teams");
+  const [coolingWarm, setCoolingWarm] = useState(false);
+  const [attachModal, setAttachModal] = useState<{ id: string; name: string } | null>(null);
+  const cliEngines = useCliEngines(true);
+  const cliQuotas = useCliEngineQuotas(engineBarOpen);
+  const warmPool = useWarmPoolStatus(true);
+  const quotaByEngine = useMemo(
+    () => new Map((cliQuotas.data?.engines ?? []).map(e => [e.id, e.quota])),
+    [cliQuotas.data?.engines],
+  );
+  const installedEngines = useMemo(
+    () => (cliEngines.data?.engines ?? []).filter(e => e.enabled),
+    [cliEngines.data?.engines],
+  );
   const [removedOpen, setRemovedOpen] = useState(false);
   const [restoringProject, setRestoringProject] = useState("");
   const [restoreError, setRestoreError] = useState("");
@@ -249,6 +298,30 @@ export function ConversationSidebar({
     return () => cancelAnimationFrame(raf);
   }, [threadLocations]);
   useEffect(() => saveJSON(expansionKey, Object.fromEntries(expansion)), [expansion]);
+  useEffect(() => {
+    const syncPrefs = () => {
+      const nextGroup = loadJSON<string>(SIDEBAR_GROUP_MODE_KEY, "project");
+      setGroupMode(nextGroup === "engine" ? "engine" : "project");
+      const nextDensity = loadJSON<string>(SIDEBAR_DENSITY_KEY, "dual");
+      setRowDensity(nextDensity === "compact" ? "compact" : "dual");
+    };
+    window.addEventListener(SIDEBAR_PREFS_EVENT, syncPrefs);
+    window.addEventListener("storage", syncPrefs);
+    return () => {
+      window.removeEventListener(SIDEBAR_PREFS_EVENT, syncPrefs);
+      window.removeEventListener("storage", syncPrefs);
+    };
+  }, []);
+  const engineGroups = useMemo(() => {
+    if (groupMode !== "engine") return [];
+    const isLiveThread = (thread: Conversation) => {
+      const state = threadStatus(thread)?.state;
+      return state === "running" || state === "waiting";
+    };
+    const filtered = sidebarConversationsInScope(threads, archived, query)
+      .filter(row => (!onlyActive || archived || isLiveThread(row)));
+    return groupSidebarByEngine(filtered);
+  }, [groupMode, threads, archived, query, onlyActive]);
   useEffect(() => {
     if (revealedChat?.id !== selected) return;
     const projectId = revealedChat.projectId;
@@ -567,7 +640,16 @@ export function ConversationSidebar({
     }
   }
 
-  function renderRow(thread: Conversation) {
+  function toggleParentTree(parentId: string, currentlyExpanded: boolean) {
+    setParentExpansion(prev => new Map(prev).set(parentId, !currentlyExpanded));
+  }
+
+  function renderThreadTree(rows: readonly Conversation[]) {
+    const { roots, childrenByParent } = buildSupervisionTree(rows);
+    return roots.map(root => renderRow(root, childrenByParent.get(root.id) ?? [], false));
+  }
+
+  function renderRow(thread: Conversation, supervisedChildren: Conversation[] = [], isChild = false) {
     const runtime = threadStatus(thread, pendingApprovalFor);
     const lastSeen = seen[thread.id] || 0;
     const cursor = thread.eventCursor ?? 0;
@@ -580,7 +662,57 @@ export function ConversationSidebar({
     const loc = threadLocations[thread.id];
     const activeWorktree = loc?.worktrees.find(w => w.active && w.exists) ?? loc?.worktrees.find(w => w.exists);
     const assetTotal = (loc?.artifactCount ?? 0) + (loc?.attachmentCount ?? 0);
+    const engineMeta = engineBadgeMeta(thread.engineBinding);
+    const showEngineBadge = engineMeta.isCli || (!!thread.engineBinding?.model);
+    const diff = thread.lastDiffSummary;
+    const hasDiff = !!(diff?.available && (diff.filesChanged > 0 || diff.added > 0 || diff.removed > 0));
+    const reworkCount = thread.reworkCount ?? 0;
+    const isPaused = !!thread.supervisorPaused;
+    // 方案 C：总控/主会话保留双行锚点，展开的子任务一律压成单行。
+    const hasDualMeta = !isChild && rowDensity === "dual" && (
+      showEngineBadge || hasDiff || reworkCount > 0 || isPaused || supervisedChildren.length > 0 || (groupMode === "engine" && !!thread.projectName)
+    );
+    const hasChildren = supervisedChildren.length > 0;
+    const childNeedsAttention = supervisedChildren.some(child => {
+      const childState = threadStatus(child, pendingApprovalFor)?.state;
+      return childState === "running" || childState === "waiting" || childState === "failed" || child.id === selected;
+    });
+    const parentDefaultExpanded = childNeedsAttention || runtime?.state === "running" || runtime?.state === "waiting" || isPaused;
+    const parentExpanded = parentExpansion.get(thread.id) ?? parentDefaultExpanded;
+    const parentCollapsed = !parentExpanded;
+    const dotState =
+      runtime?.state === "waiting" ? "waiting"
+      : runtime?.state === "paused" || isPaused ? "paused"
+      : runtime?.state === "running" ? "running"
+      : runtime?.state === "failed" ? "failed"
+      : runtime?.state === "stopped" ? "stopped"
+      : dot?.state ?? "idle";
+    const rightStatus =
+      isPaused ? { text: t("人工接管"), tone: "warning" as const, urgent: true }
+      : runtime?.state === "paused" ? { text: t("已暂停"), tone: "warning" as const, urgent: true }
+      : runtime?.state === "waiting" ? { text: t("待审批"), tone: "warning" as const, urgent: true }
+      : runtime?.state === "running"
+        ? { text: reworkCount > 0 ? `返工 #${reworkCount}` : t("运行中"), tone: reworkCount > 0 ? ("warning" as const) : ("success" as const), urgent: true }
+      : runtime?.state === "failed" ? { text: t("运行失败"), tone: "danger" as const, urgent: true }
+      : runtime?.state === "stopped" ? { text: t("已停止"), tone: "warning" as const, urgent: true }
+      : (!hasDiff && (isChild || reworkCount > 0)) ? { text: t("已完成"), tone: "muted" as const, urgent: false }
+      : null;
+    const displayTitle = formatSidebarThreadTitle(
+      thread.title,
+      engineMeta.shortLabel,
+      thread.engineBinding?.engine,
+      showEngineBadge && engineMeta.isCli,
+    );
+    const hasSubLeft = showEngineBadge || (groupMode === "engine" && !!thread.projectName);
+    const parentSummaryLabel =
+      isPaused ? `${t("人工接管")} · ${supervisedChildren.length}`
+      : runtime?.state === "paused" ? `${t("已暂停")} · ${supervisedChildren.length}`
+      : runtime?.state === "waiting" ? `${t("待审批")} · ${supervisedChildren.length}`
+      : runtime?.state === "running" ? `${t("运行中")} · ${supervisedChildren.length}`
+      : runtime?.state === "failed" ? `${t("运行失败")} · ${supervisedChildren.length}`
+      : `总控 · ${supervisedChildren.length}`;
     return <li key={thread.id} className="conversation-row" data-conversation-id={thread.id} data-pinned={thread.pinned || undefined}
+      data-density={hasDualMeta ? "dual" : "compact"} data-child={isChild || undefined} data-has-children={hasChildren || undefined}
       onContextMenu={event => {
         if (thread.subtaskOf) return;
         event.preventDefault();
@@ -589,11 +721,128 @@ export function ConversationSidebar({
           { x: event.clientX, y: event.clientY },
         );
       }}>
-      <button type="button" disabled={scopeBusy} aria-current={conversationActive && selected === thread.id ? "page" : undefined} aria-describedby={statusId} onClick={() => onSelect(thread.id)}>
-        <span className="sidebar-conversation-title" title={thread.title}>{thread.title}</span>
-        {thread.deletionPending && <span className="sidebar-archive-pending" title={t("删除尚未完成")}>{t("删除未完成")}</span>}
-        {thread.scheduledPlanId && <span className="sidebar-schedule-badge" title={t("定时任务")}><UiIcon name="calendar"/>{t("定时任务")}</span>}
-        {dot && <StatusDot state={dot.state} text={status}/>}
+      <button type="button" className="sidebar-row-trigger" disabled={scopeBusy} aria-current={conversationActive && selected === thread.id ? "page" : undefined} aria-describedby={statusId} onClick={() => onSelect(thread.id)}>
+        <span className="sidebar-row-body">
+          <span className="sidebar-row-top">
+            {hasChildren ? (
+              <span
+                role="button"
+                tabIndex={0}
+                className="sidebar-parent-chevron"
+                aria-expanded={!parentCollapsed}
+                title={parentCollapsed ? t("展开子会话") : t("收起子会话")}
+                onClick={event => { event.stopPropagation(); toggleParentTree(thread.id, parentExpanded); }}
+                onKeyDown={event => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    toggleParentTree(thread.id, parentExpanded);
+                  }
+                }}
+              >
+                <UiIcon name={parentCollapsed ? "chevron-right" : "chevron-down"} size="sm" />
+              </span>
+            ) : isChild && showEngineBadge ? (
+              <span className="sidebar-child-engine" data-tone={engineMeta.tone} data-state={dotState}
+                title={status ? `${engineMeta.detailLabel} · ${status}` : engineMeta.detailLabel}>
+                {engineMeta.glyph}
+              </span>
+            ) : (hasDualMeta || dot || isChild) ? (
+              <span className="sidebar-lead-slot">
+                <StatusDot state={dotState} text={status || t("已完成")} />
+              </span>
+            ) : null}
+            <span className="sidebar-conversation-title" title={thread.title}>{displayTitle}</span>
+            {isChild && (rightStatus?.urgent || hasDiff) && (
+              <span className="sidebar-child-meta">
+                {rightStatus?.urgent ? (
+                  <span className="sidebar-sub-status" data-tone={rightStatus.tone} data-urgent="true">{rightStatus.text}</span>
+                ) : (
+                  <span className="sidebar-sub-diff" title={`已修改 ${diff!.filesChanged} 个文件 (+${diff!.added} -${diff!.removed})`}>
+                    {(diff!.added > 0 || diff!.removed > 0) ? (
+                      <>
+                        <span className="diff-add">+{diff!.added}</span>
+                        <span className="diff-del">-{diff!.removed}</span>
+                      </>
+                    ) : (
+                      <span>{t("{count} 个文件", { count: diff!.filesChanged })}</span>
+                    )}
+                  </span>
+                )}
+              </span>
+            )}
+            {!hasDualMeta && !isChild && showEngineBadge && (
+              <span className="sidebar-engine-badge sidebar-engine-badge-compact" data-tone={engineMeta.tone} title={engineMeta.detailLabel}>
+                <span className="sidebar-engine-glyph" aria-hidden="true">{engineMeta.glyph}</span>
+                <span>{engineMeta.shortLabel}</span>
+              </span>
+            )}
+            {thread.deletionPending && <span className="sidebar-archive-pending" title={t("删除尚未完成")}>{t("删除未完成")}</span>}
+            {thread.scheduledPlanId && <span className="sidebar-schedule-badge" title={t("定时任务")}><UiIcon name="calendar"/>{t("定时任务")}</span>}
+          </span>
+          {hasDualMeta && (
+            <span className="sidebar-row-sub" data-has-left={hasSubLeft ? "true" : "false"}>
+              {hasSubLeft && (
+                <span className="sidebar-sub-left">
+                  {showEngineBadge && (
+                    <span className="sidebar-engine-badge" data-tone={engineMeta.tone} title={engineMeta.detailLabel}>
+                      <span className="sidebar-engine-glyph" aria-hidden="true">{engineMeta.glyph}</span>
+                      <span>{engineMeta.shortLabel}</span>
+                    </span>
+                  )}
+                  {groupMode === "engine" && thread.projectName && (
+                    <span className="sidebar-sub-tag" title={thread.projectName}>{thread.projectName}</span>
+                  )}
+                </span>
+              )}
+              <span className="sidebar-sub-right">
+                {hasChildren ? (
+                  <span
+                    className="sidebar-sub-status"
+                    data-tone={
+                      runtime?.state === "running" ? "success"
+                      : runtime?.state === "waiting" || runtime?.state === "paused" || isPaused ? "warning"
+                      : runtime?.state === "failed" ? "danger"
+                      : "muted"
+                    }
+                    title={hasDiff ? `总控 · ${supervisedChildren.length} 个子任务 · +${diff!.added} -${diff!.removed}` : `总控 · ${supervisedChildren.length} 个子任务`}
+                  >
+                    {parentSummaryLabel}
+                  </span>
+                ) : (
+                  <>
+                    {rightStatus && (
+                      <span
+                        className="sidebar-sub-status"
+                        data-tone={rightStatus.tone}
+                        data-urgent={rightStatus.urgent ? "true" : undefined}
+                        title={reworkCount > 0 && rightStatus.tone === "muted" ? `已完成（曾返工 ${reworkCount} 次）` : undefined}
+                      >
+                        {rightStatus.text}
+                      </span>
+                    )}
+                    {rightStatus && hasDiff && <span className="sidebar-sub-sep" aria-hidden="true">·</span>}
+                    {hasDiff && (
+                      <span
+                        className="sidebar-sub-diff"
+                        title={`${rightStatus ? rightStatus.text : t("已完成")} · 已修改 ${diff!.filesChanged} 个文件 (+${diff!.added} -${diff!.removed})`}
+                      >
+                        {(diff!.added > 0 || diff!.removed > 0) ? (
+                          <>
+                            <span className="diff-add">+{diff!.added}</span>
+                            <span className="diff-del">-{diff!.removed}</span>
+                          </>
+                        ) : (
+                          <span>{t("{count} 个文件", { count: diff!.filesChanged })}</span>
+                        )}
+                      </span>
+                    )}
+                  </>
+                )}
+              </span>
+            </span>
+          )}
+        </span>
       </button>
       {statusId && <span id={statusId} hidden>{status}</span>}
       {!thread.subtaskOf && <details className="conversation-menu" name="conversation-sidebar-menus"
@@ -693,6 +942,11 @@ export function ConversationSidebar({
         <button type="button" disabled={busy[thread.id]} onClick={() => finishRename(editing.token)}>{t("取消")}</button>
       </form>}
       {errors[thread.id] && <p role="alert">{errors[thread.id]}</p>}
+      {supervisedChildren.length > 0 && !parentCollapsed && (
+        <ul className="sidebar-supervision-children" aria-label="监督子会话">
+          {supervisedChildren.map(child => renderRow(child, [], true))}
+        </ul>
+      )}
     </li>;
   }
 
@@ -721,6 +975,7 @@ export function ConversationSidebar({
             <UiIcon name={expanded ? "folder-open" : "folder"}/>
             <span className="sidebar-project-name">{project.name}</span>
             {hasWaiting && <StatusDot state="waiting" text={t("项目内有会话待回应")}/>}
+            {project.matches.length > 0 && <span className="sidebar-project-count" aria-hidden="true">{project.matches.length}</span>}
           </button>
         </h3>
         {!archived && project.known && !project.removed && (
@@ -787,7 +1042,7 @@ export function ConversationSidebar({
       {indicators && <span id={indicators} hidden>{[hasCurrent && "含当前会话", hasWaiting && "有会话待回应"].filter(Boolean).join("，")}</span>}
       <div className="sidebar-project-content" id={listId} hidden={!expanded}>
         {expanded && (project.matches.length ? <ul className="sidebar-conversation-rows">
-          {project.matches.map(renderRow)}
+          {renderThreadTree(project.matches)}
         </ul> : <p className="sidebar-section-empty">{query ? t("没有匹配的会话") : t("暂无会话")}</p>)}
       </div>
     </section>;
@@ -846,10 +1101,64 @@ export function ConversationSidebar({
         </p>
       </div>}
     </header>
-    <button id="newchat" className="sitem" type="button" title={newChatBlockedReason || t("设置新聊天的归属和草稿")}
-      aria-current={conversationActive && !selected ? "page" : undefined} disabled={!!newChatBlockedReason} aria-describedby={newChatDescription} onClick={()=>onStartNewChat(null)}>
-      <UiIcon name="compose"/><span>{t("新聊天")}</span>
-    </button>
+    <div className="sidebar-newchat-split">
+      <button id="newchat" className="sitem" type="button" title={newChatBlockedReason || t("设置新聊天的归属和草稿")}
+        aria-current={conversationActive && !selected ? "page" : undefined} disabled={!!newChatBlockedReason} aria-describedby={newChatDescription} onClick={() => onStartNewChat(null)}>
+        <UiIcon name="compose"/><span>{t("新聊天")}</span>
+      </button>
+      <details className="sidebar-newchat-menu" name="conversation-sidebar-menus"
+        onToggle={event => positionFloatingMenu(event.currentTarget)}>
+        <summary className="sidebar-newchat-caret" aria-label="按引擎发起新聊天" title="指定引擎或挂接本机会话">
+          <UiIcon name="chevron-down" size="sm" />
+        </summary>
+        <div className="sidebar-list-actions">
+          <button type="button" disabled={!!newChatBlockedReason} onClick={event => {
+            closeMenu(event.currentTarget.closest("details"), false);
+            onStartNewChat(null);
+          }}>
+            Modot 默认 API 会话
+          </button>
+          {installedEngines.map(eng => (
+            <button
+              key={eng.id}
+              type="button"
+              disabled={!!newChatBlockedReason || !eng.installed}
+              title={eng.installed ? `${eng.name} (${eng.defaultModel || eng.id})` : `未检测到 ${eng.name}，请在设置安装或指定路径`}
+              onClick={event => {
+                closeMenu(event.currentTarget.closest("details"), false);
+                const binding: EngineBinding = {
+                  kind: "cli",
+                  engine: eng.id,
+                  model: eng.defaultModel || "",
+                  effort: eng.supportsEffort === false ? "" : (eng.defaultEffort || ""),
+                };
+                if (onStartNewChatWithEngine) onStartNewChatWithEngine(binding, current?.projectId ?? null);
+                else onStartNewChat(current?.projectId ?? null);
+              }}
+            >
+              {eng.shortBadge || eng.id} · {eng.installed ? (eng.defaultModel || "官方 CLI") : "未安装"}
+            </button>
+          ))}
+          <div className="sidebar-menu-sep" role="separator" />
+          <button type="button" onClick={event => {
+            closeMenu(event.currentTarget.closest("details"), false);
+            const preferred = installedEngines.find(e => e.id === "codex" && e.supportsLocalSessions)
+              ?? installedEngines.find(e => e.supportsLocalSessions);
+            setAttachModal({ id: preferred?.id || "codex", name: preferred?.name || "Codex CLI" });
+          }}>
+            挂接本机 CLI 历史会话…
+          </button>
+          {onOpenEngineSettings && (
+            <button type="button" onClick={event => {
+              closeMenu(event.currentTarget.closest("details"), false);
+              onOpenEngineSettings();
+            }}>
+              外部 CLI 与 MCP 设置…
+            </button>
+          )}
+        </div>
+      </details>
+    </div>
     <div className="sidebar-filter-strip" role="group" aria-label={t("筛选会话状态")}>
       <button type="button" aria-pressed={!archived && !onlyActive} onClick={() => { setArchived(false); setOnlyActive(false); setSearchCollapsed(new Set()); }}>{t("全部")}</button>
       <button type="button" aria-pressed={!archived && onlyActive} onClick={() => { setArchived(false); setOnlyActive(true); setSearchCollapsed(new Set()); }}>{t("进行中")}</button>
@@ -860,31 +1169,236 @@ export function ConversationSidebar({
     {onSkills && <button id="openskills" className="sitem" type="button" onClick={onSkills}>{t("装了什么")}</button>}
     {archived && <small className="sidebar-archive-state">{!query && !matchCount && !error ? "暂无已归档的会话" : t("已归档的会话")}</small>}
 
-    {activeScope !== "ordinary" && <section className="conversation-group" data-conversation-section="projects" aria-labelledby="sidebar-projects-heading">
-      <div className="sidebar-section-heading">
-        <h2 id="sidebar-projects-heading" tabIndex={-1}>{t("项目")}</h2>
-        {onManageProjects && !archived && <button id="addproj" className="sidebar-icon" type="button" aria-label={t("新建项目")} title={t("新建项目")} disabled={scopeBusy || !!newChatBlockedReason}
-          onClick={onManageProjects}><UiIcon name="plus"/></button>}
+    {groupMode === "engine" ? (
+      <div className="sidebar-engine-groups">
+        {engineGroups.length ? engineGroups.map(bucket => (
+          <section key={bucket.id} className="conversation-group" data-engine-group={bucket.id}>
+            <div className="sidebar-section-heading">
+              <h2>
+                <span className="sidebar-engine-badge" data-tone={bucket.tone}>{bucket.label}</span>
+                <span className="sidebar-engine-count">{bucket.rows.length}</span>
+              </h2>
+            </div>
+            <ul className="sidebar-conversation-rows">
+              {renderThreadTree(bucket.rows)}
+            </ul>
+          </section>
+        )) : (
+          <p className="sidebar-section-empty">{query ? t("没有匹配的会话") : onlyActive && !archived ? t("没有运行中或待回应的会话") : "暂无会话"}</p>
+        )}
       </div>
-      {listedProjects.map(renderProject)}
-      {removedSections.length > 0 && <div className="sidebar-removed-projects">
-        <button type="button" className="sidebar-show-ordinary" aria-expanded={showRemoved} aria-controls="sidebar-removed-projects"
-          disabled={matchingRemoved} onClick={() => setRemovedOpen(!removedOpen)}>{t("已移除的项目")}</button>
-        <div id="sidebar-removed-projects" hidden={!showRemoved}>{showRemoved && removedSections.map(renderProject)}</div>
-      </div>}
-      {!listedProjects.length && !removedSections.length && <p className="sidebar-section-empty">{query ? t("没有匹配的项目会话") : onlyActive && !archived ? t("没有运行中或待回应的会话") : t("暂无项目会话")}</p>}
-    </section>}
-    {activeScope !== "project" && <section className="conversation-group" data-conversation-section="ordinary" aria-labelledby="sidebar-ordinary-heading">
-      <h2 id="sidebar-ordinary-heading" tabIndex={-1}>{t("普通会话")}</h2>
-      {visibleOrdinary.length ? <ul className="sidebar-conversation-rows" id="sidebar-ordinary-rows">
-        {visibleOrdinary.map(renderRow)}
-      </ul> : <p className="sidebar-section-empty">{onlyActive && !archived ? t("没有运行中或待回应的会话") : t("暂无普通会话")}</p>}
-      {scope === "all" && !archived && !query && scoped.ordinary.length > 6 &&
-        <button type="button" className="sidebar-show-ordinary" aria-expanded={ordinaryExpanded} aria-controls="sidebar-ordinary-rows"
-          onClick={() => setOrdinaryExpanded(!ordinaryExpanded)}>{ordinaryExpanded ? t("收起普通会话") : t("查看全部普通会话")}</button>}
-    </section>}
+    ) : (
+      <>
+        {activeScope !== "ordinary" && <section className="conversation-group" data-conversation-section="projects" aria-labelledby="sidebar-projects-heading">
+          <div className="sidebar-section-heading">
+            <h2 id="sidebar-projects-heading" tabIndex={-1}>{t("项目")}</h2>
+            {onManageProjects && !archived && <button id="addproj" className="sidebar-icon" type="button" aria-label={t("新建项目")} title={t("新建项目")} disabled={scopeBusy || !!newChatBlockedReason}
+              onClick={onManageProjects}><UiIcon name="plus"/></button>}
+          </div>
+          {listedProjects.map(renderProject)}
+          {removedSections.length > 0 && <div className="sidebar-removed-projects">
+            <button type="button" className="sidebar-show-ordinary" aria-expanded={showRemoved} aria-controls="sidebar-removed-projects"
+              disabled={matchingRemoved} onClick={() => setRemovedOpen(!removedOpen)}>{t("已移除的项目")}</button>
+            <div id="sidebar-removed-projects" hidden={!showRemoved}>{showRemoved && removedSections.map(renderProject)}</div>
+          </div>}
+          {!listedProjects.length && !removedSections.length && <p className="sidebar-section-empty">{query ? t("没有匹配的项目会话") : onlyActive && !archived ? t("没有运行中或待回应的会话") : t("暂无项目会话")}</p>}
+        </section>}
+        {activeScope !== "project" && <section className="conversation-group" data-conversation-section="ordinary" aria-labelledby="sidebar-ordinary-heading">
+          <h2 id="sidebar-ordinary-heading" tabIndex={-1}>{t("普通会话")}</h2>
+          {visibleOrdinary.length ? <ul className="sidebar-conversation-rows" id="sidebar-ordinary-rows">
+            {renderThreadTree(visibleOrdinary)}
+          </ul> : <p className="sidebar-section-empty">{onlyActive && !archived ? t("没有运行中或待回应的会话") : t("暂无普通会话")}</p>}
+          {scope === "all" && !archived && !query && scoped.ordinary.length > 6 &&
+            <button type="button" className="sidebar-show-ordinary" aria-expanded={ordinaryExpanded} aria-controls="sidebar-ordinary-rows"
+              onClick={() => setOrdinaryExpanded(!ordinaryExpanded)}>{ordinaryExpanded ? t("收起普通会话") : t("查看全部普通会话")}</button>}
+        </section>}
+      </>
+    )}
     {restoreError && <p role="alert">{restoreError}</p>}
     {error && <p role="alert">{error}</p>}
+    <section className="sidebar-engine-bar" aria-label="外部 CLI 引擎状态">
+      {engineBarOpen && (
+        <div className="sidebar-engine-bar-panel">
+          <div className="sidebar-engine-bar-tools">
+            {onOpenEngineSettings && (
+              <button type="button" className="sidebar-engine-bar-manage" title="外部 CLI 与 MCP 设置" onClick={onOpenEngineSettings}>
+                <UiIcon name="terminal" size="sm" />
+                <span>设置</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="sidebar-engine-bar-manage"
+              title="打开多引擎总控驾驶舱与暖池监控"
+              onClick={() => { setCockpitTab("teams"); setCockpitOpen(true); }}
+            >
+              <span>驾驶舱</span>
+            </button>
+          </div>
+          {warmPool.data && (
+            <div className="sidebar-warm-strip">
+              <button
+                type="button"
+                className="sidebar-warm-summary"
+                title="查看并管理 AGY / WorkBuddy / Codex 常驻暖进程与内存占用"
+                onClick={() => { setCockpitTab("warm"); setCockpitOpen(true); }}
+              >
+                <span className="sidebar-warm-dot" data-active={warmPool.data.totalCount > 0 ? "true" : "false"} aria-hidden="true" />
+                <span>
+                  暖池 {warmPool.data.totalCount}/{warmPool.data.maxTotal}
+                  {warmPool.data.totalCount > 0
+                    ? ` · ${Math.round(warmPool.data.totalRamMb)} MB${(warmPool.data.busyCount ?? 0) > 0 && (warmPool.data.idleCount ?? 0) === 0 ? " · 执行中" : ""}`
+                    : " · 空闲"}
+                </span>
+              </button>
+              {(warmPool.data.idleCount ?? 0) > 0 ? (
+                <button
+                  type="button"
+                  className="sidebar-warm-cool"
+                  disabled={coolingWarm}
+                  title="安全降温：仅回收空闲暖进程，绝不中断正在运行的会话"
+                  onClick={() => {
+                    setCoolingWarm(true);
+                    void releaseWarmPool({ idleOnly: true, force: false })
+                      .then(r => {
+                        toast({
+                          title: r.notice || `已安全回收 ${r.released ?? 0} 个空闲暖进程`,
+                          tone: (r.released ?? 0) > 0 ? "success" : "info",
+                          durationMs: 2800,
+                        });
+                        return warmPool.refetch();
+                      })
+                      .catch(err => toast({ title: err instanceof Error ? err.message : "降温失败", tone: "danger", durationMs: 3000 }))
+                      .finally(() => setCoolingWarm(false));
+                  }}
+                >
+                  {coolingWarm ? "…" : "安全降温"}
+                </button>
+              ) : (warmPool.data.busyCount ?? 0) > 0 ? (
+                <span
+                  className="sidebar-warm-protected"
+                  title="当前暖进程正在执行任务，已自动保护（不会被动降温中断；如需中止请点会话停止按钮）"
+                >
+                  受保护
+                </span>
+              ) : null}
+            </div>
+          )}
+          {(cliEngines.data?.engines ?? []).map(eng => {
+            const authState = !eng.installed
+              ? "missing"
+              : eng.authStatus?.authenticated === true
+                ? "authed"
+                : eng.authStatus?.authenticated === false
+                  ? "unauthed"
+                  : "installed";
+            const badgeText = authState === "authed"
+              ? "已登录"
+              : authState === "unauthed"
+                ? "未登录"
+                : authState === "installed"
+                  ? "就绪"
+                  : "未安装";
+            const quotaPill = formatCompactQuotaPill(quotaByEngine.get(eng.id) ?? eng.quota);
+            const subLine = quotaPill ? `${badgeText} · ${quotaPill.text}` : badgeText;
+            return (
+              <div key={eng.id} className="sidebar-engine-bar-item">
+                <div className="sidebar-engine-bar-row">
+                  <span className="sidebar-engine-bar-name" title={`${eng.name}（${badgeText}）${eng.authStatus?.detail ? ` · ${eng.authStatus.detail}` : ""}`}>
+                    <span className="sidebar-engine-dot-chip" data-online={eng.installed ? "true" : "false"} data-auth={authState}>
+                      <span className="sidebar-engine-dot" aria-hidden="true" />
+                      <strong>{eng.shortBadge || eng.id}</strong>
+                    </span>
+                  </span>
+                  <span className="sidebar-engine-bar-actions">
+                    {eng.installed && (
+                      <button
+                        type="button"
+                        title={
+                          authState === "authed"
+                            ? `切换 ${eng.name} 账号（拉起官方登录终端）`
+                            : eng.id === "workbuddy"
+                              ? "WorkBuddy 已可直接对话；仅在首次登录或切换账号时需拉起官方终端"
+                              : `打开 ${eng.name} 官方登录终端`
+                        }
+                        onClick={() => {
+                          void launchCliOfficialAuth(eng.id, "login").then(r => {
+                            toast({ title: r.notice || "已打开官方登录终端", tone: r.ok ? "info" : "danger", durationMs: 3600 });
+                          });
+                        }}
+                      >
+                        {authState === "authed" || eng.id === "workbuddy" ? "切号" : "登录"}
+                      </button>
+                    )}
+                    {eng.installed && eng.supportsLocalSessions && (
+                      <button type="button" title="只读扫描并挂接本机会话" onClick={() => setAttachModal({ id: eng.id, name: eng.name })}>
+                        挂接
+                      </button>
+                    )}
+                  </span>
+                </div>
+                <small className="sidebar-engine-quota-line" data-auth={authState} title={quotaPill?.title || badgeText}>
+                  {subLine}
+                </small>
+              </div>
+            );
+          })}
+        </div>
+      )}
+      <button
+        type="button"
+        className="sidebar-engine-bar-toggle"
+        aria-expanded={engineBarOpen}
+        onClick={() => setEngineBarOpen(v => !v)}
+      >
+        <span className="sidebar-engine-bar-dots">
+          {(cliEngines.data?.engines ?? []).slice(0, 4).map(eng => {
+            const authState = !eng.installed
+              ? "missing"
+              : eng.authStatus?.authenticated === true
+                ? "authed"
+                : eng.authStatus?.authenticated === false
+                  ? "unauthed"
+                  : "installed";
+            const statusText = authState === "authed"
+              ? `已登录${eng.authStatus?.detail ? `（${eng.authStatus.detail}）` : ""}`
+              : authState === "unauthed"
+                ? "未登录"
+                : authState === "installed"
+                  ? "已安装"
+                  : "未安装";
+            return (
+              <span key={eng.id} className="sidebar-engine-dot-chip" data-online={eng.installed ? "true" : "false"} data-auth={authState} title={`${eng.name}：${statusText}`}>
+                <span className="sidebar-engine-dot" aria-hidden="true" />
+                <span>{eng.shortBadge || eng.id}</span>
+              </span>
+            );
+          })}
+        </span>
+        {(warmPool.data?.totalCount ?? 0) > 0 && (
+          <span
+            className="sidebar-warm-mini"
+            title={`当前常驻暖进程 ${warmPool.data?.totalCount}/${warmPool.data?.maxTotal}（${Math.round(warmPool.data?.totalRamMb ?? 0)} MB）`}
+          >
+            暖 {warmPool.data?.totalCount}
+          </span>
+        )}
+        <UiIcon name={engineBarOpen ? "chevron-down" : "chevron-up"} size="sm" />
+      </button>
+    </section>
+    <TeamCockpitDialog
+      open={cockpitOpen}
+      initialTab={cockpitTab}
+      onClose={() => setCockpitOpen(false)}
+      onSelectConversation={id => onSelect(id)}
+    />
+    <LocalSessionsAttachDialog
+      open={!!attachModal}
+      engineId={attachModal?.id || ""}
+      engineName={attachModal?.name || ""}
+      onClose={() => setAttachModal(null)}
+      onAttached={id => { void onChanged(); onSelect(id); }}
+    />
     <ArchiveDeleteDialog
       target={deleteTarget}
       busy={deleteBusy}

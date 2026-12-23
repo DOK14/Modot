@@ -165,15 +165,28 @@ export function BrowserPane({
     const hide=()=>{window.workbench.browser({operation:'bounds',id:instance,x:0,y:0,width:0,height:0,visible:false,active:false}).catch(()=>{});};
     if(!visible){hide();return;}
     let alive=true;
-    // 根据内容区域计算原生视图边界；应用弹窗占用前景时同步隐藏，以免原生层盖住弹窗。
+    let rafId=0;
+    // 仅当弹层或菜单的真实矩形与浏览器视口相交时才临时隐藏原生层，避免左侧栏/顶栏弹层误把内置浏览器变黑。
+    const hasOverlappingOverlay=(br:DOMRect)=>{
+      if(br.width<=0||br.height<=0)return false;
+      const overlays=document.querySelectorAll('[role=dialog],.side-popup,.application-menu-items,.workroom-file-context-menu,.composer-model-popover,.context-popover');
+      for(const el of overlays){
+        const or=el.getBoundingClientRect();
+        if(or.width<=0||or.height<=0)continue;
+        if(or.left<br.right-1&&or.right>br.left+1&&or.top<br.bottom-1&&or.bottom>br.top+1)return true;
+      }
+      return false;
+    };
     const update=()=>{if(!alive||!region.current)return;const r=region.current.getBoundingClientRect();
-      window.workbench.browser({operation:'bounds',id:instance,x:Math.max(0,r.x),y:Math.max(0,r.y),width:r.width,height:r.height,active:true,visible:!!r.width&&!!r.height&&!region.current.closest('[inert],[hidden]')&&!document.querySelector('[role=dialog],.side-popup,.application-menu-items,.workroom-file-context-menu')}).catch(()=>{});};
-    const observer=new ResizeObserver(update);observer.observe(region.current);
-    const modals=new MutationObserver(update);
-    modals.observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['hidden','inert']});
+      const shown=!!r.width&&!!r.height&&!region.current.closest('[inert],[hidden]')&&!hasOverlappingOverlay(r);
+      window.workbench.browser({operation:'bounds',id:instance,x:Math.max(0,r.x),y:Math.max(0,r.y),width:r.width,height:r.height,active:true,visible:shown}).catch(()=>{});};
+    const scheduleUpdate=()=>{update();if(!rafId)rafId=requestAnimationFrame(()=>{rafId=0;update();});};
+    const observer=new ResizeObserver(scheduleUpdate);observer.observe(region.current);
+    const modals=new MutationObserver(scheduleUpdate);
+    modals.observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['hidden','inert','style']});
     const timer=setInterval(()=>{update();window.workbench.browser({operation:'state',id:instance}).then(r=>{if(alive&&id.current===instance)setState(r);}).catch(e=>{if(alive&&id.current===instance)setError(e.message);});},1000);
-    window.addEventListener('resize',update);document.addEventListener('scroll',update,true);update();
-    return()=>{alive=false;observer.disconnect();modals.disconnect();clearInterval(timer);window.removeEventListener('resize',update);document.removeEventListener('scroll',update,true);hide();};
+    window.addEventListener('resize',scheduleUpdate);document.addEventListener('scroll',scheduleUpdate,true);update();
+    return()=>{alive=false;if(rafId)cancelAnimationFrame(rafId);observer.disconnect();modals.disconnect();clearInterval(timer);window.removeEventListener('resize',scheduleUpdate);document.removeEventListener('scroll',scheduleUpdate,true);hide();};
   },[state.id,visible,attachedTabId]);
 
   const readyPreviews=previews.data?.previews.filter(preview=>preview.state==='ready')??[];

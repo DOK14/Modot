@@ -246,7 +246,7 @@
 .restored-legacy #feedcap h1 { font-size:var(--text-sm);font-weight:500;margin:0; }
 .restored-legacy #feedcap button:not(.project-activity-trigger) { font-size:var(--text-2xs);padding:2px 5px; }
 .restored-legacy .agent-dialogue {
-  --reading-width:var(--app-reading-width,760px);
+  --reading-width:var(--app-reading-width,850px);
   --reading-gutter:28px;
 }
 .restored-legacy #feed {

@@ -14,7 +14,7 @@ from .working_context import atlas_basis
 from atlas_core.annotations import AnnotationStore, StructuralIndex, symbol_fingerprints_map
 from atlas_core.boundaries import BoundaryError
 from atlas_core.graph import build_annotation_plan, build_graph, module_paths_map, submodule_paths_map
-from atlas_core.shared_projects import SharedProjects, shared_cache_root
+from atlas_core.shared_projects import SharedProjects, resolve_git_repository, shared_cache_root
 from atlas_core.ts_extractor import TypeScriptExtractionError
 from atlas_core.turns import TurnLedger, baseline_is_current
 
@@ -287,6 +287,132 @@ def settle_run_turns(session, run_id, writebacks):
             for action_id, intent in recovery["intents"].items()]
 
 
+_AUTO_TURN_CODE_SUFFIXES = frozenset({".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"})
+_AUTO_TURN_TAIL_MARKERS = (
+    "\n用日常语言直接回答所问。",
+    "\n这是独立的只读证据追问。",
+    "\n\n本轮可读取的资料",
+    "\n本轮可读取的资料",
+    "\n\n[跨引擎",
+)
+
+
+def _infer_turn_kind(text: str) -> str:
+    low = str(text or "").lower()
+    if any(k in low for k in ("修复", "修好", "报错", "异常", "崩溃", "bug", "fix", "hotfix", "排错", "排查")):
+        return "fix"
+    if any(k in low for k in ("重构", "拆分", "架构", "模块", "抽象", "迁移", "refactor", "architecture", "split")):
+        return "architecture"
+    return "behavior"
+
+
+def _compact_clean_line(raw: str, limit: int) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    cut = len(s)
+    for marker in _AUTO_TURN_TAIL_MARKERS:
+        pos = s.find(marker)
+        if 0 <= pos < cut:
+            cut = pos
+    s = s[:cut].strip()
+    line = next((ln.strip().lstrip("#-*• ").strip() for ln in s.splitlines() if ln.strip()), "")
+    if not line:
+        return ""
+    return line if len(line) <= limit else line[: limit - 1].rstrip() + "…"
+
+
+def auto_record_git_turn_if_needed(
+    conversation_id: str,
+    resource_id: str,
+    checkout_path: str,
+    *,
+    task_text: str = "",
+    final_text: str = "",
+    changed_paths: list[str] | tuple[str, ...] = (),
+    engine_label: str = "",
+) -> dict | None:
+    """零模型负担兜底：仅在绑定 Git 的代码仓库且本轮确有源码文件改动、且模型尚未主动调用 atlas_record_turn 时自动记录可读摘要。"""
+    if not conversation_id or not resource_id or not checkout_path:
+        return None
+    root = Path(checkout_path)
+    if resolve_git_repository(root) is None:
+        return None
+    code_paths = [
+        str(p).replace("\\", "/")
+        for p in (changed_paths or ())
+        if isinstance(p, str) and Path(p).suffix.casefold() in _AUTO_TURN_CODE_SUFFIXES
+    ]
+    if not code_paths:
+        return None
+    try:
+        scope = projects.scope(conversation_id)
+        auth = native_atlas.authority(conversation_id, resource_id, scope["revision"])
+    except Exception:
+        return None
+    try:
+        with _source_errors():
+            ledger = turn_ledger(auth)
+            with FileLock(ledger.ledger_path.with_suffix(".lock")):
+                before, after, before_raw, head_raw = native_atlas_preview.workspace_sources(auth)
+                latest, baseline = ledger.latest_turn(), ledger.get_baseline()
+                # 若模型本轮已对当前源码版本主动调用过 atlas_record_turn，绝不重复自动记录
+                if latest and latest.get("headRevision") == after.revision:
+                    return None
+                if baseline_is_current(baseline, latest):
+                    before = _retained_base(auth, ledger, baseline["files"], baseline["revision"])
+                    before_raw = {}
+                elif latest:
+                    before = _retained_base(auth, ledger, latest["headFiles"], latest["headRevision"])
+                    before_raw = {}
+                if before.revision == after.revision:
+                    return None
+                impact = build_graph(before, after)["overview"]["impact"]
+                if not (impact.get("changedFileCount") or 0):
+                    return None
+                clean_title = _compact_clean_line(task_text, 44)
+                if not clean_title:
+                    first_name = Path(code_paths[0]).name
+                    clean_title = (
+                        f"改动 {first_name}"
+                        if len(code_paths) == 1
+                        else f"改动 {first_name} 等 {len(code_paths)} 个源码文件"
+                    )
+                reply_brief = _compact_clean_line(final_text, 140)
+                files_brief = ", ".join(Path(p).name for p in code_paths[:4])
+                if len(code_paths) > 4:
+                    files_brief += f" 等 {len(code_paths)} 个文件"
+                prefix = f"[{engine_label}] " if engine_label else ""
+                summary = f"{prefix}{reply_brief}（涉及：{files_brief}）" if reply_brief else f"{prefix}自动归档代码改动：{files_brief}"
+                if redact([clean_title, summary]) != [clean_title, summary]:
+                    summary = f"{prefix}自动归档代码改动：{files_brief}"
+                    clean_title = f"改动 {Path(code_paths[0]).name} 等 {len(code_paths)} 个文件"
+                saved = ledger.record_turn(
+                    base_snapshot=before,
+                    head_snapshot=after,
+                    title=clean_title,
+                    kind=_infer_turn_kind(f"{clean_title} {reply_brief}"),
+                    impact=impact,
+                    summary=summary[:280],
+                    base_blobs={
+                        path: raw for path, raw in before_raw.items()
+                        if before.files[path] != after.files.get(path)
+                    },
+                    head_blobs=head_raw,
+                    before_replace=lambda: _verify_revision(auth, after.revision),
+                )
+        return {
+            "ok": True,
+            "auto": True,
+            "turnId": saved["id"],
+            "seq": saved["seq"],
+            "title": saved["title"],
+            "changedCount": len(saved["changedPaths"]),
+        }
+    except Exception:
+        return None
+
+
 def install(session, root, registry):
     text = {"type": "string"}
     nullable_text = {"type": ["string", "null"]}
@@ -333,7 +459,7 @@ def install(session, root, registry):
     ))
     registry.add(Tool(
         "atlas_record_turn",
-        "记录当前会话的具名轮次。暂存的改动在该版本写回后封存，保留改动范围、业务流程和风险。",
+        "仅在绑定 Git 的代码仓库完成实质性代码改动收尾时顺手调用一次，写入人类可读的标题、前后行为变化与风险；单纯问答、只读排查或非 Git 目录请勿调用，也无需每次细微编辑重复调用。",
         {"type": "object", "properties": {
             "resource_id": resource_id, "title": text, "kind": {"type": "string", "enum": ["behavior", "fix", "architecture"]},
             "summary": text, "beforeAfter": {"type": "object", "properties": {"before": text, "after": text},

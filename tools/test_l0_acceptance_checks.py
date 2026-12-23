@@ -135,6 +135,11 @@ class AcceptanceCheckTests(ConversationFixture, unittest.TestCase):
             modelRequests=provider.i, actualChecks=len(launches)))
 
     def test_same_assertion_has_distinct_failed_and_repaired_versions(self):
+        from loop import permissions
+
+        # 本例要核对暂存版本与最终写回回执，只为当前会话开启沙箱草稿。
+        sid = self.t['id']
+        permissions.change_preset(dict(sandboxDraft=True, expectedRevision=permissions.profile(sid)['revision']), sid)
         original = self.code/'calc.py'
         fix = dict(tool='write_project_file', args=dict(resource_id=self.r['id'], relative_path='calc.py',
                    expected_revision=workbench.digest(original.read_bytes()),

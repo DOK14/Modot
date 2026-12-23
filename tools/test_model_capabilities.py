@@ -398,6 +398,89 @@ class ModelCapabilitiesTests(unittest.TestCase):
         self.assertEqual(or_provider.model_output_limit, 32768)
         self.assertEqual(or_provider.max_tokens, 32768)
 
+    def test_custom_endpoint_can_refresh_raised_limits_with_the_selected_credentials(self):
+        endpoint = "https://custom.example/v1"
+        ident = self.make_profile(endpoint, "custom-model")
+        row = dict(id="custom-model", context_window=65536, max_output_tokens=2048)
+        catalog = self.catalog(**{"/v1/models": {"data": [row]}})
+        route = (endpoint, "fixture-metadata-key", "custom-model")
+        with patch("loop.limits._open_catalogue", side_effect=catalog.open):
+            self.assertEqual(limits.probe_limits(*route), (65536, 2048))
+            self.assertTrue(models.public()["effective"]["main"]["capabilityDiscovery"])
+            row.update(context_window=131072, max_output_tokens=8192)
+            self.assertTrue(self.action("capabilities", ident)["ok"])
+            self.assertEqual(limits.probe_limits(*route), (131072, 8192))
+            self.assertEqual(models.resolve()["capabilities"], {
+                "source": "endpoint", "totalContextTokens": 131072, "maxOutputTokens": 8192,
+            })
+            with patch.dict(os.environ, {"HARNESS_BASE_URL": "https://another.example/v1"}):
+                self.assertFalse(models.public()["effective"]["main"]["capabilityDiscovery"])
+                self.assertEqual(self.action("capabilities")["code"], "capability_unavailable")
+        self.assertEqual(catalog.requests, [("custom.example", "/v1/models")] * 2)
+
+    def test_lower_catalogue_after_rejection_survives_saved_profile_restart(self):
+        from loop.provider import OpenAICompatProvider, Msg
+        endpoint = "https://custom.example/v1"
+        ident = self.make_profile(endpoint, "custom-model")
+        row = dict(id="custom-model", context_window=131072, max_output_tokens=8192)
+        catalog = self.catalog(**{"/v1/models": {"data": [row]}})
+        self.assertTrue(self.action("capabilities", ident)["ok"])
+        previous = models.revision()
+        first = OpenAICompatProvider(max_tokens=4096)
+        self.assertEqual(first.max_tokens, 4096)
+        row.update(context_window=65536, max_output_tokens=2048)
+        replies = [
+            {"error": {"param": "max_tokens", "message": "must be at most 2048"}},
+            {"choices": [{"message": {"content": "ok"}}]},
+        ]
+        with patch("loop.limits._open_catalogue", side_effect=catalog.open), \
+                patch.object(first, "_once", side_effect=replies) as send:
+            self.assertEqual(first.chat([Msg("user", "test")], []).text, "ok")
+        self.assertEqual([json.loads(call.args[0].data)["max_tokens"] for call in send.call_args_list],
+                         [4096, 2048])
+        self.assertEqual(len(catalog.requests), 2)
+        self.assertEqual(models.revision(), previous)
+        reopened = OpenAICompatProvider(max_tokens=4096)
+        self.assertEqual(reopened.max_tokens, 2048)
+        self.assertEqual(reopened.model_capabilities["totalContextTokens"], 65536)
+        self.assertEqual(OpenAICompatProvider(max_tokens=1024).max_tokens, 1024)
+
+    def test_reduced_context_window_persists_without_changing_output_ceiling(self):
+        from types import SimpleNamespace
+        from loop import context_manager, provider
+        from loop.context_inspection import request_owner
+
+        ident = self.make_profile("https://custom.example/v1", "custom-model")
+        catalog = self.catalog(**{"/v1/models": {"data": [
+            dict(id="custom-model", context_window=131072, max_output_tokens=8192)]}})
+        self.assertTrue(self.action("capabilities", ident)["ok"])
+        model = provider.OpenAICompatProvider(max_tokens=8192)
+        session = SimpleNamespace(context_model_limits={}, emit=lambda *args, **fields: None)
+        context_manager.bind_capacity(session, model, 131072)
+        error = provider.ProviderError("limit", kind="context_limit")
+        error.context_limit = dict(kind="api_context_limit", limit=65536, inputTokens=60000)
+        with request_owner(session, "executor"):
+            revised = provider._recover_context(model, {"max_tokens": 8192}, error, 0, lambda: False)
+        self.assertEqual(revised["max_tokens"], 5536)
+        reopened = provider.OpenAICompatProvider(max_tokens=8192)
+        self.assertEqual(reopened.max_tokens, 8192)
+        self.assertEqual(reopened.model_capabilities["totalContextTokens"], 65536)
+        self.assertEqual(len(catalog.requests), 1)
+
+    def test_concurrent_rejections_share_the_updated_catalogue(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        route = ("https://custom.example/v1", "fixture", "custom-model")
+        row = dict(id="custom-model", context_window=131072, max_output_tokens=8192)
+        catalog = Catalog({"/v1/models": {"data": [row]}})
+        with patch("loop.limits._open_catalogue", side_effect=catalog.open):
+            self.assertEqual(limits.probe_limits(*route), (131072, 8192))
+            row.update(context_window=65536, max_output_tokens=2048)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                runs = [pool.submit(limits.probe_limits, *route, rejected_output=8192) for _ in range(2)]
+                self.assertEqual([r.result() for r in runs], [(65536, 2048)] * 2)
+        self.assertEqual(len(catalog.requests), 2)
+
     def test_catalogue_reuses_both_limits_only_for_the_same_connection(self):
         cases = [
             (GROK, "first-account", "grok-4.7"),
@@ -406,7 +489,7 @@ class ModelCapabilitiesTests(unittest.TestCase):
             ("https://other.example/v1", "second-account", "another-model"),
         ]
         catalog = Catalog({})
-        with patch("loop.limits.urllib.request.urlopen", side_effect=catalog.open):
+        with patch("loop.limits._open_catalogue", side_effect=catalog.open):
             for n, (endpoint, account, model) in enumerate(cases, 1):
                 catalog.responses["/v1/models"] = {"data": [{
                     "id": "canonical", "aliases": [model], "context_length": 100000 * n,
@@ -423,7 +506,7 @@ class ModelCapabilitiesTests(unittest.TestCase):
         row = {"id": route[-1], "max_input_tokens": 900000}
         replies = [ConnectionResetError(), BytesIO(b'{"data":[]}'),
                    BytesIO(json.dumps({"data": [row]}).encode())]
-        with patch("loop.limits.urllib.request.urlopen", side_effect=replies) as get:
+        with patch("loop.limits._open_catalogue", side_effect=replies) as get:
             self.assertEqual(limits.probe_limits(*route), (None, None))
             self.assertEqual(limits.probe_limits(*route), (None, None))
             self.assertEqual(limits.probe_limits(*route), (900000, None))
@@ -434,7 +517,7 @@ class ModelCapabilitiesTests(unittest.TestCase):
     def test_prefixed_directory_model_is_reused_across_calls(self):
         route = ("https://generativelanguage.googleapis.com/v1beta/openai", "fixture", "gemini-2.5-flash")
         catalog = Catalog({"/v1beta/openai/models": {"data": [{"id": "models/gemini-2.5-flash"}]}})
-        with patch("loop.limits.urllib.request.urlopen", side_effect=catalog.open):
+        with patch("loop.limits._open_catalogue", side_effect=catalog.open):
             for _ in range(2):
                 self.assertEqual(limits.probe_limits(*route), (None, None))
             self.assertEqual(len(catalog.requests), 1)
@@ -444,7 +527,7 @@ class ModelCapabilitiesTests(unittest.TestCase):
         route = (GROK, "fixture-metadata-key", "grok-4.7")
         row = {"id": route[-1], "context_length": 300000, "max_output_tokens": 24000}
         catalog = self.catalog(**{"/v1/models": {"data": [row]}, "/v1/language-models": {"models": []}})
-        with patch("loop.limits.urllib.request.urlopen", side_effect=catalog.open) as automatic:
+        with patch("loop.limits._open_catalogue", side_effect=catalog.open) as automatic:
             self.assertEqual(limits.probe_limits(*route), (300000, 24000))
             row.pop("max_output_tokens")
             row["context_length"] = 500000
@@ -491,7 +574,7 @@ class ModelCapabilitiesTests(unittest.TestCase):
                "limits": {"max_tokens": 900000}}],
              None, 900000, 900000),
             ("unprobed-input-only", "gemini-test", "https://generativelanguage.googleapis.com/v1beta/openai",
-             {}, [{"id": "gemini-test", "inputTokenLimit": 900000}], None, 2000000, 2000000),
+             {}, [{"id": "gemini-test", "inputTokenLimit": 900000}], None, 1048576, 1048576),
             ("legacy-input-hint", "unclassified", "https://unclassified.example/v1", {},
              [{"id": "unclassified", "max_input_tokens": 900000}], 900000, 900000, 772000),
         )
@@ -500,11 +583,11 @@ class ModelCapabilitiesTests(unittest.TestCase):
                 profile = dict(base_url=endpoint, model=model, api_key="fixture-key", capabilities=capabilities)
                 with patch.object(models, "resolve", return_value=profile):
                     provider = OpenAICompatProvider()
-                startup = SimpleNamespace(ctx=2000000, no_compact=True)
+                startup = SimpleNamespace(ctx=1048576, no_compact=True)
                 catalog = Catalog({urlsplit(endpoint).path + "/models": {"data": models_reply}})
                 with (patch.object(entry["CH"], "load_config", return_value={}),
                       patch.dict(os.environ, HARNESS_DATA=str(Path(os.environ["HARNESS_DATA"]) / label)),
-                      patch("loop.limits.urllib.request.urlopen", side_effect=catalog.open)):
+                      patch("loop.limits._open_catalogue", side_effect=catalog.open)):
                     _, api_window, _, request_limit = entry["_prepare_run_context"](startup, provider)
                 session = SimpleNamespace(context_user_limit=startup.ctx, request_context_limit=request_limit)
                 context_manager.bind_capacity(session, provider, api_window)

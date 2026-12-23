@@ -72,14 +72,27 @@ def before_shutdown(server):
 def eligible(directory, run, checkpoint, server, *, allow_paused=False):
     """Called inside the same launch lock as sends, before clearing control.json."""
     current = runtime.read(directory)
+    eb = checkpoint.get("engineBinding")
+    is_cli_session = isinstance(eb, dict) and eb.get("kind") == "cli"
+    task_input = checkpoint.get("taskInput") if isinstance(checkpoint.get("taskInput"), dict) else {}
+    has_payload = bool(
+        checkpoint.get("msgs")
+        or (is_cli_session and (checkpoint.get("task") or (eb or {}).get("externalSessionId")))
+    )
     if (
         checkpoint.get("run_id") != run
-        or not checkpoint.get("msgs")
-        or not checkpoint.get("taskInput", {}).get("id")
-        or checkpoint["taskInput"].get("suspendedOperation")
+        or not has_payload
+        or (not is_cli_session and not task_input.get("id"))
+        or task_input.get("suspendedOperation")
     ):
         return False
-    if not ordinary(W.registry()["threads"].get(directory.name, {})):
+    thread = W.registry()["threads"].get(directory.name, {})
+    if allow_paused:
+        if not thread or any(thread.get(key) for key in (
+            "archived", "deletionPending", "subtaskOf", "scheduledPlanId", "scheduledRun",
+            "activeDelegation", "readonlyEvidence")):
+            return False
+    elif not ordinary(thread):
         return False
     if allow_paused:
         if current.get("run_id") and current.get("run_id") != run:

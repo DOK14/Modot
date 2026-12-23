@@ -108,7 +108,15 @@ def directory():
 def _read_profile(p):
     p = io_path(p)
     if not p.exists():
-        return dict(mode="ask", sandboxMode=DEFAULT_SANDBOX, sandboxDraft=False, revision=1)
+        return dict(
+            mode="ask",
+            sandboxMode=DEFAULT_SANDBOX,
+            sandboxDraft=False,
+            inheritParentPermission=False,
+            allowAutonomousCrossProject=False,
+            allowAgentCreateProject=False,
+            revision=1,
+        )
     try:
         if p.stat().st_size > 4096:
             raise ValueError("permission profile exceeds bound")
@@ -132,6 +140,11 @@ def _read_profile(p):
         if type(draft) is not bool:
             raise ValueError("invalid sandboxDraft flag")
         row["sandboxDraft"] = draft
+        for flag_key in ("inheritParentPermission", "allowAutonomousCrossProject", "allowAgentCreateProject"):
+            val = row.get(flag_key, False)
+            if type(val) is not bool:
+                raise ValueError(f"invalid {flag_key} flag")
+            row[flag_key] = val
         # 聊天框选择的权限档位是唯一真源；过时的 sandboxMode 字段不得暗中降级。
         row["sandboxMode"] = "danger-full-access" if row["mode"] == "full" else DEFAULT_SANDBOX
         return row
@@ -178,6 +191,21 @@ def sandbox_draft(session=None):
     return bool(profile(session).get("sandboxDraft", False))
 
 
+def inherit_parent_permission():
+    """查询全局默认设置是否允许派生子会话（同项目/跨项目）直接继承父会话的权限档位与沙箱草稿开关（默认关闭）。"""
+    return bool(default_profile().get("inheritParentPermission", False))
+
+
+def allow_autonomous_cross_project():
+    """查询全局默认设置是否允许高权限父会话免每次弹窗直接跨项目派生与驱动子会话（默认关闭）。"""
+    return bool(default_profile().get("allowAutonomousCrossProject", False))
+
+
+def allow_agent_create_project():
+    """查询全局默认设置是否允许高权限父会话在 Modot 工作总目录自主创建新项目（默认关闭）。"""
+    return bool(default_profile().get("allowAgentCreateProject", False))
+
+
 def _preset(mode, confirm, sandbox_draft_flag=False):
     if not isinstance(mode, str) or mode not in MODES:
         raise W.Problem("invalid_permission", "请选择有效的权限档位")
@@ -207,11 +235,14 @@ def save_new_chat_profile(session, initial):
 
 
 def change_preset(body, session=None):
-    allowed_keys = {"mode", "sandboxDraft", "expectedRevision", "confirm", "_request_id"}
+    global_only_flags = ("inheritParentPermission", "allowAutonomousCrossProject", "allowAgentCreateProject")
+    allowed_keys = {"mode", "sandboxDraft", *global_only_flags, "expectedRevision", "confirm", "_request_id"}
     if set(body) - allowed_keys or type(body.get("expectedRevision")) is not int:
         raise W.Problem("invalid_permission", "请选择一个权限档位并提供当前修订")
-    if "mode" not in body and "sandboxDraft" not in body:
-        raise W.Problem("invalid_permission", "请指定要更改的权限档位或沙箱草稿开关")
+    if session is not None and any(k in body for k in global_only_flags):
+        raise W.Problem("invalid_permission", "跨项目调度与自动建项目开关仅支持在全局默认权限中配置")
+    if not any(k in body for k in ("mode", "sandboxDraft", *global_only_flags)):
+        raise W.Problem("invalid_permission", "请指定要更改的权限档位或权限开关")
     path = _session_path(session) if session else directory() / "default.json"
     with FileLock(path.with_suffix(".lock")):
         old = profile(session) if session else default_profile()
@@ -220,6 +251,12 @@ def change_preset(body, session=None):
         next_mode = body.get("mode", old["mode"])
         next_draft = body.get("sandboxDraft", old.get("sandboxDraft", False))
         target = _preset(next_mode, body.get("confirm") is True or old["mode"] == "full", next_draft)
+        if session is None:
+            for fk in global_only_flags:
+                fv = body.get(fk, old.get(fk, False))
+                if type(fv) is not bool:
+                    raise W.Problem("invalid_permission", f"{fk} 必须为布尔值")
+                target[fk] = fv
         if all(old.get(key) == value for key, value in target.items()):
             return old
         revision = old["revision"] + 1
@@ -827,10 +864,24 @@ def rule_review(action):
         if _is_safe_dev_command(argv):
             return dict(decision="allow", reason="规则引擎：常规只读或开发测试命令直接放行")
         return dict(decision="human", reason="通用终端命令涉及未知副作用，请人工确认或设为本会话允许")
+    # 3b. 外部 CLI 桥接审批（主要在 ask 档等待期间用户主动升档到 auto 时生效）
+    if kind == "cli-tool-approval":
+        cmd_txt = str(action.get("command") or "")
+        if cmd_txt and _DANGEROUS_SHELL_RE.search(cmd_txt):
+            return dict(decision="human", reason="检测到潜在破坏性或远端变更命令，请人工确认")
+        return dict(decision="allow", reason="规则引擎：已切换为帮我批准，放行该外部 CLI 常规操作")
     # 4. 跨目录写盘、外部下载、仓库导入、远程插件与付费生成统一交用户确认
     if kind in {"local-write", "local-edit"}:
         return dict(decision="human", reason="项目外文件写入需要用户确认（可选择本会话允许该目录）")
-    if kind in {"project-download", "repository-import", "remote-plugin", "plugin-enable",
+    if kind == "remote-plugin":
+        if (
+            action.get("loopback") is True
+            and action.get("hostTrusted") is True
+            and action.get("readonly") is True
+        ):
+            return dict(decision="allow", reason="规则引擎：受信任回环宿主 MCP 只读查询直接放行")
+        return dict(decision="human", reason="涉及外部网络、插件或账户额度操作，请用户确认")
+    if kind in {"project-download", "repository-import", "plugin-enable",
                 "plugin-install", "plugin-install-local", "generate-image", "generate-video",
                 "account-balance"}:
         return dict(decision="human", reason="涉及外部网络、插件或账户额度操作，请用户确认")

@@ -5,11 +5,17 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const { spawnSync } = require("node:child_process");
 const { findPython } = require("../find-python.cjs");
+const { defaultUpdateConfig } = require("../app-updater.cjs");
 const { verifyReleaseBackend } = require("./verify-release-backend.cjs");
 const desktop = path.resolve(__dirname, "..");
 const repo = path.resolve(desktop, "..");
-const videoRuntime = require("../installer/video-runtime.json");
-const videoSourcesName = `Modot-${require("../package.json").version}-Video-Sources-and-Notices.zip`;
+
+function loadProductConfig(configPath) {
+  const abs = path.resolve(desktop, configPath);
+  const raw = JSON.parse(fs.readFileSync(abs, "utf8"));
+  if (!raw || typeof raw !== "object") throw Error("产品打包配置无效: " + abs);
+  return { ...raw, _configPath: abs };
+}
 
 // 复制发行清单中的文件，遇到链接拒绝打包，避免发行物依赖源机器上的路径。
 function copy(from, to, filter = () => true) {
@@ -50,6 +56,7 @@ function stageWorkroomTypes(stage, sourceDesktop = desktop) {
     if (!fs.existsSync(path.join(target, "LICENSE"))) throw Error("缺少语言声明许可证: " + name);
   }
 }
+
 // The native Atlas uses the renderer's locked compiler, also in a fresh offline install.
 function stageAtlasCompiler(stage, sourceDesktop = desktop) {
   const renderer = path.join(sourceDesktop, "renderer-v2");
@@ -76,7 +83,7 @@ function files(root, prefix = "") {
     });
 }
 // 从 `find-python.cjs` 选中的解释器和发行清单构建独立运行时，校验锁定依赖与 Git 可执行后再为暂存文件写哈希清单。
-function prepare(sandboxRuntimeOnly = false, releaseOutput) {
+function prepare({ pilot = false, productConfig = null, releaseOutput } = {}) {
   const info = findPython();
   if (!info) throw Error("需要可运行的 CPython 3.13 x64 来准备发行运行时");
   const probe = spawnSync(
@@ -84,7 +91,7 @@ function prepare(sandboxRuntimeOnly = false, releaseOutput) {
     [
       "-I",
       "-c",
-      "import sys,platform,json;print(json.dumps(dict(prefix=sys.base_prefix,site=__import__('sysconfig').get_path('purelib'),version=list(sys.version_info[:3]),implementation=platform.python_implementation(),machine=platform.machine(),stdlib=sorted(sys.stdlib_module_names))))",
+      "import sys,platform,json;print(json.dumps(dict(prefix=sys.prefix,version=list(sys.version_info[:3]),implementation=platform.python_implementation(),machine=platform.machine(),stdlib=sorted(sys.stdlib_module_names))))",
     ],
     { encoding: "utf8", windowsHide: true },
   );
@@ -159,7 +166,7 @@ function prepare(sandboxRuntimeOnly = false, releaseOutput) {
     .split(path.delimiter)
     .filter(Boolean)
     .map((p) => fs.realpathSync(p));
-  roots.push(py.site, path.join(source, "Lib", "site-packages"));
+  roots.push(path.join(source, "Lib", "site-packages"));
   const pins = [
     ["winpty", "pywinpty-3.1.2.dist-info"],
     ["debugpy", "debugpy-1.8.22.dist-info"],
@@ -168,73 +175,51 @@ function prepare(sandboxRuntimeOnly = false, releaseOutput) {
     ["openpyxl", "openpyxl-3.1.5.dist-info"],
     ["et_xmlfile", "et_xmlfile-2.0.0.dist-info"],
     ["defusedxml", "defusedxml-0.7.1.dist-info"],
+    ["av", ["av-19.0.2+modot.lgpl21.1.dist-info", "av-19.0.2.dist-info"], "av.libs"],
     ["yaml", "pyyaml-6.0.3.dist-info"],
     ["tzdata", "tzdata-2026.6.dist-info"],
     ["dulwich", "dulwich-1.2.21.dist-info"],
     ["urllib3", "urllib3-2.8.0.dist-info"],
   ];
-  if (sandboxRuntimeOnly) pins.push(["av", "av-19.0.2.dist-info", "av.libs"]);
-  for (const [name, metadata, ...companions] of pins) {
-    const entries = [name, metadata, ...companions];
-    const root = roots.find(
-      (r) => entries.every((entry) => fs.existsSync(path.join(r, entry))),
-    );
-    if (!root) throw Error("缺少锁定ABI依赖: " + metadata);
-    for (const entry of entries)
+  const resolvedPinMeta = [];
+  for (const [name, metadataSpec, ...companions] of pins) {
+    const metaCandidates = Array.isArray(metadataSpec) ? metadataSpec : [metadataSpec];
+    let matchedRoot = null;
+    let matchedEntries = null;
+    let matchedMeta = metaCandidates[0];
+    for (const meta of metaCandidates) {
+      const entries = [name, meta, ...companions];
+      const root = roots.find(
+        (r) => entries.every((entry) => fs.existsSync(path.join(r, entry))),
+      );
+      if (root) {
+        matchedRoot = root;
+        matchedEntries = entries;
+        matchedMeta = meta;
+        break;
+      }
+    }
+    if (!matchedRoot || !matchedEntries) throw Error("缺少锁定ABI依赖: " + metaCandidates.join(" | "));
+    resolvedPinMeta.push(matchedMeta);
+    for (const entry of matchedEntries)
       copy(
-        path.join(root, entry),
+        path.join(matchedRoot, entry),
         path.join(runtime, "Lib", "site-packages", entry),
         packageFilter,
       );
   }
-  const cleanEnv = { ...process.env, PYTHONNOUSERSITE: "1" };
-  for (const key of ["PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP"])
-    delete cleanEnv[key];
-  if (!sandboxRuntimeOnly) {
-    const assets = process.env.MODOT_RELEASE_ASSETS;
-    if (!assets) throw Error("Set MODOT_RELEASE_ASSETS to the directory of the pinned video wheel and source archive.");
-    const args = [
-      "-I", "-B", path.join(__dirname, "stage-video.py"),
-      path.join(desktop, "installer", "video-runtime.json"), path.resolve(assets), stage,
-    ];
-    if (releaseOutput) args.push(path.join(releaseOutput, videoSourcesName));
-    const video = spawnSync(path.join(runtime, "python.exe"), args, {
-      encoding: "utf8", windowsHide: true, env: cleanEnv,
-    });
-    if (video.error) throw video.error;
-    if (video.status !== 0) throw Error("Video runtime staging failed: " + video.stderr);
-  }
-  const videoCheck = sandboxRuntimeOnly ? "import av;" :
-    `import av;assert av.__version__==${JSON.stringify(videoRuntime.version)};assert av.Codec("libdav1d","r").is_decoder;assert not {"libx264","libx265"}.intersection(av.codecs_available);`;
-  const check = spawnSync(
-    path.join(runtime, "python.exe"),
-    [
-      "-I",
-      "-B",
-      "-c",
-      videoCheck + "import sys,sqlite3,ssl,winpty,debugpy,PIL,pypdf,openpyxl,defusedxml,yaml,dulwich.client,urllib3;from zoneinfo import ZoneInfo;ZoneInfo('Asia/Hong_Kong');print(sys.prefix)",
-    ],
-    { encoding: "utf8", windowsHide: true, env: cleanEnv },
-  );
-  if (
-    check.status !== 0 ||
-    path.resolve(check.stdout.trim()) !== path.resolve(runtime)
-  )
-    throw Error("内嵌依赖自检失败: " + check.stderr);
-  if (sandboxRuntimeOnly) return runtime;
-  const componentAssets = process.env.MODOT_WINDOWS_COMPONENTS;
-  if (!componentAssets) throw Error("Set MODOT_WINDOWS_COMPONENTS to the verified Windows component inputs.");
-  const componentArgs = ["-I", "-B", path.join(__dirname, "stage-windows-components.py"),
-    path.resolve(componentAssets), stage];
-  const sourceBundle = "Modot-" + require("../package.json").version + "-Windows-Component-Sources.zip";
-  if (releaseOutput) componentArgs.push("--source-bundle", path.join(releaseOutput, sourceBundle));
-  const componentsResult = spawnSync(path.join(runtime, "python.exe"), componentArgs, { encoding: "utf8", windowsHide: true });
-  if (componentsResult.error) throw componentsResult.error;
-  if (componentsResult.status !== 0) throw Error("Windows component staging failed: " + componentsResult.stderr);
   const sourceManifest = JSON.parse(
     fs.readFileSync(path.join(desktop, "release-files.json"), "utf8"),
   );
-  for (const relative of sourceManifest.backend) {
+  const backendFiles = Array.from(new Set([
+    ...sourceManifest.backend,
+    ...(Array.isArray(productConfig?.extraBackend) ? productConfig.extraBackend : []),
+  ]));
+  const desktopFiles = Array.from(new Set([
+    ...sourceManifest.desktop,
+    ...(Array.isArray(productConfig?.extraDesktop) ? productConfig.extraDesktop : []),
+  ]));
+  for (const relative of backendFiles) {
     if (
       !/^(bin|loop|harness|atlas-core\/atlas_core)\/[A-Za-z0-9_./-]+$/.test(relative) ||
       relative.split("/").includes("..")
@@ -243,22 +228,64 @@ function prepare(sandboxRuntimeOnly = false, releaseOutput) {
     copy(path.join(repo, relative), path.join(stage, "backend", relative));
   }
   stageAtlasCompiler(stage);
-  verifyReleaseBackend(stage);
-  for (const relative of sourceManifest.desktop)
+  verifyReleaseBackend(stage, undefined, {
+    extraLoopModules: productConfig?.extraVerifyModules || [],
+  });
+  for (const relative of desktopFiles)
     copy(path.join(desktop, relative), path.join(stage, relative));
-  for (const seed of [".harness/policy.json", ".harness/commands/accept.md", ".harness/commands/review.md"]) {
-    copy(path.join(repo, seed), path.join(stage, "backend", seed));
-  }
   stageWorkroomTypes(stage);
   copy(
     path.join(desktop, "renderer-v2", "dist"),
     path.join(stage, "renderer-v2", "dist"),
   );
+  const componentAssets = process.env.MODOT_WINDOWS_COMPONENTS;
+  if (!componentAssets) throw Error("Set MODOT_WINDOWS_COMPONENTS to the verified Windows component inputs.");
+  const componentArgs = ["-I", "-B", path.join(__dirname, "stage-windows-components.py"),
+    path.resolve(componentAssets), stage];
+  const desktopPackage = require("../package.json");
+  const verLabel = productConfig?.packageOverrides?.version
+    || (pilot ? desktopPackage.pilotVersion : desktopPackage.version);
+  const bundlePrefix = productConfig?.sourceBundlePrefix || "Modot-";
+  const sourceBundle = bundlePrefix + verLabel + "-Windows-Component-Sources.zip";
+  if (releaseOutput) componentArgs.push("--source-bundle", path.join(releaseOutput, sourceBundle));
+  const componentsResult = spawnSync(path.join(runtime, "python.exe"), componentArgs, { encoding: "utf8", windowsHide: true });
+  if (componentsResult.error) throw componentsResult.error;
+  if (componentsResult.status !== 0) throw Error("Windows component staging failed: " + componentsResult.stderr);
+  const cleanEnv = { ...process.env, PYTHONNOUSERSITE: "1" };
+  for (const key of ["PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP"])
+    delete cleanEnv[key];
+  const check = spawnSync(
+    path.join(runtime, "python.exe"),
+    [
+      "-I",
+      "-B",
+      "-c",
+      "import sys,sqlite3,ssl,winpty,debugpy,PIL,pypdf,openpyxl,defusedxml,av,yaml,dulwich.client,urllib3;from zoneinfo import ZoneInfo;ZoneInfo('Asia/Hong_Kong');print(sys.prefix)",
+    ],
+    { encoding: "utf8", windowsHide: true, env: cleanEnv },
+  );
+  if (
+    check.status !== 0 ||
+    path.resolve(check.stdout.trim()) !== path.resolve(runtime)
+  )
+    throw Error("内嵌依赖自检失败: " + check.stderr);
   const pkg = JSON.parse(
     fs.readFileSync(path.join(desktop, "package.json"), "utf8"),
   );
   delete pkg.devDependencies;
   delete pkg.scripts;
+  if (pilot) Object.assign(pkg, {
+    name: "modot-pilot", productName: "Modot Pilot", version: pkg.pilotVersion,
+    description: "Modot private Windows pilot", author: "Modot contributors", license: "MIT",
+  });
+  if (productConfig?.packageOverrides) {
+    Object.assign(pkg, productConfig.packageOverrides);
+  }
+  const updateChannel = pkg.updateChannel || "harness";
+  pkg.updateChannel = updateChannel;
+  pkg.updateConfig = { ...defaultUpdateConfig(updateChannel), ...(pkg.updateConfig || {}) };
+  delete pkg.pilotVersion;
+  delete pkg.cliHubVersion;
   fs.writeFileSync(
     path.join(stage, "package.json"),
     JSON.stringify(pkg, null, 2),
@@ -268,9 +295,6 @@ function prepare(sandboxRuntimeOnly = false, releaseOutput) {
     path.join(stage, "THIRD_PARTY.md"),
   );
   fs.copyFileSync(path.join(repo, "LICENSE"), path.join(stage, "LICENSE"));
-  copy(path.join(repo, "LICENSE.zh-CN.md"), path.join(stage, "LICENSE.zh-CN.md"));
-  copy(path.join(repo, "docs", "licenses", "previous-modot-mit.txt"),
-    path.join(stage, "licenses", "previous-modot-mit.txt"));
   const components = [];
   const lock = JSON.parse(
     fs.readFileSync(
@@ -309,16 +333,19 @@ function prepare(sandboxRuntimeOnly = false, releaseOutput) {
     path.join(stage, "licenses", "renderer-components.json"),
     JSON.stringify(components, null, 2),
   );
+  const gitVersion = spawnSync(
+    path.join(stage, "git", "cmd", "git.exe"),
+    ["--version"],
+    { encoding: "utf8", windowsHide: true },
+  );
+  if (gitVersion.status !== 0) throw Error("内嵌Git不能运行");
   const manifest = {
     format: 1,
     created: new Date().toISOString(),
     python: py.version,
-    installTimeComponents: [],
-    bundledComponents: [
-      { ...videoRuntime, sources: { ...videoRuntime.sources, file: videoSourcesName } },
-      ...["mingit", "dokan"].map(id => ({ id, ...require("../installer/windows-components.json")[id], sources: sourceBundle })),
-    ],
-    dependencies: pins.map((p) => p[1]),
+    gitVersion: gitVersion.stdout.trim(),
+    bundledComponents: ["mingit", "dokan"].map(id => ({ id, ...require("../installer/windows-components.json")[id], sources: sourceBundle })),
+    dependencies: resolvedPinMeta,
     files: {},
   };
   for (const relative of files(stage))
@@ -336,5 +363,5 @@ function prepare(sandboxRuntimeOnly = false, releaseOutput) {
   );
   return stage;
 }
-module.exports = { prepare, stageWorkroomTypes, stageAtlasCompiler };
-if (require.main === module) console.log(prepare(process.argv.includes("--sandbox-runtime")));
+module.exports = { prepare, loadProductConfig, stageWorkroomTypes, stageAtlasCompiler };
+if (require.main === module) console.log(prepare());

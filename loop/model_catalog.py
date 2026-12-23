@@ -8,9 +8,19 @@ from urllib.parse import urlsplit
 
 
 def preset(ident, name, base, docs, group, note="", **fields):
-    return dict(id=ident, name=name, base_url=base, docs_url=docs, group=group,
-                note=note, protocol="OpenAI 兼容 Chat Completions", checked="2026-11-05",
-                runtime_supported=True, **fields)
+    return {
+        "id": ident,
+        "name": name,
+        "base_url": base,
+        "docs_url": docs,
+        "group": group,
+        "note": note,
+        "protocol": "OpenAI 兼容 Chat Completions",
+        "wire_api": "chat_completions",
+        "checked": "2026-11-05",
+        "runtime_supported": True,
+        **fields,
+    }
 
 
 PROVIDERS = [
@@ -22,10 +32,10 @@ PROVIDERS = [
     preset("minimax-cn", "MiniMax 中国", "https://api.minimax.cn/v1", "https://platform.minimax.cn/docs/api-reference/text-openai-api", "国内服务", "中国站 API；国际站 Key 与地址分开配置。", aliases=["https://api.minimaxi.com/v1"]),
     preset("baidu", "百度千帆 / 文心 ERNIE", "https://qianfan.baidubce.com/v2", "https://cloud.baidu.com/doc/qianfan-docs/s/Fm9l6ocai", "国内服务", "使用千帆新版 API Key；旧版 AK/SK 或 OAuth access_token 不是此处的 API Key。"),
     preset("hunyuan", "腾讯混元", "https://api.hunyuan.cloud.tencent.com/v1", "https://cloud.tencent.com/document/product/1729/111007", "国内服务", "使用兼容接口 API Key；腾讯云 SecretId/SecretKey 不能直接填入。新购服务请核对当前平台入口。"),
-    preset("openai", "OpenAI / GPT", "https://api.openai.com/v1", "https://developers.openai.com/api/reference/resources/models/methods/list", "国际服务", "使用 API 平台 Key；ChatGPT 订阅不等于 API 额度。仅限支持 Chat Completions 的模型。", completion_limit_field="max_completion_tokens"),
-    preset("anthropic", "Anthropic / Claude", "https://api.anthropic.com/v1", "https://platform.claude.com/docs/en/cli-sdks-libraries/libraries/openai-sdk", "国际服务", "使用官方兼容接口及已绑定 Workspace 的 API Key；原生 Messages 未接入，兼容接口不返回原生思考内容。", version_header="2026-10-21"),
+    preset("openai", "OpenAI / GPT", "https://api.openai.com/v1", "https://developers.openai.com/api/reference/resources/models/methods/list", "国际服务", "使用 API 平台 Key；ChatGPT 订阅不等于 API 额度。默认走官方 Responses API（支持 GPT-6 / GPT-5 / Codex / o 系列、推理链与工具调用）。", protocol="OpenAI Responses API", wire_api="openai_responses", checked="2026-12-23", completion_limit_field="max_completion_tokens"),
+    preset("anthropic", "Anthropic / Claude", "https://api.anthropic.com/v1", "https://platform.claude.com/docs/en/api/messages", "国际服务", "使用 Anthropic 原生 Messages API（版本 2026-10-21）及已绑定 Workspace 的 API Key，支持原生思考（Adaptive Thinking）与提示词缓存。", protocol="Anthropic 原生 Messages API", wire_api="anthropic_messages", checked="2026-12-23", version_header="2026-10-21"),
     preset("gemini", "Google / Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "https://ai.google.dev/gemini-api/docs/openai", "国际服务", "使用 Gemini API Key 和官方兼容入口；Google Cloud 服务账号及 Vertex AI 凭据不是此处的 Key。"),
-    preset("grok", "xAI / Grok", "https://api.x.ai/v1", "https://docs.x.ai/developers/rest-api-reference/inference", "国际服务", "使用 xAI API Key；X 平台订阅不等于 API 额度。"),
+    preset("grok", "xAI / Grok", "https://api.x.ai/v1", "https://docs.x.ai/developers/rest-api-reference/inference", "国际服务", "使用 xAI API Key；X 平台订阅不等于 API 额度。默认走官方 Responses API（支持 Grok 4.6/4.7 推理链与工具调用）。", protocol="xAI Responses API", wire_api="openai_responses", checked="2026-12-23", aliases=["https://us.api.x.ai/v1"]),
     preset("zai", "Z.AI / GLM 国际", "https://api.z.ai/api/paas/v4", "https://docs.z.ai/guides/overview/quick-start", "国际服务", "Z.AI 国际站普通 API，和中国智谱站、Coding Plan 分开配置。"),
     preset("minimax", "MiniMax 国际", "https://api.minimax.io/v1", "https://platform.minimax.io/docs/api-reference/text-openai-api", "国际服务", "国际站 API；使用该站对应 Key。"),
     preset("mistral", "Mistral AI", "https://api.mistral.ai/v1", "https://docs.mistral.ai/resources/migration-guides", "国际服务"),
@@ -38,8 +48,8 @@ PROVIDERS = [
     preset("nvidia", "NVIDIA NIM / API Catalog", "https://integrate.api.nvidia.com/v1", "https://docs.api.nvidia.com/nim/reference/llm-apis", "聚合与托管平台", "此为托管 API 地址；自托管 NIM 应使用自己的兼容地址。"),
     preset("ollama", "Ollama 本地", "http://127.0.0.1:11434/v1", "https://docs.ollama.com/api/openai-compatibility", "本地服务", "先启动本地服务并安装模型；无需真实密钥时使用界面填入的本地占位值。", local=True, aliases=["http://localhost:11434/v1"]),
     preset("lmstudio", "LM Studio 本地", "http://127.0.0.1:1234/v1", "https://lmstudio.ai/docs/developer/openai-compat", "本地服务", "先启动本地兼容服务；若服务器启用认证，请替换本地占位 Key。", local=True, aliases=["http://localhost:1234/v1"]),
-    preset("azure", "Azure OpenAI（资源地址）", "", "https://learn.microsoft.com/en-us/azure/ai-foundry/openai/how-to/switching-endpoints?view=foundry-classic", "资源与特殊接入", "填写资源的 /openai/v1 地址和 API Key，模型栏使用部署名称；不支持旧 api-version 查询串或自动获取 Entra 令牌。", requires_endpoint=True, endpoint_hint="https://你的资源.openai.azure.com/openai/v1", completion_limit_field="max_completion_tokens"),
-    dict(preset("perplexity", "Perplexity（待 Responses 适配）", "", "https://docs.perplexity.ai/docs/agent-api/openai-compatibility", "资源与特殊接入", "当前官方路线为 Responses API，运行器尚未适配；此项仅说明入口，暂不能保存。已有 Chat Completions 网关可用自定义端点。", endpoint_hint="https://api.perplexity.ai/v1"), runtime_supported=False, protocol="Responses（待适配）"),
+    preset("azure", "Azure OpenAI（资源地址）", "", "https://learn.microsoft.com/en-us/azure/ai-foundry/openai/how-to/switching-endpoints?view=foundry-classic", "资源与特殊接入", "填写资源的 /openai/v1 地址和 API Key，模型栏使用部署名称；默认走 Responses API（不支持旧 api-version 查询串或自动获取 Entra 令牌）。", protocol="Azure OpenAI Responses API", wire_api="openai_responses", checked="2026-12-23", requires_endpoint=True, endpoint_hint="https://你的资源.openai.azure.com/openai/v1", completion_limit_field="max_completion_tokens"),
+    preset("perplexity", "Perplexity", "https://api.perplexity.ai/v1", "https://docs.perplexity.ai/docs/agent-api/openai-compatibility", "资源与特殊接入", "使用 Perplexity API Key，走官方 Responses API（支持 perplexity/sonar-pro 及多模型路由标识）。", protocol="Perplexity Responses API", wire_api="openai_responses", checked="2026-12-23", aliases=["https://api.perplexity.ai/orchestrator/v1"]),
 ]
 
 
@@ -68,9 +78,11 @@ def model_source(base):
     return None
 
 
-def request_headers(base, key):
+def request_headers(base, key, *, wire_api=""):
     headers = {"Authorization": "Bearer " + key}
     service = model_source(base)
     if service and service.get("version_header"):
         headers["anthropic-version"] = service["version_header"]
+    elif wire_api == "anthropic_messages":
+        headers["anthropic-version"] = "2026-10-21"
     return headers

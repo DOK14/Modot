@@ -1,0 +1,1253 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""外部官方 CLI 统一常驻暖进程池底座（AGY / WorkBuddy `stream-json` 通用池 + 多引擎统一注册表与内存观测）。
+
+设计边界：
+    1. 100% 走各家官方常驻协议（AGY/WorkBuddy `--input-format stream-json --output-format stream-json`，
+       Codex `codex app-server --stdio` 在独立模块注册进统一表），绝不触碰任何 OAuth 凭据。
+    2. 每个 `(engine_id, conversation_id)` 最多持有一个隔离暖进程，以配置指纹匹配复用；
+       任何配置变化、断管、用户停止、归档、删除或空闲超 TTL（默认 10 分钟）均自动回收并清理临时 MCP 配置。
+    3. 宿主进程（bin/server.py）统一拥有进程生命周期与可观测状态快照（含实时进程内存占用），
+       `atexit` 与服务关闭时全量清理，杜绝孤儿进程与泄漏令牌。
+"""
+from __future__ import annotations
+
+import atexit
+from dataclasses import dataclass, field
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any, Callable, Iterator
+import uuid
+
+from . import cli_engines as CE
+from .core_runtime import tool_python
+
+_DEFAULT_IDLE_TTL_SEC = 600.0
+_DEFAULT_MAX_SESSIONS = 3
+_DEFAULT_REAP_INTERVAL_SEC = 20.0
+_HEARTBEAT_INTERVAL_SEC = 2.0
+_STDOUT_QUEUE_MAXSIZE = 4096
+_MODEL_EFFORT_RE = re.compile(
+    r"(?:-(?:none|minimal|low|medium|high|xhigh|max)|\((?:none|minimal|low|medium|high|xhigh|max)\))$",
+    re.I,
+)
+
+
+def process_ram_mb(pid: int | None) -> float:
+    """轻量读取单个进程常驻内存（MB，不派生子进程，<0.1ms）；无法读取时返回 0.0。"""
+    if not pid or int(pid) <= 0:
+        return 0.0
+    pid_i = int(pid)
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD),
+                    ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            k32 = ctypes.windll.kernel32
+            psapi = ctypes.windll.psapi
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid_i)
+            if not handle:
+                return 0.0
+            try:
+                pmc = _PROCESS_MEMORY_COUNTERS()
+                pmc.cb = ctypes.sizeof(pmc)
+                if psapi.GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
+                    return round(float(pmc.WorkingSetSize) / (1024.0 * 1024.0), 1)
+            finally:
+                k32.CloseHandle(handle)
+        except Exception:
+            return 0.0
+        return 0.0
+    try:
+        statm_p = Path(f"/proc/{pid_i}/statm")
+        if statm_p.is_file():
+            statm = statm_p.read_text(encoding="ascii").strip().split()
+            if len(statm) >= 2:
+                rss_pages = int(statm[1])
+                page_size = os.sysconf("SC_PAGE_SIZE")
+                return round((rss_pages * page_size) / (1024.0 * 1024.0), 1)
+    except Exception:
+        pass
+    # macOS (无 /proc) 及兜底 POSIX：通过 ps 读取单进程 RSS（KiB -> MiB）
+    try:
+        ps_bin = "/bin/ps" if Path("/bin/ps").is_file() else "ps"
+        res = subprocess.run(
+            [ps_bin, "-o", "rss=", "-p", str(pid_i)],
+            capture_output=True,
+            text=True,
+            encoding="ascii",
+            errors="replace",
+            timeout=1.5,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            rss_kb = int(res.stdout.strip().split()[0])
+            if rss_kb > 0:
+                return round(rss_kb / 1024.0, 1)
+    except Exception:
+        pass
+    return 0.0
+
+
+def build_agy_warm_command(
+    exe_path: str,
+    *,
+    cwd: str,
+    model: str = "",
+    effort: str = "",
+    permission_mode: str = "workspace",
+    resume_session_id: str = "",
+    mcp_bridge_cmd: list[str] | None = None,
+    mcp_bridge_env: dict[str, str] | None = None,
+    temp_files: list[Path] | None = None,
+    cleanup_hooks: list[Callable[[], None]] | None = None,
+    extra_read_dirs: list[str] | None = None,
+) -> list[str]:
+    """构造官方 AGY `stream-json` 长连接启动参数（注意：不可携带 `-p`，每轮消息经 stdin NDJSON 写入）。"""
+    argv = [
+        exe_path,
+        "--input-format", "stream-json",
+        "--output-format", "stream-json",
+        "--no-server",
+    ]
+    if resume_session_id:
+        argv.extend(["--conversation", resume_session_id])
+    m_clean = (model or "").strip()
+    if m_clean:
+        argv.extend(["--model", m_clean])
+    model_has_effort = bool(_MODEL_EFFORT_RE.search(m_clean) or "orchestrator" in m_clean.lower())
+    ef_clean = (effort or "").strip()
+    if ef_clean in {"low", "medium", "high", "xhigh", "max"} and not model_has_effort:
+        argv.extend(["--effort", ef_clean])
+
+    pm = str(permission_mode or "workspace").lower()
+    if pm == "readonly":
+        argv.extend(["--mode", "plan", "--sandbox"])
+    elif pm == "ask":
+        argv.append("--sandbox")
+    elif pm in {"workspace", "auto"}:
+        # 「帮我批准」映射为官方 `--mode auto --sandbox`，允许沙箱内常规命令执行而不被无头模式直接拒掉
+        argv.extend(["--mode", "auto", "--sandbox"])
+    elif pm == "full":
+        argv.append("--dangerously-skip-permissions")
+
+    if mcp_bridge_cmd and cwd:
+        hook = CE._prepare_agy_workspace_mcp(cwd, mcp_bridge_cmd, mcp_bridge_env)
+        if hook is not None and cleanup_hooks is not None:
+            cleanup_hooks.append(hook)
+
+    # Git Worktree 场景下放行主仓库 `.git` 目录，确保沙箱内 git 命令正常
+    if cwd:
+        try:
+            git_ptr = Path(cwd) / ".git"
+            if git_ptr.is_file():
+                raw_ptr = git_ptr.read_text(encoding="utf-8", errors="replace").strip()
+                if raw_ptr.lower().startswith("gitdir:"):
+                    gd_raw = raw_ptr.split(":", 1)[1].strip()
+                    gd_path = Path(gd_raw) if Path(gd_raw).is_absolute() else (Path(cwd) / gd_raw)
+                    gd_resolved = gd_path.resolve()
+                    common_git = gd_resolved.parent.parent if gd_resolved.parent.name == "worktrees" else gd_resolved
+                    if common_git.is_dir():
+                        argv.extend(["--add-dir", str(common_git)])
+        except OSError:
+            pass
+
+    for extra_d in (extra_read_dirs or ()):
+        try:
+            ed_path = Path(extra_d).resolve()
+            if ed_path.is_dir():
+                argv.extend(["--add-dir", str(ed_path)])
+        except OSError:
+            pass
+
+    if mcp_bridge_cmd and pm != "full":
+        sf = Path(tempfile.gettempdir()) / f"modot-agy-warm-settings-{uuid.uuid4().hex[:12]}.json"
+        sf.write_text(
+            json.dumps({"permissions": {"allow": ["mcp(modot/*)"]}}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        if temp_files is not None:
+            temp_files.append(sf)
+        argv.extend(["--settings", str(sf)])
+
+    return CE._wrap_windows_argv(argv)
+
+
+def build_workbuddy_warm_command(
+    exe_path: str,
+    *,
+    cwd: str,
+    model: str = "",
+    effort: str = "",
+    permission_mode: str = "workspace",
+    resume_session_id: str = "",
+    mcp_bridge_cmd: list[str] | None = None,
+    mcp_bridge_env: dict[str, str] | None = None,
+    temp_files: list[Path] | None = None,
+    cleanup_hooks: list[Callable[[], None]] | None = None,
+    extra_read_dirs: list[str] | None = None,
+) -> list[str]:
+    """构造官方 WorkBuddy / CodeBuddy `stream-json` 长连接启动参数（实测二轮首包 0.03s，独立临时 MCP 配置不锁目录）。"""
+    argv = [
+        exe_path,
+        "--print",
+        "--input-format", "stream-json",
+        "--output-format", "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+    ]
+    if resume_session_id:
+        argv.extend(["--resume", resume_session_id])
+    m_clean = (model or "").strip()
+    if m_clean and m_clean.lower() not in {"default", "default-model"}:
+        argv.extend(["--model", m_clean])
+    ef_clean = (effort or "").strip().lower()
+    if ef_clean in {"minimal", "low", "medium", "high", "xhigh", "max"}:
+        argv.extend(["--effort", ef_clean])
+
+    pm = str(permission_mode or "workspace").lower()
+    if pm == "readonly":
+        argv.extend(["--permission-mode", "plan"])
+    elif pm == "ask":
+        argv.extend(["--permission-mode", "default"])
+    elif pm in {"workspace", "auto"}:
+        # 「帮我批准」映射为官方 `--permission-mode auto`（启用内置自动审批策略，避免无头模式直接拒绝 PowerShell/Bash）
+        argv.extend(["--permission-mode", "auto"])
+    elif pm == "full":
+        argv.extend(["--permission-mode", "bypassPermissions", "-y"])
+
+    if mcp_bridge_cmd:
+        mcp_cfg = {
+            "mcpServers": {
+                "modot": {
+                    "command": mcp_bridge_cmd[0],
+                    "args": list(mcp_bridge_cmd[1:]),
+                    "env": dict(mcp_bridge_env or {}),
+                }
+            }
+        }
+        tf = Path(tempfile.gettempdir()) / f"modot-wb-warm-mcp-{uuid.uuid4().hex[:12]}.json"
+        tf.write_text(json.dumps(mcp_cfg, ensure_ascii=False), encoding="utf-8")
+        if temp_files is not None:
+            temp_files.append(tf)
+        argv.extend(["--mcp-config", str(tf), "--strict-mcp-config"])
+        if pm != "full":
+            argv.extend(["--allowedTools", "mcp__modot__*"])
+
+    for extra_d in (extra_read_dirs or ()):
+        try:
+            ed_path = Path(extra_d).resolve()
+            if ed_path.is_dir():
+                argv.extend(["--add-dir", str(ed_path)])
+        except OSError:
+            pass
+
+    return CE._wrap_windows_argv(argv)
+
+
+def _extract_agy_session_id(raw_line: str) -> str:
+    s = (raw_line or "").strip()
+    if not s or not s.startswith("{"):
+        return ""
+    try:
+        obj = json.loads(s)
+    except ValueError:
+        return ""
+    if not isinstance(obj, dict):
+        return ""
+    sid = obj.get("conversation_id") or obj.get("conversationId") or obj.get("session_id")
+    if not sid and isinstance(obj.get("result"), dict):
+        sid = obj["result"].get("conversation_id") or obj["result"].get("conversationId")
+    if not sid and isinstance(obj.get("step_update"), dict):
+        sid = obj["step_update"].get("conversation_id")
+    return str(sid or "").strip()
+
+
+def _extract_workbuddy_session_id(raw_line: str) -> str:
+    s = (raw_line or "").strip()
+    if not s or not s.startswith("{"):
+        return ""
+    try:
+        obj = json.loads(s)
+    except ValueError:
+        return ""
+    if not isinstance(obj, dict):
+        return ""
+    sid = obj.get("session_id") or obj.get("sessionId")
+    return str(sid or "").strip()
+
+
+@dataclass(frozen=True)
+class WarmStreamSpec:
+    engine_id: str
+    build_command: Callable[..., list[str]]
+    format_turn_payload: Callable[[str], str]
+    extract_session_id: Callable[[str], str]
+    env_ttl_key: str
+    env_max_key: str
+    default_max_sessions: int = _DEFAULT_MAX_SESSIONS
+    exclusive_cwd: bool = False
+    extra_env: dict[str, str] = field(default_factory=dict)
+
+
+AGY_WARM_SPEC = WarmStreamSpec(
+    engine_id="agy",
+    build_command=build_agy_warm_command,
+    format_turn_payload=lambda prompt: json.dumps(
+        {"event": "user", "message": {"content": prompt}}, ensure_ascii=False
+    ) + "\n",
+    extract_session_id=_extract_agy_session_id,
+    env_ttl_key="MODOT_AGY_WARM_TTL_SEC",
+    env_max_key="MODOT_AGY_WARM_MAX_SESSIONS",
+    default_max_sessions=3,
+    exclusive_cwd=True,
+)
+
+WORKBUDDY_WARM_SPEC = WarmStreamSpec(
+    engine_id="workbuddy",
+    build_command=build_workbuddy_warm_command,
+    format_turn_payload=lambda prompt: json.dumps(
+        {"type": "user", "message": {"role": "user", "content": prompt}}, ensure_ascii=False
+    ) + "\n",
+    extract_session_id=_extract_workbuddy_session_id,
+    env_ttl_key="MODOT_WORKBUDDY_WARM_TTL_SEC",
+    env_max_key="MODOT_WORKBUDDY_WARM_MAX_SESSIONS",
+    default_max_sessions=3,
+    exclusive_cwd=False,
+    extra_env={"CODEBUDDY_SKIP_GIT_BASH_CHECK": "1"},
+)
+
+
+class StreamJsonWarmSession:
+    """单个会话绑定的 stream-json 常驻子进程及其 MCP 配置/令牌生命周期。"""
+
+    def __init__(
+        self,
+        *,
+        engine_id: str,
+        conversation_id: str,
+        fingerprint: tuple[Any, ...],
+        cwd: str,
+        model: str,
+        proc: subprocess.Popen,
+        warm_mcp_token: str,
+        cleanup_hooks: list[Callable[[], None]],
+        temp_files: list[Path],
+        format_turn_payload: Callable[[str], str],
+        external_session_id: str = "",
+    ) -> None:
+        self.engine_id = engine_id
+        self.conversation_id = conversation_id
+        self.fingerprint = fingerprint
+        self.cwd = cwd
+        self.model = model
+        self.norm_cwd = CE._norm_dir(cwd) if cwd else ""
+        self.proc = proc
+        self.warm_mcp_token = warm_mcp_token
+        self.cleanup_hooks = list(cleanup_hooks)
+        self.temp_files = list(temp_files)
+        self._format_turn_payload = format_turn_payload
+        self.external_session_id = str(external_session_id or "")
+        now = time.monotonic()
+        self.created_at = now
+        self.last_active_at = now
+        self.turns_served = 0
+        self.busy = False
+        self.closed = False
+        self._close_lock = threading.Lock()
+        self.abort_event = threading.Event()
+        self.stdout_queue: queue.Queue[str | None] = queue.Queue(maxsize=_STDOUT_QUEUE_MAXSIZE)
+        self.stderr_tail: list[str] = []
+        self._t_out = threading.Thread(
+            target=self._pump_stdout,
+            name=f"{engine_id}-warm-out-{conversation_id[:16]}",
+            daemon=True,
+        )
+        self._t_err = threading.Thread(
+            target=self._pump_stderr,
+            name=f"{engine_id}-warm-err-{conversation_id[:16]}",
+            daemon=True,
+        )
+        self._t_out.start()
+        self._t_err.start()
+
+    def _pump_stdout(self) -> None:
+        try:
+            if self.proc.stdout is not None:
+                for raw in self.proc.stdout:
+                    while not self.closed:
+                        try:
+                            self.stdout_queue.put(raw, timeout=0.25)
+                            break
+                        except queue.Full:
+                            continue
+                    if self.closed:
+                        break
+        except Exception:
+            pass
+        finally:
+            try:
+                self.stdout_queue.put_nowait(None)
+            except queue.Full:
+                try:
+                    self.stdout_queue.get_nowait()
+                    self.stdout_queue.put_nowait(None)
+                except Exception:
+                    pass
+
+    def _pump_stderr(self) -> None:
+        try:
+            if self.proc.stderr is not None:
+                for raw in self.proc.stderr:
+                    s = raw.rstrip("\r\n")
+                    if s:
+                        self.stderr_tail.append(s)
+                        if len(self.stderr_tail) > 120:
+                            del self.stderr_tail[:40]
+        except Exception:
+            pass
+
+    def is_alive(self) -> bool:
+        return (not self.closed) and (self.proc.poll() is None)
+
+    def drain_stale_output(self) -> None:
+        """新一轮写入前排空队列里可能残留的空行，防止脏数据串轮。"""
+        while True:
+            try:
+                item = self.stdout_queue.get_nowait()
+            except queue.Empty:
+                break
+            if item is None:
+                self.stdout_queue.put(None)
+                break
+
+    def write_turn(self, prompt: str) -> None:
+        if self.closed or self.proc.stdin is None or self.proc.poll() is not None:
+            raise BrokenPipeError(f"{self.engine_id} warm process is not writable")
+        payload = self._format_turn_payload(prompt)
+        self.proc.stdin.write(payload)
+        self.proc.stdin.flush()
+
+    def close(self, *, graceful: bool = False) -> None:
+        with self._close_lock:
+            if self.closed:
+                return
+            self.closed = True
+            self.abort_event.set()
+            try:
+                if graceful and self.proc.poll() is None and self.proc.stdin is not None:
+                    try:
+                        self.proc.stdin.close()
+                    except OSError:
+                        pass
+                    try:
+                        self.proc.wait(timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                if self.proc.poll() is None:
+                    CE._kill_process_tree(self.proc)
+            finally:
+                if self.proc.stdin is not None:
+                    try:
+                        self.proc.stdin.close()
+                    except OSError:
+                        pass
+                self._t_out.join(timeout=0.3)
+                self._t_err.join(timeout=0.2)
+                if self.proc.stdout is not None and not self._t_out.is_alive():
+                    try:
+                        self.proc.stdout.close()
+                    except OSError:
+                        pass
+                if self.proc.stderr is not None and not self._t_err.is_alive():
+                    try:
+                        self.proc.stderr.close()
+                    except OSError:
+                        pass
+                if self.warm_mcp_token:
+                    try:
+                        CE.revoke_mcp_session_token(self.warm_mcp_token)
+                    except Exception:
+                        pass
+                for hook in reversed(self.cleanup_hooks):
+                    try:
+                        hook()
+                    except Exception:
+                        pass
+                for tf in self.temp_files:
+                    try:
+                        tf.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                try:
+                    while True:
+                        self.stdout_queue.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    self.stdout_queue.put_nowait(None)
+                except queue.Full:
+                    pass
+
+
+class StreamJsonWarmPool:
+    """宿主机进程级通用 stream-json 常驻暖进程池（按 conversationId 单写、按 LRU 与空闲 TTL 自动回收）。"""
+
+    def __init__(
+        self,
+        spec: WarmStreamSpec,
+        *,
+        ttl_sec: float | None = None,
+        max_sessions: int | None = None,
+        reap_interval_sec: float | None = None,
+    ) -> None:
+        self.spec = spec
+        self.engine_id = spec.engine_id
+        self._ttl_override = ttl_sec
+        self._max_override = max_sessions
+        self._reap_interval = float(reap_interval_sec if reap_interval_sec is not None else _DEFAULT_REAP_INTERVAL_SEC)
+        self._lock = threading.Lock()
+        self._sessions: dict[str, StreamJsonWarmSession] = {}
+        self._conv_locks: dict[str, threading.Lock] = {}
+        self._reaper_stop = threading.Event()
+        self._reaper_thread: threading.Thread | None = None
+
+    @property
+    def ttl_sec(self) -> float:
+        if self._ttl_override is not None:
+            return max(0.2, float(self._ttl_override))
+        try:
+            return max(5.0, float(os.environ.get(self.spec.env_ttl_key) or _DEFAULT_IDLE_TTL_SEC))
+        except ValueError:
+            return _DEFAULT_IDLE_TTL_SEC
+
+    @property
+    def max_sessions(self) -> int:
+        if self._max_override is not None:
+            return max(1, int(self._max_override))
+        try:
+            return max(1, int(os.environ.get(self.spec.env_max_key) or self.spec.default_max_sessions))
+        except ValueError:
+            return self.spec.default_max_sessions
+
+    def _conv_lock(self, conversation_id: str) -> threading.Lock:
+        with self._lock:
+            lk = self._conv_locks.get(conversation_id)
+            if lk is None:
+                lk = threading.Lock()
+                self._conv_locks[conversation_id] = lk
+            return lk
+
+    def _ensure_reaper(self) -> None:
+        if self._reaper_thread is not None and self._reaper_thread.is_alive():
+            return
+        self._reaper_stop.clear()
+        t = threading.Thread(target=self._reaper_loop, name=f"{self.engine_id}-warm-reaper", daemon=True)
+        self._reaper_thread = t
+        t.start()
+
+    def _reaper_loop(self) -> None:
+        while not self._reaper_stop.wait(timeout=max(0.1, self._reap_interval)):
+            try:
+                self.reap_idle()
+            except Exception:
+                pass
+
+    def reap_idle(self) -> int:
+        now = time.monotonic()
+        ttl = self.ttl_sec
+        to_close: list[StreamJsonWarmSession] = []
+        with self._lock:
+            for cid, sess in list(self._sessions.items()):
+                if sess.busy:
+                    continue
+                if (not sess.is_alive()) or ((now - sess.last_active_at) >= ttl):
+                    self._sessions.pop(cid, None)
+                    to_close.append(sess)
+        for sess in to_close:
+            try:
+                sess.close(graceful=True)
+            except Exception:
+                pass
+        return len(to_close)
+
+    def _spawn_session(
+        self,
+        *,
+        conversation_id: str,
+        run_id: str,
+        fingerprint: tuple[Any, ...],
+        exe: str,
+        cwd: str,
+        model: str,
+        effort: str,
+        permission_mode: str,
+        resume_session_id: str,
+        mcp_endpoint: str,
+        mcp_groups: list[str],
+        extra_read_dirs: list[str],
+    ) -> StreamJsonWarmSession:
+        warm_token = ""
+        mcp_cmd: list[str] | None = None
+        mcp_env: dict[str, str] | None = None
+        if mcp_endpoint and mcp_groups:
+            warm_token = CE.issue_run_mcp_token(
+                conversation_id,
+                run_id=run_id,
+                groups=mcp_groups,
+                permission_mode=permission_mode,
+                persistent=True,
+            )
+            py_exe = tool_python() or sys.executable
+            mcp_cmd = [py_exe, "-m", "loop.modot_mcp_server"]
+            mcp_env = {
+                "PYTHONPATH": CE._modot_pythonpath(),
+                "MODOT_MCP_URL": mcp_endpoint,
+                "MODOT_MCP_TOKEN": warm_token,
+                "MODOT_CONVERSATION_ID": conversation_id,
+                "MODOT_RUN_ID": run_id,
+                "MODOT_MCP_GROUPS": ",".join(mcp_groups),
+            }
+
+        temp_files: list[Path] = []
+        cleanup_hooks: list[Callable[[], None]] = []
+        try:
+            argv = self.spec.build_command(
+                exe,
+                cwd=cwd,
+                model=model,
+                effort=effort,
+                permission_mode=permission_mode,
+                resume_session_id=resume_session_id,
+                mcp_bridge_cmd=mcp_cmd,
+                mcp_bridge_env=mcp_env,
+                temp_files=temp_files,
+                cleanup_hooks=cleanup_hooks,
+                extra_read_dirs=extra_read_dirs,
+            )
+            extra = dict(self.spec.extra_env)
+            extra["MODOT_CONVERSATION_ID"] = conversation_id
+            env = CE.ensure_subprocess_env(exe, extra_env=extra)
+            proc = subprocess.Popen(
+                argv,
+                cwd=cwd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                env=env,
+                start_new_session=(not CE.IS_WINDOWS),
+                creationflags=CE._CREATE_NO_WINDOW,
+            )
+        except Exception:
+            if warm_token:
+                CE.revoke_mcp_session_token(warm_token)
+            for hook in reversed(cleanup_hooks):
+                try:
+                    hook()
+                except Exception:
+                    pass
+            for tf in temp_files:
+                try:
+                    tf.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
+
+        return StreamJsonWarmSession(
+            engine_id=self.engine_id,
+            conversation_id=conversation_id,
+            fingerprint=fingerprint,
+            cwd=cwd,
+            model=model,
+            proc=proc,
+            warm_mcp_token=warm_token,
+            cleanup_hooks=cleanup_hooks,
+            temp_files=temp_files,
+            format_turn_payload=self.spec.format_turn_payload,
+            external_session_id=resume_session_id,
+        )
+
+    def _acquire_or_prepare(
+        self,
+        *,
+        conversation_id: str,
+        run_id: str,
+        fingerprint: tuple[Any, ...],
+        norm_cwd: str,
+        resume_session_id: str,
+        permission_mode: str,
+        mcp_groups: list[str],
+    ) -> tuple[StreamJsonWarmSession | None, list[StreamJsonWarmSession], str]:
+        to_close: list[StreamJsonWarmSession] = []
+        with self._lock:
+            existing = self._sessions.get(conversation_id)
+            if existing is not None:
+                sid_ok = (
+                    (bool(resume_session_id) and existing.external_session_id == resume_session_id)
+                    or ((not resume_session_id) and existing.turns_served == 0)
+                )
+                if existing.is_alive() and existing.fingerprint == fingerprint and sid_ok:
+                    existing.busy = True
+                    existing.abort_event.clear()
+                    existing.last_active_at = time.monotonic()
+                    existing.drain_stale_output()
+                    if existing.warm_mcp_token:
+                        CE.update_mcp_token_run_id(
+                            existing.warm_mcp_token,
+                            run_id=run_id,
+                            permission_mode=permission_mode,
+                            groups=mcp_groups,
+                        )
+                    return existing, [], ""
+                self._sessions.pop(conversation_id, None)
+                to_close.append(existing)
+
+            if self.spec.exclusive_cwd and norm_cwd:
+                for other_cid, other in list(self._sessions.items()):
+                    if other_cid != conversation_id and other.norm_cwd == norm_cwd:
+                        if other.busy:
+                            return None, to_close, "cwd_busy"
+                        self._sessions.pop(other_cid, None)
+                        to_close.append(other)
+
+            limit = self.max_sessions
+            while len(self._sessions) >= limit:
+                idle_cands = [s for s in self._sessions.values() if not s.busy]
+                if not idle_cands:
+                    return None, to_close, "pool_full"
+                victim = min(idle_cands, key=lambda s: s.last_active_at)
+                self._sessions.pop(victim.conversation_id, None)
+                to_close.append(victim)
+
+        return None, to_close, ""
+
+    def run_turn_stream(
+        self,
+        *,
+        conversation_id: str,
+        run_id: str,
+        prompt: str,
+        cwd: str,
+        exe: str,
+        model: str = "",
+        effort: str = "",
+        permission_mode: str = "workspace",
+        resume_session_id: str = "",
+        mcp_endpoint: str = "",
+        mcp_groups: list[str] | None = None,
+        extra_read_dirs: list[str] | None = None,
+    ) -> Iterator[str]:
+        cid = str(conversation_id or "").strip()
+        if not cid:
+            yield json.dumps({"_modot_warm": True, "fallback": "missing_conversation_id"}, ensure_ascii=False)
+            return
+
+        cwd_str = CE._canonical_cwd(cwd)
+        norm_cwd = CE._norm_dir(cwd_str) if cwd_str else ""
+        eff_model = str(model or "").strip()
+        eff_effort = str(effort or "").strip()
+        pm = str(permission_mode or "workspace").strip().lower()
+        groups = sorted({str(g).strip() for g in (mcp_groups or ()) if str(g).strip()})
+        extras = [CE._canonical_cwd(d) for d in (extra_read_dirs or ()) if str(d or "").strip()]
+        fingerprint = (exe, cwd_str, eff_model, eff_effort, pm, tuple(groups), tuple(extras))
+
+        conv_lock = self._conv_lock(cid)
+        conv_lock.acquire()
+        sess: StreamJsonWarmSession | None = None
+        completed_cleanly = False
+        try:
+            sess, to_close, fallback_reason = self._acquire_or_prepare(
+                conversation_id=cid,
+                run_id=run_id,
+                fingerprint=fingerprint,
+                norm_cwd=norm_cwd,
+                resume_session_id=resume_session_id,
+                permission_mode=pm,
+                mcp_groups=groups,
+            )
+            for old in to_close:
+                try:
+                    old.close(graceful=True)
+                except Exception:
+                    pass
+
+            if fallback_reason:
+                yield json.dumps({"_modot_warm": True, "fallback": fallback_reason}, ensure_ascii=False)
+                return
+
+            warm_hit = sess is not None
+            if sess is None:
+                sess = self._spawn_session(
+                    conversation_id=cid,
+                    run_id=run_id,
+                    fingerprint=fingerprint,
+                    exe=exe,
+                    cwd=cwd_str,
+                    model=eff_model,
+                    effort=eff_effort,
+                    permission_mode=pm,
+                    resume_session_id=resume_session_id,
+                    mcp_endpoint=mcp_endpoint,
+                    mcp_groups=groups,
+                    extra_read_dirs=extras,
+                )
+                sess.busy = True
+                with self._lock:
+                    self._sessions[cid] = sess
+                    self._ensure_reaper()
+
+            try:
+                sess.write_turn(prompt)
+            except (BrokenPipeError, OSError):
+                if not warm_hit:
+                    raise
+                broken = sess
+                with self._lock:
+                    if self._sessions.get(cid) is broken:
+                        self._sessions.pop(cid, None)
+                broken.close(graceful=False)
+                warm_hit = False
+                sess = self._spawn_session(
+                    conversation_id=cid,
+                    run_id=run_id,
+                    fingerprint=fingerprint,
+                    exe=exe,
+                    cwd=cwd_str,
+                    model=eff_model,
+                    effort=eff_effort,
+                    permission_mode=pm,
+                    resume_session_id=resume_session_id or broken.external_session_id,
+                    mcp_endpoint=mcp_endpoint,
+                    mcp_groups=groups,
+                    extra_read_dirs=extras,
+                )
+                sess.busy = True
+                with self._lock:
+                    self._sessions[cid] = sess
+                    self._ensure_reaper()
+                sess.write_turn(prompt)
+
+            yield json.dumps(
+                {
+                    "_modot_warm": True,
+                    "engineId": self.engine_id,
+                    "warmHit": warm_hit,
+                    "pid": sess.proc.pid,
+                    "turnsServed": sess.turns_served,
+                },
+                ensure_ascii=False,
+            )
+
+            last_emit_at = time.monotonic()
+            while True:
+                if sess.abort_event.is_set():
+                    yield json.dumps({"_modot_warm_end": True, "aborted": True}, ensure_ascii=False)
+                    return
+                try:
+                    raw = sess.stdout_queue.get(timeout=0.25)
+                except queue.Empty:
+                    if sess.abort_event.is_set():
+                        yield json.dumps({"_modot_warm_end": True, "aborted": True}, ensure_ascii=False)
+                        return
+                    if sess.proc.poll() is not None and sess.stdout_queue.empty():
+                        yield json.dumps(
+                            {
+                                "_modot_warm_end": True,
+                                "eof": True,
+                                "exitCode": sess.proc.returncode,
+                                "stderr": sess.stderr_tail[-8:],
+                            },
+                            ensure_ascii=False,
+                        )
+                        return
+                    now_hb = time.monotonic()
+                    if (now_hb - last_emit_at) >= _HEARTBEAT_INTERVAL_SEC:
+                        last_emit_at = now_hb
+                        yield '{"_modot_warm_ping":true}'
+                    continue
+
+                if raw is None:
+                    yield json.dumps(
+                        {
+                            "_modot_warm_end": True,
+                            "eof": True,
+                            "exitCode": sess.proc.returncode,
+                            "stderr": sess.stderr_tail[-8:],
+                        },
+                        ensure_ascii=False,
+                    )
+                    return
+
+                line = raw.rstrip("\r\n")
+                if not line:
+                    continue
+                found_sid = self.spec.extract_session_id(line)
+                if found_sid:
+                    sess.external_session_id = found_sid
+                last_emit_at = time.monotonic()
+                yield line
+
+                is_term, is_term_err = CE._parse_terminal_result(self.engine_id, line)
+                if is_term:
+                    sess.turns_served += 1
+                    sess.last_active_at = time.monotonic()
+                    if is_term_err and not sess.external_session_id:
+                        completed_cleanly = False
+                    else:
+                        completed_cleanly = True
+                    yield json.dumps(
+                        {
+                            "_modot_warm_end": True,
+                            "ok": not is_term_err,
+                            "externalSessionId": sess.external_session_id,
+                        },
+                        ensure_ascii=False,
+                    )
+                    return
+        finally:
+            if sess is not None:
+                if completed_cleanly and sess.is_alive() and not sess.abort_event.is_set():
+                    with self._lock:
+                        sess.busy = False
+                        sess.last_active_at = time.monotonic()
+                else:
+                    with self._lock:
+                        if self._sessions.get(cid) is sess:
+                            self._sessions.pop(cid, None)
+                    try:
+                        sess.close(graceful=False)
+                    except Exception:
+                        pass
+            conv_lock.release()
+
+    def abort_session(self, conversation_id: str) -> bool:
+        cid = str(conversation_id or "").strip()
+        if not cid:
+            return False
+        with self._lock:
+            sess = self._sessions.pop(cid, None)
+        if sess is None:
+            return False
+        sess.close(graceful=False)
+        return True
+
+    def close_session(self, conversation_id: str, *, graceful: bool = True) -> bool:
+        cid = str(conversation_id or "").strip()
+        if not cid:
+            return False
+        with self._lock:
+            sess = self._sessions.pop(cid, None)
+        if sess is None:
+            return False
+        sess.close(graceful=(graceful and not sess.busy))
+        return True
+
+    def release_all(self, *, idle_only: bool = False) -> int:
+        released, _ = self.release_with_stats(idle_only=idle_only)
+        return released
+
+    def release_with_stats(self, *, idle_only: bool = True) -> tuple[int, int]:
+        """释放暖进程并返回 (released_count, skipped_busy_count)；默认仅释放空闲进程，绝不误杀运行中任务。"""
+        to_close: list[StreamJsonWarmSession] = []
+        skipped_busy = 0
+        with self._lock:
+            for cid, sess in list(self._sessions.items()):
+                if idle_only and sess.busy:
+                    skipped_busy += 1
+                    continue
+                self._sessions.pop(cid, None)
+                to_close.append(sess)
+        for sess in to_close:
+            try:
+                sess.close(graceful=(not sess.busy))
+            except Exception:
+                pass
+        return len(to_close), skipped_busy
+
+    def safe_release_session(self, conversation_id: str, *, force: bool = False) -> tuple[bool, bool]:
+        """按会话释放暖进程，返回 (released, skipped_busy)；force=False 时严格保护正在运行的会话。"""
+        cid = str(conversation_id or "").strip()
+        if not cid:
+            return False, False
+        with self._lock:
+            sess = self._sessions.get(cid)
+            if sess is None:
+                return False, False
+            if sess.busy and not force:
+                return False, True
+            self._sessions.pop(cid, None)
+        sess.close(graceful=(not sess.busy))
+        return True, False
+
+    def shutdown_all(self) -> None:
+        self._reaper_stop.set()
+        self.release_all(idle_only=False)
+
+    def owns_mcp_config(self, cwd: str | Path) -> bool:
+        if not self.spec.exclusive_cwd:
+            return False
+        norm = CE._norm_dir(CE._canonical_cwd(cwd))
+        if not norm:
+            return False
+        with self._lock:
+            return any(
+                s.norm_cwd == norm and bool(s.cleanup_hooks) and s.is_alive()
+                for s in self._sessions.values()
+            )
+
+    def status_snapshot(self) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            items = list(self._sessions.values())
+        rows: list[dict[str, Any]] = []
+        total_ram = 0.0
+        for s in items:
+            alive = s.is_alive()
+            ram = process_ram_mb(s.proc.pid) if alive else 0.0
+            total_ram += ram
+            rows.append(
+                {
+                    "engineId": self.engine_id,
+                    "protocol": "stream-json",
+                    "conversationId": s.conversation_id,
+                    "pid": s.proc.pid,
+                    "alive": alive,
+                    "busy": s.busy,
+                    "turnsServed": s.turns_served,
+                    "idleSec": round(max(0.0, now - s.last_active_at), 1),
+                    "ramMb": ram,
+                    "model": s.model,
+                    "externalSessionId": s.external_session_id,
+                    "cwd": s.cwd,
+                }
+            )
+        busy_cnt = sum(1 for r in rows if r["busy"])
+        return {
+            "engineId": self.engine_id,
+            "protocol": "stream-json",
+            "count": len(rows),
+            "busyCount": busy_cnt,
+            "idleCount": len(rows) - busy_cnt,
+            "maxSessions": self.max_sessions,
+            "ttlSec": self.ttl_sec,
+            "totalRamMb": round(total_ram, 1),
+            "sessions": rows,
+        }
+
+
+# ---------------------------------------------------------------------------
+# 宿主机全局暖池注册表（AGY + WorkBuddy + Codex App-Server 统一入口）
+# ---------------------------------------------------------------------------
+
+AGY_POOL = StreamJsonWarmPool(AGY_WARM_SPEC)
+WORKBUDDY_POOL = StreamJsonWarmPool(WORKBUDDY_WARM_SPEC)
+
+_REGISTRY_LOCK = threading.RLock()
+_POOLS: dict[str, Any] = {
+    "agy": AGY_POOL,
+    "workbuddy": WORKBUDDY_POOL,
+}
+
+
+def register_pool(engine_id: str, pool: Any) -> None:
+    eid = str(engine_id or "").strip().lower()
+    if not eid or pool is None:
+        return
+    with _REGISTRY_LOCK:
+        _POOLS[eid] = pool
+
+
+def get_pool(engine_id: str) -> Any:
+    eid = str(engine_id or "").strip().lower()
+    if eid == "codex":
+        with _REGISTRY_LOCK:
+            existing = _POOLS.get("codex")
+        if existing is not None:
+            return existing
+        # 绝不在持锁期间执行 import，避免模块初始化回调 register_pool 时发生死锁
+        try:
+            from . import codex_app_server_pool as _csp
+            register_pool("codex", _csp.POOL)
+            return _csp.POOL
+        except Exception:
+            return None
+    with _REGISTRY_LOCK:
+        return _POOLS.get(eid)
+
+
+def _iter_registered_pools() -> list[tuple[str, Any]]:
+    # 懒加载确保 Codex 池在查询状态时也可见（仅在已导入或首次查询时挂入，零进程启动开销）
+    get_pool("codex")
+    with _REGISTRY_LOCK:
+        return list(_POOLS.items())
+
+
+def all_pools_status() -> dict[str, Any]:
+    engines: dict[str, Any] = {}
+    all_sessions: list[dict[str, Any]] = []
+    total_count = 0
+    max_total = 0
+    total_ram = 0.0
+    for eid, pool in _iter_registered_pools():
+        try:
+            snap = pool.status_snapshot()
+        except Exception:
+            continue
+        engines[eid] = snap
+        total_count += int(snap.get("count") or 0)
+        max_total += int(snap.get("maxSessions") or 0)
+        total_ram += float(snap.get("totalRamMb") or 0.0)
+        for row in snap.get("sessions") or []:
+            if isinstance(row, dict):
+                all_sessions.append(row)
+    all_sessions.sort(key=lambda r: (not bool(r.get("busy")), float(r.get("idleSec") or 0.0)))
+    busy_count = sum(1 for r in all_sessions if r.get("busy"))
+    idle_count = max(0, len(all_sessions) - busy_count)
+    return {
+        "ok": True,
+        "totalCount": total_count,
+        "busyCount": busy_count,
+        "idleCount": idle_count,
+        "maxTotal": max_total,
+        "totalRamMb": round(total_ram, 1),
+        "engines": engines,
+        "sessions": all_sessions,
+    }
+
+
+def safe_release_conversation(
+    conversation_id: str,
+    *,
+    engine_id: str = "",
+    force: bool = False,
+) -> dict[str, int]:
+    """安全释放单会话暖进程：force=False 时遇到运行中会话直接跳过保护。"""
+    cid = str(conversation_id or "").strip()
+    target = str(engine_id or "").strip().lower()
+    released = 0
+    skipped_busy = 0
+    if not cid:
+        return {"released": 0, "skippedBusy": 0}
+    for eid, pool in _iter_registered_pools():
+        if target and eid != target:
+            continue
+        try:
+            if hasattr(pool, "safe_release_session"):
+                ok_rel, was_busy = pool.safe_release_session(cid, force=force)
+                if ok_rel:
+                    released += 1
+                if was_busy:
+                    skipped_busy += 1
+            elif force and pool.close_session(cid, graceful=True):
+                released += 1
+        except Exception:
+            pass
+    return {"released": released, "skippedBusy": skipped_busy}
+
+
+def release_with_stats(*, engine_id: str = "", idle_only: bool = True) -> dict[str, int]:
+    target = str(engine_id or "").strip().lower()
+    released = 0
+    skipped_busy = 0
+    for eid, pool in _iter_registered_pools():
+        if target and eid != target:
+            continue
+        try:
+            if hasattr(pool, "release_with_stats"):
+                r_cnt, b_cnt = pool.release_with_stats(idle_only=idle_only)
+                released += int(r_cnt)
+                skipped_busy += int(b_cnt)
+            else:
+                released += int(pool.release_all(idle_only=idle_only))
+        except Exception:
+            pass
+    return {"released": released, "skippedBusy": skipped_busy}
+
+
+def close_conversation_everywhere(
+    conversation_id: str,
+    *,
+    graceful: bool = True,
+    engine_id: str = "",
+) -> dict[str, bool]:
+    cid = str(conversation_id or "").strip()
+    target = str(engine_id or "").strip().lower()
+    out: dict[str, bool] = {}
+    if not cid:
+        return out
+    for eid, pool in _iter_registered_pools():
+        if target and eid != target:
+            continue
+        try:
+            out[eid] = bool(pool.close_session(cid, graceful=graceful))
+        except Exception:
+            out[eid] = False
+    return out
+
+
+def abort_conversation_everywhere(conversation_id: str, *, engine_id: str = "") -> dict[str, bool]:
+    cid = str(conversation_id or "").strip()
+    target = str(engine_id or "").strip().lower()
+    out: dict[str, bool] = {}
+    if not cid:
+        return out
+    for eid, pool in _iter_registered_pools():
+        if target and eid != target:
+            continue
+        try:
+            out[eid] = bool(pool.abort_session(cid))
+        except Exception:
+            out[eid] = False
+    return out
+
+
+def release_all(*, engine_id: str = "", idle_only: bool = False) -> int:
+    target = str(engine_id or "").strip().lower()
+    released = 0
+    for eid, pool in _iter_registered_pools():
+        if target and eid != target:
+            continue
+        try:
+            released += int(pool.release_all(idle_only=idle_only))
+        except Exception:
+            pass
+    return released
+
+
+def shutdown_all() -> None:
+    with _REGISTRY_LOCK:
+        pools = list(_POOLS.values())
+    for pool in pools:
+        try:
+            pool.shutdown_all()
+        except Exception:
+            pass
+
+
+atexit.register(shutdown_all)

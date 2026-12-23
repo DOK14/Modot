@@ -156,6 +156,7 @@ async function run() {
       setMode("timeout");
       await click('.surface-navigation [aria-label="工作间"]');
       await click("[data-workroom-atlas-open]");
+      await click("[data-atlas-entry-confirm]");
       await expect(alert + "?.textContent.includes('图谱读取超时')");
       assert.equal(await js("!!" + graphNode), false);
       assert.ok(held.some(job => job.mode === "timeout"));

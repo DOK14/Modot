@@ -10,15 +10,18 @@ const vm = require("node:vm");
 const file = path.resolve(__dirname, "../desktop/browser-view.cjs");
 const src = fs.readFileSync(file, "utf8");
 
-// 1. Verify Enter keypress emits rawKeyDown + char('\r') + keyUp in cdpDispatchInputSteps
-const enterBlockMatch = src.match(/if\(def\.key==='Enter'&&!\(modifiers&6\)\)\{[\s\S]*?\}/);
-assert.ok(enterBlockMatch, "Enter keypress must dispatch a char event");
-assert.ok(enterBlockMatch[0].includes("text:'\\r'"), "Enter char event must send carriage return");
+// 1. Verify Enter keypress emits '\r' (via keyDown or char) in cdpDispatchInputSteps
+const enterBlockMatch = src.match(/(?:const isEnter=def\.key==='Enter'&&!\(modifiers&6\);[\s\S]*?if\(isEnter\)\{[\s\S]*?\}|if\(def\.key==='Enter'&&!\(modifiers&6\)\)\{[\s\S]*?\})/);
+assert.ok(enterBlockMatch, "Enter keypress must dispatch a carriage-return keyDown or char event");
+assert.ok(enterBlockMatch[0].includes("text:'\\r'"), "Enter event must send carriage return");
 
-// 2. Execute the exact page-side action function from actOnPage against realistic DOM stubs
-const actionFnMatch = src.match(/const outcome=await wc\.mainFrame\.executeJavaScript\(`(\(\(elId,action,value\)=>\{[\s\S]*?\}\))\(\$\{JSON\.stringify\(elId\)\}/);
+// 2. Execute the exact page-side action function from cdpAct against realistic DOM stubs
+const findElMatch = src.match(/const FIND_EL_JS=`([^`]+)`;/);
+const findElCode = findElMatch ? findElMatch[1] : "";
+const actionFnMatch = src.match(/const outcome=await wc\.mainFrame\.executeJavaScript\(`(\(\(elId,action,value(?:,supported)?\)=>\{[\s\S]*?\}\))\(\$\{JSON\.stringify\(elId\)\}/);
 assert.ok(actionFnMatch, "Could not extract page-side action function from browser-view.cjs");
-const pageActionFn = vm.runInNewContext(actionFnMatch[1], makeDomSandbox());
+const expandedActionSrc = actionFnMatch[1].replace("${FIND_EL_JS}", findElCode);
+const pageActionFn = vm.runInNewContext(expandedActionSrc, makeDomSandbox());
 
 function makeDomSandbox() {
   class FakeElement {
@@ -87,13 +90,21 @@ function makeDomSandbox() {
     visible: visibleBtn,
   };
 
+  const winObj = {
+    innerWidth: 960,
+    innerHeight: 600,
+    HTMLInputElement,
+    HTMLTextAreaElement,
+    HTMLSelectElement,
+    getComputedStyle: (el) => el._style,
+  };
   return {
     HTMLInputElement,
     HTMLTextAreaElement,
     HTMLSelectElement,
     Event,
     CSS: { escape: (s) => s },
-    window: { innerWidth: 960, innerHeight: 600 },
+    window: winObj,
     getComputedStyle: (el) => el._style,
     document: {
       querySelector: (sel) => {
@@ -108,7 +119,7 @@ function makeDomSandbox() {
 
 // Re-run with exposed nodes so we can inspect side effects
 const box = makeDomSandbox();
-const act = vm.runInNewContext(actionFnMatch[1], box);
+const act = vm.runInNewContext(expandedActionSrc, box);
 
 // Combobox div wrapping an <input> must set the inner input cleanly (no Illegal invocation!)
 const rCombo = act("combo", "set_value", "Wikipedia");

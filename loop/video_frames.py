@@ -1,5 +1,4 @@
 """Read a video attachment as a bounded set of timestamped image evidence."""
-# 主要引用方包括 `attachments.py` 和 `projects.py`。
 
 import base64
 import json
@@ -76,7 +75,6 @@ def read(conversation_id, attachment, path, video=None):
     else:
         result = _decode(request)
     source = dict(resourceId=attachment["id"], root=attachment["path"], originalHash=attachment["hash"])
-    # 解析器退出后再核对原附件授权，把抽帧期间的撤权落实到返回结果前。
     image_evidence.authorize(conversation_id, {"source": source})
     if not result.get("ok"):
         raise W.Problem(result["code"], result["error"], 409)

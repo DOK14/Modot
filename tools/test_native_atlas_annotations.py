@@ -1,15 +1,64 @@
 """Use the native Atlas registry and its shared annotation file."""
 
+import json
 import unittest
 from unittest.mock import patch
 
 from loop import atlas_annotations as annotations, atlas_sidecar, native_atlas, native_atlas_preview, projects
 from loop import workbench as W
 from loop.tools import Registry, reset_call, set_call
+from loop.windows_paths import io_path
 from tools import test_agent_code as fixtures
 from tools.test_conversations import ConversationFixture
 
 from atlas_core.annotations import AnnotationStore
+from atlas_core.boundaries import BoundaryError
+from atlas_core.engine import AtlasEngine, ScanLimits
+from atlas_core.graph import build_graph
+from atlas_core.shared_projects import SharedProjects
+from atlas_core.turns import TurnLedger
+
+
+class SharedCheckoutTests(ConversationFixture, unittest.TestCase):
+    def test_open_shared_long_checkout_and_read_current_source(self):
+        self.enterContext(patch.dict("os.environ", {"MODOT_ATLAS_SHARED_CACHE": str(self.root / "shared")}))
+        root = self.root
+        while len(str(root)) < 230:
+            root /= "深" * 79
+        root /= "深" * (309 - len(str(root)))
+        native = io_path(root, tree=True)
+        (native / "src").mkdir(parents=True)
+        (native / "atlas.boundaries.json").write_text('{"modules":{"业务入口":["src"]}}', encoding="utf-8")
+        source = native / "src" / "calc.py"
+        source.write_bytes(b"def add(x):\n    return x + 2\n")
+        store = SharedProjects()
+        engine = AtlasEngine(root, store.cache_root, ScanLimits(8192, 30))
+        graph = build_graph(engine.snapshot_sources({}), engine.scan(), run_id="shared")
+        entry = store.publish(root, graph, host="Codex")
+        api = "/api/v2/atlas/shared-projects"
+        status, catalog = W.handle("GET", api, {}, {}, self.sv)
+        self.assertEqual((status, catalog["projects"]), (200, [entry]))
+        status, opened = W.handle("POST", api + "/" + entry["id"] + "/open", {}, {"confirm": True}, self.sv)
+        self.assertEqual(status, 200, opened)
+        self.assertEqual(opened["path"], str(root))
+        # 用更新后的原件检查会话实际读取的目录，避免只从共享首图中得到旧结果。
+        source.write_bytes(b"def add(x):\n    return x + 3\n")
+        route = "/api/v2/conversations/threads/" + opened["conversationId"] + "/atlas-preview"
+
+        def read(section, **params):
+            query = {key: opened[key] for key in ("resourceId", "scopeRevision")}
+            query.update(section=section, **params)
+            status, data = W.handle("GET", route, {key: [value] for key, value in query.items()}, {}, self.sv)
+            self.assertEqual(status, 200, data)
+            return json.loads(data["chunk"]) if "chunk" in data else data
+
+        live = read("overview")
+        self.assertEqual(live["scope"]["projectRoot"], str(root))
+        self.assertEqual(live["overview"]["files"][0]["moduleId"], "业务入口")
+        symbols = read("fileSymbols", revision=live["revision"], path="src/calc.py")
+        text = read("source", revision=live["revision"], symbolId=symbols["nodes"][0]["id"])
+        self.assertEqual((text["path"], text["startLine"], text["text"]),
+                         ("src/calc.py", 1, "def add(x):\n    return x + 3"))
 
 
 class NativeAtlasAnnotationTests(ConversationFixture, unittest.TestCase):
@@ -90,6 +139,34 @@ class NativeAtlasAnnotationTests(ConversationFixture, unittest.TestCase):
         self.assertEqual(ledger.read_blob(retained["baseFiles"]["calc.py"]), original.replace(b"\r\n", b"\n"))
         self.assertEqual(ledger.read_blob(retained["headFiles"]["calc.py"]), b"def add(a, b):\n    return a * b\n")
         self.assertIsNone(annotations.turn_ledger(dict(self.auth, conversationId="other")).get_baseline())
+
+    def test_long_index_opens_overview_and_reopens_the_same_checkout_ledger(self):
+        # 复现首次开图时，索引下叠加会话和检出两个摘要后目录超过 Windows 的创建上限。
+        index = self.root / "atlas-index" / ("a" * 96)
+        path = f"/api/v2/conversations/threads/{self.t['id']}/atlas-preview"
+        params = {"resourceId": self.resource, "scopeRevision": self.auth["scopeRevision"]}
+        query = {k: [v] for k, v in dict(params, section="overview").items()}
+        with patch.dict("os.environ", {"HARNESS_INDEX_DIR": str(index)}):
+            self.assertIsNone(annotations.turn_ledger(self.auth, existing_only=True))
+            status, body = W.handle("GET", path, query, {}, self.sv)
+            self.assertEqual(status, 200, body)
+            self.assertIn("calc.py", body["chunk"])
+            status, saved = W.handle("POST", path + "/baseline", {},
+                                     {**params, "title": "长目录基线", "_request_id": "long-index-1"}, self.sv)
+            self.assertEqual(status, 200, saved)
+            ledger = annotations.turn_ledger(self.auth, existing_only=True)
+            self.assertIsNotNone(ledger)
+            self.assertEqual(ledger.root, self.code)
+            self.assertGreater(len(str(ledger.dir.parent)), 248)
+            baseline = ledger.get_baseline()
+            self.assertEqual(baseline["id"], saved["baselineId"])
+            self.assertEqual(ledger.read_blob(baseline["files"]["calc.py"]),
+                             (self.code / "calc.py").read_bytes().replace(b"\r\n", b"\n"))
+
+    def test_long_index_still_rejects_cache_inside_checkout(self):
+        inside = self.code / ("nested" * 20) / ("index" * 20)
+        with self.assertRaises(BoundaryError):
+            TurnLedger(self.code, inside, path_for_io=lambda p: io_path(p, tree=True))
 
     def test_normal_routes_pin_browse_and_dispatch_only_in_current_scope(self):
         path = f"/api/v2/conversations/threads/{self.t['id']}/atlas-preview"

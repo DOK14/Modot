@@ -1,5 +1,4 @@
 """VS Code application slot archive inspection. Only the approved host expands the checked original."""
-# 主要引用方包括 `app_testing.py` 和 `app_formatting.py`。
 
 import io
 import re

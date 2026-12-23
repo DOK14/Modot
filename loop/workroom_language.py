@@ -1,5 +1,4 @@
 """Registration and scope of optional workroom editor services."""
-# 主要引用方包括 `plugin_runtime.py`。
 import base64
 import hashlib
 import io

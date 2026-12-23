@@ -6,6 +6,7 @@ export function UiDialog({
   open,
   title,
   ariaLabel,
+  size = "md",
   closeDisabled = false,
   onClose,
   footer,
@@ -14,6 +15,7 @@ export function UiDialog({
   open: boolean;
   title: string;
   ariaLabel?: string;
+  size?: "md" | "lg";
   closeDisabled?: boolean;
   onClose: () => void;
   footer?: ReactNode;
@@ -63,6 +65,7 @@ export function UiDialog({
         aria-labelledby={ariaLabel ? undefined : titleId}
         tabIndex={-1}
         className="ui-dialog"
+        data-size={size}
       >
         <header className="ui-dialog-header">
           <h3 id={titleId}>{title}</h3>

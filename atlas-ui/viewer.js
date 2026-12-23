@@ -361,8 +361,78 @@ function renderSourceLines(doc, payload) {
 
 function retainedScopeTitle(scope, locale) {
   if (locale === "en" && scope.id === "task") return "Task so far";
-  if (locale === "en" && scope.runId) return `Run ${scope.runId}`;
-  return scope.label;
+  const rawLabel = String(scope.label || "").trim();
+  const isRawIdLabel = Boolean(scope.runId) && (!rawLabel || rawLabel === `运行 ${scope.runId}`);
+  if (isRawIdLabel) {
+    const shortId = /^[0-9a-f]{16,}$/i.test(scope.runId) ? scope.runId.slice(0, 6) : scope.runId;
+    return locale === "en" ? `Run ${shortId}` : `历史运行 · ${shortId}`;
+  }
+  return rawLabel || (scope.runId ? (locale === "en" ? `Run ${scope.runId.slice(0, 6)}` : `历史运行 · ${scope.runId.slice(0, 6)}`) : scope.id);
+}
+
+export function buildPrReviewMarkdown(payload, locale = "zh") {
+  const en = normalizeAtlasLocale(locale) === "en";
+  const ov = payload?.overview || {};
+  const repo = payload?.projectName || (en ? "Repository" : "当前仓库");
+  const scope = payload?.activeScope || payload?.timeline?.activeScope || "working";
+  const turn = ov.turn || null;
+  const impact = ov.impact || {};
+  const changedFiles = (ov.files || []).filter(f => f.change && f.change !== "unchanged");
+  const changedModules = (ov.modules || []).filter(m => m.change && m.change !== "unchanged");
+  const risks = ov.changeMap?.available ? (ov.changeMap.risks || []) : (ov.architectureRisks || []);
+  const staleFiles = (ov.files || []).filter(f => f.annotationStale === true || f.stale === true);
+  const staleModules = (ov.modules || []).filter(m => m.annotationStale === true || m.stale === true);
+  const title = turn?.title || scopeLabel(payload, scope, locale);
+  const lines = [];
+  lines.push(`# ${en ? "Atlas Change Summary" : "Atlas 改动审查附件"} — ${repo}`);
+  lines.push("");
+  lines.push(`- **${en ? "Scope" : "范围"}**: ${title} (\`${scope}\`)`);
+  if (turn?.kind) lines.push(`- **${en ? "Type" : "类型"}**: \`${turn.kind}\``);
+  lines.push(`- **${en ? "Impact" : "变动规模"}**: ${changedModules.length} ${en ? "modules" : "个功能板块"} · ${changedFiles.length || impact.changedFileCount || 0} ${en ? "source files" : "个源码文件"}`);
+  if (staleModules.length || staleFiles.length) {
+    lines.push(`- **${en ? "Annotation Reconciliation" : "静态事实对账"}**: ${staleModules.length} ${en ? "stale modules" : "个模块说明待刷新"} · ${staleFiles.length} ${en ? "stale files" : "个文件说明待刷新"}`);
+  }
+  if (turn?.summary) {
+    lines.push("", `## ${en ? "Summary" : "改动摘要"}`, "", turn.summary);
+  }
+  if (turn?.beforeAfter?.before || turn?.beforeAfter?.after) {
+    lines.push("", `## ${en ? "Before / After" : "行为前后变化"}`, "");
+    if (turn.beforeAfter.before) lines.push(`- **${en ? "Before" : "改动前"}**: ${turn.beforeAfter.before}`);
+    if (turn.beforeAfter.after) lines.push(`- **${en ? "After" : "改动后"}**: ${turn.beforeAfter.after}`);
+  }
+  if (changedModules.length) {
+    lines.push("", `## ${en ? "Affected Modules" : "涉及功能板块"}`, "");
+    for (const m of changedModules.slice(0, 12)) {
+      const desc = describeModuleSummary(m, locale);
+      lines.push(`- **${m.name || m.id}** (\`${m.change}\`)${desc ? ` — ${desc}` : ""}`);
+    }
+  }
+  if (changedFiles.length) {
+    lines.push("", `## ${en ? "Changed Source Files" : "改动源码文件"}`, "");
+    for (const f of changedFiles.slice(0, 25)) {
+      const desc = describeFileSummary(f, locale);
+      lines.push(`- \`${f.path}\` (${f.change})${desc ? ` — ${desc}` : ""}`);
+    }
+    if (changedFiles.length > 25) {
+      lines.push(`- … ${en ? `and ${changedFiles.length - 25} more files` : `其余 ${changedFiles.length - 25} 个文件`}`);
+    }
+  }
+  if (turn?.flows?.length) {
+    lines.push("", `## ${en ? "Key Flows" : "关键执行链路"}`, "");
+    for (const flow of turn.flows.slice(0, 6)) {
+      const steps = (flow.steps || []).map(st => st.label || st.path).filter(Boolean).join(" → ");
+      lines.push(`- **${flow.title || flow.id}**${steps ? `: ${steps}` : ""}`);
+    }
+  }
+  if (risks.length) {
+    lines.push("", `## ${en ? "Risks & Checkpoints" : "架构风险与审查点"}`, "");
+    for (const r of risks.slice(0, 12)) {
+      const loc = r.path ? `\`${r.path}\`` : (r.symbol || r.moduleId || "");
+      const msg = r.note || r.message || r.kind || "";
+      lines.push(`- [${r.severity || r.kind || "info"}] ${loc}${loc && msg ? " — " : ""}${msg}`);
+    }
+  }
+  return lines.join("\n") + "\n";
 }
 
 function scopeDisplayTitle(payload, locale = "zh") {
@@ -1827,12 +1897,22 @@ export function mountAtlasViewer(options) {
     if (payload.timelinePending) {
       scopePopover.append(h(doc, "div", { class: "av-scope-sec", text: bi("正在读取本机运行记录…", "Loading local run history…") }));
     }
-    if (tl?.retainedScopes?.length) {
+    const visibleRetained = (tl?.retainedScopes || []).filter(s => s.hasChanges !== false || s.id === active);
+    if (visibleRetained.length) {
       scopePopover.append(h(doc, "div", {
         class: "av-scope-sec",
         text: bi("保留运行", "Retained runs"),
       }));
-      for (const scope of tl.retainedScopes) addOption(scope.id, retainedScopeTitle(scope, currentLocale), { record: scope });
+      for (const scope of visibleRetained) {
+        const fc = Number(scope.changedFileCount || 0);
+        const filesHint = Array.isArray(scope.changedFiles) && scope.changedFiles.length
+          ? scope.changedFiles.join(", ")
+          : "";
+        const sub = fc > 0
+          ? bi(`改动 ${fc} 个文件${filesHint ? " · " + filesHint : ""}`, `${fc} file${fc === 1 ? "" : "s"} changed${filesHint ? " · " + filesHint : ""}`)
+          : "";
+        addOption(scope.id, retainedScopeTitle(scope, currentLocale), { record: scope, sub });
+      }
     }
 
     scopePopover.append(h(doc, "div", { class: "av-scope-sec", text: bi("Git 对照基准", "Git Reference") }));
@@ -2725,6 +2805,34 @@ export function mountAtlasViewer(options) {
     }, { atlasRiskScope: arch ? "architecture" : "change" }, { class: "av-chip-btn av-map-risk-btn" });
   }
 
+  function exportPrButton() {
+    const exportBtn = mapButton(bi("导出 PR 说明", "Export PR"), ev => {
+      ev.stopPropagation();
+      const md = buildPrReviewMarkdown(payload, currentLocale);
+      const copyDone = () => {
+        exportBtn.textContent = bi("✓ 已复制 PR 说明", "✓ Copied PR");
+        setTimeout(() => { exportBtn.textContent = bi("导出 PR 说明", "Export PR"); }, 1800);
+      };
+      try {
+        if (doc.defaultView?.navigator?.clipboard?.writeText) {
+          void doc.defaultView.navigator.clipboard.writeText(md).then(copyDone).catch(() => {});
+        } else {
+          copyDone();
+        }
+      } catch { /* ignore */ }
+      try {
+        if (typeof Blob !== "undefined" && doc.defaultView?.URL?.createObjectURL) {
+          const safeRepo = String(payload?.projectName || "atlas").replace(/[^a-zA-Z0-9._-]+/g, "-");
+          const a = doc.createElement("a");
+          a.href = doc.defaultView.URL.createObjectURL(new Blob([md], { type: "text/markdown;charset=utf-8" }));
+          a.download = `atlas-pr-${safeRepo}.md`;
+          a.click();
+        }
+      } catch { /* ignore in headless DOM */ }
+    }, { atlasExportPr: 1 }, { class: "av-chip-btn av-map-export-btn" });
+    return exportBtn;
+  }
+
   function renderMapBar(data, graph) {
     const bar = h(doc, "div", { class: "av-map-bar" });
     if (mapView.local) {
@@ -2753,7 +2861,7 @@ export function mountAtlasViewer(options) {
         renderAll();
       }, { atlasReadFlow: 1 }));
     }
-    bar.append(riskButton(!!mapView.local));
+    bar.append(riskButton(!!mapView.local), exportPrButton());
     stage.append(bar);
   }
 
@@ -3010,9 +3118,11 @@ export function mountAtlasViewer(options) {
       state.selected = null;
       return renderInspector();
     }
-    if (data.changeMap) stage.append(h(doc, "div", { class: "av-map-bar" }, returnToMapButton(), riskButton(false)));
-    else stage.append(h(doc, "div", { class: "av-map-unavailable",
-      text: bi("缺少改动前后的关系记录，无法判断调用增删。", "Before/after evidence unavailable. Link changes are unknown.") }));
+    if (data.changeMap) stage.append(h(doc, "div", { class: "av-map-bar" }, returnToMapButton(), riskButton(false), exportPrButton()));
+    else stage.append(h(doc, "div", { class: "av-map-bar" },
+      h(doc, "div", { class: "av-map-unavailable",
+        text: bi("缺少改动前后的关系记录，无法判断调用增删。", "Before/after evidence unavailable. Link changes are unknown.") }),
+      exportPrButton()));
     const scroll = h(doc, "div", { class: "av-stage-scroll" });
     stage.append(scroll);
 
@@ -3373,7 +3483,7 @@ export function mountAtlasViewer(options) {
     }
 
     if (mapView.returnToMap) trail.prepend(returnToMapButton());
-    actions.append(riskButton(true));
+    actions.append(riskButton(true), exportPrButton());
     crumbs.append(trail, actions);
     stage.append(crumbs);
 

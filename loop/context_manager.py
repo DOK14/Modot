@@ -532,8 +532,11 @@ def adopt(session, role, working, requested=None, *, origins=None):
             parts = (("runtimeUpdate", value["content"]),)
         if not parts and is_history_reference(value):
             parts = (("compactedHistory", value["content"]),)
+        same_tools = value.get("tool_calls") == previous.to_dict().get("tool_calls")
+        kept_state = getattr(previous, "provider_state", None) if (same_content and same_tools) else None
         replacement.append((position, Msg.load(dict(value, reasoning=value.get("reasoning_content", ""),
-            context_parts=parts, image_action=getattr(previous, "image_action", None)))))
+            context_parts=parts, image_action=getattr(previous, "image_action", None),
+            provider_state=kept_state))))
     replacement = [message for _, message in sorted(replacement, key=lambda row: row[0])]
     # No original user/system message can disappear or change through adoption.
     fixed=lambda rows:[m.to_dict() for m in rows if m.role in {'user','system','developer'}

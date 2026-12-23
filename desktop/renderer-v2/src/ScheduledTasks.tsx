@@ -1,8 +1,7 @@
-// 管理定时计划、运行状态与分页历史，并用运行回执定位关联会话。
-// 主要引用方包括 `AgentHome.tsx`。
 import { useEffect, useRef, useState, type FormEvent, type RefObject } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, APIError, loadJSON, queryString, saveJSON } from "./client";
+import { useCliEngines } from "./cliEnginesApi";
 import { permissionOptions } from "./ComposerPermissions";
 import type { Conversation, ConversationScope, Project } from "./generated";
 import { projectCodeRoots } from "./NewConversationSetup";
@@ -164,9 +163,17 @@ function PlanForm({
     queryFn: () => api<ModelsSnapshot>("/api/models"),
     enabled: active, retry: false,
   });
+  const cliEnginesQuery = useCliEngines(active);
+  const installedClis = (cliEnginesQuery.data?.engines ?? []).filter(item => item.installed && item.enabled);
   const readyModels = (modelsQuery.data?.profiles ?? []).filter(item => item.id && item.model && item.has_key);
-  const modelMissing = !!(modelProfileId && modelsQuery.data && !modelsQuery.isError &&
-    !readyModels.some(item => item.id === modelProfileId));
+  const isCliSelection = modelProfileId.startsWith("cli:");
+  const cliEngineId = isCliSelection ? modelProfileId.split(":")[1] : "";
+  const modelMissing = !!(
+    modelProfileId &&
+    (isCliSelection
+      ? (cliEnginesQuery.data && !cliEnginesQuery.isError && !installedClis.some(item => item.id === cliEngineId))
+      : (modelsQuery.data && !modelsQuery.isError && !readyModels.some(item => item.id === modelProfileId)))
+  );
   const effectiveMainModel = modelsQuery.data?.effective?.main?.model || "";
   const project = projects.find(item => item.id === destination.projectId);
   const roots = projectCodeRoots(project);
@@ -295,6 +302,15 @@ function PlanForm({
           <option value="">{effectiveMainModel ? t("跟随当前主模型（{model}）", { model: effectiveMainModel }) : t("跟随当前主模型（默认）")}</option>
           {modelMissing && <option value={modelProfileId}>{t("原模型已删除或不可用")}</option>}
           {readyModels.map(item => <option key={item.id} value={item.id}>{modelOptionLabel(item)}</option>)}
+          {installedClis.length > 0 && (
+            <optgroup label="外部官方 CLI 引擎">
+              {installedClis.map(cli => (
+                <option key={`cli:${cli.id}`} value={`cli:${cli.id}`}>
+                  {`${cli.name}${cli.defaultModel ? ` · ${cli.defaultModel}` : ""}`}
+                </option>
+              ))}
+            </optgroup>
+          )}
         </select></label>
       </div>
       {modelMissing

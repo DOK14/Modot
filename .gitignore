@@ -1,55 +1,99 @@
-# Generated workspace and local Modot data
-/.scratch/
+# 运行数据，不进仓库
+/actions-*.jsonl
+/runs/_hook-probe.json
+/runs/_d10/
 /out/
-/runs/
-/memory/
-/workspaces/
-/.workbuddy/
-/.codex/
-/.vs/
-/bench/_work/
-/docs/HANDOFF.local.md
-/harness/charter.built.md
-/.harness/*
-!/.harness/policy.json
-!/.harness/commands/
-/.harness/commands/*
-!/.harness/commands/accept.md
-!/.harness/commands/review.md
-**/.harness/code-index/
-api-token
-.env
-.env.*
-*.env
-models.json
-credentials.json
-*.pem
-*.key
-*.pfx
-*.p12
-HABITS.md
-*.jsonl
-*.sqlite*
-*.db
-*.db-journal
-*.db-wal
-*.db-shm
-*.swap.json
+
+# Python
+__pycache__/
+*.pyc
+
+# 桌面外壳的依赖与下载缓存：几百 MB 的二进制，**绝不入库**
+/desktop/node_modules/
+/desktop/.cache/
+
+# 备份
 *.bak
 *.bak-*
-*.log
+harness/charter.built.md
+harness/mode.log
+runs/sessions/
+bench/_work/*.session/
 
-# Local runtimes, dependency trees and output
-node_modules/
-__pycache__/
-.pytest_cache/
-.venv/
-*.py[cod]
-dist/
-build/
-/desktop/.cache/
-/desktop/.release-stage/
+# 每台机器的真实 Python 位置，各人不同，不进仓库
+/desktop/python-path.txt
+# 构建时暂存的解释器与安装包：二进制不进仓库
 /desktop/python/
 /desktop/backend/
-/desktop/python-path.txt
-*.tsbuildinfo
+/dist/
+
+# 运行时产物：租约、界面跑的会话（含日志），都不进仓库
+/runs/locks/
+/runs/app-*/
+
+# 测试临时目录（下划线开头的都是验收/测试造的，不进仓库）
+runs/_*/
+runs/_*
+answer/
+answer.txt
+
+# 截图/临时对照（验收与人工核对时生成）
+desktop/_*.png
+# 界面探针（electron 截图 + 量尺寸）：工具本身留着，产物不进库
+desktop/_*.cjs
+runs/_*.cjs
+runs/_*.json
+runs/_*.log
+runs/_*.js
+# 提炼的测试产物
+memory/inbox/_t_*
+# 记忆候选（2026-10-27）：`distill` 跑出来的「这轮想进树的 N 条」，是**这个人的会话**
+# 攒出来的待办，换台机器就不该带过去。以前只有 `_t_*` 被忽略，真实候选一直挂在
+# `git status` 里，每次提交都得手工挑掉。
+/memory/inbox/
+# 本我复核的中间产物（每轮覆盖写）—— 跟着会话走，不进仓库
+/runs/benni-verify.json
+/runs/loop-render.jsonl
+# 接口钥匙（每台机器一份，永不入库）
+api-token
+# 本机交接里的密钥/个人配置：给本机 agent 用，不上传
+docs/HANDOFF.local.md
+
+# 规则文件的留底（2026-10-26）：每次改「免问例外」前都存一份，
+# 它是**回退用的**，不是配置 —— 进仓库只会让 diff 里全是历史副本。
+/.harness/rule-backups/
+
+# ── 运行状态与本机数据（2026-10-26 盘点时补）────────────────────────
+# 这些是"这台机器此刻的现场"，进仓库只会让每次 diff 都夹着一堆噪音，
+# 而且换机器时它们**不该被带过去**（带过去等于把别人的会话/许可当自己的）。
+/runs/done.json
+/runs/done.lock
+/runs/benni-intent.json
+/.harness/rules.json
+/.harness/mem-audit.jsonl
+/.harness/mem-backups/
+/.harness/agent-memory/
+# 记忆迁移时留下的整棵备份（迁移完就该删，但先保住不被误提交）
+/memory/_migrated-*/
+# 生成物（2026-10-26 停止跟踪）：`bin/health.py` / `bin/render.py` 随时能重新生成，
+# 而它们每改一次代码就变一次（行数统计），留在版本库里只是给每个提交加一个噪音文件。
+/runs/health.html
+/runs/report.html
+# 诊断包（2026-10-26）：是本机现场的摘要，跟着机器走、不进仓库。
+/runs/diagnose/
+# 备份包（2026-10-27）：整份现场（会话、记忆、规则）的 zip，几十 MB 级，
+# 而且里面有用户的会话原文 —— 绝不入库。`runs/backups/` 同时在 backup 的
+# 排除表里，所以"备份里有备份"这种套娃不会发生。
+/runs/backups/
+# 生成物（2026-10-26 停止跟踪）：`bin/board.py` 扫 runs/ 写出来的，随时能重新生成。
+/runs/index.html
+node_modules/
+# Workbench build output and test profiles are derived locally.
+desktop/renderer-v2/node_modules/
+desktop/renderer-v2/dist/
+/runs/workbench/
+/runs/operations.sqlite3*
+*.index.sqlite3*
+
+# Fresh private release staging (no personal runtime or build output in source).
+/desktop/.release-stage/

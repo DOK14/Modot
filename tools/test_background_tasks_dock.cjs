@@ -7,6 +7,7 @@ const fromRenderer = Module.createRequire(path.join(source, "main.tsx"));
 const { buildSync } = fromRenderer("esbuild");
 const React = fromRenderer("react");
 const { renderToStaticMarkup } = fromRenderer("react-dom/server");
+const { QueryClient, QueryClientProvider } = fromRenderer("@tanstack/react-query");
 
 const filename = path.join(source, "BackgroundTasksDock.tsx");
 const { outputFiles } = buildSync({
@@ -17,7 +18,7 @@ const { outputFiles } = buildSync({
   write: false,
   jsx: "automatic",
   loader: { ".css": "empty" },
-  external: ["react", "react/jsx-runtime", "./UiLanguage", "./client"],
+  external: ["react", "react/jsx-runtime", "@tanstack/react-query", "./UiLanguage", "./client"],
 });
 const component = new Module(filename, module);
 component.require = name => name === "./UiLanguage"
@@ -38,15 +39,22 @@ const done = (seq, event, state) => ({
   action_id: event.action_id, operationId: event.operationId, at: 30,
   state, finishedAt: 30, backgroundProcess: true,
 });
-const render = events => renderToStaticMarkup(React.createElement(BackgroundTasksDock, {
-  conversationId: "chat", events, runId: "last-run", active: false,
-}));
+const render = events => renderToStaticMarkup(
+  React.createElement(
+    QueryClientProvider,
+    { client: new QueryClient() },
+    React.createElement(BackgroundTasksDock, {
+      conversationId: "chat", events, runId: "last-run", active: false,
+    }),
+  ),
+);
 
 const first = launch(1, "a", "earlier-run", "first command");
 const second = launch(2, "b", "last-run", "second command");
 const active = render([first, second]);
 assert.match(active, /first command/);
 assert.match(active, /second command/);
+assert.match(active, /aria-expanded="false"/);
 
 const finishedFirst = done(3, first, "completed");
 const lateFirstLaunch = { ...first, seq: 4 };

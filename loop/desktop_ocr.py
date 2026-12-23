@@ -102,6 +102,45 @@ def upscale_png(png_bytes: bytes, scale: float) -> tuple[bytes, float, int, int]
         return png_bytes, 1.0, 0, 0
 
 
+def pad_png_for_ocr(png_bytes: bytes, pad_px: int = 12) -> tuple[bytes, int]:
+    """在图片四周按边缘底色补一圈留白，防止贴边文字（如微信右侧气泡）被 WinRT OCR 切字或拆词，同时不破坏深色模式二值化阈值。"""
+    p = max(0, min(32, int(pad_px or 0)))
+    if not png_bytes or p <= 0:
+        return png_bytes, 0
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        return png_bytes, 0
+    try:
+        with Image.open(BytesIO(png_bytes)) as img:
+            rgb = img.convert("RGB")
+            w, h = rgb.size
+            samples: list[tuple[int, int, int]] = []
+            if w > 0 and h > 0:
+                step_x = max(1, w // 12)
+                step_y = max(1, h // 12)
+                for x in range(0, w, step_x):
+                    samples.append(rgb.getpixel((x, 0)))
+                    samples.append(rgb.getpixel((x, h - 1)))
+                for y in range(0, h, step_y):
+                    samples.append(rgb.getpixel((0, y)))
+                    samples.append(rgb.getpixel((w - 1, y)))
+            if samples:
+                rs = sorted(c[0] for c in samples)
+                gs = sorted(c[1] for c in samples)
+                bs = sorted(c[2] for c in samples)
+                mid = len(samples) // 2
+                fill = (rs[mid], gs[mid], bs[mid])
+            else:
+                fill = (255, 255, 255)
+            padded = ImageOps.expand(rgb, border=p, fill=fill)
+            out = BytesIO()
+            padded.save(out, format="PNG")
+            return out.getvalue(), p
+    except Exception:
+        return png_bytes, 0
+
+
 def png_dimensions(png_bytes: bytes) -> tuple[int, int]:
     """从 PNG IHDR 头零开销读取原始像素宽高 (width, height)。"""
     if not png_bytes or len(png_bytes) < 24 or png_bytes[:8] != b"\x89PNG\r\n\x1a\n":
@@ -415,10 +454,10 @@ class WindowsOcrWorker:
         if not png_bytes:
             return dict(ok=False, error="empty_image", lines=[])
         orig_w, orig_h = png_dimensions(png_bytes)
-        work_png = png_bytes
+        work_png, applied_pad = pad_png_for_ocr(png_bytes, pad_px=16)
         applied_scale = 1.0
         if scale and scale > 1.05:
-            work_png, applied_scale, _, _ = upscale_png(png_bytes, scale)
+            work_png, applied_scale, _, _ = upscale_png(work_png, scale)
         req_line = json.dumps({"pngBase64": base64.b64encode(work_png).decode("ascii")}, separators=(",", ":")) + "\n"
         ox, oy = int(offset_xy[0]), int(offset_xy[1])
 
@@ -449,20 +488,28 @@ class WindowsOcrWorker:
         raw_lines = data.get("lines") or []
         for idx, item in enumerate(raw_lines[:max_lines]):
             b = item.get("bounds") or [0, 0, 0, 0]
-            lx = ox + int(round(b[0] * inv))
-            ly = oy + int(round(b[1] * inv))
-            lw = max(1, int(round(b[2] * inv)))
-            lh = max(1, int(round(b[3] * inv)))
+            raw_bx = max(0.0, float(b[0]) * inv - applied_pad)
+            raw_by = max(0.0, float(b[1]) * inv - applied_pad)
+            lx = ox + int(round(raw_bx))
+            ly = oy + int(round(raw_by))
+            lw = max(1, int(round(float(b[2]) * inv)))
+            lh = max(1, int(round(float(b[3]) * inv)))
+            if orig_w > 0:
+                lw = min(lw, max(1, orig_w - (lx - ox)))
+            if orig_h > 0:
+                lh = min(lh, max(1, orig_h - (ly - oy)))
             words_out = []
             for w in item.get("words") or []:
                 wb = w.get("bounds") or [0, 0, 0, 0]
+                wbx = max(0.0, float(wb[0]) * inv - applied_pad)
+                wby = max(0.0, float(wb[1]) * inv - applied_pad)
                 words_out.append({
                     "text": str(w.get("text") or ""),
                     "bounds": [
-                        ox + int(round(wb[0] * inv)),
-                        oy + int(round(wb[1] * inv)),
-                        max(1, int(round(wb[2] * inv))),
-                        max(1, int(round(wb[3] * inv))),
+                        ox + int(round(wbx)),
+                        oy + int(round(wby)),
+                        max(1, int(round(float(wb[2]) * inv))),
+                        max(1, int(round(float(wb[3]) * inv))),
                     ],
                 })
             cleaned = clean_display_text(item.get("text") or "")
@@ -875,6 +922,48 @@ def ocr_scroll_moved(
         if median_shift >= max(6, int(min_y_shift)):
             return True
     return False
+
+
+def estimate_ocr_scroll_shift(prev_lines: list[dict], cur_lines: list[dict]) -> int | None:
+    """估算相邻两页共有文字行的中位纵向位移（像素），供自适应步长校准使用。"""
+    def _rows(lines: list[dict]) -> list[tuple[str, int]]:
+        out: list[tuple[str, int]] = []
+        for ln in lines or []:
+            if not isinstance(ln, dict):
+                continue
+            key = normalize_match_key(str(ln.get("text") or ""))
+            if len(key) < 3:
+                continue
+            b = ln.get("bounds")
+            if isinstance(b, (list, tuple)) and len(b) == 4:
+                out.append((key, int(b[1])))
+        return out
+
+    p_rows = _rows(prev_lines)
+    c_rows = _rows(cur_lines)
+    if not p_rows or not c_rows:
+        return None
+    shifts: list[int] = []
+    used: set[int] = set()
+    for ck, cy in c_rows:
+        best_i = -1
+        best_dy = 10**9
+        for pi, (pk, py) in enumerate(p_rows):
+            if pi in used:
+                continue
+            if _lines_similar(ck, pk):
+                dy = abs(cy - py)
+                if dy < best_dy:
+                    best_dy = dy
+                    best_i = pi
+        if best_i >= 0:
+            used.add(best_i)
+            if best_dy > 0:
+                shifts.append(best_dy)
+    if not shifts:
+        return None
+    shifts.sort()
+    return shifts[len(shifts) // 2]
 
 
 def _classify_unexpanded_text(text: str) -> tuple[str, str] | None:

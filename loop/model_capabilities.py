@@ -10,6 +10,8 @@ _EFFORTS = frozenset(("none", "minimal", "low", "medium", "high", "xhigh", "max"
 _LIMIT_FIELDS = ("totalContextTokens", "maxInputTokens", "maxOutputTokens")
 _DISCOVERY_FAMILIES = frozenset((
     "deepseek",
+    "anthropic",
+    "perplexity",
     "grok",
     "gemini",
     "mistral",
@@ -102,6 +104,9 @@ def public(value):
         return {}
     caps = _limits({name: value.get(name) for name in _LIMIT_FIELDS})
     caps.update(_reasoning(value.get("reasoningEfforts"), value.get("defaultReasoningEffort")))
+    for flag in ("thinkingAdaptive", "thinkingEnabled"):
+        if type(value.get(flag)) is bool:
+            caps[flag] = value[flag]
     return {"source": "endpoint", **caps} if caps else {}
 
 
@@ -146,6 +151,28 @@ def from_model(kind, item):
         context = _pick_int(item, "context_length", "context_window")
         max_input = _pick_int(item, "max_input_tokens", "max_prompt_length")
         max_output = _pick_int(item, "max_output_tokens", "max_completion_tokens")
+    elif kind == "anthropic":
+        caps_obj = item.get("capabilities") if isinstance(item.get("capabilities"), dict) else {}
+        effort_obj = caps_obj.get("effort") if isinstance(caps_obj.get("effort"), dict) else {}
+        thinking_obj = caps_obj.get("thinking") if isinstance(caps_obj.get("thinking"), dict) else {}
+        thinking_types = thinking_obj.get("types") if isinstance(thinking_obj.get("types"), dict) else {}
+        levels = effort_obj.get("levels") if isinstance(effort_obj.get("levels"), list) else []
+        reasoning = _reasoning(levels, effort_obj.get("default_level") or effort_obj.get("default"))
+        extra_flags = {}
+        adaptive_info = thinking_types.get("adaptive") if isinstance(thinking_types.get("adaptive"), dict) else {}
+        enabled_info = thinking_types.get("enabled") if isinstance(thinking_types.get("enabled"), dict) else {}
+        if type(adaptive_info.get("supported")) is bool:
+            extra_flags["thinkingAdaptive"] = adaptive_info["supported"]
+        if type(enabled_info.get("supported")) is bool:
+            extra_flags["thinkingEnabled"] = enabled_info["supported"]
+        if reasoning and thinking_obj.get("supported") is True and "none" not in reasoning["reasoningEfforts"]:
+            reasoning["reasoningEfforts"].insert(0, "none")
+        context = _pick_int(item, "context_window", "context_length")
+        max_input = _pick_int(item, "max_input_tokens")
+        max_output = _pick_int(item, "max_output_tokens", "max_tokens")
+        limits = _limits(dict(totalContextTokens=context, maxInputTokens=max_input,
+                              maxOutputTokens=max_output))
+        return {"source": "endpoint", **limits, **reasoning, **extra_flags} if (limits or reasoning or extra_flags) else {}
     elif kind == "gemini":
         reasoning = _gemini_reasoning(item)
         nested = item.get("limits") if isinstance(item.get("limits"), dict) else {}

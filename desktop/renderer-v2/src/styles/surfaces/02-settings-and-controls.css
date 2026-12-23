@@ -245,20 +245,22 @@
   background:var(--bg-hover);
 }
 .progress-tool-group button { display:block; }
-.restored-legacy .agent-dialogue {container-type:inline-size;--history-rail-width:40px;--history-rail-gap:10px;}
+.restored-legacy .agent-dialogue {container-type:inline-size;--history-rail-width:32px;--history-rail-gap:6px;}
 .restored-legacy .dialogue-reading {display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr);flex:1;min-width:0;min-height:0;position:relative;}
 .restored-legacy[data-history-rail="true"] .dialogue-reading {grid-template-columns:var(--history-rail-width) minmax(0,1fr);column-gap:var(--history-rail-gap);}
-.restored-legacy .dialogue-reading #feed {min-height:0;min-width:0;padding-inline:0;scrollbar-gutter:stable both-edges;}
+.restored-legacy .dialogue-reading #feed {min-height:0;min-width:0;padding-inline:0 var(--dialogue-right-pad, 0px);scrollbar-gutter:stable;}
 .restored-legacy[data-history-rail="false"] .dialogue-history-slot {display:none;}
-/* Share the reading column across the scrollport and the controls below it. */
+/* Share the reading column across the scrollport and the controls below it, counteracting left-rail shift so text reads slightly left-balanced without squeezing narrow split panes. */
 .restored-legacy .agent-dialogue > :is(.dialogue-reading,.legacy-composer,#cresize) {
   --dialogue-rail-offset:0px;
-  --dialogue-column-width:min(var(--reading-width), calc(100cqi - var(--dialogue-rail-offset) - 2 * var(--reading-gutter)));
+  --dialogue-slack:max(0px, calc(100cqi - var(--reading-width) - var(--dialogue-rail-offset) - 2 * var(--reading-gutter)));
+  --dialogue-right-pad:min(var(--dialogue-slack), calc(var(--dialogue-rail-offset) + 48px));
+  --dialogue-column-width:min(var(--reading-width), calc(100cqi - var(--dialogue-rail-offset) - var(--dialogue-right-pad) - 2 * var(--reading-gutter)));
 }
 .restored-legacy[data-history-rail="true"] .agent-dialogue > :is(.dialogue-reading,.legacy-composer,#cresize) {
   --dialogue-rail-offset:calc(var(--history-rail-width) + var(--history-rail-gap));
 }
-.restored-legacy .agent-dialogue > :is(.legacy-composer,#cresize) {translate:calc(var(--dialogue-rail-offset) / 2) 0;}
+.restored-legacy .agent-dialogue > :is(.legacy-composer,#cresize) {translate:calc((var(--dialogue-rail-offset) - var(--dialogue-right-pad)) / 2) 0;}
 .dialogue-history-slot {min-height:0;position:relative;z-index:var(--z-sticky);}
 .dialogue-history-slot:has(.history-rail-preview) {z-index:var(--z-dropdown);}
 .history-rail {height:100%;position:relative;}

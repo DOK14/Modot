@@ -1,5 +1,3 @@
-// 维护会话历史的有界阅读窗口，按滚动方向加载记录并保留阅读锚点。
-// 主要引用方包括 `AgentHome.tsx` 和 `ConversationSideTabs.tsx`。
 import { useLayoutEffect, useRef, useState, useTransition, type RefObject } from "react";
 import { api, queryString } from "./client";
 import { scrollingThought } from "./useConversationScroll";

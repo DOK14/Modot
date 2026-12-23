@@ -1,0 +1,6 @@
+{
+  "extensionId": "vitest.explorer",
+  "sha256": "fcae41a6f584b7b0b19b84e52235082f8af12acfe8589930687161733003d331",
+  "imports": ["import { test, expect } from 'vitest';", ""],
+  "comparison": "expect(ACTUAL).toBe(EXPECTED)"
+}

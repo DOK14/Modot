@@ -76,6 +76,30 @@ class ArchiveDeletionTests(ConversationFixture, unittest.TestCase):
         self.assertEqual(self.delete(ident)[1].get("code"), "schedule_history_managed")
         self.assertTrue(self.sv._resolve_sid(ident).exists())
 
+    def test_reused_elevated_pid_with_access_denied_does_not_block_deletion(self):
+        import ctypes
+        from loop import runtime
+
+        if runtime.os.name != "nt":
+            return
+        ident = self.create()
+        self.assertEqual(self.archive(ident)[0], 200)
+        run = self.sv._resolve_sid(ident)
+        atomic_json(run / "runtime.json", dict(run_id="dead-run", pid=34644, identity="old-creation", state="running"))
+
+        class FakeKernel:
+            def __init__(self):
+                self.OpenProcess = lambda *_args: 0
+                self.CloseHandle = lambda *_args: 1
+                self.GetProcessTimes = lambda *_args: 0
+
+        with patch.object(ctypes, "WinDLL", return_value=FakeKernel()), patch.object(ctypes, "get_last_error", return_value=5):
+            self.assertIsNone(runtime.identity(34644))
+            st = runtime.status(run)
+            self.assertFalse(st["active"])
+            self.assertEqual(st["state"], "unknown")
+            self.assertEqual(self.delete(ident), (200, {"ok": True, "deleted": ident}))
+
     def test_failed_cleanup_is_visible_and_retry_does_not_restore_partial_files(self):
         ident = self.create()
         self.assertEqual(self.archive(ident)[0], 200)

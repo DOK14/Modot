@@ -1,5 +1,4 @@
 """Publish the retained public dialogue into an ordinary conversation's folder."""
-# 主要引用方包括 `session.py` 和 `workbench.py`。
 
 import hashlib
 from contextlib import contextmanager
@@ -514,7 +513,6 @@ def _recover(directory, root, state):
     atomic_json(directory / STATE, state)
 
 
-# 首次同步保留目录中已有的同名文件。续写用上一版摘要识别外部修改，冲突时保留磁盘内容。
 def _publish(directory, bound, root, state, raw):
     revision = state['historyRevision']
     previous = state.get('syncedRevision')

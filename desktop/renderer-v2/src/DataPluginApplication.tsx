@@ -1,5 +1,3 @@
-// 显示插件数据页，并把用户确认的示例交给当前会话草稿。
-// 主要引用方包括 `App.tsx`。
 import {useEffect, useLayoutEffect, useRef, useState} from "react";
 import {useQuery, useQueryClient} from "@tanstack/react-query";
 import {api} from "./client";
@@ -27,7 +25,6 @@ export default function DataPluginApplication({app, fontSize, target, interactiv
   const [error, setError] = useState("");
   const inFlight = useRef(false);
   const interaction = useRef<AbortController | undefined>(undefined);
-  // 草稿交接属于当前页面和会话。任一身份变化都会取消仍在等待的请求。
   useLayoutEffect(() => {
     const controller = new AbortController();
     interaction.current = interactive && owner ? controller : undefined;

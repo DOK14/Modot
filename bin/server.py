@@ -282,6 +282,11 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
             for ident, process in list(PROCS.items()):
                 if process.poll() is not None:
                     agent_gateway.retire(ident, pid=process.pid)
+                    try:
+                        from loop import cli_engines as _ce
+                        _ce.revoke_run_mcp_token(conversation_id=ident)
+                    except Exception:
+                        pass
                     _schedule_atlas_writeback(RUNS / ident, process)
                     del PROCS[ident]
                     conversation_record.schedule(RUNS / ident)
@@ -1184,14 +1189,40 @@ def _spawn_conversation(d, args, policy, launch_intent, *, stdin=None):
     grant = agent_gateway.environment(d.name)
     env = dict(os.environ, PYTHONIOENCODING="utf-8")
     env.pop("HARNESS_MAIN_PROFILE_ID", None)
+    env.pop("HARNESS_CLI_ENGINE_BINDING", None)
+    env.pop("MODOT_MCP_TOKEN", None)
+    env.pop("MODOT_MCP_URL", None)
     env.update(grant)
     env.update(launch_intent or {})
+    mcp_token = ""
+    if env.get("HARNESS_CLI_ENGINE_BINDING") and agent_gateway.origin:
+        from loop import cli_engines as _ce, permissions as _perm_tok
+        eff_tok_pm = str(policy or "workspace")
+        try:
+            _p_prof = _perm_tok.profile(d.name)
+            if isinstance(_p_prof, dict) and _p_prof.get("mode"):
+                eff_tok_pm = str(_p_prof["mode"])
+        except Exception:
+            pass
+        mcp_token = _ce.issue_run_mcp_token(
+            d.name,
+            run_id="",
+            permission_mode=eff_tok_pm,
+        )
+        env["MODOT_MCP_TOKEN"] = mcp_token
+        env["MODOT_MCP_URL"] = agent_gateway.origin.rstrip("/") + "/api/v2/cli-engines/mcp-call"
     try:
         with _DESKTOP_EFFICIENCY.starting_run():
             process = spawn(args, cwd=str(APP), log=d / "run.log", env=env, stdin=stdin)
             PROCS[d.name] = process
     except BaseException:
         agent_gateway.retire(d.name, token=grant.get("HARNESS_AGENT_TOKEN"))
+        if mcp_token:
+            try:
+                from loop import cli_engines as _ce
+                _ce.revoke_run_mcp_token(token=mcp_token)
+            except Exception:
+                pass
         raise
     agent_gateway.bind(d.name, process)
     run_id = RT.register(d, process.pid, policy=policy)["run_id"]
@@ -1312,9 +1343,32 @@ def _continue(d: Path, text: str, min_reads=None, min_chars=None,
                 if scheduled_start:
                     launch_intent["HARNESS_SCHEDULE_NEW_TASK"] = "1"
                     sched_thread = workbench.registry()["threads"].get(d.name) or {}
-                    sched_model_pid = (sched_thread.get("scheduledRun") or {}).get("modelProfileId")
+                    sched_run = sched_thread.get("scheduledRun") or {}
+                    sched_model_pid = sched_run.get("modelProfileId")
                     if isinstance(sched_model_pid, str) and sched_model_pid.strip():
-                        launch_intent["HARNESS_MAIN_PROFILE_ID"] = sched_model_pid.strip()
+                        mp = sched_model_pid.strip()
+                        if mp.startswith("cli:"):
+                            parts = mp.split(":", 2)
+                            eng = parts[1].strip().lower() if len(parts) > 1 else ""
+                            mod = parts[2].strip() if len(parts) > 2 else ""
+                            if eng:
+                                launch_intent["HARNESS_CLI_ENGINE_BINDING"] = json.dumps(
+                                    {"kind": "cli", "engine": eng, "model": mod, "effort": ""}, ensure_ascii=False
+                                )
+                        else:
+                            launch_intent["HARNESS_MAIN_PROFILE_ID"] = mp
+                    sched_eb = sched_run.get("engineBinding")
+                    if isinstance(sched_eb, dict) and sched_eb.get("kind") == "cli" and sched_eb.get("engine"):
+                        launch_intent["HARNESS_CLI_ENGINE_BINDING"] = json.dumps(sched_eb, ensure_ascii=False)
+                cur_thread = workbench.registry()["threads"].get(d.name) or {}
+                cur_eb = cur_thread.get("engineBinding")
+                if isinstance(cur_eb, dict):
+                    if (cur_eb.get("kind") == "cli" and cur_eb.get("engine")
+                            and "HARNESS_CLI_ENGINE_BINDING" not in launch_intent):
+                        launch_intent["HARNESS_CLI_ENGINE_BINDING"] = json.dumps(cur_eb, ensure_ascii=False)
+                    elif (cur_eb.get("kind") == "api" and cur_eb.get("profileId")
+                            and "HARNESS_MAIN_PROFILE_ID" not in launch_intent):
+                        launch_intent["HARNESS_MAIN_PROFILE_ID"] = str(cur_eb["profileId"]).strip()
                 kind = None
                 if steering and not (fresh_native or changing_purpose):
                     _write_interrupt(d, text, checkpoint.get("run_id"))
@@ -1503,9 +1557,23 @@ class H(BaseHTTPRequestHandler):
 
     # 受控工具桥和桌面用户入口分别验证各自的原身份。
     def _authed(self) -> bool:
-        if urllib.parse.urlparse(self.path).path.rstrip("/") == "/api/agent-tools":
+        req_path = urllib.parse.urlparse(self.path).path.rstrip("/")
+        if req_path == "/api/agent-tools":
             from loop import agent_gateway
             return self.command == "POST" and bool(agent_gateway.authorize(self.headers.get("X-Harness-Agent-Token"), sys.modules[__name__]))
+        if req_path in (
+            "/api/v2/cli-engines/mcp-call",
+            "/api/v2/cli-engines/warm-turn",
+            "/api/v2/cli-engines/warm-stop",
+        ):
+            if self.command != "POST":
+                return False
+            from loop import cli_engines as _ce
+            auth_ctx = _ce.authorize_mcp_token(self.headers.get("X-Modot-Mcp-Token") or "")
+            if auth_ctx is None:
+                return False
+            self._mcp_auth = auth_ctx
+            return True
         import hmac
         got = self._key()
         want = TOKEN
@@ -2014,6 +2082,109 @@ class H(BaseHTTPRequestHandler):
 
         if path == "/api/agent-tools":
             return self._post_agent_tools(body)
+
+        if path == "/api/v2/cli-engines/mcp-call":
+            from loop import cli_engines as _ce
+            auth_ctx = getattr(self, "_mcp_auth", None) or _ce.authorize_mcp_token(
+                self.headers.get("X-Modot-Mcp-Token") or ""
+            )
+            if auth_ctx is None:
+                return self._deny()
+            result = _ce.dispatch_mcp_call(auth_ctx, body if isinstance(body, dict) else {}, sys.modules[__name__])
+            status = 200 if result.get("ok") else int(result.get("httpStatus") or 400)
+            return self._json(result, status)
+
+        if path == "/api/v2/cli-engines/warm-turn":
+            from loop import agent_gateway as _ag_warm, cli_engines as _ce, cli_warm_pool as _cwp
+            auth_ctx = getattr(self, "_mcp_auth", None) or _ce.authorize_mcp_token(
+                self.headers.get("X-Modot-Mcp-Token") or ""
+            )
+            if auth_ctx is None or not isinstance(body, dict):
+                return self._deny()
+            conv_id = str(auth_ctx.get("conversationId") or body.get("conversationId") or "").strip()
+            if not conv_id:
+                return self._json({"ok": False, "error": "missing_conversation_id"}, 400)
+            engine_id = str(body.get("engineId") or "agy").strip().lower()
+            pool = _cwp.get_pool(engine_id)
+            if pool is None:
+                return self._json({"ok": False, "code": "warm_pool_unsupported", "error": f"引擎 {engine_id} 未启用常驻暖池"}, 400)
+            from loop import permissions as _perm_warm
+            eff_pm = str(body.get("permissionMode") or auth_ctx.get("permissionMode") or "workspace").strip()
+            try:
+                _w_prof = _perm_warm.profile(conv_id)
+                if isinstance(_w_prof, dict) and _w_prof.get("mode"):
+                    eff_pm = str(_w_prof["mode"]).strip()
+            except Exception:
+                pass
+            raw_groups = body.get("mcpGroups")
+            if isinstance(raw_groups, list):
+                allowed = set(auth_ctx.get("groups") or [])
+                eff_groups = [str(g) for g in raw_groups if (not allowed or str(g) in allowed)]
+            else:
+                eff_groups = list(auth_ctx.get("groups") or [])
+            cfg_eng = (_ce.load_config().get("engines") or {}).get(engine_id) or {}
+            exe_resolved, _ = _ce.detect_executable(engine_id, configured_path=str(cfg_eng.get("executablePath") or ""))
+            if not exe_resolved:
+                return self._json({"ok": False, "code": "cli_not_installed", "error": f"本机未检测到 {engine_id} 可执行文件"}, 503)
+            mcp_url = str(body.get("mcpEndpoint") or "").strip()
+            if not mcp_url and _ag_warm.origin:
+                mcp_url = _ag_warm.origin.rstrip("/") + "/api/v2/cli-engines/mcp-call"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self._cors()
+            self.end_headers()
+            self.close_connection = True
+            stream_broken = False
+            try:
+                for line in pool.run_turn_stream(
+                    conversation_id=conv_id,
+                    run_id=str(body.get("runId") or auth_ctx.get("runId") or ""),
+                    prompt=str(body.get("prompt") or ""),
+                    cwd=str(body.get("cwd") or ""),
+                    exe=exe_resolved,
+                    model=str(body.get("model") or ""),
+                    effort=str(body.get("effort") or ""),
+                    permission_mode=eff_pm,
+                    resume_session_id=str(body.get("resumeSessionId") or ""),
+                    mcp_endpoint=mcp_url,
+                    mcp_groups=eff_groups,
+                    extra_read_dirs=[str(x) for x in (body.get("extraReadDirs") or []) if x],
+                ):
+                    self.wfile.write((line + "\n").encode("utf-8"))
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                stream_broken = True
+            except Exception as exc:
+                try:
+                    err_line = json.dumps({"_modot_warm_end": True, "error": str(exc)[:600]}, ensure_ascii=False) + "\n"
+                    self.wfile.write(err_line.encode("utf-8"))
+                    self.wfile.flush()
+                except OSError:
+                    stream_broken = True
+            if stream_broken:
+                try:
+                    pool.abort_session(conv_id)
+                except Exception:
+                    pass
+            return None
+
+        if path == "/api/v2/cli-engines/warm-stop":
+            from loop import cli_engines as _ce, cli_warm_pool as _cwp
+            auth_ctx = getattr(self, "_mcp_auth", None) or _ce.authorize_mcp_token(
+                self.headers.get("X-Modot-Mcp-Token") or ""
+            )
+            if auth_ctx is None:
+                return self._deny()
+            conv_id = str(
+                auth_ctx.get("conversationId")
+                or (body.get("conversationId") if isinstance(body, dict) else "")
+                or ""
+            ).strip()
+            engine_id = str((body.get("engineId") if isinstance(body, dict) else "") or "").strip().lower()
+            stopped_map = _cwp.abort_conversation_everywhere(conv_id, engine_id=engine_id) if conv_id else {}
+            return self._json({"ok": True, "stopped": any(stopped_map.values()), "engines": stopped_map}, 200)
 
         if not path.startswith("/api/v2/"):
             from loop import human_actions
@@ -2855,6 +3026,11 @@ def main(argv=None) -> int:
     except KeyboardInterrupt:
         print("\n停了。")
     finally:
+        try:
+            from loop import cli_warm_pool as _cwp_exit
+            _cwp_exit.shutdown_all()
+        except Exception:
+            pass
         imagine_jobs.close()
         SCHEDULED_TASKS.close()
         srv.server_close()

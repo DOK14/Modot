@@ -1,5 +1,4 @@
 """User-owned SSH identities for a failed import. Only public metadata reaches the UI."""
-# 主要引用方包括 `projects.py` 和 `repository_import.py`。
 
 import base64
 import binascii

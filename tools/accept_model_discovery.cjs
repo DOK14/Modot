@@ -1,0 +1,67 @@
+const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
+module.exports=async function({win,js,wait,click,request,passed,out,calls,modelListReads}){
+  const modelCalls=calls();
+  const field=async(selector,value,type='HTMLInputElement',event='input')=>{await js(`document.querySelector(${JSON.stringify(selector)})?.closest('details:not([open])')?.querySelector('summary')?.click()`);return js(`(()=>{const e=document.querySelector(${JSON.stringify(selector)});Object.getOwnPropertyDescriptor(${type}.prototype,'value').set.call(e,${JSON.stringify(value)});e.dispatchEvent(new Event(${JSON.stringify(event)},{bubbles:true}));})()`);};
+  const keySelector='input[type=password]',urlSelector='input[placeholder="API 地址"]';
+  await click('模型');await wait("!!document.querySelector('[aria-label=应用设置]')");
+  assert.equal(await js("document.querySelector('.model-advanced').open"),false);
+  assert.equal(await js("document.querySelector('input[placeholder=\"API 地址\"]').getClientRects().length"),0);
+  const before=modelListReads();
+  const catalogue=(await js("window.workbench.request({path:'/api/models'})")).body.providers;
+  assert.ok(catalogue.length>=25);
+  for(const p of catalogue){
+    await field('[aria-label=模型供应商]',p.id,'HTMLSelectElement','change');
+    assert.equal(await js(`document.querySelector(${JSON.stringify(urlSelector)}).value`),p.base_url);
+    assert.equal(await js(`document.querySelector(${JSON.stringify(keySelector)}).value`),p.local?'local-not-required':'');
+    assert.equal(await js("document.querySelector('#settings-model-select').disabled"),true);
+    assert.ok(await js("!!document.querySelector('[aria-label=供应商接入说明] a[href^=\"https://\"]')"));
+    if(p.requires_endpoint){await field(urlSelector,'https://my-resource.openai.azure.com/openai/v1');assert.equal(await js("document.querySelector('[aria-label=模型供应商]').value"),p.id);}
+    if(!p.runtime_supported){assert.ok(await js("document.querySelector('[aria-label=供应商接入说明]').textContent.includes('尚未适配')"));assert.ok(await js("Array.from(document.querySelectorAll('button')).find(b=>b.textContent==='连接并获取模型').disabled"));}
+    if(p.runtime_supported)await field(keySelector,'must-clear-on-provider-change');
+  }
+  assert.equal(modelListReads(),before,'walking all providers must not probe any endpoint');
+  passed.push('all provider presets render grouped official sources; selecting each clears prior key/catalog without network calls, local placeholders are explicit and Azure/custom protocol states remain distinct');
+  await field('[aria-label=模型供应商]','deepseek','HTMLSelectElement','change');
+  assert.equal(await js(`document.querySelector(${JSON.stringify(urlSelector)}).value`),'https://api.deepseek.com/v1');
+  assert.equal(modelListReads(),before,'choosing preset must not send a credential');
+  await field('[aria-label=模型供应商]','custom','HTMLSelectElement','change');
+  await field(urlSelector,process.env.HARNESS_BASE_URL);await field(keySelector,'local-discovery-key');
+  await click('读取可用模型（访问所填端点）');await wait("document.querySelectorAll('#settings-model-select option').length===3");
+  assert.equal(await js("document.querySelector('#settings-model-select').value"),'');
+  assert.ok(await js("document.querySelector('[aria-label=模型列表来源]').textContent.includes('尚未核实')"));
+  assert.ok(await js(`document.querySelector('[aria-label=模型列表来源]').textContent.includes(${JSON.stringify(process.env.HARNESS_BASE_URL+'/models')})`));
+  await field('#settings-model-select','fixture-alt','HTMLSelectElement','change');
+  await wait("!Array.from(document.querySelectorAll('button')).find(b=>b.textContent==='保存模型').disabled");
+  await click('保存档案');
+  await wait("window.workbench.request({path:'/api/models'}).then(r=>r.body.profiles.some(p=>p.name==='fixture-alt'&&p.model==='fixture-alt'&&p.has_key))");
+  assert.equal(await js(`document.querySelector(${JSON.stringify(keySelector)}).value`),'');
+  passed.push('unsaved endpoint and key retrieve real model list; native dropdown chooses exact ID and saves auto-named profile without a model call or key return');
+  await js("Array.from(document.querySelectorAll('summary')).find(s=>s.textContent==='已保存连接')?.click()");
+  await click('读取该端点模型列表');await wait("!!document.querySelector('#settings-model-select option[value=\"fixture-alt\"]')");
+  assert.equal(await js(`document.querySelector(${JSON.stringify(keySelector)}).value`),'');
+  const n=modelListReads();await click('读取可用模型（访问所填端点）');
+  await wait("!document.querySelector('[aria-label=应用设置] fieldset').disabled");
+  assert.equal(modelListReads(),n+1,'refresh must query endpoint instead of replaying a durable receipt');
+  await field(keySelector,'bad-discovery-key');await wait("document.querySelector('#settings-model-select').disabled");
+  await click('读取可用模型（访问所填端点）');await wait("document.querySelector('[aria-label=应用设置]').textContent.includes('HTTP 401')");
+  assert.equal(await js("document.querySelector('[aria-label=模型列表来源]')!==null"),false);
+  assert.ok(!await js("document.querySelector('[aria-label=应用设置]').textContent.includes('bad-discovery-key')"));
+  if(await js("Array.from(document.querySelectorAll('button')).some(b=>b.textContent==='关闭提示'&&b.getClientRects().length)"))await click('关闭提示');
+  await field(keySelector,'local-discovery-key');await click('读取可用模型（访问所填端点）');
+  await wait("!document.querySelector('#settings-model-select').disabled");
+  await field(urlSelector,process.env.HARNESS_BASE_URL+'/changed');await wait("document.querySelector('#settings-model-select').disabled");
+  assert.equal(await js("document.querySelector('input[placeholder=\"模型名称\"]').value"),'fixture-alt');
+  await field(urlSelector,'');await field(keySelector,'');await click('读取可用模型（访问所填端点）');
+  await wait("!document.querySelector('#settings-model-select').disabled");
+  assert.equal(await js("JSON.stringify(localStorage).includes('local-discovery-key')"),false);
+  assert.ok(!await js("window.workbench.request({path:'/api/models'}).then(r=>JSON.stringify(r.body).includes('local-discovery-key'))"));
+  await js("document.querySelector('#settings-model-select').scrollIntoView({block:'center'})");
+  win.webContents.invalidate();await win.webContents.capturePage();await js('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');
+  fs.writeFileSync(path.join(out,'model-discovery-settings.png'),(await win.webContents.capturePage()).toPNG());
+  const config=(await js("window.workbench.request({path:'/api/models'})")).body;
+  const profile=config.profiles.find(p=>p.name==='fixture-alt');
+  assert.equal((await request('/api/models',{act:'del',id:profile.id,expectedRevision:config.revision})).body.ok,true);
+  await click('关闭');assert.equal(calls(),modelCalls);
+  assert.equal(await js("document.querySelector('#agent-composer').value"),'保留当前草稿');
+  passed.push('saved-key query stays backend-owned; refresh bypasses receipt replay; key/endpoint changes clear stale catalog, 401 clears results and preserves model/draft without leaking credentials');
+};

@@ -53,6 +53,12 @@ contextBridge.exposeInMainWorld(
     interfaceZoom:percent=>ipcRenderer.invoke('workbench:interface-zoom',percent),
     closeBehavior:value=>ipcRenderer.invoke('workbench:close-behavior',value),
     displayLanguage:value=>ipcRenderer.invoke('workbench:display-language',value),
+    appUpdate: command => ipcRenderer.invoke("workbench:app-update", command),
+    onAppUpdateState: callback => {
+      const listener = (_event, state) => callback(state);
+      ipcRenderer.on("workbench:app-update-state", listener);
+      return () => ipcRenderer.removeListener("workbench:app-update-state", listener);
+    },
     edit:command=>ipcRenderer.invoke('workbench:edit',command),
     onSelectAll: callback => {
       const listener = (_event, source) => callback(source);

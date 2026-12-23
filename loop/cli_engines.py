@@ -1,0 +1,1974 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Modot 通用外部 CLI 引擎底座协调层（兼容门面 + 运行期编排；各引擎适配已按职责拆入 `loop/engines/`）。"""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from typing import Any, Callable
+
+from . import modot_mcp_server as MODOT_MCP
+from . import workbench as W
+from .core_runtime import tool_python
+from .engines.acp_base import (
+    AcpStdioClient, acp_list_sessions, normalize_acp_cwd, translate_acp_notification,
+)
+from .engines.common import (
+    CliEngineAdapter, ENGINE_IDS, IS_MACOS, IS_WINDOWS, _CREATE_NEW_CONSOLE, _CREATE_NO_WINDOW,
+    _DEFAULT_MODELS, _EFFORT_OPTIONS, _ENGINE_META, _MCP_SESSION_TOKENS, _MCP_TOKENS_LOCK,
+    _PROBE_CACHE, _PROBE_CACHE_LOCK, _PROBE_TTL_SEC, _QUOTA_CACHE, _QUOTA_CACHE_LOCK,
+    _QUOTA_TTL_SEC, _all_roster_presets, _builtin_roster_presets, _candidate_executables,
+    _canonical_cwd, _classify_tool_kind, _default_config, _dir_in_path, _format_reset_countdown,
+    _human_tool_title, _modot_pythonpath, _norm_dir, _run_quick_cmd, _short_shell_label,
+    _toml_str, _wrap_windows_argv, authorize_mcp_token, config_path, configure_user_path,
+    detect_executable, enabled_mcp_groups, ensure_subprocess_env, ir_attention, ir_message,
+    ir_session, ir_step, ir_thought, ir_usage, issue_run_mcp_token, load_config, read_user_path,
+    register_mcp_session_token, revoke_mcp_session_token, revoke_run_mcp_token, save_config,
+    update_mcp_token_run_id,
+)
+from .engines.workspace_diff import (
+    _WS_SNAP_IGNORE_DIRS, _WS_SNAP_MAX_FILES, _WS_SNAP_MAX_FILE_BYTES, _WS_SNAP_RECORD_RE,
+    _git_run_bytes, _is_modot_ephemeral_agy_mcp, _kill_process_tree, _line_diff_stats,
+    _read_bounded_file, _should_ignore_snapshot_rel, collect_worktree_diff,
+    diff_workspace_snapshots, snapshot_workspace_files,
+)
+from .engines.codex import (
+    CodexAdapter, _CODEX_BOILERPLATE_PREFIXES, _RE_UUID_ONLY, _clean_win_path,
+    _extract_codex_rollout_title, _is_codex_boilerplate, _read_tail_lines,
+    _strip_modot_preamble,
+)
+from .engines.agy import (
+    AgyAdapter, _AGY_MCP_LOCKS, _AGY_MCP_LOCKS_GUARD, _RE_AGY_CONV_ROW,
+    _agy_acp_list_sessions, _agy_acp_local_path, _agy_workspace_lock,
+    _ensure_git_info_exclude, _parse_agy_conversations_list_text, _parse_agy_models_output,
+    _prepare_agy_workspace_mcp,
+)
+from .engines.workbuddy import WorkBuddyAdapter
+from .engines.grok import GrokAdapter, _prepare_grok_workspace_mcp
+from .engines.mcp_bridge import dispatch_mcp_call
+from .engines.cockpit_routes import (
+    _build_team_cockpit_payload, _enriched_warm_pool_status, route,
+)
+
+class GenericCliAdapter(CliEngineAdapter):
+    """通用自定义 CLI 适配器（面向未来 Claude Code / Gemini CLI / OpenCode / 自研 CLI）。"""
+
+    def __init__(self, spec: dict[str, Any]) -> None:
+        self.engine_id = str(spec.get("id") or "custom")
+        self.spec = dict(spec)
+
+    def build_command(
+        self,
+        exe_path: str,
+        *,
+        prompt: str,
+        cwd: str,
+        model: str = "",
+        effort: str = "",
+        permission_mode: str = "workspace",
+        resume_session_id: str = "",
+        mcp_bridge_cmd: list[str] | None = None,
+        mcp_bridge_env: dict[str, str] | None = None,
+        temp_files: list[Path] | None = None,
+        cleanup_hooks: list[Callable[[], None]] | None = None,
+        extra_read_dirs: list[str] | None = None,
+    ) -> tuple[list[str], str | None]:
+        base_args = [str(a) for a in (self.spec.get("args") or [])]
+        argv = [exe_path, *base_args]
+        model_flag = str(self.spec.get("modelFlag") or "--model")
+        if model and model_flag:
+            argv.extend([model_flag, model])
+        effort_flag = str(self.spec.get("effortFlag") or "")
+        if effort and effort_flag:
+            argv.extend([effort_flag, effort])
+        resume_flag = str(self.spec.get("resumeFlag") or "")
+        if resume_session_id and resume_flag:
+            argv.extend([resume_flag, resume_session_id])
+        prompt_flag = str(self.spec.get("promptFlag") or "-p")
+        if prompt_flag == "-":
+            return _wrap_windows_argv(argv), prompt
+        argv.extend([prompt_flag, prompt])
+        return _wrap_windows_argv(argv), None
+
+    def _parse_json(self, obj: dict[str, Any]) -> list[dict[str, Any]]:
+        return AgyAdapter()._parse_json(obj)
+
+
+_ADAPTER_CLASSES: dict[str, type[CliEngineAdapter]] = {
+    "codex": CodexAdapter,
+    "agy": AgyAdapter,
+    "workbuddy": WorkBuddyAdapter,
+    "grok": GrokAdapter,
+}
+_ADAPTERS: dict[str, CliEngineAdapter] = {k: cls() for k, cls in _ADAPTER_CLASSES.items()}
+
+
+def get_adapter(engine_id: str, cfg: dict[str, Any] | None = None) -> CliEngineAdapter:
+    eid = str(engine_id or "").strip().lower()
+    cls = _ADAPTER_CLASSES.get(eid)
+    if cls is not None:
+        # 每次返回独立实例，确保多线程并发执行 WorkBuddy / Codex / AGY 暖轮次时互不串写流式状态
+        return cls()
+    c = cfg if isinstance(cfg, dict) else load_config()
+    for custom in c.get("customEngines") or []:
+        if str(custom.get("id") or "").lower() == eid:
+            return GenericCliAdapter(custom)
+    raise W.Problem("unknown_cli_engine", f"未识别的外部 CLI 引擎：{engine_id}", 404)
+
+
+# ─────────────────────────── 引擎探测与状态汇总 ───────────────────────────
+
+def _cached_quota(eid: str, adapter: CliEngineAdapter, exe: str, *, force: bool = False) -> dict[str, Any] | None:
+    if not exe:
+        return None
+    now = time.monotonic()
+    if not force:
+        with _QUOTA_CACHE_LOCK:
+            hit = _QUOTA_CACHE.get(eid)
+            if hit and (now - hit[0]) < _QUOTA_TTL_SEC:
+                return dict(hit[1])
+    q = adapter.query_quota(exe)
+    if isinstance(q, dict):
+        with _QUOTA_CACHE_LOCK:
+            _QUOTA_CACHE[eid] = (now, dict(q))
+    return q
+
+
+def _fast_local_sessions_count(eid: str, adapter: CliEngineAdapter, exe: str) -> int:
+    if eid == "agy" and exe:
+        # 后台探测计数直接走极速 `agy conversations list` (~200ms)，避免为计数拉起整套 `agy acp` 服务 (~3.5s)
+        rc, out, _ = _run_quick_cmd(_wrap_windows_argv([exe, "conversations", "list", "--limit", "50"]), exe_path=exe, timeout=6.0)
+        if rc == 0 and out.strip():
+            return len(_parse_agy_conversations_list_text(out, limit=50))
+        return 0
+    return len(adapter.list_local_sessions(limit=50, exe_path=exe))
+
+
+def _apply_cfg_overlay(row: dict[str, Any], ecfg: dict[str, Any], eid: str) -> dict[str, Any]:
+    out = dict(row)
+    models = out.get("models") or []
+    saved_model = str(ecfg.get("defaultModel") or "").strip()
+    valid_ids = {m["id"] for m in models if isinstance(m, dict) and "id" in m}
+    if saved_model and valid_ids and saved_model not in valid_ids:
+        eff_default_model = models[0]["id"] if models else ""
+    elif saved_model:
+        eff_default_model = saved_model
+    else:
+        eff_default_model = models[0]["id"] if models else ""
+    eff_options = list(_EFFORT_OPTIONS.get(eid, []))
+    saved_effort = str(ecfg.get("defaultEffort") or "").strip()
+    eff_default_effort = saved_effort if saved_effort in eff_options else (eff_options[0] if eff_options else "")
+    out["enabled"] = bool(ecfg.get("enabled", True))
+    out["configuredPath"] = str(ecfg.get("executablePath") or "")
+    out["defaultModel"] = eff_default_model
+    out["defaultEffort"] = eff_default_effort
+    out["efforts"] = eff_options
+    out["roleNote"] = str(ecfg.get("roleNote") or "").strip()[:240]
+    ct_val = str(ecfg.get("costTier") or "").strip().lower()
+    out["costTier"] = ct_val if ct_val in {"low", "medium", "high"} else ""
+    with _QUOTA_CACHE_LOCK:
+        qhit = _QUOTA_CACHE.get(eid)
+        if qhit and (time.monotonic() - qhit[0]) < _QUOTA_TTL_SEC * 2 and "quota" not in out:
+            out["quota"] = dict(qhit[1])
+    return out
+
+
+def probe_engine(engine_id: str, *, force: bool = False, include_quota: bool = False) -> dict[str, Any]:
+    cfg = load_config()
+    eid = str(engine_id or "").strip().lower()
+    meta = dict(_ENGINE_META.get(eid) or {"id": eid, "name": eid, "vendor": "Custom", "shortBadge": eid[:8], "icon": "▸"})
+    ecfg = (cfg.get("engines") or {}).get(eid) or {}
+    if not ecfg:
+        custom = next((c for c in (cfg.get("customEngines") or []) if str(c.get("id") or "").lower() == eid), None)
+        if custom:
+            ecfg = custom
+            meta.update(name=str(custom.get("name") or eid), vendor="自定义 CLI", shortBadge=str(custom.get("shortBadge") or eid[:8]))
+
+    cache_key = f"{eid}:{ecfg.get('executablePath', '')}"
+    now = time.monotonic()
+    if not force:
+        with _PROBE_CACHE_LOCK:
+            hit = _PROBE_CACHE.get(cache_key)
+            if hit and (now - hit[0]) < _PROBE_TTL_SEC:
+                cached = _apply_cfg_overlay(hit[1], ecfg, eid)
+                if include_quota and cached.get("installed"):
+                    adapter = get_adapter(eid, cfg)
+                    q = _cached_quota(eid, adapter, cached["executablePath"], force=False)
+                    if q is not None:
+                        cached["quota"] = q
+                return cached
+
+    exe, in_proc_path = detect_executable(eid, configured_path=str(ecfg.get("executablePath") or ""))
+    installed = bool(exe)
+    exe_dir = (str(Path(exe).resolve().parent) if IS_WINDOWS else os.path.dirname(os.path.abspath(exe))) if installed else ""
+    user_path_str = read_user_path() if installed else ""
+    in_user_path = _dir_in_path(exe_dir, user_path_str) if installed else False
+    adapter = get_adapter(eid, cfg)
+
+    version = ""
+    models: list[dict[str, str]] = list(_DEFAULT_MODELS.get(eid, []))
+    auth_status: dict[str, Any] | None = None
+    quota: dict[str, Any] | None = None
+    local_sessions_count = 0
+
+    if installed:
+        def _get_ver() -> str:
+            rc, out, err = _run_quick_cmd(_wrap_windows_argv([exe, "--version"]), exe_path=exe, timeout=8.0)
+            text = (out or err or "").strip().splitlines()
+            return text[0].strip()[:80] if (rc == 0 and text) else ""
+
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            f_ver = pool.submit(_get_ver)
+            f_models = pool.submit(adapter.list_models, exe)
+            f_auth = pool.submit(adapter.check_auth_status, exe)
+            f_sess = pool.submit(_fast_local_sessions_count, eid, adapter, exe) if meta.get("supportsLocalSessions") else None
+            f_quota = pool.submit(_cached_quota, eid, adapter, exe, force=force) if include_quota else None
+            version = f_ver.result()
+            models = f_models.result()
+            auth_status = f_auth.result()
+            if f_sess is not None:
+                local_sessions_count = f_sess.result()
+            if f_quota is not None:
+                quota = f_quota.result()
+    elif meta.get("supportsLocalSessions"):
+        local_sessions_count = len(adapter.list_local_sessions(limit=50, exe_path=""))
+
+    if quota is None and installed:
+        with _QUOTA_CACHE_LOCK:
+            qhit = _QUOTA_CACHE.get(eid)
+            if qhit and (now - qhit[0]) < _QUOTA_TTL_SEC * 2:
+                quota = dict(qhit[1])
+
+    base_row = {
+        **meta,
+        "installed": installed,
+        "executablePath": exe,
+        "executableDir": exe_dir,
+        "inProcessPath": in_proc_path,
+        "inUserPath": in_user_path,
+        "version": version,
+        "models": models,
+        "localSessionsCount": local_sessions_count,
+        "authNotice": "账号登录态由官方 CLI 自行管理；Modot 不读取或保存任何订阅 Token。",
+        **({"authStatus": auth_status} if auth_status is not None else {}),
+    }
+    row = _apply_cfg_overlay(base_row, ecfg, eid)
+    if quota is not None:
+        row["quota"] = quota
+    with _PROBE_CACHE_LOCK:
+        _PROBE_CACHE[cache_key] = (now, dict(base_row))
+    return row
+
+
+def external_mcp_snippets(origin: str, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    """生成可供外部终端直接挂载 Modot Local MCP 的配置片段。"""
+    c = cfg if isinstance(cfg, dict) else load_config()
+    ext = c.get("externalMcp") if isinstance(c.get("externalMcp"), dict) else {}
+    enabled = bool(ext.get("enabled"))
+    token = str(ext.get("token") or "") if enabled else "<请先开启外部终端接入>"
+    py = tool_python() or sys.executable
+    url = (origin.rstrip("/") if origin else "http://127.0.0.1:18791") + "/api/v2/cli-engines/mcp-call"
+    groups_csv = ",".join(enabled_mcp_groups(c))
+    py_path = _modot_pythonpath()
+    mcp_json = {
+        "mcpServers": {
+            "modot": {
+                "command": py,
+                "args": ["-m", "loop.modot_mcp_server"],
+                "env": {
+                    "PYTHONPATH": py_path,
+                    "MODOT_MCP_URL": url,
+                    "MODOT_MCP_TOKEN": token,
+                    "MODOT_MCP_GROUPS": groups_csv,
+                },
+            }
+        }
+    }
+    codex_cmd = (
+        f'codex mcp add modot --env PYTHONPATH="{py_path}" '
+        f'--env MODOT_MCP_URL="{url}" '
+        f'--env MODOT_MCP_TOKEN="{token}" '
+        f'--env MODOT_MCP_GROUPS="{groups_csv}" -- "{py}" -m loop.modot_mcp_server'
+    )
+    agy_cmd = (
+        f'agy mcp add -e PYTHONPATH="{py_path}" '
+        f'-e MODOT_MCP_URL="{url}" '
+        f'-e MODOT_MCP_TOKEN="{token}" '
+        f'-e MODOT_MCP_GROUPS="{groups_csv}" modot -- "{py}" -m loop.modot_mcp_server'
+    )
+    return {
+        "enabled": enabled,
+        "hasToken": bool(ext.get("token")),
+        "endpoint": url,
+        "groups": enabled_mcp_groups(c),
+        "mcpJson": json.dumps(mcp_json, ensure_ascii=False, indent=2),
+        "codexAddCommand": codex_cmd,
+        "agyAddCommand": agy_cmd,
+    }
+
+
+def _build_macos_auth_command_script(argv: list[str], env_path: str = "") -> str:
+    """生成 macOS Terminal.app 可直接双击/open 启动的一次性官方认证 `.command` 脚本。"""
+    quoted_cmd = " ".join(shlex.quote(str(a)) for a in argv)
+    lines = [
+        "#!/bin/bash",
+        'SELF="$0"',
+        'trap \'rm -f "$SELF" 2>/dev/null || true\' EXIT',
+        "unset ELECTRON_RUN_AS_NODE",
+    ]
+    if env_path:
+        lines.append(f"export PATH={shlex.quote(env_path)}")
+    lines.extend([
+        'echo "Modot CLI Hub — 正在启动官方认证命令…"',
+        f"{quoted_cmd}",
+        "RC=$?",
+        'echo ""',
+        'echo "官方认证命令已结束（退出码 $RC），可关闭此窗口回到 Modot。"',
+        'if [ -t 0 ]; then read -r -p "按回车键关闭窗口… " _ || true; fi',
+    ])
+    return "\n".join(lines) + "\n"
+
+
+def launch_official_auth(engine_id: str, action: str = "login") -> dict[str, Any]:
+    """在可见终端窗口中仅拉起官方 CLI 的 login/logout 命令，不经手任何凭据。"""
+    if action not in {"login", "logout"}:
+        return {"ok": False, "code": "invalid_action", "error": "action 仅支持 login 或 logout"}
+    cfg = load_config()
+    eid = str(engine_id or "").strip().lower()
+    ecfg = (cfg.get("engines") or {}).get(eid) or {}
+    exe, _ = detect_executable(eid, configured_path=str(ecfg.get("executablePath") or ""))
+    if not exe:
+        return {"ok": False, "code": "not_installed", "error": f"本机尚未检测到 {eid} 可执行文件，请先安装或填写路径。"}
+    adapter = get_adapter(eid, cfg)
+    argv = adapter.official_auth_command(exe, action)
+    auth_env = ensure_subprocess_env(exe)
+    if IS_WINDOWS:
+        cmd_str = " ".join(f'"{a}"' if " " in a else a for a in argv)
+        ps_cmd = f'& {cmd_str}; Write-Host ""; Write-Host "官方认证命令已结束，可关闭此窗口回到 Modot。"'
+        subprocess.Popen(
+            ["powershell.exe", "-NoExit", "-Command", ps_cmd],
+            env=auth_env,
+            creationflags=_CREATE_NEW_CONSOLE,
+        )
+    elif IS_MACOS:
+        script_path = Path(tempfile.gettempdir()) / f"modot-auth-{eid}-{action}-{uuid.uuid4().hex[:8]}.command"
+        script_path.write_text(
+            _build_macos_auth_command_script(argv, env_path=str(auth_env.get("PATH") or "")),
+            encoding="utf-8",
+        )
+        os.chmod(script_path, 0o700)
+        subprocess.Popen(["/usr/bin/open", "-a", "Terminal", str(script_path)], env=auth_env)
+    else:
+        quoted_cmd = " ".join(shlex.quote(str(a)) for a in argv)
+        shell_cmd = f'{quoted_cmd}; echo ""; echo "官方认证命令已结束，按回车关闭此窗口。"; read _'
+        launched = False
+        for term, term_args in (
+            ("x-terminal-emulator", ["-e", "sh", "-lc", shell_cmd]),
+            ("gnome-terminal", ["--", "sh", "-lc", shell_cmd]),
+            ("konsole", ["-e", "sh", "-lc", shell_cmd]),
+            ("xfce4-terminal", ["-e", f"sh -lc {shlex.quote(shell_cmd)}"]),
+            ("xterm", ["-e", "sh", "-lc", shell_cmd]),
+        ):
+            term_exe = shutil.which(term)
+            if term_exe:
+                subprocess.Popen([term_exe, *term_args], env=auth_env, start_new_session=True)
+                launched = True
+                break
+        if not launched:
+            subprocess.Popen(argv, env=auth_env, start_new_session=True)
+    return {
+        "ok": True,
+        "engine": eid,
+        "action": action,
+        "command": " ".join(argv),
+        "notice": f"已在独立终端窗口拉起 {eid} 官方 {action} 流程，请在浏览器/终端完成官方认证后回到 Modot。",
+    }
+
+
+def build_runtime_context_preamble(
+    engine_id: str,
+    conversation_id: str,
+    *,
+    is_supervised_child: bool = False,
+    cwd: str = "",
+) -> str:
+    """三圈能力分流提示：清晰告知外部 CLI 哪些事自己做、哪些独门能力走 Modot Local MCP，并诚实标明当前目录模式与会话 ID。"""
+    cwd_mode_note = "当前目录为本会话工作目录，改动会自动进入 Modot Diff 审查"
+    if cwd:
+        p_cwd = Path(cwd)
+        git_m = p_cwd / ".git"
+        if git_m.is_file():
+            cwd_mode_note = "当前目录已由 Modot 隔离为独立 Git Worktree，改完自动进入 Modot Diff 审查"
+        elif git_m.is_dir():
+            cwd_mode_note = "当前直接运行在项目原目录（independent=false，未切独立 Worktree），改码时请注意分支卫生，改动会自动进入 Modot Diff 审查"
+    conv_note = f"当前会话 ID 为 `{conversation_id}`（随时可调用 `modot_read_conversation(conversation_id=\"self\")` 读取本会话完整历史）。" if conversation_id else ""
+    cu_label = "macOS 桌面操控（Computer Use）" if IS_MACOS else "Windows 桌面操控（Computer Use）"
+    lines = [
+        "[Modot 宿主协作环境说明]",
+        f"- 代码读写、补丁修改与终端命令请优先使用你最顺手的原生工具（{cwd_mode_note}）。",
+        f"- 你已挂载 `modot` 本地 MCP，可直接调用 Modot 独门能力：{cu_label}、Modot 内置浏览器、Modot 跨引擎共享记忆、已装第三方插件代理（inspect/call_plugin_tool）、Atlas 架构图谱、工作间产物卡与定时任务审卡。{conv_note}",
+        "- 【可见语言自适应】内部隐藏思考语种不限，但所有面向用户的可见文本（阶段进度播报、步骤标题、摘要与最终回复）请默认自动对齐用户本轮提问所用的主要语言（例如用户用中文则全程以中文向用户呈现，用英文则以英文呈现）。",
+    ]
+    if str(engine_id or "").strip().lower() == "agy":
+        lines.append("- 若在首轮启动或切换模型/权限配置后见到内部日志提示 `server restart`，属于 Modot 宿主按会话边界重建隔离 AGY 实例的正常行为，并非异常崩溃；同配置下的连续多轮追问将自动复用会话级常驻暖进程。")
+    if is_supervised_child:
+        lines.append("- 当前会话属于受监督子会话（max_depth=1，不可继续向外派发二级子 Agent）；专注高质量完成本项任务并在结尾给出清晰改动与验证摘要。")
+    else:
+        lines.append("- 需要协调多引擎/模型团队协作时，可先调用 `modot_list_engines` 查看各 CLI 与模型 API 的用户分工定位（roleNote）与成本档位（costTier），按性价比分配给合适引擎；支持 `modot_create_project` 新建项目、`modot_create_subtask`（一次性隔离任务）或 `modot_fork_conversation`（左栏可见多轮监督），派活后用 `modot_wait_for_conversations` 休眠等待、`modot_inspect_conversation_diff` 只读验货。")
+        # 若用户设定了引擎/API 岗位分工或成本档位，直接注入精简分工表，避免用主力高价模型跑低级杂活
+        try:
+            cfg = load_config()
+            tier_cn = {"low": "低成本", "medium": "中等", "high": "高成本主力"}
+            roster_parts: list[str] = []
+            for eid_k, em in (cfg.get("engines") or {}).items():
+                if not isinstance(em, dict):
+                    continue
+                rn = str(em.get("roleNote") or "").strip()
+                ct = tier_cn.get(str(em.get("costTier") or "").strip().lower(), "")
+                if rn or ct:
+                    tag = f"（{ct}）" if ct else ""
+                    roster_parts.append(f"  * CLI `{eid_k}`{tag}: {rn or '未填补充说明'}")
+            api_roles = cfg.get("apiRoles") if isinstance(cfg.get("apiRoles"), dict) else {}
+            if api_roles:
+                from . import models as _M_PRE
+                pmap = {str(p.get("id") or ""): p for p in (_M_PRE.load().get("profiles") or []) if isinstance(p, dict)}
+                for pid_k, rm in api_roles.items():
+                    if not isinstance(rm, dict):
+                        continue
+                    rn = str(rm.get("roleNote") or "").strip()
+                    ct = tier_cn.get(str(rm.get("costTier") or "").strip().lower(), "")
+                    if rn or ct:
+                        p_obj = pmap.get(pid_k) or {}
+                        p_label = str(p_obj.get("name") or p_obj.get("model") or pid_k)
+                        tag = f"（{ct}）" if ct else ""
+                        roster_parts.append(f"  * API `{p_label}` (model/id=`{p_obj.get('model') or pid_k}`){tag}: {rn or '未填补充说明'}")
+            if roster_parts:
+                lines.append("- 用户设定的团队分工与成本参考（派单优先遵守）：")
+                lines.extend(roster_parts[:12])
+        except Exception:
+            pass
+    return "\n".join(lines) + "\n\n"
+
+
+_WAIT_CAPABLE_TOOLS = frozenset({
+    # Modot Local MCP 长等待/协作工具
+    "modot_wait_for_conversations",
+    "modot_fork_conversation",
+    "modot_send_to_conversation",
+    "modot_create_project",
+    "modot_create_subtask",
+    "modot_create_scheduled_task",
+    "modot_delete_scheduled_task",
+    "modot_delegate_plugin_worker",
+    # 外部官方 CLI 原生长耗时命令 / 子代理 / 工作流 / 调度工具
+    "run_command",
+    "run_in_terminal",
+    "bash",
+    "shell",
+    "exec",
+    "exec_command",
+    "execute_command",
+    "terminal",
+    "powershell",
+    "cmd",
+    "command_status",
+    "run_workflow",
+    "invoke_subagent",
+    "swarm",
+    "schedule",
+    "task",
+    "agent",
+    "call_subagent",
+    "dispatch_agent",
+})
+
+# 调用本身可能瞬间返回 completed，但随后主 CLI 会在后台静默等待子代理/后台任务/定时器回执的工具集合
+_ASYNC_BACKGROUND_TOOLS = frozenset({
+    "invoke_subagent",
+    "run_workflow",
+    "swarm",
+    "schedule",
+    "task",
+    "agent",
+    "call_subagent",
+    "dispatch_agent",
+    "modot_fork_conversation",
+    "modot_send_to_conversation",
+    "modot_create_subtask",
+    "modot_delegate_plugin_worker",
+})
+
+_POST_EXIT_STDOUT_DRAIN_SEC = 1.2
+_POST_RESULT_EXIT_GRACE_SEC = 2.5
+_LIVENESS_CPU_DELTA_MIN_SEC = 0.25
+
+
+def _normalize_tool_name(tool_name: str) -> str:
+    raw = str(tool_name or "").strip().lower()
+    if not raw:
+        return ""
+    for prefix in ("mcp__modot__", "modot.", "modot:", "modot/", "default_api:", "functions."):
+        if raw.startswith(prefix):
+            raw = raw[len(prefix):]
+    return raw
+
+
+def _is_wait_capable_tool(tool_name: str) -> bool:
+    return _normalize_tool_name(tool_name) in _WAIT_CAPABLE_TOOLS
+
+
+def _is_async_background_tool(tool_name: str, args: dict[str, Any] | None = None, detail: str = "") -> bool:
+    norm = _normalize_tool_name(tool_name)
+    if norm in _ASYNC_BACKGROUND_TOOLS:
+        return True
+    if norm in {"run_command", "run_in_terminal", "bash", "shell", "exec", "exec_command"}:
+        if isinstance(args, dict) and (args.get("run_in_background") or args.get("IsDaemon")):
+            return True
+        low_d = (detail or "").lower()
+        if "running as a background task" in low_d or "background task" in low_d:
+            return True
+    return False
+
+
+def _parse_ps_cputime_sec(raw: str) -> float | None:
+    """解析 POSIX/BSD `ps -o time=` 输出格式（`MM:SS.cc` / `MM:SS` / `HH:MM:SS` / `D-HH:MM:SS`）。"""
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    days = 0
+    if "-" in s:
+        d_part, s = s.split("-", 1)
+        try:
+            days = int(d_part)
+        except ValueError:
+            return None
+        if days < 0:
+            return None
+    parts = s.split(":")
+    try:
+        if len(parts) == 2:
+            mins = int(parts[0])
+            secs = float(parts[1])
+            hrs = 0
+        elif len(parts) == 3:
+            hrs = int(parts[0])
+            mins = int(parts[1])
+            secs = float(parts[2])
+        else:
+            return None
+    except ValueError:
+        return None
+    if hrs < 0 or mins < 0 or secs < 0:
+        return None
+    return float(days * 86400 + hrs * 3600 + mins * 60) + secs
+
+
+def _sample_posix_process_tree_cpu_sec(rpid: int) -> float | None:
+    """跨 macOS / Linux 通过 `ps -eo pid=,ppid=,time=` 采样进程树累计 CPU 时间（秒）。"""
+    ps_bin = "/bin/ps" if os.path.exists("/bin/ps") else (shutil.which("ps") or "ps")
+    try:
+        proc = subprocess.run(
+            [ps_bin, "-eo", "pid=,ppid=,time="],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=2.0,
+        )
+        if proc.returncode != 0:
+            return None
+    except Exception:
+        return None
+
+    children_map: dict[int, list[int]] = {}
+    cpu_by_pid: dict[int, float] = {}
+    alive_pids: set[int] = set()
+    for line in (proc.stdout or "").splitlines():
+        cols = line.strip().split(None, 2)
+        if len(cols) < 3:
+            continue
+        try:
+            pid_i = int(cols[0])
+            ppid_i = int(cols[1])
+        except ValueError:
+            continue
+        alive_pids.add(pid_i)
+        children_map.setdefault(ppid_i, []).append(pid_i)
+        csec = _parse_ps_cputime_sec(cols[2])
+        if csec is not None:
+            cpu_by_pid[pid_i] = csec
+
+    if rpid not in alive_pids:
+        return None
+
+    total_cpu = 0.0
+    sampled_any = False
+    queue_p = [rpid]
+    seen_p: set[int] = set()
+    while queue_p and len(seen_p) < 128:
+        cur = queue_p.pop(0)
+        if cur in seen_p:
+            continue
+        seen_p.add(cur)
+        if cur in cpu_by_pid:
+            total_cpu += cpu_by_pid[cur]
+            sampled_any = True
+        for ch in children_map.get(cur, ()):
+            if ch not in seen_p:
+                queue_p.append(ch)
+    return total_cpu if sampled_any else None
+
+
+def _sample_process_tree_cpu_sec(root_pid: int | None) -> float | None:
+    """无子进程零弹窗采样目标进程及其所有后代子进程的累计 CPU 时间（秒），用于防误杀真正活跃的后台计算/渲染/子代理。"""
+    if not root_pid or int(root_pid) <= 0:
+        return None
+    rpid = int(root_pid)
+    if IS_WINDOWS:
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            TH32CS_SNAPPROCESS = 0x00000002
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+            class PROCESSENTRY32W(ctypes.Structure):
+                _fields_ = [
+                    ("dwSize", wintypes.DWORD),
+                    ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_size_t),
+                    ("th32ModuleID", wintypes.DWORD),
+                    ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD),
+                    ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", wintypes.DWORD),
+                    ("szExeFile", wintypes.WCHAR * 260),
+                ]
+
+            class FILETIME(ctypes.Structure):
+                _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+            k32 = ctypes.windll.kernel32
+            snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+            if snap == INVALID_HANDLE_VALUE or not snap:
+                return None
+            children_map: dict[int, list[int]] = {}
+            alive_pids: set[int] = set()
+            try:
+                pe = PROCESSENTRY32W()
+                pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+                if k32.Process32FirstW(snap, ctypes.byref(pe)):
+                    while True:
+                        pid_i = int(pe.th32ProcessID)
+                        ppid_i = int(pe.th32ParentProcessID)
+                        alive_pids.add(pid_i)
+                        children_map.setdefault(ppid_i, []).append(pid_i)
+                        if not k32.Process32NextW(snap, ctypes.byref(pe)):
+                            break
+            finally:
+                k32.CloseHandle(snap)
+
+            if rpid not in alive_pids:
+                return None
+
+            # BFS 收集进程树内全部存活 PID
+            tree_pids: list[int] = []
+            queue_p = [rpid]
+            seen_p: set[int] = set()
+            while queue_p and len(tree_pids) < 128:
+                cur = queue_p.pop(0)
+                if cur in seen_p:
+                    continue
+                seen_p.add(cur)
+                tree_pids.append(cur)
+                for ch in children_map.get(cur, ()):
+                    if ch not in seen_p:
+                        queue_p.append(ch)
+
+            total_cpu = 0.0
+            sampled_any = False
+            ft_create, ft_exit, ft_kernel, ft_user = FILETIME(), FILETIME(), FILETIME(), FILETIME()
+            for pid_i in tree_pids:
+                h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid_i)
+                if not h:
+                    continue
+                try:
+                    if k32.GetProcessTimes(
+                        h,
+                        ctypes.byref(ft_create),
+                        ctypes.byref(ft_exit),
+                        ctypes.byref(ft_kernel),
+                        ctypes.byref(ft_user),
+                    ):
+                        k_100ns = (int(ft_kernel.dwHighDateTime) << 32) | int(ft_kernel.dwLowDateTime)
+                        u_100ns = (int(ft_user.dwHighDateTime) << 32) | int(ft_user.dwLowDateTime)
+                        total_cpu += (k_100ns + u_100ns) * 1e-7
+                        sampled_any = True
+                finally:
+                    k32.CloseHandle(h)
+            return total_cpu if sampled_any else None
+        except Exception:
+            return None
+    # Linux 优先读 /proc 进程树（10ms jiffy 精度，比 procps 的 1s 整秒粒度精准 100 倍）
+    proc_root = Path("/proc")
+    if (proc_root / str(rpid) / "stat").is_file():
+        try:
+            ticks = float(os.sysconf(os.sysconf_names["SC_CLK_TCK"]) or 100)
+            children_map: dict[int, list[int]] = {}
+            cpu_by_pid: dict[int, float] = {}
+            alive_pids: set[int] = set()
+            for entry in os.scandir(proc_root):
+                if not entry.name.isdigit():
+                    continue
+                pid_i = int(entry.name)
+                try:
+                    raw_stat = Path(entry.path, "stat").read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                parts = raw_stat.rsplit(")", 1)[-1].split()
+                if len(parts) < 15:
+                    continue
+                try:
+                    ppid_i = int(parts[1])
+                    cpu_ticks = int(parts[11]) + int(parts[12]) + int(parts[13]) + int(parts[14])
+                except ValueError:
+                    continue
+                alive_pids.add(pid_i)
+                children_map.setdefault(ppid_i, []).append(pid_i)
+                cpu_by_pid[pid_i] = cpu_ticks / ticks
+            if rpid in alive_pids:
+                total_cpu = 0.0
+                sampled_any = False
+                queue_p = [rpid]
+                seen_p: set[int] = set()
+                while queue_p and len(seen_p) < 128:
+                    cur = queue_p.pop(0)
+                    if cur in seen_p:
+                        continue
+                    seen_p.add(cur)
+                    if cur in cpu_by_pid:
+                        total_cpu += cpu_by_pid[cur]
+                        sampled_any = True
+                    for ch in children_map.get(cur, ()):
+                        if ch not in seen_p:
+                            queue_p.append(ch)
+                if sampled_any:
+                    return total_cpu
+        except Exception:
+            pass
+    # macOS（无 /proc，BSD `ps -eo pid=,ppid=,time=` 具备 0.01s 厘秒精度）及通用 POSIX 兜底
+    return _sample_posix_process_tree_cpu_sec(rpid)
+
+
+def _workspace_has_recent_writes(
+    cwd: str,
+    since_wall: float,
+    *,
+    max_depth: int = 3,
+    max_entries: int = 800,
+) -> str:
+    """有界快速扫描工作区是否有新近写入/修改的文件（防误杀正在静默写文件的子代理或后台脚本）。"""
+    if not cwd:
+        return ""
+    root = Path(cwd)
+    if not root.is_dir():
+        return ""
+    cutoff = float(since_wall) + 0.05
+    stack: list[tuple[Path, int]] = [(root, 0)]
+    scanned = 0
+    while stack and scanned < max_entries:
+        cur_dir, depth = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    scanned += 1
+                    if scanned > max_entries:
+                        break
+                    name = entry.name
+                    if name in _WS_SNAP_IGNORE_DIRS or name.startswith(".modot"):
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if entry.is_file(follow_symlinks=False):
+                        if st.st_mtime > cutoff:
+                            try:
+                                return str(Path(entry.path).relative_to(root)).replace("\\", "/")
+                            except ValueError:
+                                return name
+                    elif entry.is_dir(follow_symlinks=False) and depth < max_depth:
+                        stack.append((Path(entry.path), depth + 1))
+        except OSError:
+            continue
+    return ""
+
+
+class _CliLivenessTracker:
+    """仅在空闲窗口即将到期前做轻量活性复核（工作区新写入 / 进程树 CPU 增长），零常态开销，绝不突破 wall_limit。"""
+
+    def __init__(self, *, pid: int | None, cwd: str, started_mono: float) -> None:
+        self.pid = pid
+        self.cwd = cwd
+        self.prev_cpu_sec: float | None = _sample_process_tree_cpu_sec(pid)
+        self.prev_cpu_mono: float = started_mono
+
+    def maybe_refresh_baseline(self, now_mono: float, effective_idle: float) -> None:
+        interval = max(1.5, min(30.0, effective_idle * 0.45))
+        if (now_mono - self.prev_cpu_mono) >= interval:
+            cur = _sample_process_tree_cpu_sec(self.pid)
+            if cur is not None:
+                self.prev_cpu_sec = cur
+            self.prev_cpu_mono = now_mono
+
+    def probe_alive(self, *, now_mono: float, since_wall: float) -> tuple[bool, str]:
+        # 1) 工作区是否有新文件写入（典型场景：AGY 内部子代理正在批量写文件而父 stdout 暂静默）
+        recent_rel = _workspace_has_recent_writes(self.cwd, since_wall)
+        if recent_rel:
+            cur = _sample_process_tree_cpu_sec(self.pid)
+            if cur is not None:
+                self.prev_cpu_sec = cur
+                self.prev_cpu_mono = now_mono
+            return True, f"工作区文件持续写入（{recent_rel}）"
+
+        # 2) 进程树 CPU 是否有实质推进（典型场景：ffmpeg / Chrome 渲染 / pytest / 编译持续跑 CPU 但缓冲未刷新）
+        cur_cpu = _sample_process_tree_cpu_sec(self.pid)
+        if cur_cpu is not None and self.prev_cpu_sec is not None:
+            delta = cur_cpu - self.prev_cpu_sec
+            self.prev_cpu_sec = cur_cpu
+            self.prev_cpu_mono = now_mono
+            if delta >= _LIVENESS_CPU_DELTA_MIN_SEC:
+                return True, f"子进程树 CPU 持续活跃（+{delta:.1f}s）"
+        elif cur_cpu is not None:
+            self.prev_cpu_sec = cur_cpu
+            self.prev_cpu_mono = now_mono
+        return False, ""
+
+
+_NON_RETRYABLE_ERROR_HINTS = (
+    "monthly spending cap",
+    "spending cap",
+    "insufficient_quota",
+    "exceeded your current quota",
+    "billing",
+    "unauthorized",
+    "invalid api key",
+    "invalid_api_key",
+    "authentication",
+    "permission denied",
+    "denied_actions",
+    "被拒绝执行动作",
+    "尚未登录",
+    "not logged in",
+    "401 ",
+    "403 ",
+)
+
+_TRANSIENT_ERROR_HINTS = (
+    "503",
+    "unavailable",
+    "no capacity",
+    "overloaded",
+    "502",
+    "504",
+    "bad gateway",
+    "gateway timeout",
+    "429",
+    "rate limit",
+    "too many requests",
+    "resource_exhausted",
+    "connection reset",
+    "connection aborted",
+    "remote end closed",
+    "broken pipe",
+    "stream interrupted",
+    "econnreset",
+    "etimedout",
+    "timed out",
+    "internal server error",
+    "500 ",
+    "service temporarily",
+)
+
+
+def classify_cli_transient_failure(res: dict[str, Any] | None) -> tuple[bool, str]:
+    """判断一次外部 CLI 失败是否属于可安全退避续跑的瞬态故障（上游 503/429/断流，或带 sessionId 的空闲超时）。"""
+    if not isinstance(res, dict) or res.get("ok") or res.get("stopped"):
+        return False, ""
+    code = str(res.get("code") or "").strip().lower()
+    if code in {"cli_not_installed", "interrupted"}:
+        return False, ""
+    err_low = str(res.get("error") or "").strip().lower()
+    if any(h in err_low for h in _NON_RETRYABLE_ERROR_HINTS):
+        return False, ""
+    if code == "timeout":
+        tk = str(res.get("timeoutKind") or "idle").strip().lower()
+        if tk in {"wall", "wait"}:
+            return False, ""
+        # 仅在已拿到外部 sessionId 时自动续接，避免无状态重复执行破坏性首轮指令
+        if str(res.get("externalSessionId") or "").strip():
+            return True, "外部 CLI 空闲超时中断（保留原会话可续接）"
+        return False, ""
+    for hint in _TRANSIENT_ERROR_HINTS:
+        if hint in err_low:
+            return True, f"上游瞬态波动（{hint.strip()}）"
+    return False, ""
+
+
+def _parse_terminal_result(engine_id: str, raw_line: str) -> tuple[bool, bool]:
+    """检测结构化流式输出是否已送达本轮终态结果事件，返回 (is_terminal, is_error)。"""
+    s = (raw_line or "").strip()
+    if not s or not s.startswith("{"):
+        return False, False
+    try:
+        obj = json.loads(s)
+    except ValueError:
+        return False, False
+    if not isinstance(obj, dict):
+        return False, False
+    eid = str(engine_id or "").strip().lower()
+    ev = str(obj.get("event") or obj.get("type") or "").strip().lower()
+    if eid == "agy":
+        if ev == "result":
+            inner = obj.get("result") if isinstance(obj.get("result"), dict) else obj
+            st = str(inner.get("status") or "").strip().upper()
+            is_err = bool(inner.get("error")) or (bool(st) and st != "SUCCESS")
+            return True, is_err
+        return False, False
+    if eid == "codex":
+        if ev == "turn.completed":
+            return True, False
+        if ev == "turn.failed":
+            return True, True
+        return False, False
+    if eid == "workbuddy":
+        if ev == "result":
+            sub = str(obj.get("subtype") or "").strip().lower()
+            is_err = bool(obj.get("is_error") or obj.get("error")) or sub.startswith("error")
+            return True, is_err
+        return False, False
+    if eid == "grok":
+        if ev in {"end", "result"}:
+            is_err = bool(obj.get("is_error") or obj.get("error"))
+            return True, is_err
+        return False, False
+    if ev == "result":
+        is_err = bool(obj.get("is_error") or obj.get("error"))
+        return True, is_err
+    return False, False
+
+
+class _CliTurnState:
+    """单轮外部 CLI 执行的线程安全事件聚合与等待态追踪（单次子进程与 AGY 暖复用共用）。"""
+
+    def __init__(
+        self,
+        *,
+        engine_id: str,
+        adapter: CliEngineAdapter,
+        eff_model: str,
+        resume_session_id: str,
+        started_at: float,
+        on_ir: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
+        self.engine_id = engine_id
+        self.adapter = adapter
+        self.on_ir = on_ir
+        self.started_at = started_at
+        self.lock = threading.Lock()
+        self.first_event_at: float | None = None
+        self.last_activity_at: float = started_at
+        self.last_activity_wall: float = time.time()
+        self.got_terminal_result: bool = False
+        self.terminal_result_at: float | None = None
+        self.terminal_result_error: bool = False
+        self.external_session_id: str = resume_session_id
+        self.message_chunks: list[str] = []
+        self.final_message: str = ""
+        self.errors: list[str] = []
+        self.seen_errors: set[str] = set()
+        self.has_step_prompt: bool = False
+        self.step_count: int = 0
+        self.active_wait_steps: set[str] = set()
+        self.has_async_background: bool = False
+        self.wait_step_count: int = 0
+        self.liveness_extensions: int = 0
+        self.usage_total: dict[str, Any] = {
+            "inputTokens": 0,
+            "promptTokens": 0,
+            "outputTokens": 0,
+            "cachedTokens": 0,
+            "reasoningTokens": 0,
+            "contextWindow": 0,
+            "contextWindowSource": "unknown",
+            "maxOutputTokens": 0,
+            "model": eff_model,
+        }
+
+    def touch_activity(self) -> None:
+        with self.lock:
+            self.last_activity_at = time.monotonic()
+            self.last_activity_wall = time.time()
+
+    def extend_activity(self, reason: str = "") -> int:
+        with self.lock:
+            self.last_activity_at = time.monotonic()
+            self.last_activity_wall = time.time()
+            self.liveness_extensions += 1
+            n = self.liveness_extensions
+        if self.on_ir is not None and reason:
+            try:
+                self.on_ir(ir_attention(
+                    f"外部 CLI 暂未刷新终端流，但检测到{reason}，已自动延展等待窗口（第 {n} 次）。",
+                    level="info",
+                ))
+            except Exception:
+                pass
+        return n
+
+    def snapshot_timing(self) -> tuple[float, float, bool, bool, float | None, bool]:
+        with self.lock:
+            return (
+                self.last_activity_at,
+                self.last_activity_wall,
+                bool(self.active_wait_steps or self.has_async_background),
+                self.got_terminal_result,
+                self.terminal_result_at,
+                self.terminal_result_error,
+            )
+
+    def consume_line(self, raw: str) -> bool:
+        """消费一行原始输出；若该行是本轮结构化终态 result 事件则返回 True。"""
+        now = time.monotonic()
+        now_wall = time.time()
+        is_term, is_term_err = _parse_terminal_result(self.engine_id, raw)
+        with self.lock:
+            self.last_activity_at = now
+            self.last_activity_wall = now_wall
+            if self.first_event_at is None and (raw or "").strip():
+                self.first_event_at = now
+            if is_term:
+                self.got_terminal_result = True
+                if self.terminal_result_at is None:
+                    self.terminal_result_at = now
+                self.terminal_result_error = bool(is_term_err)
+                self.active_wait_steps.clear()
+                self.has_async_background = False
+
+        for ev in self.adapter.parse_line(raw):
+            etype = ev.get("type")
+            suppress_ir = False
+            if etype == "session" and ev.get("sessionId"):
+                self.external_session_id = str(ev["sessionId"])
+            elif etype == "message":
+                if ev.get("delta"):
+                    self.message_chunks.append(ev.get("text") or "")
+                else:
+                    self.final_message = str(ev.get("text") or "")
+            elif etype == "usage":
+                ev_prompt = int(ev.get("promptTokens") or ev.get("inputTokens") or 0)
+                ev_in = int(ev.get("inputTokens") or 0)
+                ev_cached = int(ev.get("cachedTokens") or 0)
+                ev_out = int(ev.get("outputTokens") or 0)
+                ev_reason = int(ev.get("reasoningTokens") or 0)
+                is_step_snap = bool(ev.get("isStepSnapshot"))
+                is_cum = bool(ev.get("isCumulative"))
+                if is_step_snap:
+                    if ev_prompt > 0:
+                        self.usage_total["promptTokens"] = ev_prompt
+                        self.usage_total["inputTokens"] = ev_in
+                        self.usage_total["cachedTokens"] = ev_cached
+                        self.has_step_prompt = True
+                    self.usage_total["outputTokens"] += ev_out
+                    self.usage_total["reasoningTokens"] += ev_reason
+                elif is_cum:
+                    if ev_prompt > 0:
+                        self.usage_total["billingPromptTokens"] = ev_prompt
+                        # 仅在未收到分步单次占用时降级采用累计账单，避免多步工具调用将上下文误显为 200%+
+                        if not self.has_step_prompt:
+                            self.usage_total["promptTokens"] = ev_prompt
+                            self.usage_total["inputTokens"] = ev_in
+                            self.usage_total["cachedTokens"] = ev_cached
+                    self.usage_total["outputTokens"] = max(self.usage_total["outputTokens"], ev_out)
+                    self.usage_total["reasoningTokens"] = max(self.usage_total["reasoningTokens"], ev_reason)
+                    if self.has_step_prompt:
+                        # 各步骤用量已实时推送过，跳过末尾累计账单事件以免重复累加实时 Token 计数
+                        suppress_ir = True
+                else:
+                    if ev_prompt > 0:
+                        # promptTokens/cachedTokens 取本轮最新一次请求的实际上下文占用，避免多步循环重复叠加
+                        self.usage_total["promptTokens"] = ev_prompt
+                        self.usage_total["inputTokens"] = ev_in
+                        self.usage_total["cachedTokens"] = ev_cached
+                    self.usage_total["outputTokens"] += ev_out
+                    self.usage_total["reasoningTokens"] += ev_reason
+                if int(ev.get("contextWindow") or 0) > 0:
+                    self.usage_total["contextWindow"] = int(ev["contextWindow"])
+                    self.usage_total["contextWindowSource"] = "cli_reported"
+                if int(ev.get("maxOutputTokens") or 0) > 0:
+                    self.usage_total["maxOutputTokens"] = int(ev["maxOutputTokens"])
+                if ev.get("model"):
+                    self.usage_total["model"] = str(ev["model"])
+            elif etype == "step":
+                self.step_count += 1
+                st_val = str(ev.get("state") or "").strip().lower()
+                tname_ev = str(ev.get("tool") or "").strip()
+                sid_ev = str(ev.get("stepId") or "").strip()
+                ev_args = ev.get("args") if isinstance(ev.get("args"), dict) else None
+                ev_detail = str(ev.get("detail") or "")
+                with self.lock:
+                    if st_val == "running" and _is_wait_capable_tool(tname_ev):
+                        wkey = sid_ev or _normalize_tool_name(tname_ev) or f"wait_{self.step_count}"
+                        if wkey not in self.active_wait_steps:
+                            self.active_wait_steps.add(wkey)
+                            self.wait_step_count += 1
+                    elif st_val in {"completed", "failed"}:
+                        norm_tn = _normalize_tool_name(tname_ev)
+                        if sid_ev and sid_ev in self.active_wait_steps:
+                            self.active_wait_steps.discard(sid_ev)
+                        elif norm_tn and norm_tn in self.active_wait_steps:
+                            self.active_wait_steps.discard(norm_tn)
+                        elif _is_wait_capable_tool(tname_ev) and not sid_ev:
+                            self.active_wait_steps.clear()
+                    # 一旦本轮调用了会派生后台子代理/定时器的工具，即使该工具本身立刻返回 completed，
+                    # 父 CLI 仍会在后台等待子代理回执，自动切入长等待档（直至收到终态 result）。
+                    if _is_async_background_tool(tname_ev, ev_args, ev_detail):
+                        if not self.has_async_background:
+                            self.has_async_background = True
+                            if self.wait_step_count == 0:
+                                self.wait_step_count += 1
+            elif etype == "attention" and ev.get("level") == "error":
+                etxt = str(ev.get("text") or "").strip()
+                if etxt:
+                    if etxt in self.seen_errors:
+                        continue
+                    self.seen_errors.add(etxt)
+                    self.errors.append(etxt)
+            if self.on_ir is not None and not suppress_ir:
+                try:
+                    self.on_ir(ev)
+                except Exception:
+                    pass
+        return is_term
+
+
+def _try_run_agy_warm_turn(
+    *,
+    mcp_endpoint: str,
+    mcp_token: str,
+    payload: dict[str, Any],
+    state: _CliTurnState,
+    should_stop: Callable[[], bool] | None,
+    started_at: float,
+    idle_limit: float,
+    wait_limit: float,
+    wall_limit: float,
+) -> dict[str, Any] | None:
+    """尝试通过宿主机 `/api/v2/cli-engines/warm-turn` 流式复用 AGY 常驻暖进程；不可用或要求降级时返回 None 自动回退单次子进程。"""
+    import http.client
+    from urllib.parse import urlparse
+
+    base = str(mcp_endpoint or "").strip().rstrip("/")
+    if not base.endswith("/mcp-call") or not mcp_token:
+        return None
+    root_url = base[: -len("/mcp-call")]
+    turn_u = urlparse(root_url + "/warm-turn")
+    stop_u = urlparse(root_url + "/warm-stop")
+    host = turn_u.hostname or "127.0.0.1"
+    port = turn_u.port or (443 if turn_u.scheme == "https" else 80)
+    turn_path = turn_u.path or "/api/v2/cli-engines/warm-turn"
+    stop_path = stop_u.path or "/api/v2/cli-engines/warm-stop"
+
+    conn: http.client.HTTPConnection | None = None
+    try:
+        conn = http.client.HTTPConnection(host, port, timeout=15.0)
+        raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        conn.request(
+            "POST",
+            turn_path,
+            body=raw_body,
+            headers={
+                "Content-Type": "application/json; charset=utf-8",
+                "X-Modot-Mcp-Token": mcp_token,
+            },
+        )
+        resp = conn.getresponse()
+        if resp.status != 200:
+            conn.close()
+            return None
+        first_raw = resp.readline()
+        if not first_raw:
+            conn.close()
+            return None
+        try:
+            first_meta = json.loads(first_raw.decode("utf-8", errors="replace").strip())
+        except ValueError:
+            conn.close()
+            return None
+        if not isinstance(first_meta, dict) or not first_meta.get("_modot_warm"):
+            conn.close()
+            return None
+        if first_meta.get("fallback"):
+            conn.close()
+            return None
+    except Exception:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        return None
+
+    warm_hit = bool(first_meta.get("warmHit"))
+    warm_pid = int(first_meta.get("pid") or 0) or None
+    liveness = _CliLivenessTracker(pid=warm_pid, cwd=str(payload.get("cwd") or ""), started_mono=started_at)
+    # 关键修复：服务端响应带 `Connection: close` 时，Python `conn.getresponse()` 会把 `conn.sock` 置为 None，
+    # 并将带 15s 超时的真实底层 socket 移交给 `resp.fp.raw._sock`；必须清掉该 socket 的超时，
+    # 否则模型长思考超过 15 秒就会被误判为 TimeoutError 导致 rc=-1。
+    resp_sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+    for sk in (resp_sock, conn.sock):
+        if sk is not None:
+            try:
+                sk.settimeout(None)
+            except OSError:
+                pass
+
+    end_meta: dict[str, Any] = {}
+    stderr_lines: list[str] = []
+    stream_exc: list[str] = []
+    stop_sent = [False]
+    conv_id = str(payload.get("conversationId") or "")
+
+    def _fire_warm_stop() -> None:
+        stop_sent[0] = True
+        try:
+            sc = http.client.HTTPConnection(host, port, timeout=2.0)
+            sc.request(
+                "POST",
+                stop_path,
+                body=json.dumps(
+                    {"conversationId": conv_id, "engineId": str(payload.get("engineId") or "agy")},
+                    ensure_ascii=False,
+                ).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json; charset=utf-8",
+                    "X-Modot-Mcp-Token": mcp_token,
+                },
+            )
+            sc.getresponse().read()
+            sc.close()
+        except Exception:
+            pass
+        try:
+            resp.close()
+        except Exception:
+            pass
+        for sk in (resp_sock, getattr(conn, "sock", None)):
+            if sk is not None:
+                try:
+                    sk.close()
+                except Exception:
+                    pass
+
+    def _read_stream() -> None:
+        nonlocal warm_hit
+        try:
+            while True:
+                raw_b = resp.readline()
+                if not raw_b:
+                    break
+                line = raw_b.decode("utf-8", errors="replace").rstrip("\r\n")
+                if not line:
+                    continue
+                if line.startswith("{"):
+                    try:
+                        ctrl = json.loads(line)
+                    except ValueError:
+                        ctrl = None
+                    if isinstance(ctrl, dict):
+                        if "_modot_warm_approval_wait" in ctrl:
+                            wait_k = f"warm_appr:{ctrl.get('id', '')}"
+                            with state.lock:
+                                if ctrl.get("_modot_warm_approval_wait"):
+                                    state.active_wait_steps.add(wait_k)
+                                    state.wait_step_count += 1
+                                else:
+                                    state.active_wait_steps.discard(wait_k)
+                            state.touch_activity()
+                            continue
+                        if ctrl.get("_modot_warm_ping"):
+                            # 保活心跳仅用于服务端及时探测断连，绝不重置三层空闲/等待超时计时器
+                            continue
+                        if ctrl.get("_modot_warm_end"):
+                            end_meta.update(ctrl)
+                            break
+                        if ctrl.get("_modot_warm"):
+                            warm_hit = bool(ctrl.get("warmHit"))
+                            continue
+                state.consume_line(line)
+        except Exception as exc:
+            if not stop_sent[0]:
+                stream_exc.append(f"warm stream interrupted ({type(exc).__name__}: {exc})")
+
+    t_out = threading.Thread(target=_read_stream, daemon=True)
+    t_out.start()
+
+    stopped = False
+    timed_out = False
+    timeout_kind = ""
+    try:
+        while t_out.is_alive():
+            if should_stop and should_stop():
+                stopped = True
+                _fire_warm_stop()
+                break
+            now_mono = time.monotonic()
+            last_act, last_wall, in_wait, got_term, term_at, _ = state.snapshot_timing()
+            if got_term and term_at is not None and (now_mono - term_at) >= 1.5:
+                break
+            effective_idle = wait_limit if in_wait else idle_limit
+            liveness.maybe_refresh_baseline(now_mono, effective_idle)
+            if (now_mono - started_at) > wall_limit:
+                timed_out = True
+                timeout_kind = "wall"
+                _fire_warm_stop()
+                break
+            if (now_mono - last_act) > effective_idle:
+                alive, alive_reason = liveness.probe_alive(now_mono=now_mono, since_wall=last_wall)
+                if alive:
+                    state.extend_activity(alive_reason)
+                else:
+                    timed_out = True
+                    timeout_kind = "wait" if in_wait else "idle"
+                    _fire_warm_stop()
+                    break
+            time.sleep(0.05)
+        t_out.join(timeout=0.8)
+    finally:
+        # 若未收到正常 _modot_warm_end 且尚未显式通知停机，主动通知服务端清理孤儿暖进程
+        if not end_meta and not state.got_terminal_result and not stop_sent[0]:
+            _fire_warm_stop()
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    if stream_exc:
+        stderr_lines.extend(stream_exc)
+
+    if isinstance(end_meta.get("stderr"), list):
+        stderr_lines.extend(str(x) for x in end_meta["stderr"] if x)
+    if end_meta.get("error"):
+        stderr_lines.append(str(end_meta["error"]))
+    if end_meta.get("aborted") and not timed_out:
+        stopped = True
+
+    if end_meta.get("ok") is True:
+        rc = 0
+    elif state.got_terminal_result:
+        rc = 1 if state.terminal_result_error else 0
+    elif end_meta.get("eof"):
+        rc = int(end_meta.get("exitCode") if end_meta.get("exitCode") is not None else -1)
+    else:
+        rc = -1
+
+    return {
+        "warmHit": warm_hit,
+        "rc": rc,
+        "stopped": stopped,
+        "timedOut": timed_out,
+        "timeoutKind": timeout_kind,
+        "stderrLines": stderr_lines,
+    }
+
+
+def run_cli_turn(
+    *,
+    engine_id: str,
+    prompt: str,
+    cwd: str | Path,
+    conversation_id: str,
+    run_id: str,
+    model: str = "",
+    effort: str = "",
+    permission_mode: str = "workspace",
+    resume_session_id: str = "",
+    is_supervised_child: bool = False,
+    mcp_endpoint: str = "",
+    mcp_token: str = "",
+    mcp_groups: list[str] | None = None,
+    on_ir: Callable[[dict[str, Any]], None] | None = None,
+    should_stop: Callable[[], bool] | None = None,
+    timeout_sec: float = 600.0,
+    wait_timeout_sec: float = 1800.0,
+    max_wall_sec: float = 7200.0,
+) -> dict[str, Any]:
+    """在受控子进程（或 AGY 会话级常驻暖进程）内执行一轮外部官方 CLI 任务，流式输出 6 原语 IR 并支持三层超时与毫秒级停止。"""
+    cfg = load_config()
+    eid = str(engine_id or "").strip().lower()
+    ecfg = (cfg.get("engines") or {}).get(eid) or {}
+    if not ecfg:
+        ecfg = next((c for c in (cfg.get("customEngines") or []) if str(c.get("id") or "").lower() == eid), {})
+    exe, _ = detect_executable(eid, configured_path=str(ecfg.get("executablePath") or ""))
+    if not exe:
+        return {
+            "ok": False,
+            "code": "cli_not_installed",
+            "error": f"本机尚未检测到 {eid} 可执行文件，请在「设置 → 外部 CLI 引擎」安装或指定路径。",
+        }
+
+    cwd_str = _canonical_cwd(cwd)
+    adapter = get_adapter(eid, cfg)
+    eff_model = (model or "").strip() or str(ecfg.get("defaultModel") or "").strip()
+    if eid == "codex" and eff_model in {"gpt-5.4", "gpt-5.3-codex", "gpt-5-codex", "o3"}:
+        # 避免历史默认或旧绑定残留 ChatGPT 账号不支持的占位模型名
+        avail_ids = {m["id"] for m in adapter.list_models(exe) if m.get("id")}
+        if avail_ids and eff_model not in avail_ids:
+            eff_model = ""
+    eff_effort = (effort or "").strip() or str(ecfg.get("defaultEffort") or "")
+
+    groups = list(mcp_groups) if mcp_groups is not None else enabled_mcp_groups(cfg)
+    if is_supervised_child:
+        # 防套娃硬护栏（max_depth=1）：受监督子会话不暴露跨引擎派单工具组
+        groups = [g for g in groups if g != "supervision"]
+
+    mcp_cmd = None
+    mcp_env = None
+    if mcp_endpoint and mcp_token and groups:
+        py_exe = tool_python() or sys.executable
+        mcp_cmd = [py_exe, "-m", "loop.modot_mcp_server"]
+        mcp_env = {
+            "PYTHONPATH": _modot_pythonpath(),
+            "MODOT_MCP_URL": mcp_endpoint,
+            "MODOT_MCP_TOKEN": mcp_token,
+            "MODOT_CONVERSATION_ID": conversation_id,
+            "MODOT_RUN_ID": run_id,
+            "MODOT_MCP_GROUPS": ",".join(groups),
+        }
+
+    full_prompt = prompt if resume_session_id else (
+        build_runtime_context_preamble(eid, conversation_id, is_supervised_child=is_supervised_child, cwd=cwd_str) + prompt
+    )
+    before_snap = snapshot_workspace_files(cwd_str)
+    extra_read_dirs: list[str] = []
+    if conversation_id:
+        try:
+            att_dir = (W.home().resolve() / "attachments" / str(conversation_id)).resolve()
+            if att_dir.is_dir():
+                extra_read_dirs.append(_canonical_cwd(att_dir))
+        except OSError:
+            pass
+
+    started_at = time.monotonic()
+    idle_limit = max(0.5, float(timeout_sec))
+    wait_limit = max(idle_limit, float(wait_timeout_sec))
+    wall_limit = max(wait_limit, float(max_wall_sec))
+    state = _CliTurnState(
+        engine_id=eid,
+        adapter=adapter,
+        eff_model=eff_model,
+        resume_session_id=resume_session_id,
+        started_at=started_at,
+        on_ir=on_ir,
+    )
+    exec_mode = "oneshot"
+    warm_hit = False
+    stopped = False
+    timed_out = False
+    timeout_kind = ""
+    stderr_lines: list[str] = []
+    rc = -1
+
+    eff_pm_norm = str(permission_mode or "workspace").strip().lower()
+    acp_result: dict[str, Any] | None = None
+    # 「请求批准（ask）」档位下，AGY 与 WorkBuddy 走官方标准 ACP 双向协议，将 CLI 工具审批桥接到 Modot 原生审批卡片
+    if (
+        eff_pm_norm == "ask"
+        and eid in {"agy", "workbuddy"}
+        and bool(conversation_id and run_id)
+        and os.environ.get("MODOT_CLI_ACP_ASK_DISABLED") != "1"
+    ):
+        from .engines.acp_turn import run_acp_approval_turn
+
+        acp_result = run_acp_approval_turn(
+            engine_id=eid,
+            exe=exe,
+            prompt=full_prompt,
+            cwd=cwd_str,
+            conversation_id=conversation_id,
+            run_id=run_id,
+            model=eff_model,
+            resume_session_id=resume_session_id,
+            mcp_bridge_cmd=mcp_cmd,
+            mcp_bridge_env=mcp_env,
+            extra_read_dirs=extra_read_dirs,
+            state=state,
+            should_stop=should_stop,
+            started_at=started_at,
+            idle_limit=idle_limit,
+            wait_limit=wait_limit,
+            wall_limit=wall_limit,
+        )
+
+    warm_result: dict[str, Any] | None = None
+    _warm_engine_enabled = (
+        acp_result is None
+        and os.environ.get("MODOT_CLI_WARM_DISABLED") != "1"
+        and (
+            (
+                eid == "agy"
+                and os.environ.get("MODOT_AGY_WARM_DISABLED") != "1"
+                and os.environ.get("MODOT_AGY_WARM", "1") != "0"
+            )
+            or (
+                eid == "workbuddy"
+                and os.environ.get("MODOT_WORKBUDDY_WARM_DISABLED") != "1"
+                and os.environ.get("MODOT_WORKBUDDY_WARM", "1") != "0"
+            )
+            or (
+                eid == "codex"
+                and os.environ.get("MODOT_CODEX_WARM_DISABLED") != "1"
+                and os.environ.get("MODOT_CODEX_WARM", "1") != "0"
+            )
+        )
+    )
+    if _warm_engine_enabled and mcp_endpoint and mcp_token:
+        warm_result = _try_run_agy_warm_turn(
+            mcp_endpoint=mcp_endpoint,
+            mcp_token=mcp_token,
+            payload={
+                "engineId": eid,
+                "conversationId": conversation_id,
+                "runId": run_id,
+                "prompt": full_prompt,
+                "cwd": cwd_str,
+                "exe": exe,
+                "model": eff_model,
+                "effort": eff_effort,
+                "permissionMode": permission_mode,
+                "resumeSessionId": resume_session_id,
+                "mcpEndpoint": mcp_endpoint,
+                "mcpGroups": groups,
+                "extraReadDirs": extra_read_dirs,
+            },
+            state=state,
+            should_stop=should_stop,
+            started_at=started_at,
+            idle_limit=idle_limit,
+            wait_limit=wait_limit,
+            wall_limit=wall_limit,
+        )
+
+    if acp_result is not None:
+        exec_mode = "acp"
+        rc = int(acp_result.get("rc", -1))
+        stopped = bool(acp_result.get("stopped"))
+        timed_out = bool(acp_result.get("timedOut"))
+        timeout_kind = str(acp_result.get("timeoutKind") or "")
+        stderr_lines.extend(acp_result.get("stderrLines") or [])
+    elif warm_result is not None:
+        exec_mode = "warm"
+        warm_hit = bool(warm_result.get("warmHit"))
+        rc = int(warm_result.get("rc", -1))
+        stopped = bool(warm_result.get("stopped"))
+        timed_out = bool(warm_result.get("timedOut"))
+        timeout_kind = str(warm_result.get("timeoutKind") or "")
+        stderr_lines.extend(warm_result.get("stderrLines") or [])
+    else:
+        temp_files: list[Path] = []
+        cleanup_hooks: list[Callable[[], None]] = []
+        argv, stdin_text = adapter.build_command(
+            exe,
+            prompt=full_prompt,
+            cwd=cwd_str,
+            model=eff_model,
+            effort=eff_effort,
+            permission_mode=permission_mode,
+            resume_session_id=resume_session_id,
+            mcp_bridge_cmd=mcp_cmd,
+            mcp_bridge_env=mcp_env,
+            temp_files=temp_files,
+            cleanup_hooks=cleanup_hooks,
+            extra_read_dirs=extra_read_dirs,
+        )
+
+        env = ensure_subprocess_env(exe, extra_env={"MODOT_CONVERSATION_ID": conversation_id})
+        proc_exited_at: float | None = None
+        finished_by_terminal_result = False
+
+        try:
+            proc = subprocess.Popen(
+                argv,
+                cwd=cwd_str,
+                stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                env=env,
+                creationflags=_CREATE_NO_WINDOW,
+                start_new_session=(not IS_WINDOWS),
+            )
+            if stdin_text is not None and proc.stdin is not None:
+                try:
+                    proc.stdin.write(stdin_text)
+                    proc.stdin.close()
+                except OSError:
+                    pass
+
+            def _drain_stderr():
+                if proc.stderr is None:
+                    return
+                for ln in proc.stderr:
+                    state.touch_activity()
+                    s = ln.rstrip("\r\n")
+                    if s:
+                        stderr_lines.append(s)
+                        if len(stderr_lines) > 200:
+                            del stderr_lines[:50]
+
+            def _read_stdout():
+                if proc.stdout is None:
+                    return
+                for raw in proc.stdout:
+                    state.consume_line(raw)
+
+            t_err = threading.Thread(target=_drain_stderr, daemon=True)
+            t_out = threading.Thread(target=_read_stdout, daemon=True)
+            t_err.start()
+            t_out.start()
+            liveness = _CliLivenessTracker(pid=proc.pid, cwd=cwd_str, started_mono=started_at)
+
+            while proc.poll() is None or t_out.is_alive():
+                if should_stop and should_stop():
+                    stopped = True
+                    _kill_process_tree(proc)
+                    break
+                now_mono = time.monotonic()
+                last_act, last_wall, in_wait, got_term, term_at, term_err = state.snapshot_timing()
+
+                # 1) 防孙进程继承 stdout 挂死：主 CLI 进程已退出时，仅给 1.2s 排空缓冲即收口
+                if proc.poll() is not None:
+                    if proc_exited_at is None:
+                        proc_exited_at = now_mono
+                    if not t_out.is_alive() or (now_mono - proc_exited_at) >= _POST_EXIT_STDOUT_DRAIN_SEC:
+                        break
+
+                # 2) 已收到结构化终态 result 事件但进程迟迟未退出（典型为 MCP/Node 清理阻塞或孙进程占管道），宽限 2.5s 后安全收口
+                if got_term and term_at is not None and (now_mono - term_at) >= _POST_RESULT_EXIT_GRACE_SEC:
+                    finished_by_terminal_result = True
+                    if proc.poll() is None:
+                        _kill_process_tree(proc)
+                    break
+
+                # 3) 三层分级超时 + 进程树/工作区活性复核：普通空闲 (idle_limit) / 子代理或长命令等待 (wait_limit) / 单轮总时长硬上限 (wall_limit)
+                effective_idle = wait_limit if in_wait else idle_limit
+                liveness.maybe_refresh_baseline(now_mono, effective_idle)
+                if (now_mono - started_at) > wall_limit:
+                    timed_out = True
+                    timeout_kind = "wall"
+                    _kill_process_tree(proc)
+                    break
+                if (now_mono - last_act) > effective_idle:
+                    alive, alive_reason = liveness.probe_alive(now_mono=now_mono, since_wall=last_wall)
+                    if alive:
+                        state.extend_activity(alive_reason)
+                    else:
+                        timed_out = True
+                        timeout_kind = "wait" if in_wait else "idle"
+                        _kill_process_tree(proc)
+                        break
+                time.sleep(0.05)
+
+            detached_drain = (proc_exited_at is not None) or finished_by_terminal_result
+            t_out.join(timeout=0.35 if detached_drain else 1.5)
+            t_err.join(timeout=0.25 if detached_drain else 0.8)
+            if finished_by_terminal_result:
+                rc = 1 if state.terminal_result_error else 0
+            else:
+                rc = proc.returncode if proc.returncode is not None else -1
+            # 仅在对应读线程已结束时关闭管道，避免 Windows BufferedReader 跨线程锁死
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            if proc.stdout is not None and not t_out.is_alive():
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            if proc.stderr is not None and not t_err.is_alive():
+                try:
+                    proc.stderr.close()
+                except OSError:
+                    pass
+        finally:
+            for hook in reversed(cleanup_hooks):
+                try:
+                    hook()
+                except Exception:
+                    pass
+            for tf in temp_files:
+                try:
+                    tf.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    usage_total = state.usage_total
+    if int(usage_total.get("contextWindow") or 0) <= 0:
+        cw, cw_src = adapter.resolve_context_window(str(usage_total.get("model") or eff_model))
+        if cw > 0:
+            usage_total["contextWindow"] = cw
+            usage_total["contextWindowSource"] = cw_src
+
+    text_out = state.final_message or "".join(state.message_chunks).strip()
+    after_snap = snapshot_workspace_files(cwd_str)
+    turn_diff = diff_workspace_snapshots(before_snap, after_snap, cwd_str)
+    git_diff = collect_worktree_diff(cwd_str)
+    if git_diff.get("available"):
+        diff_info = git_diff
+    else:
+        diff_info = {k: v for k, v in turn_diff.items() if k != "changes"}
+    turn_changes = turn_diff.get("changes") or []
+    elapsed_sec = round(time.monotonic() - started_at, 2)
+    metrics = {
+        "mode": exec_mode,
+        "warmHit": warm_hit,
+        "firstEventSec": round(state.first_event_at - started_at, 3) if state.first_event_at is not None else None,
+        "elapsedSec": elapsed_sec,
+        "waitSteps": state.wait_step_count,
+        "livenessExtensions": state.liveness_extensions,
+        "timeoutKind": timeout_kind or "",
+    }
+
+    if stopped:
+        return {
+            "ok": False,
+            "stopped": True,
+            "code": "interrupted",
+            "engine": eid,
+            "model": eff_model,
+            "effort": eff_effort,
+            "externalSessionId": state.external_session_id,
+            "text": text_out,
+            "usage": usage_total,
+            "stepCount": state.step_count,
+            "diff": diff_info,
+            "turnChanges": turn_changes,
+            "elapsedSec": elapsed_sec,
+            "metrics": metrics,
+            "error": "已按你的停止请求终止外部 CLI 进程。",
+        }
+    if timed_out:
+        if timeout_kind == "wall":
+            to_err = f"外部 CLI 总运行时长已达上限（{max(1, int(round(wall_limit / 60.0)))} 分钟），已安全暂停并保留现场。"
+        elif timeout_kind == "wait":
+            to_err = f"外部 CLI 在等待子会话或审批期间已超过 {max(1, int(round(wait_limit / 60.0)))} 分钟无新进展，已安全暂停。"
+        else:
+            to_err = f"外部 CLI 连续 {int(round(idle_limit))} 秒无输出活动，已超时并安全终止。"
+        return {
+            "ok": False,
+            "code": "timeout",
+            "timeoutKind": timeout_kind or "idle",
+            "engine": eid,
+            "model": eff_model,
+            "effort": eff_effort,
+            "externalSessionId": state.external_session_id,
+            "text": text_out,
+            "usage": usage_total,
+            "stepCount": state.step_count,
+            "diff": diff_info,
+            "turnChanges": turn_changes,
+            "elapsedSec": elapsed_sec,
+            "metrics": metrics,
+            "error": to_err,
+        }
+    from .engines.approval_bridge import format_headless_permission_error
+    headless_perm_err = format_headless_permission_error(eid, "\n".join(stderr_lines))
+    if headless_perm_err and not text_out:
+        if headless_perm_err not in state.seen_errors:
+            state.seen_errors.add(headless_perm_err)
+            state.errors.append(headless_perm_err)
+            if on_ir is not None:
+                try:
+                    on_ir(ir_attention(headless_perm_err, level="error"))
+                except Exception:
+                    pass
+    ok = (rc == 0) and not (state.errors and not text_out)
+    err_msg = ""
+    if not ok:
+        err_msg = (
+            "; ".join(state.errors)
+            or headless_perm_err
+            or ("\n".join(stderr_lines[-8:]) if stderr_lines else f"{eid} CLI 返回非零退出码 {rc}")
+        )
+    return {
+        "ok": ok,
+        "exitCode": rc,
+        "engine": eid,
+        "model": eff_model,
+        "effort": eff_effort,
+        "externalSessionId": state.external_session_id,
+        "text": text_out,
+        "usage": usage_total,
+        "stepCount": state.step_count,
+        "diff": diff_info,
+        "turnChanges": turn_changes,
+        "elapsedSec": elapsed_sec,
+        "metrics": metrics,
+        **({"error": err_msg[:2000]} if err_msg else {}),
+    }
+
+
+# ─────────────────────────── 会话级引擎绑定辅助 ───────────────────────────
+
+def normalize_engine_binding(raw: dict[str, Any] | None) -> dict[str, Any] | None:
+    """规范化会话绑定的执行引擎配置（api 或 cli）。"""
+    if not isinstance(raw, dict):
+        return None
+    kind = str(raw.get("kind") or "").strip().lower()
+    engine = str(raw.get("engine") or "").strip().lower()
+    if not kind and engine:
+        kind = "cli" if (engine in ENGINE_IDS or engine.startswith("custom")) else "api"
+    if kind not in {"api", "cli"}:
+        return None
+    if kind == "api":
+        out = {
+            "kind": "api",
+            "engine": engine or "modot",
+            "profileId": str(raw.get("profileId") or raw.get("modelProfileId") or "").strip(),
+            "model": str(raw.get("model") or "").strip(),
+            "effort": str(raw.get("effort") or "").strip(),
+        }
+        return out
+    if not engine:
+        return None
+    return {
+        "kind": "cli",
+        "engine": engine,
+        "model": str(raw.get("model") or "").strip(),
+        "effort": str(raw.get("effort") or "").strip(),
+        **({"externalSessionId": str(raw["externalSessionId"]).strip()} if raw.get("externalSessionId") else {}),
+    }
+
+
+def resolve_engine_choice(engine: str = "", model: str = "", effort: str = "") -> dict[str, Any] | None:
+    """把模型或用户传入的 engine / model / effort 参数解析为标准 engineBinding（支持按名称模糊匹配 API 档案，如 'deepseek'）。"""
+    e = str(engine or "").strip().lower()
+    m = str(model or "").strip()
+    ef = str(effort or "").strip()
+    if not e and not m and not ef:
+        return None
+
+    cfg = load_config()
+    custom_ids = {str(c.get("id") or "").lower() for c in (cfg.get("customEngines") or [])}
+    if e in ENGINE_IDS or e in custom_ids:
+        return {"kind": "cli", "engine": e, "model": m, "effort": ef}
+
+    # 别名兼容：比如用户/模型直接传 engine="gemini" 且本机装了 agy
+    if e in {"antigravity"}:
+        return {"kind": "cli", "engine": "agy", "model": m, "effort": ef}
+    if e in {"codebuddy", "cbc"}:
+        return {"kind": "cli", "engine": "workbuddy", "model": m, "effort": ef}
+
+    # API 档案解析（支持传 profile id、档案名或模型名片段，如 "deepseek" / "grok" / "gemini"）
+    from . import models as M
+    store = M.load()
+    profiles = store.get("profiles") or []
+    needle = (m or e).lower()
+    matched = None
+    if needle and needle not in {"api", "modot"}:
+        for p in profiles:
+            if str(p.get("id") or "").lower() == needle:
+                matched = p
+                break
+        if matched is None:
+            for p in profiles:
+                blob = f"{p.get('name', '')} {p.get('model', '')} {p.get('base_url', '')}".lower()
+                if needle in blob:
+                    matched = p
+                    break
+    if matched is not None:
+        return {
+            "kind": "api",
+            "engine": "modot",
+            "profileId": str(matched["id"]),
+            "model": str(matched.get("model") or m),
+            "label": str(matched.get("name") or matched.get("model") or matched["id"]),
+            "effort": ef,
+        }
+    if e in {"api", "modot"}:
+        return {"kind": "api", "engine": "modot", "profileId": "", "model": m, "effort": ef}
+    return None
+
+
+def list_all_engines_summary(*, origin: str = "", include_quota: bool = False, force: bool = False) -> dict[str, Any]:
+    """汇总全部外部 CLI 引擎 + 本机已配置 API 档案 + Modot Local MCP 状态，供前端设置页、左栏与模型自查使用。"""
+    cfg = load_config()
+    target_ids: list[tuple[str, bool]] = [(eid, include_quota) for eid in ENGINE_IDS]
+    for custom in cfg.get("customEngines") or []:
+        cid = str(custom.get("id") or "")
+        if cid:
+            target_ids.append((cid, False))
+    with ThreadPoolExecutor(max_workers=max(1, min(6, len(target_ids)))) as pool:
+        futs = [pool.submit(probe_engine, eid, force=force, include_quota=inc_q) for eid, inc_q in target_ids]
+        cli_rows = [f.result() for f in futs]
+
+    from . import models as M, permissions as _PERM_SUM
+    mstore = M.load()
+    api_roles_cfg = cfg.get("apiRoles") if isinstance(cfg.get("apiRoles"), dict) else {}
+    api_profiles = [
+        {
+            "id": str(p.get("id") or ""),
+            "name": str(p.get("name") or p.get("model") or p.get("id") or ""),
+            "model": str(p.get("model") or ""),
+            "isMain": str(p.get("id") or "") == str(mstore.get("main") or ""),
+            "roleNote": str((api_roles_cfg.get(str(p.get("id") or "")) or {}).get("roleNote") or ""),
+            "costTier": str((api_roles_cfg.get(str(p.get("id") or "")) or {}).get("costTier") or ""),
+        }
+        for p in (mstore.get("profiles") or [])
+        if isinstance(p, dict) and p.get("id")
+    ]
+
+    groups_view = [
+        {
+            "id": gk,
+            "label": gm["label"],
+            "description": gm["description"],
+            "enabled": bool((cfg.get("mcpGroups") or {}).get(gk, gm.get("defaultEnabled"))),
+        }
+        for gk, gm in MODOT_MCP.CAPABILITY_GROUPS.items()
+    ]
+    dispatch_policy = {
+        "inheritParentPermission": _PERM_SUM.inherit_parent_permission(),
+        "allowAutonomousCrossProject": _PERM_SUM.allow_autonomous_cross_project(),
+        "allowAgentCreateProject": _PERM_SUM.allow_agent_create_project(),
+        "maxConcurrentChildren": 8,
+    }
+    return {
+        "ok": True,
+        "engines": cli_rows,
+        "apiProfiles": api_profiles,
+        "mcpGroups": groups_view,
+        "dispatchPolicy": dispatch_policy,
+        "externalMcp": external_mcp_snippets(origin, cfg),
+        "rosterPresets": _all_roster_presets(cfg),
+        "activeRosterPresetId": str(cfg.get("activeRosterPresetId") or ""),
+    }
+

@@ -29,7 +29,7 @@ else{
    try{
     for(let i=0;i<200;i++){if(await win.webContents.executeJavaScript(`!!document.querySelector('#agent-composer')`))break;await new Promise(r=>setTimeout(r,50));}
     const state=await win.webContents.executeJavaScript(`(async()=>({navigation:Array.from(document.querySelectorAll('.builtin-application-navigation button')).map(b=>b.getAttribute('aria-label')),health:await window.workbench.request({path:'/api/health?full=1'}),bootstrap:await window.workbench.request({path:'/api/v2/bootstrap'})}))()`);
-    if(!['对话','工作间'].every(name=>state.navigation.includes(name)) && !['Chat','Workroom'].every(name=>state.navigation.includes(name)))throw Error('Current frontend navigation did not load');
+    if(state.navigation.join('|')!=='对话|工作间|记忆|插件管理')throw Error('Current frontend navigation did not load');
     if(state.health.status!==200||path.resolve(state.health.body.paths.data)!==path.resolve(process.env.HARNESS_DATA))throw Error('Preview backend or data isolation failed');
     if(state.bootstrap.status!==200)throw Error('Native bridge request failed');
     const models=await win.webContents.executeJavaScript(`window.workbench.request({path:'/api/models'})`);

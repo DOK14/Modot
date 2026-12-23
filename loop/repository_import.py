@@ -1,5 +1,4 @@
 """Approved repository checkout in the current project or the selected work folder."""
-# 主要引用方包括 `executor_core.py` 和 `workbench.py`。
 
 from contextlib import closing
 import errno
@@ -854,7 +853,6 @@ def import_project(destination, stopped, permission_revision):
                     raise
                 published = True
 
-            # 项目内导入保存子目录定位，项目外导入登记新项目。两处共用同一检出发布路径。
             if destination.project_id:
                 def publish_in_project(data):
                     publish(destination.target)

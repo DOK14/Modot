@@ -10,6 +10,7 @@ import json
 import os
 import re
 import sys
+from urllib.parse import urlsplit
 
 from . import code_service as C, evidence, workbench as W
 from .tools import Tool
@@ -40,7 +41,7 @@ _PRELOAD_GROUP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "desktop",
         re.compile(
-            r"((?:用|在|打开|启动|操作|操控|帮我点[击一下]*).{0,6}(?:内置浏览器|网页|桌面应用|桌面窗口)|(?:看|读|查|翻|找|发|回)[一下个点]*.{0,4}(?:微信|qq|钉钉|飞书)|(?:看[看下]|查[看下]).{0,6}桌面.{0,6}窗口|computer\s*use|desktop_(?:list_targets|open_page|observe|act|wait))",
+            r"((?:用|在|打开|启动|操作|操控|帮我点[击一下]*).{0,6}(?:内置浏览器|外部浏览器|网页|桌面应用|桌面窗口|(?<![a-z0-9])(?:excel|chrome|edge|firefox|safari)(?![a-z0-9]))|(?:看|读|查|翻|找|发|回)[一下个点]*.{0,4}(?:微信|qq|钉钉|飞书|(?<![a-z0-9])excel(?![a-z0-9]))|(?:看[看下]|查[看下]).{0,6}桌面.{0,6}窗口|computer\s*use|desktop_(?:list_targets|open_page|observe|act|wait))",
             re.I,
         ),
     ),
@@ -86,6 +87,20 @@ _PRELOAD_GROUP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             re.I,
         ),
     ),
+    (
+        "plugins",
+        re.compile(
+            r"((?:用|调[用取]?|通过|走|查[看询]?|列[出举]?|看[看下]?|检查|启用|运行).{0,8}(?:mcp|插件)|(?<![a-z0-9])mcp(?![a-z0-9])|(?:list_plugins|inspect_plugin_tools|call_plugin_tool))",
+            re.I,
+        ),
+    ),
+)
+
+_DESKTOP_EXPLICIT_EXTERNAL_PATTERN = re.compile(
+    r"(微信|钉钉|飞书|外部浏览器|computer\s*use"
+    r"|(?<![a-z0-9])(?:wechat|qq|excel|word|powerpoint|ppt|wps|chrome|edge|firefox|safari)(?![a-z0-9])"
+    r"|desktop_(?:list_targets|open_page|observe|act|wait|request_input))",
+    re.I,
 )
 
 
@@ -96,9 +111,15 @@ _DESKTOP_PLAYBOOK = (
     '用户指明外部窗口且要求不借鼠标时，直接瞄准该窗口；若外部浏览器 documentFound=false 或读不到网页行，如实说明暂未拿到可点网页行。'
     '内置浏览器打开网页（即便 0 标签）直接调 desktop_open_page(url)，需登录时用 desktop_request_input(mode="human_step") 请用户登录后继续，已有标签用 navigate。'
     '点击详情页后须再次 desktop_observe 核对 pageText/contentText 真实正文。'
-    '面对 QQ/微信/Qt/自绘画布：优先 desktop_observe(capture="window"/"region", ocr="auto") 获取相对坐标（relBounds/ocrLines），'
-    '点列表或按钮优先 click_text（含输入框时与 type_text/press_enter 同一调用原子完成），'
-    '长聊天/长列表优先 scroll_read（可直接传 element_id+snapshot_version 或 region_bounds），'
+    '面对微信/QQ/Qt/自绘画布：优先 desktop_observe(capture="window"/"region", ocr="auto")，'
+    '【读内容以原图为准、OCR 仅作点击坐标索引】遇到贴边或 OCR 拆词/错字时直接看截图原图核对；'
+    '【中文输入与发前核对】在自绘输入框打中文时在同一调用里用 click_text/click_at + type_text + select_all/press_enter 原子完成，'
+    '默认走剪贴板粘贴并在回车前读回核对（verify_before_enter=true）；若被拦截（input_verification_failed），先看截图核查输入框内容，切勿盲目重试回车；'
+    '【右键菜单原子连招】需要右键选「撤回/复制/删除」等菜单项时，务必传 right_click_text/right_click + menu_item 在同一次前台借用内完成，切勿拆成两步导致菜单因失焦收起；'
+    '【长记录真翻页】用 scroll_read（支持 pages 最多 20 页，可传 stop_text/stop_regex 翻到目标时间分隔即停，配合 element_id+snapshot_version 或 region_bounds）；'
+    '必须按 stopReason 如实汇报是否翻到目标时间，若 stopReason=scroll_no_effect 或 max_pages_reached 绝不可宣称已读完全部历史；'
+    '需要动作后立即看结果时传 observe_after="window"/"region" 减少往返。'
+    '【实时群聊/私聊代发护栏】在微信/QQ/钉钉/飞书等即时聊天软件中替用户回复时，除非用户明确指令直接发送，默认先模仿用户近期发言长度与口吻给出草稿，经用户确认后再发送。'
     '坐标点击须传 snapshot_version 防窗口变尺寸错点；unexpandedItems（opened=false）或画面中未点开的媒体/文件/卡片须如实说明未打开核验。'
     '标准界面优先 capture="none"，自绘/纯视觉按需 capture="region"/"window"；管理员窗口用 elevated_uac，外部写盘须传 may_write_disk=true 与 save_destination 且不得声称可回滚。'
 )
@@ -170,7 +191,6 @@ def _media_group_metadata(media_tools):
     guide += '需要将成果落盘到项目目录或对 MP4 抽帧自检时，请按需打开 artifacts 工具组使用 read_artifact / export_artifact_to_project。'
     return hint, guide
 
-
 _MEDIA_PLAYBOOK = (
     '生图用 generate_image，生视频用 generate_video，改图（裁剪/缩放/转格式）用 transform_image；'
     '查询本会话所有视频任务或进度省略 operation_id 调 read_video_generation()，取消进行中视频任务用 cancel_video_generation。'
@@ -198,6 +218,59 @@ _SCHEDULES_PLAYBOOK = (
 )
 
 
+def _env_flag(name: str) -> bool:
+    return str(os.environ.get(name) or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_csv(name: str) -> list[str]:
+    return [item.strip() for item in str(os.environ.get(name) or "").split(",") if item.strip()]
+
+
+def _is_loopback_url(url) -> bool:
+    if not isinstance(url, str) or not url:
+        return False
+    parsed = urlsplit(url)
+    return parsed.scheme in {"http", "https"} and (parsed.hostname or "").lower() in {"127.0.0.1", "localhost", "::1"}
+
+
+def _loopback_mcp_plugins(enabled_plugins) -> list[dict]:
+    result = []
+    for row in enabled_plugins or ():
+        if not isinstance(row, dict) or not row.get("remoteEnabled"):
+            continue
+        servers = row.get("servers") or ()
+        if any(isinstance(s, dict) and s.get("supported", True) and _is_loopback_url(s.get("url")) for s in servers):
+            result.append(row)
+    return result
+
+
+def _enabled_plugin_tokens(enabled_plugins) -> list[str]:
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for row in enabled_plugins or ():
+        if not isinstance(row, dict):
+            continue
+        candidates = [row.get("name")]
+        if row.get("remoteEnabled"):
+            for srv in row.get("servers") or ():
+                if isinstance(srv, dict) and srv.get("supported", True):
+                    candidates.append(srv.get("name"))
+        for raw in candidates:
+            name = str(raw or "").strip()
+            key = name.casefold()
+            if len(name) >= 2 and key not in seen:
+                seen.add(key)
+                tokens.append(name)
+    return tokens
+
+
+def _matches_plugin_token(source: str, token: str) -> bool:
+    escaped = re.escape(token)
+    if re.fullmatch(r"[A-Za-z0-9._-]+", token):
+        return bool(re.search(rf"(?<![A-Za-z0-9]){escaped}(?![A-Za-z0-9])", source, re.I))
+    return token.casefold() in source.casefold()
+
+
 def _sanitize_preload_intent_text(text: str) -> str:
     """剔除否定语境、元讨论里的工具组调用示例与括号举例，防止普通对话/自检提示误触发长尾预加载。"""
     s = str(text or "").strip()
@@ -209,20 +282,38 @@ def _sanitize_preload_intent_text(text: str) -> str:
     return s
 
 
-def _infer_preloaded_tool_groups(text: str, available_groups: dict) -> set[str]:
+def _infer_preloaded_tool_groups(
+    text: str,
+    available_groups: dict,
+    *,
+    enabled_plugins=None,
+    host_prefer_mcp: bool | None = None,
+) -> set[str]:
     """根据高置信度显式操作意图提前挂出对应长尾工具组，省掉首轮开抽屉空转；不扩大权限。"""
     source = _sanitize_preload_intent_text(text)
     if not source:
         return set()
+    prefer_mcp = (
+        bool(_env_flag("MODOT_HOST_PREFER_MCP") and _loopback_mcp_plugins(enabled_plugins))
+        if host_prefer_mcp is None
+        else bool(host_prefer_mcp)
+    )
     matched: set[str] = set()
     for group_name, pattern in _PRELOAD_GROUP_PATTERNS:
         if not pattern.search(source):
+            continue
+        if group_name == "desktop" and prefer_mcp and not _DESKTOP_EXPLICIT_EXTERNAL_PATTERN.search(source):
             continue
         if group_name in available_groups:
             matched.add(group_name)
         elif (group_name == "media" and "artifacts" in available_groups
               and set(available_groups["artifacts"]) & {"generate_video", "read_video_generation", "generate_image", "transform_image"}):
             matched.add("artifacts")
+    if "plugins" in available_groups and "plugins" not in matched:
+        for token in _enabled_plugin_tokens(enabled_plugins):
+            if _matches_plugin_token(source, token):
+                matched.add("plugins")
+                break
     # 单句同时命中 >3 个长尾组通常是架构/路线图元讨论而非具体单一操作，交由模型按需开抽屉，避免首轮工具暴涨
     if len(matched) > 3:
         return set()
@@ -292,6 +383,7 @@ class ExecutorCore:
             enabled = plugins.grants(self.session.dir.name)
         except (OSError, ValueError, W.Problem):
             enabled = []  # Unavailable grants cannot expose optional plugin capabilities.
+        self._enabled_plugins = list(enabled)
         if not any(p.get('skillsEnabled') for p in enabled):
             registry.omit({'read_plugin_skill', 'read_plugin_file'})
         if not any(p.get('remoteEnabled') for p in enabled):
@@ -414,32 +506,57 @@ class ExecutorCore:
             imagine_tools.install(registry, self.session, provider)
             if thread.get('projectless') and self.session.run_id:
                 registry.add(Tool('fork_conversation',
-                    '开启一个全新的独立协同会话并立即交接任务（支持同项目、普通会话或跨项目）。'
+                    '开启一个全新的独立协同会话并立即交接任务（支持同项目、普通会话或跨项目，支持指定异构引擎如 agy / codex / workbuddy / deepseek）。'
                     '默认 mode="handoff"（推荐：干净上下文，只带你在 task 中写清的精炼背景、关键文件路径与交付目标，不拖带冗长旧历史）；'
                     '仅在同项目内确实需要冻结继承当前会话历史与工作树时传 mode="fork"。'
-                    'project_id 省略时沿用当前项目；传 "" 或 "none" 创建普通无项目会话；传其他活跃项目 ID 或准确项目名可跨项目交接（跨项目必须用户亲自批准，即使完全访问权限也不例外）。'
-                    'start 默认 true 立即启动运行，设为 false 仅建会话不启动。返回 conversationId、started 与 conversationCard。'
-                    '后续通过 list_project_conversations / read_shared_conversation(wait_ms=...) 追踪实时进度与答复。',
+                    '支持传 engine / model / effort 指定子会话执行的引擎或模型档案（可先调 list_available_engines 核对本机已安装引擎与 API 档案）。'
+                    '同项目跨引擎派单默认开启独立 Git Worktree 隔离（worktree=true），绝不自动合并主分支；防套娃护栏限制 max_depth=1。'
+                    '后续通过 wait_for_conversations 等待完工、inspect_conversation_diff 巡检真实代码改动，再决定验收或 send_to_conversation(rework=true) 打回返工。',
                     dict(type='object', properties=dict(
                         title=dict(type='string', maxLength=100, description='新会话标题（简明辨识，100 字以内）'),
                         task=dict(type='string', description='交给新会话的清晰任务说明、必要背景摘要与关键文件路径'),
                         mode=dict(type='string', enum=['handoff', 'fork'], description='handoff=轻量交接干净上下文（默认，支持跨项目）；fork=同项目冻结历史分支'),
                         project_id=dict(type='string', description='可选：目标项目 ID 或精确项目名；省略沿用当前项目；"" 或 "none" 表示普通无项目会话'),
-                        start=dict(type='boolean', description='可选：是否立即启动首轮执行，默认 true')),
+                        start=dict(type='boolean', description='可选：是否立即启动首轮执行，默认 true'),
+                        engine=dict(type='string', description='可选：目标执行引擎（如 agy / codex / workbuddy / deepseek / API 档案名）'),
+                        model=dict(type='string', description='可选：在目标引擎内指定的具体模型名'),
+                        effort=dict(type='string', description='可选：目标引擎的推理强度（如 low / medium / high / xhigh）'),
+                        worktree=dict(type='boolean', description='可选：是否要求隔离 Git Worktree（指定异构引擎时默认 true）')),
                          required=['title', 'task'], additionalProperties=False),
                     agent_gateway.adapter('conversation-fork'), zone='offflow', kind='lifecycle'))
                 registry.add(Tool('send_to_conversation',
-                    '向另一个已有普通会话发送协同跟进消息或结果反馈（目标会话会标注「由 Modot 从当前会话发来」）。'
+                    '向另一个已有普通会话发送协同跟进消息、监督验收反馈或返工指令（目标会话会标注「由 Modot 从当前会话发来」）。'
                     '同项目内沿用当前权限档位；跨项目发送必须传 cross_project=true 且无论当前权限档位如何都须用户亲自批准。'
-                    '若目标会话正在运行，默认 mode="queued" 安全排队等待其当前轮次结束后续跑，传 mode="steer" 可在步边界温和插入调整。'
-                    '发完后可配合 read_shared_conversation(conversation_id=..., wait_ms=...) 等待对方完成并回读结论。',
+                    '若目标会话已被用户点击「人工接管」，将自动暂停监督器发送以尊重用户接管。'
+                    '打回返工时传 rework=true 以累计返工计数并在左栏高亮标识。',
                     dict(type='object', properties=dict(
                         conversation_id=dict(type='string', description='目标会话 ID（来自 list_project_conversations 或 fork_conversation）'),
-                        message=dict(type='string', description='发送给目标会话的协同内容'),
+                        message=dict(type='string', description='发送给目标会话的协同或返工内容'),
                         cross_project=dict(type='boolean', description='目标会话属于不同项目（含项目与无项目互发）时必须传 true'),
-                        mode=dict(type='string', enum=['queued', 'steer'], description='目标会话忙碌时的投递方式：queued=排在当前轮之后（默认），steer=步边界调整')),
+                        mode=dict(type='string', enum=['queued', 'steer'], description='目标会话忙碌时的投递方式：queued=排在当前轮之后（默认），steer=步边界调整'),
+                        rework=dict(type='boolean', description='可选：本次是否为监督审查后的返工指令（默认 false）')),
                          required=['conversation_id', 'message'], additionalProperties=False),
                     agent_gateway.adapter('conversation-relay'), zone='offflow', kind='lifecycle'))
+                registry.add(Tool('inspect_conversation_diff',
+                    '零侵入巡检目标子会话所在独立 Worktree 或代码目录的真实 Git 改动摘要（+新增 -删除、改动文件清单与精简补丁），不依赖子会话自述。',
+                    dict(type='object', properties=dict(
+                        conversation_id=dict(type='string', description='目标会话 ID'),
+                        max_patch_chars=dict(type='integer', minimum=500, maximum=32000, description='可选：返回补丁最大字符数，默认 8000'),
+                        include_untracked=dict(type='boolean', description='可选：是否列出新增未跟踪文件，默认 true')),
+                         required=['conversation_id'], additionalProperties=False),
+                    agent_gateway.adapter('conversation-diff'), zone='offflow', kind='read', readonly=True))
+                registry.add(Tool('wait_for_conversations',
+                    '宿主原生事件唤醒：零 Token 等待一个或多个子会话完成本轮或进入待审批/待人工状态，无需用 shell sleep 轮询。',
+                    dict(type='object', properties=dict(
+                        conversation_ids=dict(type='array', items=dict(type='string'), minItems=1, maxItems=8, description='要等待的子会话 ID 列表'),
+                        timeout_ms=dict(type='integer', minimum=500, maximum=180000, description='最长等待毫秒数，默认 90000'),
+                        wait_all=dict(type='boolean', description='false=任一完成即返回（默认），true=全部完成再返回')),
+                         required=['conversation_ids'], additionalProperties=False),
+                    agent_gateway.adapter('conversation-wait'), zone='offflow', kind='read', readonly=True))
+                registry.add(Tool('list_available_engines',
+                    '只读查看本机 Modot 当前已检测的外部官方 CLI 引擎（AGY / Codex / WorkBuddy / 自定义 CLI）与已配置 API 模型档案，供跨引擎派单前核对。',
+                    dict(type='object', properties={}, additionalProperties=False),
+                    agent_gateway.adapter('engines-list'), zone='offflow', kind='read', readonly=True))
                 if not thread.get('scheduledRun') and not thread.get('scheduledPlanId'):
                     registry.add(Tool('list_scheduled_tasks',
                         '只读查看本机 Modot 所有定时任务计划、默认时区、当前时间与权限档位；传入 plan_id 可查看该计划最近的运行历史与真实分派状态。',
@@ -638,8 +755,9 @@ class ExecutorCore:
                      required=["path"], additionalProperties=False),
                 open_workroom_file,
                 zone="offflow", kind="read" if self.github.captured.get("status") == "ready" else "meta"))
-            from . import desktop_tools
-            desktop_tools.install(self.session, self.root, registry, self.stop)
+            if not _env_flag("MODOT_DISABLE_DESKTOP_TOOLS"):
+                from . import desktop_tools
+                desktop_tools.install(self.session, self.root, registry, self.stop)
         if self.github.captured.get("status") == "ready" and thread:
             registry.add(Tool("read_current_github_pr",
                 "读取发送消息时所选 GitHub PR 的编号、提交、真实检查状态和可用摘要。"
@@ -667,7 +785,7 @@ class ExecutorCore:
             'subtasks': {n for n in registry.names() if 'subtask' in n},
             'memory': {n for n in registry.names() if 'memory' in n or n in {'remember','propose_learned_habit','compare_memory_choices'}},
             'artifacts': {'publish_artifact','read_artifact','export_artifact_to_project','inspect_project_work'},
-            'history': {'search_conversation_history','read_context_history','read_conversation_dialogue','read_task_requirements','read_action_evidence','read_correction_evidence','read_project_activity','read_discussion_background','list_project_conversations','read_shared_conversation','fork_conversation','send_to_conversation','read_session_usage'},
+            'history': {'search_conversation_history','read_context_history','read_conversation_dialogue','read_task_requirements','read_action_evidence','read_correction_evidence','read_project_activity','read_discussion_background','list_project_conversations','read_shared_conversation','fork_conversation','send_to_conversation','inspect_conversation_diff','wait_for_conversations','list_available_engines','read_session_usage'},
             'workspace': {'manage_worktrees','initialize_code_project','prepare_code_branch','import_public_repository','import_private_repository','download_project_file'},
             'plugins': {n for n in registry.names()
                         if 'plugin' in n or n.startswith('ctx_') or n == 'find_github_repositories'},
@@ -718,9 +836,18 @@ class ExecutorCore:
         core |= advertised & {'inspect_worker_plugins', 'delegate_plugin_worker',
                               'manage_plugin_worker', 'submit_worker_result', 'transcribe_image_batch'}
         selected = set(self.state.get('toolGroups', [])) & set(groups)
-        # 高置信度意图预加载：用户首句已明确指向特定长尾能力（如视频/生图、桌面/浏览器操控、工作树/图谱、断点调试、本地预览、测试工作间）时，
+        enabled_plugins = getattr(self, '_enabled_plugins', ()) or ()
+        host_prefer_mcp = _env_flag("MODOT_HOST_PREFER_MCP") and bool(_loopback_mcp_plugins(enabled_plugins))
+        # 高置信度意图预加载：用户首句已明确指向特定长尾能力（如视频/生图、桌面/浏览器操控、工作树/图谱、断点调试、本地预览、测试工作间、插件 MCP）时，
         # 首轮即提前摆上对应工具组，省去一轮“先开抽屉再等下轮注入定义”的往返延迟，不扩大任何权限，且仍保留 use_tool_group 兜底。
-        preloaded = _infer_preloaded_tool_groups(self._current_demand_text(), groups)
+        preloaded = _infer_preloaded_tool_groups(
+            self._current_demand_text(),
+            groups,
+            enabled_plugins=enabled_plugins,
+            host_prefer_mcp=host_prefer_mcp,
+        )
+        # 宿主可选预加载工具组（如 MODOT_PRELOAD_TOOL_GROUPS=plugins）：仅与当前已注册分组取交集，不扩大权限。
+        preloaded |= set(_env_csv("MODOT_PRELOAD_TOOL_GROUPS")) & set(groups)
         selected |= preloaded
         # Explicit acceptance obligations must remain discoverable on resume.
         from . import delivery_review as D
@@ -947,6 +1074,36 @@ class ExecutorCore:
                 text += (
                     '\n跨多模块只读调研或可拆成独立并行任务时，调 use_tool_group(group="subtasks") 查看可用资源 ID 与细则，'
                     '再派发 create_subtask（调研优先 kind="report"，隔离改码用 kind="code"）；简单读写直接自己完成。'
+                )
+        enabled_plugins = getattr(self, '_enabled_plugins', ()) or ()
+        remote_plugins = [p for p in enabled_plugins if isinstance(p, dict) and p.get('remoteEnabled')]
+        loopback_plugins = _loopback_mcp_plugins(enabled_plugins)
+        if remote_plugins:
+            plugin_entry_hint = (
+                '插件工具已就绪（无需再调 use_tool_group(group="plugins")），若插件索引已给出 plugin_id 与 servers 可直接 inspect_plugin_tools → call_plugin_tool'
+                if 'plugins' in active_groups else
+                '按需调 use_tool_group(group="plugins") 加载后，经 inspect_plugin_tools → call_plugin_tool 调用'
+            )
+            text += (
+                '\n【MCP 插件优先于桌面操控】本轮存在已启用的 MCP 插件；遇到其覆盖域内的结构化查询与应用内控制时，'
+                f'优先通过对应域的 MCP 插件完成（{plugin_entry_hint}）；'
+                '仅当无对应 MCP 工具，或确需操作外部无 API 客户端窗口时，才退回 desktop 工具。'
+            )
+            if _env_flag("MODOT_HOST_PREFER_MCP") and loopback_plugins:
+                host_app = str(os.environ.get("MODOT_HOST_APP_NAME") or "").strip() or "当前宿主应用"
+                configured_names = _env_csv("MODOT_HOST_MCP_PLUGINS")
+                enabled_loopback_names = [str(p.get("name") or "").strip() for p in loopback_plugins if p.get("name")]
+                preferred_names = [n for n in configured_names if n in enabled_loopback_names] or configured_names or enabled_loopback_names
+                plugin_label = "、".join(preferred_names) if preferred_names else "宿主回环 MCP 插件"
+                external_tail = (
+                    '仅在用户明确要求操作外部第三方桌面窗口（如微信、QQ、Excel、外部浏览器）时，才允许按需使用 desktop 工具。'
+                    if 'desktop_list_targets' in advertised_tools else
+                    '当前宿主已禁用外部桌面自动化工具，请完全通过回环 MCP 插件与常规工具完成任务。'
+                )
+                text += (
+                    f'\n【嵌入式宿主边界（{host_app}）】当前 Modot 内嵌运行于「{host_app}」中。'
+                    f'凡操作「{host_app}」自身的页面、控件、主题/导航切换或工作台数据，禁止走 Computer Use（desktop_* 截图点鼠），'
+                    f'必须走对应的本机回环 MCP 插件（{plugin_label}）；{external_tail}'
                 )
         if 'desktop_list_targets' in advertised_tools and 'desktop_list_targets' in budget_groups.get('desktop', ()):
             if 'desktop' in active_groups:

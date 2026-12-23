@@ -18,7 +18,6 @@ NAMES = {'remember', 'organize_memory_fact', 'read_memory_tree', 'record_memory_
 _adapters = ScopedRegistry()
 
 
-# 宿主注册受信任的适配器工厂。插件目录里的声明由 declaration 单独验证。
 def register_adapter(name, factory):
     if not isinstance(name, str) or not name or not callable(factory):
         raise ValueError('Memory adapter requires a name and factory')
@@ -135,7 +134,6 @@ class Lease:
         self.session, self.model, self.historical = session, model, historical
         self.adapter = factory(self) if factory else None
 
-    # 运行中的读写继续核对所选实现与启用代次。只读历史经过原适配器和原包指纹的检查。
     def check(self):
         if not self.factory or _adapters.resolve().get(self.identity['adapter']) is not self.factory:
             raise W.Problem('memory_unavailable', '记忆实现未注册或已撤销；主任务可正常继续', 409)
@@ -215,7 +213,6 @@ def acquire(ident=None, *, session=None, model=False, identity=None, historical=
     return lease
 
 
-# 同一轮请求复用绑定的实现。启停或替换后，原绑定由 Lease.check 判定为已撤销。
 def request_lease(session):
     lease = getattr(session, 'memory_provider', None)
     if lease is None:

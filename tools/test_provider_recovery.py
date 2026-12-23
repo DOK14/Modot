@@ -1,14 +1,18 @@
 """Actual HTTP failure injection through the production response boundary."""
 import json
+import os
 import tempfile
 import threading
 import time
 import unittest
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import quote
 from unittest.mock import patch
+from loop.context_inspection import request_owner
 from loop.provider import OpenAICompatProvider, Msg, ProviderError, Interrupted, FallbackProvider
+from loop.session import Session
 
 OK = b'data: {"choices":[{"delta":{"content":"recovered"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
 
@@ -303,6 +307,666 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(reply.tool_calls[0]["id"], "call_1")
         self.assertEqual(reply.tool_calls[0]["name"], "read_file")
         self.assertEqual(reply.tool_calls[0]["args"], {"path": "a.py"})
+
+
+class _ScriptedHttpServer:
+    """Real local ThreadingHTTPServer sending genuine status codes, SSE frames, and keep-alives."""
+
+    def __init__(self, script):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        self.script = list(script)
+        self.requests = []
+        self.lock = threading.Lock()
+        self.stop_event = threading.Event()
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw = self.rfile.read(length) if length else b""
+                with outer.lock:
+                    idx = len(outer.requests)
+                    outer.requests.append(json.loads(raw.decode("utf-8")) if raw else {})
+                    step = outer.script[min(idx, len(outer.script) - 1)]
+                try:
+                    step(self, idx, outer.stop_event)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    pass
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.thread = threading.Thread(
+            target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
+        self.thread.start()
+
+    @property
+    def base_url(self):
+        return f"http://127.0.0.1:{self.server.server_port}/v1"
+
+    def close(self):
+        self.stop_event.set()
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+
+class _FastResetTcpServer:
+    """Real local TCP socket that immediately resets connections via SO_LINGER=0."""
+
+    def __init__(self):
+        import socket
+        import struct
+
+        self._struct = struct
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.sock.settimeout(0.05)
+        self.port = self.sock.getsockname()[1]
+        self.stop_event = threading.Event()
+        self.accepts = 0
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self):
+        import socket
+
+        while not self.stop_event.is_set():
+            try:
+                conn, _ = self.sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            self.accepts += 1
+            try:
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, self._struct.pack("hh", 1, 0))
+            except OSError:
+                pass
+            conn.close()
+
+    @property
+    def base_url(self):
+        return f"http://127.0.0.1:{self.port}/v1"
+
+    def close(self):
+        self.stop_event.set()
+        self.sock.close()
+        self.thread.join(timeout=1)
+
+
+def _sse(obj):
+    return ("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode("utf-8")
+
+
+class ProviderWaitRecoveryHttpTests(unittest.TestCase):
+    """Real local HTTP end-to-end tests for progress tracking, hanging errors, and recovery budgets."""
+
+    def _provider(self, base_url, *, timeout=3.0, idle=0.25, recovery=0.55, retries=1,
+                  first_chunk_timeout=None, error_body_timeout=0.35, model="models/gemini-4-neon",
+                  api_key="fixture-secret-credential-98765"):
+        pv = OpenAICompatProvider(base_url=base_url, api_key=api_key, model=model)
+        pv.timeout = timeout
+        pv.stream_idle_timeout = idle
+        pv.first_chunk_timeout = first_chunk_timeout
+        pv.error_body_timeout = error_body_timeout
+        pv.recovery_seconds = recovery
+        pv.retries = retries
+        pv.wait_for_network = True
+        pv.network_recovery_seconds = None
+        return pv
+
+    def _session(self, root: Path):
+        import uuid
+
+        s = Session(root)
+        s.run_id = uuid.uuid4().hex
+        s.request_context_limit = 131072
+        return s
+
+    def test_sent_then_disconnected_is_bounded_but_can_reconnect(self):
+        def drop(h, idx, stop):
+            h.close_connection = True
+
+        def ok(h, idx, stop):
+            h.send_response(200)
+            h.end_headers()
+            h.wfile.write(OK)
+
+        for recover in (False, True):
+            with self.subTest(recover=recover), tempfile.TemporaryDirectory() as td:
+                srv = _ScriptedHttpServer([drop] * 4 + ([ok] if recover else []))
+                self.addCleanup(srv.close)
+                sess = self._session(Path(td))
+                pv = self._provider(srv.base_url, retries=1, recovery=1 if recover else .35)
+                with patch("loop.provider.backoff", return_value=.05), request_owner(sess, "executor"):
+                    def call():
+                        return pv.chat_stream([Msg("user", "go")], [], should_stop=lambda: len(srv.requests) >= 12)
+                    if recover:
+                        self.assertEqual(call().text, "recovered")
+                        self.assertEqual(len(srv.requests), 5)
+                    else:
+                        with self.assertRaises(ProviderError) as result:
+                            call()
+                        self.assertEqual(result.exception.kind, "recovery_exhausted")
+                rows = [json.loads(line) for line in sess.events_path.read_text("utf8").splitlines()]
+                events = [r for r in rows if r["act"] == "provider_recovery"]
+                self.assertEqual(events[-1]["state"], "recovered" if recover else "exhausted")
+                self.assertEqual(events[-1]["attempt"], len(srv.requests))
+                self.assertTrue(events[0]["requestSent"])
+                self.assertEqual(events[0]["stage"], "awaiting_first_chunk")
+
+    def test_request_deadline_during_hanging_http_error_finishes_observation(self):
+        def hang(h, idx, stop):
+            h.send_response(403)
+            h.send_header("Content-Length", "512")
+            h.end_headers()
+            stop.wait(2)
+
+        srv = _ScriptedHttpServer([hang])
+        self.addCleanup(srv.close)
+        with tempfile.TemporaryDirectory() as td:
+            sess = self._session(Path(td))
+            pv = self._provider(srv.base_url, error_body_timeout=1.5)
+            with request_owner(sess, "executor"), self.assertRaises(ProviderError) as result:
+                pv.chat_stream([Msg("user", "go")], [], request_timeout=.3)
+            self.assertEqual(result.exception.kind, "request_deadline")
+            self.assertEqual(len(srv.requests), 1)
+            snapshot, = (sess.dir / "model-responses").glob("*.json")
+            row = json.loads(snapshot.read_text("utf8"))
+            self.assertEqual(row["state"], "error")
+            self.assertEqual(row["error"]["httpStatus"], 403)
+            self.assertEqual(row["error"]["kind"], "request_deadline")
+
+    def test_slow_ttfb_and_chunked_tool_arguments_succeed_once(self):
+        from loop.loop import run as loop_run
+        from loop.policy import Policy
+        from loop.tools import Registry, Tool
+
+        def step_tool(h, idx, stop):
+            stop.wait(0.22)
+            h.send_response(200)
+            h.send_header("Content-Type", "text/event-stream")
+            h.end_headers()
+            h.wfile.write(_sse({"choices": [{"index": 0, "delta": {"content": "正在写入。"}}]}))
+            h.wfile.flush()
+            args_full = json.dumps({"path": "slow.txt", "content": "HELLO-SLOW-ARGS"})
+            for i, chunk in enumerate((args_full[:12], args_full[12:26], args_full[26:])):
+                tc = {"index": 0, "function": {"arguments": chunk}}
+                if i == 0:
+                    tc.update({"id": "call_slow_1", "type": "function"})
+                    tc["function"]["name"] = "write_file"
+                h.wfile.write(_sse({"choices": [{"index": 0, "delta": {"tool_calls": [tc]},
+                                                 "finish_reason": "tool_calls" if i == 2 else None}]}))
+                h.wfile.flush()
+                if i < 2:
+                    stop.wait(0.14)
+            h.wfile.write(b"data: [DONE]\n\n")
+            h.wfile.flush()
+
+        def step_done(h, idx, stop):
+            h.send_response(200)
+            h.send_header("Content-Type", "text/event-stream")
+            h.end_headers()
+            h.wfile.write(_sse({"choices": [{"index": 0, "delta": {"content": "写入完成。"}, "finish_reason": "stop"}]}))
+            h.wfile.write(b"data: [DONE]\n\n")
+            h.wfile.flush()
+
+        srv = _ScriptedHttpServer([step_tool, step_done])
+        self.addCleanup(srv.close)
+        with tempfile.TemporaryDirectory() as td:
+            sess = self._session(Path(td) / "slow")
+            writes = []
+
+            def do_write(path, content):
+                writes.append((path, content))
+                (Path(td) / path).write_text(content, encoding="utf-8")
+                return {"ok": True, "path": path}
+
+            reg = Registry()
+            reg.add(Tool(
+                "write_file", "write",
+                {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                 "required": ["path", "content"]},
+                do_write, "switchable", danger=False, kind="write",
+            ))
+            pv = self._provider(srv.base_url, idle=0.25, recovery=0.6, retries=2)
+            out = loop_run("Write slow.txt", pv, reg, lambda: {"ok": True},
+                           session=sess, executor_only=True, allow_danger=True,
+                           policy=Policy("workspace", root=Path(td)), on_delta=lambda k, v: None)
+            self.assertEqual(out["status"], "success")
+            self.assertEqual(len(srv.requests), 2)
+            self.assertEqual(writes, [("slow.txt", "HELLO-SLOW-ARGS")],
+                             sess.events_path.read_text(encoding="utf-8"))
+            self.assertEqual((Path(td) / "slow.txt").read_text(encoding="utf-8"), "HELLO-SLOW-ARGS")
+
+    def test_http_400_401_403_no_retry_redacted_and_hanging_error_body_interruptible_and_bounded(self):
+        secret = "fixture-secret-credential-98765"
+        for code, expected_kind in ((400, "bad_request"), (401, "auth"), (403, "auth")):
+            def make_step(c):
+                def step(h, idx, stop):
+                    body = json.dumps({"error": {"code": f"E{c}", "message": f"Denied Bearer {secret}"}}).encode()
+                    h.send_response(c)
+                    h.send_header("Content-Type", "application/json")
+                    h.send_header("Content-Length", str(len(body)))
+                    h.end_headers()
+                    h.wfile.write(body)
+                    h.wfile.flush()
+                return step
+
+            srv = _ScriptedHttpServer([make_step(code)])
+            try:
+                pv = self._provider(srv.base_url, api_key=secret)
+                with self.assertRaises(ProviderError) as ctx:
+                    pv.chat_stream([Msg("user", "hi")], [])
+                self.assertEqual(ctx.exception.kind, expected_kind)
+                self.assertEqual(ctx.exception.status, code)
+                self.assertEqual(len(srv.requests), 1)
+                self.assertNotIn(secret, str(ctx.exception) + getattr(ctx.exception, "upstream_detail", ""))
+            finally:
+                srv.close()
+
+        # Correctable 400 output_limit still recovers cleanly.
+        def step_output_limit(h, idx, stop):
+            body = json.dumps({"error": {"code": "max_output_tokens_exceeded",
+                                         "message": "max_tokens exceeds 4096"}}).encode()
+            h.send_response(400)
+            h.send_header("Content-Type", "application/json")
+            h.send_header("Content-Length", str(len(body)))
+            h.end_headers()
+            h.wfile.write(body)
+            h.wfile.flush()
+
+        def step_ok(h, idx, stop):
+            h.send_response(200)
+            h.send_header("Content-Type", "text/event-stream")
+            h.end_headers()
+            h.wfile.write(_sse({"choices": [{"index": 0, "delta": {"content": "恢复成功"}, "finish_reason": "stop"}]}))
+            h.wfile.write(b"data: [DONE]\n\n")
+            h.wfile.flush()
+
+        srv_fix = _ScriptedHttpServer([step_output_limit, step_ok])
+        self.addCleanup(srv_fix.close)
+        pv_fix = self._provider(srv_fix.base_url)
+        with patch("loop.provider._recover_context", side_effect=lambda p, b, e, a, c: b if e.kind == "output_limit" and a == 0 else None):
+            rep = pv_fix.chat_stream([Msg("user", "hi")], [])
+            self.assertEqual(rep.text, "恢复成功")
+            self.assertEqual(len(srv_fix.requests), 2)
+
+        # Hanging 403 error body: Stop interrupts quickly; without Stop it bounds on error_body_timeout.
+        def step_403_hang(h, idx, stop):
+            h.send_response(403)
+            h.send_header("Content-Type", "application/json")
+            h.send_header("Content-Length", "4096")
+            h.end_headers()
+            h.wfile.write(f'{{"error":{{"message":"forbidden {secret}'.encode())
+            h.wfile.flush()
+            stop.wait(2.5)
+
+        srv_hang = _ScriptedHttpServer([step_403_hang])
+        self.addCleanup(srv_hang.close)
+        pv_stop = self._provider(srv_hang.base_url, timeout=2.5, error_body_timeout=1.5, api_key=secret)
+        t0 = time.monotonic()
+        with self.assertRaises(Interrupted):
+            pv_stop.chat_stream([Msg("user", "hi")], [], should_stop=lambda: time.monotonic() - t0 >= 0.12)
+        self.assertLess(time.monotonic() - t0, 0.7)
+        self.assertEqual(len(srv_hang.requests), 1)
+
+        srv_hang2 = _ScriptedHttpServer([step_403_hang])
+        self.addCleanup(srv_hang2.close)
+        pv_bound = self._provider(srv_hang2.base_url, timeout=2.5, error_body_timeout=0.3, api_key=secret)
+        t0 = time.monotonic()
+        with self.assertRaises(ProviderError) as ctx:
+            pv_bound.chat_stream([Msg("user", "hi")], [])
+        elapsed = time.monotonic() - t0
+        self.assertEqual(ctx.exception.kind, "auth")
+        self.assertEqual(ctx.exception.status, 403)
+        self.assertLess(elapsed, 1.2)
+        self.assertEqual(len(srv_hang2.requests), 1)
+        self.assertNotIn(secret, str(ctx.exception) + getattr(ctx.exception, "upstream_detail", ""))
+
+    def test_normal_l0_without_request_timeout_distinguishes_no_first_chunk_heartbeat_and_midstream_stall(self):
+        # 1) Sent request body, no headers/first chunk -> no_first_chunk (bounded even with wait_for_network=True)
+        def step_silent(h, idx, stop):
+            stop.wait(2.0)
+
+        # 2) Headers + keep-alive comments + empty frames only -> heartbeat_timeout
+        def step_heartbeat_only(h, idx, stop):
+            h.send_response(200)
+            h.send_header("Content-Type", "text/event-stream")
+            h.end_headers()
+            end = time.monotonic() + 2.0
+            i = 0
+            while time.monotonic() < end and not stop.is_set():
+                if i % 2 == 0:
+                    h.wfile.write(b": keep-alive\n\n")
+                else:
+                    h.wfile.write(_sse({"choices": [{"index": 0, "delta": {}}]}))
+                h.wfile.flush()
+                i += 1
+                stop.wait(0.05)
+
+        # 3) Partial tool call then keep-alives -> incomplete_stream (heartbeatOnly=True)
+        def step_midstream_hb(h, idx, stop):
+            h.send_response(200)
+            h.send_header("Content-Type", "text/event-stream")
+            h.end_headers()
+            h.wfile.write(_sse({"choices": [{"index": 0, "delta": {"tool_calls": [
+                {"index": 0, "id": "c_part", "type": "function",
+                 "function": {"name": "write_file", "arguments": "{\"path\":\"half.txt\""}}
+            ]}}]}))
+            h.wfile.flush()
+            end = time.monotonic() + 2.0
+            while time.monotonic() < end and not stop.is_set():
+                h.wfile.write(b": keep-alive\n\n")
+                h.wfile.flush()
+                stop.wait(0.05)
+
+        cases = [
+            ("silent", step_silent, "no_first_chunk", "awaiting_first_chunk", False),
+            ("heartbeat", step_heartbeat_only, "heartbeat_timeout", "awaiting_first_chunk", True),
+            ("midstream", step_midstream_hb, "incomplete_stream", "streaming", True),
+        ]
+        for name, fn, expected_kind, expected_stage, expect_hb in cases:
+            with self.subTest(case=name):
+                srv = _ScriptedHttpServer([fn])
+                try:
+                    with tempfile.TemporaryDirectory() as td:
+                        sess = self._session(Path(td) / name)
+                        deltas = []
+                        pv = self._provider(srv.base_url, timeout=3.0, idle=0.22, recovery=1.2, retries=1)
+                        with patch("loop.provider.backoff", return_value=0.04), request_owner(sess, "executor"):
+                            with self.assertRaises(ProviderError) as ctx:
+                                # Normal L0 path: request_timeout is NOT passed (None).
+                                pv.chat_stream([Msg("user", "go")], [], should_stop=lambda: False,
+                                               on_delta=lambda k, v: deltas.append((k, v)))
+                        self.assertEqual(ctx.exception.kind, "recovery_exhausted")
+                        self.assertEqual(len(srv.requests), 2)
+                        rows = [json.loads(line) for line in sess.events_path.read_text(encoding="utf-8").splitlines()]
+                        recs = [r for r in rows if r.get("act") == "provider_recovery"]
+                        self.assertEqual([r["state"] for r in recs], ["waiting", "exhausted"])
+                        self.assertEqual(recs[-1]["errorKind"], expected_kind)
+                        self.assertEqual(recs[-1]["stage"], expected_stage)
+                        self.assertTrue(recs[-1]["requestSent"])
+                        if expect_hb:
+                            self.assertTrue(recs[-1].get("heartbeatOnly"))
+                        if name == "midstream":
+                            interrupted = [v for k, v in deltas if k == "interrupted"]
+                            self.assertEqual(interrupted, ["", "exhausted"])
+                finally:
+                    srv.close()
+
+    def test_incident_32575d_deadline_preserved_across_network_errors_and_attempt10_not_killed(self):
+        # Path A: stream stall -> multiple fast TCP RSTs -> original recovery deadline is NOT cleared on network switch.
+        def attempt1_stall(h, idx, stop):
+            h.send_response(200)
+            h.send_header("Content-Type", "text/event-stream")
+            h.end_headers()
+            h.wfile.write(_sse({"choices": [{"index": 0, "delta": {"content": "准备编辑"}}]}))
+            h.wfile.write(_sse({"choices": [{"index": 0, "delta": {"tool_calls": [
+                {"index": 0, "id": "c1", "type": "function",
+                 "function": {"name": "write_file", "arguments": "{\"path\":\"a.txt\""}}
+            ]}}]}))
+            h.wfile.flush()
+            stop.wait(2.0)
+
+        srv = _ScriptedHttpServer([attempt1_stall])
+        rst = _FastResetTcpServer()
+        self.addCleanup(srv.close)
+        self.addCleanup(rst.close)
+        with tempfile.TemporaryDirectory() as td:
+            sess = self._session(Path(td) / "pause")
+            pv = self._provider(srv.base_url, timeout=3.0, idle=0.22, recovery=0.45, retries=2)
+            orig_open = pv._opener.open
+            calls = {"n": 0}
+
+            def switch_after_first(req, *args, **kwargs):
+                calls["n"] += 1
+                if calls["n"] >= 2:
+                    req.full_url = rst.base_url + "/chat/completions"
+                return orig_open(req, *args, **kwargs)
+
+            pv._opener.open = switch_after_first
+            t0 = time.monotonic()
+            with patch("loop.provider.backoff", return_value=0.14), request_owner(sess, "executor"):
+                with self.assertRaises(ProviderError) as ctx:
+                    pv.chat_stream([Msg("user", "edit")], [], should_stop=lambda: False)
+            elapsed = time.monotonic() - t0
+            self.assertEqual(ctx.exception.kind, "recovery_exhausted")
+            self.assertLess(elapsed, 1.2)
+            rows = [json.loads(line) for line in sess.events_path.read_text(encoding="utf-8").splitlines()]
+            recs = [r for r in rows if r.get("act") == "provider_recovery"]
+            self.assertEqual(recs[0]["errorKind"], "incomplete_stream")
+            self.assertEqual(recs[-1]["state"], "exhausted")
+            self.assertEqual(sum(1 for r in recs if r["state"] == "exhausted"), 1)
+            self.assertLessEqual(calls["n"], 5)
+
+        # Path B (Attempt 10): resumed attempt streams valid tool chunks past recovery_seconds and completes intact.
+        def attempt_resumed_valid(h, idx, stop):
+            h.send_response(200)
+            h.send_header("Content-Type", "text/event-stream")
+            h.end_headers()
+            stop.wait(0.12)
+            h.wfile.write(_sse({"choices": [{"index": 0, "delta": {"tool_calls": [
+                {"index": 0, "id": "c10", "type": "function",
+                 "function": {"name": "write_file", "arguments": "{\"path\":\"ok.txt\","}}
+            ]}}]}))
+            h.wfile.flush()
+            for chunk in ['"content":', '"saved-', *'across-deadline', '"}']:
+                stop.wait(0.12)
+                h.wfile.write(_sse({"choices": [{"index": 0, "delta": {"tool_calls": [
+                    {"index": 0, "function": {"arguments": chunk}}
+                ]}}]}))
+                h.wfile.flush()
+            h.wfile.write(_sse({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}))
+            h.wfile.write(b"data: [DONE]\n\n")
+            h.wfile.flush()
+
+        for resume in (True, False):
+            with self.subTest(resume=resume), tempfile.TemporaryDirectory() as td:
+                last = attempt_resumed_valid if resume else attempt1_stall
+                srv2 = _ScriptedHttpServer([attempt1_stall, attempt1_stall, last])
+                self.addCleanup(srv2.close)
+                sess = self._session(Path(td) / "attempt10")
+                pv = self._provider(srv2.base_url, idle=.35, recovery=2, retries=2)
+                orig_open = pv._opener.open
+                attempts = []
+
+                def route(req, *args, **kwargs):
+                    attempts.append(len(attempts) + 1)
+                    if 2 <= len(attempts) <= 8:
+                        # Reset during TLS negotiation, before the HTTP body can be sent.
+                        req.full_url = rst.base_url.replace("http:", "https:") + "/chat/completions"
+                    return orig_open(req, *args, **kwargs)
+
+                pv._opener.open = route
+                with patch("loop.provider.backoff", return_value=.04), request_owner(sess, "executor"):
+                    if resume:
+                        reply = pv.chat_stream([Msg("user", "edit")], [], should_stop=lambda: False)
+                        self.assertEqual(len(reply.tool_calls), 1)
+                        self.assertEqual(reply.tool_calls[0]["args"],
+                                         {"path": "ok.txt", "content": "saved-across-deadline"})
+                    else:
+                        with self.assertRaises(ProviderError) as result:
+                            pv.chat_stream([Msg("user", "edit")], [], should_stop=lambda: False)
+                        self.assertEqual(result.exception.kind, "recovery_exhausted")
+                rows = [json.loads(line) for line in sess.events_path.read_text("utf8").splitlines()]
+                recs = [r for r in rows if r["act"] == "provider_recovery"]
+                self.assertEqual([r["attempt"] for r in recs], list(range(1, 11)))
+                self.assertEqual(len({r["requestId"] for r in recs}), 1)
+                self.assertEqual([r["errorKind"] for r in recs[:-1]],
+                                 ["incomplete_stream"] + ["network"] * 7 + ["incomplete_stream"])
+                self.assertEqual([r["attempt"] for r in rows if r["act"] == "model_request_sent"], [1, 9, 10])
+                self.assertEqual(len(srv2.requests), 3)
+                self.assertEqual(recs[-1]["state"], "recovered" if resume else "exhausted")
+                if resume:
+                    self.assertGreater(recs[-1]["recoveryElapsedMs"], 2000)
+
+    def test_prior_write_plus_incomplete_tool_pause_and_resume_with_model_switch_never_replays(self):
+        import uuid
+        from loop.loop import run as loop_run
+        from loop.policy import Policy
+        from loop.tools import Registry, Tool
+
+        def s_alpha(h, idx, stop):
+            h.send_response(200)
+            h.send_header("Content-Type", "text/event-stream")
+            h.end_headers()
+            args = json.dumps({"path": "alpha.txt", "content": "ALPHA-V1"})
+            h.wfile.write(_sse({"choices": [{"index": 0, "delta": {"tool_calls": [
+                {"index": 0, "id": "call_alpha", "type": "function",
+                 "function": {"name": "write_file", "arguments": args}}
+            ]}, "finish_reason": "tool_calls"}]}))
+            h.wfile.write(b"data: [DONE]\n\n")
+            h.wfile.flush()
+
+        def s_partial_beta(h, idx, stop):
+            h.send_response(200)
+            h.send_header("Content-Type", "text/event-stream")
+            h.end_headers()
+            h.wfile.write(_sse({"choices": [{"index": 0, "delta": {"tool_calls": [
+                {"index": 0, "id": "call_beta_bad", "type": "function",
+                 "function": {"name": "write_file", "arguments": "{\"path\":\"beta.txt\""}}
+            ]}}]}))
+            h.wfile.flush()
+            stop.wait(1.5)
+
+        def s_beta_ok(h, idx, stop):
+            h.send_response(200)
+            h.send_header("Content-Type", "text/event-stream")
+            h.end_headers()
+            args = json.dumps({"path": "beta.txt", "content": "BETA-V1"})
+            h.wfile.write(_sse({"choices": [{"index": 0, "delta": {"tool_calls": [
+                {"index": 0, "id": "call_beta_ok", "type": "function",
+                 "function": {"name": "write_file", "arguments": args}}
+            ]}, "finish_reason": "tool_calls"}]}))
+            h.wfile.write(b"data: [DONE]\n\n")
+            h.wfile.flush()
+
+        def s_done(h, idx, stop):
+            h.send_response(200)
+            h.send_header("Content-Type", "text/event-stream")
+            h.end_headers()
+            h.wfile.write(_sse({"choices": [{"index": 0, "delta": {"content": "全部完成。"}, "finish_reason": "stop"}]}))
+            h.wfile.write(b"data: [DONE]\n\n")
+            h.wfile.flush()
+
+        srv = _ScriptedHttpServer([s_alpha, s_partial_beta, s_partial_beta, s_beta_ok, s_done])
+        self.addCleanup(srv.close)
+        with tempfile.TemporaryDirectory() as td:
+            sess = Session(Path(td) / "resume")
+            sess.request_context_limit = 131072
+            writes = []
+
+            def do_write(path, content):
+                writes.append((path, content))
+                (Path(td) / path).write_text(content, encoding="utf-8")
+                return {"ok": True, "path": path}
+
+            reg = Registry()
+            reg.add(Tool(
+                "write_file", "write",
+                {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                 "required": ["path", "content"]},
+                do_write, "switchable", danger=False, kind="write",
+            ))
+            pv_a = self._provider(srv.base_url, idle=0.22, recovery=0.45, retries=1, model="model-primary")
+            with patch("loop.provider.backoff", return_value=0.04):
+                out1 = loop_run("Write alpha and beta", pv_a, reg, lambda: {"ok": True},
+                                session=sess, executor_only=True, allow_danger=True,
+                                policy=Policy("workspace", root=Path(td)), on_delta=lambda k, v: None)
+            self.assertEqual(out1["status"], "paused")
+            self.assertEqual(writes, [("alpha.txt", "ALPHA-V1")],
+                             sess.events_path.read_text(encoding="utf-8"))
+            self.assertFalse((Path(td) / "beta.txt").exists())
+
+            rows1 = [json.loads(line) for line in sess.events_path.read_text(encoding="utf-8").splitlines()]
+            unavail = [r for r in rows1 if r.get("act") == "provider_unavailable"]
+            self.assertEqual(len(unavail), 1)
+            self.assertEqual(unavail[0].get("modelName"), "model-primary")
+            self.assertEqual(unavail[0].get("errorKind"), "incomplete_stream")
+
+            # Resume from saved state using a newly selected model; alpha.txt must NOT replay.
+            saved = sess.load()
+            self.assertEqual(saved["status"], "paused")
+            resume_msgs = [Msg.load(m) for m in saved["msgs"]]
+            pv_b = self._provider(srv.base_url, idle=0.22, recovery=0.45, retries=1, model="model-backup")
+            with patch("loop.provider.backoff", return_value=0.04):
+                out2 = loop_run("Write alpha and beta", pv_b, reg, lambda: {"ok": True},
+                                session=sess, executor_only=True, allow_danger=True,
+                                policy=Policy("workspace", root=Path(td)),
+                                resume_msgs=resume_msgs, on_delta=lambda k, v: None)
+            self.assertEqual(out2["status"], "success")
+            self.assertEqual(writes, [("alpha.txt", "ALPHA-V1"), ("beta.txt", "BETA-V1")])
+            self.assertEqual((Path(td) / "alpha.txt").read_text(encoding="utf-8"), "ALPHA-V1")
+            self.assertEqual((Path(td) / "beta.txt").read_text(encoding="utf-8"), "BETA-V1")
+            self.assertEqual(srv.requests[0]["model"], "model-primary")
+            self.assertEqual(srv.requests[1]["model"], "model-primary")
+            self.assertEqual(srv.requests[2]["model"], "model-primary")
+            self.assertEqual(srv.requests[3]["model"], "model-backup")
+
+    def test_switching_default_model_mid_flight_does_not_rewrite_active_request(self):
+        from loop import models as M
+
+        with tempfile.TemporaryDirectory() as td:
+            models_file = Path(td) / "models.json"
+            models_seen = []
+            switched = threading.Event()
+
+            def s1_stall(h, idx, stop):
+                models_seen.append(srv.requests[idx]["model"])
+                h.send_response(200)
+                h.send_header("Content-Type", "text/event-stream")
+                h.end_headers()
+                # Switch default model in models.json while Attempt 1 is in flight!
+                cfg = json.loads(models_file.read_text(encoding="utf-8"))
+                cfg["main"] = "backup"
+                models_file.write_text(json.dumps(cfg), encoding="utf-8")
+                switched.set()
+                h.wfile.write(_sse({"choices": [{"index": 0, "delta": {"content": "前半段"}}]}))
+                h.wfile.flush()
+                stop.wait(1.5)
+
+            def s2_ok(h, idx, stop):
+                models_seen.append(srv.requests[idx]["model"])
+                h.send_response(200)
+                h.send_header("Content-Type", "text/event-stream")
+                h.end_headers()
+                h.wfile.write(_sse({"choices": [{"index": 0, "delta": {"content": "完成"}, "finish_reason": "stop"}]}))
+                h.wfile.write(b"data: [DONE]\n\n")
+                h.wfile.flush()
+
+            srv = _ScriptedHttpServer([s1_stall, s2_ok])
+            self.addCleanup(srv.close)
+            models_file.write_text(json.dumps({
+                "version": 1,
+                "main": "primary",
+                "profiles": [
+                    {"id": "primary", "name": "Primary", "base_url": srv.base_url, "api_key": "k1", "model": "model-alpha"},
+                    {"id": "backup", "name": "Backup", "base_url": srv.base_url, "api_key": "k2", "model": "model-beta"},
+                ],
+            }), encoding="utf-8")
+            with patch.dict(os.environ, {"HARNESS_MODELS": str(models_file)}, clear=False):
+                env_clean = {k: v for k, v in os.environ.items() if k not in {"HARNESS_BASE_URL", "HARNESS_API_KEY", "HARNESS_MODEL"}}
+                with patch.dict(os.environ, env_clean, clear=True):
+                    pv = OpenAICompatProvider()
+                    pv.stream_idle_timeout = 0.2
+                    pv.recovery_seconds = 1.0
+                    pv.retries = 2
+                    with patch("loop.provider.backoff", return_value=0.04):
+                        reply = pv.chat_stream([Msg("user", "stay")], [])
+                    self.assertTrue(switched.is_set())
+                    self.assertEqual(reply.text, "完成")
+                    # Both Attempt 1 and retry Attempt 2 stayed on model-alpha!
+                    self.assertEqual(models_seen, ["model-alpha", "model-alpha"])
+                    # A subsequent new provider picks up the new default model-beta.
+                    pv_next = OpenAICompatProvider()
+                    self.assertEqual(pv_next.model, "model-beta")
 
 
 if __name__=='__main__': unittest.main()

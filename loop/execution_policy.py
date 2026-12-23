@@ -530,7 +530,13 @@ def view(ident, sv):
                 if isinstance(recorded, dict) and retired_checkpoint(recorded):
                     current = dict(state="retired", runId=run_id, reason="旧执行档位已退役，历史仍可查看")
                 else:
-                    validate(recorded)
+                    current["config"] = validate(recorded)
+                    if not isinstance(current.get("state"), str) or not current["state"]:
+                        current["state"] = "available"
+                    if "usedCalls" not in current:
+                        current["usedCalls"] = int(current.get("spent") or 0)
+                    if not isinstance(current.get("byRole"), dict):
+                        current["byRole"] = {}
             except (ValueError, KeyError, OSError, AttributeError, TypeError, W.Problem):
                 current = dict(
                     state="unknown",

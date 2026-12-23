@@ -689,7 +689,6 @@
   .restored-legacy .modot-live-core-sub,
   .restored-legacy .conversation-timeline .conversation-item.message[data-live-step="true"] .turn,
   .restored-legacy .conversation-timeline .conversation-message-meta-row,
-  .restored-legacy .run-change-card,
   .restored-legacy .running-changes {
     animation: modot-soft-fade var(--dur-base) var(--ease-enter) both;
   }
@@ -860,7 +859,6 @@ html[data-interface-mode="minimal"] .restored-legacy :is(
   .conversation-timeline [data-tail-reply="true"] .conversation-item.message .turn,
   .conversation-timeline .conversation-item.message[data-live-step="true"] .turn,
   .conversation-timeline .conversation-message-meta-row,
-  .run-change-card,
   .running-changes
 ) {
   animation: none;

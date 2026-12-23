@@ -6,4 +6,4 @@ if ! command -v node >/dev/null || ! command -v npm >/dev/null; then
   echo "请先安装 Apple Silicon 版 Node.js 22.12 或更新版本（含 npm）。"
   exit 1
 fi
-exec node desktop/scripts/build-macos.cjs
+exec node desktop/scripts/build-macos.cjs "$@"

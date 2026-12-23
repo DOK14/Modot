@@ -40,7 +40,8 @@ const ROOT = path.resolve(__dirname, '..')       // 仓库根（开发时 = 程�
 
 // ★ 程序根 / 数据根（2026-10-26）。打包后：
 //   程序在 app.asar 里（只读，而且 python 读不到 asar）⇒ 真正的磁盘目录是 app.asar.unpacked；
-//   打包版和 Mac 源码版的数据默认写入用户目录，其余开发入口保留原有配置。
+//   数据必须落到用户目录。开发时**两者都退回仓库根**，行为一个字不变。
+//   这两件事只在 `paths.py` 里判断，这里只负责把环境变量递过去。
 function appDir() {
   if (compiledCore) return path.dirname(compiledCore)
   if (!app.isPackaged) return ROOT
@@ -69,6 +70,8 @@ function childEnv() {
     env.HARNESS_MODELS = path.join(env.HARNESS_DATA, 'models.json')
     env.HARNESS_CREDS = path.join(env.HARNESS_DATA, 'credentials.env')
     env.PYTHONNOUSERSITE = "1"
+    env.PYTHONUTF8 = "1"
+    env.PYTHONIOENCODING = "utf-8"
     if (process.platform === 'darwin' || process.platform === 'linux') {
       // Finder does not inherit the build shell's PATH. Use the system Git
       // checked at build time and keep worker bytecode out of the signed app.
@@ -82,7 +85,14 @@ function childEnv() {
   env.HARNESS_ATLAS_NODE_MODE = 'electron'
   return env
 }
-const PORT = Number(process.env.HARNESS_PORT || 18791)
+function resolveDefaultPort() {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'))
+    if (Number.isInteger(pkg.defaultPort) && pkg.defaultPort > 0) return pkg.defaultPort
+  } catch {}
+  return 8788
+}
+const PORT = Number(process.env.HARNESS_PORT || resolveDefaultPort())
 const compiledCore = !app.isPackaged && process.env.HARNESS_COMPILED_CORE
   ? path.resolve(process.env.HARNESS_COMPILED_CORE) : null
 
@@ -186,10 +196,24 @@ const lifecycle = require('./lifecycle-v2.cjs')({
     else wakeFromEfficiency()
   },
 })
+const { createUpdater } = require('./app-updater.cjs')
+const appUpdater = createUpdater({
+  desktopDir: __dirname,
+  userDataDir: app.getPath('userData'),
+  openPath: filePath => shell.openPath(filePath),
+  showItemInFolder: filePath => shell.showItemInFolder(filePath),
+  openExternal: url => shell.openExternal(url),
+  onStateChange: state => {
+    if (win && !win.isDestroyed()) {
+      try { win.webContents.send('workbench:app-update-state', state) } catch {}
+    }
+  },
+})
 const bridge = require('./bridge-v2.cjs')({getWindow:()=>win,port:PORT,readToken,root:ROOT,
   packageRoot:app.isPackaged ? appDir() : ROOT, dataRoot:path.dirname(tokenFile()),reconnectBackend,isQuitting:()=>quitting,
   attachOwnedChild,
-  closeBehavior:lifecycle.closeBehavior,displayLanguage:lifecycle.displayLanguage,interfaceZoom:lifecycle.interfaceZoom,chromeTheme:lifecycle.chromeTheme})
+  closeBehavior:lifecycle.closeBehavior,displayLanguage:lifecycle.displayLanguage,interfaceZoom:lifecycle.interfaceZoom,chromeTheme:lifecycle.chromeTheme,
+  appUpdate: command => appUpdater.handleCommand(command)})
 if (app.isPackaged) app.on('second-instance', lifecycle.show)
 if (process.platform === 'darwin') app.on('activate', lifecycle.show)
 
@@ -307,6 +331,14 @@ function ensureMacRegularDock() {
   } catch {}
 }
 
+function resolveProductName() {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'))
+    if (typeof pkg.productName === 'string' && pkg.productName.trim()) return pkg.productName.trim()
+  } catch {}
+  return (typeof app.getName === 'function' && app.getName()) || 'Modot'
+}
+
 // 创建加载新版渲染器与隔离预加载脚本的主窗口，关闭设置交给 `lifecycle-v2.cjs`。
 function createWindow() {
   const zoomFactor = lifecycle.interfaceZoom().percent / 100
@@ -320,7 +352,7 @@ function createWindow() {
     width: 1260, height: 830,
     minWidth: 700, minHeight: 620,
     backgroundColor: themeChrome.bg,
-    title: 'Modot',
+    title: resolveProductName(),
     icon: path.join(__dirname, 'icons', 'modot.png'),
     // ★ 边框内化（2026-10-28 用户：「Windows 自带的边框太丑了，能像 Codex 那样内化吗」）。
     //   系统标题栏和菜单栏整个去掉，最小化/最大化/关闭变成**页面右上角的小图标**，
@@ -482,6 +514,7 @@ function createWindow() {
 
 app.whenReady().then(() => {
   ensureMacRegularDock()
+  appUpdater.scheduleStartupCheck()
   if (compiledCore && (!process.env.HARNESS_DATA || !process.env.HARNESS_USER_DATA)) {
     bootError = '编译后端测试需要单独指定数据目录与 Electron 配置目录。'
     createWindow()
@@ -568,6 +601,7 @@ app.on('before-quit', event => {
       }
       reapPosixOwnedChildren()
       lifecycle?.dispose()
+      appUpdater?.dispose()
       cleanupDone = true
       // 第二次 quit 放行 Electron 的原始退出流程。
       app.quit()
