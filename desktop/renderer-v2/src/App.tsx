@@ -770,21 +770,21 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
           </div>
           <p className="application-about-desc">{t("面向工程任务与长期项目的本地优先 AI 桌面工作台，内置可核验执行证据、可控工作间与 4D 代码架构图谱。")}</p>
           <div className="application-about-links" aria-label={t("开源仓库")}>
-            <a className="application-about-link" href="https://github.com/lq755467102-art/Modot" target="_blank" rel="noreferrer">
+            <a className="application-about-link" href="https://github.com/DOK14/Modot" target="_blank" rel="noreferrer">
               <span className="application-about-link-icon"><UiIcon name="code" size="sm"/></span>
               <span className="application-about-link-copy">
                 <strong>{t("Modot 主仓库")}</strong>
                 <small>{t("桌面端工作台、任务编排、证据审查与模型路由")}</small>
-                <code>github.com/lq755467102-art/Modot</code>
+                <code>github.com/DOK14/Modot</code>
               </span>
               <UiIcon name="open" size="sm"/>
             </a>
-            <a className="application-about-link" href="https://github.com/lq755467102-art/modot-atlas" target="_blank" rel="noreferrer">
+            <a className="application-about-link" href="https://github.com/DOK14/modot-atlas" target="_blank" rel="noreferrer">
               <span className="application-about-link-icon"><UiIcon name="atlas" size="sm"/></span>
               <span className="application-about-link-copy">
                 <strong>{t("Modot Atlas 图谱")}</strong>
                 <small>{t("四层代码架构图谱与独立副核心语义解读引擎")}</small>
-                <code>github.com/lq755467102-art/modot-atlas</code>
+                <code>github.com/DOK14/modot-atlas</code>
               </span>
               <UiIcon name="open" size="sm"/>
             </a>
