@@ -161,7 +161,9 @@ Close Modot before upgrading in place; your projects, chats and settings carry o
 
 ### Get going in 3 steps
 
-1. **Connect a model:** open **Settings → Providers & API keys** in the bottom-left corner, pick a service you use, enter the key, fetch the models and set a default.
+1. **Connect a model (or use your signed-in local CLIs):**
+   - **Modot CLI Hub users:** if you already have official local CLIs signed in (Antigravity / Codex / Grok, etc.), CLI Hub auto-detects them in the bottom-left panel with live quotas — **no API key required to get started**;
+   - **BYO API / Modot Harness users:** open **Settings → Providers & API keys** in the bottom-left corner, pick a service (DeepSeek, Gemini, OpenAI, local Ollama/Qwen, etc.), enter your key, fetch models, and set a default.
 2. **Bind a project:** click **New chat** and pick a local code folder. A plain folder works; a Git repository also unlocks diffs and worktrees.
 3. **Send your first task:** try:
    > `Find this project's entry point, map the core modules it calls with file paths, and stay read-only for now.`
