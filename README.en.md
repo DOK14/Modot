@@ -6,26 +6,30 @@
 
 <p align="center"><a href="README.md">简体中文</a> · <strong>English</strong></p>
 
-**Chat, a code workroom and a 4D architecture atlas in one desktop workbench.**
+**Chat, a code workroom, a 4D architecture atlas and 12 official/open-source CLIs in one desktop workbench.**
 
 *A source-available, local-first and vendor-neutral AI engineering agent. See what the model changed and where its context went, and step in whenever you need to.*
 
 <p>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Source--Available-ff7a1a?style=flat-square" alt="Modot Source-Available License 1.0" /></a>
-  <img src="https://img.shields.io/badge/Platform-Windows%20x64-242433?style=flat-square" alt="Windows x64" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Source--Available%201.1-ff7a1a?style=flat-square" alt="Modot Source-Available License 1.1" /></a>
+  <img src="https://img.shields.io/badge/Platform-Windows%20x64%20%7C%20macOS-242433?style=flat-square" alt="Windows x64 and macOS" />
+  <img src="https://img.shields.io/badge/CLI%20Hub-12%20Official%20%26%20OSS%20CLIs-ff7a1a?style=flat-square" alt="12 Official and Open-Source CLIs" />
   <img src="https://img.shields.io/badge/Providers-25%2B%20Official%20%26%20Local-242433?style=flat-square" alt="25+ Providers" />
   <img src="https://img.shields.io/badge/Protocol-MCP%20%7C%20Skills%20%7C%20Atlas%204D-242433?style=flat-square" alt="MCP Skills Atlas" />
 </p>
 
 <p>
+  <a href="#editions--open-source-branches-modot-cli-hub-is-now-open-sourced">Editions & Branches</a> ·
   <a href="#key-features">Features</a> ·
+  <a href="#4-modot-cli-hub-orchestrate-12-official--open-source-clis">CLI Hub</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#quick-start">Quick start</a> ·
-  <a href="#write-your-first-skill-in-one-minute">Your first Skill</a> ·
   <a href="#architecture-and-extensions">Architecture</a>
 </p>
 
-[Download Modot 1.1.4 for Windows x64](https://github.com/DOK14/Modot/releases/download/v1.1.4/Modot-1.1.4-x64-Setup.exe) · [SHA256](https://github.com/DOK14/Modot/releases/download/v1.1.4/SHA256SUMS.txt) · [Release and matching source](https://github.com/DOK14/Modot/releases/tag/v1.1.4)
+**Modot CLI Hub (Now Open-Sourced Here · 12 Official/OSS CLIs):** [Source `clihub` (Win)](https://github.com/DOK14/Modot/tree/clihub) · [`clihub-macos` (Mac)](https://github.com/DOK14/Modot/tree/clihub-macos) · [Download v1.1.16 · Windows x64](https://github.com/DOK14/Modot/releases/download/clihub-v1.1.16/Modot-CLI-Hub-1.1.16-x64-Setup.exe) · [SHA256](https://github.com/DOK14/Modot/releases/download/clihub-v1.1.16/SHA256SUMS.txt)
+
+**Modot Harness (Standalone Workbench · Default Branch):** [Source `master` (Win)](https://github.com/DOK14/Modot/tree/master) · [`macos` (Mac)](https://github.com/DOK14/Modot/tree/macos) · [Download v1.1.4 · Windows x64](https://github.com/DOK14/Modot/releases/download/v1.1.4/Modot-1.1.4-x64-Setup.exe) · [SHA256](https://github.com/DOK14/Modot/releases/download/v1.1.4/SHA256SUMS.txt)
 
 <br />
 
@@ -39,15 +43,31 @@
 
 ---
 
+## Editions & Open-Source Branches (Modot CLI Hub is Now Open-Sourced)
+
+> **Update:** **Modot CLI Hub** — previously distributed only as a binary installer — is now **fully open-sourced right inside this repository** on the `clihub` and `clihub-macos` branches under the same [Modot Source-Available License 1.1](LICENSE).
+
+This repository maintains 4 baseline branches across Windows and macOS. Both editions share the same Workroom, 4D Atlas, built-in browser, and local-first architecture:
+
+| Aspect | **Modot CLI Hub (Now Open-Sourced Here)** | **Modot Harness (Standalone Core)** |
+| :--- | :--- | :--- |
+| **Source Branches** | Windows: [`clihub`](https://github.com/DOK14/Modot/tree/clihub) · macOS: [`clihub-macos`](https://github.com/DOK14/Modot/tree/clihub-macos) | Windows: [`master`](https://github.com/DOK14/Modot/tree/master) · macOS: [`macos`](https://github.com/DOK14/Modot/tree/macos) |
+| **Source & License** | Full source published in this repo ([Modot Source-Available License 1.1](LICENSE)), plus verified installers & `SHA256SUMS.txt` on Releases | Full source published in this repo ([Modot Source-Available License 1.1](LICENSE)); free for personal use, internal org work, and upstream PR contributions |
+| **Core Capabilities** | Everything in Harness + **12 built-in official/open-source CLI engines** (Codex / AGY / WorkBuddy / Grok / Claude Code / Cursor / Gemini / Copilot / Kimi / Qwen / OpenCode / Qoder — native subprocesses, zero credential touching) | Standalone desktop agent: 25+ BYO API presets (with OpenAI `/responses` & Anthropic `/messages`) and local models, Code Workroom, 4D Atlas, built-in browser, two-tree memory, Skills / MCP / task cores |
+| **Multi-Engine Workflow** | Mid-thread hot-swap across CLIs & APIs, accurate per-model reasoning effort rules, 1-prompt parallel Git worktrees, live 5h/weekly quota meter, team routing presets, warm-pool cockpit & Modot Local MCP bridge | Main L0 core + specialist Vision/Atlas secondary cores + child agent delegation |
+| **Latest Installer** | **[Modot CLI Hub v1.1.16 (Windows x64)](https://github.com/DOK14/Modot/releases/tag/clihub-v1.1.16)** (latest 12-CLI upgrade live on `clihub` / `clihub-macos`) | **[Modot Harness v1.1.4 (Windows x64)](https://github.com/DOK14/Modot/releases/tag/v1.1.4)** |
+
+---
+
 ## Why Modot?
 
 When you use AI on real engineering work, the model is rarely the bottleneck. The tooling is, because it keeps you outside a black box:
 
 - **A terminal can't show you the whole picture.** After a dozen files change, you still switch back to an IDE to read diffs, trace call chains and dig through logs.
 - **Context and compaction are a lucky dip.** Halfway through a chat the agent "forgets" something, and you can't tell which part was silently summarized or what was actually sent to the model.
-- **Every model has blind spots.** A strong coding model may be poor at reading screenshots or cheaply mapping a whole repository, and switching models feels like editing a config sheet.
+- **Every model and subscription is siloed.** Strong coding models aren't always the best or cheapest for vision or full-repo mapping, and vendor subscriptions lock you inside separate terminal harnesses.
 
-**Modot hands control back to the developer.** It ties **chat, the code workroom, the 4D architecture atlas, white-box context and multi-model orchestration** into one native desktop workflow. Chat history and model settings stay on your machine, and inference runs on the local or cloud model you choose. Modot works out of the box, and you can customize anything from a few lines of Markdown to the main agent loop.
+**Modot hands control back to the developer.** It ties **chat, the code workroom, the 4D architecture atlas, white-box context, 25+ model APIs and 12 official/open-source CLIs** into one native desktop workflow. Chat history and model settings stay on your machine, and inference runs on the local or cloud model you choose. Modot works out of the box, and you can customize anything from a few lines of Markdown to the main agent loop.
 
 ---
 
@@ -80,11 +100,11 @@ The worst outcome of vibe coding is code that runs but an architecture nobody un
 
 ---
 
-### 3. Mix and match models: 30+ provider icons and capabilities reported by the endpoint
+### 3. Mix and match models: modern wire protocols + 30+ provider icons
 
 Modot isn't tied to any single model or cloud plan. It uses a **main core + specialist secondary cores** design, so each job goes to the model that's best at it:
 
-- **25+ official and local provider presets:** DeepSeek, xAI Grok, Google Gemini, Anthropic Claude, OpenAI, Zhipu GLM, Kimi, Qwen, Doubao, MiniMax, OpenRouter, Mistral, Groq, Ollama, LM Studio and more. Official vector icons for 30 vendors and a `Ctrl+K` command palette make switching models as quick as switching tabs.
+- **25+ official and local provider presets (modern protocols):** native **OpenAI / Azure / xAI Responses API (`/responses`)** and **Anthropic Messages API (`/messages`, with Adaptive Thinking & Prompt Caching)** alongside DeepSeek, xAI Grok, Google Gemini, Anthropic Claude, OpenAI, Zhipu GLM, Kimi, Qwen, Doubao, MiniMax, Perplexity, OpenRouter, Mistral, Groq, Ollama, LM Studio and more. Official vector icons for 30 vendors and a `Ctrl+K` command palette make switching models as quick as switching tabs.
 - **Main core + secondary cores:** by default the **L0 main core** handles everyday chat, coding and execution on its own. Attach specialist **secondary cores / task cores** with their own models when needed, such as the **Vision core** (precise image reading, selection and review), the **Atlas secondary core** (plain-language 4D architecture notes generated in the background without disturbing the main task), or your own core built against the contract.
 - **Model capabilities and chat budget:** Modot reads the context window, output limit and reasoning levels reported by the endpoint, and falls back to the model configuration for anything it doesn't report. The chat budget can follow the selected model or be set by hand.
 
@@ -94,7 +114,21 @@ Modot isn't tied to any single model or cloud plan. It uses a **main core + spec
 
 ---
 
-### 4. White-box context, two-tree memory and open extensions
+### 4. Modot CLI Hub: orchestrate 12 official & open-source CLIs
+
+On the [`clihub`](https://github.com/DOK14/Modot/tree/clihub) / [`clihub-macos`](https://github.com/DOK14/Modot/tree/clihub-macos) branches, Modot becomes a unified desktop orchestrator for your existing CLI subscriptions — bringing shared Workroom diffs, approval cards, two-tree memory and cross-engine delegation to every terminal agent:
+
+- **12 built-in official & open-source CLIs + custom CLI form:**
+  - **Core 4:** **Codex CLI** (OpenAI, per-model dynamic `low ~ max / ultra / persistent`), **AGY CLI** (Google Antigravity, family-synced tiers + `--effort none..max`), **WorkBuddy / CodeBuddy CLI** (Tencent, `minimal ~ max`), **Grok Build CLI** (xAI, `low ~ xhigh` + quota view)
+  - **Tier 1:** **Claude Code** (Anthropic, `low ~ max` + warm pool), **Cursor CLI** (`agent` / `cursor-agent`), **Gemini CLI** (Google OSS, `minimal ~ high`), **GitHub Copilot CLI** (`low ~ max`)
+  - **Tier 2:** **Kimi Code CLI** (Moonshot AI, `off / low ~ max`), **Qwen Code CLI** (Alibaba Qwen, `low ~ max`), **OpenCode CLI** (open-source BYOK, `--variant minimal ~ max` + zero-pollution `OPENCODE_CONFIG_CONTENT`), **Qoder CLI** (Alibaba, official iFlow successor)
+- **Accurate per-model reasoning effort:** always supports "Follow CLI default" without silent downgrades, dynamically filters allowed effort tiers per model, and avoids vendor flag conflicts.
+- **Zero credential touching:** spawns official CLIs as native subprocesses using each CLI's own local login state — Modot never reads, copies or proxies subscription tokens.
+- **Modot Local MCP bridge & warm process pools:** automatically exposes Modot's Computer Use, built-in browser, 4D Atlas, shared memory, plugins and supervised multi-engine delegation over local MCP; AGY, Codex, WorkBuddy and Claude Code support persistent warm pools with safe cooldown monitoring in the Team Cockpit.
+
+---
+
+### 5. White-box context, two-tree memory and open extensions
 
 | Capability | How Modot does it |
 | --- | --- |
@@ -102,7 +136,7 @@ Modot isn't tied to any single model or cloud plan. It uses a **main core + spec
 | **Transparent two-tree memory** | Separates **chat-private memory, project conventions and cross-project habits**. What's remembered is what you see, and every entry can be edited or deleted. You can also swap in your own memory store. |
 | **Markdown Skills & MCP tools** | Capture a repeatable workflow as a Skill in a few lines of Markdown, connect external tools over the standard MCP protocol, and add standalone plugin pages to the workbench through the page protocol. |
 | **Child agents, secondary cores and schedules** | Delegate long research to an independent child agent that reuses the main model, hand image reading or atlas notes to a secondary/task core with its own model, and run recurring checks with the built-in scheduler. |
-| **Local-first desktop polish** | Light and dark themes, Windows 11 Mica, bundled offline Noto Sans SC Variable and Inter fonts, and instant switching between English and Chinese. UI assets ship with the app. |
+| **Local-first desktop polish** | Light and dark themes, Windows 11 Mica / native macOS feel, bundled offline Noto Sans SC Variable and Inter fonts, and instant switching between English and Chinese. UI assets ship with the app. |
 
 ---
 
@@ -135,13 +169,20 @@ On one Windows 11 machine, three desktop clients fixed the same generated file i
 
 ## Quick start
 
-### Install on Windows x64
+### Installers & Source Branches
 
-Download and run the [Modot 1.1.4 installer](https://github.com/DOK14/Modot/releases/download/v1.1.4/Modot-1.1.4-x64-Setup.exe). Close Modot before upgrading in place; your projects, chats and settings carry over. To verify the files or run from source, see the [installation guide](docs/install.md).
+- **Modot CLI Hub (12 official/open-source CLIs + live quota tracking):**
+  - Installer: download and run **[Modot CLI Hub v1.1.16](https://github.com/DOK14/Modot/releases/download/clihub-v1.1.16/Modot-CLI-Hub-1.1.16-x64-Setup.exe)** ([SHA256](https://github.com/DOK14/Modot/releases/download/clihub-v1.1.16/SHA256SUMS.txt) · [Release notes](https://github.com/DOK14/Modot/releases/tag/clihub-v1.1.16)), with built-in SHA-256 verified update checks in **Settings → General → Version & Updates**.
+  - Run from source (latest 12-CLI & per-model reasoning effort build): check out `git checkout clihub` (Windows) or `git checkout clihub-macos` (macOS).
+- **Modot Harness (standalone BYO API / local models):** download and run the [Modot Harness v1.1.4 installer](https://github.com/DOK14/Modot/releases/download/v1.1.4/Modot-1.1.4-x64-Setup.exe), or run from `master` (Windows) / `macos` (macOS).
+
+Close Modot before upgrading in place; your projects, chats and settings carry over. To verify the files or run from source, see the [installation guide](docs/install.md).
 
 ### Get going in 3 steps
 
-1. **Connect a model:** open **Settings → Providers & API keys** in the bottom-left corner, pick a service you use, enter the key, fetch the models and set a default.
+1. **Connect a model (or use your signed-in local CLIs):**
+   - **Modot CLI Hub users:** if you already have any supported official/OSS CLI signed in (Codex, AGY, WorkBuddy, Grok, Claude Code, Cursor, Gemini, Copilot, Kimi, Qwen, OpenCode, Qoder), CLI Hub auto-detects it in the bottom-left panel — **no API key required to get started**;
+   - **BYO API / Modot Harness users:** open **Settings → Providers & API keys** in the bottom-left corner, pick a service (DeepSeek, Gemini, OpenAI, Anthropic, local Ollama/Qwen, etc.), enter your key, fetch models, and set a default.
 2. **Bind a project:** click **New chat** and pick a local code folder. A plain folder works; a Git repository also unlocks diffs and worktrees.
 3. **Send your first task:** try:
    > `Find this project's entry point, map the core modules it calls with file paths, and stay read-only for now.`
@@ -151,7 +192,7 @@ Download and run the [Modot 1.1.4 installer](https://github.com/DOK14/Modot/rele
 <details>
 <summary><strong>Run from source with separate preview data</strong></summary>
 
-- Running from source requires CPython 3.13 and Node.js 24. Source previews use a separate data directory by default. See the [installation guide](docs/install.md#run-from-source) for the commands.
+- Running from source requires CPython 3.13 (3.10+ compatible) and Node.js 22.12+ (24 recommended). Source previews use a separate data directory by default. See the [installation guide](docs/install.md#run-from-source) for the commands.
 
 </details>
 
@@ -169,12 +210,13 @@ A Skill is a plain Markdown file that teaches the agent your team's conventions 
 
 ## Architecture and extensions
 
-The Electron desktop shell talks to a Python backend over local IPC. The L0 main loop, the Workroom, the 4D atlas, two-tree memory and the plugin runtime share one foundation for permissions, grants and evidence receipts:
+The Electron desktop shell talks to a Python backend over local IPC. The L0 main loop, external CLI thin adapters, the Workroom, the 4D atlas, two-tree memory and the plugin runtime share one foundation for permissions, grants and evidence receipts:
 
 ```mermaid
 flowchart LR
-    UI["Electron desktop workbench<br/>Chat · Workroom · 4D Atlas · Ctrl+K"] <-->|IPC / Local HTTP| Core["Python L0 execution core"]
+    UI["Electron desktop workbench<br/>Chat · Workroom · 4D Atlas · Ctrl+K"] <-->|IPC / Local HTTP| Core["Python L0 Core & CLI Hub"]
     Core -->|Permission-gated| Repo["Project folder / Git worktree"]
+    Core <-->|Native subprocess + Local MCP| CLIs["12 Official / OSS CLIs<br/>Codex · AGY · Claude · Cursor · Kimi ..."]
     UI -->|Live view of the same checkout| Repo
     Atlas["4D Atlas & secondary core"] -->|Static analysis + per-turn impact| Repo
     Memory["Two-tree transparent memory"] -->|Injected by scope| Core
@@ -186,6 +228,7 @@ flowchart LR
 | What you want to customize | Design and interface contracts | Start here |
 | --- | --- | --- |
 | **Default agent (L0)** · main loop, tool set or context strategy | [Modules and source entry points](docs/modules.en.md#configuration-and-extension-points-by-module) | [Main loop](loop/loop.py) |
+| **CLI Hub adapters** · add a new CLI or adjust reasoning effort rules | [CLI Hub `clihub` branch](https://github.com/DOK14/Modot/tree/clihub/loop/engines) | `loop/engines/` (12 thin adapters + `GenericCliAdapter`) |
 | **Skills and MCP tools** · write a Markdown method or connect a callable tool | [APIs and minimal examples](docs/protocols.en.md) | [Connect a tool](docs/develop-a-tool.en.md) · [Notes plugin](examples/plugin-catalog/studio-v1/) |
 | **Workroom and plugin pages** · extend the editor or add a standalone workbench page | [Workrooms and chat](docs/modules.en.md#workrooms-and-chat) · [Plugin page schema](docs/contracts/plugin-data-page-v1.schema.json) | [Example page](examples/plugin-catalog/studio-v1/data-pages/overview.json) |
 | **Memory** · choose where memory is stored and what it covers | [Customizing memory](docs/modules.en.md#memory-settings-and-providers) | [Chat notes](examples/memory-notes/README.en.md) |
@@ -196,5 +239,5 @@ flowchart LR
 
 ## License and acknowledgements
 
-- The release source in this repository is licensed under the **[Modot Source-Available License 1.0](LICENSE)**. Personal use and internal use within organizations, including businesses, are free. Selling Modot, charging for access to its functionality, or including it in a paid product requires written permission. Earlier MIT grants remain in force. [Chinese translation](LICENSE.zh-CN.md) · [Previous MIT notice](docs/licenses/previous-modot-mit.txt)
+- Both **Modot Harness** (`master` / `macos`) and **Modot CLI Hub** (`clihub` / `clihub-macos`) source code and official installers hosted in this repository are licensed under the **[Modot Source-Available License 1.1](LICENSE)**. Personal non-commercial use, internal work within organizations (including businesses), and non-commercial upstream PR contributions are free. **Prior written permission from the copyright holder (who reserves the right to approve or refuse requests) is required for external distribution of derivative builds/installers (free or paid), selling/reselling, commercial bundling/hosting, or packaging as a third-party API relay/proxy client, account-pool wrapper, or gray-market tool.** Earlier licenses remain in force solely for prior versions published under them. [Chinese translation](LICENSE.zh-CN.md) · [Previous MIT notice](docs/licenses/previous-modot-mit.txt)
 - The bundled offline fonts (Noto Sans SC Variable and Inter Variable, SIL OFL 1.1), vendor vector icons (`@lobehub/icons-static-svg`) and other open-source components are listed in the **[third-party notices](desktop/THIRD_PARTY.md)**.
