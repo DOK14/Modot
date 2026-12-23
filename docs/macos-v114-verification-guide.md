@@ -1,7 +1,7 @@
 # Modot macOS (v1.1.4 基线 · M0–M3 + R1–R4) Apple Silicon 真机验收指南
 
 > **用途**：本指南可直接交给运行在 **Apple Silicon Mac** 上的任意编码 Agent（Claude Code / Codex / Antigravity / Cursor / Gemini CLI 等）按步骤执行完整真机测试并输出验收报告。  
-> **目标仓库**：`https://github.com/lq755467102-art/Modot.git`  
+> **目标仓库**：`https://github.com/DOK14/Modot.git`  
 > **目标分支**：`macos-dev`（基于公开版 Modot v1.1.4 `master` `9bec4e0`，包含 M0–M3 移植及 R1–R4 全部适配，最新代码提交 `0248050`）
 
 ---
@@ -47,7 +47,7 @@
 
 ### 2.1 检出分支
 ```bash
-git clone -b macos-dev https://github.com/lq755467102-art/Modot.git modot-macos-verify
+git clone -b macos-dev https://github.com/DOK14/Modot.git modot-macos-verify
 cd modot-macos-verify
 git log --oneline -n 10
 ```

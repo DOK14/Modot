@@ -2,7 +2,7 @@
 
 ## Windows x64
 
-[Download Modot 1.1.4](https://github.com/lq755467102-art/Modot/releases/download/v1.1.4/Modot-1.1.4-x64-Setup.exe) · [SHA256SUMS.txt](https://github.com/lq755467102-art/Modot/releases/download/v1.1.4/SHA256SUMS.txt) · [Source and license attachments](https://github.com/lq755467102-art/Modot/releases/tag/v1.1.4)
+[Download Modot 1.1.4](https://github.com/DOK14/Modot/releases/download/v1.1.4/Modot-1.1.4-x64-Setup.exe) · [SHA256SUMS.txt](https://github.com/DOK14/Modot/releases/download/v1.1.4/SHA256SUMS.txt) · [Source and license attachments](https://github.com/DOK14/Modot/releases/tag/v1.1.4)
 
 Download `Modot-<version>-x64-Setup.exe` and `SHA256SUMS.txt` from the same release. The corresponding video source and notice archive is supplied alongside the installer. The installer is per-user. Close the running Modot app before running setup to upgrade it in place and keep your projects, conversations and settings. Modot 1.1.4 uses the same installation identity and data location as Modot Preview .39. It can coexist with the Pilot edition. You supply the model endpoint, model name and API key in **Settings → Models**. Start a chat or open a folder as a project. A normal folder works without Git.
 
