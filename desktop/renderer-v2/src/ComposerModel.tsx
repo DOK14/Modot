@@ -9,7 +9,14 @@ import { UiIcon } from "./UiIcon";
 import { useToast } from "./ui";
 import { ModelBrandIcon, detectModelBrand, modelBrandLabel, shortModelLabel } from "./ModelBrandIcon";
 import type { EngineBinding } from "./generated";
-import { engineBadgeMeta, useCliEngineQuotas, useCliEngines, type CliEngineInfo } from "./cliEnginesApi";
+import {
+  engineBadgeMeta,
+  resolveCliModelEffortMeta,
+  sortCliEnginesForDisplay,
+  useCliEngineQuotas,
+  useCliEngines,
+  type CliEngineInfo,
+} from "./cliEnginesApi";
 import { CliQuotaCard } from "./CliEnginesSettings";
 
 type ModelCapabilities = {
@@ -400,9 +407,10 @@ export function ComposerModel({
       {activeTab === "cli" ? (
         <div className="composer-cli-section" role="tabpanel" aria-label="外部官方 CLI 引擎">
           <div className="composer-cli-list">
-            {(cliEngines.data?.engines ?? []).map(eng => {
+            {sortCliEnginesForDisplay(cliEngines.data?.engines ?? []).map(eng => {
               const selectedCli = isCliMode && engineBinding?.engine === eng.id;
               const auth = cliAuthBadge(eng);
+              const badge = engineBadgeMeta({ kind: "cli", engine: eng.id });
               const activeModelLabel = eng.models?.find(m => m.id === (selectedCli ? (engineBinding?.model ?? eng.defaultModel) : eng.defaultModel))?.label
                 || eng.defaultModel
                 || eng.version
@@ -416,14 +424,20 @@ export function ComposerModel({
                   title={eng.installed
                     ? `${eng.name} · ${eng.authStatus?.detail || eng.version || eng.executablePath}`
                     : `尚未检测到 ${eng.name}，请在设置安装或指定路径`}
-                  onClick={() => void selectCliEngine({
-                    kind: "cli",
-                    engine: eng.id,
-                    model: eng.defaultModel || "",
-                    effort: eng.supportsEffort === false ? "" : (eng.defaultEffort || ""),
-                  }, false)}
+                  onClick={() => {
+                    const meta = resolveCliModelEffortMeta(eng, eng.defaultModel);
+                    const initEffort = meta.supported && !meta.embedded && eng.defaultEffort && meta.efforts.includes(eng.defaultEffort)
+                      ? eng.defaultEffort
+                      : "";
+                    void selectCliEngine({
+                      kind: "cli",
+                      engine: eng.id,
+                      model: eng.defaultModel || "",
+                      effort: initEffort,
+                    }, false);
+                  }}
                 >
-                  <span className="sidebar-engine-badge" data-tone={eng.id === "agy" || eng.id === "codex" || eng.id === "workbuddy" ? eng.id : "custom"}>
+                  <span className="sidebar-engine-badge" data-tone={badge.tone}>
                     {eng.shortBadge || eng.id}
                   </span>
                   <span className="composer-model-option-copy">
@@ -436,55 +450,96 @@ export function ComposerModel({
               );
             })}
           </div>
-          {isCliMode && activeCliInfo ? (
-            <>
-              <div className="composer-cli-controls" data-single={activeCliInfo.supportsEffort === false || (activeCliInfo.efforts?.length ?? 0) <= 1 ? "true" : undefined}>
-                {activeCliInfo.models?.length > 0 && (
-                  <label>
-                    <span>CLI 模型</span>
-                    <select
-                      disabled={cliSaving}
-                      value={engineBinding?.model ?? activeCliInfo.defaultModel ?? ""}
-                      onChange={e => void selectCliEngine({
-                        kind: "cli",
-                        engine: activeCliInfo.id,
-                        model: e.currentTarget.value,
-                        effort: activeCliInfo.supportsEffort === false ? "" : (engineBinding?.effort || activeCliInfo.defaultEffort || ""),
-                        ...(engineBinding?.engine === activeCliInfo.id && engineBinding?.externalSessionId ? { externalSessionId: engineBinding.externalSessionId } : {}),
-                      }, false)}
-                    >
-                      {activeCliInfo.models.map(m => (
-                        <option key={m.id || "__default"} value={m.id}>{m.label}</option>
-                      ))}
-                    </select>
-                  </label>
+          {isCliMode && activeCliInfo ? (() => {
+            const activeCliModel = engineBinding?.model ?? activeCliInfo.defaultModel ?? "";
+            const effortMeta = resolveCliModelEffortMeta(activeCliInfo, activeCliModel);
+            const curEffort = engineBinding?.effort !== undefined ? engineBinding.effort : (activeCliInfo.defaultEffort || "");
+            const validCurEffort = effortMeta.efforts.includes(curEffort) ? curEffort : "";
+            return (
+              <>
+                <div className="composer-cli-controls" data-single={!effortMeta.supported ? "true" : undefined}>
+                  {activeCliInfo.models?.length > 0 && (
+                    <label>
+                      <span>CLI 模型</span>
+                      <select
+                        disabled={cliSaving}
+                        value={activeCliModel}
+                        onChange={e => {
+                          const nextModel = e.currentTarget.value;
+                          const nextMeta = resolveCliModelEffortMeta(activeCliInfo, nextModel);
+                          const nextEffort = !nextMeta.embedded && curEffort && nextMeta.efforts.includes(curEffort) ? curEffort : "";
+                          void selectCliEngine({
+                            kind: "cli",
+                            engine: activeCliInfo.id,
+                            model: nextModel,
+                            effort: nextEffort,
+                            ...(engineBinding?.engine === activeCliInfo.id && engineBinding?.externalSessionId ? { externalSessionId: engineBinding.externalSessionId } : {}),
+                          }, false);
+                        }}
+                      >
+                        {activeCliInfo.models.map(m => (
+                          <option key={m.id || "__default"} value={m.id}>{m.label}</option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                  {effortMeta.supported && (
+                    <label>
+                      <span>推理强度</span>
+                      {effortMeta.embedded ? (
+                        <select
+                          disabled={cliSaving}
+                          value={effortMeta.embeddedEffort}
+                          onChange={e => {
+                            const nextSlug = effortMeta.tierMap[e.currentTarget.value];
+                            if (!nextSlug) return;
+                            void selectCliEngine({
+                              kind: "cli",
+                              engine: activeCliInfo.id,
+                              model: nextSlug,
+                              effort: "",
+                              ...(engineBinding?.engine === activeCliInfo.id && engineBinding?.externalSessionId ? { externalSessionId: engineBinding.externalSessionId } : {}),
+                            }, false);
+                          }}
+                        >
+                          {effortMeta.efforts.map(ef => (
+                            <option key={ef} value={ef}>{ef}</option>
+                          ))}
+                        </select>
+                      ) : (
+                        <select
+                          disabled={cliSaving}
+                          value={validCurEffort}
+                          onChange={e => void selectCliEngine({
+                            kind: "cli",
+                            engine: activeCliInfo.id,
+                            model: activeCliModel,
+                            effort: e.currentTarget.value,
+                            ...(engineBinding?.engine === activeCliInfo.id && engineBinding?.externalSessionId ? { externalSessionId: engineBinding.externalSessionId } : {}),
+                          }, false)}
+                        >
+                          <option value="">
+                            {effortMeta.defaultEffort ? `跟随默认（${effortMeta.defaultEffort}）` : "跟随默认"}
+                          </option>
+                          {effortMeta.efforts.map(ef => (
+                            <option key={ef} value={ef} title={effortMeta.descriptions[ef] || ""}>
+                              {ef}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </label>
+                  )}
+                </div>
+                {!effortMeta.supported && effortMeta.hint && (
+                  <p className="composer-cli-hint">{effortMeta.hint}</p>
                 )}
-                {activeCliInfo.supportsEffort !== false && activeCliInfo.efforts?.length > 1 && (
-                  <label>
-                    <span>推理强度</span>
-                    <select
-                      disabled={cliSaving}
-                      value={engineBinding?.effort || activeCliInfo.defaultEffort || ""}
-                      onChange={e => void selectCliEngine({
-                        kind: "cli",
-                        engine: activeCliInfo.id,
-                        model: engineBinding?.model ?? activeCliInfo.defaultModel ?? "",
-                        effort: e.currentTarget.value,
-                        ...(engineBinding?.engine === activeCliInfo.id && engineBinding?.externalSessionId ? { externalSessionId: engineBinding.externalSessionId } : {}),
-                      }, false)}
-                    >
-                      {activeCliInfo.efforts.map(ef => (
-                        <option key={ef} value={ef}>{ef}</option>
-                      ))}
-                    </select>
-                  </label>
+                {(activeCliQuota || (cliQuotas.isPending && (activeCliInfo.supportsQuotaJson || activeCliInfo.id === "agy" || activeCliInfo.id === "codex" || activeCliInfo.id === "grok"))) && (
+                  <CliQuotaCard quota={activeCliQuota} compact loading={cliQuotas.isPending} />
                 )}
-              </div>
-              {(activeCliQuota || (cliQuotas.isPending && (activeCliInfo.supportsQuotaJson || activeCliInfo.id === "agy" || activeCliInfo.id === "codex" || activeCliInfo.id === "grok"))) && (
-                <CliQuotaCard quota={activeCliQuota} compact loading={cliQuotas.isPending} />
-              )}
-            </>
-          ) : (
+              </>
+            );
+          })() : (
             <p className="composer-cli-hint">
               点击上方已安装的官方 CLI 即可绑定到本会话；绑定后可在此直接切换 CLI 模型与推理强度。
             </p>

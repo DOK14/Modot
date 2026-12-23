@@ -24,7 +24,7 @@ if str(REPO_ROOT) not in sys.path:
 
 
 def _git_exe() -> str:
-    bundled = Path.home() / "AppData" / "Local" / "Programs" / "Modot Preview" / "resources" / "app.asar.unpacked" / "git" / "cmd" / "git.exe"
+    bundled = Path(r"C:\Users\dev\\AppData\Local\Programs\Modot Preview\resources\app.asar.unpacked\git\cmd\git.exe")
     if bundled.is_file():
         return str(bundled)
     return "git"
@@ -441,15 +441,19 @@ class TestCliEngineAdaptersAndRunner(unittest.TestCase):
             self.assertTrue(auth["authenticated"])
             self.assertIn("ChatGPT", auth["detail"])
 
-        # 3. `agy models` 制表符输出解析
+        # 3. `agy models` 制表符输出解析（同时保留 id/label 与内嵌思考档位元数据）
         agy_parsed = CE._parse_agy_models_output(
             "gemini-4-neon-high\tGemini Neon (High)\n"
             "gemini-4-carbon-high\tGemini Carbon (High)\n"
         )
-        self.assertEqual(agy_parsed, [
-            {"id": "gemini-4-neon-high", "label": "Gemini Neon (High)"},
-            {"id": "gemini-4-carbon-high", "label": "Gemini Carbon (High)"},
-        ])
+        self.assertEqual(
+            [{"id": m["id"], "label": m["label"]} for m in agy_parsed],
+            [
+                {"id": "gemini-4-neon-high", "label": "Gemini Neon (High)"},
+                {"id": "gemini-4-carbon-high", "label": "Gemini Carbon (High)"},
+            ],
+        )
+        self.assertTrue(all(m.get("effortEmbedded") and m.get("embeddedEffort") == "high" for m in agy_parsed))
 
         # 4. WorkBuddyAdapter 完整标志（stream-json / effort / permission-mode / -y，且 prompt 走 stdin 防 cmd.exe 截断多行）
         wb = CE.WorkBuddyAdapter()

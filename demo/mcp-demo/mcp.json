@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "demo": {
+      "command": "python",
+      "args": ["server.py"],
+      "default_tools_approval_mode": "auto",
+      "output_token_limit": 2000
+    }
+  }
+}

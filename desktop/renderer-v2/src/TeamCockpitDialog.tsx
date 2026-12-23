@@ -30,11 +30,21 @@ function stateBadge(state: TeamCockpitNode["state"]): { label: string; tone: "su
 function engineShort(engine: string, kind: string): string {
   const e = (engine || "").toLowerCase();
   if (kind === "api" || !e || e === "modot") return "API";
-  if (e === "agy") return "AGY";
-  if (e === "codex") return "Codex";
-  if (e === "workbuddy") return "WorkBuddy";
-  if (e === "grok") return "Grok";
-  return engine;
+  const labels: Record<string, string> = {
+    agy: "AGY",
+    codex: "Codex",
+    workbuddy: "WorkBuddy",
+    grok: "Grok",
+    claude: "Claude",
+    cursor: "Cursor",
+    gemini: "Gemini",
+    copilot: "Copilot",
+    kimi: "Kimi",
+    qwen: "Qwen",
+    opencode: "OpenCode",
+    qoder: "Qoder",
+  };
+  return labels[e] || engine;
 }
 
 function costTierLabel(tier: CockpitEngineOverview["costTier"]): { text: string; tone: "success" | "info" | "warning" | "neutral" } {

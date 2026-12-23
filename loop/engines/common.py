@@ -33,20 +33,26 @@ IS_WINDOWS = sys.platform == "win32"
 _CREATE_NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
 _CREATE_NEW_CONSOLE = 0x00000010 if IS_WINDOWS else 0
 
-ENGINE_IDS = ("codex", "agy", "workbuddy", "grok")
+ENGINE_IDS = (
+    "codex", "agy", "workbuddy", "grok",
+    "claude", "cursor", "gemini", "copilot",
+    "kimi", "qwen", "opencode", "qoder",
+)
 
-_DEFAULT_MODELS: dict[str, list[dict[str, str]]] = {
+_DEFAULT_MODELS: dict[str, list[dict[str, Any]]] = {
     "codex": [
         {"id": "", "label": "跟随 Codex 默认配置"},
-        {"id": "gpt-6-luna", "label": "GPT-6-Luna"},
-        {"id": "gpt-5.6-luna", "label": "GPT-5.6-Luna"},
+        {"id": "gpt-6.3-astra", "label": "GPT-6.3-Astra", "efforts": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"], "defaultEffort": "low"},
+        {"id": "gpt-6.2-sol", "label": "GPT-6.2-Sol", "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"], "defaultEffort": "low"},
+        {"id": "gpt-6-luna", "label": "GPT-6-Luna", "efforts": ["low", "medium", "high", "xhigh", "max"], "defaultEffort": "medium"},
+        {"id": "gpt-5.6-luna", "label": "GPT-5.6-Luna", "efforts": ["low", "medium", "high", "xhigh", "max"], "defaultEffort": "medium"},
     ],
     "agy": [
-        {"id": "gemini-4-neon-high", "label": "Gemini Neon (High)"},
-        {"id": "gemini-4-neon-xhigh", "label": "Gemini Neon (XHigh)"},
-        {"id": "gemini-4-carbon-high", "label": "Gemini Carbon (High)"},
-        {"id": "gemini-4-helium-high", "label": "Gemini Helium (High)"},
-        {"id": "gemini-4-hydrogen-high", "label": "Gemini Hydrogen (High)"},
+        {"id": "gemini-4-neon-high", "label": "Gemini Neon (High)", "effortEmbedded": True, "embeddedEffort": "high", "efforts": ["low", "medium", "high", "xhigh"], "effortTierMap": {"low": "gemini-4-neon-low", "medium": "gemini-4-neon-medium", "high": "gemini-4-neon-high", "xhigh": "gemini-4-neon-xhigh"}},
+        {"id": "gemini-4-neon-xhigh", "label": "Gemini Neon (XHigh)", "effortEmbedded": True, "embeddedEffort": "xhigh", "efforts": ["low", "medium", "high", "xhigh"], "effortTierMap": {"low": "gemini-4-neon-low", "medium": "gemini-4-neon-medium", "high": "gemini-4-neon-high", "xhigh": "gemini-4-neon-xhigh"}},
+        {"id": "gemini-4-carbon-high", "label": "Gemini Carbon (High)", "effortEmbedded": True, "embeddedEffort": "high", "efforts": ["low", "medium", "high"], "effortTierMap": {"low": "gemini-4-carbon-low", "medium": "gemini-4-carbon-medium", "high": "gemini-4-carbon-high"}},
+        {"id": "gemini-4-helium-high", "label": "Gemini Helium (High)", "effortEmbedded": True, "embeddedEffort": "high", "efforts": ["low", "medium", "high", "xhigh"], "effortTierMap": {"low": "gemini-4-helium-low", "medium": "gemini-4-helium-medium", "high": "gemini-4-helium-high", "xhigh": "gemini-4-helium-xhigh"}},
+        {"id": "gemini-4-hydrogen-high", "label": "Gemini Hydrogen (High)", "effortEmbedded": True, "embeddedEffort": "high", "efforts": ["low", "medium", "high", "xhigh"], "effortTierMap": {"low": "gemini-4-hydrogen-low", "medium": "gemini-4-hydrogen-medium", "high": "gemini-4-hydrogen-high", "xhigh": "gemini-4-hydrogen-xhigh"}},
     ],
     "workbuddy": [
         {"id": "default-model", "label": "WorkBuddy 默认模型"},
@@ -55,7 +61,7 @@ _DEFAULT_MODELS: dict[str, list[dict[str, str]]] = {
         {"id": "fast-model", "label": "极速档（fast-model）"},
         {"id": "deepseek-v4.1-flash", "label": "DeepSeek V4.1 Flash"},
         {"id": "glm-5.3", "label": "GLM-5.3"},
-        {"id": "kimi-k3", "label": "Kimi K3"},
+        {"id": "kimi-k3.2-flash", "label": "Kimi K3.2 Flash"},
     ],
     "grok": [
         {"id": "", "label": "跟随 Grok Build 默认模型"},
@@ -64,13 +70,81 @@ _DEFAULT_MODELS: dict[str, list[dict[str, str]]] = {
         {"id": "composer-2.5", "label": "composer-2.5"},
         {"id": "grok-4.5", "label": "grok-4.5"},
     ],
+    "claude": [
+        {"id": "", "label": "跟随 Claude Code 默认模型"},
+        {"id": "claude-opus-5-6", "label": "Claude Opus 5.6"},
+        {"id": "claude-sonnet-5-6", "label": "Claude Sonnet 5.6"},
+        {"id": "claude-opus-5-5", "label": "Claude Opus 5.5"},
+        {"id": "claude-sonnet-5-5", "label": "Claude Sonnet 5.5"},
+        {"id": "claude-haiku-5-5", "label": "Claude Haiku 5.5", "efforts": ["low", "medium", "high"]},
+        {"id": "opus", "label": "opus（最新 Opus 别名）"},
+        {"id": "sonnet", "label": "sonnet（最新 Sonnet 别名）"},
+        {"id": "haiku", "label": "haiku（最新 Haiku 别名）", "efforts": ["low", "medium", "high"]},
+    ],
+    "cursor": [
+        {"id": "", "label": "跟随 Cursor 默认模型"},
+        {"id": "auto", "label": "Auto（自动路由）"},
+        {"id": "composer-2.5", "label": "Composer 2.5"},
+        {"id": "claude-opus-5-5-thinking", "label": "Claude Opus 5.5 (Thinking)"},
+        {"id": "claude-sonnet-5-5-thinking", "label": "Claude Sonnet 5.5 (Thinking)"},
+        {"id": "gpt-6-sol-high", "label": "GPT-6 Sol (High)"},
+    ],
+    "gemini": [
+        {"id": "", "label": "跟随 Gemini CLI 默认模型"},
+        {"id": "gemini-3.8-flash", "label": "Gemini 3.8 Flash", "efforts": ["minimal", "low", "medium", "high"]},
+        {"id": "gemini-3.5-flash", "label": "Gemini 3.5 Flash", "efforts": ["minimal", "low", "medium", "high"]},
+        {"id": "gemini-3.1-pro", "label": "Gemini 3.1 Pro", "efforts": ["low", "medium", "high"]},
+        {"id": "gemini-2.5-pro", "label": "Gemini 2.5 Pro", "efforts": ["low", "medium", "high"]},
+        {"id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash", "efforts": ["minimal", "low", "medium", "high"]},
+    ],
+    "copilot": [
+        {"id": "", "label": "跟随 Copilot 默认模型"},
+        {"id": "auto", "label": "Auto（自动路由）"},
+        {"id": "claude-sonnet-5-5", "label": "Claude Sonnet 5.5"},
+        {"id": "claude-opus-5-5", "label": "Claude Opus 5.5"},
+        {"id": "gpt-6.1-sol", "label": "GPT-6.1 Sol"},
+        {"id": "gpt-5.6-sol", "label": "GPT-5.6 Sol"},
+        {"id": "gemini-3.1-pro", "label": "Gemini 3.1 Pro"},
+    ],
+    "kimi": [
+        {"id": "", "label": "跟随 Kimi Code 默认模型"},
+        {"id": "kimi-code/k3.1-pro", "label": "Kimi K3.1 Pro"},
+        {"id": "kimi-code/k3.2-flash", "label": "Kimi K3.2 Flash"},
+        {"id": "kimi-code/k3", "label": "Kimi K3"},
+        {"id": "kimi-for-coding", "label": "Kimi for Coding"},
+    ],
+    "qwen": [
+        {"id": "", "label": "跟随 Qwen Code 默认模型"},
+        {"id": "qwen4-max", "label": "Qwen4 Max"},
+        {"id": "qwen3-coder-plus", "label": "Qwen3 Coder Plus"},
+        {"id": "qwen3-coder-flash", "label": "Qwen3 Coder Flash"},
+        {"id": "coder-model", "label": "coder-model（官方默认别名）"},
+    ],
+    "opencode": [
+        {"id": "", "label": "跟随 OpenCode 默认模型"},
+    ],
+    "qoder": [
+        {"id": "", "label": "跟随 Qoder 默认档位"},
+        {"id": "auto", "label": "Auto（自动选择）"},
+        {"id": "efficient", "label": "Efficient（高效省额度）"},
+        {"id": "performance", "label": "Performance（均衡主力）"},
+        {"id": "ultimate", "label": "Ultimate（极限深度推理）"},
+    ],
 }
 
 _EFFORT_OPTIONS: dict[str, list[str]] = {
-    "codex": ["low", "medium", "high", "xhigh"],
-    "agy": [],
-    "workbuddy": ["low", "medium", "high", "xhigh", "max"],
+    "codex": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+    "agy": ["none", "low", "medium", "high", "xhigh", "max"],
+    "workbuddy": ["minimal", "low", "medium", "high", "xhigh", "max"],
     "grok": ["low", "medium", "high", "xhigh"],
+    "claude": ["low", "medium", "high", "xhigh", "max"],
+    "cursor": [],
+    "gemini": ["minimal", "low", "medium", "high"],
+    "copilot": ["low", "medium", "high", "xhigh", "max"],
+    "kimi": ["off", "low", "medium", "high", "max"],
+    "qwen": ["low", "medium", "high", "xhigh", "max"],
+    "opencode": ["minimal", "low", "medium", "high", "xhigh", "max"],
+    "qoder": [],
 }
 
 _ENGINE_META: dict[str, dict[str, Any]] = {
@@ -80,11 +154,14 @@ _ENGINE_META: dict[str, dict[str, Any]] = {
         "vendor": "Google Antigravity",
         "shortBadge": "AGY",
         "icon": "✦",
+        "builtin": True,
+        "tier": 1,
         "installHint": "按官方指南安装 Antigravity CLI（agy）并运行 `agy login` 完成 Google 官方登录。",
         "docsUrl": "https://antigravity.google/docs/cli/reference",
         "supportsQuotaJson": True,
         "supportsLocalSessions": True,
-        "supportsEffort": False,
+        "supportsEffort": True,
+        "effortHint": "当前所选 AGY 模型档位已固定思考深度（如 Orchestrator 无需单独设置）。",
     },
     "codex": {
         "id": "codex",
@@ -92,6 +169,8 @@ _ENGINE_META: dict[str, dict[str, Any]] = {
         "vendor": "OpenAI",
         "shortBadge": "Codex",
         "icon": "⌘",
+        "builtin": True,
+        "tier": 1,
         "installHint": "通过 `npm install -g @openai/codex` 安装或使用已安装的 Codex CLI，运行 `codex login` 完成官方登录。",
         "docsUrl": "https://developers.openai.com/codex/cli",
         "supportsQuotaJson": False,
@@ -104,6 +183,8 @@ _ENGINE_META: dict[str, dict[str, Any]] = {
         "vendor": "Tencent CodeBuddy",
         "shortBadge": "WorkBuddy",
         "icon": "◈",
+        "builtin": True,
+        "tier": 1,
         "installHint": "通过 `npm install -g @tencent-ai/codebuddy-code` 安装官方 `codebuddy` CLI 并完成一次交互登录。",
         "docsUrl": "https://www.npmjs.com/package/@tencent-ai/codebuddy-code",
         "supportsQuotaJson": False,
@@ -116,11 +197,127 @@ _ENGINE_META: dict[str, dict[str, Any]] = {
         "vendor": "xAI",
         "shortBadge": "Grok",
         "icon": "◉",
+        "builtin": True,
+        "tier": 1,
         "installHint": "在 PowerShell 运行官方安装命令 `irm https://x.ai/cli/unified/install.ps1 | iex`，然后执行 `grok login` 登录（独立 CLI 为 `grok`，区别于桌面 IDE 启动器 `grok-build.cmd`）。",
         "docsUrl": "https://grok.com/product/build",
         "supportsQuotaJson": True,
         "supportsLocalSessions": True,
         "supportsEffort": True,
+    },
+    "claude": {
+        "id": "claude",
+        "name": "Claude Code",
+        "vendor": "Anthropic",
+        "shortBadge": "Claude",
+        "icon": "✻",
+        "builtin": True,
+        "tier": 1,
+        "installHint": "运行 `npm install -g @anthropic-ai/claude-code` 或官方安装脚本安装 `claude`，随后执行 `claude auth login`（或 `claude`）完成官方登录。",
+        "docsUrl": "https://docs.anthropic.com/en/docs/claude-code",
+        "supportsQuotaJson": False,
+        "supportsLocalSessions": True,
+        "supportsEffort": True,
+    },
+    "cursor": {
+        "id": "cursor",
+        "name": "Cursor CLI",
+        "vendor": "Cursor",
+        "shortBadge": "Cursor",
+        "icon": "◩",
+        "builtin": True,
+        "tier": 1,
+        "installHint": "按 Cursor 官方文档安装 Cursor Agent CLI（`agent` / `cursor-agent`），然后执行 `agent login` 登录 Cursor 订阅。",
+        "docsUrl": "https://docs.cursor.com/cli",
+        "supportsQuotaJson": False,
+        "supportsLocalSessions": True,
+        "supportsEffort": False,
+        "effortHint": "Cursor CLI 的思考/推理深度直接内置在模型档位（如 *-thinking / *-high）中，切换上方模型即可。",
+    },
+    "gemini": {
+        "id": "gemini",
+        "name": "Gemini CLI",
+        "vendor": "Google Open Source",
+        "shortBadge": "Gemini",
+        "icon": "✧",
+        "builtin": True,
+        "tier": 1,
+        "installHint": "运行 `npm install -g @google/gemini-cli` 安装官方开源 `gemini` CLI，启动一次 `gemini` 完成 Google 登录或配置 API Key。",
+        "docsUrl": "https://geminicli.com",
+        "supportsQuotaJson": False,
+        "supportsLocalSessions": False,
+        "supportsEffort": True,
+    },
+    "copilot": {
+        "id": "copilot",
+        "name": "GitHub Copilot CLI",
+        "vendor": "GitHub",
+        "shortBadge": "Copilot",
+        "icon": "◎",
+        "builtin": True,
+        "tier": 1,
+        "installHint": "运行 `npm install -g @github/copilot` 或 `winget install GitHub.Copilot` 安装独立 `copilot` CLI，执行 `copilot login` 登录 GitHub Copilot 订阅。",
+        "docsUrl": "https://docs.github.com/en/copilot/how-tos/use-copilot-agents/use-copilot-cli",
+        "supportsQuotaJson": False,
+        "supportsLocalSessions": False,
+        "supportsEffort": True,
+    },
+    "kimi": {
+        "id": "kimi",
+        "name": "Kimi Code CLI",
+        "vendor": "Moonshot AI",
+        "shortBadge": "Kimi",
+        "icon": "◐",
+        "builtin": True,
+        "tier": 2,
+        "installHint": "按月之暗面官方文档安装 `kimi`（Kimi Code CLI），执行 `kimi login` 登录 Kimi Code 订阅或配置 API Key。",
+        "docsUrl": "https://www.kimi.com/coding/docs/kimi-cli.html",
+        "supportsQuotaJson": False,
+        "supportsLocalSessions": False,
+        "supportsEffort": True,
+    },
+    "qwen": {
+        "id": "qwen",
+        "name": "Qwen Code CLI",
+        "vendor": "Alibaba Qwen",
+        "shortBadge": "Qwen",
+        "icon": "◇",
+        "builtin": True,
+        "tier": 2,
+        "installHint": "运行 `npm install -g @qwen-code/qwen-code` 安装官方 `qwen` CLI，启动一次完成 Qwen OAuth 或百炼 Coding Plan 配置。",
+        "docsUrl": "https://github.com/QwenLM/qwen-code",
+        "supportsQuotaJson": False,
+        "supportsLocalSessions": False,
+        "supportsEffort": True,
+    },
+    "opencode": {
+        "id": "opencode",
+        "name": "OpenCode CLI",
+        "vendor": "OpenCode (Open Source)",
+        "shortBadge": "OpenCode",
+        "icon": "⬡",
+        "builtin": True,
+        "tier": 2,
+        "installHint": "运行 `npm install -g opencode-ai` 或官方安装脚本安装 `opencode`，执行 `opencode auth login` 接入任意厂商或本地 Ollama 模型。",
+        "docsUrl": "https://opencode.ai/docs/cli/",
+        "supportsQuotaJson": False,
+        "supportsLocalSessions": False,
+        "supportsEffort": True,
+    },
+    "qoder": {
+        "id": "qoder",
+        "name": "Qoder CLI",
+        "vendor": "Alibaba (原 iFlow 继任)",
+        "shortBadge": "Qoder",
+        "icon": "❖",
+        "builtin": True,
+        "tier": 2,
+        "installHint": "运行 `npm install -g @qoder-ai/qodercli` 或官方安装脚本安装 `qodercli`（原 iFlow CLI 2026-04 停服后的官方继任终端工具），执行 `qodercli` 完成登录。",
+        "docsUrl": "https://docs.qoder.com/cli/using-cli",
+        "supportsQuotaJson": False,
+        "supportsLocalSessions": False,
+        "supportsEffort": False,
+        "effortHint": "Qoder CLI 通过上方模型档位（efficient / performance / ultimate）控制推理深度，无需单独设置。",
     },
 }
 
@@ -338,14 +535,19 @@ def config_path() -> Path:
 
 
 def _default_config() -> dict[str, Any]:
+    engines_def: dict[str, dict[str, Any]] = {}
+    for eid in ENGINE_IDS:
+        engines_def[eid] = {
+            "enabled": True,
+            "executablePath": "",
+            "defaultModel": "default-model" if eid == "workbuddy" else "",
+            "defaultEffort": "",
+            "roleNote": "",
+            "costTier": "",
+        }
     return {
         "version": 1,
-        "engines": {
-            "agy": {"enabled": True, "executablePath": "", "defaultModel": "", "defaultEffort": "", "roleNote": "", "costTier": ""},
-            "codex": {"enabled": True, "executablePath": "", "defaultModel": "", "defaultEffort": "medium", "roleNote": "", "costTier": ""},
-            "workbuddy": {"enabled": True, "executablePath": "", "defaultModel": "default-model", "defaultEffort": "medium", "roleNote": "", "costTier": ""},
-            "grok": {"enabled": True, "executablePath": "", "defaultModel": "", "defaultEffort": "", "roleNote": "", "costTier": ""},
-        },
+        "engines": engines_def,
         "apiRoles": {},
         "customEngines": [],
         "mcpGroups": {k: bool(v.get("defaultEnabled", True)) for k, v in MODOT_MCP.CAPABILITY_GROUPS.items()},
@@ -545,11 +747,134 @@ def _candidate_executables(engine_id: str, configured_path: str = "") -> list[Pa
                 cands.append(Path(found))
         cands.extend([
             home / ".local" / "bin" / "grok.exe",
+            home / ".local" / "bin" / "grok",
             home / ".grok" / "bin" / "grok.exe",
+            home / ".grok" / "bin" / "grok",
             home / ".xai" / "bin" / "grok.exe",
             local_app / "grok" / "bin" / "grok.exe",
             local_app / "xai" / "bin" / "grok.exe",
             appdata / "npm" / "grok.cmd",
+        ])
+    elif engine_id == "claude":
+        for name in ("claude", "claude.exe", "claude.cmd"):
+            found = shutil.which(name)
+            if found:
+                cands.append(Path(found))
+        cands.extend([
+            home / ".local" / "bin" / "claude.exe",
+            home / ".local" / "bin" / "claude",
+            home / ".claude" / "local" / "claude.exe",
+            home / ".claude" / "local" / "claude",
+            appdata / "npm" / "claude.cmd",
+            appdata / "npm" / "claude.exe",
+            local_app / "Programs" / "claude-code" / "claude.exe",
+            Path("/opt/homebrew/bin/claude"),
+            Path("/usr/local/bin/claude"),
+        ])
+    elif engine_id == "cursor":
+        for name in ("cursor-agent", "cursor-agent.exe", "cursor-agent.cmd"):
+            found = shutil.which(name)
+            if found:
+                cands.append(Path(found))
+        cands.extend([
+            local_app / "cursor-agent" / "agent.cmd",
+            local_app / "cursor-agent" / "agent.exe",
+            local_app / "cursor-agent" / "cursor-agent.cmd",
+            local_app / "cursor-agent" / "cursor-agent.exe",
+            home / ".local" / "bin" / "cursor-agent",
+            home / ".local" / "bin" / "cursor-agent.exe",
+            home / ".local" / "bin" / "agent",
+            home / ".local" / "bin" / "agent.exe",
+            home / ".cursor" / "bin" / "agent",
+            home / ".cursor" / "bin" / "agent.exe",
+            appdata / "npm" / "cursor-agent.cmd",
+            Path("/opt/homebrew/bin/agent"),
+            Path("/usr/local/bin/agent"),
+        ])
+    elif engine_id == "gemini":
+        for name in ("gemini", "gemini.cmd", "gemini.exe"):
+            found = shutil.which(name)
+            if found:
+                cands.append(Path(found))
+        cands.extend([
+            appdata / "npm" / "gemini.cmd",
+            appdata / "npm" / "gemini.exe",
+            home / ".local" / "bin" / "gemini",
+            home / ".local" / "bin" / "gemini.exe",
+            Path("/opt/homebrew/bin/gemini"),
+            Path("/usr/local/bin/gemini"),
+        ])
+    elif engine_id == "copilot":
+        for name in ("copilot", "copilot.exe", "copilot.cmd"):
+            found = shutil.which(name)
+            if found:
+                cands.append(Path(found))
+        cands.extend([
+            appdata / "npm" / "copilot.cmd",
+            appdata / "npm" / "copilot.exe",
+            local_app / "Microsoft" / "WinGet" / "Links" / "copilot.exe",
+            home / ".local" / "bin" / "copilot",
+            home / ".local" / "bin" / "copilot.exe",
+            Path("/opt/homebrew/bin/copilot"),
+            Path("/usr/local/bin/copilot"),
+        ])
+    elif engine_id == "kimi":
+        for name in ("kimi", "kimi.exe", "kimi.cmd", "kimi-code", "kimi-code.cmd"):
+            found = shutil.which(name)
+            if found:
+                cands.append(Path(found))
+        cands.extend([
+            home / ".local" / "bin" / "kimi.exe",
+            home / ".local" / "bin" / "kimi",
+            home / ".kimi-code" / "bin" / "kimi.exe",
+            home / ".kimi-code" / "bin" / "kimi",
+            appdata / "npm" / "kimi.cmd",
+            appdata / "npm" / "kimi-code.cmd",
+            Path("/opt/homebrew/bin/kimi"),
+            Path("/usr/local/bin/kimi"),
+        ])
+    elif engine_id == "qwen":
+        for name in ("qwen", "qwen.cmd", "qwen.exe"):
+            found = shutil.which(name)
+            if found:
+                cands.append(Path(found))
+        cands.extend([
+            appdata / "npm" / "qwen.cmd",
+            appdata / "npm" / "qwen.exe",
+            home / ".local" / "bin" / "qwen",
+            home / ".local" / "bin" / "qwen.exe",
+            Path("/opt/homebrew/bin/qwen"),
+            Path("/usr/local/bin/qwen"),
+        ])
+    elif engine_id == "opencode":
+        for name in ("opencode", "opencode.exe", "opencode.cmd"):
+            found = shutil.which(name)
+            if found:
+                cands.append(Path(found))
+        cands.extend([
+            home / ".opencode" / "bin" / "opencode.exe",
+            home / ".opencode" / "bin" / "opencode",
+            home / ".local" / "bin" / "opencode.exe",
+            home / ".local" / "bin" / "opencode",
+            local_app / "opencode" / "opencode.exe",
+            appdata / "npm" / "opencode.cmd",
+            Path("/opt/homebrew/bin/opencode"),
+            Path("/usr/local/bin/opencode"),
+        ])
+    elif engine_id == "qoder":
+        for name in ("qodercli", "qodercli.exe", "qodercli.cmd", "qoder", "qoder.cmd"):
+            found = shutil.which(name)
+            if found:
+                cands.append(Path(found))
+        cands.extend([
+            home / ".qoder" / "bin" / "qodercli.exe",
+            home / ".qoder" / "bin" / "qodercli",
+            home / ".local" / "bin" / "qodercli.exe",
+            home / ".local" / "bin" / "qodercli",
+            appdata / "npm" / "qodercli.cmd",
+            appdata / "npm" / "qoder.cmd",
+            Path("/opt/homebrew/bin/qodercli"),
+            Path("/usr/local/bin/qodercli"),
         ])
 
     deduped: list[Path] = []
@@ -910,6 +1235,19 @@ class CliEngineAdapter:
         """返回 (argv, 可选通过 stdin 写入的 prompt 文本)。"""
         raise NotImplementedError
 
+    def turn_env(
+        self,
+        *,
+        cwd: str = "",
+        model: str = "",
+        effort: str = "",
+        permission_mode: str = "workspace",
+        mcp_bridge_cmd: list[str] | None = None,
+        mcp_bridge_env: dict[str, str] | None = None,
+    ) -> dict[str, str]:
+        """返回本轮 CLI 子进程所需的额外环境变量（例如 Kimi 思考强度或 OpenCode 内联配置）。"""
+        return {}
+
     def parse_line(self, raw_line: str) -> list[dict[str, Any]]:
         """把单行 stdout 翻译成 0..N 条 6 原语 IR 事件；未知结构无损落入 raw 步骤。"""
         line = str(raw_line or "").strip()
@@ -935,8 +1273,8 @@ class CliEngineAdapter:
     def query_quota(self, exe_path: str) -> dict[str, Any]:
         return {"available": False, "source": "none", "note": "该 CLI 暂未提供公开 JSON 余量查询接口"}
 
-    def list_models(self, exe_path: str) -> list[dict[str, str]]:
-        return list(_DEFAULT_MODELS.get(self.engine_id, []))
+    def list_models(self, exe_path: str) -> list[dict[str, Any]]:
+        return [dict(m) for m in _DEFAULT_MODELS.get(self.engine_id, [])]
 
     def resolve_context_window(self, model: str = "") -> tuple[int, str]:
         """返回 (模型上下文窗口 token 数, 来源标记)；未知时返回 (0, 'unknown')。"""

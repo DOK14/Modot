@@ -274,6 +274,16 @@ def diff_workspace_snapshots(before: dict[str, Any], after: dict[str, Any], cwd:
     }
 
 
+_EPHEMERAL_MCP_PATHS = frozenset({
+    ".agents/mcp_config.json",
+    ".mcp.json",
+    ".cursor/mcp.json",
+    ".gemini/settings.json",
+    ".qwen/settings.json",
+    ".qoder/mcp.json",
+})
+
+
 def _is_modot_ephemeral_agy_mcp(
     root: Path,
     rel: str,
@@ -281,12 +291,15 @@ def _is_modot_ephemeral_agy_mcp(
     b_raw: bytes | dict[str, Any] | None = None,
     a_raw: bytes | dict[str, Any] | None = None,
 ) -> bool:
-    """识别并过滤由 Modot 托管的临时 `.agents/mcp_config.json`（AGY）与 `.mcp.json`（Grok），防止污染 Git Diff 或变更卡。"""
+    """识别并过滤由 Modot 托管的临时工作区 MCP/推理覆盖文件，防止污染 Git Diff 或变更卡。"""
     norm_rel = str(rel or "").replace("\\", "/").strip().lower()
-    if norm_rel not in {".agents/mcp_config.json", ".mcp.json"}:
+    if norm_rel not in _EPHEMERAL_MCP_PATHS:
         return False
     for raw_buf in (a_raw, b_raw):
-        if isinstance(raw_buf, bytes) and b"MODOT_MCP_TOKEN" in raw_buf and b"loop.modot_mcp_server" in raw_buf:
+        if isinstance(raw_buf, bytes) and (
+            (b"MODOT_MCP_TOKEN" in raw_buf and b"loop.modot_mcp_server" in raw_buf)
+            or b'"_modotEphemeral"' in raw_buf
+        ):
             return True
     if norm_rel == ".agents/mcp_config.json":
         try:
@@ -299,7 +312,7 @@ def _is_modot_ephemeral_agy_mcp(
         cfg_p = root / norm_rel
         if cfg_p.is_file() and cfg_p.stat().st_size <= 64 * 1024:
             txt = cfg_p.read_text(encoding="utf-8", errors="replace")
-            if "MODOT_MCP_TOKEN" in txt and "loop.modot_mcp_server" in txt:
+            if ("MODOT_MCP_TOKEN" in txt and "loop.modot_mcp_server" in txt) or '"_modotEphemeral"' in txt:
                 return True
     except OSError:
         pass

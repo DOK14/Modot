@@ -2,7 +2,7 @@
 
 [简体中文](worker-plugin-contract.md)
 
-The current implementation uses `modot.worker/1-draft`. Third-party packages, [official examples, and the Vision Core preset](official-worker-examples.en.md) use the same native L0 runtime and public draft contract. A stable version of the contract still requires lifecycle verification. For the architecture, see [Task cores and delegation](modules.en.md#task-cores-and-delegation). For the machine-readable declaration, see the [schema](schemas/worker-plugin-v1.schema.json).
+The current implementation uses `modot.worker/1-draft`. Third-party packages, [official examples, and the Vision Core preset](official-worker-examples.en.md) use the same native L0 runtime and public draft contract. A stable version of the contract still requires lifecycle verification. For the architecture, see [Task cores and delegation](modules.en.md#task-cores-and-delegation) and the [private repository design notes](worker-plugin-architecture.md). For the machine-readable declaration, see the [schema](schemas/worker-plugin-v1.schema.json).
 
 ## 1. Package declaration and registration
 
@@ -132,4 +132,4 @@ Recovery after a forced exit checks `runtime.json`, `session.json`, and the dele
 | Identity and lifetime | `worker_owner`, `worker_result`, `worker_lifetime`, `parent_owner_lost` | Check ownership, the ID type, and the supported operation. |
 | Capacity and budget | `worker_capacity`, `task_record_large`, `insufficient_budget` | Preserve the evidence and use a supported explicit operation. |
 
-The declaration above is a minimal data-only package for testing. The public contract has fixed cases for manifests, registration, authorization, and results. [Contract tests](../tools/test_worker_plugins.py) · [Planner example](../examples/worker-planner/README.en.md) · [Scout example](../examples/worker-scout/README.en.md)
+The declaration above is a minimal data-only package for testing. The [contract tests](../tools/test_worker_plugins.py) and [Electron acceptance tests](../tools/accept_worker_contract.cjs) exercise the same public installation, registration and delegation interfaces. Implementation coverage for the contract and cross-run behavior is recorded in the [P1 report](../.scratch/worker-plugin-foundation/report-p1.md) and [P3 report](../.scratch/worker-plugin-foundation/report-p3.md). For package examples, see the [Planner](../examples/worker-planner/README.en.md) and [Scout](../examples/worker-scout/README.en.md).

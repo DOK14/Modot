@@ -865,7 +865,7 @@ class CodexAppServerPool:
             if eff_model:
                 turn_params["model"] = eff_model
                 sess.model = eff_model
-            if eff_effort in {"low", "medium", "high", "xhigh"}:
+            if eff_effort in {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"}:
                 turn_params["effort"] = eff_effort
 
             try:

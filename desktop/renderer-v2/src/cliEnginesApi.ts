@@ -6,6 +6,12 @@ import type { Conversation, EngineBinding } from "./generated";
 export type CliModelOption = {
   id: string;
   label: string;
+  efforts?: string[];
+  defaultEffort?: string;
+  effortDescriptions?: Record<string, string>;
+  effortEmbedded?: boolean;
+  embeddedEffort?: string;
+  effortTierMap?: Record<string, string>;
 };
 
 export type CliQuotaBucket = {
@@ -51,6 +57,9 @@ export type CliEngineInfo = {
   supportsQuotaJson?: boolean;
   supportsLocalSessions?: boolean;
   supportsEffort?: boolean;
+  effortHint?: string;
+  builtin?: boolean;
+  tier?: number;
   enabled: boolean;
   installed: boolean;
   executablePath: string;
@@ -412,19 +421,107 @@ export async function deleteRosterPreset(id: string) {
   );
 }
 
-export type EngineBadgeTone = "agy" | "codex" | "workbuddy" | "grok" | "api" | "custom";
+export type EngineBadgeTone =
+  | "agy"
+  | "codex"
+  | "workbuddy"
+  | "grok"
+  | "claude"
+  | "cursor"
+  | "gemini"
+  | "copilot"
+  | "kimi"
+  | "qwen"
+  | "opencode"
+  | "qoder"
+  | "api"
+  | "custom";
+
+export type CliModelEffortMeta = {
+  supported: boolean;
+  efforts: string[];
+  defaultEffort: string;
+  descriptions: Record<string, string>;
+  embedded: boolean;
+  embeddedEffort: string;
+  tierMap: Record<string, string>;
+  hint: string;
+};
+
+export function resolveCliModelEffortMeta(eng?: CliEngineInfo | null, modelId?: string): CliModelEffortMeta {
+  if (!eng || eng.supportsEffort === false) {
+    return {
+      supported: false,
+      efforts: [],
+      defaultEffort: "",
+      descriptions: {},
+      embedded: false,
+      embeddedEffort: "",
+      tierMap: {},
+      hint: eng?.effortHint || "",
+    };
+  }
+  const mid = (modelId ?? eng.defaultModel ?? "").trim();
+  const modelObj = (eng.models || []).find(m => m.id === mid);
+  const embedded = Boolean(modelObj?.effortEmbedded);
+  const tierMap = (modelObj?.effortTierMap && typeof modelObj.effortTierMap === "object") ? modelObj.effortTierMap : {};
+  const embeddedEffort = String(modelObj?.embeddedEffort || "").trim().toLowerCase();
+  const efforts = Array.isArray(modelObj?.efforts)
+    ? modelObj.efforts
+    : (Array.isArray(eng.efforts) ? eng.efforts : []);
+  const defaultEffort = String(modelObj?.defaultEffort || "").trim().toLowerCase();
+  const descriptions = (modelObj?.effortDescriptions && typeof modelObj.effortDescriptions === "object")
+    ? modelObj.effortDescriptions
+    : {};
+  const supported = embedded ? efforts.length > 1 : efforts.length > 0;
+  return {
+    supported,
+    efforts,
+    defaultEffort,
+    descriptions,
+    embedded,
+    embeddedEffort,
+    tierMap,
+    hint: supported ? "" : (eng.effortHint || ""),
+  };
+}
+
+export function sortCliEnginesForDisplay(engines: readonly CliEngineInfo[]): CliEngineInfo[] {
+  return [...engines].sort((a, b) => {
+    if (a.installed !== b.installed) return a.installed ? -1 : 1;
+    const ta = a.tier ?? 3;
+    const tb = b.tier ?? 3;
+    if (ta !== tb) return ta - tb;
+    return 0;
+  });
+}
+
+const BUILTIN_CLI_DISPLAY: Record<string, { shortLabel: string; groupLabel: string; glyph: string; tone: EngineBadgeTone }> = {
+  agy: { shortLabel: "AGY", groupLabel: "AGY CLI", glyph: "✦", tone: "agy" },
+  codex: { shortLabel: "Codex", groupLabel: "Codex CLI", glyph: "⌘", tone: "codex" },
+  workbuddy: { shortLabel: "WorkBuddy", groupLabel: "WorkBuddy CLI", glyph: "◆", tone: "workbuddy" },
+  grok: { shortLabel: "Grok", groupLabel: "Grok Build CLI", glyph: "◉", tone: "grok" },
+  claude: { shortLabel: "Claude", groupLabel: "Claude Code", glyph: "✻", tone: "claude" },
+  cursor: { shortLabel: "Cursor", groupLabel: "Cursor CLI", glyph: "◩", tone: "cursor" },
+  gemini: { shortLabel: "Gemini", groupLabel: "Gemini CLI", glyph: "✧", tone: "gemini" },
+  copilot: { shortLabel: "Copilot", groupLabel: "GitHub Copilot CLI", glyph: "◎", tone: "copilot" },
+  kimi: { shortLabel: "Kimi", groupLabel: "Kimi Code CLI", glyph: "◐", tone: "kimi" },
+  qwen: { shortLabel: "Qwen", groupLabel: "Qwen Code CLI", glyph: "◇", tone: "qwen" },
+  opencode: { shortLabel: "OpenCode", groupLabel: "OpenCode CLI", glyph: "⬡", tone: "opencode" },
+  qoder: { shortLabel: "Qoder", groupLabel: "Qoder CLI", glyph: "❖", tone: "qoder" },
+};
 
 function detectApiBrandMeta(rawModel: string): { shortLabel: string; glyph: string; tone: EngineBadgeTone } {
   const m = rawModel.trim();
   const low = m.toLowerCase();
   if (!m) return { shortLabel: "API", glyph: "◆", tone: "api" };
   if (low.includes("deepseek")) return { shortLabel: "DeepSeek", glyph: "◆", tone: "api" };
-  if (low.includes("grok") || low.includes("xai")) return { shortLabel: "Grok", glyph: "◉", tone: "api" };
-  if (low.includes("claude") || low.includes("anthropic")) return { shortLabel: "Claude", glyph: "✻", tone: "api" };
+  if (low.includes("grok") || low.includes("xai")) return { shortLabel: "Grok", glyph: "◉", tone: "grok" };
+  if (low.includes("claude") || low.includes("anthropic")) return { shortLabel: "Claude", glyph: "✻", tone: "claude" };
   if (low.includes("gemini")) return { shortLabel: "Gemini", glyph: "✦", tone: "agy" };
   if (low.includes("gpt") || /\bo[134]\b/.test(low) || low.includes("openai")) return { shortLabel: "OpenAI", glyph: "⌘", tone: "codex" };
-  if (low.includes("qwen")) return { shortLabel: "Qwen", glyph: "◇", tone: "api" };
-  if (low.includes("kimi") || low.includes("moonshot")) return { shortLabel: "Kimi", glyph: "◐", tone: "api" };
+  if (low.includes("qwen")) return { shortLabel: "Qwen", glyph: "◇", tone: "qwen" };
+  if (low.includes("kimi") || low.includes("moonshot")) return { shortLabel: "Kimi", glyph: "◐", tone: "kimi" };
   if (low.includes("glm") || low.includes("zhipu")) return { shortLabel: "GLM", glyph: "◈", tone: "api" };
   const compact = m.split(/[:/]/).pop() || m;
   return { shortLabel: compact.length > 14 ? `${compact.slice(0, 13)}…` : compact, glyph: "◆", tone: "api" };
@@ -453,30 +550,11 @@ export function engineBadgeMeta(binding?: EngineBinding | null): {
     };
   }
   const eid = (binding.engine || "").toLowerCase();
-  const baseLabel =
-    eid === "agy" ? "AGY"
-    : eid === "codex" ? "Codex"
-    : eid === "workbuddy" ? "WorkBuddy"
-    : eid === "grok" ? "Grok"
-    : binding.engine || "CLI";
-  const glyph =
-    eid === "agy" ? "✦"
-    : eid === "codex" ? "⌘"
-    : eid === "workbuddy" ? "◆"
-    : eid === "grok" ? "◉"
-    : "▸";
-  const groupLabel =
-    eid === "agy" ? "AGY CLI"
-    : eid === "codex" ? "Codex CLI"
-    : eid === "workbuddy" ? "WorkBuddy CLI"
-    : eid === "grok" ? "Grok Build CLI"
-    : `${baseLabel} CLI`;
-  const tone: EngineBadgeTone =
-    eid === "agy" ? "agy"
-    : eid === "codex" ? "codex"
-    : eid === "workbuddy" ? "workbuddy"
-    : eid === "grok" ? "grok"
-    : "custom";
+  const hit = BUILTIN_CLI_DISPLAY[eid];
+  const baseLabel = hit?.shortLabel || binding.engine || "CLI";
+  const glyph = hit?.glyph || "▸";
+  const groupLabel = hit?.groupLabel || `${baseLabel} CLI`;
+  const tone: EngineBadgeTone = hit?.tone || "custom";
   const parts = [baseLabel, binding.model || "", binding.effort || ""].filter(Boolean);
   return {
     groupKey: `cli:${eid}`,

@@ -119,8 +119,8 @@ def build_agy_warm_command(
     if m_clean:
         argv.extend(["--model", m_clean])
     model_has_effort = bool(_MODEL_EFFORT_RE.search(m_clean) or "orchestrator" in m_clean.lower())
-    ef_clean = (effort or "").strip()
-    if ef_clean in {"low", "medium", "high", "xhigh", "max"} and not model_has_effort:
+    ef_clean = (effort or "").strip().lower()
+    if ef_clean in {"none", "low", "medium", "high", "xhigh", "max"} and not model_has_effort:
         argv.extend(["--effort", ef_clean])
 
     pm = str(permission_mode or "workspace").lower()
@@ -248,6 +248,77 @@ def build_workbuddy_warm_command(
     return CE._wrap_windows_argv(argv)
 
 
+def build_claude_warm_command(
+    exe_path: str,
+    *,
+    cwd: str,
+    model: str = "",
+    effort: str = "",
+    permission_mode: str = "workspace",
+    resume_session_id: str = "",
+    mcp_bridge_cmd: list[str] | None = None,
+    mcp_bridge_env: dict[str, str] | None = None,
+    temp_files: list[Path] | None = None,
+    cleanup_hooks: list[Callable[[], None]] | None = None,
+    extra_read_dirs: list[str] | None = None,
+) -> list[str]:
+    """构造官方 Claude Code `stream-json` 长连接启动参数（独立临时 MCP 配置，不污染工作区）。"""
+    argv = [
+        exe_path,
+        "--print",
+        "--input-format", "stream-json",
+        "--output-format", "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+    ]
+    if resume_session_id:
+        argv.extend(["--resume", resume_session_id])
+    m_clean = (model or "").strip()
+    if m_clean and m_clean.lower() not in {"default", "default-model"}:
+        argv.extend(["--model", m_clean])
+    ef_clean = (effort or "").strip().lower()
+    if ef_clean in {"low", "medium", "high", "xhigh", "max"}:
+        argv.extend(["--effort", ef_clean])
+
+    pm = str(permission_mode or "workspace").lower()
+    if pm == "readonly":
+        argv.extend(["--permission-mode", "plan"])
+    elif pm == "ask":
+        argv.extend(["--permission-mode", "default"])
+    elif pm in {"workspace", "auto"}:
+        argv.extend(["--permission-mode", "auto"])
+    elif pm == "full":
+        argv.extend(["--permission-mode", "bypassPermissions", "--dangerously-skip-permissions"])
+
+    if mcp_bridge_cmd:
+        mcp_cfg = {
+            "mcpServers": {
+                "modot": {
+                    "command": mcp_bridge_cmd[0],
+                    "args": list(mcp_bridge_cmd[1:]),
+                    "env": dict(mcp_bridge_env or {}),
+                }
+            }
+        }
+        tf = Path(tempfile.gettempdir()) / f"modot-claude-warm-mcp-{uuid.uuid4().hex[:12]}.json"
+        tf.write_text(json.dumps(mcp_cfg, ensure_ascii=False), encoding="utf-8")
+        if temp_files is not None:
+            temp_files.append(tf)
+        argv.extend(["--mcp-config", str(tf), "--strict-mcp-config"])
+        if pm != "full":
+            argv.extend(["--allowedTools", "mcp__modot__*"])
+
+    for extra_d in (extra_read_dirs or ()):
+        try:
+            ed_path = Path(extra_d).resolve()
+            if ed_path.is_dir():
+                argv.extend(["--add-dir", str(ed_path)])
+        except OSError:
+            pass
+
+    return CE._wrap_windows_argv(argv)
+
+
 def _extract_agy_session_id(raw_line: str) -> str:
     s = (raw_line or "").strip()
     if not s or not s.startswith("{"):
@@ -318,6 +389,19 @@ WORKBUDDY_WARM_SPEC = WarmStreamSpec(
     default_max_sessions=3,
     exclusive_cwd=False,
     extra_env={"CODEBUDDY_SKIP_GIT_BASH_CHECK": "1"},
+)
+
+CLAUDE_WARM_SPEC = WarmStreamSpec(
+    engine_id="claude",
+    build_command=build_claude_warm_command,
+    format_turn_payload=lambda prompt: json.dumps(
+        {"type": "user", "message": {"role": "user", "content": prompt}}, ensure_ascii=False
+    ) + "\n",
+    extract_session_id=_extract_workbuddy_session_id,
+    env_ttl_key="MODOT_CLAUDE_WARM_TTL_SEC",
+    env_max_key="MODOT_CLAUDE_WARM_MAX_SESSIONS",
+    default_max_sessions=3,
+    exclusive_cwd=False,
 )
 
 
@@ -1047,11 +1131,13 @@ class StreamJsonWarmPool:
 
 AGY_POOL = StreamJsonWarmPool(AGY_WARM_SPEC)
 WORKBUDDY_POOL = StreamJsonWarmPool(WORKBUDDY_WARM_SPEC)
+CLAUDE_POOL = StreamJsonWarmPool(CLAUDE_WARM_SPEC)
 
 _REGISTRY_LOCK = threading.RLock()
 _POOLS: dict[str, Any] = {
     "agy": AGY_POOL,
     "workbuddy": WORKBUDDY_POOL,
+    "claude": CLAUDE_POOL,
 }
 
 

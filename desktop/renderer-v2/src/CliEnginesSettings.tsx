@@ -13,8 +13,10 @@ import {
   previewCliLocalSession,
   probeCliEngineStatus,
   refreshCliEngines,
+  resolveCliModelEffortMeta,
   saveCliEnginesConfig,
   saveRosterPreset,
+  sortCliEnginesForDisplay,
   useCliEngineQuotas,
   useCliEngines,
   useWarmPoolStatus,
@@ -618,7 +620,7 @@ export function CliEnginesSettings({
           </div>
         </div>
         <p className="cli-muted">
-          Modot 直接以子进程托管本机已安装的 AGY / Codex / WorkBuddy 官方 CLI，自动补齐子进程 PATH 并将 Modot 独门能力通过 Local MCP 注入；账号登录态完全由官方 CLI 自行管理，绝不接触、复制或代理任何订阅凭据。
+          Modot 直接以子进程托管本机已安装的 12 款官方/开源 CLI（AGY / Codex / WorkBuddy / Grok / Claude Code / Cursor / Gemini / GitHub Copilot / Kimi / Qwen / OpenCode / Qoder），按各家模型真实规则适配推理强度，并将 Modot 独门能力通过 Local MCP 注入；账号登录态完全由官方 CLI 自行管理，绝不接触、复制或代理任何订阅凭据。
         </p>
 
         {query.isError && <InlineAlert tone="danger" title="无法读取外部 CLI 引擎状态，请点击重新自检。" />}
@@ -656,12 +658,13 @@ export function CliEnginesSettings({
         )}
 
         <div className="cli-engine-cards">
-          {(data?.engines || []).map(rawEng => {
+          {sortCliEnginesForDisplay(data?.engines || []).map(rawEng => {
             const mergedQuota = quotaByEngine[rawEng.id]?.quota ?? quotaMap.get(rawEng.id) ?? rawEng.quota;
             const eng = mergedQuota ? { ...rawEng, quota: mergedQuota } : rawEng;
             const pathDraft = pathDrafts[eng.id] ?? eng.configuredPath ?? "";
-            const isBuiltIn = ["agy", "codex", "workbuddy"].includes(eng.id);
-            const showQuotaLoading = eng.installed && (eng.id === "agy" || eng.id === "codex") && quotaQuery.isPending && !eng.quota;
+            const isBuiltIn = eng.builtin !== false;
+            const effortMeta = resolveCliModelEffortMeta(eng, eng.defaultModel);
+            const showQuotaLoading = eng.installed && (eng.supportsQuotaJson || eng.id === "agy" || eng.id === "codex" || eng.id === "grok") && quotaQuery.isPending && !eng.quota;
             return (
               <article key={eng.id} className="cli-engine-card" data-installed={eng.installed ? "true" : "false"}>
                 <div className="cli-engine-card-head">
@@ -745,27 +748,61 @@ export function CliEnginesSettings({
                       <span>默认模型</span>
                       <select
                         value={eng.defaultModel}
-                        onChange={e => void updateEnginePatch(eng.id, { defaultModel: e.target.value }, `已保存 ${eng.name} 默认模型`)}
+                        onChange={e => {
+                          const nextModel = e.target.value;
+                          const nextMeta = resolveCliModelEffortMeta(eng, nextModel);
+                          const keepEffort = !nextMeta.embedded && eng.defaultEffort && nextMeta.efforts.includes(eng.defaultEffort)
+                            ? eng.defaultEffort
+                            : "";
+                          const patch: Record<string, unknown> = { defaultModel: nextModel };
+                          if (keepEffort !== eng.defaultEffort) patch.defaultEffort = keepEffort;
+                          void updateEnginePatch(eng.id, patch, `已保存 ${eng.name} 默认模型`);
+                        }}
                       >
                         {(eng.models || []).map(m => (
-                          <option key={m.id} value={m.id}>{m.label}</option>
+                          <option key={m.id || "__default"} value={m.id}>{m.label}</option>
                         ))}
                       </select>
                     </label>
-                    {eng.supportsEffort !== false && eng.efforts?.length > 1 ? (
+                    {effortMeta.supported ? (
                       <label className="cli-inline-field">
                         <span>推理强度</span>
-                        <select
-                          value={eng.defaultEffort}
-                          onChange={e => void updateEnginePatch(eng.id, { defaultEffort: e.target.value }, `已保存 ${eng.name} 推理强度`)}
-                        >
-                          {eng.efforts.map(ef => (
-                            <option key={ef} value={ef}>{ef}</option>
-                          ))}
-                        </select>
+                        {effortMeta.embedded ? (
+                          <select
+                            value={effortMeta.embeddedEffort}
+                            onChange={e => {
+                              const nextSlug = effortMeta.tierMap[e.target.value];
+                              if (nextSlug) {
+                                void updateEnginePatch(
+                                  eng.id,
+                                  { defaultModel: nextSlug, defaultEffort: "" },
+                                  `已切换 ${eng.name} 思考档为 ${e.target.value}`,
+                                );
+                              }
+                            }}
+                          >
+                            {effortMeta.efforts.map(ef => (
+                              <option key={ef} value={ef}>{ef}</option>
+                            ))}
+                          </select>
+                        ) : (
+                          <select
+                            value={effortMeta.efforts.includes(eng.defaultEffort) ? eng.defaultEffort : ""}
+                            onChange={e => void updateEnginePatch(eng.id, { defaultEffort: e.target.value }, `已保存 ${eng.name} 推理强度`)}
+                          >
+                            <option value="">
+                              {effortMeta.defaultEffort ? `跟随 CLI 默认（${effortMeta.defaultEffort}）` : "跟随 CLI 默认"}
+                            </option>
+                            {effortMeta.efforts.map(ef => (
+                              <option key={ef} value={ef} title={effortMeta.descriptions[ef] || ""}>
+                                {ef}
+                              </option>
+                            ))}
+                          </select>
+                        )}
                       </label>
-                    ) : eng.id === "agy" ? (
-                      <span className="cli-effort-inline-note">思考强度已内置在上方 AGY 模型档位中，无需单独设置</span>
+                    ) : effortMeta.hint ? (
+                      <span className="cli-effort-inline-note">{effortMeta.hint}</span>
                     ) : null}
                   </div>
                 )}
