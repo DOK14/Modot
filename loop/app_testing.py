@@ -1,5 +1,4 @@
 """Agent-side testing slot. Discovery is metadata-only. Each approved run owns a disposable host."""
-# 主要引用方包括 `app_hosted_extensions.py` 和 `extension_host.py`。
 
 import contextvars
 import json
@@ -76,7 +75,6 @@ def view(job):
     }
 
 
-# 临时测试宿主沿用发起会话的检出目录。启动和运行期间都复核同一资源及范围版本。
 def run_host(job, package, live):
     from . import projects
 

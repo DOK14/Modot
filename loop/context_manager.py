@@ -351,9 +351,9 @@ def _usage_key(provider):
 
 
 def _input_header(body, *, include_tools=True):
-    # Output settings and streaming transport do not identify the input prefix.
+    # Output settings, tool choice constraints and streaming transport do not identify the input prefix.
     return fingerprint({k:v for k,v in body.items()
-        if k not in {'messages','max_tokens','max_completion_tokens','reasoning_effort','extra_body','stream','stream_options'}
+        if k not in {'messages','max_tokens','max_completion_tokens','reasoning_effort','extra_body','stream','stream_options','tool_choice'}
         and (include_tools or k!='tools')})
 
 
@@ -458,6 +458,20 @@ def record_usage(provider,body,usage):
                                 tools=anchor['tools'][:256],tokens=tokens)
         session.dialogue_input_meter=dict(owner=owner,tokens=tokens, prefixes=prefixes,overhead=overhead,
             header=anchor['headerWithoutTools'],messages=messages[-256:],tools=anchor['tools'][:256])
+    elif (role == 'executor' and key[-1] and getattr(session, 'executor_core', None) is not None
+            and messages and body['messages'][0]['role'] == 'system' and tokens > 0
+            and not getattr(session, 'task_selection', None)):
+        # 摘要请求携带与主对话相同的 system + tools 前缀；其真实 prompt_tokens 也是 system + tools 的保守上界。
+        # 冷启动或中途切模型后，用它收紧 overhead，避免压缩完成后因冷上界误判超限。
+        owner = fingerprint(key[:-1])
+        previous = _owned_dialogue_meter(session, owner)
+        overhead = previous.get('overhead', {})
+        if (not isinstance(overhead, dict) or overhead.get('header') != anchor['headerWithoutTools']
+                or overhead.get('system') != messages[0] or type(overhead.get('tokens')) is not int
+                or tokens < overhead['tokens']):
+            tightened = dict(header=anchor['headerWithoutTools'], system=messages[0],
+                             tools=anchor['tools'][:256], tokens=tokens)
+            session.dialogue_input_meter = dict(previous, owner=owner, overhead=tightened)
 
 
 def observed_input(provider,body,identity=None):
@@ -518,8 +532,11 @@ def adopt(session, role, working, requested=None, *, origins=None):
             parts = (("runtimeUpdate", value["content"]),)
         if not parts and is_history_reference(value):
             parts = (("compactedHistory", value["content"]),)
+        same_tools = value.get("tool_calls") == previous.to_dict().get("tool_calls")
+        kept_state = getattr(previous, "provider_state", None) if (same_content and same_tools) else None
         replacement.append((position, Msg.load(dict(value, reasoning=value.get("reasoning_content", ""),
-            context_parts=parts, image_action=getattr(previous, "image_action", None)))))
+            context_parts=parts, image_action=getattr(previous, "image_action", None),
+            provider_state=kept_state))))
     replacement = [message for _, message in sorted(replacement, key=lambda row: row[0])]
     # No original user/system message can disappear or change through adoption.
     fixed=lambda rows:[m.to_dict() for m in rows if m.role in {'user','system','developer'}

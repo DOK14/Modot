@@ -1,5 +1,3 @@
-// 显示工作间语言插件的来源、健康状态和启停、卸载操作。
-// 主要引用方包括 `EditorExtensionManager.tsx`。
 import { useState } from 'react';
 import {
   changeLanguage,

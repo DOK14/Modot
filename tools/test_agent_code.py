@@ -4,9 +4,10 @@ import json
 from pathlib import Path
 import sys
 import threading
+import time
 import unittest
 from unittest.mock import patch
-from tools.test_conversations import ConversationFixture
+from tools.test_conversations import ConversationFixture, cleanup_verification_leases
 from loop import workbench as W, projects, loop as L
 from loop.tools import default_registry
 from loop.provider import MockProvider
@@ -15,6 +16,29 @@ from loop.policy import Policy
 
 
 class AgentCodeTests(ConversationFixture, unittest.TestCase):
+    def setUp(self):
+        super().setUp(defer_temp_cleanup=True)
+        self.addCleanup(self._cleanup_code_fixture)
+
+    def _cleanup_code_fixture(self):
+        home = W.home()
+        deadline = time.monotonic() + 10
+        while True:
+            pending = []
+            for path in (home / "processes").glob("*.json"):
+                row = W.read(path)
+                if (row.get("kind") == "check" and row.get("isolation", "").startswith("appcontainer-")
+                        and "cleanup" not in row.get("timingsMs", {})):
+                    pending.append(path.stem)
+            if not pending:
+                break
+            if time.monotonic() >= deadline:
+                self.fail(f"Check cleanup receipts still pending in {self.root}: {pending}")
+            time.sleep(.02)
+
+        cleanup_verification_leases(home)
+        self.temp.cleanup()
+
     def test_process_death_after_write_recovers_observation_without_replaying(self):
         import os
         import subprocess
@@ -70,13 +94,13 @@ raise RuntimeError(result)
             "id": "operation", "operation": "check", "resourceId": resource,
             "workspaceId": workspace, "source": source, "beforeRevision": state["revision"],
             "branch": state["branch"], "head": state["head"], "state": "completed",
-            "target": {"argv": command, "capture_changes": False, "environment": "runtime-a"},
+            "target": {"argv": command, "timeout": 30, "capture_changes": False, "environment": "runtime-a"},
             "result": {"verification": {"status": "failed"}},
         })
 
-        def check(argv, actor=source, environment="runtime-a", candidate=state):
+        def check(argv, actor=source, environment="runtime-a", candidate=state, timeout=30):
             return C.check_boundary(thread, resource, workspace, actor, candidate,
-                                    argv, 30, environment=environment)
+                                    argv, timeout, environment=environment)
 
         formatted = [*command, "--tb=no", "-rf"]
         previous, status, _ = check(formatted)
@@ -85,6 +109,7 @@ raise RuntimeError(result)
         self.assertIsNone(check(formatted, actor=dict(source, role="reviewer")))
         self.assertIsNone(check(formatted, environment="runtime-b"))
         self.assertIsNone(check(formatted, candidate=dict(state, revision="new")))
+        self.assertIsNone(check(formatted, timeout=60))
         self.assertEqual(C.check_blocker("fixture 'mocker' not found"), "missing_fixture")
 
         original = C.operation(thread, "operation")
@@ -233,19 +258,18 @@ raise RuntimeError(result)
 
         self.setup_code()
         W.safe_git(self.ws, ["switch", "-c", "agent/check-boundary"])
-        route = "/" + self.t["id"] + "/permissions"
-        _, preset = self.call("GET", route)
-        code, preset = self.call("POST", route, dict(mode="full", expectedRevision=preset["revision"], confirm=True))
-        self.assertEqual((code, preset["sandboxMode"]), (200, "danger-full-access"))
+        permissions.route("POST", [], dict(mode="full", expectedRevision=1, confirm=True))
         permissions.freeze("a"*32,self.t["id"])
         token = set_call(dict(sessionId=self.t["id"],runId="a"*32,actionId="c"*32,role="executor"))
         try:
             revision = W.current_revision(self.ws)
+            launch_real = W.launch
             with (patch.dict("os.environ", HARNESS_DATA=str(self.root), HARNESS_PYTHON=sys.executable),
-                  patch.object(W, "launch", wraps=W.launch) as launch):
-                def run_check(script):
+                  patch.object(W, "launch", wraps=launch_real) as launch):
+                def run_check(script, *, capture_changes=True):
                     return C.invoke(self.execution_root, "check", self.r["id"],
-                                    argv=[sys.executable,"-c",script],expected_revision=revision, capture_changes=True)
+                                    argv=[sys.executable, "-c", script],
+                                    expected_revision=revision, capture_changes=capture_changes)
                 one = run_check("print('verified')")
                 self.assertEqual(one.get("verification"),dict(status="passed",revision=revision),one)
                 duplicate = run_check("print('verified')")
@@ -262,12 +286,23 @@ raise RuntimeError(result)
                                    argv=[W.git_exe(), "stash", "push"], expected_revision=revision)
                 self.assertEqual(refused.get("code"), "check_changes_git_state")
                 self.assertEqual(launch.call_count,6)
-                path = Path(self.ws["path"])
-                (path / "calc.py").write_text("# new verification revision\n", encoding="utf-8")
+                source = Path(self.ws["path"]) / "calc.py"
+                original = source.read_bytes()
+                candidate = run_check("from pathlib import Path; Path('calc.py').write_text('# candidate edit')")
+                self.assertTrue(candidate["ok"], candidate)
+                self.assertEqual(candidate["verification"]["status"], "passed")
+                self.assertEqual(source.read_bytes(), original)
+
+                def launch_then_edit(*args, **kwargs):
+                    process = launch_real(*args, **kwargs)
+                    source.write_text("# external edit after launch\n", encoding="utf-8")
+                    return process
+
+                launch.side_effect = launch_then_edit
                 revision = W.current_revision(self.ws)
-                stale = run_check("from pathlib import Path; Path('calc.py').write_text('# changed during check')")
-                self.assertEqual((path / "calc.py").read_text(encoding="utf-8"), "# changed during check")
-                self.assertEqual(stale["verification"]["status"], "stale")
+                stale = run_check("print('checked older source')", capture_changes=False)
+                self.assertEqual(stale["verification"]["status"], "stale", stale)
+                self.assertEqual(stale["verification"]["revision"], revision)
                 self.assertEqual(stale["process"]["exitCode"], 0)
                 self.assertFalse(stale["ok"])
         finally:
@@ -537,9 +572,8 @@ raise RuntimeError(result)
         with self.assertRaises(W.Problem) as raised:
             W.guard_workspace_writer(path, RuntimeView(), exclude_thread=self.t["id"])
         self.assertEqual(raised.exception.code, "writer_busy")
-        with self.assertRaises(W.Problem) as admission:
-            W.guard_continuation(self.root / self.t["id"], "workspace", RuntimeView())
-        self.assertEqual(admission.exception.code, "writer_busy")
+        # 可以发消息查询进度。上面真正要切换分支的操作仍被拒绝。
+        self.assertEqual(W.guard_continuation(self.root / self.t["id"], "workspace", RuntimeView()), "workspace")
 
     def test_read_tool_cannot_override_dispatch_and_long_failed_output_can_be_paged(
         self,

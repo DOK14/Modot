@@ -74,11 +74,15 @@
 /* ── Streamlined Composer Model Popover ───────────────────────────────────── */
 .restored-legacy .composer-model-popover,
 .composer-model-popover {
+  position: fixed;
+  z-index: var(--z-modal);
+  box-sizing: border-box;
   display: flex;
   flex-direction: column;
   gap: var(--space-1_5);
-  width: min(332px, calc(100vw - 28px));
-  max-height: min(440px, 64vh);
+  width: min(352px, calc(100vw - 24px));
+  max-height: min(460px, 68vh);
+  overflow: hidden;
   padding: var(--space-2);
   background: var(--bg-surface-raised);
   color: var(--fg-default);
@@ -87,6 +91,45 @@
   box-shadow: var(--shadow-lg);
   scrollbar-width: thin;
   scrollbar-color: var(--app-scroll-thumb) transparent;
+}
+
+.composer-model-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1_5);
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--app-scroll-thumb) transparent;
+}
+
+.composer-model-capabilities dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--space-1) var(--space-3);
+  margin: 0;
+  font-size: var(--text-xs);
+}
+
+.composer-model-capabilities dt {
+  color: var(--fg-muted);
+}
+
+.composer-model-capabilities dd {
+  margin: 0;
+  text-align: end;
+  color: var(--fg-default);
+  font-variant-numeric: tabular-nums;
+}
+
+.composer-model-capabilities small {
+  display: block;
+  margin-top: var(--space-1);
+  color: var(--fg-muted);
+  font-size: var(--text-2xs);
+  line-height: 1.45;
 }
 
 .composer-model-header {
@@ -149,7 +192,9 @@
   display: flex;
   flex-direction: column;
   gap: var(--space-0_5);
-  max-height: 224px;
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: 256px;
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
@@ -420,6 +465,7 @@
 }
 
 .composer-model-footer {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;

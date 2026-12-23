@@ -1,5 +1,5 @@
 /* The tool surface stays mounted after first use to retain unsaved edits. */
-.application-shell { display:flex; height:100vh; min-width:0; overflow:hidden; }
+.application-shell { display:flex; height:100vh; min-width:0; overflow:hidden; background:var(--bg-canvas); }
 .surface-navigation { width:52px; flex:0 0 52px; display:flex; flex-direction:column;
   gap:8px; padding:12px 4px; background:var(--bg-rail); border-right:1px solid var(--border-hairline); }
 .surface-navigation button { display:flex; flex-direction:column; align-items:center;
@@ -9,8 +9,17 @@
 .surface-navigation button:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
 .surface-navigation button span { font-size:var(--text-lg); }
 .surface-navigation button small { font-size:var(--text-2xs); }
-.application-surface { flex:1; min-width:0; height:100%; overflow:hidden; }
+.application-surface { flex:1; min-width:0; height:100%; overflow:hidden; background:var(--bg-canvas); }
 .application-surface[hidden] { display:none !important; }
+@keyframes application-surface-enter {
+  from { opacity:0; transform:translate3d(0,6px,0); }
+  to { opacity:1; transform:none; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .application-surface:not([hidden]) {
+    animation:application-surface-enter var(--dur-base) var(--ease-enter) backwards;
+  }
+}
 .conversation-item.activity { padding:6px 0; }
 .conversation-item.activity summary { display:flex; align-items:center; gap:8px; cursor:pointer; }
 .conversation-item.activity details > summary::before {
@@ -237,7 +246,7 @@
 .restored-legacy #feedcap h1 { font-size:var(--text-sm);font-weight:500;margin:0; }
 .restored-legacy #feedcap button:not(.project-activity-trigger) { font-size:var(--text-2xs);padding:2px 5px; }
 .restored-legacy .agent-dialogue {
-  --reading-width:var(--app-reading-width,760px);
+  --reading-width:var(--app-reading-width,850px);
   --reading-gutter:28px;
 }
 .restored-legacy #feed {

@@ -34,7 +34,7 @@ obj('WorkroomContext','project conversationId scopeRevision roots status notice'
 obj('WorkroomOpened','workspaceId projectId resourceId path checkout scopeRevision',workspaceId=S,projectId=NULL_S,resourceId=S,path=S,checkout={'enum':['local','worktree']},scopeRevision=S)
 obj('LinkedWorkroomFile', 'conversationId resourceId path scopeRevision revision mode mimeType absolutePath defaultOpen',
     conversationId=S, resourceId=S, path=S, scopeRevision=S, revision=S,
-    mode={'enum': ['edit', 'readonly', 'binary']}, mimeType=S, absolutePath=S, defaultOpen=B)
+    mode={'enum': ['edit', 'readonly', 'binary', 'directory']}, mimeType=S, absolutePath=S, defaultOpen=B)
 obj('LegacyHistory','id workspaceId cwd hashes reason unsupported',id=S,title=S,workspaceId=NULL_S,cwd=NULL_S,hashes={'type':'object','additionalProperties':S},reason=S,unsupported=B,legacyTrace=B,runtime=S,readonly=B,migratedBy=S)
 obj('MigrationPlan','id state created candidates planHash notice',id=S,state=S,created=N,candidates=array(ref('LegacyHistory')),planHash=S,notice=S,backup=S,hasMore=B)
 obj('ManagementEntry','id name state entry legacyWrites paths',id=S,name=S,state=S,entry=S,legacyWrites=B,paths=array(S))
@@ -169,6 +169,28 @@ obj('RelayedFrom','conversationId title',conversationId=S,title=S,projectId=NULL
 obj('DiscussionSource','conversationId title hash snapshotHash contextMode',conversationId=S,title=S,hash=S,snapshotHash=S,contextMode=S,at=N)
 obj('DiscussionBackground','text nextOffset source notice historical totalChars',text=S,nextOffset={'type':['number','null']},source=ref('DiscussionSource'),notice=S,historical=B,totalChars=N)
 obj(
+    "EngineBinding",
+    "kind engine",
+    kind={"enum": ["api", "cli"]},
+    engine=S,
+    profileId=S,
+    model=S,
+    label=S,
+    effort=S,
+    externalSessionId=S,
+    attachedFromLocal=B,
+)
+obj(
+    "WorktreeDiffSummary",
+    "available filesChanged added removed",
+    available=B,
+    filesChanged=N,
+    added=N,
+    removed=N,
+    branch=S,
+    files=array({"type": "object", "properties": {"status": S, "path": S}, "required": ["status", "path"]}),
+)
+obj(
     "Conversation",
     "id title workspaceId projectId",
     id=S,
@@ -187,6 +209,10 @@ obj(
     questionOf=ref("EvidenceQuestionSource"),
     subtaskOf=ref('SubtaskOrigin'),
     forkOf=ref("ForkSource"),handoffFrom=ref("HandoffSource"),discussionOf=ref("DiscussionSource"),eventCursor={"type":["number","null"]},
+    engineBinding=ref("EngineBinding"),
+    reworkCount=N,
+    supervisorPaused=B,
+    lastDiffSummary=ref("WorktreeDiffSummary"),
 )
 obj('PluginSkill','name description path hash',name=S,description=S,path=S,hash=S,modelInvocable=B,userInvocable=B,unsupported=array(S))
 obj('PluginServer','name transport supported reason displayURL',name=S,transport=S,supported=B,reason=S,displayURL=S,url=NULL_S,connected=B,githubAppConfigured=B,githubAccountConnected=B)

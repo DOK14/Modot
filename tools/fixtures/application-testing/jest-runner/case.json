@@ -1,0 +1,12 @@
+{
+  "extensionId": "firsttris.vscode-jest-runner",
+  "sha256": "e6bd5344f7f438daff72c472c25432d145798dfd5aaec1ead04261d51471d4f7",
+  "imports": ["import test from 'node:test';", "import assert from 'node:assert/strict';"],
+  "comparison": "assert.equal(ACTUAL, EXPECTED)",
+  "textComparison": "Expected: EXPECTED\\s+Received: ACTUAL\\b",
+  "workspaceSettings": {
+    "jestrunner.enableTestExplorer": true,
+    "jestrunner.disableFrameworkConfig": true,
+    "jestrunner.defaultTestPatterns": ["**/*.test.mjs"]
+  }
+}

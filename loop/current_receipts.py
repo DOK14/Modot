@@ -1,5 +1,4 @@
 """Project each receipt using earlier observations. Originals stay in action evidence."""
-# 主要引用方包括 `context_manager.py`。
 from copy import copy
 import json
 from pathlib import Path
@@ -44,7 +43,6 @@ def _listing(value, resource, ref, listings):
     return out
 
 
-# 在上下文组装阶段把工具调用和回执按原调用 ID 对齐，再识别本轮可合并的投影。
 def for_request(session, body, *, reuse=True):
     from . import projects, workbench as W
     from .subtasks import validate_child

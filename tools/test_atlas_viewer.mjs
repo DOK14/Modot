@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { mountAtlasViewer } from "../atlas-ui/viewer.js";
+import { buildPrReviewMarkdown, mountAtlasViewer } from "../atlas-ui/viewer.js";
 import { mountAtlasMcpApp } from "../atlas-ui/mcp-app.js";
 
 function createDom() {
@@ -422,6 +422,161 @@ test("change canvas opens the selected function in architecture and returns to t
   root.querySelector("[data-atlas-return-map]").click();
   assert.ok(root.querySelector(target));
   viewer.destroy();
+});
+
+test("Change Flow always reopens the layered map, including from the walkthrough itself", () => {
+  const root = createDom().doc.createElement("div");
+  const viewer = mountAtlasViewer({ root });
+  const graph = sampleChangeMap();
+  viewer.setGraph(graph);
+  const button = name => root.querySelector('[data-atlas-mode="' + name + '"]');
+  root.querySelector('[data-atlas-change-level="2d"]').click();
+  for (const viaArchitecture of [true, false]) {
+    root.querySelector("[data-atlas-read-flow]").click();
+    assert.ok(root.querySelector("[data-atlas-flow-banner]"));
+    if (viaArchitecture) button("arch").click();
+    button("flow").click();
+    assert.ok(root.querySelector('[data-atlas-change-node="api/orders.py"]'));
+    assert.equal(root.querySelector("[data-atlas-flow-banner]"), null);
+  }
+  viewer.destroy();
+});
+
+test("workroom runs retain the actual edit interval in the menu, map and walkthrough", () => {
+  const root = createDom().doc.createElement("div");
+  const viewer = mountAtlasViewer({ root });
+  const graph = sampleChangeMap();
+  const firstAt = new Date(2026, 11, 15, 18, 3, 1).toISOString();
+  const latestAt = new Date(2026, 11, 15, 18, 4, 9).toISOString();
+  const edit = { firstAt, latestAt, timeKind: "change", hasChanges: true };
+  graph.timeline.retainedScopes = [
+    { ...edit, id: "task", label: "本任务累计" },
+    { ...edit, id: "run:alpha", label: "运行 alpha", runId: "alpha" },
+    { id: "run:beta", label: "运行 beta", runId: "beta", timeKind: "run", firstAt, latestAt },
+  ];
+  graph.activeScope = "working";
+  graph.overview.turn = null;
+  viewer.setGraph(graph);
+  assert.equal(root.querySelector("[data-atlas-turn-time]"), null);
+  root.querySelector("[data-atlas-scope-btn]").click();
+  const interval = /2026-12-15 18:03:01 – 18:04:09/;
+  for (const id of ["task", "run:alpha"]) {
+    assert.match(root.querySelector('[data-atlas-scope-option="' + id + '"]').textContent, interval);
+  }
+  root.querySelector('[data-atlas-mode="arch"]').click();
+  viewer.setGraph({ ...graph, activeScope: "run:alpha" });
+  const stamp = () => root.querySelector("[data-atlas-turn-time]")?.textContent || "";
+  assert.match(stamp(), interval);
+  assert.match(stamp(), /改动/);
+  assert.match(root.querySelector(".av-scope-label").textContent, /12-15 18:03/);
+  root.querySelector("[data-atlas-read-flow]").click();
+  assert.match(stamp(), interval);
+  viewer.setGraph({ ...graph, activeScope: "run:beta" });
+  assert.match(stamp(), /运行/);
+  assert.doesNotMatch(stamp(), /改动/);
+  viewer.destroy();
+});
+
+test("an empty retained comparison shows its own time, never a fabricated edit date", () => {
+  const root = createDom().doc.createElement("div");
+  const viewer = mountAtlasViewer({ root });
+  const graph = sampleChangeMap();
+  graph.overview.turn = null;
+  graph.overview.files = [];
+  graph.overview.changeMap.nodes = [];
+  graph.overview.changeMap.edges = [];
+  graph.overview.changeFlows = [];
+  graph.overview.impact.changedFileCount = 0;
+  for (const m of graph.overview.modules) m.change = "unchanged";
+  const last = new Date(2026, 11, 15, 22, 9, 3).toISOString();
+  graph.timeline.retainedScopes = [
+    { id: "run:reverted", runId: "reverted", timeKind: "change", latestAt: last },
+    { id: "run:empty", runId: "empty", timeKind: "run", latestAt: last },
+    { id: "run:undated", runId: "undated" },
+  ];
+  for (const [id, label] of [["reverted", "改动时间 2026-12-15 22:09:03"],
+      ["empty", "运行时间 2026-12-15 22:09:03"], ["undated", "时间未记录"]]) {
+    viewer.setGraph({ ...graph, activeScope: "run:" + id });
+    assert.equal(root.querySelector("[data-atlas-change-turn]"), null);
+    assert.equal(root.querySelector("[data-atlas-turn-time]")?.textContent, label);
+  }
+  viewer.destroy();
+});
+
+test("a workspace without HEAD opens the latest changed local scope only on Change Flow", () => {
+  const root = createDom().doc.createElement("div");
+  const chosen = [];
+  const viewer = mountAtlasViewer({ root, onSelectScope: id => chosen.push(id) });
+  const graph = sampleChangeMap();
+  graph.activeScope = "working";
+  graph.hasGit = false;
+  graph.overview.turn = null;
+  graph.overview.changeMap.available = false;
+  graph.overview.changeFlows = [];
+  graph.overview.impact.changedFileCount = 0;
+  for (const mod of graph.overview.modules) mod.change = "unchanged";
+  const write = { id: "run:a", runId: "a", label: "运行 a", hasChanges: true, latestAt: "2026-12-15T01:00:00Z" };
+  graph.timeline = { batches: [], retainedScopes: [
+    { id: "task", label: "本任务累计", hasChanges: true, latestAt: "2026-12-15T02:00:00Z" },
+    { ...write, id: "run:n", runId: "n", hasChanges: false, latestAt: "2026-12-15T01:30:00Z" },
+    write,
+  ], repositoryTurns: [{ scopeId: "repo:elsewhere", createdAt: "2026-12-16T01:00:00Z", changedCount: 7 }] };
+  viewer.setGraph(graph);
+  assert.deepEqual(chosen, []);
+  const flow = () => root.querySelector('[data-atlas-mode="flow"]').click();
+  flow();
+  assert.deepEqual(chosen, ["run:a"]);
+  const saved = sampleChangeMap();
+  saved.overview.turn = null;
+  viewer.setGraph({ ...saved, timeline: graph.timeline, activeScope: "run:a" });
+  assert.ok(root.querySelector("[data-atlas-change-level]"));
+  const back = root.querySelector("[data-atlas-repo-return]");
+  assert.notEqual(back.style.display, "none");
+  back.click();
+  viewer.setGraph(graph);
+  assert.deepEqual(chosen, ["run:a", "working"]);
+  graph.timeline.batches = [{ id: "batch", turns: [
+    { id: "t5", changedCount: 1, createdAt: "2026-12-15T02:05:45Z" },
+  ] }];
+  viewer.setGraph(graph);
+  flow();
+  assert.equal(chosen.at(-1), "turn:t5");
+  viewer.setGraph({ ...graph, timeline: { batches: [], retainedScopes: [] } });
+  flow();
+  assert.ok(root.querySelector("[data-atlas-change-level]"));
+  assert.ok(root.querySelector(".av-map-unavailable"));
+  assert.equal(root.querySelector("[data-atlas-flow-banner]"), null);
+  assert.equal(chosen.length, 3);
+  viewer.destroy();
+});
+
+test("one click on the shared first paint survives the live timeline unless the user navigates away", () => {
+  for (const action of ["wait", "architecture", "other checkout"]) {
+    const root = createDom().doc.createElement("div");
+    const calls = [];
+    const viewer = mountAtlasViewer({ root, onSelectScope: id => calls.push(id) });
+    const graph = sampleChangeMap();
+    graph.activeScope = "working";
+    graph.worktreePath = "/original";
+    graph.overview.turn = null;
+    graph.overview.impact.changedFileCount = 0;
+    for (const m of graph.overview.modules) m.change = "unchanged";
+    graph.overview.changeMap.available = false;
+    graph.overview.changeFlows = [];
+    graph.timeline = { batches: [] };
+    viewer.setGraph({ ...graph, timelinePending: true });
+    root.querySelector('[data-atlas-mode="flow"]').click();
+    assert.deepEqual(calls, []);
+    if (action === "architecture") root.querySelector('[data-atlas-mode="arch"]').click();
+    if (action === "other checkout") graph.worktreePath = "/different";
+    graph.timeline = { batches: [], retainedScopes: [
+      { id: "run:x", runId: "x", label: "运行 x", hasChanges: true, latestAt: "2026-12-15T11:01:02Z" },
+    ] };
+    viewer.setGraph(graph);
+    viewer.setGraph(graph);
+    assert.deepEqual(calls, action === "wait" ? ["run:x"] : [], action);
+    viewer.destroy();
+  }
 });
 
 test("the menu, scope label and turn card use local ledger times, never the refresh clock", () => {
@@ -1120,6 +1275,210 @@ test("unified 4-layer naming, calm anti-spiderweb 2D/1D relation interactions, a
   assert.match(codexMsg.params.content[0].text, /atlas_annotate/);
 });
 
+function fillSuggestionPage(graph) {
+  const { files, modules, submodules } = graph.overview;
+  while (modules.length + submodules.length + files.length < 40) {
+    files.push({ ...files[0], path: `ui/component-${files.length}.ts` });
+  }
+}
+
+test("small graphs keep function suggestions, original docs and annotations in local search", async () => {
+  const root = createDom().doc.createElement("div");
+  const { symbols, ...overview } = samplePayload({ withTurn: false });
+  symbols.nodes[1].summary = "签批入口白话";
+  let loads = 0;
+  const viewer = mountAtlasViewer({ root, loadSymbols: async () => { loads++; return symbols; } });
+  const names = () => root.querySelectorAll(".av-search-name").map(row => row.textContent);
+  try {
+    viewer.setGraph(overview);
+    const input = root.querySelector("[data-atlas-search]");
+    input.focus();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(names().slice(-3), ["onClick", "submit", "validate"]);
+    for (const word of ["直发订单审批", "签批入口白话"]) {
+      input.value = word;
+      input.dispatchEvent({ type: "input" });
+      assert.ok(names().includes("submit"), word);
+      assert.ok(root.querySelector(".av-search-list").textContent.includes(word));
+    }
+    symbols.nodes[0].summary = "审核";
+    symbols.nodes.push(...Array.from({length: 40}, (_, index) => ({
+      path: "api/orders.py", name: "审核" + index, id: "api/orders.py#审核" + index, startLine: 10 + index,
+    })));
+    input.value = "审核";
+    input.dispatchEvent({ type: "input" });
+    assert.deepEqual(names(), Array.from({length: 40}, (_, index) => "审核" + index));
+    assert.equal(loads, 1);
+  } finally {
+    viewer.destroy();
+  }
+});
+
+test("shared suggestions fill empty slots without replacing the overview, and label same-named submodules", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const root = createDom().doc.createElement("div");
+  const { symbols, ...overview } = samplePayload({ withTurn: false });
+  const calls = [];
+  let downloads = 0;
+  const viewer = mountAtlasViewer({
+    root,
+    loadSymbols: async () => { downloads++; return symbols; },
+    searchGraph: async (query, filter) => {
+      calls.push([query, filter]);
+      if (!query) return { results: [
+        { kind: "module", id: "ui", name: "前端交互" },
+        { kind: "symbol", id: "api/orders.py#submit", name: "submit", path: "api/orders.py" },
+      ] };
+      return { results: ["ui", "api"].map(moduleId => ({
+        kind: "submodule", id: moduleId + "::plugin", name: "plugin", moduleId,
+      })) };
+    },
+  });
+  const names = () => root.querySelectorAll(".av-search-name").map(row => row.textContent);
+  try {
+    viewer.setGraph(overview);
+    const input = root.querySelector("[data-atlas-search]");
+    input.focus();
+    const initial = names();
+    assert.ok(initial.includes("orders.py"));
+    t.mock.timers.tick(100);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(names(), [...initial, "submit"]);
+    input.value = "plugin";
+    input.dispatchEvent({ type: "input" });
+    t.mock.timers.tick(100);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(names(), ["ui / plugin", "api / plugin"]);
+    assert.deepEqual(calls, [["", "all"], ["plugin", "all"]]);
+    assert.equal(downloads, 0);
+  } finally {
+    viewer.destroy();
+  }
+});
+
+test("a failed symbols request settles once and search recovers on a fresh graph", async () => {
+  const root = createDom().doc.createElement("div");
+  const { symbols, ...overview } = samplePayload({ withTurn: false });
+  fillSuggestionPage(overview);
+  let calls = 0;
+  const viewer = mountAtlasViewer({
+    root,
+    loadSymbols: async () => {
+      if (++calls === 1) throw Error("409: shared graph changed");
+      return symbols;
+    },
+  });
+  const input = root.querySelector("[data-atlas-search]");
+  try {
+    viewer.setGraph(overview);
+    input.focus();
+    assert.equal(calls, 0);
+    input.value = "submit";
+    input.dispatchEvent({ type: "input" });
+    // Keep this check bounded even if a broken renderer loops in microtasks.
+    for (let i = 0; i < 8; ++i) await Promise.resolve();
+    const chip = root.querySelector(".av-search-chips").firstChild;
+    for (let i = 0; i < 8; ++i) await Promise.resolve();
+    assert.equal(chip === root.querySelector(".av-search-chips").firstChild, true);
+    assert.equal(calls, 1);
+    assert.match(root.querySelector(".av-search-list").textContent, /刷新图谱/);
+    viewer.setGraph({ ...overview, revision: "rev-2" });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls, 2);
+    assert.match(root.querySelector(".av-search-list").textContent, /submit/);
+  } finally {
+    input.dispatchEvent({ type: "keydown", key: "Escape" });
+    viewer.destroy();
+  }
+});
+
+test("a full suggestion page skips empty searches, deduplicates pending queries and ignores stale results", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const root = createDom().doc.createElement("div");
+  const { symbols, ...overview } = samplePayload({ withTurn: false });
+  fillSuggestionPage(overview);
+  const pending = [];
+  let full = 0;
+  const viewer = mountAtlasViewer({
+    root,
+    loadSymbols: async () => { full++; return symbols; },
+    searchGraph: (query, filter, signal) => new Promise(resolve => pending.push({ query, filter, signal, resolve })),
+  });
+  const input = root.querySelector("[data-atlas-search]");
+  const type = value => {
+    input.value = value;
+    input.dispatchEvent({ type: "input" });
+    t.mock.timers.tick(100);
+  };
+  try {
+    viewer.setGraph(overview);
+    input.focus();
+    t.mock.timers.tick(100);
+    type("  ");
+    assert.equal(pending.length, 0);
+    assert.equal(root.querySelectorAll("[data-atlas-search-result]").length, 40);
+    type("submit");
+    type("submit");
+    assert.equal(pending.length, 1);
+    viewer.setGraph({ ...overview, revision: "rev-2" });
+    t.mock.timers.tick(100);
+    assert.equal(pending[0].signal.aborted, true);
+    assert.equal(pending.length, 2);
+    const answer = name => ({ results: [{ kind: "symbol", id: "api/orders.py#submit", name, path: "api/orders.py" }] });
+    pending[1].resolve(answer("submitNew"));
+    await Promise.resolve();
+    pending[0].resolve(answer("submitOld"));
+    await new Promise(resolve => setImmediate(resolve));
+    const list = root.querySelector(".av-search-list");
+    assert.match(list.textContent, /submitNew/);
+    assert.doesNotMatch(list.textContent, /submitOld/);
+    assert.equal(full, 0);
+  } finally {
+    viewer.destroy();
+  }
+});
+
+test("failed shared search waits for refresh and preserves single-file drill-down", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const root = createDom().doc.createElement("div");
+  const { symbols, ...overview } = samplePayload({ withTurn: false });
+  let searches = 0;
+  const files = [];
+  const viewer = mountAtlasViewer({
+    root,
+    searchGraph: async () => {
+      if (++searches === 1) throw Error("409: shared graph changed");
+      return { results: [{ kind: "symbol", id: "api/orders.py#submit", name: "submit", path: "api/orders.py" }] };
+    },
+    loadFileSymbols: async path => {
+      files.push(path);
+      return { nodes: symbols.nodes.filter(n => n.path === path) };
+    },
+  });
+  try {
+    viewer.setGraph(overview);
+    const input = root.querySelector("[data-atlas-search]");
+    input.value = "submit";
+    input.dispatchEvent({ type: "input" });
+    t.mock.timers.tick(100);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(root.querySelector(".av-search-list").textContent, /刷新图谱/);
+    input.focus();
+    t.mock.timers.tick(100);
+    assert.equal(searches, 1);
+    viewer.setGraph({ ...overview, revision: "rev-2" });
+    t.mock.timers.tick(100);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(searches, 2);
+    root.querySelector("[data-atlas-search-result]").click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(files, ["api/orders.py"]);
+    assert.ok(root.querySelector('[data-atlas-symbol="api/orders.py#submit"]'));
+  } finally {
+    viewer.destroy();
+  }
+});
+
 test("an unavailable file slice waits for a refreshed graph instead of retrying on every render", async () => {
   const { doc } = createDom();
   const root = doc.createElement("div");
@@ -1141,6 +1500,9 @@ test("an unavailable file slice waits for a refreshed graph instead of retrying 
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(calls, 1);
     assert.match(root.textContent, /暂时无法读取此文件的函数层/);
+    viewer.focusFile(path);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls, 1);
     viewer.setGraph({ ...payload });
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(calls, 2);
@@ -1756,4 +2118,80 @@ test("Inspector supports hideBrand, dock mode switching (right/bottom/float), re
   assert.equal(layouts.at(-1).height, 0);
 
   viewer.destroy();
+});
+
+test("file annotation reads just the selected file for a shared prompt and sends native targets directly", async () => {
+  for (const native of [false, true]) {
+    const root = createDom().doc.createElement("div");
+    const { symbols, ...overview } = samplePayload({ withTurn: false });
+    const reads = [], targets = [];
+    const viewer = mountAtlasViewer({
+      root,
+      loadFileSymbols: async path => {
+        reads.push(path);
+        return { nodes: symbols.nodes.filter(node => node.path === path) };
+      },
+      onAnnotate: native ? async target => { targets.push(target); return { ok: true }; } : undefined,
+    });
+    try {
+      viewer.setGraph(overview);
+      root.querySelector('[data-atlas-mode="arch"]').click();
+      if (!native) {
+        root.querySelector('[data-atlas-drill-mod="ui"]').click();
+        root.querySelector('[data-atlas-drill-file="ui/btn.ts"]').click();
+        await new Promise(resolve => setImmediate(resolve));
+        root.querySelector(".av-crumb").click();
+      }
+      root.querySelector('[data-atlas-drill-mod="api"]').click();
+      root.querySelector('[data-atlas-drill-sub="api::orders"]').click();
+      root.querySelector('[data-atlas-file="api/orders.py"]').click();
+      assert.deepEqual(reads, native ? [] : ["ui/btn.ts"]);
+      root.querySelector('[data-atlas-annotate-one="file"]').click();
+      await new Promise(resolve => setImmediate(resolve));
+      if (native) {
+        assert.deepEqual(reads, []);
+        assert.deepEqual(targets, [{ scope: "node", layer: "2d", targetId: "api/orders.py" }]);
+      } else {
+        assert.deepEqual(reads, ["ui/btn.ts", "api/orders.py"]);
+        const prompt = root.querySelector(".av-prompt-box").value;
+        assert.ok(prompt.includes("api/orders.py#submit") && prompt.includes("api/orders.py#validate"));
+        assert.ok(!prompt.includes("ui/btn.ts#onClick"));
+      }
+    } finally {
+      viewer.destroy();
+    }
+  }
+});
+
+test("scope menu hides 0-change runs, shortens raw 32-hex run IDs, and exports PR review Markdown", () => {
+  const { doc } = createDom();
+  const root = doc.createElement("div");
+  const payload = samplePayload({ withTurn: true });
+  payload.projectName = "yituanGZT";
+  payload.overview.files[0].annotationStale = true;
+  payload.timeline.retainedScopes = [
+    { id: "task", label: "本任务累计", hasChanges: false, latestAt: "2026-12-20T02:18:47Z" },
+    { id: "run:5012eece9b34461aacf82dc540d4ddb1", runId: "5012eece9b34461aacf82dc540d4ddb1", label: "运行 5012eece9b34461aacf82dc540d4ddb1", hasChanges: false, latestAt: "2026-12-20T02:18:47Z" },
+    { id: "run:a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4", runId: "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4", label: "修复 Grok 恢复参数互斥", hasChanges: true, changedFileCount: 2, changedFiles: ["cli_engines.py", "run-task.py"], latestAt: "2026-12-20T02:20:00Z" },
+  ];
+  const viewer = mountAtlasViewer({ root, locale: "zh" });
+  try {
+    viewer.setGraph(payload);
+    root.querySelector('[data-atlas-scope-btn="1"]').click();
+    const pop = root.querySelector('[data-atlas-scope-popover="1"]');
+    assert.equal(pop.querySelector('[data-atlas-scope-option="run:5012eece9b34461aacf82dc540d4ddb1"]'), null);
+    assert.equal(pop.querySelector('[data-atlas-scope-option="task"]'), null);
+    const changedOpt = pop.querySelector('[data-atlas-scope-option="run:a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4"]');
+    assert.ok(changedOpt);
+    assert.match(changedOpt.textContent, /修复 Grok 恢复参数互斥/);
+    assert.match(changedOpt.textContent, /改动 2 个文件/);
+    assert.ok(root.querySelector('[data-atlas-export-pr="1"]'));
+
+    const md = buildPrReviewMarkdown(payload, "zh");
+    assert.match(md, /Atlas 改动审查附件 — yituanGZT/);
+    assert.match(md, /静态事实对账/);
+    assert.match(md, /改动源码文件/);
+  } finally {
+    viewer.destroy();
+  }
 });

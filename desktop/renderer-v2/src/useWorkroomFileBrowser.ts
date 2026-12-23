@@ -46,6 +46,8 @@ export function useWorkroomFileBrowser({
     queryKey: ["files", workspace, ""],
     queryFn: () => api(base + "/files?path="),
     enabled: visible && !!workspace && navigation === "files",
+    staleTime: 2000,
+    placeholderData: (prev) => prev,
   });
   const matches = useQuery<{ matches: SearchMatch[] }>({
     queryKey: ["search", workspace, search, contentSearch],

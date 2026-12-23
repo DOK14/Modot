@@ -911,6 +911,1060 @@ def _complete_cli_exit(a, _sess, r, trace, out, *, scoped, _scope_bad, ok):
     return 0 if ok else 1
 
 
+_HANDOFF_HOST_TAIL_MARKERS = (
+    "\n用日常语言直接回答所问。",
+    "\n这是独立的只读证据追问。",
+    "\n\n本轮可读取的资料（尚未读取）",
+    "\n本轮可读取的资料（尚未读取）",
+    "\n本轮可读取的资料（外部 CLI",
+    "\n当前用户消息实际附带的文件：",
+    "\n本会话导入的仓库（项目内相对位置）：",
+    "\n上轮写入已停止但缺少完整回执。",
+    "\n\n[跨引擎上下文衔接",
+    "\n\n[跨引擎增量上下文同步",
+    "\n\n[跨引擎工作区上下文",
+)
+
+
+def _clean_handoff_message_text(m: dict) -> str:
+    """提取跨引擎交接摘要用的纯净文本：优先取 user 消息的 task 结构块，并剥离宿主附加给内置模型的内部引导尾巴。"""
+    raw = m.get("content")
+    role_m = str(m.get("role") or "").strip().lower()
+    if isinstance(raw, list):
+        chunks: list[str] = []
+        for item in raw:
+            if isinstance(item, dict) and str(item.get("type") or "") == "text":
+                t = str(item.get("text") or "")
+                if t:
+                    chunks.append(t)
+        text = "\n".join(chunks)
+    else:
+        text = str(raw or "")
+
+    if role_m == "user":
+        spans = m.get("context_spans")
+        if isinstance(raw, str) and isinstance(spans, list) and spans:
+            task_chunks: list[str] = []
+            has_only_synthetic = True
+            for sp in spans:
+                if not isinstance(sp, (list, tuple)) or len(sp) != 3:
+                    continue
+                kind, st_i, ed_i = sp[0], sp[1], sp[2]
+                if kind not in {"runtimeUpdate", "compactedHistory"}:
+                    has_only_synthetic = False
+                if kind == "task" and isinstance(st_i, int) and isinstance(ed_i, int) and 0 <= st_i < ed_i <= len(raw):
+                    task_chunks.append(raw[st_i:ed_i])
+            if has_only_synthetic:
+                return ""
+            if task_chunks:
+                text = "".join(task_chunks)
+        # 兜底剥离历史消息中无 context_spans 的宿主尾巴（如内置引擎附加的 read_project_resource 说明）
+        earliest_cut = len(text)
+        for marker in _HANDOFF_HOST_TAIL_MARKERS:
+            pos = text.find(marker)
+            if pos >= 0 and pos < earliest_cut:
+                earliest_cut = pos
+        if earliest_cut < len(text):
+            text = text[:earliest_cut]
+
+    return text.strip()
+
+
+def _format_cross_engine_handoff_digest(msg_slice: list, *, max_chars: int = 6000) -> list[str]:
+    """将跨引擎交接切片整理为干净的摘要条目：过滤噪声/失败回执、剥离内置宿主尾巴并对相邻重复 [用户] 发言去重。"""
+    cleaned_rows: list[tuple[str, str]] = []
+    for m in msg_slice:
+        if not isinstance(m, dict):
+            continue
+        role_m = str(m.get("role") or "").strip().lower()
+        if role_m not in {"user", "assistant"}:
+            continue
+        content_m = _clean_handoff_message_text(m)
+        if not content_m:
+            continue
+        if role_m == "user" and content_m.startswith("[context-update:"):
+            continue
+        if role_m == "assistant" and content_m.startswith("外部引擎 `") and "执行未完成" in content_m:
+            continue
+        src_eng = str(m.get("engine") or "").strip()
+        role_cn = "用户" if role_m == "user" else (f"助手/{src_eng}" if src_eng else "助手/Modot内置")
+        if role_cn == "用户" and cleaned_rows and cleaned_rows[-1][0] == "用户":
+            if cleaned_rows[-1][1] == content_m:
+                continue
+        cleaned_rows.append((role_cn, content_m))
+
+    total_chars = 0
+    selected_turns: list[str] = []
+    for role_cn, content_m in reversed(cleaned_rows):
+        budget = 1600 if len(selected_turns) < 4 else 700
+        snippet = content_m if len(content_m) <= budget else (content_m[:budget] + "…(已截断)")
+        entry = f"- [{role_cn}] {snippet}"
+        if (total_chars + len(entry) > max_chars or len(selected_turns) >= 12) and selected_turns:
+            break
+        selected_turns.append(entry)
+        total_chars += len(entry)
+    selected_turns.reverse()
+    return selected_turns
+
+
+def _execute_external_cli_engine(
+    a, binding: dict, *, task_p, trace, resume_p, session_p, task, out, work_root,
+    bound_thread, execution_config,
+) -> int:
+    """运行绑定了外部官方 CLI 引擎（AGY / Codex / WorkBuddy / 自定义 CLI）的会话轮次。
+
+    不依赖 Modot 内置 API Provider，可直接通过 6 原语 IR 实时写入 Modot 原生事件流、
+    光学眼流式思考与正文，并自动注入本轮一次性 Modot Local MCP 能力桥与 Worktree Diff 采集。
+    """
+    from loop import cli_engines as CE
+    from loop import execution_policy as _EP
+    from loop import workbench as W
+
+    t0 = time.time()
+    _stop = _install_cli_interrupt()
+    _restart_run = os.environ.pop("HARNESS_RESTART_RUN", None) if a.resume else None
+    _restart_allow_paused = (
+        os.environ.pop("HARNESS_RESTART_ALLOW_PAUSED", None) == "1" and bool(_restart_run)
+    )
+    _restart_subtasks_raw = os.environ.pop("HARNESS_RESTART_INTERRUPTED_SUBTASKS", None) if _restart_run else None
+    _track_run = os.environ.pop("HARNESS_TRACK_CONVERSATION", None) == "1"
+
+    if resume_p is None and session_p is None:
+        session_p = allocate_session_directory()
+    _run_dir = resume_p if a.resume else session_p
+    _prior_state = {}
+    if a.resume and (_run_dir / "session.json").is_file():
+        try:
+            _prior_state = W.read(_run_dir / "session.json") or {}
+        except Exception:
+            _prior_state = {}
+    if _restart_run:
+        allowed_restart_statuses = (
+            {"running", "paused", "interrupted"} if _restart_allow_paused else {"running"}
+        )
+        if _prior_state.get("run_id") != _restart_run or _prior_state.get("status") not in allowed_restart_statuses:
+            return 2
+
+    _lease = Lease(_run_dir, _run_dir.name)
+    _runtime = _register_session_run(
+        _run_dir, _lease, force_lease=a.force_lease, policy=a.policy, followup=a.say, task_path=task_p,
+    )
+    if _runtime is None:
+        return 7
+
+    _sess = Session(_run_dir, on_event=lambda row: print(fmt_event(row)))
+    _sess.run_id = _runtime["run_id"]
+    if _track_run:
+        from loop import conversation_recovery as _CR_TRACK
+        _CR_TRACK.track(_sess)
+    if _restart_run:
+        _sess.restart_run = _restart_run
+    _watch = CTRL.StopWatch(CTRL.path(_sess.dir))
+    _think_path = _sess.dir / "thinking.txt"
+
+    # 统一初始化 Modot 原生运行预算与权限快照，确保 execution-config/<run_id>.json 合法，
+    # 防止 modot_create_subtask 写入不完整分配记录导致前端「运行设置读取失败」
+    if execution_config is not None:
+        try:
+            _EP.begin(_sess, execution_config, work_root, entry="cli")
+        except Exception:
+            pass
+
+    eid = str(binding.get("engine") or "").strip().lower()
+    engine_tag = f"cli:{eid}"
+    model_name = str(binding.get("model") or "").strip()
+    effort_name = str(binding.get("effort") or "").strip()
+    ext_sid = str(binding.get("externalSessionId") or "").strip()
+    # 防御性隔离：若 ext_sid 曾因旧版本串用而与其他引擎的 externalSessions 撞车，立即剥离并避免拿 A 引擎 UUID 去 resume B 引擎
+    if ext_sid and isinstance(bound_thread, dict):
+        _ext_map_chk = bound_thread.get("externalSessions") if isinstance(bound_thread.get("externalSessions"), dict) else {}
+        if any(str(k).strip().lower() != eid and str(v or "").strip() == ext_sid for k, v in _ext_map_chk.items()):
+            ext_sid = ""
+    display_label = f"{eid}:{model_name}" if model_name else eid
+
+    _sess.emit(
+        "run_config",
+        run_id=_runtime["run_id"],
+        crew="cli",
+        engine=eid,
+        model=model_name,
+        effort=effort_name,
+        requestedRoles={"planner": False, "executor": True, "reviewer": False},
+    )
+    _sess.emit("model", chain=[display_label])
+
+    _display, _prepared_parts, _message_attachments, _user_event = _record_cli_submission(
+        a, _sess, task, _asked_before=False, _native_l0=True, _iw=None,
+    )
+
+    # 解析实际工作目录与绑定代码资料（支持项目仓库/Worktree 及普通会话工作文件夹）
+    exec_cwd = Path(work_root)
+    conv_id = (bound_thread or {}).get("id") or _run_dir.name
+    code_res = None
+    try:
+        from loop import projects as _PRJ
+        if conv_id and (W.registry().get("threads") or {}).get(conv_id):
+            sc = _PRJ.scope(conv_id)
+            if not sc.get("lastRun"):
+                try:
+                    _PRJ.snapshot(conv_id)
+                except Exception:
+                    pass
+            code_res = next(
+                (r for r in (sc.get("resources") or []) if r.get("kind") == "code" and r.get("path")),
+                None,
+            )
+            if code_res and Path(code_res["path"]).is_dir():
+                exec_cwd = Path(code_res["path"])
+    except Exception:
+        pass
+
+    prior_msgs = list(_prior_state.get("msgs") or [])
+    if _restart_run:
+        # 从暂停/中断处恢复续跑：复用已有外部 CLI 会话（若有），并给出清晰续跑指令而非空字符串
+        prev_task = str(_prior_state.get("task") or "").strip()
+        if not prev_task:
+            for m in reversed(prior_msgs):
+                if isinstance(m, dict) and m.get("role") == "user" and str(m.get("content") or "").strip():
+                    prev_task = str(m["content"]).strip()
+                    break
+        subtask_note = ""
+        if _restart_subtasks_raw:
+            try:
+                settled = json.loads(_restart_subtasks_raw)
+                if isinstance(settled, list) and settled:
+                    subtask_note = "\n中断前已收尾的子任务：" + json.dumps(settled[:6], ensure_ascii=False)
+            except Exception:
+                pass
+        if ext_sid:
+            prompt_text = (
+                "上一步运行在途中被暂停或中断。请结合本会话已有上下文与当前工作目录已落盘的文件状态，"
+                "从中断处继续完成上一轮未完成的任务（不要重复已完成的操作）。"
+                + (f"\n原任务要求：\n{prev_task}" if prev_task else "")
+                + subtask_note
+            )
+        else:
+            prompt_text = (
+                (prev_task or "请继续完成上一轮被中断的任务。")
+                + "\n\n（注：上一轮在外部引擎建立检查点前中断，请结合当前工作目录现有文件直接完成上述任务。）"
+                + subtask_note
+            )
+    else:
+        # 优先取干净的用户原文 _display，避免把 Modot 内置 API 专用的 [[action:编号]] / 资料读取工具提示反复喂给外部 CLI
+        if isinstance(_display, str) and _display.strip():
+            prompt_text = _display.strip()
+            # 若存在交接/分支背景段落（fork/handoff 首次背景）或附件，补充干净说明并适配外部 CLI 读取工具口径
+            extra_notes: list[str] = []
+            _thread_atts = (bound_thread or {}).get("attachments") or {}
+
+            def _resolve_att_abs_path(att_id: str, att_meta: dict) -> str:
+                fname = str(att_meta.get("file") or att_meta.get("name") or "").strip()
+                raw_p = str(att_meta.get("path") or "").strip()
+                if raw_p:
+                    p_obj = Path(raw_p)
+                    if p_obj.is_file():
+                        return str(p_obj)
+                    if fname and (p_obj / fname).is_file():
+                        return str(p_obj / fname)
+                if conv_id and att_id and fname:
+                    cand = W.home().resolve() / "attachments" / conv_id / str(att_id) / fname
+                    if cand.is_file():
+                        return str(cand)
+                return raw_p
+
+            for p_kind, p_val in (_prepared_parts or ()):
+                if p_kind == "resources" and isinstance(p_val, str) and p_val.strip():
+                    s_val = p_val.strip()
+                    if "以下是本会话可访问的资料" in s_val or "资料读取工具" in s_val:
+                        continue
+                    # 适配外部 CLI：把 Modot 内置专用提示 `read_project_resource` 改写为自带文件读取工具，并把附件目录路径补全为具体文件路径
+                    if "本轮可读取的资料（尚未读取）" in s_val and "read_project_resource" in s_val:
+                        idx_json = s_val.find("[")
+                        if idx_json >= 0:
+                            try:
+                                res_items = json.loads(s_val[idx_json:])
+                                if isinstance(res_items, list):
+                                    patched = []
+                                    for rit in res_items:
+                                        if isinstance(rit, dict) and rit.get("kind") == "attachment":
+                                            rit2 = dict(rit)
+                                            rid = str(rit2.get("id") or "")
+                                            meta = _thread_atts.get(rid) if isinstance(_thread_atts, dict) else None
+                                            full_p = _resolve_att_abs_path(rid, meta if isinstance(meta, dict) else rit2)
+                                            if full_p:
+                                                rit2["path"] = full_p
+                                            patched.append(rit2)
+                                        else:
+                                            patched.append(rit)
+                                    s_val = (
+                                        "本轮可读取的资料（外部 CLI 可直接用自带的文件/图片读取工具如 `read_file` 按完整路径读取）："
+                                        + json.dumps(patched, ensure_ascii=False)
+                                    )
+                            except Exception:
+                                s_val = s_val.replace("用 read_project_resource", "请直接用你自带的文件读取工具（如 read_file）")
+                    extra_notes.append(s_val)
+
+            if _message_attachments:
+                att_lines: list[str] = []
+                for att in _message_attachments:
+                    if not isinstance(att, dict):
+                        continue
+                    aid = str(att.get("id") or "").strip()
+                    meta = _thread_atts.get(aid) if (aid and isinstance(_thread_atts, dict)) else None
+                    merged = dict(meta) if isinstance(meta, dict) else {}
+                    merged.update(att)
+                    aname = str(merged.get("name") or merged.get("file") or "").strip()
+                    amime = str(merged.get("mime") or "").strip()
+                    abs_p = _resolve_att_abs_path(aid, merged)
+                    if abs_p:
+                        att_lines.append(f"- {aname or Path(abs_p).name}{f' ({amime})' if amime else ''}: {abs_p}")
+                    elif aname:
+                        att_lines.append(f"- {aname}{f' ({amime})' if amime else ''}")
+                if att_lines:
+                    extra_notes.append(
+                        "[本轮用户附带文件（已落盘，请直接用你自带的 read_file / 图片读取工具读取下列完整绝对路径）]\n"
+                        + "\n".join(att_lines)
+                    )
+            if extra_notes:
+                prompt_text = prompt_text + "\n\n" + "\n\n".join(extra_notes)
+        else:
+            prompt_text = (a.say or "").strip() or (task or "").strip()
+
+        # 跨引擎上下文衔接（同时覆盖「首次切入新引擎」与「回切老引擎复用暖进程」两种场景）：
+        # 1) 维护每引擎已同步消息水位线 engineWatermarks[cli:<eid>]；
+        # 2) 若新引擎尚无 ext_sid，或已有暖进程但在水位线之后有其他引擎/API 的新增对话，直接内联增量摘要；
+        # 3) 仅在当前工作目录确实存在 会话记录.md 时才给出真实绝对路径，并附带当前会话 ID + modot_read_conversation("self") 兜底。
+        rec_file_path = exec_cwd / "会话记录.md"
+        has_rec_file = rec_file_path.is_file()
+        watermarks_src: dict = {}
+        if isinstance(_prior_state.get("engineWatermarks"), dict):
+            watermarks_src.update(_prior_state["engineWatermarks"])
+        if isinstance(bound_thread, dict) and isinstance(bound_thread.get("engineWatermarks"), dict):
+            watermarks_src.update(bound_thread["engineWatermarks"])
+        raw_wm = watermarks_src.get(engine_tag)
+        if isinstance(raw_wm, int) and raw_wm >= 0:
+            last_synced_idx = raw_wm
+        elif not ext_sid:
+            last_synced_idx = 0
+        else:
+            # 兼容从旧版升级而来、尚无 engineWatermarks[engine_tag] 的老会话：
+            # 1) 优先定位 prior_msgs 中最后一条属于本引擎的消息之后；
+            # 2) 若尚未打过本引擎标签，但存在其他引擎水位线或尾部出现了非本引擎/内置工具轮次，则回溯到这些尾部增量之前。
+            last_own_idx = -1
+            for _i in range(len(prior_msgs) - 1, -1, -1):
+                _m = prior_msgs[_i]
+                if isinstance(_m, dict) and str(_m.get("engine") or "").strip() == engine_tag:
+                    last_own_idx = _i
+                    break
+            if last_own_idx >= 0:
+                last_synced_idx = last_own_idx + 1
+            else:
+                has_other_wm = any(k != engine_tag for k in watermarks_src)
+                tail_slice = prior_msgs[-16:]
+                has_other_tail = any(
+                    isinstance(m, dict) and (
+                        (str(m.get("engine") or "").strip() not in {"", engine_tag})
+                        or str(m.get("role") or "").lower() == "tool"
+                    )
+                    for m in tail_slice
+                )
+                if has_other_wm or has_other_tail:
+                    # 在尾部窗口中找出最早一条属于其他引擎/内置 API 工具轮次的起点，覆盖「A -> B -> 内置API -> A」多跳中转
+                    win_start = max(0, len(prior_msgs) - 30)
+                    cut_idx = len(prior_msgs)
+                    for _i in range(win_start, len(prior_msgs)):
+                        _m = prior_msgs[_i]
+                        if not isinstance(_m, dict):
+                            continue
+                        _eng = str(_m.get("engine") or "").strip()
+                        _role = str(_m.get("role") or "").lower()
+                        _is_other = (
+                            (_eng and _eng != engine_tag)
+                            or _role == "tool"
+                            or (_role == "user" and str(_m.get("content") or "").lstrip().startswith("[context-update:"))
+                        )
+                        if _is_other:
+                            cut_idx = _i
+                            # 若起点本身是 tool/assistant，向前兜回紧邻的 user 提问
+                            while cut_idx > win_start and isinstance(prior_msgs[cut_idx - 1], dict):
+                                prev_r = str(prior_msgs[cut_idx - 1].get("role") or "").lower()
+                                prev_e = str(prior_msgs[cut_idx - 1].get("engine") or "").strip()
+                                if prev_e == engine_tag:
+                                    break
+                                if prev_r in {"user", "assistant"}:
+                                    cut_idx -= 1
+                                    if prev_r == "user":
+                                        break
+                                else:
+                                    break
+                            break
+                    if cut_idx == len(prior_msgs) and has_other_wm:
+                        cut_idx = max(0, len(prior_msgs) - 6)
+                    last_synced_idx = cut_idx
+                else:
+                    last_synced_idx = len(prior_msgs)
+        if last_synced_idx > len(prior_msgs):
+            last_synced_idx = len(prior_msgs)
+
+        def _format_handoff_digest(msg_slice: list, *, max_chars: int = 6000) -> list[str]:
+            return _format_cross_engine_handoff_digest(msg_slice, max_chars=max_chars)
+
+        handoff_lines: list[str] = []
+        if not ext_sid and (prior_msgs or has_rec_file):
+            selected_turns = _format_handoff_digest(prior_msgs)
+            if selected_turns:
+                handoff_lines.append("[跨引擎上下文衔接 — 本会话最近历史摘要]\n" + "\n".join(selected_turns))
+            if has_rec_file:
+                handoff_lines.append(
+                    f"[跨引擎上下文衔接提示] 本会话完整历史记录保存在 `{rec_file_path}`，若需查阅更早细节可直接读取。"
+                )
+            elif conv_id:
+                handoff_lines.append(
+                    f"[跨引擎上下文衔接提示] 当前会话 ID 为 `{conv_id}`，如需查阅更早完整历史可直接调用 `modot_read_conversation(conversation_id=\"self\")`。"
+                )
+        elif ext_sid and last_synced_idx < len(prior_msgs):
+            delta_slice = prior_msgs[last_synced_idx:]
+            has_other_engine_turn = any(
+                isinstance(m, dict)
+                and str(m.get("role") or "").lower() in {"user", "assistant"}
+                and str(m.get("engine") or "") != engine_tag
+                for m in delta_slice
+            )
+            if has_other_engine_turn:
+                selected_delta = _format_handoff_digest(delta_slice, max_chars=4500)
+                if selected_delta:
+                    handoff_lines.append(
+                        f"[跨引擎增量上下文同步 — 你离线期间其他引擎在本会话（`{conv_id}`）产生的新增对话]\n"
+                        + "\n".join(selected_delta)
+                        + "\n（如需核对更早完整记录，可直接调用 `modot_read_conversation(conversation_id=\"self\")`。）"
+                    )
+        if handoff_lines:
+            # 跨引擎切换时同步补附本会话已上传的附件绝对路径，确保下一轮切换引擎后模型仍能定位并读取先前发过的图片/文件
+            _ho_atts = (bound_thread or {}).get("attachments") or {}
+            if isinstance(_ho_atts, dict) and _ho_atts:
+                _sent_ids = {
+                    str(a_it.get("id") or "").strip()
+                    for a_it in (_message_attachments or ())
+                    if isinstance(a_it, dict)
+                }
+                _ho_att_lines: list[str] = []
+                for _aid, _ameta in sorted(
+                    _ho_atts.items(),
+                    key=lambda kv: float((kv[1] or {}).get("uploadedAt") or 0.0) if isinstance(kv[1], dict) else 0.0,
+                )[-8:]:
+                    if not isinstance(_ameta, dict) or _ameta.get("status") != "ready" or str(_aid) in _sent_ids:
+                        continue
+                    _aname = str(_ameta.get("name") or _ameta.get("file") or "").strip()
+                    _amime = str(_ameta.get("mime") or "").strip()
+                    _raw_p = str(_ameta.get("path") or "").strip()
+                    _ap = ""
+                    if _raw_p:
+                        _pobj = Path(_raw_p)
+                        if _pobj.is_file():
+                            _ap = str(_pobj)
+                        elif _aname and (_pobj / _aname).is_file():
+                            _ap = str(_pobj / _aname)
+                    if not _ap and conv_id and _aname:
+                        _cand = W.home().resolve() / "attachments" / conv_id / str(_aid) / _aname
+                        if _cand.is_file():
+                            _ap = str(_cand)
+                    if _ap:
+                        _ho_att_lines.append(f"- {_aname or Path(_ap).name}{f' ({_amime})' if _amime else ''}: {_ap}")
+                if _ho_att_lines:
+                    handoff_lines.append(
+                        "[本会话先前上传的附件（如需结合之前的截图/文件，可直接用自带文件读取工具按路径读取）]\n"
+                        + "\n".join(_ho_att_lines)
+                    )
+            prompt_text = prompt_text + "\n\n" + "\n\n".join(handoff_lines)
+
+    # 若之前已有归档历史消息，保留并追加本轮消息（续跑时不重复追加 user 消息）
+    clean_task_label = (_display.strip() if isinstance(_display, str) and _display.strip() else prompt_text)[:2000]
+    if not _restart_run and clean_task_label:
+        u_dump = Msg("user", clean_task_label).dump()
+        u_dump["engine"] = engine_tag
+        prior_msgs.append(u_dump)
+    prior_ti = _prior_state.get("taskInput") if isinstance(_prior_state.get("taskInput"), dict) else {}
+    cli_task_input = dict(prior_ti)
+    cli_task_input.setdefault("id", _runtime["run_id"])
+    _sess.save(
+        run_id=_runtime["run_id"],
+        status="running",
+        task=clean_task_label,
+        taskInput=cli_task_input,
+        msgs=prior_msgs,
+        final="",
+        why="",
+        engineBinding=binding,
+    )
+
+    import uuid as _uuid
+    from loop import evidence as _EVID
+
+    think_buf: list[str] = []
+    thought_state = {"in_stream": False, "last_was_delta": False}
+    actions_log: list[dict] = []
+    streamed_msg_chunks: list[str] = []
+    step_action_ids: dict[str, str] = {}
+    step_action_meta: dict[str, dict] = {}
+    step_captured: set[str] = set()
+
+    def _on_ir(ev: dict) -> None:
+        etype = ev.get("type")
+        if etype == "session" and ev.get("sessionId"):
+            new_sid = str(ev["sessionId"]).strip()
+            if new_sid and conv_id:
+                try:
+                    def _upd_sid(data):
+                        th = data.get("threads", {}).get(conv_id)
+                        if th is not None:
+                            eb = dict(th.get("engineBinding") or binding)
+                            eb["externalSessionId"] = new_sid
+                            th["engineBinding"] = eb
+                            ext_map = dict(th.get("externalSessions") or {})
+                            ext_map[eid] = new_sid
+                            th["externalSessions"] = ext_map
+                    W.change_registry(_upd_sid)
+                except Exception:
+                    pass
+            return
+        if etype == "thought":
+            txt = str(ev.get("text") or "")
+            if not txt:
+                return
+            is_delta = bool(ev.get("delta"))
+            # 流式 token 增量（delta=True）原样拼接，严禁在词间强插 \n\n；
+            # 仅在连续整块思考（或整块思考后接新思考流且中间无工具穿插）之间补段落空行。
+            need_sep = False
+            if think_buf and not think_buf[-1].endswith("\n") and not txt.startswith("\n"):
+                if not is_delta or not thought_state["last_was_delta"]:
+                    need_sep = True
+            emit_sep = need_sep and thought_state["in_stream"]
+            buf_piece = ("\n\n" if need_sep else "") + txt
+            emit_piece = ("\n\n" if emit_sep else "") + txt
+            think_buf.append(buf_piece)
+            thought_state["in_stream"] = True
+            thought_state["last_was_delta"] = is_delta
+            joined = "".join(think_buf)[-4000:]
+            try:
+                _think_path.write_text(joined, encoding="utf-8")
+            except OSError:
+                pass
+            for offset in range(0, min(len(emit_piece), 4000), 1200):
+                chunk = emit_piece[offset : offset + 1200]
+                if chunk:
+                    _sess.emit("agent_thought_chunk", role="executor", turn=1, text=chunk)
+            return
+        if etype == "step":
+            thought_state["in_stream"] = False
+            thought_state["last_was_delta"] = False
+            step_id = str(ev.get("stepId") or "").strip()
+            tool_name = str(ev.get("tool") or "").strip()
+            title = str(ev.get("title") or (f"{eid} · {tool_name}" if tool_name else f"{eid} 步骤"))[:180]
+            state = str(ev.get("state") or "running")
+            detail = str(ev.get("detail") or "")[:4000]
+            ok_flag = bool(ev.get("ok", True))
+            args_dict = ev.get("args") if isinstance(ev.get("args"), dict) else None
+            if state == "running":
+                if step_id and step_id in step_action_ids:
+                    aid = step_action_ids[step_id]
+                else:
+                    aid = _uuid.uuid4().hex
+                    if step_id:
+                        step_action_ids[step_id] = aid
+                eff_tool = tool_name or eid
+                step_action_meta[aid] = {"tool": eff_tool, "summary": title, "args": args_dict}
+                _sess.emit(
+                    "action",
+                    role="executor",
+                    turn=1,
+                    action_id=aid,
+                    tool=eff_tool,
+                    summary=title,
+                    label=title,
+                    kind=str(ev.get("kind") or "tool"),
+                    state="running",
+                    startedAt=time.time(),
+                    **({"args": args_dict} if args_dict else {}),
+                )
+            else:
+                aid = step_action_ids.pop(step_id, "") if step_id else ""
+                if not aid:
+                    aid = _uuid.uuid4().hex
+                prev_meta = step_action_meta.pop(aid, {})
+                eff_tool = (tool_name if (tool_name and tool_name != "tool_result") else "") or prev_meta.get("tool") or eid
+                eff_summary = prev_meta.get("summary") if (tool_name == "tool_result" and prev_meta.get("summary")) else title
+                eff_args = args_dict or prev_meta.get("args")
+                output_evidence = None
+                if aid not in step_captured:
+                    step_captured.add(aid)
+                    payload = {
+                        "ok": ok_flag,
+                        "engine": eid,
+                        "tool": eff_tool,
+                        "summary": eff_summary,
+                        **({"args": eff_args} if eff_args else {}),
+                        "output": detail,
+                    }
+                    output_evidence = _EVID.capture(_sess, aid, payload, tool=eff_tool)
+                row = _sess.emit(
+                    "tool",
+                    role="executor",
+                    turn=1,
+                    action_id=aid,
+                    tool=eff_tool,
+                    summary=eff_summary,
+                    label=eff_summary,
+                    kind=str(ev.get("kind") or "tool"),
+                    state="completed" if ok_flag else "failed",
+                    ok=ok_flag,
+                    out=detail[:4000],
+                    finishedAt=time.time(),
+                    **({"args": eff_args} if eff_args else {}),
+                    **({"outputEvidence": output_evidence} if isinstance(output_evidence, dict) else {}),
+                    **({"error": detail[:600]} if not ok_flag and detail else {}),
+                )
+                actions_log.append(row if isinstance(row, dict) else {"act": "tool", "action_id": aid, "tool": eff_tool, "summary": eff_summary, "out": detail, "ok": ok_flag})
+            return
+        if etype == "message":
+            txt = str(ev.get("text") or "")
+            if txt and ev.get("delta"):
+                thought_state["in_stream"] = False
+                thought_state["last_was_delta"] = False
+                streamed_msg_chunks.append(txt)
+                # 必须带 turn=1 与终稿 say(turn=1) 对齐，让前端原位收尾而非重复渲染第二条回复
+                _sess.emit("agent_message_chunk", role="executor", turn=1, text=txt[:2000])
+            return
+        if etype == "usage":
+            _sess.emit(
+                "usage",
+                input_tokens=int(ev.get("inputTokens") or 0),
+                output_tokens=int(ev.get("outputTokens") or 0),
+                cached_tokens=int(ev.get("cachedTokens") or 0),
+                reasoning_tokens=int(ev.get("reasoningTokens") or 0),
+                model=display_label,
+            )
+            return
+        if etype == "attention":
+            _sess.emit("error", error=str(ev.get("text") or "")[:800], level=str(ev.get("level") or "error"))
+
+    perm_mode = str(a.policy or "workspace")
+    try:
+        from loop import permissions as _PERM
+        prof = _PERM.profile(conv_id)
+        if prof and prof.get("mode"):
+            perm_mode = str(prof["mode"])
+    except Exception:
+        pass
+
+    mcp_token = os.environ.get("MODOT_MCP_TOKEN", "").strip()
+    mcp_url = os.environ.get("MODOT_MCP_URL", "").strip()
+    idle_timeout_sec = float(os.environ.get("MODOT_CLI_IDLE_TIMEOUT_SEC") or os.environ.get("MODOT_CLI_TIMEOUT_SEC") or 600.0)
+    wait_timeout_sec = float(os.environ.get("MODOT_CLI_WAIT_TIMEOUT_SEC") or 1800.0)
+    max_wall_sec = float(os.environ.get("MODOT_CLI_MAX_WALL_SEC") or 7200.0)
+    max_transient_retries = max(0, min(4, int(os.environ.get("MODOT_CLI_TRANSIENT_RETRIES") or 2)))
+    retry_delays = (8.0, 20.0, 35.0, 50.0)
+    should_stop_fn = lambda: bool(_stop["v"] or _watch.interrupt_model())
+
+    cur_prompt = prompt_text
+    cur_resume_sid = ext_sid
+    retry_count = 0
+    res: dict[str, Any] = {}
+    try:
+        while True:
+            res = CE.run_cli_turn(
+                engine_id=eid,
+                prompt=cur_prompt,
+                cwd=str(exec_cwd),
+                conversation_id=conv_id,
+                run_id=_runtime["run_id"],
+                model=model_name,
+                effort=effort_name,
+                permission_mode=perm_mode,
+                resume_session_id=cur_resume_sid,
+                is_supervised_child=bool((bound_thread or {}).get("handoffFrom") or (bound_thread or {}).get("subtaskOf")),
+                mcp_endpoint=mcp_url,
+                mcp_token=mcp_token,
+                on_ir=_on_ir,
+                should_stop=should_stop_fn,
+                timeout_sec=idle_timeout_sec,
+                wait_timeout_sec=wait_timeout_sec,
+                max_wall_sec=max_wall_sec,
+            )
+            new_sid = str(res.get("externalSessionId") or "").strip()
+            if new_sid:
+                cur_resume_sid = new_sid
+            if res.get("ok") or res.get("stopped") or retry_count >= max_transient_retries:
+                break
+            can_retry, retry_reason = CE.classify_cli_transient_failure(res)
+            if not can_retry:
+                break
+            retry_count += 1
+            delay_sec = retry_delays[min(retry_count - 1, len(retry_delays) - 1)]
+            _sess.emit(
+                "error",
+                error=f"检测到外部引擎瞬态中断（{retry_reason}），{int(delay_sec)} 秒后自动续接原会话重试（第 {retry_count}/{max_transient_retries} 次）...",
+                level="warning",
+            )
+            # 清理上一轮未闭合步骤，避免重试期间 UI 卡住旧的 running 卡片
+            for _r_sid, _r_aid in list(step_action_ids.items()):
+                _rm = step_action_meta.pop(_r_aid, {})
+                _sess.emit(
+                    "tool",
+                    role="executor",
+                    turn=1,
+                    action_id=_r_aid,
+                    tool=_rm.get("tool") or eid,
+                    summary=_rm.get("summary") or f"{eid} · {_rm.get('tool') or 'tool'}",
+                    label=_rm.get("summary") or f"{eid} · {_rm.get('tool') or 'tool'}",
+                    kind="tool",
+                    state="completed",
+                    ok=True,
+                    out="已转入自动续接重试",
+                    finishedAt=time.time(),
+                )
+            step_action_ids.clear()
+            sleep_until = time.monotonic() + delay_sec
+            while time.monotonic() < sleep_until:
+                if should_stop_fn():
+                    res = {**res, "stopped": True, "code": "interrupted", "error": "已在自动重试等待期间按你的请求停止。"}
+                    break
+                time.sleep(0.2)
+            if res.get("stopped"):
+                break
+            if cur_resume_sid:
+                cur_prompt = "上一轮执行因上游瞬态波动或长静默被安全中断，请先检查当前工作区已有进度，并直接从中断处继续完成剩余任务（不要重复已完成的工作）。"
+    finally:
+        try:
+            _think_path.write_text("", encoding="utf-8")
+        except OSError:
+            pass
+        # 轮次结束/中断时立即释放内置浏览器监看浮窗与页内/桌面模拟焦点，避免「正在操作网页」常驻不退
+        try:
+            from loop import desktop_tools as _DT_CLEAN
+            _DT_CLEAN.clear_focus(_sess.dir)
+        except Exception:
+            pass
+        if mcp_url and mcp_token:
+            try:
+                import urllib.request as _ureq
+                _clr_req = _ureq.Request(
+                    mcp_url,
+                    data=json.dumps({"tool": "_internal_clear_focus", "arguments": {}}, ensure_ascii=False).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json; charset=utf-8",
+                        "X-Modot-Mcp-Token": mcp_token,
+                    },
+                    method="POST",
+                )
+                with _ureq.urlopen(_clr_req, timeout=2.0):
+                    pass
+            except Exception:
+                pass
+
+    if think_buf:
+        _sess.emit("think", role="executor", turn=1, text="".join(think_buf)[:4000])
+
+    # 防御式收口：若外部 CLI 进程结束前仍有未返回终态的步骤（如被无头权限中断或意外退出），
+    # 立即补发终态失败 tool 事件，避免前端长期卡在「执行中，等待可读取的输出」。
+    unclosed_steps = list(step_action_ids.items())
+    step_action_ids.clear()
+    for _u_sid, _u_aid in unclosed_steps:
+        _prev_m = step_action_meta.pop(_u_aid, {})
+        _u_tool = _prev_m.get("tool") or eid
+        _u_sum = _prev_m.get("summary") or f"{eid} · {_u_tool}"
+        _u_args = _prev_m.get("args")
+        _u_err = str(res.get("error") or "外部 CLI 进程结束前未返回该步骤执行结果")[:600]
+        _u_row = _sess.emit(
+            "tool",
+            role="executor",
+            turn=1,
+            action_id=_u_aid,
+            tool=_u_tool,
+            summary=_u_sum,
+            label=_u_sum,
+            kind="tool",
+            state="failed",
+            ok=False,
+            out=_u_err,
+            finishedAt=time.time(),
+            **({"args": _u_args} if _u_args else {}),
+            error=_u_err,
+        )
+        actions_log.append(_u_row if isinstance(_u_row, dict) else {
+            "act": "tool", "action_id": _u_aid, "tool": _u_tool, "summary": _u_sum, "out": _u_err, "ok": False,
+        })
+
+    final_text = str(res.get("text") or "").strip()
+    diff_info_r = res.get("diff") if isinstance(res.get("diff"), dict) else {}
+    changed_n = int(diff_info_r.get("filesChanged") or len(res.get("turnChanges") or []))
+    preserved_suffix = f"（工作区已有 {changed_n} 个文件改动已保留）" if changed_n > 0 else ""
+    if res.get("stopped"):
+        st, why = "paused", str(res.get("error") or "已停止外部 CLI 运行") + preserved_suffix
+    elif res.get("code") == "timeout" and res.get("timeoutKind") in {"wall", "wait"}:
+        st, why = "paused", str(res.get("error") or "单轮达到时长上限已安全暂停") + preserved_suffix
+    elif res.get("ok") and (final_text or not unclosed_steps):
+        st, why = "success", ""
+    else:
+        st = "failed"
+        why = str(
+            res.get("error")
+            or (
+                f"外部引擎 {eid} 有 {len(unclosed_steps)} 个工具步骤未收到终态回执且未输出最终回复（可能被无头权限策略拒绝或中途异常退出）。"
+                if unclosed_steps
+                else f"{eid} 执行失败"
+            )
+        ) + preserved_suffix
+        if not final_text:
+            final_text = f"外部引擎 `{display_label}` 执行未完成：{why}"
+    _m_info = res.get("metrics") if isinstance(res.get("metrics"), dict) else {}
+    if _m_info:
+        print(
+            f"[cli-metrics] engine={eid} mode={_m_info.get('mode')} warmHit={_m_info.get('warmHit')} "
+            f"firstEvent={_m_info.get('firstEventSec')}s elapsed={_m_info.get('elapsedSec')}s "
+            f"waitSteps={_m_info.get('waitSteps')} timeoutKind={_m_info.get('timeoutKind') or '-'}",
+            flush=True,
+        )
+
+    if final_text:
+        _sess.emit(
+            "say",
+            role="executor",
+            turn=1,
+            text=final_text[:20000],
+            model=display_label,
+            roleSummary=True,
+            truncated=len(final_text) > 20000,
+            full_len=len(final_text),
+        )
+        a_dump = Msg("assistant", final_text).dump()
+        a_dump["engine"] = engine_tag
+        prior_msgs.append(a_dump)
+
+    # 1. 把本轮 CLI 实际上下文占用与窗口大小写入 Modot 原生 context-requests + model-responses，
+    #    让底部上下文用量环与弹窗真实展示各家 CLI 的实测 Token 与上下文上限
+    usage_res = res.get("usage") if isinstance(res.get("usage"), dict) else {}
+    prompt_toks = int(usage_res.get("promptTokens") or usage_res.get("inputTokens") or 0)
+    cached_toks = int(usage_res.get("cachedTokens") or 0)
+    out_toks = int(usage_res.get("outputTokens") or 0)
+    reason_toks = int(usage_res.get("reasoningTokens") or 0)
+    ctx_window = int(usage_res.get("contextWindow") or 0)
+    ctx_win_source = str(usage_res.get("contextWindowSource") or "unknown")
+    max_out_toks = int(usage_res.get("maxOutputTokens") or 0)
+    actual_model = str(usage_res.get("model") or model_name or eid).strip()
+    if prompt_toks > 0 or ctx_window > 0:
+        try:
+            from loop import context_inspection as _CI
+            from loop.filelock import atomic_json as _atomic_json
+            snap_id = f"{_runtime['run_id']}-cli-{_uuid.uuid4().hex[:8]}"
+            req_ver = _CI.fingerprint({
+                "engine": eid,
+                "model": actual_model,
+                "runId": _runtime["run_id"],
+                "prompt": prompt_toks,
+                "at": round(time.time(), 3),
+            })
+            prefs_obj = getattr(_sess, "context_preferences", None)
+            if not isinstance(prefs_obj, dict) or not prefs_obj.get("effective"):
+                try:
+                    prefs_obj = _CI.preferences(conv_id) if conv_id else {"effective": {"facts": True, "skills": True}, "sources": {}, "layers": [], "revision": "cli", "notice": ""}
+                except Exception:
+                    prefs_obj = {"effective": {"facts": True, "skills": True}, "sources": {}, "layers": [], "revision": "cli", "notice": ""}
+            cap_val = ctx_window if ctx_window > 0 else None
+            ratio_val = (prompt_toks / ctx_window) if (ctx_window > 0 and prompt_toks > 0) else 0.0
+            cap_state = "over" if ratio_val >= 0.95 else ("high" if ratio_val >= 0.6 else ("known" if cap_val else "unknown"))
+            snap_row = {
+                "id": snap_id,
+                "runId": _runtime["run_id"],
+                "role": "executor",
+                "purpose": "dialogue",
+                "at": time.time(),
+                "state": "prepared" if res.get("ok") else st,
+                "engineKind": "cli",
+                "cliEngine": eid,
+                "contextWindowSource": ctx_win_source,
+                "outputTokens": out_toks,
+                "reasoningTokens": reason_toks,
+                "notice": f"由外部官方 CLI（{eid}）本轮返回实测账单记录；上下文窗口与自动压缩由该 CLI 自行管理。",
+                "model": {
+                    "name": f"{eid}:{actual_model}" if not actual_model.startswith(f"{eid}:") else actual_model,
+                    "endpoint": f"cli://{eid}",
+                    "source": "cli_engine",
+                },
+                "requestVersion": req_ver,
+                "systemVersion": _CI.fingerprint(eid),
+                "messageCount": len(prior_msgs),
+                "toolNames": [str(a_row.get("tool") or "") for a_row in actions_log if isinstance(a_row, dict) and a_row.get("tool")][:64],
+                "preferences": prefs_obj,
+                "sources": [],
+                "results": [],
+                "omittedResults": 0,
+                "capacity": {
+                    "estimated": False,
+                    "method": "cli_usage",
+                    "inputTokens": prompt_toks,
+                    "estimatedInputTokens": prompt_toks,
+                    "toolTokens": 0,
+                    "protocolTokens": 0,
+                    "reservedOutput": max_out_toks,
+                    "outputReservationKnown": max_out_toks > 0,
+                    "safetyReserve": 0,
+                    "estimatedTotal": prompt_toks + max_out_toks,
+                    "capacity": cap_val,
+                    "state": cap_state,
+                },
+            }
+            req_dir = _sess.dir / "context-requests"
+            req_dir.mkdir(parents=True, exist_ok=True)
+            _atomic_json(req_dir / f"{snap_id}.json", snap_row)
+
+            resp_dir = _sess.dir / "model-responses"
+            resp_dir.mkdir(parents=True, exist_ok=True)
+            _atomic_json(resp_dir / f"{snap_id}.json", {
+                "version": 1,
+                "snapshot_id": snap_id,
+                "runId": _runtime["run_id"],
+                "role": "executor",
+                "requestVersion": req_ver,
+                "replyReturned": True,
+                "frames": 1,
+                "reply": {
+                    "usage": {
+                        "prompt_tokens": prompt_toks,
+                        "input_tokens": prompt_toks,
+                        "prompt_cache_hit_tokens": cached_toks,
+                        "completion_tokens": out_toks,
+                        "reasoning_tokens": reason_toks,
+                    }
+                },
+            })
+            _sess.emit(
+                "context_request",
+                snapshot_id=snap_id,
+                role="executor",
+                purpose="dialogue",
+                model=snap_row["model"],
+                requestVersion=req_ver,
+            )
+        except Exception:
+            pass
+
+    # 2. 把本轮外部 CLI 在工作目录（含 Git 仓库与普通会话目录）产生的真实文件改动写入 Modot 原生 change_history，
+    #    让 RunChangeCard、CodeReviewDrawer 差异审查与侧栏点击预览 100% 原生工作
+    turn_changes = res.get("turnChanges") if isinstance(res.get("turnChanges"), list) else []
+    diff_info = res.get("diff") if isinstance(res.get("diff"), dict) else None
+    if turn_changes and conv_id and code_res and code_res.get("id") and code_res.get("path"):
+        try:
+            from loop import change_history as _CH_STORE
+            ws_obj = W.register(code_res["path"])
+            _CH_STORE.record_external_cli_changes(
+                conv_id,
+                code_res,
+                ws_obj,
+                run_id=_runtime["run_id"],
+                action_id=_uuid.uuid4().hex[:24],
+                engine=eid,
+                model=actual_model,
+                files_diff=turn_changes,
+                branch=(diff_info or {}).get("branch") or None,
+                head=(diff_info or {}).get("head") or None,
+            )
+            # 仅在 Git 仓库确有实质源码改动且模型未主动登记 Atlas 轮次时，宿主零负担补记一条可读摘要
+            if st != "failed":
+                from loop import atlas_annotations as _ATLAS_ANN
+                _ATLAS_ANN.auto_record_git_turn_if_needed(
+                    conv_id,
+                    code_res["id"],
+                    code_res["path"],
+                    task_text=clean_task_label,
+                    final_text=final_txt,
+                    changed_paths=[str(c.get("path") or "") for c in turn_changes if isinstance(c, dict)],
+                    engine_label=eid,
+                )
+        except Exception:
+            pass
+
+    # 更新外部会话 ID、每引擎同步水位线与最新 Worktree/工作目录 Diff 摘要到线程注册表
+    stale_sid_err = bool(
+        st == "failed"
+        and ext_sid
+        and ("no session found" in why.lower() or "session not found" in why.lower())
+    )
+    new_ext_sid = "" if stale_sid_err else str(res.get("externalSessionId") or ext_sid or "").strip()
+    next_watermarks = dict(watermarks_src)
+    if st != "failed":
+        next_watermarks[engine_tag] = len(prior_msgs)
+    if conv_id:
+        try:
+            def _save_meta(data):
+                th = data.get("threads", {}).get(conv_id)
+                if th is None:
+                    return
+                ext_map = dict(th.get("externalSessions") or {})
+                if stale_sid_err:
+                    ext_map.pop(eid, None)
+                    eb = dict(th.get("engineBinding") or binding)
+                    if str(eb.get("engine") or "").strip().lower() == eid:
+                        eb.pop("externalSessionId", None)
+                        th["engineBinding"] = eb
+                    th["externalSessions"] = ext_map
+                elif new_ext_sid:
+                    eb = dict(th.get("engineBinding") or binding)
+                    eb["externalSessionId"] = new_ext_sid
+                    th["engineBinding"] = eb
+                    ext_map[eid] = new_ext_sid
+                    th["externalSessions"] = ext_map
+                if st != "failed":
+                    wm_reg = dict(th.get("engineWatermarks") or {})
+                    wm_reg[engine_tag] = len(prior_msgs)
+                    th["engineWatermarks"] = wm_reg
+                if diff_info and diff_info.get("available"):
+                    th["lastDiffSummary"] = {
+                        "available": True,
+                        "filesChanged": int(diff_info.get("filesChanged") or 0),
+                        "added": int(diff_info.get("added") or 0),
+                        "removed": int(diff_info.get("removed") or 0),
+                        "branch": str(diff_info.get("branch") or ""),
+                        "files": list(diff_info.get("files") or [])[:20],
+                    }
+            W.change_registry(_save_meta)
+        except Exception:
+            pass
+
+    saved_binding = dict(binding)
+    if stale_sid_err:
+        saved_binding.pop("externalSessionId", None)
+    elif new_ext_sid:
+        saved_binding["externalSessionId"] = new_ext_sid
+    _sess.save(
+        run_id=_runtime["run_id"],
+        status=st,
+        why=why,
+        final=final_text,
+        taskInput=cli_task_input,
+        msgs=prior_msgs,
+        public_reply_persisted=bool(final_text),
+        usage=usage_res,
+        engineBinding=saved_binding,
+        engineWatermarks=next_watermarks,
+    )
+    _sess.emit("end", run_id=_runtime["run_id"], status=st, turns=1, why=why)
+
+    r_obj = {
+        "status": st,
+        "turns": 1,
+        "why": why,
+        "final": final_text,
+        "actions": actions_log,
+        "usage": usage_res,
+    }
+    _scope_bad = _collect_cli_changes(a, _sess, work_root)
+    ok = _publish_cli_outcome(a, _sess, out, r_obj, t0, None)
+    return _complete_cli_exit(
+        a, _sess, r_obj, trace, out, scoped=execution_config is not None,
+        _scope_bad=_scope_bad, ok=ok,
+    )
+
+
 # 执行一次 Agent 运行，从命令行或宿主接收任务、工作区和运行限制。
 # 新运行、续跑、暂停及最终回执共享同一会话记录。
 def main(argv=None) -> int:
@@ -929,6 +1983,20 @@ def main(argv=None) -> int:
     if bound_execution is None:
         return 4
     _bound_thread, _execution_config = bound_execution
+
+    _cli_binding_raw = os.environ.pop("HARNESS_CLI_ENGINE_BINDING", None)
+    if _cli_binding_raw and not _readonly_question:
+        try:
+            _cli_binding = json.loads(_cli_binding_raw)
+        except ValueError:
+            _cli_binding = None
+        if isinstance(_cli_binding, dict) and _cli_binding.get("kind") == "cli" and _cli_binding.get("engine"):
+            return _execute_external_cli_engine(
+                a, _cli_binding,
+                task_p=task_p, trace=trace, resume_p=resume_p, session_p=session_p,
+                task=task, out=out, work_root=work_root,
+                bound_thread=_bound_thread, execution_config=_execution_config,
+            )
 
     _native_l0 = native_entry.selected(_execution_config)
     _standalone_l0 = _execution_config is None
@@ -1630,6 +2698,33 @@ def main(argv=None) -> int:
         pass
 
     _scope_bad = _collect_cli_changes(a, _sess, work_root)
+    # 同步刷新原生 API 会话的 Git 工作树 diff 摘要到线程注册表，让左栏行数与正文 RunChangeCard 始终一致
+    if _bound_thread and _bound_thread.get("id"):
+        try:
+            from loop import cli_engines as _CE_DIFF, projects as _PRJ_DIFF, workbench as _W_DIFF
+            _cid_diff = _bound_thread["id"]
+            _sc_diff = _PRJ_DIFF.scope(_cid_diff)
+            _code_diff = next(
+                (item for item in (_sc_diff.get("resources") or []) if item.get("kind") == "code" and item.get("path")),
+                None,
+            )
+            if _code_diff and Path(_code_diff["path"]).is_dir():
+                _gd = _CE_DIFF.collect_worktree_diff(_code_diff["path"], max_patch_chars=2000)
+                if _gd.get("available"):
+                    _diff_summary = {
+                        "available": True,
+                        "filesChanged": int(_gd.get("filesChanged") or 0),
+                        "added": int(_gd.get("added") or 0),
+                        "removed": int(_gd.get("removed") or 0),
+                        "branch": str(_gd.get("branch") or ""),
+                        "files": list(_gd.get("files") or [])[:20],
+                    }
+                    _W_DIFF.change_registry(
+                        lambda reg: reg["threads"][_cid_diff].__setitem__("lastDiffSummary", _diff_summary)
+                        if _cid_diff in reg.get("threads", {}) else None
+                    )
+        except Exception:
+            pass
     ok = _publish_cli_outcome(a, _sess, out, r, t0, _need_human)
 
     return _complete_cli_exit(

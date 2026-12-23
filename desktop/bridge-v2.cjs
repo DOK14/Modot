@@ -59,6 +59,7 @@ module.exports = function install({
   displayLanguage,
   interfaceZoom,
   chromeTheme: chromeThemeStore,
+  appUpdate,
 }) {
   // 只接受主窗口主 frame 的精确本地入口，防止预览、iframe 或其他窗口借用宿主能力。
   function origin(event) {
@@ -106,6 +107,11 @@ module.exports = function install({
   ipcMain.handle('workbench:display-language', (event, value) => {
     origin(event);
     return displayLanguage(value);
+  });
+  ipcMain.handle('workbench:app-update', (event, command) => {
+    origin(event);
+    if (typeof appUpdate !== 'function') throw Error('当前入口不支持检查更新');
+    return appUpdate(command);
   });
   const chromeColors={light:['#f6f5f9','#1c1a22'],dark:['#191817','#f0eeea'],contrast:['#0c0b0a','#ffffff']};
   const windowBackgrounds={light:'#fcfbfd',dark:'#141312',contrast:'#000000'};

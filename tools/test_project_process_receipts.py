@@ -5,11 +5,12 @@ import os
 import subprocess
 import sys
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
-from loop import check_sessions, code_service, project_processes, project_task_view
+from loop import check_sessions, code_service, managed_checkouts, project_processes, project_task_view
 from loop import permissions, projects, project_transaction, workbench
 from loop.executor_core import ExecutorCore
 from loop.tools import reset_call, set_call
@@ -19,16 +20,102 @@ from tools.test_conversations import ConversationFixture
 @unittest.skipUnless(os.name == "nt", "Windows host process")
 class HostCommandReceiptTests(ConversationFixture, unittest.TestCase):
     @patch.dict(os.environ)
-    def test_owner_can_resume_during_host_command_but_writers_stay_exclusive(self):
+    def test_background_command_stays_on_its_checkout_while_the_chat_moves(self):
         os.environ["HARNESS_DATA"] = str(self.root)
         folder = self.root / "project"
         folder.mkdir()
+        ws = dict(path=str(folder))
+        workbench.git(ws, ["init", "-b", "dev"])
+        workbench.git(ws, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                           "commit", "--allow-empty", "-m", "initial"])
+        status, project = workbench.handle(
+            "POST", "/api/v2/projects", {}, {"path": str(folder), "confirm": True}, self.sv)
+        self.assertEqual(status, 200, project)
+        status, thread = self.call("POST", body=dict(projectId=project["id"], permissionMode="full",
+                                                    confirmFullAccess=True, sandboxDraft=False))
+        self.assertEqual(status, 200, thread)
+        ident = thread["id"]
+        directory = self.root / ident
+        runtime = workbench.RT.register(directory, os.getpid())
+        projects.snapshot(ident)
+        permissions.freeze(runtime["run_id"], ident)
+        root = workbench.workspace(projects.conversation(ident)["workspaceId"])["path"]
+        source = dict(sessionId=ident, runId=runtime["run_id"], nativeExecutor=True, role="executor",
+                      logicalTaskId=uuid4().hex, tool="run_project_shell")
+        self.addCleanup(reset_call, set_call(source))
+        with patch.object(managed_checkouts, "checkout_root", return_value=self.root / "trees"):
+            first = managed_checkouts.manage(root, "create", name="A1")["current"]
+            second = managed_checkouts.manage(root, "create", name="A2")["current"]
+        script = (
+            "import time\nfrom pathlib import Path\n"
+            "with Path('started').open('a') as f: f.write('1')\n"
+            "while not Path('finish').exists(): time.sleep(0.02)\n"
+            "print('finished', Path.cwd().name, flush=True)\n"
+        )
+        for action in ("finish", "stop", "revoke"):
+            with self.subTest(action=action):
+                managed_checkouts.manage(root, "select", checkout_id=first)
+                path = Path(projects.scope(ident)["resources"][0]["path"])
+                (path / "finish").unlink(missing_ok=True)
+                (path / "started").unlink(missing_ok=True)
+                receipt = project_processes.start(root, dict(source, actionId=uuid4().hex), dict(
+                    argv=[sys.executable, "-c", script], timeout=15, outside_reason=None, yield_time_ms=0,
+                    resource_id=first), directory, lambda: None)
+                job = next(j for j in project_processes.owned_jobs() if j.id == receipt["operationId"])
+                query = dict(operation_id=job.id, resource_id=first)
+                try:
+                    while not (path / "started").exists() or not job.process_id:
+                        self.assertFalse(job.done.wait(.02), job.result)
+                    managed_checkouts.manage(root, "select", checkout_id=second)
+                    other = Path(projects.scope(ident)["resources"][0]["path"])
+                    current = project_processes.query(root, source, query, directory, lambda: None)
+                    self.assertEqual(current["execution"]["state"], "running", current)
+                    self.assertEqual(current["processId"], job.process_id)
+                    with self.assertRaises(workbench.Problem):
+                        code_service.context_resource(root, first, "execute")
+                    if action == "finish":
+                        (path / "finish").touch()
+                    elif action == "stop":
+                        project_processes.query(root, source, dict(query, action="stop"), directory, lambda: None)
+                    else:
+                        permissions.change_preset(dict(mode="auto", expectedRevision=permissions.profile(ident)["revision"]), ident)
+                    self.assertTrue(job.done.wait(10))
+                    result = project_processes.query(root, source, query, directory, lambda: None)
+                    self.assertEqual(result["processId"], current["processId"])
+                    self.assertFalse((other / "started").exists())
+                    self.assertEqual((path / "started").read_text(), "1")
+                    if action == "finish":
+                        self.assertTrue(result["ok"], result)
+                        self.assertIn("finished " + path.name, result["output"])
+                    else:
+                        self.assertEqual(result["code"], "cancelled" if action == "stop" else "approval_revoked")
+                finally:
+                    if not job.done.is_set():
+                        job.cancel.set()
+                        job.done.wait(12)
+
+    def test_owner_can_resume_during_host_command_but_writers_stay_exclusive(self):
+        self.check_host_command_overlap(git_project=False)
+
+    def test_peer_can_move_to_worktree_during_host_command(self):
+        self.check_host_command_overlap(git_project=True)
+
+    @patch.dict(os.environ)
+    def check_host_command_overlap(self, *, git_project):
+        os.environ["HARNESS_DATA"] = str(self.root)
+        folder = self.root / "project"
+        folder.mkdir()
+        if git_project:
+            ws = dict(path=str(folder))
+            workbench.git(ws, ["init", "-b", "dev"])
+            workbench.git(ws, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                               "commit", "--allow-empty", "-m", "initial"])
         status, project = workbench.handle(
             "POST", "/api/v2/projects", {}, {"path": str(folder), "confirm": True}, self.sv)
         self.assertEqual(status, 200, project)
         rid = project["folderResourceId"]
         options = dict(projectId=project["id"], permissionMode="full", confirmFullAccess=True,
-                       sandboxDraft=False)
+                       sandboxDraft=False, worktreeMode="local")
         status, thread = self.call("POST", body=options)
         self.assertEqual(status, 200, thread)
         ident = thread["id"]
@@ -61,9 +148,29 @@ class HostCommandReceiptTests(ConversationFixture, unittest.TestCase):
             while not (folder / "ready").exists():
                 self.assertFalse(job.done.wait(.02), job.result)
             self.assertEqual(workbench.guard_continuation(directory, "workspace", self.sv), "workspace")
-            with self.assertRaises(workbench.Problem) as busy:
-                workbench.guard_continuation(self.root / other["id"], "workspace", self.sv)
-            self.assertEqual(busy.exception.code, "writer_busy")
+            self.assertEqual(workbench.guard_continuation(self.root / other["id"], "workspace", self.sv), "workspace")
+            projects.snapshot(other["id"])
+            other_root = workbench.workspace(projects.conversation(other["id"])["workspaceId"])["path"]
+            peer = set_call(dict(source, sessionId=other["id"], runId=uuid4().hex, actionId=uuid4().hex,
+                                 tool="write_project_file"))
+            try:
+                blocked = code_service.invoke(other_root, "write", rid, relative_path="peer.txt", create=True, text="peer")
+                self.assertEqual(blocked.get("code"), "writer_busy", blocked)
+                self.assertFalse((folder / "peer.txt").exists())
+                if git_project:
+                    self.assertIn("manage_worktrees", blocked["error"])
+                    with patch.object(managed_checkouts, "checkout_root", return_value=self.root / "trees"):
+                        moved = managed_checkouts.manage(other_root, "create", name="独立开发")
+                    saved = code_service.invoke(other_root, "write", moved["current"],
+                                                relative_path="peer.txt", create=True, text="peer")
+                    self.assertTrue(saved["ok"], saved)
+                    self.assertFalse(job.done.is_set())
+                    self.assertFalse((folder / "peer.txt").exists())
+                    self.assertEqual(projects.tool_read(other_root, moved["current"], "peer.txt")["text"], "peer")
+                else:
+                    self.assertNotIn("manage_worktrees", blocked["error"])
+            finally:
+                reset_call(peer)
             write = set_call(dict(source, actionId=uuid4().hex, tool="write_project_file"))
             try:
                 blocked = code_service.invoke(root, "write", rid, relative_path="new.txt", create=True, text="new")

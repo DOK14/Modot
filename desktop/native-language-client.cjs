@@ -1,5 +1,4 @@
 // A single read-only LSP client belongs to a single editor window and checkout.
-// 主要引用方包括 `workroom-language.cjs`。
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');

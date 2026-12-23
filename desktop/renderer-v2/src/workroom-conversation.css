@@ -175,3 +175,20 @@
 }
 @media(hover:none){.workroom-workspace .editor-tab .file-tab-close {opacity:1}}
 @media(forced-colors:active){.workroom-dirty-dot {background:Highlight}.workroom-tree [aria-current=page],.workroom-chat-drawer [aria-pressed=true] {outline:1px solid Highlight}}
+@keyframes workroom-chrome-enter {
+  from {opacity:0;transform:translate3d(-4px,0,0)}
+  to {opacity:1;transform:none}
+}
+@keyframes workroom-drawer-enter {
+  from {opacity:0;transform:translate3d(8px,0,0)}
+  to {opacity:1;transform:none}
+}
+@media (prefers-reduced-motion: no-preference) {
+  .application-titlebar .workroom-brand,
+  .application-titlebar .workroom-window-title {
+    animation:workroom-chrome-enter var(--dur-base) var(--ease-enter) backwards;
+  }
+  .workroom-chat-drawer:not([hidden]) {
+    animation:workroom-drawer-enter var(--dur-base) var(--ease-enter) backwards;
+  }
+}

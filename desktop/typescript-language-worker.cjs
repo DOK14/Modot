@@ -1,5 +1,4 @@
 // Only the pinned TypeScript compiler API runs here. Project code and tsconfig plugins are never executed.
-// 主要引用方包括 `workroom-language.cjs`。
 const { parentPort, workerData } = require('node:worker_threads');
 const path = require('node:path');
 const fs = require('node:fs');

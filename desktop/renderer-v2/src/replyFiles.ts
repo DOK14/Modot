@@ -31,6 +31,12 @@ export function resolveReplyLink(link:ResourceLink | undefined, files?:ReplyFile
   return file ? {...link,...file} : link;
 }
 
+const ABSOLUTE_WIN_PATH = /^[a-z]:\/[^\r\n<>|?*":]+$/i;
+const ABSOLUTE_POSIX_DIR = /^\/(?:Users|home|Volumes|mnt|tmp|var|opt|private|srv|data|media|workspace)\/[^\r\n<>|?*":]+$/;
+const FILE_EXT_RE = /\.(?=[a-z\d_]*[a-z])[a-z\d][a-z\d_]*$/i;
+const COMMON_BARE_EXT_RE = /\.(?:html?|md|markdown|txt|log|csv|tsv|json|xml|ya?ml|toml|ini|cfg|conf|pdf|rtf|docx?|xlsx?|pptx?|odt|ods|odp|epub|png|jpe?g|gif|svg|webp|bmp|ico|tiff?|avif|mp[34]|wav|flac|ogg|m4a|aac|webm|mov|mkv|avi|m4v|zip|rar|7z|tar|gz|tgz|bz2|xz|sha256|sha1|md5|exe|msi|dmg|pkg|iso|srt|ass|vtt)$/i;
+const SHELL_ARG_RE = /\s(?:-[a-z]|--|\|\||&&|[|;>])/i;
+
 /** An explicit Markdown destination never passes through this basename lookup. */
 export function replyFileHref(value:string, files:ReplyFileIndex, inline=false) {
   if(!value || /#(?!L[1-9]\d*$)/i.test(value))return;
@@ -46,14 +52,25 @@ export function replyFileHref(value:string, files:ReplyFileIndex, inline=false) 
   }
   const href=value.replace(/\\/g,"/");
   if(known)return href;
-  if(!/^(?:[a-z]:)?[\p{L}\p{N}._+@/ -]+\.[a-z][a-z\d_]*$/iu.test(path))return;
-  if(path.includes(" ")&&!/^(?:[a-z]:)?\//i.test(path))return;
+  const isAbsWin=ABSOLUTE_WIN_PATH.test(path);
+  const isAbsPosix=path.startsWith("/") && !path.startsWith("//");
+  if(isAbsWin || isAbsPosix){
+    if(SHELL_ARG_RE.test(path))return;
+    const trimmed=path.length>3?path.replace(/\/+$/,""):path;
+    if(FILE_EXT_RE.test(trimmed))return href;
+    // Allow local absolute directory paths (Windows drive paths everywhere, known POSIX user/data roots in inline code).
+    if(isAbsWin && trimmed.length>3)return href;
+    if(inline && ABSOLUTE_POSIX_DIR.test(trimmed))return href;
+    return;
+  }
+  if(!/^[\p{L}\p{N}._+@/ -]+\.(?=[a-z\d_]*[a-z])[a-z\d][a-z\d_]*$/iu.test(path))return;
+  if(path.includes(" "))return;
   if(qualified){
     // Host names without a scheme (including www...) aren't workspace folders.
     return /^[^./]+\.[^/]+\//.test(path) ? undefined : href;
   }
   if(path.includes("@") || /^www\./i.test(path))return;
   if((inline || link.line) && documentLanguage(path)!=="plaintext")return href;
-  if(/\.(?:html?|md|txt|csv|json|pdf|docx?|xlsx?|pptx?|png|jpe?g|gif|svg|webp|mp[34]|wav|zip)$/i.test(path))
+  if(COMMON_BARE_EXT_RE.test(path))
     return href;
 }

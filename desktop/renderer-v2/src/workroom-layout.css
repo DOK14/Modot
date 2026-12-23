@@ -83,3 +83,128 @@
 @media(max-width:900px){.project-workroom .project-workroom-binding{padding:6px 10px;gap:5px;min-height:48px}.workroom-project-picker strong{max-width:160px}.workroom-toolbar .optional-label{display:none}.workroom-workspace .navigation{position:absolute;z-index:var(--z-sticky);height:100%;width:230px;max-width:75vw;box-shadow:var(--shadow-lg)}.workroom-workspace .workspace-body{position:relative}.workroom-workspace .conversation{position:absolute;right:0;z-index:var(--z-sticky);height:100%;max-width:85vw}.workroom-run-controls .run-record{max-width:180px}.workroom-checkout{display:none}}
 @media(max-width:620px){.workroom-project-picker strong{max-width:120px}.workroom-toolbar :is(button,summary){padding:5px 6px}.workroom-run-controls .run-record{margin-inline-start:0}.workroom-workspace .editor-toolbar{height:auto;min-height:34px;flex-wrap:wrap}.workroom-workspace .editor-toolbar .file-format{display:none}}
 .workroom-location-note { margin:6px 12px; color:var(--app-muted); font-size:var(--text-xs); }
+@keyframes workroom-content-enter {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes workroom-skeleton-pulse {
+  0%, 100% { opacity: 0.42; }
+  50% { opacity: 0.85; }
+}
+@keyframes workroom-dot-pulse {
+  0%, 100% { opacity: 0.45; transform: scale(0.85); }
+  50% { opacity: 1; transform: scale(1.08); }
+}
+.workroom-loading-frame {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-canvas, var(--app-bg));
+}
+.workroom-loading-shell {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  background: var(--bg-canvas, var(--app-bg));
+  color: var(--fg-muted, var(--app-muted));
+}
+.workroom-loading-sidebar {
+  width: clamp(158px, 17%, 275px);
+  min-width: 145px;
+  flex: none;
+  box-sizing: border-box;
+  padding: 16px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  background: var(--bg-sidebar, var(--app-panel));
+  border-inline-end: 1px solid var(--border-hairline, var(--app-divider));
+}
+.workroom-skeleton-row {
+  height: 11px;
+  border-radius: var(--radius-sm, 6px);
+  background: var(--bg-hover, color-mix(in srgb, var(--fg-muted, #888) 14%, transparent));
+}
+.workroom-skeleton-pill {
+  display: inline-block;
+  height: 24px;
+  border-radius: var(--radius-md, 8px);
+  background: var(--bg-hover, color-mix(in srgb, var(--fg-muted, #888) 14%, transparent));
+}
+.workroom-loading-main {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  place-items: center;
+  font-size: var(--text-xs, 12px);
+  color: var(--fg-muted, var(--app-muted));
+}
+.workroom-loading-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 14px;
+  border-radius: var(--radius-full, 999px);
+  background: var(--bg-surface, var(--app-panel));
+  border: 1px solid var(--border-hairline, var(--app-divider));
+  color: var(--fg-muted, var(--app-muted));
+  font-size: var(--text-xs, 12px);
+  box-shadow: var(--shadow-xs);
+}
+.workroom-loading-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-full, 999px);
+  background: var(--accent, var(--app-accent));
+  flex: none;
+}
+.workroom-loading-statusbar {
+  height: 25px;
+  flex: none;
+  background: var(--bg-surface, var(--app-panel));
+  border-top: 1px solid var(--border-hairline, var(--app-divider));
+}
+.workroom-suspense-shell {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-canvas, var(--app-bg));
+}
+.workroom-suspense-bar {
+  height: 48px;
+  flex: none;
+  box-sizing: border-box;
+  padding: 0 14px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--bg-surface, var(--app-panel));
+  border-bottom: 1px solid var(--border-hairline, var(--app-divider));
+}
+.panel-lazy-loading {
+  height: 100%;
+  min-height: 120px;
+  display: grid;
+  place-items: center;
+  background: var(--bg-canvas, var(--app-bg));
+}
+@media (prefers-reduced-motion: no-preference) {
+  .project-workroom > .workroom-workspace {
+    animation: workroom-content-enter var(--dur-base, 180ms) var(--ease-enter, ease-out) backwards;
+  }
+  .workroom-skeleton-row,
+  .workroom-skeleton-pill {
+    animation: workroom-skeleton-pulse 1.5s ease-in-out infinite;
+  }
+  .workroom-loading-dot {
+    animation: workroom-dot-pulse 1.1s ease-in-out infinite;
+  }
+  .panel-lazy-loading {
+    animation: workroom-content-enter var(--dur-fast, 120ms) var(--ease-enter, ease-out) backwards;
+  }
+}
+@media(max-width:900px) {
+  .workroom-loading-sidebar { display: none; }
+}

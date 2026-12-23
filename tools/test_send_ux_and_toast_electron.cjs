@@ -271,6 +271,16 @@ async function run() {
     );
     assert.equal(firstImmediate.composerValue, "", "composer must clear immediately on send");
     assert.equal(firstImmediate.bubbleCount, 1);
+    const waitingEye = await js(`(() => {
+      const eye = document.querySelector("[data-agent-waiting] [data-modot-thinking-eye]");
+      if (!eye) return null;
+      return {
+        scanAnim: getComputedStyle(eye.querySelector(".modot-eye-scan")).animationName,
+        gazeAnim: getComputedStyle(eye.querySelector(".modot-eye-gaze")).animationName,
+      };
+    })()`);
+    assert.equal(waitingEye?.scanAnim, "modot-eye-scan-spin", "normal mode waiting eye should animate scan ring");
+    assert.equal(waitingEye?.gazeAnim, "modot-eye-gaze-sweep", "normal mode waiting eye should animate optical gaze");
 
     await firstHold.hit;
     // 等到进入会话主时间线并处于模型响应等待中，核对计时器与位置在用户气泡下方。
@@ -399,6 +409,47 @@ async function run() {
       JSON.stringify(unconfirmed) + ").length"), 1);
     console.log("PASS a lost reply can be retried verbatim without double dispatch and keeps the next draft");
 
+    // 2b. 验证带附件发送时正文与附件在同一帧同步离开输入栏并共同出现在暂态气泡里；失败时双双无损恢复。
+    const atomicMsg = "带图附件同步发出验证";
+    const pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAFElEQVR4nGP8lKbJgA0wYRUdtBIAMaYBkYAubuEAAAAASUVORK5CYII=";
+    assert.equal(await js(`(() => {
+      const composer = document.querySelector("#agent-composer");
+      const bytes = Uint8Array.from(atob(${JSON.stringify(pngBase64)}), c => c.charCodeAt(0));
+      const file = new File([bytes], "atomic-shot.png", {type: "image/png"});
+      const data = new DataTransfer();
+      data.items.add(file);
+      return !composer.dispatchEvent(new ClipboardEvent("paste", {bubbles: true, cancelable: true, clipboardData: data}));
+    })()`), true);
+    await wait(() => js("!!document.querySelector('.legacy-composer .message-attachment[data-kind=\"image\"]:not([data-pending=\"true\"]) img')"), 10000);
+    fs.writeFileSync(path.join(out, "send-reply-fixture.json"), JSON.stringify({id: "atomic-attach", target: "send", text: atomicMsg, commit: false}));
+    await driver.type(atomicMsg);
+    await submit();
+    await wait(() => fs.existsSync(path.join(out, "atomic-attach.held")), 10000);
+    const inFlightAtomic = await wait(() => js(`(() => {
+      const composer = document.querySelector("#agent-composer");
+      const composerChips = document.querySelectorAll(".legacy-composer .message-attachment").length;
+      const pending = document.querySelector("[data-pending-message]");
+      const pendingImg = pending?.querySelector('.message-attachment[data-kind="image"] img');
+      if (!pending || !pendingImg) return null;
+      return {
+        composerValue: composer?.value,
+        composerChips,
+        pendingText: pending.textContent.trim(),
+        pendingImgLoaded: pendingImg.complete && pendingImg.naturalWidth === 8,
+      };
+    })()`), 10000);
+    assert.equal(inFlightAtomic.composerValue, "", "text must leave composer immediately");
+    assert.equal(inFlightAtomic.composerChips, 0, "attachment chip must leave composer in the same frame as text");
+    assert.ok(inFlightAtomic.pendingText.includes(atomicMsg), "pending bubble must include message text");
+    assert.equal(inFlightAtomic.pendingImgLoaded, true, "pending bubble must render image preview immediately");
+    fs.writeFileSync(path.join(out, "atomic-attach.release"), "");
+    await wait(() => js("document.querySelector('#agent-composer')?.value === " + JSON.stringify(atomicMsg) +
+      " && document.querySelectorAll('.legacy-composer .message-attachment[data-kind=\"image\"]').length === 1"), 10000);
+    await js("document.querySelector('.legacy-composer .message-attachment[data-kind=\"image\"] .attachment-remove').click()");
+    await wait(() => js("document.querySelectorAll('.legacy-composer .message-attachment').length === 0"), 10000);
+    await driver.type("");
+    console.log("PASS text and image attachment leave composer atomically and restore together on failed send", JSON.stringify(inFlightAtomic));
+
     // 3. 复制正文触发全局提示，验证 Toast 堆栈位于顶栏右上方。
     await js("document.querySelector('.conversation-message-side button[aria-label=\"复制 Markdown\"], .conversation-message-side button')?.click()");
     const toastGeometry = await wait(
@@ -441,8 +492,9 @@ async function run() {
           const nav = dialog?.querySelector('.turn-progress-nav');
           const toggle = nav?.querySelector('.turn-progress-filter-toggle');
           const steps = Array.from(nav?.querySelectorAll('.turn-progress-step') || [], el => el.textContent.trim());
-          if (!dialog || !nav || !steps.length || !toggle) return null;
-          return { steps, toggleText: toggle.textContent.trim(), hasStageRoles: !!dialog.querySelector('.stage-progress .stage-roles') };
+          const hasStageRoles = !!dialog?.querySelector('.stage-progress .stage-roles');
+          if (!dialog || !nav || !steps.length || !toggle || !hasStageRoles) return null;
+          return { steps, toggleText: toggle.textContent.trim(), hasStageRoles };
         })()`),
       10000,
     );

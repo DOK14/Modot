@@ -515,6 +515,9 @@
   overflow: hidden;
   animation: ui-pop-in var(--dur-slow) var(--ease-enter);
 }
+.ui-dialog[data-size="lg"] {
+  width: min(860px, 92vw);
+}
 .ui-dialog-header {
   display: flex;
   align-items: center;

@@ -1,8 +1,8 @@
 """Project and cross-project conversations can query posted dialogue and collaborate with strict approval boundaries."""
-# 主要引用方包括 `workbench.py` 和 `tools.py`。
 import json
 import time
 from datetime import datetime
+from pathlib import Path
 
 from . import context_archive, event_index, projects, runtime, workbench as W
 from .code_service import RuntimeView
@@ -117,6 +117,13 @@ def _pair(reader_id, source_id, *, inherited, cross_project=False):
     reader = _reader(data, reader_id)
     project = reader.get("projectId")
     source = data["threads"].get(source_id)
+    if (
+        isinstance(source, dict)
+        and isinstance(source.get("subtaskOf"), dict)
+        and source["subtaskOf"].get("parentId") == reader_id
+        and not source.get("readonlyEvidence")
+    ):
+        return source, None
     if not _ordinary(source):
         _denied()
     if source.get("projectId") and not _active_project(data, source.get("projectId")):
@@ -255,28 +262,68 @@ def _conversation_card(*, kind, conversation_id, title, project_id, project_name
     )
 
 
+def _perm_rank(mode: str) -> int:
+    return {"ask": 0, "auto": 1, "full": 2}.get(str(mode or "ask").lower(), 0)
+
+
+def _active_supervised_children(data, parent_id: str) -> list[dict]:
+    out = []
+    for t in (data.get("threads") or {}).values():
+        if not isinstance(t, dict) or t.get("archived"):
+            continue
+        hf = t.get("handoffFrom") or {}
+        fk = t.get("forkOf") or {}
+        if hf.get("conversationId") == parent_id or fk.get("conversationId") == parent_id:
+            d = RuntimeView()._resolve_sid(t["id"])
+            st = runtime.status(d) if d else {}
+            if st.get("active"):
+                out.append(t)
+    return out
+
+
 def assign(source_id, args, sv, validate_live):
     """Create a fresh handoff conversation (default) or same-project frozen branch and optionally launch its task."""
-    from . import permissions, project_download
+    from . import cli_engines, permissions, project_download
 
-    allowed = {"title", "task", "mode", "project_id", "start"}
-    if not isinstance(args, dict) or not {"title", "task"} <= args.keys() or (args.keys() - allowed):
-        raise W.Problem("invalid_arguments", "请提供新会话标题（title）与任务说明（task），可选 mode / project_id / start")
+    allowed = {"title", "task", "mode", "project_id", "start", "engine", "model", "effort", "worktree"}
+    if not isinstance(args, dict) or "title" not in args or (args.keys() - allowed):
+        raise W.Problem("invalid_arguments", "请提供新会话标题（title），start=true 时须提供任务说明（task），可选 mode / project_id / start / engine / model / effort / worktree")
     raw_title = args.get("title")
+    start = args.get("start", True)
+    if type(start) is not bool:
+        raise W.Problem("invalid_arguments", "start 必须是布尔值")
     raw_task = args.get("task")
-    if not isinstance(raw_title, str) or not raw_title.strip() or not isinstance(raw_task, str) or not raw_task.strip():
-        raise W.Problem("invalid_arguments", "title 与 task 必须是非空字符串")
+    if not isinstance(raw_title, str) or not raw_title.strip():
+        raise W.Problem("invalid_arguments", "title 必须是非空字符串")
+    if start:
+        if not isinstance(raw_task, str) or not raw_task.strip():
+            raise W.Problem("invalid_arguments", "start=true 时 task 必须是非空字符串")
+        task = raw_task.strip()
+    else:
+        if raw_task is not None and not isinstance(raw_task, str):
+            raise W.Problem("invalid_arguments", "task 必须是字符串")
+        task = (raw_task or "").strip()
     title = raw_title.strip()
-    task = raw_task.strip()
     if len(title) > 100:
         raise W.Problem("invalid_arguments", "新会话标题请控制在 100 字以内")
     mode = args.get("mode", "handoff")
     if mode not in {"handoff", "fork"}:
         raise W.Problem("invalid_arguments", "mode 仅支持 handoff（轻量干净交接）或 fork（同项目冻结分支）")
-    start = args.get("start", True)
-    if type(start) is not bool:
-        raise W.Problem("invalid_arguments", "start 必须是布尔值")
     raw_project_id = args.get("project_id")
+    raw_engine = str(args.get("engine") or "").strip()
+    raw_model = str(args.get("model") or "").strip()
+    raw_effort = str(args.get("effort") or "").strip()
+    want_worktree = args.get("worktree", None)
+    if want_worktree is not None and type(want_worktree) is not bool:
+        raise W.Problem("invalid_arguments", "worktree 必须是布尔值")
+    engine_binding = None
+    if raw_engine or raw_model or raw_effort:
+        engine_binding = cli_engines.resolve_engine_choice(raw_engine, raw_model, raw_effort)
+        if engine_binding is None:
+            raise W.Problem(
+                "invalid_engine",
+                f"未找到可用引擎或模型档案（engine={raw_engine!r}, model={raw_model!r}），请先调 modot_list_engines 核对",
+            )
 
     # 1. 在 W._lock 外读取快照并核验参数与目标项目，避免审批等待期间死锁宿主锁。
     validate_live()
@@ -286,6 +333,19 @@ def assign(source_id, args, sv, validate_live):
         _denied("已归档会话不能发起新的协同会话")
     if not project_download.accepts_thread(source_thread):
         raise W.Problem("branch_assignment", "请从普通会话创建协同或分支会话", 403)
+    # 防套娃硬护栏（max_depth = 1）：已经是由父会话派生的协同/监督子会话，禁止再派生孙会话
+    if source_thread.get("handoffFrom") or source_thread.get("subtaskOf"):
+        raise W.Problem(
+            "recursion_blocked",
+            "防递归护栏生效（max_depth=1）：当前会话本身是父会话派生的子会话，不能继续派生新的监督子会话",
+            403,
+        )
+    if len(_active_supervised_children(data, source_id)) >= 8:
+        raise W.Problem(
+            "too_many_children",
+            "单个父会话最多同时监督 8 个运行中的子会话，请先等待或收尾已有子会话",
+            409,
+        )
     source_project_id = source_thread.get("projectId") or None
     source_project_name = _project_name(data, source_project_id)
     target_project_id, target_project_name = _resolve_target_project(data, source_project_id, raw_project_id)
@@ -293,7 +353,8 @@ def assign(source_id, args, sv, validate_live):
     if mode == "fork" and cross_project:
         raise W.Problem("invalid_arguments", "跨项目请使用 mode=\"handoff\"（轻量交接），不支持跨项目冻结分叉")
 
-    # 2. 按权限边界授权：同项目遵循当前档位（ask 弹窗 / auto 与 full 放行）；跨项目一律 human_only=True 强制人工批准！
+    # 2. 按权限边界授权：同项目遵循当前档位；跨项目默认 human_only=True，若用户在设置开启「自主跨项目派单」则按当前档位自动放行。
+    autonomous_cross = permissions.allow_autonomous_cross_project()
     action_payload = dict(
         kind="conversation-create",
         tool="fork_conversation",
@@ -308,15 +369,16 @@ def assign(source_id, args, sv, validate_live):
         targetTitle=redact(title),
         taskPreview=redact(task[:400]),
         start=start,
+        **({"engineBinding": engine_binding} if engine_binding else {}),
     )
-    session_scope = None if cross_project else dict(
+    session_scope = None if (cross_project and not autonomous_cross) else dict(
         kind="conversation-collab",
-        target=source_project_id or "__projectless__",
-        label="允许本会话在当前项目内新建或转发协同会话",
+        target="__cross_project__" if cross_project else (source_project_id or "__projectless__"),
+        label="允许本会话自主跨项目新建或驱动协同会话" if cross_project else "允许本会话在当前项目内新建或转发协同会话",
     )
     grant_id = permissions.authorize(
         action_payload,
-        human_only=cross_project,
+        human_only=(cross_project and not autonomous_cross),
         validate_live=validate_live,
         session_scope=session_scope,
     )
@@ -345,20 +407,108 @@ def assign(source_id, args, sv, validate_live):
         )
         if mode == "fork":
             code, child = create(source_id, sv, title=title)
+            if code == 200 and engine_binding:
+                W.change_registry(lambda reg: reg["threads"][child["id"]].__setitem__("engineBinding", engine_binding))
+                child = dict(child, engineBinding=engine_binding)
         else:
             handoff_origin = dict(relayed_from)
+            create_body = dict(
+                title=title,
+                projectId=target_project_id,
+                workFolder=not target_project_id,
+                **({"engineBinding": engine_binding} if engine_binding else {}),
+            )
+            if target_project_id and (want_worktree is True or (want_worktree is None and engine_binding is not None)):
+                create_body["worktreeMode"] = "auto"
             code, child = W.conversation_route(
                 "POST",
                 ["conversations", "threads"],
                 {},
-                dict(title=title, projectId=target_project_id, workFolder=not target_project_id),
+                create_body,
                 sv,
                 handoff_origin=handoff_origin,
             )
         if code != 200:
             return dict(child, ok=False, **({"approvalRefs": [grant_id]} if grant_id else {}))
         ident = child["id"]
+        # 权限策略：
+        # - 若用户在设置中显式开启了「派生子会话继承父会话权限」，则子会话（含同项目与跨项目）直接继承父会话当前的权限档位与沙箱草稿开关；
+        # - 默认关闭时沿用保守的「只降不升」护栏：若子会话默认权限高于父会话则向下压平。
+        inherited_permission = False
+        try:
+            parent_prof = permissions.profile(source_id)
+            child_prof = permissions.profile(ident)
+            if permissions.inherit_parent_permission():
+                inherited = dict(
+                    mode=parent_prof["mode"],
+                    sandboxMode=parent_prof.get("sandboxMode", child_prof.get("sandboxMode")),
+                    sandboxDraft=parent_prof.get("sandboxDraft", False),
+                    revision=1,
+                )
+                permissions.save_new_chat_profile(ident, inherited)
+                inherited_permission = True
+            elif _perm_rank(child_prof.get("mode")) > _perm_rank(parent_prof.get("mode")):
+                clamped = dict(
+                    mode=parent_prof["mode"],
+                    sandboxMode=parent_prof.get("sandboxMode", child_prof.get("sandboxMode")),
+                    sandboxDraft=parent_prof.get("sandboxDraft", False),
+                    revision=1,
+                )
+                permissions.save_new_chat_profile(ident, clamped)
+        except Exception:
+            pass
+
+        # 若目标项目为 Git 仓库且请求了独立工作树（或外部 CLI 派单未显式关掉 worktree），
+        # 在首轮发消息前立即预建并绑定独立 Git Worktree 分支，避免外部 CLI/原生 API 落回 main 主分支。
+        worktree_info = None
+        worktree_notice = None
+        if (
+            mode != "fork"
+            and target_project_id
+            and (want_worktree is True or (want_worktree is None and engine_binding is not None))
+        ):
+            try:
+                from . import managed_checkouts
+                child_scope = projects.scope(ident)
+                primary_code = next(
+                    (
+                        r for r in (child_scope.get("resources") or [])
+                        if r.get("kind") == "code" and r.get("path") and not r.get("worktreeOf")
+                    ),
+                    None,
+                )
+                if primary_code and (Path(primary_code["path"]) / ".git").exists():
+                    wt_label = f"{(title or '子会话')[:24]} · 工作树"
+                    wt_choices = managed_checkouts.switch(
+                        W.registry()["threads"][ident],
+                        primary_code,
+                        {"operation": "create", "name": wt_label, "source": "committed"},
+                        sv,
+                    )
+                    cur_id = wt_choices.get("current")
+                    cur_item = next(
+                        (it for it in (wt_choices.get("items") or []) if it.get("id") == cur_id),
+                        None,
+                    )
+                    if cur_item and cur_id != primary_code["id"]:
+                        worktree_info = {
+                            "id": cur_item["id"],
+                            "name": cur_item.get("name") or wt_label,
+                            "branch": cur_item.get("branch") or "",
+                            "path": cur_item.get("path") or "",
+                        }
+            except W.Problem as wt_exc:
+                worktree_notice = f"未能自动创建独立 Git 工作树（已回退项目目录）：{wt_exc.message}"
+            except Exception as wt_exc:
+                worktree_notice = f"未能自动创建独立 Git 工作树（已回退项目目录）：{wt_exc}"
+
         if not start:
+            if task:
+                # 持久化草稿任务，待后续 modot_send_to_conversation 唤醒时自动并入首轮上下文，避免草稿 task 静默丢失
+                W.change_registry(
+                    lambda reg: reg["threads"][ident].__setitem__("pendingDraftTask", task)
+                    if ident in reg.get("threads", {}) else None
+                )
             card = _conversation_card(
                 kind="create",
                 conversation_id=ident,
@@ -379,6 +529,11 @@ def assign(source_id, args, sv, validate_live):
                 projectId=target_project_id,
                 projectName=target_project_name,
                 crossProject=cross_project,
+                **({"inheritedPermission": True} if inherited_permission else {}),
+                **({"worktree": worktree_info} if worktree_info else {}),
+                **({"worktreeNotice": worktree_notice} if worktree_notice else {}),
+                **({"pendingDraftTaskSaved": True} if task else {}),
+                **({"engineBinding": engine_binding} if engine_binding else {}),
                 conversationCard=card,
                 **({"approvalRefs": [grant_id]} if grant_id else {}),
             )
@@ -444,7 +599,104 @@ def assign(source_id, args, sv, validate_live):
             projectName=target_project_name,
             crossProject=cross_project,
             runId=launch.get("runId"),
+            **({"inheritedPermission": True} if inherited_permission else {}),
+            **({"worktree": worktree_info} if worktree_info else {}),
+            **({"worktreeNotice": worktree_notice} if worktree_notice else {}),
+            **({"engineBinding": engine_binding} if engine_binding else {}),
             conversationCard=card,
+            **({"approvalRefs": [grant_id]} if grant_id else {}),
+        )
+
+
+def create_project(source_id, args, sv, validate_live):
+    """允许总控父会话在 Modot 工作总目录新建项目文件夹（可选初始化 Git），随后可向该项目派发多引擎子会话。"""
+    import os
+    import shutil
+    import subprocess
+    from . import permissions, project_download, work_folders
+
+    if not isinstance(args, dict):
+        raise W.Problem("invalid_arguments", "请提供新项目名称")
+    name = str(args.get("name") or "").strip()[:80]
+    if not name:
+        raise W.Problem("invalid_arguments", "请提供非空项目名称（name）")
+    init_git = bool(args.get("init_git", True))
+    description = str(args.get("description") or "").strip()[:400]
+
+    data = W.registry()
+    source_thread = _reader(data, source_id)
+    if source_thread.get("archived") or not project_download.accepts_thread(source_thread):
+        raise W.Problem("branch_assignment", "当前会话状态不支持新建项目", 403)
+    if source_thread.get("handoffFrom") or source_thread.get("subtaskOf"):
+        raise W.Problem(
+            "recursion_blocked",
+            "防递归护栏生效（max_depth=1）：受监督子会话不能自主创建新项目，请由总控父会话创建",
+            403,
+        )
+
+    autonomous = permissions.allow_agent_create_project()
+    action_payload = dict(
+        kind="project-create",
+        tool="create_project",
+        name=redact(name),
+        initGit=init_git,
+        description=redact(description),
+        sourceConversationId=source_id,
+        sourceTitle=redact(source_thread["title"]),
+    )
+    session_scope = dict(
+        kind="project-create",
+        target="__work_folders__",
+        label="允许本会话在 Modot 工作总目录新建项目",
+    ) if autonomous else None
+    grant_id = permissions.authorize(
+        action_payload,
+        human_only=not autonomous,
+        validate_live=validate_live,
+        session_scope=session_scope,
+    )
+
+    with W._lock:
+        validate_live()
+        target = work_folders.create("projects", name)
+        git_ok = False
+        branch = ""
+        if init_git:
+            git_bin = os.environ.get("HARNESS_GIT") or shutil.which("git")
+            if git_bin:
+                cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+                try:
+                    subprocess.run([git_bin, "init"], cwd=str(target), check=True, capture_output=True, timeout=15, creationflags=cflags)
+                    # 设置仓库本地兜底签名（仅当未配全局签名时避免初始 commit 失败，绝不修改用户全局 gitconfig）
+                    r_em = subprocess.run([git_bin, "config", "user.email"], cwd=str(target), capture_output=True, text=True, timeout=5, creationflags=cflags)
+                    if r_em.returncode != 0 or not (r_em.stdout or "").strip():
+                        subprocess.run([git_bin, "config", "user.email", "modot@local"], cwd=str(target), capture_output=True, timeout=5, creationflags=cflags)
+                    r_nm = subprocess.run([git_bin, "config", "user.name"], cwd=str(target), capture_output=True, text=True, timeout=5, creationflags=cflags)
+                    if r_nm.returncode != 0 or not (r_nm.stdout or "").strip():
+                        subprocess.run([git_bin, "config", "user.name", "Modot"], cwd=str(target), capture_output=True, timeout=5, creationflags=cflags)
+                    readme = target / "README.md"
+                    if not readme.exists():
+                        body_lines = [f"# {name}", ""]
+                        if description:
+                            body_lines.append(description)
+                            body_lines.append("")
+                        readme.write_text("\n".join(body_lines), encoding="utf-8")
+                    subprocess.run([git_bin, "add", "."], cwd=str(target), check=True, capture_output=True, timeout=10, creationflags=cflags)
+                    subprocess.run([git_bin, "commit", "-m", "chore: init project"], cwd=str(target), check=True, capture_output=True, timeout=15, creationflags=cflags)
+                    r_br = subprocess.run([git_bin, "rev-parse", "--abbrev-ref", "HEAD"], cwd=str(target), capture_output=True, text=True, timeout=5, creationflags=cflags)
+                    branch = (r_br.stdout or "").strip() if r_br.returncode == 0 else "main"
+                    git_ok = True
+                except Exception:
+                    git_ok = False
+        proj = projects.open_folder(str(target), True, owned=True)
+        return dict(
+            ok=True,
+            projectId=proj["id"],
+            name=proj["name"],
+            path=str(target),
+            gitInitialized=git_ok,
+            branch=branch,
+            autonomousApproved=autonomous,
             **({"approvalRefs": [grant_id]} if grant_id else {}),
         )
 
@@ -453,7 +705,7 @@ def relay(source_id, args, sv, validate_live):
     """Send a collaborative follow-up message to another ordinary conversation with strict cross-project approval."""
     from . import permissions, project_download
 
-    allowed = {"conversation_id", "message", "cross_project", "mode"}
+    allowed = {"conversation_id", "message", "cross_project", "mode", "rework"}
     if not isinstance(args, dict) or not {"conversation_id", "message"} <= args.keys() or (args.keys() - allowed):
         raise W.Problem("invalid_arguments", "请提供目标会话 conversation_id 与消息内容 message")
     target_id = args.get("conversation_id")
@@ -465,6 +717,9 @@ def relay(source_id, args, sv, validate_live):
     cross_flag = args.get("cross_project", False)
     if type(cross_flag) is not bool:
         raise W.Problem("invalid_arguments", "cross_project 必须是布尔值")
+    rework_flag = args.get("rework", False)
+    if type(rework_flag) is not bool:
+        raise W.Problem("invalid_arguments", "rework 必须是布尔值")
     delivery_mode = args.get("mode", "queued")
     if delivery_mode not in {"queued", "steer"}:
         raise W.Problem("invalid_arguments", "mode 仅支持 queued（排队）或 steer（步边界调整）")
@@ -482,12 +737,19 @@ def relay(source_id, args, sv, validate_live):
         _denied("目标会话不存在或不是普通可对话会话")
     if target_thread.get("archived"):
         raise W.Problem("archived_conversation", "目标会话已归档，无法发送协同消息", 409)
+    if target_thread.get("supervisorPaused"):
+        raise W.Problem(
+            "supervisor_paused",
+            "用户已人工接管该子会话，自动监督与打回已暂停；等待用户恢复监督后再发送",
+            409,
+        )
     source_pid = source_thread.get("projectId") or None
     target_pid = target_thread.get("projectId") or None
     if target_pid and not _active_project(data, target_pid):
         _denied("目标会话所属项目已不可用")
     actual_cross = target_pid != source_pid
-    if actual_cross and not cross_flag:
+    autonomous_cross = permissions.allow_autonomous_cross_project()
+    if actual_cross and not cross_flag and not autonomous_cross:
         raise W.Problem(
             "cross_project_required",
             "目标会话属于不同项目（或普通无项目会话），跨项目发送必须显式传 cross_project=true 且经用户亲自批准",
@@ -496,7 +758,7 @@ def relay(source_id, args, sv, validate_live):
     source_project_name = _project_name(data, source_pid)
     target_project_name = _project_name(data, target_pid)
 
-    # 2. 按权限边界授权：同项目遵循当前档位；跨项目一律 human_only=True 强制人工批准！
+    # 2. 按权限边界授权：同项目遵循当前档位；跨项目默认 human_only=True，若用户在设置开启「自主跨项目派单」则按当前档位自动放行。
     action_payload = dict(
         kind="conversation-relay",
         tool="send_to_conversation",
@@ -512,14 +774,14 @@ def relay(source_id, args, sv, validate_live):
         deliveryMode=delivery_mode,
         messagePreview=redact(message[:400]),
     )
-    session_scope = None if actual_cross else dict(
+    session_scope = None if (actual_cross and not autonomous_cross) else dict(
         kind="conversation-collab",
-        target=source_pid or "__projectless__",
-        label="允许本会话在当前项目内新建或转发协同会话",
+        target="__cross_project__" if actual_cross else (source_pid or "__projectless__"),
+        label="允许本会话自主跨项目新建或驱动协同会话" if actual_cross else "允许本会话在当前项目内新建或转发协同会话",
     )
     grant_id = permissions.authorize(
         action_payload,
-        human_only=actual_cross,
+        human_only=(actual_cross and not autonomous_cross),
         validate_live=validate_live,
         session_scope=session_scope,
     )
@@ -532,26 +794,41 @@ def relay(source_id, args, sv, validate_live):
         target_now = latest["threads"].get(target_id)
         if not _ordinary(target_now) or target_now.get("archived"):
             raise W.Problem("archived_conversation", "目标会话状态已变化或已归档，未发送消息", 409)
+        if target_now.get("supervisorPaused"):
+            raise W.Problem("supervisor_paused", "审批期间用户已人工接管该子会话，未发送消息", 409)
         if (source_now.get("projectId") or None) != source_pid or (target_now.get("projectId") or None) != target_pid:
             raise W.Problem("scope_changed", "源或目标会话所属项目在审批期间发生变化，请重试", 409)
         if target_pid and not _active_project(latest, target_pid):
             _denied("目标会话所属项目已不可用")
         source_project_name = _project_name(latest, source_pid)
         target_project_name = _project_name(latest, target_pid)
+        new_rework_count = int(target_now.get("reworkCount") or 0)
+        if rework_flag:
+            new_rework_count += 1
+            W.change_registry(lambda reg: reg["threads"][target_id].__setitem__("reworkCount", new_rework_count))
         relayed_from = dict(
             conversationId=source_id,
             title=redact(source_now["title"]),
             projectId=source_pid,
             projectName=source_project_name,
-            mode="relay",
+            mode="rework" if rework_flag else "relay",
             at=time.time(),
+            **({"rework": True, "reworkCount": new_rework_count} if rework_flag else {}),
         )
+        effective_message = message
+        saved_draft = str(target_now.get("pendingDraftTask") or "").strip()
+        if saved_draft:
+            effective_message = f"[预设初始任务]\n{saved_draft}\n\n[本次启动指令]\n{message}"
+            W.change_registry(
+                lambda reg: reg["threads"][target_id].pop("pendingDraftTask", None)
+                if target_id in reg.get("threads", {}) else None
+            )
         try:
             code, launch = W.conversation_route(
                 "POST",
                 ["conversations", "threads", target_id, "send"],
                 {},
-                {"text": message, "mode": delivery_mode},
+                {"text": effective_message, "mode": delivery_mode},
                 sv,
                 relayed_from=relayed_from,
             )
@@ -595,9 +872,164 @@ def relay(source_id, args, sv, validate_live):
             queued=queued,
             runId=launch.get("runId"),
             note=launch.get("note"),
+            reworkCount=new_rework_count,
             conversationCard=card,
             **({"approvalRefs": [grant_id]} if grant_id else {}),
         )
+
+
+def inspect_diff(reader_id, conversation_id, *, max_patch_chars=8000, include_untracked=True):
+    """零侵入读取目标会话（含外部 CLI 子会话）绑定 Worktree / 项目目录的实时 Git Diff 摘要与补丁。"""
+    from . import cli_engines
+
+    if not isinstance(conversation_id, str) or not conversation_id.strip():
+        raise W.Problem("invalid_arguments", "请提供目标会话 conversation_id")
+    conversation_id = conversation_id.strip()
+    data = W.registry()
+    if conversation_id == reader_id:
+        target = _reader(data, reader_id)
+    else:
+        target, _ = _pair(reader_id, conversation_id, inherited=False, cross_project=True)
+
+    target_dir = None
+    try:
+        sc = projects.scope(conversation_id)
+        code_res = next(
+            (r for r in (sc.get("resources") or []) if r.get("kind") == "code" and r.get("path")),
+            None,
+        )
+        if code_res and Path(code_res["path"]).is_dir():
+            target_dir = Path(code_res["path"])
+    except Exception:
+        pass
+    if target_dir is None:
+        wr = target.get("workResource")
+        if isinstance(wr, dict) and wr.get("path") and Path(wr["path"]).is_dir():
+            target_dir = Path(wr["path"])
+    if target_dir is None:
+        ws = (data.get("workspaces") or {}).get(target.get("workspaceId") or "")
+        if isinstance(ws, dict) and ws.get("path") and Path(ws["path"]).is_dir():
+            target_dir = Path(ws["path"])
+    if target_dir is None:
+        return {
+            "ok": True,
+            "available": False,
+            "conversationId": conversation_id,
+            "title": redact(target.get("title") or ""),
+            "note": "该会话尚未绑定代码仓库或 Worktree 目录。",
+        }
+
+    diff_data = cli_engines.collect_worktree_diff(
+        target_dir,
+        max_patch_chars=max(500, min(int(max_patch_chars or 8000), 32000)),
+        include_untracked=bool(include_untracked),
+    )
+    if diff_data.get("available"):
+        try:
+            summary = {
+                "available": True,
+                "filesChanged": int(diff_data.get("filesChanged") or 0),
+                "added": int(diff_data.get("added") or 0),
+                "removed": int(diff_data.get("removed") or 0),
+                "branch": str(diff_data.get("branch") or ""),
+                "files": list(diff_data.get("files") or [])[:20],
+            }
+            W.change_registry(lambda reg: reg["threads"][conversation_id].__setitem__("lastDiffSummary", summary)
+                              if conversation_id in reg.get("threads", {}) else None)
+        except Exception:
+            pass
+    elif isinstance(target.get("lastDiffSummary"), dict) and target["lastDiffSummary"].get("available"):
+        saved_diff = dict(target["lastDiffSummary"])
+        diff_data = {
+            "available": True,
+            "source": "workspace_snapshot",
+            "branch": str(saved_diff.get("branch") or ""),
+            "cwd": str(target_dir),
+            "changedCount": int(saved_diff.get("filesChanged") or 0),
+            "filesChanged": int(saved_diff.get("filesChanged") or 0),
+            "added": int(saved_diff.get("added") or 0),
+            "deleted": int(saved_diff.get("removed") or 0),
+            "removed": int(saved_diff.get("removed") or 0),
+            "summary": f"+{int(saved_diff.get('added') or 0)} -{int(saved_diff.get('removed') or 0)}",
+            "files": list(saved_diff.get("files") or [])[:80],
+            "note": "当前目录非 Git 仓库，已返回最近一轮工作目录快照差异摘要。",
+        }
+
+    return {
+        "ok": True,
+        "conversationId": conversation_id,
+        "title": redact(target.get("title") or ""),
+        "engineBinding": target.get("engineBinding"),
+        "reworkCount": int(target.get("reworkCount") or 0),
+        "supervisorPaused": bool(target.get("supervisorPaused")),
+        "path": str(target_dir),
+        **diff_data,
+    }
+
+
+def wait_for_conversations(reader_id, conversation_ids, *, timeout_ms=90000, wait_all=False):
+    """事件唤醒等待一组子会话完成或进入待审批/待人工状态（零 Token 消耗，不需模型轮询）。"""
+    from . import permissions
+
+    if not isinstance(conversation_ids, list) or not (1 <= len(conversation_ids) <= 8):
+        raise W.Problem("invalid_arguments", "conversation_ids 须为 1~8 个会话 ID 列表")
+    ids = []
+    for cid in conversation_ids:
+        if not isinstance(cid, str) or not cid.strip():
+            raise W.Problem("invalid_arguments", "conversation_ids 包含无效会话 ID")
+        c = cid.strip()
+        if c not in ids:
+            _pair(reader_id, c, inherited=False, cross_project=True)
+            ids.append(c)
+    bound_ms = max(500, min(int(timeout_ms or 90000), 180000))
+    started = time.monotonic()
+    deadline = started + (bound_ms / 1000.0)
+
+    def _snapshot():
+        reg = W.registry()
+        rows = []
+        for cid in ids:
+            th = (reg.get("threads") or {}).get(cid) or {}
+            d = RuntimeView()._resolve_sid(cid)
+            st = runtime.status(d) if d else {}
+            run = st.get("run_id")
+            awaiting = bool(run and st.get("active") and permissions.waiting_for_run(run))
+            phase = _safe_live_phase(st, awaiting)
+            done_or_blocked = (not st.get("active")) or phase in {"waiting_approval", "needs_human"}
+            rows.append({
+                "conversationId": cid,
+                "title": redact(th.get("title") or cid),
+                "engineBinding": th.get("engineBinding"),
+                "livePhase": phase,
+                "active": bool(st.get("active")),
+                "settled": done_or_blocked,
+                "reworkCount": int(th.get("reworkCount") or 0),
+                "supervisorPaused": bool(th.get("supervisorPaused")),
+                "lastDiffSummary": th.get("lastDiffSummary"),
+                "latestReplyPreview": _latest_public_preview(d),
+            })
+        return rows
+
+    statuses = _snapshot()
+    timed_out = False
+    while True:
+        ready = all(s["settled"] for s in statuses) if wait_all else any(s["settled"] for s in statuses)
+        if ready:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            timed_out = True
+            break
+        time.sleep(min(0.35, remaining))
+        statuses = _snapshot()
+
+    return {
+        "ok": True,
+        "timedOut": timed_out,
+        "waitAll": bool(wait_all),
+        "elapsedMs": int((time.monotonic() - started) * 1000),
+        "statuses": statuses,
+    }
 
 
 def _latest_public_preview(directory):
@@ -609,6 +1041,9 @@ def _latest_public_preview(directory):
     try:
         rows, _, meta = event_index.page(path, tail=True, limit=18, background_verify=False)
         for row in reversed(timeline_events(path, rows, meta)):
+            # 严格只取助手公开回复（act == "say"），绝不把用户刚发出的指令原文（act == "user"）回显为子会话回复预览
+            if row.get("act") != "say":
+                continue
             content = _public_text(row)
             if content is None:
                 continue
@@ -675,6 +1110,10 @@ def list_threads(reader_id, query="", after="", *, scope="project", project_id=N
             active=bool(status.get("active")),
             archived=bool(thread.get("archived")),
             lastActivityAt=status.get("updated") or thread.get("created"),
+            **({"engineBinding": thread["engineBinding"]} if thread.get("engineBinding") else {}),
+            **({"reworkCount": int(thread["reworkCount"])} if thread.get("reworkCount") else {}),
+            **({"supervisorPaused": True} if thread.get("supervisorPaused") else {}),
+            **({"lastDiffSummary": thread["lastDiffSummary"]} if thread.get("lastDiffSummary") else {}),
         )
         if cross:
             preview = _latest_public_preview(directory)
@@ -701,7 +1140,7 @@ def list_threads(reader_id, query="", after="", *, scope="project", project_id=N
             (
                 dict(id=p["id"], name=redact(p.get("name") or ""))
                 for p in latest.get("projects", {}).values()
-                if isinstance(p, dict) and p.get("id") and not p.get("removed")
+                if isinstance(p, dict) and p.get("id") and not p.get("removed") and p.get("kind") != "subtask"
             ),
             key=lambda p: (p["name"].casefold(), p["id"]),
         )
@@ -933,7 +1372,11 @@ def read(reader_id, conversation_id=None, *, before=None, generation=None, posit
         conversation_id = (projects.conversation(reader_id).get("forkOf") or {}).get("conversationId")
     if not isinstance(conversation_id, str):
         _denied()
-    source, origin = _pair(reader_id, conversation_id, inherited=inherited, cross_project=cross_project)
+    is_self = (not inherited) and (conversation_id == reader_id)
+    if is_self:
+        source, origin = _reader(W.registry(), reader_id), None
+    else:
+        source, origin = _pair(reader_id, conversation_id, inherited=inherited, cross_project=cross_project)
     if (before is not None and (type(before) is not int or before < 0 or position is not None)
             or position is not None and (type(position) is not int or position < 0)
             or type(offset) is not int or offset < 0 or (offset and position is None)
@@ -952,7 +1395,7 @@ def read(reader_id, conversation_id=None, *, before=None, generation=None, posit
         not inherited
         and before is None
         and position is None
-        and (bool(source.get("projectId")) or cross_project or wait_ms > 0 or bool(source.get("handoffFrom")))
+        and (is_self or bool(source.get("projectId")) or cross_project or wait_ms > 0 or bool(source.get("handoffFrom")) or bool(source.get("subtaskOf")))
     )
     events = []
     turns = []
@@ -995,7 +1438,10 @@ def read(reader_id, conversation_id=None, *, before=None, generation=None, posit
     if position is not None and not turns:
         raise W.Problem("history_missing", "该位置没有公开正文", 410)
     progress = _live_progress(reader_id, conversation_id, path.parent, events) if latest else None
-    source, relation = _pair(reader_id, conversation_id, inherited=inherited, cross_project=cross_project)
+    if is_self:
+        source, relation = _reader(W.registry(), reader_id), None
+    else:
+        source, relation = _pair(reader_id, conversation_id, inherited=inherited, cross_project=cross_project)
     if relation != origin:
         _denied()
     earlier = (source.get("forkOf") or {}).get("conversationId") if origin else None

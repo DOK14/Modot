@@ -5,12 +5,18 @@ from unittest.mock import patch
 from loop import context_manager as C, context_view as V, image_evidence, input_budget as B
 from loop.context_inspection import request_owner
 from loop.provider import Msg
-from tools.context_budget_fixture import request_fixture
+from tools import test_context_refresh
 
 
 class SubmissionBudgetTests(unittest.TestCase):
     def setUp(self):
-        self.session, self.provider, self.events = request_fixture(self)
+        fixture = test_context_refresh.RequestProjection()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        self.session, self.provider = fixture.session, fixture.provider
+        self.events = fixture.fixture.events
+        del self.provider.count_input_tokens
+        self.provider.max_tokens = 256
         self.question = Msg("user", "Compare both pictures in order.", context_parts=(("task", "Compare both pictures in order."),))
         self.photos = [image_evidence.model_message(dict(name=name, data_url=url), name, "run")
                        for name, url in (("1.png", "data:image/png;base64,QQ=="),
@@ -33,8 +39,6 @@ class SubmissionBudgetTests(unittest.TestCase):
                 self.assertIs(rows[-1], agreement)
                 self.assertIsInstance(self.question.dump()["content"], str)
                 wire = self.provider._body(rows, [])
-                self.assertEqual(image_evidence.request_image_actions(wire), {"1.png", "2.png"})
-                self.assertNotIn("imageAction", str(dict(wire)))
                 self.assertIn(len(history), B.required_rows(wire))
                 self.assertNotIn("currentSend", str(dict(wire)))
         with self.assertRaises(C.ContextBlocked):

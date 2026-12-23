@@ -68,6 +68,7 @@ export function ApplicationNavigation({
   surface,
   settingsOpen,
   onSelect,
+  onPreload,
   onSettings,
   onApplications,
   applications = [],
@@ -80,6 +81,7 @@ export function ApplicationNavigation({
   settingsOpen: boolean;
   theme?: string;
   onSelect: (id: BuiltinApplicationId) => void;
+  onPreload?: (id: BuiltinApplicationId) => void;
   onSettings: () => void;
   onApplications: () => void;
   applications?: readonly PluginApplicationShortcut[];
@@ -109,11 +111,15 @@ export function ApplicationNavigation({
     setTooltip(null);
   }
 
-  function hoverHandlers(label: string, detail?: string) {
+  function hoverHandlers(label: string, detail?: string, onEnterExtra?: () => void) {
     return {
-      onPointerEnter: (e: PointerEvent<HTMLButtonElement>) => showTooltip(e.currentTarget, label, detail),
+      onPointerEnter: (e: PointerEvent<HTMLButtonElement>) => {
+        onEnterExtra?.();
+        showTooltip(e.currentTarget, label, detail);
+      },
       onPointerLeave: hideTooltip,
       onFocus: (e: FocusEvent<HTMLButtonElement>) => {
+        onEnterExtra?.();
         if (e.currentTarget.matches(':focus-visible')) showTooltip(e.currentTarget, label, detail, true);
       },
       onBlur: hideTooltip,
@@ -163,7 +169,7 @@ export function ApplicationNavigation({
               data-busy={isAtlasBusy || undefined}
               aria-label={label}
               aria-current={!settingsOpen && surface === entry.id ? 'page' : undefined}
-              {...hoverHandlers(label, busyDetail)}
+              {...hoverHandlers(label, busyDetail, () => onPreload?.(entry.id))}
               onClick={() => { hideTooltip(); onSelect(entry.id); }}
             >
               {isAtlasBusy && <span className="rail-atlas-orbit" aria-hidden="true" />}

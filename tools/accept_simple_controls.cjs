@@ -1,0 +1,28 @@
+const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
+module.exports=async function({win,js,wait,click,request,passed,out,first,calls}){
+  const count=calls(),base='/api/v2/conversations/threads/'+first.id+'/execution';
+  const original=(await js(`window.workbench.request({path:${JSON.stringify(base)}})`)).body.next;
+  const field=async(selector,value)=>js(`(()=>{const e=document.querySelector(${JSON.stringify(selector)});Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'value').set.call(e,${JSON.stringify(value)});e.dispatchEvent(new Event('change',{bubbles:true}));})()`);
+  await click('显示');
+  assert.equal(await js("document.querySelector('.conversation-run-advanced').open"),false);
+  assert.equal(await js("Array.from(document.querySelectorAll('.settings-dialog select')).filter(e=>e.getClientRects().length).length"),2);
+  assert.ok(!await js("document.querySelector('.settings-dialog').innerText.includes('模型调用额度')"));
+  await click('关闭');await click('运行设置');
+  await field('[aria-label=任务推进范围]','short');
+  const current=(await js(`window.workbench.request({path:${JSON.stringify(base)}})`)).body.next;
+  assert.equal((await request(base,{expectedRevision:current.revision,maxTurns:current.maxTurns===20?24:20})).status,200);
+  await wait("document.querySelector('.execution-control [role=alert]')?.textContent.includes('设置已变化')");
+  assert.equal(await js("document.querySelector('[aria-label=任务推进范围]').value"),'short');
+  await click('重新载入设置');
+  await field('[aria-label=任务推进范围]','short');await click('保存运行偏好');
+  await wait(`window.workbench.request({path:${JSON.stringify(base)}}).then(r=>r.body.next.modelCalls===16&&r.body.next.maxTurns===10&&r.body.next.crew===${JSON.stringify(original.crew)})`);
+  win.webContents.invalidate();await win.webContents.capturePage();await js('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');
+  fs.writeFileSync(path.join(out,'single-settings-advanced.png'),(await win.webContents.capturePage()).toPNG());
+  await click('关闭');
+  const latest=(await js(`window.workbench.request({path:${JSON.stringify(base)}})`)).body.next;
+  const restore={crew:original.crew,maxTurns:original.maxTurns,modelCalls:original.modelCalls,charter:original.charter,expectedRevision:latest.revision};
+  if(original.contextLimit!==undefined)restore.contextLimit=original.contextLimit;
+  const restored=await request(base,restore);assert.equal(restored.status,200,JSON.stringify(restored.body));
+  assert.equal(await js("document.querySelector('#agent-composer').value"),'保留当前草稿');assert.equal(calls(),count);
+  passed.push('unified conversation settings show only two display choices by default; bounded advanced preset preserves crew and version conflicts retain unsaved choices without model calls');
+};

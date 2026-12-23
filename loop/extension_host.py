@@ -1,5 +1,4 @@
 """Launch a single approved, hash-pinned VSIX on demand for an application capability."""
-# 主要引用方包括 `app_formatting.py` 和 `app_testing.py`。
 
 # 供 `app_testing.py` 和 `app_formatting.py` 复用原生扩展宿主。运行参数由槽位适配器给出，应用宿主在一次调用内启动和回收。
 import json

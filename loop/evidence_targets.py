@@ -1,5 +1,4 @@
 """Resolve saved review and check identities without replaying their actions."""
-# 主要引用方包括 `evidence.py`、`action_review.py` 和 `answer_citations.py`。
 import json
 
 from . import action_review, artifacts, code_service, delivery_review, evidence, projects, workbench as W

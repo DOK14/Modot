@@ -86,6 +86,98 @@ _RESTART_NOTICE = re.compile(
     r"从?第[ \t]*(\d+)[ \t]*行(?:从这里)?开始(?:完整)?重写"
     r"(?:[，,][ \t]*(?:之后)?继续到第[ \t]*\d+[ \t]*行)?[。.:：]?"
 )
+_DEDUPE_NOISE_RE = re.compile(
+    r"[\s`*_~#>|\[\](){}.,!?;:'\"，。！？；：、（）【】《》“”‘’\-—…·•/\\]+"
+)
+_COMPLETE_END_CHARS = frozenset("。！？.!?…」』”\")】]>|")
+
+
+def _has_unclosed_code_fence(text: str) -> bool:
+    fence = None
+    for marker in re.finditer(r"^ {0,3}(`{3,}|~{3,})(.*)$", text, re.M):
+        token, rest = marker.groups()
+        if fence is None:
+            fence = token
+        elif token.startswith(fence) and not rest.strip():
+            fence = None
+    return fence is not None
+
+
+def _looks_complete_reply(text: str) -> bool:
+    """判断首段回复在结构上是否已完整收尾（无未闭合代码块，且以句末标点/闭合围栏/表格行结束）。"""
+    stripped = (text or "").rstrip()
+    if not stripped or _has_unclosed_code_fence(stripped):
+        return False
+    last_line = stripped.rsplit("\n", 1)[-1].strip()
+    if re.fullmatch(r"(`{3,}|~{3,})", last_line):
+        return True
+    return stripped[-1] in _COMPLETE_END_CHARS
+
+
+def _normalize_for_dedupe(text: str) -> str:
+    return _DEDUPE_NOISE_RE.sub("", (text or "").lower())
+
+
+def _char_bigrams(norm: str) -> set[str]:
+    return {norm[i:i + 2] for i in range(len(norm) - 1)} if len(norm) >= 2 else set()
+
+
+def _dedupe_continuation_rewrite(prefix: str, tail: str, *, confirmation_mode: bool = False) -> str | None:
+    """识别断流/续写时模型无视确认码、从头重答整篇内容的情况，避免同一气泡重复两遍。"""
+    p_clean = (prefix or "").strip()
+    t_clean = (tail or "").strip()
+    if not p_clean or not t_clean:
+        return None
+    np = _normalize_for_dedupe(p_clean)
+    nt = _normalize_for_dedupe(t_clean)
+    min_len = 40 if confirmation_mode else 60
+    if len(np) < min_len or len(nt) < min_len:
+        return None
+
+    def _pick_best() -> str:
+        p_ok = _looks_complete_reply(p_clean)
+        t_ok = _looks_complete_reply(t_clean)
+        if t_ok and not p_ok:
+            return t_clean
+        if t_ok and len(t_clean) >= len(p_clean):
+            return t_clean
+        return prefix
+
+    # 1. 精确或前缀重合（含模型全文重写后末尾补充少量新句）
+    if np == nt or nt.startswith(np) or np.startswith(nt):
+        return _pick_best()
+
+    bp = _char_bigrams(np)
+    bt = _char_bigrams(nt)
+    if not bp or not bt:
+        return None
+    inter = len(bp & bt)
+    union = len(bp | bt)
+    jaccard = inter / union
+    containment = inter / min(len(bp), len(bt))
+    ratio = len(nt) / len(np)
+
+    # 2. 极高字面重合的整篇重答（不依赖 confirmation_mode）
+    if len(np) >= 60 and len(nt) >= 60 and jaccard >= 0.55 and 0.55 <= ratio <= 1.8:
+        return _pick_best()
+
+    # 3. 断流确认续写（incomplete_stream）且首稿已完整收尾：识别措辞改写的整篇重答
+    if confirmation_mode and _looks_complete_reply(p_clean):
+        head_len = min(120, len(np), len(nt))
+        hbp = _char_bigrams(np[:head_len])
+        hbt = _char_bigrams(nt[:head_len])
+        head_containment = (
+            len(hbp & hbt) / min(len(hbp), len(hbt))
+            if hbp and hbt else 0.0
+        )
+        if (
+            jaccard >= 0.28
+            or (containment >= 0.40 and 0.45 <= ratio <= 2.2)
+            or (head_containment >= 0.28 and containment >= 0.28 and 0.45 <= ratio <= 2.2)
+        ):
+            return _pick_best()
+
+    return None
 
 
 def _cut_list_item(prefix: str) -> re.Match[str] | None:
@@ -93,33 +185,33 @@ def _cut_list_item(prefix: str) -> re.Match[str] | None:
     item = _LIST_ITEM.match(prefix.rsplit('\n', 1)[-1])
     if not item:
         return None
-    fence = None
-    for marker in re.finditer(r"^ {0,3}(`{3,}|~{3,})(.*)$", prefix, re.M):
-        token, rest = marker.groups()
-        if fence is None:
-            fence = token
-        elif token.startswith(fence) and not rest.strip():
-            fence = None
-    return item if fence is None else None
+    return None if _has_unclosed_code_fence(prefix) else item
 
 
 def _continuation_prompt(prefix: str, *, confirmation='') -> str:
     if confirmation:
-        prompt = ('上次传输中断，上一段是已经收到的正文。请按原任务核对。'
-                  f'如果已经完整回答，只输出本次确认码 {confirmation}，不要解释或重复正文。'
-                  '如果尚未完成，只从断点续写缺失内容，不要输出确认码。保留换行和代码缩进。')
+        prompt = (
+            '上次传输在结尾处中断，上一段是用户已收到的正文（严禁从头重答或复述任何已有段落）。'
+            f'请先核对上一段是否已完整回答原任务：若已完整，请只输出确认码 {confirmation}（前后不要加任何解释、标点或重复正文）；'
+            '只有确实缺漏未说完时，才严格从断点紧接着补写缺失的后半段，不要输出确认码。保留换行和代码缩进。'
+        )
     else:
         prompt = '上一段回复因达到单次输出长度上限而截断。请紧接刚才未完之处继续输出剩余内容，不要重复前文。'
     item = _cut_list_item(prefix)
     if item:
         prompt += f'末行从编号 {item[1]} 开始。请直接从这个编号开始完整重写末行，保留已有文字，再继续后面的内容。编号前不要加说明或过渡句。'
-    else:
+    elif not (confirmation and _looks_complete_reply(prefix)):
         prompt += '新内容会直接拼在上一段末尾，请先补完截断的那一行，再按原格式换行。'
     return prompt + '如果中途调用工具，拿到结果后继续接着正文写。'
 
 
-def _stitch_continuation(prefix: str, text: str) -> str:
-    """只消除断点处逐字重复的编号行前缀。若模型已换项，保留原文并分行。"""
+def _stitch_continuation(prefix: str, text: str, *, confirmation_mode: bool = False) -> str:
+    """只消除断点处逐字重复的编号行前缀；若续写实际为整篇重答则去重择优保留一份。若模型已换项，保留原文并分行。"""
+    if not text:
+        return prefix
+    deduped = _dedupe_continuation_rewrite(prefix, text, confirmation_mode=confirmation_mode)
+    if deduped is not None:
+        return deduped
     last = prefix.rsplit("\n", 1)[-1]
     item = _cut_list_item(prefix)
     if item:
@@ -828,9 +920,13 @@ def run(task: str, provider, registry, verify, *,
         nonlocal continuation, confirmation
         if continuation is None:
             return tail
+        was_confirmation = bool(confirmation)
         if confirmation and (candidate := tail.strip()):
-            # 确认码本身也可能传到一半中断。此时仍按未完成处理，不把控制字符写进正文。
-            if candidate == confirmation or (truncated and confirmation.startswith(candidate)):
+            # 确认码可能被包裹在反引号/标点/简短确认语里，或传输中断只传出一半；均按已完整处理，不把控制字符写进正文。
+            if confirmation in candidate:
+                remainder = candidate.replace(confirmation, "").strip(" \t\r\n`*_~\"'.,!?，。！？：:；;")
+                tail = '' if (not remainder or len(remainder) <= 24) else candidate.replace(confirmation, "").strip()
+            elif truncated and confirmation.startswith(candidate):
                 tail = ''
         confirmation = ''
         first, prompt = continuation
@@ -846,13 +942,14 @@ def run(task: str, provider, registry, verify, *,
                 continuation_tools[0].content = ""
             else:
                 return join_restart(body, tail)
+        had_tools = bool(continuation_tools)
         for message in continuation_tools:
             body = _stitch_continuation(body, message.content)
             message.content = ''
-        if continuation_tools and tail and not body.endswith('\n') and not tail.startswith('\n'):
+        if had_tools and tail and not body.endswith('\n') and not tail.startswith('\n'):
             body += '\n\n'
         continuation_tools.clear()
-        return _stitch_continuation(body, tail)
+        return _stitch_continuation(body, tail, confirmation_mode=(was_confirmation and not had_tools))
 
     recovered_transport = None
     downloads = project_delivery.DownloadReceipts()
@@ -942,6 +1039,35 @@ def run(task: str, provider, registry, verify, *,
             except (OSError, RuntimeError, ValueError, MemoryError) as error:
                 rec('atlas_turn_settlement', state='failed', cause=type(error).__name__)
         if writeback_rows:
+            # 若本轮内置模型在 Git 仓库写回了实质代码改动且未主动调 atlas_record_turn，宿主零负担自动补记一条人类可读摘要
+            if project_owner and st == 'success' and not any(r.get('state') == 'recorded' for r in atlas_rows):
+                try:
+                    from .atlas_annotations import auto_record_git_turn_if_needed
+                    from . import projects as _proj_mod
+                    _sc_info = _proj_mod.scope(project_owner)
+                    _res_by_id = {r.get('id'): r for r in (_sc_info.get('resources') or []) if isinstance(r, dict)}
+                    for _wb in writeback_rows:
+                        if not isinstance(_wb, dict) or _wb.get('state') != 'published':
+                            continue
+                        _rid = _wb.get('resourceId')
+                        _res = _res_by_id.get(_rid) or {}
+                        _rpath = _res.get('path') or _wb.get('path') or ''
+                        _cpaths = [
+                            str(f.get('path') or f) if isinstance(f, dict) else str(f)
+                            for f in (_wb.get('files') or _wb.get('changedFiles') or ())
+                        ]
+                        if _rid and _rpath and _cpaths:
+                            auto_record_git_turn_if_needed(
+                                project_owner,
+                                _rid,
+                                _rpath,
+                                task_text=str(task or ''),
+                                final_text=str(final or ''),
+                                changed_paths=_cpaths,
+                                engine_label='Modot',
+                            )
+                except Exception:
+                    pass
             receipt = project_delivery.receipt_message(writeback_rows)
             if atlas_rows:
                 receipt += '\n[atlas-turns]\n' + json.dumps(atlas_rows, ensure_ascii=False)
@@ -1689,7 +1815,7 @@ def run(task: str, provider, registry, verify, *,
             from .image_evidence import confirm_model_images
 
             confirm_model_images(rec, [*_call_msgs, *attached_images], [*msgs, *attached_images], "executor",
-                                 input_images=getattr(reply, "input_image_actions", None))
+                                 input_images=getattr(reply, "input_image_urls", None))
         for delivery in getattr(reply, "video_deliveries", ()):
             key = (delivery["id"], delivery["mode"])
             if key in delivered_videos:
@@ -2265,7 +2391,8 @@ def run(task: str, provider, registry, verify, *,
                 #   漏了 `type: "function"` 和 `function` 那层包装 ⇒ 422
                 #   「messages[2]: missing field 'type'」。那个报错指不到真正的原因。
                 tool_message = Msg("assistant", content=reply.text, reasoning=reply.reasoning,
-                                   tool_calls=assistant_tool_calls(reply.tool_calls, turn))
+                                   tool_calls=assistant_tool_calls(reply.tool_calls, turn),
+                                   provider_state=getattr(reply, "provider_state", None))
                 msgs.append(tool_message)
                 if continuation is not None and tool_message.content:
                     continuation_tools.append(tool_message)

@@ -36,7 +36,7 @@ import { WorkroomConversationRecord } from "./ConversationRecord";
 import type {ChromeCommand} from "./App";
 import type {WorkroomContext,WorkroomOpened} from "./generated";
 import "./workroom-layout.css";
-import { normalizeEditorText } from "./EditorView";
+import { normalizeEditorText } from "./editorText";
 import type { WorkroomFileRequest, WorkroomFileTarget } from "./WorkroomChangeLink";
 import { ATLAS_WORKROOM_SAVED_EVENT, refreshSharedAtlas, type AtlasOpenTarget } from "./workroomAtlasData";
 import type { WorkroomBindingRequest } from "./useProjectWorkroomBinding";
@@ -166,7 +166,8 @@ function WorkbenchApp({
     queryKey: ["policy-v2"],
     queryFn: () => api(workbenchBootstrapPath),
     enabled: visible,
-    refetchOnMount: "always",
+    staleTime: 3000,
+    placeholderData: (prev) => prev,
   });
   const workspaces = bootstrap.data?.workspaces ?? [];
   const query = useQueryClient();
@@ -238,6 +239,7 @@ function WorkbenchApp({
     queryKey: ["connection"],
     queryFn: () => api("/api/health?full=1"),
     enabled: visible,
+    staleTime: 10000,
     refetchInterval: visible ? 10000 : false,
   });
   const {
@@ -561,7 +563,7 @@ function WorkbenchApp({
               />
             )}
           </div>
-          {(connection.isError||connection.isPending)&&<footer>
+          {(connection.isError||(connection.isPending&&!bootstrap.data))&&<footer>
             <span>
               {connection.isError
                 ? "连接中断 · 保留草稿"

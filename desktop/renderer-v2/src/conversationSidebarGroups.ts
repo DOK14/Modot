@@ -1,6 +1,5 @@
-// 以项目身份对会话分组。同名项目使用身份后缀区分显示。
-// 主要引用方包括 `ConversationSidebar.tsx` 和 `NewConversationSetup.tsx`。
 import type { Conversation, Project } from "./generated";
+import { engineBadgeMeta } from "./cliEnginesApi";
 
 type ProjectGroup = {
   id: string;
@@ -8,6 +7,13 @@ type ProjectGroup = {
   label: string;
   known: boolean;
   removed: boolean;
+  rows: Conversation[];
+};
+
+export type EngineGroup = {
+  id: string;
+  label: string;
+  tone: string;
   rows: Conversation[];
 };
 
@@ -54,14 +60,94 @@ export function groupSidebarConversations(threads: readonly Conversation[], proj
   };
 }
 
+export function groupSidebarByEngine(threads: readonly Conversation[]): EngineGroup[] {
+  const order = ["cli:agy", "cli:codex", "cli:workbuddy", "api"];
+  const map = new Map<string, EngineGroup>();
+  for (const thread of threads) {
+    const meta = engineBadgeMeta(thread.engineBinding);
+    let bucket = map.get(meta.groupKey);
+    if (!bucket) {
+      bucket = { id: meta.groupKey, label: meta.groupLabel, tone: meta.tone, rows: [] };
+      map.set(meta.groupKey, bucket);
+    }
+    bucket.rows.push(thread);
+  }
+  return [...map.values()].sort((a, b) => {
+    const ia = order.indexOf(a.id);
+    const ib = order.indexOf(b.id);
+    if (ia !== -1 && ib !== -1) return ia - ib;
+    if (ia !== -1) return -1;
+    if (ib !== -1) return 1;
+    return a.label.localeCompare(b.label);
+  });
+}
+
+export function buildSupervisionTree(rows: readonly Conversation[]): {
+  roots: Conversation[];
+  childrenByParent: Map<string, Conversation[]>;
+} {
+  const idSet = new Set(rows.map(r => r.id));
+  const childrenByParent = new Map<string, Conversation[]>();
+  const attached = new Set<string>();
+  for (const row of rows) {
+    const parentId = row.handoffFrom?.conversationId || row.forkOf?.conversationId || "";
+    if (parentId && parentId !== row.id && idSet.has(parentId)) {
+      let list = childrenByParent.get(parentId);
+      if (!list) {
+        list = [];
+        childrenByParent.set(parentId, list);
+      }
+      list.push(row);
+      attached.add(row.id);
+    }
+  }
+  const roots = rows.filter(r => !attached.has(r.id));
+  return { roots, childrenByParent };
+}
+
 export function sidebarConversationsInScope(threads: readonly Conversation[], archived: boolean, query: string, projectName = "") {
   const pinned: Conversation[] = [];
   const recent: Conversation[] = [];
   for (const thread of threads) {
     if (!!thread.archived !== archived) continue;
-    const names = [projectName, thread.projectName ?? ""];
+    const engineMeta = engineBadgeMeta(thread.engineBinding);
+    const names = [projectName, thread.projectName ?? "", engineMeta.groupLabel, engineMeta.detailLabel];
     if (query && !names.some(name => `${thread.title} ${name}`.toLocaleLowerCase().includes(query))) continue;
     (thread.pinned ? pinned : recent).push(thread);
   }
   return [...pinned, ...recent];
+}
+
+const ENGINE_PREFIX_ALIASES: Record<string, string[]> = {
+  agy: ["agy", "antigravity"],
+  codex: ["codex"],
+  workbuddy: ["workbuddy"],
+  grok: ["grok"],
+};
+
+// 当行内已展示引擎徽章时，仅在展示层面去掉标题开头与该引擎重复的 "Codex: " / "WorkBuddy: " 前缀，
+// 保留原标题用于 tooltip 与重命名，让窄侧栏里能读出更多真实任务名。
+export function formatSidebarThreadTitle(
+  rawTitle: string,
+  engineShortLabel: string,
+  engineId?: string | null,
+  stripRedundantPrefix = false,
+): string {
+  const trimmed = String(rawTitle || "").trim();
+  if (!trimmed || !stripRedundantPrefix) return trimmed || rawTitle;
+  const candidates = new Set<string>();
+  if (engineShortLabel.trim()) candidates.add(engineShortLabel.trim().toLowerCase());
+  const eid = String(engineId || "").trim().toLowerCase();
+  if (eid) {
+    candidates.add(eid);
+    for (const alias of ENGINE_PREFIX_ALIASES[eid] ?? []) candidates.add(alias);
+  }
+  const match = trimmed.match(/^(?:\[\s*([^\]]+?)\s*\]\s*[:：\-—·|]?|([A-Za-z][A-Za-z0-9_-]{1,20})\s*[:：\-—·|])\s*(.+)$/);
+  if (!match) return trimmed;
+  const prefix = (match[1] || match[2] || "").trim().toLowerCase();
+  const rest = (match[3] || "").trim();
+  if (rest && candidates.has(prefix)) {
+    return rest;
+  }
+  return trimmed;
 }

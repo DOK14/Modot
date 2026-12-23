@@ -1,5 +1,3 @@
-// 管理界面语言及翻译上下文，同步桌面菜单使用的语言。
-// 主要引用方包括 `App.tsx` 和使用产品文案的界面组件。
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { translator } from "./uiMessages";
 

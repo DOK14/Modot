@@ -1,2 +1,7 @@
-# Windows x64 desktop and source preview use the same parser and SSH dependencies.
--r desktop/requirements-release.txt
+# Native capabilities and bounded skill frontmatter parsing.
+pywinpty==3.1.2; sys_platform == 'win32'
+debugpy==1.8.22
+Pillow==12.3.0
+pypdf==6.21.4
+PyYAML==6.0.3
+tzdata==2026.6

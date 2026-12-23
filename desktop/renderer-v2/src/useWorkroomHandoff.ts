@@ -28,11 +28,15 @@ export function useWorkroomHandoff({ binding, context, conversationId, visible, 
     queryKey: ["conversations"],
     queryFn: () => api("/api/v2/conversations/threads"),
     enabled: visible,
+    staleTime: 5000,
+    placeholderData: (prev) => prev,
   });
   const scope = useQuery<ConversationScope>({
     queryKey: ["scope", conversationId],
     queryFn: () => api("/api/v2/conversations/threads/" + queryString(conversationId) + "/scope"),
     enabled: visible && !!conversationId,
+    staleTime: 4000,
+    placeholderData: (prev) => prev,
   });
   const conversation = conversations.data?.threads.find(item => item.id === conversationId);
   const currentAvailable = !conversations.error && !!conversation && !conversation.archived &&

@@ -1,5 +1,3 @@
-// 封装数据页详情接口和页面版本匹配，供目录预览与实际应用共用。
-// 主要引用方包括 `CatalogPackageManagement.tsx` 和 `DataPluginApplication.tsx`。
 import {api, APIError, queryString} from "./client";
 import {pluginEndpoint, sameInstallation, type CatalogPackage} from "./extensionCatalog";
 import type {PluginDataPageView} from "./generated";

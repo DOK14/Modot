@@ -1,6 +1,6 @@
 // 展示项目范围内的关联会话运行，并提供原轮次跳转入口。
 // 主要引用方包括 `AgentHome.tsx`。
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "./client";
 import { RetainedDialog } from "./RetainedDialog";
@@ -47,6 +47,11 @@ export function ProjectActivity({ conversationId, onSelect, open: controlledOpen
   const [loading, setLoading] = useState(false);
   const [pageError, setPageError] = useState("");
   const [activePages, setActivePages] = useState<number[]>([]);
+  useEffect(() => {
+    setPages([]);
+    setActivePages([]);
+    setPageError("");
+  }, [conversationId]);
   const activeBefore = activePages.at(-1);
   const path = "/api/v2/conversations/threads/" + encodeURIComponent(conversationId) + "/project-activity";
   const query = new URLSearchParams({ view: "progress" });

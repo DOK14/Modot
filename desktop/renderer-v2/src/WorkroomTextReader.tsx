@@ -1,5 +1,3 @@
-// 按页读取大文本和二进制字节，并显示工作间的图像预览。
-// 主要引用方包括 `WorkroomPage.tsx`。
 import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useUiLanguage } from "./UiLanguage";
@@ -31,7 +29,6 @@ export function WorkroomFileReader({ workspace, path, visible }: {
   const { t, locale } = useUiLanguage();
   const [cursor, setCursor] = useState({ positions: [first], revision: "", fromImage: false });
   const { offset, view } = cursor.positions.at(-1)!;
-  // 第一页返回文件版本，后续页和图片切字节都用它校验同一份内容。
   const page = useQuery({
     queryKey: ["workroom-file-page", workspace, path, view, cursor.revision, offset],
     queryFn: () => api<FilePage>(wsPath(workspace, "file") +

@@ -1,5 +1,4 @@
 """Read evidence for a saved context request without rebuilding the request."""
-# 主要引用方包括 `context_inspection.py` 和 `workbench.py`。
 import json
 from pathlib import Path
 import re

@@ -30,6 +30,45 @@ class PermissionSafety(unittest.TestCase):
         old = P.profile()
         return P.route("POST",[],dict(mode=value,expectedRevision=old["revision"],confirm=True))[1]
 
+    def test_profiles_do_not_depend_on_the_approval_listing(self):
+        session = self.owner["sessionId"]
+        P.save_new_chat_profile(session, dict(mode="auto", sandboxDraft=True, revision=1))
+        with patch.object(P, "listing", side_effect=P.sqlite3.OperationalError("busy")) as listing:
+            self.assertEqual(P.read_view({"view": ["profile"]})[1]["mode"], "ask")
+            profile = P.read_view({"view": ["profile"]}, session)[1]
+            self.assertEqual((profile["mode"], profile["sandboxDraft"]), ("auto", True))
+            listing.assert_not_called()
+            with self.assertRaises(W.Problem) as err:
+                P.read_view({"view": ["requests"]}, session)
+            self.assertEqual(err.exception.code, "approval_unavailable")
+        self.assertEqual(P.read_view({"view": ["requests"]}, session), (200, {"requests": []}))
+
+    def test_global_approvals_isolate_unreadable_session_without_deciding_it(self):
+        for key in ("a", "b"):
+            session, run = key * 32, (key + "0") * 16
+            P.save_new_chat_profile(session, P.new_chat_profile({"permissionMode": "ask"}))
+            P.freeze(run, session)
+            request = dict(id=key, sessionId=session, runId=run, state="pending",
+                           action={"kind": "owned"}, mode="ask", fingerprint=key, expiresAt=time.time()+60)
+            with P.database() as db:
+                db.execute("INSERT INTO requests VALUES(?,?,?)", (key, run, json.dumps(request)))
+
+        def states():
+            code, view = P.read_view({"view": ["requests"]})
+            self.assertEqual(code, 200)
+            return {row["id"]: row["state"] for row in view["requests"]}
+
+        path = P._session_path("a" * 32)
+        original = path.read_bytes()
+        path.write_text("{", encoding="utf-8")
+        self.assertEqual(states(), {"a": "unavailable", "b": "pending"})
+        with self.assertRaises(W.Problem) as error:
+            P.route("POST", ["a"], dict(decision="allow", fingerprint="a"))
+        self.assertEqual(error.exception.code, "security_unavailable")
+        self.assertEqual(P.route("POST", ["b"], dict(decision="allow", fingerprint="b"))[0], 200)
+        path.write_bytes(original)
+        self.assertEqual(states(), {"a": "pending", "b": "approved"})
+
     def test_baseline_logging_failure_still_denies(self):
         with patch.object(baseline,"hit",return_value={"synthetic":True}),patch.object(baseline,"record",side_effect=OSError("owned failure")):
             self.assertFalse(policy.Policy("trusted",root=self.root,rules={}).check("read_file",{"path":str(self.root/"owned")},kind="read")[0])

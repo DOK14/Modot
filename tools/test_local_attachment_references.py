@@ -100,6 +100,59 @@ class LocalAttachmentReferenceTests(ConversationFixture, unittest.TestCase):
             video_inputs.resolve(self.ident, reference)
         self.assertEqual(denial.exception.code, "attachment_moved")
 
+    def test_reference_folder_line_and_cursor_use_read_only_pages(self):
+        from loop import evidence_ranges
+        from loop.tools import reset_call, set_call
+
+        file = self.originals / 'daily.txt'
+        file.write_bytes(b'first\n' * 250 + b'needle\n' + b'last\n' * 450000)
+        project = self.W.handle('POST', '/api/v2/projects', {}, {'name': 'Logs'}, self.sv)[1]['id']
+        route = '/api/v2/projects/' + project + '/resources'
+        folder = self.W.handle('POST', route, {}, dict(path=str(self.originals), kind='documents'), self.sv)[1]
+        rid = folder['id']
+        self.W.handle('POST', route + '/' + rid + '/permission', {}, dict(permission='read', confirm=True), self.sv)
+        self.call('POST', '/' + self.ident + '/scope', dict(projectId=project, resourceIds=[rid]))
+        self.projects.snapshot(self.ident)
+        self.addCleanup(reset_call, set_call(dict(sessionId=self.ident, runId='read', role='executor',
+                                                   nativeExecutor=True, actionId=uuid4().hex)))
+        args = dict(resource_id=rid, path=file.name)
+        page = self.read(dict(args, line=251, line_count=1))
+        self.assertTrue(page['ok'], page)
+        self.assertEqual(page['text'], 'needle\n')
+        self.assertEqual(self.read(dict(args, cursor=page['nextCursor']))['startLine'], 252)
+        self.assertEqual(self.read(dict(args, offset=1500))['startLine'], 251)
+        small = self.originals / 'short.txt'
+        small.write_bytes(b'123456789012345\n' * 250 + b'needle\n' + b'last\n' * 900)
+        args['path'] = small.name
+        first = self.read(args)
+        second = self.read(dict(args, offset=first['nextOffset']))
+        found = evidence_ranges.select({}, second, view='lines', line=251)
+        self.assertEqual(found['text'], 'needle')
+        self.assertTrue(found['hasMore'])
+        self.assertEqual(self.read(dict(args, line=251, line_count=1))['text'], 'needle\n')
+        self.call('POST', '/' + self.ident + '/scope', dict(projectId=project, resourceIds=[]))
+        self.assertEqual(self.read(dict(args, line=251))['code'], 'resource_denied')
+
+    def test_text_attachment_receipt_uses_original_line_numbers_across_pages(self):
+        from loop import evidence_ranges
+
+        file = self.originals / 'daily.txt'
+        file.write_bytes(('号012345678901\n' * 1024 + '第二页\n' + '后文\n' * 5000).encode())
+        rid = self.attach(file)['id']
+        self.projects.snapshot(self.ident)
+        first = self.read(dict(resource_id=rid))
+        second = self.read(dict(resource_id=rid, offset=first['nextOffset']))
+        self.assertEqual(first['nextOffset'], 16384)
+        self.assertTrue(second['text'].startswith('第二页'))
+        found = evidence_ranges.select({}, second, view='search', contains='第二页')
+        self.assertEqual(found['startLine'], 1025)
+        self.assertTrue(found['hasMore'])
+        page = self.read(dict(resource_id=rid, line=1025, line_count=1))
+        self.assertEqual(page['text'], '第二页\n')
+        self.assertEqual(self.read(dict(resource_id=rid, cursor=page['nextCursor']))['startLine'], 1026)
+        file.rename(file.with_name('moved.txt'))
+        self.assertEqual(self.read(dict(resource_id=rid, line=1025))['code'], 'attachment_moved')
+
     def test_large_text_reads_selected_original_and_keeps_copy_import(self):
         original = self.originals / "notes.txt"
         beginning = b"TEXT-AT-START\n"

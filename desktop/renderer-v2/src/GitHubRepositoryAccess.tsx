@@ -1,5 +1,3 @@
-// 显示 GitHub 账号连接和可用仓库，提供管理仓库授权入口。
-// 主要引用方包括 `CatalogPackageManagement.tsx` 和 `PluginApplicationHome.tsx`。
 import {useCallback, useEffect, useRef, useState} from 'react';
 import {useQuery} from '@tanstack/react-query';
 import {api} from './client';

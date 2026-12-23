@@ -339,7 +339,7 @@ export function RelatedChatPane({ chat, visible, onRead }: { chat: Conversation;
     {history.history.error && <p role="alert">暂时无法读取关联聊天。</p>}
     {history.visibleHistory?.events.filter(event => ["user", "say", "ask_human"].includes(event.act) && event.text)
       .map((event, index) => <article key={event.sourceOffset ?? index} data-conversation-item-id={event.sourceOffset ?? index}>
-        <small>{event.act === "user" ? "你" : "Agent"}</small><Message text={String(event.text)}/>
+        <small>{event.act === "user" ? "你" : "Agent"}</small><Message text={String(event.text)} preserveLineBreaks={event.act === "user"}/>
       </article>)}
   </section>;
 }
@@ -348,36 +348,117 @@ export function RelatedChatPane({ chat, visible, onRead }: { chat: Conversation;
 export function WorkspaceSidePane({ conversationId, kind, resources }: {
   conversationId: string; kind: "git" | "terminal"; resources: ProjectResource[];
 }) {
+  const { t } = useUiLanguage();
   const [selected, setSelected] = useState("");
   const [opened, setOpened] = useState<{ resource: string; workspace: Workspace; run?: ProcessRun }>();
+  const [liveRunState, setLiveRunState] = useState<string>("");
   const [paths, setPaths] = useState<string[]>([]);
   const [message, setMessage] = useState("");
   const [branch, setBranch] = useState("");
   const [confirmPush, setConfirmPush] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [restarting, setRestarting] = useState(false);
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
   const resource = resources.find(r => r.id === (selected || (resources.length === 1 ? resources[0].id : "")));
   const workspace = resource && opened?.resource === resource.id && resource.path === opened.workspace.path
     ? opened.workspace : undefined;
+  const activeRun = workspace ? opened?.run : undefined;
+  const runState = activeRun ? (liveRunState || activeRun.state) : "";
+  const isRunActive = !!activeRun && (runState === "running" || runState === "starting");
   const git = useQuery({ queryKey: ["side-git", workspace?.id],
     queryFn: () => api<GitState>(wsPath(workspace!.id, "git")), enabled: !!workspace && kind === "git" });
+
+  // 查找目标工作区中仍在运行的交互终端（避免切页、重进或误点新建时把原终端弄丢）。
+  async function findActiveTerminal(wsId: string): Promise<ProcessRun | undefined> {
+    const res = await api<{ processes?: (ProcessRun & { started?: number })[] }>(wsPath(wsId, "terminals"));
+    const terms = (res.processes ?? [])
+      .filter(p => p.kind === "terminal" && (p.state === "running" || p.state === "starting"))
+      .sort((a, b) => (b.started ?? 0) - (a.started ?? 0));
+    return terms[0];
+  }
+
+  // 打开终端页签或切换工作区时，自动探测并无缝挂回当前目录已运行的终端。
+  useEffect(() => {
+    if (kind !== "terminal" || !resource) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const value = workspace ?? await api<Workspace>("/api/v2/workspaces", { path: resource.path });
+        if (cancelled) return;
+        const existing = await findActiveTerminal(value.id);
+        if (cancelled) return;
+        setOpened(prev => {
+          const sameWs = prev?.resource === resource.id && prev.workspace.id === value.id;
+          if (sameWs && prev?.run && (prev.run.state === "running" || prev.run.state === "starting")) return prev;
+          return { resource: resource.id, workspace: value, run: existing ?? (sameWs ? prev?.run : undefined) };
+        });
+        if (existing) setLiveRunState(existing.state);
+      } catch {
+        // 静默兜底，仍允许用户手动点击新建。
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [kind, resource?.id, resource?.path]);
+
   // 统一承接异步动作的忙碌和错误状态，交由具体操作核对后端结果。
   async function perform(work: () => Promise<void>) {
     if (busy) return;
-    setBusy(true); setError("");
+    setBusy(true); setError(""); setNotice("");
     try { await work(); }
     catch (error) { setError((error as Error).message); }
     finally { setBusy(false); }
   }
-  // 从会话资源解析或打开对应的真实工作间目录。
+  // 从会话资源解析或打开对应的真实工作间目录（新建失败绝不清空已有运行中终端）。
   function open() {
     if (!resource) return;
     void perform(async () => {
       const value = workspace ?? await api<Workspace>("/api/v2/workspaces", { path: resource.path });
-      setOpened({ resource: resource.id, workspace: value });
+      setOpened(prev => {
+        const keepRun = prev?.resource === resource.id && prev.workspace.id === value.id ? prev.run : undefined;
+        return { resource: resource.id, workspace: value, run: keepRun };
+      });
       if (kind === "terminal" && value.capabilities.pty) {
+        try {
+          const run = await api<ProcessRun>(wsPath(value.id, "terminals"), { confirm: true, conversationId });
+          setOpened({ resource: resource.id, workspace: value, run });
+          setLiveRunState(run.state);
+        } catch (err) {
+          // 若后端提示该目录已有交互终端在运行，直接找回并挂回原终端，而不是把原终端卡没。
+          const existing = await findActiveTerminal(value.id).catch(() => undefined);
+          if (existing) {
+            setOpened({ resource: resource.id, workspace: value, run: existing });
+            setLiveRunState(existing.state);
+            setNotice(t("该目录已有运行中的交互终端，已自动切回；如需全新会话可点「重启终端」。"));
+            return;
+          }
+          throw err;
+        }
+      }
+    });
+  }
+  // 停止当前运行中的终端并无缝启动全新交互终端。
+  function restartTerminal() {
+    if (!resource || busy) return;
+    setRestarting(true);
+    void perform(async () => {
+      try {
+        const value = workspace ?? await api<Workspace>("/api/v2/workspaces", { path: resource.path });
+        const running = isRunActive ? activeRun : await findActiveTerminal(value.id).catch(() => undefined);
+        if (running) {
+          await api("/api/v2/processes/" + running.id + "/stop", {});
+          // 轮询等待旧进程释放写锁，避免立刻新建撞上 409。
+          for (let i = 0; i < 16; i++) {
+            const still = await findActiveTerminal(value.id).catch(() => undefined);
+            if (!still || still.id !== running.id) break;
+            await new Promise(resolve => setTimeout(resolve, 150));
+          }
+        }
         const run = await api<ProcessRun>(wsPath(value.id, "terminals"), { confirm: true, conversationId });
         setOpened({ resource: resource.id, workspace: value, run });
+        setLiveRunState(run.state);
+      } finally {
+        setRestarting(false);
       }
     });
   }
@@ -389,6 +470,52 @@ export function WorkspaceSidePane({ conversationId, kind, resources }: {
       finally {setConfirmPush(false); await git.refetch();}
     });
   }
+  if (kind === "terminal") {
+    return <section className="side-content side-terminal-pane" aria-label={sideLabels[kind]}>
+      {!resources.length ? <p>未关联可读代码工作区。</p> : <div className="side-terminal-header">
+        <select aria-label="目标工作区" value={resource?.id || ""} onChange={event => {
+          setSelected(event.target.value); setError(""); setNotice(""); setLiveRunState("");
+        }} disabled={busy}>
+          <option value="">选择工作区</option>
+          {resources.map(r => <option value={r.id} key={r.id}>{r.name} · {r.path}</option>)}
+        </select>
+        <div className="side-terminal-actions">
+          {isRunActive ? (
+            <button type="button" disabled={!resource || busy} onClick={restartTerminal}>
+              {restarting ? t("正在重启…") : t("重启终端")}
+            </button>
+          ) : (
+            <button type="button" disabled={!resource || busy} onClick={open}>
+              {t("新建真实终端")}
+            </button>
+          )}
+        </div>
+      </div>}
+      {notice && <p className="side-terminal-banner" role="status">{notice}</p>}
+      {error && <p className="side-terminal-banner" role="alert">{error}</p>}
+      {workspace && !workspace.capabilities.pty && <p className="side-terminal-banner" role="status">当前后端没有可用的交互终端运行时。</p>}
+      {workspace && activeRun ? (
+        <div className="side-terminal-stage">
+          <TerminalPane
+            key={activeRun.id}
+            run={activeRun}
+            onError={err => setError(String(err))}
+            onStateChange={next => {
+              setLiveRunState(next);
+              if (next !== "running" && next !== "starting") setNotice("");
+            }}
+          />
+        </div>
+      ) : (
+        !!resources.length && (!workspace || workspace.capabilities.pty) && (
+          <div className="side-terminal-empty">
+            <UiIcon name="terminal" size="md"/>
+            <span>点击「{t("新建真实终端")}」在当前工作区启动交互命令行</span>
+          </div>
+        )
+      )}
+    </section>;
+  }
   return <section className="side-content" aria-label={sideLabels[kind]}>
     <header><h2>{sideLabels[kind]}</h2></header>
     {!resources.length ? <p>未关联可读代码工作区。</p> : <header>
@@ -398,12 +525,10 @@ export function WorkspaceSidePane({ conversationId, kind, resources }: {
         <option value="">选择工作区</option>
         {resources.map(r => <option value={r.id} key={r.id}>{r.name} · {r.path}</option>)}
       </select>
-      <button disabled={!resource || busy} onClick={open}>{kind === "git" ? "读取 Git 状态" : "新建真实终端"}</button>
+      <button disabled={!resource || busy} onClick={open}>读取 Git 状态</button>
     </header>}
     {(error || git.error) && <p role="alert">{error || git.error?.message}</p>}
-    {kind === "terminal" && workspace && !workspace.capabilities.pty && <p>当前后端没有可用的交互终端运行时。</p>}
-    {kind === "terminal" && workspace && opened?.run && <TerminalPane key={opened.run.id} run={opened.run} onError={error => setError(String(error))}/>}
-    {kind === "git" && git.data && (git.data.available ? <>
+    {git.data && (git.data.available ? <>
       <p>{git.data.branch || "分支未知"} {git.data.protected && " · 保护分支"}</p>
       <button onClick={() => git.refetch()} disabled={busy}>刷新 Git 状态</button>
       {git.data.files.map(file => <label className="side-git-file" key={file.path}>

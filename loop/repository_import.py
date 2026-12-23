@@ -1,5 +1,4 @@
 """Approved repository checkout in the current project or the selected work folder."""
-# 主要引用方包括 `executor_core.py` 和 `workbench.py`。
 
 from contextlib import closing
 import http.client
@@ -608,7 +607,6 @@ def import_project(destination, stopped, permission_revision):
                     raise W.Problem("import_destination_exists", "已有同名文件夹，未覆盖", 409) from error
                 published = True
 
-            # 项目内导入保存子目录定位，项目外导入登记新项目。两处共用同一检出发布路径。
             if destination.project_id:
                 def publish_in_project(data):
                     publish(destination.target)

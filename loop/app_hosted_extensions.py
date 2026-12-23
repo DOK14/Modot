@@ -3,7 +3,6 @@
 The desktop card supplies the archive. Only the trusted host registry assigns a transport and slot.
 No publisher manifest can opt itself into a native application host.
 """
-# 主要引用方包括 `plugin_runtime.py` 和 `vsix_upload.py`。
 
 # 由 `plugin_runtime.py` 引用，连接应用子插件 HTTP 路由与 Agent 槽位适配器。真实原包继续由 `plugins.py` 管理。
 import base64

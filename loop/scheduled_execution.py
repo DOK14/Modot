@@ -1,5 +1,4 @@
 """Bind a scheduled run to a registered checkout and the live conversation API."""
-# 主要引用方包括 `scheduled_tasks.py`。
 
 # `scheduled_tasks.py` 用本模块确认计划、登记固定会话和准备某次运行，`projects.py` 用它裁定运行期资源。
 from pathlib import Path
@@ -110,12 +109,30 @@ def confirm_plan(target, authority, confirmed):
 
 
 def confirm_model(model_profile_id):
-    """Validate optional per-plan model profile ID against `models.json` without exposing credentials."""
+    """Validate optional per-plan model profile ID against `models.json` or external CLI engine (`cli:<engine>[:<model>]`)."""
     if model_profile_id is None or model_profile_id == "":
         return None, None
     if not isinstance(model_profile_id, str) or not model_profile_id.strip() or len(model_profile_id.strip()) > 120:
         raise W.Problem("invalid_schedule_model", "模型档案编号无效")
     pid = model_profile_id.strip()
+    if pid.startswith("cli:"):
+        from . import cli_engines as CE
+        parts = pid.split(":", 2)
+        engine_id = parts[1].strip().lower() if len(parts) > 1 else ""
+        model_override = parts[2].strip() if len(parts) > 2 else ""
+        if not engine_id:
+            raise W.Problem("invalid_schedule_model", "外部 CLI 引擎标识无效")
+        info = CE.probe_engine(engine_id)
+        if not info.get("installed"):
+            raise W.Problem("schedule_model_unavailable", f"计划指定的外部 CLI 引擎 {engine_id} 当前未安装或路径不可用", 409)
+        summary = dict(
+            profileId=pid,
+            name=info.get("name") or engine_id,
+            model=model_override or info.get("defaultModel") or engine_id,
+            providerName="外部官方 CLI",
+            engineBinding=dict(kind="cli", engine=engine_id, model=model_override or info.get("defaultModel") or "", effort=info.get("defaultEffort") or ""),
+        )
+        return pid, summary
     from . import models as M
     from .model_catalog import model_source
 
@@ -193,7 +210,6 @@ def _with_checkout(data, fields, target):
 
 
 # `scheduled_tasks.py` 在保存或恢复计划时调用。核对已有会话的归属，或由 `workbench.py` 创建预留 ID 对应的会话。
-# 使用计划中已保留的会话 ID。重试先核对原会话的计划和项目归属，再决定是否需要创建。
 def materialize(plan, sv):
     ident = plan["conversationId"]
     target = plan["target"]
@@ -236,7 +252,6 @@ def materialize(plan, sv):
 # `record` 是本次运行的冻结计划。重新核对目录及会话，按实时权限收紧已批准上限，最后返回发送参数与实际执行范围。
 def prepare(record, ident, sv):
     """Recheck the plan before attaching the scope of this particular run."""
-    # 本次运行使用计划确认的检出身份，授权还受会话与默认配置的当前上限约束。
     plan = record["plan"]
     signed = plan["target"]
     current, origin = _target(signed)

@@ -191,7 +191,7 @@ def public() -> dict:
                 "base_url": public_url(x.get("base_url") or ""),
                 "provider_name": (model_source(x.get("base_url") or "") or {}).get("name", ""),
                 "model": x.get("model") or "",
-                **{k: x[k] for k in ("max_tokens", "max_output_tokens") if k in x},
+                **{k: x[k] for k in ("max_tokens", "max_output_tokens", "wire_api") if x.get(k) not in (None, "")},
                 "key_masked": _mask(x.get("api_key")),
                 "has_key": bool(x.get("api_key")),
                 "at": x.get("at") or "",
@@ -257,7 +257,11 @@ def user_action(body):
             pid=str(body.get("id") or ""),
         )
         if act == "test_chat":
-            return _test_chat(**connection, model=str(body.get("model") or ""))
+            return _test_chat(
+                **connection,
+                model=str(body.get("model") or ""),
+                wire_api=str(body.get("wire_api") or ""),
+            )
         return probe(**connection, role=str(body.get("role") or "main"))
     if act == "capabilities":
         return refresh_capabilities(str(body.get("id") or ""), body.get("expectedRevision"))
@@ -283,6 +287,7 @@ def user_action(body):
                 model=str(body.get("model") or ""),
                 max_tokens=body.get("max_tokens"),
                 max_output_tokens=body.get("max_output_tokens"),
+                wire_api=body.get("wire_api"),
                 use_as_default=body.get("useAsDefault") is True,
             )
         if act == "reasoning":
@@ -367,7 +372,11 @@ def set_reasoning(pid, effort):
 
 
 def _clean_url(u: str) -> str:
-    u = str(u or "").strip().rstrip("/").removesuffix("/chat/completions").rstrip("/")
+    u = str(u or "").strip().rstrip("/")
+    for suffix in ("/chat/completions", "/responses", "/messages"):
+        if u.endswith(suffix):
+            u = u[:-len(suffix)].rstrip("/")
+            break
     if u and not (u.startswith("http://") or u.startswith("https://")):
         return ""
     return u
@@ -393,9 +402,12 @@ def upsert(
     model: str = "",
     max_tokens=None,
     max_output_tokens=None,
+    wire_api=None,
     use_as_default=False,
 ) -> dict:
     """新增或改一份档案。`api_key` 留空 = 不改（和原来那个面板的约定一致）。"""
+    from .wire_protocols import normalize_wire_api
+
     d = load()
     url = _clean_url(base_url)
     if base_url and not url:
@@ -404,6 +416,15 @@ def upsert(
     if len(model)>256 or any(ord(c)<32 for c in model):
         return dict(ok=False,error="模型标识必须在256字符内且不含控制字符")
     name = str(name or "").strip()
+    parsed_wire_api = None
+    if wire_api is not None:
+        raw_wire = str(wire_api).strip().lower()
+        if raw_wire in ("", "auto"):
+            parsed_wire_api = ""
+        else:
+            parsed_wire_api = normalize_wire_api(raw_wire)
+            if not parsed_wire_api:
+                return dict(ok=False, error="不支持的接口协议选项")
     limits = {}
     try:
         for field, value, minimum in (("max_tokens", max_tokens, 0),
@@ -441,6 +462,8 @@ def upsert(
             "at": _now(),
         }
         x.update({k: v for k, v in limits.items() if v is not None})
+        if parsed_wire_api:
+            x["wire_api"] = parsed_wire_api
         # 同一个 id 已经在（同名字同端点同模型）⇒ 覆盖，不要存两份
         d["profiles"] = [p for p in d["profiles"] if p.get("id") != x["id"]]
         d["profiles"].append(x)
@@ -479,6 +502,11 @@ def upsert(
             cur.pop(field, None)
         else:
             cur[field] = value
+    if parsed_wire_api is not None:
+        if parsed_wire_api:
+            cur["wire_api"] = parsed_wire_api
+        else:
+            cur.pop("wire_api", None)
     cur["at"] = _now()
     if use_as_default:
         d["main"] = cur["id"]
@@ -692,6 +720,8 @@ def resolve(role: str = "main") -> dict:
                     out[field] = output_limit(prof[field], minimum)
                 except ValueError:
                     pass
+        if isinstance(prof.get("wire_api"), str) and prof["wire_api"]:
+            out["wire_api"] = prof["wire_api"]
     identity = model_capabilities.binding(out)
     if prof and identity == model_capabilities.binding(prof):
         out.update(model_capabilities.selection(prof), profileId=prof["id"])
@@ -760,13 +790,19 @@ def _connection(base_url, api_key, pid, *, role=None):
     return base, key, source, (prof or {}).get("model", "")
 
 
-def _test_chat(base_url, api_key, pid, model):
+def _test_chat(base_url, api_key, pid, model, *, wire_api=""):
     """只发一次固定的流式问候，不启动任务、不传历史和工具，也不向界面转发响应原文。"""
     import http.client
     import urllib.error
-    import urllib.request
     from .limits import endpoint_opener
     from .provider import ProviderError, stream_reply
+    from .wire_protocols import (
+        ANTHROPIC_MESSAGES,
+        OPENAI_RESPONSES,
+        build_test_chat_request,
+        normalize_anthropic_stream,
+        normalize_responses_stream,
+    )
 
     start = time.monotonic()
 
@@ -785,16 +821,22 @@ def _test_chat(base_url, api_key, pid, model):
     if not model or len(model) > 256 or any(ord(c) < 32 for c in model):
         return report("invalid", "请填写有效的模型 ID")
 
-    service = model_source(base) or {}
-    body = dict(model=model, messages=[dict(role="user", content="Reply only OK.")],
-                stream=True, stream_options={"include_usage": True})
-    body[service.get("completion_limit_field", "max_tokens")] = 128
+    effective_wire_api = str(wire_api or "").strip()
+    if not effective_wire_api and pid:
+        prof = next((x for x in load()["profiles"] if x.get("id") == pid), None)
+        if prof:
+            effective_wire_api = str(prof.get("wire_api") or "")
     try:
-        request = urllib.request.Request(
-            base + "/chat/completions", data=json.dumps(body).encode(),
-            headers={"Content-Type": "application/json", **request_headers(base, key)})
+        request, protocol = build_test_chat_request(base, key, model, wire_api=effective_wire_api)
         with endpoint_opener().open(request, timeout=15) as response:
-            reply = stream_reply(response, strict=True)
+            lines = (
+                normalize_responses_stream(response)
+                if protocol == OPENAI_RESPONSES
+                else normalize_anthropic_stream(response)
+                if protocol == ANTHROPIC_MESSAGES
+                else response
+            )
+            reply = stream_reply(lines, strict=True)
     except urllib.error.HTTPError as error:
         status = error.code
         error.close()
@@ -861,12 +903,26 @@ def probe(
 
     src = safe_reason(src)
 
+    list_endpoint = base + "/models"
     req = urllib.request.Request(
-        base + "/models", headers=request_headers(base, key)
+        list_endpoint, headers=request_headers(base, key)
     )
     try:
         opener = limits.endpoint_opener()
-        with opener.open(req, timeout=timeout) as r:
+        try:
+            response_ctx = opener.open(req, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            svc = model_source(base) or {}
+            if e.code == 404 and svc.get("id") == "perplexity" and not base.endswith("/agent"):
+                e.close()
+                list_endpoint = base + "/agent/models"
+                fallback_req = urllib.request.Request(
+                    list_endpoint, headers=request_headers(base, key)
+                )
+                response_ctx = opener.open(fallback_req, timeout=timeout)
+            else:
+                raise
+        with response_ctx as r:
             payload = r.read(1024 * 1024 + 1)
             if len(payload) > 1024 * 1024:
                 return {
@@ -1052,7 +1108,7 @@ def probe(
         "source": src,
         "count": len(names),
         "base_url": safe_reason(public_url(base)),
-        "list_url": safe_reason(public_url(base + "/models")),
+        "list_url": safe_reason(public_url(list_endpoint)),
         "fetched_at": time.time(),
         "provider": model_source(base),
         "availability": "端点返回的目录；账户权限、余额及调用能力尚未逐个验证",

@@ -1,5 +1,3 @@
-// 呈现普通会话的 Markdown 同步状态，并在工作间分页查看记录。
-// 主要引用方包括 `AgentHome.tsx` 和 `WorkroomPage.tsx`。
 import type { UiMessage } from "./uiMessages";
 import { useUiLanguage } from "./UiLanguage";
 import { Fragment, useEffect, useRef, useState } from "react";

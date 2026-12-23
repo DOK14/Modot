@@ -3,7 +3,8 @@
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, APIError, workbenchBootstrapPath } from "./client";
+import { api, APIError, loadJSON, saveJSON, workbenchBootstrapPath } from "./client";
+import { SIDEBAR_DENSITY_KEY, SIDEBAR_GROUP_MODE_KEY, SIDEBAR_PREFS_EVENT } from "./ConversationSidebar";
 import { useUiLanguage, type LanguageChoice } from "./UiLanguage";
 import { isUiMessage, type UiMessage } from "./uiMessages";
 import {
@@ -20,14 +21,16 @@ import { LocalStorageSettings } from "./LocalStorageSettings";
 import { UiIcon } from "./UiIcon";
 import { ModelBrandIcon } from "./ModelBrandIcon";
 import { WorkFolderSettings } from "./NewFolderProject";
+import { AppUpdateSettings } from "./AppUpdateSettings";
+import { CliEnginesSettings } from "./CliEnginesSettings";
 import { InterfaceZoomControl, type InterfaceZoom } from "./InterfaceZoom";
 import { Badge, Button, InlineAlert, UiDialog, type UiIconName } from "./ui";
 
 export type Theme = "light" | "dark" | "contrast";
 export type ReadingWidth = "standard" | "wide" | "xwide" | "full";
 export const READING_WIDTH_VALUES: Record<ReadingWidth, string> = {
-  standard: "760px",
-  wide: "980px",
+  standard: "850px",
+  wide: "1020px",
   xwide: "1200px",
   full: "9999px",
 };
@@ -63,7 +66,7 @@ type ChatTest = { status: keyof typeof chatTestMessages; ms?: number; detail?: s
 
 const groups = [
   ["应用", [["general", "常规", "settings"], ["appearance", "外观", "palette"], ["shortcuts", "快捷键", "terminal"]]],
-  ["Agent", [["conversation", "对话与执行", "compose"], ["models", "模型", "model"], ["permissions", "权限", "shield"]]],
+  ["Agent", [["conversation", "对话与执行", "compose"], ["models", "模型", "model"], ["engines", "外部 CLI 与 MCP", "terminal"], ["permissions", "权限", "shield"]]],
   ["管理", [["storage", "存储与归档", "memory"], ["extensions", "扩展与连接", "extensions"], ["worktrees", "本地环境与工作树", "branch"], ["resources", "高级 · 会话诊断", "sources"]]],
 ] as const;
 const pages = groups.flatMap(([, items]) => [...items]);
@@ -74,18 +77,21 @@ const themeSwatches: readonly { value: Preferences["theme"]; label: UiMessage; i
   { value: "system", label: "跟随系统", icon: "sparkles" },
 ];
 const readingWidthChoices: readonly { value: ReadingWidth; label: UiMessage }[] = [
-  { value: "standard", label: "标准 (760px)" },
-  { value: "wide", label: "宽屏 (980px)" },
+  { value: "standard", label: "标准 (850px)" },
+  { value: "wide", label: "宽屏 (1020px)" },
   { value: "xwide", label: "超宽 (1200px)" },
   { value: "full", label: "自适应铺满" },
 ];
 const options = [
   ["general", "language", "界面语言", "language English 中文 语言 locale"],
   ["general", "close-window", "关闭窗口时", "退出 后台 托盘 保留"],
+  ["general", "app-update", "版本与更新", "版本 更新 升级 检查更新 新版本 version update release"],
   ["general", "work-folders", "工作总目录", "文件夹 项目 会话 路径 保存 工作文件"],
   ["appearance", "interface-mode", "界面模式", "正常模式 极简模式 低配电脑 性能 动画 绘制 interface mode normal minimal low-end performance animations"],
   ["appearance", "theme", "主题", "深色 浅色 颜色 跟随系统 高对比度 dark light"],
   ["appearance", "density", "紧凑密度", "密度 紧凑 舒适 间距 导航 compact density"],
+  ["appearance", "sidebar-group", "左栏分组方式", "侧栏 分组 按项目 按引擎 sidebar group project engine"],
+  ["appearance", "sidebar-density", "左栏会话密度", "侧栏 双行 极简 单行 副标 sidebar density dual compact"],
   ["appearance", "zoom", "界面缩放", "比例 120% 放大 缩小 scale"],
   ["appearance", "reading-width", "正文阅读宽度", "正文 宽度 宽屏 全屏 铺满 reading width wide full"],
   ["appearance", "font", "界面字号", "字体 大小 font"],
@@ -96,8 +102,12 @@ const options = [
   ["models", "key", "供应商与 API Key", "模型 密钥 凭据 连接 DeepSeek"],
   ["models", "vision-core", "视觉核心模型", "任务核心 视觉 图片 投影 读图 模型 供应商"],
   ["models", "atlas-core", "图谱副核心模型", "图谱 副核心 白话 架构 解读 atlas 模型 供应商"],
+  ["engines", "cli-engines", "外部 CLI 引擎与 Local MCP", "AGY Codex WorkBuddy CodeBuddy CLI PATH MCP 额度 登录 会话挂接 团队分工 成本档位 岗位 调度"],
   ["permissions", "permission", "默认权限", "批准 审批 完全访问"],
   ["permissions", "sandbox-draft", "默认开启沙箱草稿", "沙箱 草稿 dokan 隔离 暂存 sandbox draft"],
+  ["permissions", "inherit-parent-permission", "跨项目派生会话继承父会话权限", "继承 权限 跨项目 子会话 父会话 完全访问 inherit parent permission cross project"],
+  ["permissions", "autonomous-cross-project", "允许父会话自主跨项目派单（免弹窗审批）", "跨项目 自主 派单 团队 调度 免审批 autonomous cross project orchestrator"],
+  ["permissions", "agent-create-project", "允许父会话自主创建新项目（免弹窗审批）", "创建项目 新建项目 自主 团队 集群 create project autonomous"],
   ["storage", "storage", "存储空间", "磁盘 容量 占用 刷新 storage"],
   ["storage", "archive", "已归档的会话", "历史 恢复 archive"],
   ["extensions", "extensions", "插件与外部工具", "MCP Skill Hook 连接"],
@@ -274,8 +284,25 @@ export function Settings({
     )
     .sort((a, b) => score(t(a[2]), a[3]) - score(t(b[2]), b[3]));
   const [advanced, setAdvanced] = useState(false);
+  const [sidebarGroupMode, setSidebarGroupMode] = useState<"project" | "engine">(() =>
+    loadJSON<string>(SIDEBAR_GROUP_MODE_KEY, "project") === "engine" ? "engine" : "project",
+  );
+  const [sidebarDensity, setSidebarDensity] = useState<"dual" | "compact">(() =>
+    loadJSON<string>(SIDEBAR_DENSITY_KEY, "dual") === "compact" ? "compact" : "dual",
+  );
+  function updateSidebarGroupMode(next: "project" | "engine") {
+    setSidebarGroupMode(next);
+    saveJSON(SIDEBAR_GROUP_MODE_KEY, next);
+    window.dispatchEvent(new Event(SIDEBAR_PREFS_EVENT));
+  }
+  function updateSidebarDensity(next: "dual" | "compact") {
+    setSidebarDensity(next);
+    saveJSON(SIDEBAR_DENSITY_KEY, next);
+    window.dispatchEvent(new Event(SIDEBAR_PREFS_EVENT));
+  }
   const [connectionError, setConnectionError] = useState("");
   const [sandboxDraftBusy, setSandboxDraftBusy] = useState(false);
+  const [permFlagBusy, setPermFlagBusy] = useState("");
   const settingsQueryClient = useQueryClient();
   const policy = useQuery({
     queryKey: ["policy-v2"],
@@ -327,6 +354,30 @@ export function Settings({
     }
   }
 
+  async function togglePermissionFlag(
+    flag: "inheritParentPermission" | "allowAutonomousCrossProject" | "allowAgentCreateProject",
+    next: boolean,
+  ) {
+    const current = policy.data?.permissions;
+    if (!current || permFlagBusy) return;
+    setPermFlagBusy(flag);
+    try {
+      await api("/api/v2/permissions", {
+        [flag]: next,
+        expectedRevision: current.revision,
+      });
+      setNote("仅用于之后新建的会话");
+    } catch (error) {
+      onError(error);
+    } finally {
+      await Promise.all([
+        policy.refetch(),
+        settingsQueryClient.invalidateQueries({ queryKey: ["permission-profile", ""], exact: true }),
+      ]);
+      setPermFlagBusy("");
+    }
+  }
+
   function changePolicy(value: string) {
     const current = policy.data?.permissions;
     if (!current || (current.mode === value && current.sandboxMode !== "read-only")) return;
@@ -354,6 +405,7 @@ export function Settings({
     [url, setURL] = useState(""),
     [model, setModel] = useState(""),
     [key, setKey] = useState(""),
+    [wireApi, setWireApi] = useState(""),
     [note, setNote] = useState<UiMessage | "">("");
   const [importCount, setImportCount] = useState(0);
   const [editId, setEditId] = useState("");
@@ -395,7 +447,7 @@ export function Settings({
     setDiscovery(undefined);
     setConnectionError("");
   }, [url, key, editId]);
-  useEffect(() => setChatTest(undefined), [url, key, editId, model]);
+  useEffect(() => setChatTest(undefined), [url, key, editId, model, wireApi]);
 
   function resetModelForm() {
     setEditId("");
@@ -404,6 +456,7 @@ export function Settings({
     setURL("");
     setModel("");
     setKey("");
+    setWireApi("");
     setProviderChoice("");
     setAdvanced(false);
     setAvailableModels([]);
@@ -421,6 +474,7 @@ export function Settings({
     setModel(p.model);
     setURL("");
     setKey("");
+    setWireApi(p.wire_api || "");
     setAvailableModels([]);
     setDiscovery(undefined);
     setAdvanced(false);
@@ -432,8 +486,8 @@ export function Settings({
   // 按原档案与配置修订开始编辑。存在未保存输入时通过 UiDialog 确认后再切换。
   function requestEditProfile(p: any, afterSwitch?: () => void) {
     const hasUnsaved =
-      !!(name || url || model || key) &&
-      (editId !== p.id || name !== p.name || model !== p.model || !!url || !!key);
+      !!(name || url || model || key || wireApi) &&
+      (editId !== p.id || name !== p.name || model !== p.model || wireApi !== (p.wire_api || "") || !!url || !!key);
     if (hasUnsaved) {
       setConfirmState({
         title: t("切换编辑档案"),
@@ -541,7 +595,13 @@ export function Settings({
   }, [jump]);
 
   const saved = state.data?.profiles?.find((p: any) => p.id === editId);
-  const dirty = !!(url || key || (editId ? name !== saved?.name || model !== saved?.model : name || model));
+  const dirty = !!(
+    url ||
+    key ||
+    (editId
+      ? name !== saved?.name || model !== saved?.model || wireApi !== (saved?.wire_api || "")
+      : name || model || wireApi)
+  );
   useLayoutEffect(() => {
     canLeave.current = () => !modelBusy && (!dirty || confirm(t("放弃尚未保存的模型连接修改？")));
     return () => {
@@ -555,6 +615,7 @@ export function Settings({
     setURL(p?.base_url || "");
     setKey(p?.local ? "local-not-required" : "");
     setModel("");
+    setWireApi("");
     setNote("");
     setConnectionError("");
     setAdvanced(!!p?.requires_endpoint);
@@ -563,7 +624,9 @@ export function Settings({
   function saveModel(useAsDefault = false) {
     void write({
       act: "save", id: editId, name: name.trim() || model.trim(), base_url: url.trim(),
-      model: model.trim(), api_key: key.trim(), ...(useAsDefault ? {useAsDefault} : {}),
+      model: model.trim(), api_key: key.trim(),
+      ...(wireApi || editId ? { wire_api: wireApi } : {}),
+      ...(useAsDefault ? {useAsDefault} : {}),
     });
   }
 
@@ -737,6 +800,9 @@ export function Settings({
           <div className="settings-card" data-setting-item="work-folders" data-highlight={highlight("work-folders")}>
             {tab === "general" && <WorkFolderSettings />}
           </div>
+          <div className="settings-card" data-setting-item="app-update" data-highlight={highlight("app-update")}>
+            {tab === "general" && <AppUpdateSettings />}
+          </div>
         </section>
 
         <section id="settings-conversation" role="tabpanel" aria-labelledby="tab-conversation" hidden={tab !== "conversation"}>
@@ -829,6 +895,34 @@ export function Settings({
                 checked={preferences.compact}
                 onChange={e => onChange({ ...preferences, compact: e.target.checked })}
               />
+            </label>
+            <label className="settings-line" data-setting-item="sidebar-group" data-highlight={highlight("sidebar-group")}>
+              <span className="settings-line-copy">
+                <strong>左栏分组方式</strong>
+                <small>选择左侧会话栏按项目目录归类，还是按执行引擎（Modot API / AGY / Codex / WorkBuddy）分组。</small>
+              </span>
+              <select
+                aria-label="左栏分组方式"
+                value={sidebarGroupMode}
+                onChange={e => updateSidebarGroupMode(e.currentTarget.value === "engine" ? "engine" : "project")}
+              >
+                <option value="project">按项目分组</option>
+                <option value="engine">按执行引擎分组</option>
+              </select>
+            </label>
+            <label className="settings-line" data-setting-item="sidebar-density" data-highlight={highlight("sidebar-density")}>
+              <span className="settings-line-copy">
+                <strong>左栏会话密度</strong>
+                <small>双行副标会在标题下方展示执行引擎、代码 Diff 与返工标记；极简单行只保留标题与状态。</small>
+              </span>
+              <select
+                aria-label="左栏会话密度"
+                value={sidebarDensity}
+                onChange={e => updateSidebarDensity(e.currentTarget.value === "compact" ? "compact" : "dual")}
+              >
+                <option value="dual">双行副标</option>
+                <option value="compact">极简单行</option>
+              </select>
             </label>
             <InterfaceZoomControl zoom={zoom} className="settings-line" settingItem="zoom" highlighted={highlight("zoom")} />
           </div>
@@ -1049,6 +1143,48 @@ export function Settings({
                 onChange={e => void toggleDefaultSandboxDraft(e.currentTarget.checked)}
               />
             </label>
+            <label className="settings-line simple-switch" data-setting-item="inherit-parent-permission" data-highlight={highlight("inherit-parent-permission")}>
+              <span className="settings-line-copy">
+                <strong>{t("跨项目派生会话继承父会话权限")}</strong>
+                <small>{t("开启后，不同项目的会话拉起新子会话时可直接继承原会话当前的权限档位与沙箱草稿开关（例如原会话为完全访问权限，跨项目派生出的子会话也会继承完全访问权限；默认关闭，跨项目新建会话仍遵循全局默认权限）。")}</small>
+              </span>
+              <input
+                type="checkbox"
+                role="switch"
+                aria-label={t("跨项目派生会话继承父会话权限")}
+                checked={!!policy.data?.permissions?.inheritParentPermission}
+                disabled={!permissionChoice || !!permFlagBusy}
+                onChange={e => void togglePermissionFlag("inheritParentPermission", e.currentTarget.checked)}
+              />
+            </label>
+            <label className="settings-line simple-switch" data-setting-item="autonomous-cross-project" data-highlight={highlight("autonomous-cross-project")}>
+              <span className="settings-line-copy">
+                <strong>{t("允许父会话自主跨项目派单（免弹窗审批）")}</strong>
+                <small>{t("开启后，处于「帮我批准」或「完全访问权限」的父会话跨项目派生或驱动子会话时不再每次弹出审卡，可直接像项目总控一样调度多项目团队协同（默认关闭）。")}</small>
+              </span>
+              <input
+                type="checkbox"
+                role="switch"
+                aria-label={t("允许父会话自主跨项目派单（免弹窗审批）")}
+                checked={!!policy.data?.permissions?.allowAutonomousCrossProject}
+                disabled={!permissionChoice || !!permFlagBusy}
+                onChange={e => void togglePermissionFlag("allowAutonomousCrossProject", e.currentTarget.checked)}
+              />
+            </label>
+            <label className="settings-line simple-switch" data-setting-item="agent-create-project" data-highlight={highlight("agent-create-project")}>
+              <span className="settings-line-copy">
+                <strong>{t("允许父会话自主创建新项目（免弹窗审批）")}</strong>
+                <small>{t("开启后，处于「帮我批准」或「完全访问权限」的父会话可在 Modot 工作总目录下直接新建项目文件夹并初始化 Git 仓库，随后派发多名子会话并行开发（默认关闭，未开启时调用建项目工具仍需弹窗确认）。")}</small>
+              </span>
+              <input
+                type="checkbox"
+                role="switch"
+                aria-label={t("允许父会话自主创建新项目（免弹窗审批）")}
+                checked={!!policy.data?.permissions?.allowAgentCreateProject}
+                disabled={!permissionChoice || !!permFlagBusy}
+                onChange={e => void togglePermissionFlag("allowAgentCreateProject", e.currentTarget.checked)}
+              />
+            </label>
             {!permissionChoice && !policy.isFetching && (
               <InlineAlert
                 tone="danger"
@@ -1058,6 +1194,12 @@ export function Settings({
             )}
           </div>
           <PermissionReview visible={tab === "permissions"} />
+        </section>
+
+        <section id="settings-engines" role="tabpanel" aria-labelledby="tab-engines" hidden={tab !== "engines"}>
+          <div data-setting-item="cli-engines" data-highlight={highlight("cli-engines")}>
+            {tab === "engines" && <CliEnginesSettings onSelectConversation={() => onClose()} />}
+          </div>
         </section>
 
         <section id="settings-models" role="tabpanel" aria-labelledby="tab-models" hidden={tab !== "models"}>
@@ -1135,6 +1277,7 @@ export function Settings({
                 <button type="button" disabled={!canTest} aria-describedby="chat-test-hint"
                   onClick={() => void write({
                     act: "test_chat", base_url: url.trim(), api_key: key.trim(), id: editId || undefined, model: model.trim(),
+                    ...(wireApi ? { wire_api: wireApi } : {}),
                   })}>
                   {modelPending === "test_chat" ? t("测试中…") : t("测试对话")}
                 </button>
@@ -1191,6 +1334,12 @@ export function Settings({
                     value={name}
                     onChange={e => setName(e.target.value)}
                   />
+                  <select aria-label={t("接口协议")} value={wireApi} onChange={e => setWireApi(e.target.value)}>
+                    <option value="">{t("接口协议")}：{t("自动识别（推荐）")}</option>
+                    <option value="chat_completions">OpenAI Chat Completions (/chat/completions)</option>
+                    <option value="openai_responses">OpenAI Responses API (/responses)</option>
+                    <option value="anthropic_messages">Anthropic Messages API (/messages)</option>
+                  </select>
                   {!custom && <>{addressField}{modelField}<small>
                     {t("自定义地址或未提供模型目录时使用。")}
                     {selectedProvider?.requires_endpoint && selectedProvider.endpoint_hint}
@@ -1206,6 +1355,7 @@ export function Settings({
               {selectedProvider && (
                 <details aria-label={t("供应商接入说明")}>
                   <summary>{t("服务信息")}</summary>
+                  {selectedProvider.protocol && <p>{t("当前协议")}：{selectedProvider.protocol}</p>}
                   <p>{selectedProvider.note || t("模型以接口返回为准。")}</p>
                   <a href={selectedProvider.docs_url} target="_blank" rel="noreferrer">{t("官方接入说明")}</a>
                 </details>

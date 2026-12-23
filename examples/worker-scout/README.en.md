@@ -12,4 +12,4 @@ The [example](example.json) contains a valid pair of `input` and `output` values
 
 To build your own version, copy the directory and change the package name, contribution name, schemas, and method. Make sure the result distinguishes observations from inferences. Test the read-only boundary in a temporary project with uncommitted changes. Modify a source file and confirm that the parent can still tell which earlier revision the result refers to.
 
-The guides describe how workers register, fail, resume, and are cleaned up. [Development and verification guide](../../docs/protocols.en.md) · [Delegation examples](../../docs/official-worker-examples.en.md)
+The guides describe how workers register, fail, resume, and are cleaned up. [Development and verification guide](../../docs/official-worker-examples.en.md)

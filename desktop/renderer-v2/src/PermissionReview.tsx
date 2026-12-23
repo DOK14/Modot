@@ -6,6 +6,7 @@ import {useState} from 'react';
 import {createPortal} from 'react-dom';
 import {useConversationDock} from './ConversationDock';
 import {permissionOptions} from './ComposerPermissions';
+import {UiIcon} from './UiIcon';
 import {useQuery, useQueryClient} from '@tanstack/react-query';
 import {api, APIError} from './client';
 import './repository-import.css';
@@ -103,6 +104,20 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
    ? detail.data?.action as {kind:string; model?:string; prompt?:string; duration?:number; resolution?:string} : undefined;
  const hostShell = kind === "host-shell"
    ? detail.data?.action as { kind: string; argv?: string[]; cwd?: string } : undefined;
+ const cliToolApproval = kind === "cli-tool-approval"
+   ? detail.data?.action as {
+       kind: string;
+       engine?: string;
+       engineLabel?: string;
+       toolKind?: string;
+       toolName?: string;
+       title?: string;
+       command?: string;
+       path?: string;
+       cwd?: string;
+       reason?: string;
+     }
+   : undefined;
  const localFile = (kind === "open-local-file" || kind === "local-read" || kind === "local-search" || kind === "local-edit" || kind === "local-write")
    ? detail.data?.action as { kind: string; path?: string; directory?: string } : undefined;
  const desktopAction = (
@@ -139,6 +154,16 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
        deliveryMode?: string;
        taskPreview?: string;
        messagePreview?: string;
+       engineBinding?: { kind?: string; engine?: string; model?: string; label?: string; effort?: string };
+     }
+   : undefined;
+ const projectCreateAction = kind === "project-create"
+   ? detail.data?.action as {
+       kind: string;
+       name?: string;
+       initGit?: boolean;
+       description?: string;
+       sourceTitle?: string;
      }
    : undefined;
  const scheduledAction = (
@@ -204,10 +229,25 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
          ? (conversationAction.crossProject ? "批准跨项目新建协同会话" : "批准新建协同会话")
          : (conversationAction.crossProject ? "批准跨项目发送协同消息" : "批准向其他会话发送协同消息")
      )
+   : projectCreateAction ? "批准创建新项目"
+   : cliToolApproval ? (
+       cliToolApproval.toolKind === "command"
+         ? "批准外部 CLI 运行终端命令"
+         : cliToolApproval.toolKind === "file_change"
+           ? "批准外部 CLI 修改文件"
+           : "批准外部 CLI 调用工具"
+     )
    : hostShell ? "批准在宿主终端运行命令"
    : scope?.ssh ? "核对这次私库导入"
    : "等待你的安全批准";
  const canApprove = !busy && checked && !detail.error && detail.data?.state === 'pending';
+ const compactCard = !!(scheduledAction || conversationAction || projectCreateAction);
+ const convEngineLabel = conversationAction?.engineBinding
+   ? [
+       conversationAction.engineBinding.engine?.toUpperCase(),
+       conversationAction.engineBinding.label || conversationAction.engineBinding.model,
+     ].filter(Boolean).join(" · ")
+   : "";
  return <>
   {composer && scheduledAction ? <>
     <div className="schedule-approval-head">
@@ -228,20 +268,44 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
           : "请核对计划时间、任务模型、目录与权限上限；即使完全访问权限也须由你亲自确认。",
       )}
     </p>
+  </> : composer && conversationAction ? <>
+    <div className="schedule-approval-head">
+      <strong>{t(heading)}</strong>
+      <span className={"schedule-approval-badge" + (conversationAction.crossProject ? " is-active" : "")}>
+        {t(conversationAction.crossProject ? "跨项目" : "同项目")}
+      </span>
+    </div>
+    <p className="schedule-approval-sub">
+      {t(
+        conversationAction.crossProject
+          ? "将跨项目创建或驱动会话，核对后可一键放行（可在「设置 → 权限」开启自主跨项目派单免弹窗）。"
+          : "将在当前项目内新建或发送协同消息，请核对目标与任务内容。",
+      )}
+    </p>
+  </> : composer && projectCreateAction ? <>
+    <div className="schedule-approval-head">
+      <strong>{t(heading)}</strong>
+      <span className="schedule-approval-badge is-active">
+        {t(projectCreateAction.initGit !== false ? "初始化 Git" : "普通目录")}
+      </span>
+    </div>
+    <p className="schedule-approval-sub">
+      {t("将在 Modot 工作总目录创建新项目文件夹并自动绑定（可在「设置 → 权限」开启自主创建新项目免弹窗）。")}
+    </p>
   </> : composer && <>
     <strong>{t(heading)}</strong>
     <small>{t(scope?.ssh ? "本机 SSH 身份会读取此仓库。批准仅用于这次导入和下方目标文件夹。"
       : sessionScope ? "当前动作已等待你的决定。可仅批准这一次，或允许本会话同类操作。"
       : "当前动作已等待你的决定。批准只对这一次操作有效。")}</small>
   </>}
-  {!(composer && ((scope?.ssh && row.reason === "等待批准") || desktopAction || scheduledAction)) &&
+  {!(composer && ((scope?.ssh && row.reason === "等待批准") || desktopAction || compactCard)) &&
     <p>{row.reviewer === "human" && (row.reason === "等待批准" || row.reason === "用户批准一次" || row.reason === "用户拒绝") ? t(row.reason) : row.reason}</p>}
   {detail.error&&<p role="alert">{t("具体动作暂不可读取，不能批准")}</p>}
   {hostShell && <p>{t("这条命令将以当前 Windows 用户身份运行，可访问项目外文件和网络。")}</p>}
   {kind === "desktop-host-input" && <p>{t("执行期间请保持双手离开键鼠；移动鼠标或按 Esc 可随时立即刹车并收回控制权。")}</p>}
   {kind === "desktop-inplace-save" && <p>{t("外部应用直写将绕过沙箱草稿，无法由 Modot 回滚。如只需测试，可点拒绝并让它另存到测试目录。")}</p>}
   {kind === "desktop-elevated-uac" && <p>{t("将通过 Windows 原生 UAC 临时拉起高权限操作助手，仅作用于本轮任务，结束后自动退出。")}</p>}
-  {conversationAction?.crossProject && <p>{t("此操作将跨项目创建或驱动另一个项目的会话。即使当前处于完全访问权限，跨项目协同仍需你亲自确认。")}</p>}
+  {!composer && conversationAction?.crossProject && <p>{t("此操作将跨项目创建或驱动另一个项目的会话。即使当前处于完全访问权限，跨项目协同仍需你亲自确认。")}</p>}
   {!composer && scheduledAction && <p>{t("即使当前处于完全访问权限，由模型发起的定时任务创建、立即运行、启停或删除仍须你亲自核对并批准。")}</p>}
   {media ? <dl className="repository-approval-scope">
     <dt>{t("发送给 Grok 的提示词")}</dt><dd style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',maxHeight:220,overflow:'auto'}}>{media.prompt}</dd>
@@ -263,6 +327,14 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
   </dl> : hostShell ? <dl className="repository-approval-scope">
     <dt>{t("执行命令")}</dt><dd><code>{(hostShell.argv ?? []).join(" ")}</code></dd>
     {hostShell.cwd && <><dt>{t("工作目录")}</dt><dd><code>{hostShell.cwd}</code></dd></>}
+    {sessionScope?.label && <><dt>{t("批准范围")}</dt><dd>{sessionScope.label}</dd></>}
+  </dl> : cliToolApproval ? <dl className="repository-approval-scope">
+    <dt>{t("外部引擎")}</dt><dd><strong>{cliToolApproval.engineLabel || cliToolApproval.engine || "CLI"}</strong></dd>
+    {cliToolApproval.toolName && <><dt>{t("工具名称")}</dt><dd><code>{cliToolApproval.toolName}</code></dd></>}
+    {cliToolApproval.command && <><dt>{t("执行命令")}</dt><dd><code style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{cliToolApproval.command}</code></dd></>}
+    {cliToolApproval.path && <><dt>{t("目标路径")}</dt><dd><code>{cliToolApproval.path}</code></dd></>}
+    {cliToolApproval.cwd && <><dt>{t("工作目录")}</dt><dd><code>{cliToolApproval.cwd}</code></dd></>}
+    {cliToolApproval.reason && <><dt>{t("操作说明")}</dt><dd>{cliToolApproval.reason}</dd></>}
     {sessionScope?.label && <><dt>{t("批准范围")}</dt><dd>{sessionScope.label}</dd></>}
   </dl> : desktopAction ? <dl className="desktop-approval-scope">
     {desktopAction.target && <><dt>{t("操作目标")}</dt><dd><code>{desktopAction.target}</code></dd></>}
@@ -287,26 +359,56 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
     {desktopAction.reason && <>
       <dt>{t("提权原因")}</dt><dd>{desktopAction.reason}</dd>
     </>}
-  </dl> : conversationAction ? <dl className="repository-approval-scope">
-    <dt>{t("目标项目")}</dt>
-    <dd>{conversationAction.targetProjectName || t("普通会话（无项目）")}</dd>
-    {conversationAction.targetTitle && <>
-      <dt>{t("目标会话")}</dt><dd>{conversationAction.targetTitle}</dd>
-    </>}
-    <dt>{t("协同方式")}</dt>
-    <dd>{t(
-      kind === "conversation-relay"
-        ? "跨会话跟进消息"
-        : conversationAction.handoffMode === "fork"
-          ? "同项目冻结分支"
-          : "轻量交接（干净上下文）",
-    )}</dd>
-    {(conversationAction.taskPreview || conversationAction.messagePreview) && <>
-      <dt>{t(kind === "conversation-relay" ? "发送消息内容" : "交接任务内容")}</dt>
-      <dd style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',maxHeight:180,overflow:'auto'}}>
-        {conversationAction.taskPreview || conversationAction.messagePreview}
-      </dd>
-    </>}
+  </dl> : conversationAction ? <dl className="schedule-approval-grid">
+    <div className="schedule-approval-item">
+      <dt>{t("目标项目")}</dt>
+      <dd><strong>{conversationAction.targetProjectName || t("普通会话（无项目）")}</strong></dd>
+    </div>
+    {conversationAction.targetTitle && (
+      <div className="schedule-approval-item">
+        <dt>{t("目标会话")}</dt>
+        <dd>{conversationAction.targetTitle}</dd>
+      </div>
+    )}
+    <div className="schedule-approval-item">
+      <dt>{t("协同方式")}</dt>
+      <dd>{t(
+        kind === "conversation-relay"
+          ? "跨会话跟进消息"
+          : conversationAction.handoffMode === "fork"
+            ? "同项目冻结分支"
+            : "轻量交接（干净上下文）",
+      )}</dd>
+    </div>
+    {convEngineLabel && (
+      <div className="schedule-approval-item">
+        <dt>{t("指定引擎")}</dt>
+        <dd><code>{convEngineLabel}</code></dd>
+      </div>
+    )}
+    {(conversationAction.taskPreview || conversationAction.messagePreview) && (
+      <div className="schedule-approval-item is-full">
+        <dt>{t(kind === "conversation-relay" ? "发送消息内容" : "交接任务内容")}</dt>
+        <dd className="schedule-approval-instructions">
+          {conversationAction.taskPreview || conversationAction.messagePreview}
+        </dd>
+      </div>
+    )}
+  </dl> : projectCreateAction ? <dl className="schedule-approval-grid">
+    <div className="schedule-approval-item">
+      <dt>{t("项目名称")}</dt>
+      <dd><strong>{projectCreateAction.name || t("新建项目")}</strong></dd>
+    </div>
+    <div className="schedule-approval-item">
+      <dt>{t("初始化方式")}</dt>
+      <dd>{t(projectCreateAction.initGit !== false ? "工作总目录新建 + 初始化 Git" : "工作总目录新建普通文件夹")}</dd>
+    </div>
+    {projectCreateAction.description && (
+      <div className="schedule-approval-item is-full">
+        <dt>{t("项目用途")}</dt>
+        <dd className="schedule-approval-instructions">{projectCreateAction.description}</dd>
+      </div>
+    )}
   </dl> : scheduledAction ? <dl className="schedule-approval-grid">
     {scheduledAction.title && (
       <div className="schedule-approval-item">
@@ -404,7 +506,7 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
     )}
   </dl> : detail.data && <pre style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',maxHeight:220,overflow:'auto'}}>{JSON.stringify(detail.data.action,null,2)}</pre>}
   {row.state==='pending' && (
-    scheduledAction ? <div className="schedule-approval-footer">
+    compactCard ? <div className="schedule-approval-footer">
       <input
         type="text"
         className="composer-approval-note"
@@ -432,6 +534,17 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
         >
           {t("批准这一次")}
         </button>
+        {!scheduledAction && sessionScope && (
+          <button
+            type="button"
+            className="approval-allow-session"
+            disabled={!canApprove}
+            title={sessionScope.label || sessionScope.target}
+            onClick={() => onDecide(row, 'allow_session')}
+          >
+            {t("本会话允许")}
+          </button>
+        )}
         <button type="button" disabled={busy} onClick={()=>onDecide(row,'deny',denyNote)}>{t("拒绝")}</button>
       </div>
     </div> : <>
@@ -466,20 +579,40 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
 }
 function RequestDetails({row,busy,onDecide}:{row:Request;busy:boolean;onDecide:(row:Request,decision:string,note?:string,extra?:Record<string,unknown>)=>void}){
   const { t } = useUiLanguage();
- const [open,setOpen]=useState(row.state==='pending'||row.state==='reviewing');
- if(row.state==="unavailable")return <p role="status">{t("此会话权限暂不可读取")} · {row.sessionId}</p>;
- return <details open={open} onToggle={e=>setOpen(e.currentTarget.open)}>
-  <summary>{labels[row.state] ? t(labels[row.state]!) : row.state} · {row.sessionId.slice(0,10)} · {t(reviewerLabel(row.reviewer))}</summary>
-  <RequestAction row={row} enabled={open} busy={busy} onDecide={onDecide}/>
- </details>;
+  const [open,setOpen]=useState(row.state==='pending'||row.state==='reviewing');
+  if(row.state==="unavailable")return <p className="permission-review-unavailable" role="status">{t("此会话权限暂不可读取")} · {row.sessionId}</p>;
+  const stateLabel = labels[row.state] ? t(labels[row.state]!) : row.state;
+  const actionObj = row.action && typeof row.action === "object" ? (row.action as { kind?: unknown; summary?: unknown; title?: unknown }) : undefined;
+  const actionTitle = typeof actionObj?.summary === "string" && actionObj.summary.trim()
+    ? actionObj.summary.trim()
+    : typeof actionObj?.title === "string" && actionObj.title.trim()
+      ? actionObj.title.trim()
+      : typeof actionObj?.kind === "string"
+        ? actionObj.kind
+        : row.sessionId.slice(0, 10);
+  return <details className="permission-review-item" data-state={row.state} open={open} onToggle={e=>setOpen(e.currentTarget.open)}>
+    <summary>
+      <span className="permission-state-badge" data-state={row.state}>{stateLabel}</span>
+      <span className="permission-review-title">{actionTitle}</span>
+      <small className="permission-review-meta">{t(reviewerLabel(row.reviewer))}</small>
+    </summary>
+    <div className="permission-review-body">
+      <RequestAction row={row} enabled={open} busy={busy} onDecide={onDecide}/>
+    </div>
+  </details>;
 }
 export function ComposerApproval({row,refetch}:{row:Request;refetch:()=>Promise<unknown>}){
   const { t } = useUiLanguage();
  const {busy,error,decide}=usePermissionDecision(refetch);
  const dock=useConversationDock();
  const actionKind = row.action && typeof row.action === "object" ? (row.action as { kind?: unknown }).kind : undefined;
- const isScheduled = typeof actionKind === "string" && actionKind.startsWith("scheduled-task-");
- const content=<section className={"composer-question composer-approval" + (isScheduled ? " composer-approval-schedule" : "")} role="group" aria-label={t("安全批准请求")} aria-live="polite">
+ const isCompactApproval = typeof actionKind === "string" && (
+   actionKind.startsWith("scheduled-task-")
+   || actionKind === "conversation-create"
+   || actionKind === "conversation-relay"
+   || actionKind === "project-create"
+ );
+ const content=<section className={"composer-question composer-approval" + (isCompactApproval ? " composer-approval-schedule" : "")} role="group" aria-label={t("安全批准请求")} aria-live="polite">
   <RequestAction row={row} enabled busy={!!busy} onDecide={decide} composer/>
   {error&&<p role="alert">{error}</p>}
  </section>;
@@ -487,11 +620,42 @@ export function ComposerApproval({row,refetch}:{row:Request;refetch:()=>Promise<
 }
 export function PermissionReview({visible}:{visible:boolean}){
   const { t } = useUiLanguage();
- const data=usePermissionRequests(visible);
- const {busy,error,decide}=usePermissionDecision(data.refetch);
- return <div className="permission-review">
-  {data.error&&<p role="alert">{t("批准记录暂不可读取")}</p>}{error&&<p role="alert">{error}</p>}
-  {!data.isPending&&data.data?.requests?.length===0&&<p>{t("暂无批准请求")}</p>}
-  {data.data?.requests?.map((row:Request)=><RequestDetails key={row.id} row={row} busy={!!busy} onDecide={(r,d,n,x)=>void decide(r,d,n,x)}/>)}
- </div>;
+  const data=usePermissionRequests(visible);
+  const {busy,error,decide}=usePermissionDecision(data.refetch);
+  const requests = data.data?.requests ?? [];
+  const pendingCount = requests.filter((row: Request) => row.state === "pending" || row.state === "reviewing").length;
+  return <div className="settings-card permission-review">
+    <div className="settings-card-header">
+      <span className="settings-card-title-group">
+        <UiIcon name="shield" size="sm" />
+        <h3>审批记录</h3>
+        {pendingCount > 0 ? (
+          <span className="permission-count-pill is-pending">{pendingCount} 条待处理</span>
+        ) : (
+          <span className="permission-count-pill">{requests.length}</span>
+        )}
+      </span>
+      <button type="button" onClick={() => void data.refetch()} disabled={data.isFetching}>
+        <UiIcon name="reload" size="sm" />
+        {data.isFetching ? "刷新中…" : "刷新"}
+      </button>
+    </div>
+    {data.error&&<p role="alert">{t("批准记录暂不可读取")}</p>}
+    {error&&<p role="alert">{error}</p>}
+    {data.isPending && !data.data && <p className="permission-review-loading" role="status">正在读取审批记录…</p>}
+    {!data.isPending && requests.length === 0 && (
+      <div className="permission-review-empty">
+        <span className="permission-review-empty-icon" aria-hidden="true">
+          <UiIcon name="shield" size="md" />
+        </span>
+        <strong>{t("暂无批准请求")}</strong>
+        <small>当 AI 申请执行高风险命令、修改受限目录或跨项目操作时，待确认与历史审批记录会显示在这里。</small>
+      </div>
+    )}
+    {requests.length > 0 && (
+      <div className="permission-review-list">
+        {requests.map((row:Request)=><RequestDetails key={row.id} row={row} busy={!!busy} onDecide={(r,d,n,x)=>void decide(r,d,n,x)}/>)}
+      </div>
+    )}
+  </div>;
 }

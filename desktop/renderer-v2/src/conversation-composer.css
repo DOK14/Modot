@@ -74,20 +74,21 @@
   opacity: 0;
 }
 .restored-legacy .composer-run-status[data-state]{
-  display:inline-flex;align-items:center;flex:0 1 auto;gap:5px;min-width:0;max-width:52%;
-  padding:1px 8px;border:1px solid var(--accent-border);border-radius:var(--radius-full);
-  color:var(--accent-text);
-  background:var(--accent-subtle);
+  display:inline-flex;align-items:center;flex:0 0 auto;gap:5px;min-width:0;max-width:100%;
+  padding:1px 8px;border:1px solid var(--success-border);border-radius:var(--radius-full);
+  color:var(--success-text);
+  background:var(--success-subtle);
   font-size:var(--text-xs);font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap;
 }
-.restored-legacy .composer-run-status[data-state=running]{color:var(--accent-text);background:var(--accent-subtle);border-color:var(--accent-border)}
+.restored-legacy .composer-run-status[data-state=running]{color:var(--success-text);background:var(--success-subtle);border-color:var(--success-border)}
 .restored-legacy .composer-run-status[data-state=waiting],
-.restored-legacy .composer-run-status[data-state=reconnecting]{color:var(--warning-text);background:var(--warning-subtle);border-color:var(--warning-border)}
+.restored-legacy .composer-run-status[data-state=reconnecting],
+.restored-legacy .composer-run-status[data-state=paused]{color:var(--warning-text);background:var(--warning-subtle);border-color:var(--warning-border)}
 .restored-legacy .composer-run-status[data-state=failed]{color:var(--danger-text);background:var(--danger-subtle);border-color:var(--danger-border)}
 .restored-legacy .composer-run-status[data-state] > span:last-child{overflow:hidden;text-overflow:ellipsis}
 .restored-legacy .composer-run-mark{position:relative;display:grid;place-items:center;width:12px;height:12px;flex:none}
 .restored-legacy .composer-run-mark svg{width:12px;height:12px}
-.restored-legacy :is([data-state=running],[data-state=waiting],[data-state=failed]) > .composer-run-mark::before{
+.restored-legacy :is([data-state=running],[data-state=waiting],[data-state=paused],[data-state=failed]) > .composer-run-mark::before{
   content:"";width:10px;height:10px;border:1px solid currentColor;border-radius:var(--radius-full);
 }
 .restored-legacy [data-state=running] > .composer-run-mark::before{width:5px;height:5px;background:currentColor}

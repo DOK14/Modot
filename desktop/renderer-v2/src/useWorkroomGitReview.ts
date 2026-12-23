@@ -47,6 +47,8 @@ export function useWorkroomGitReview({
     queryKey: ["git-head", workspace],
     queryFn: () => api(base + "/git?view=head"),
     enabled: visible && !!workspace,
+    staleTime: 4000,
+    placeholderData: (prev) => prev,
     refetchInterval: visible ? 5000 : false,
   });
   const headKey = gitHead.data?.available ? `${gitHead.data.branch}:${gitHead.data.head ?? ""}` : "";

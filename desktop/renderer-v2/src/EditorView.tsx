@@ -28,10 +28,10 @@ const selectLineByNumber = lineNumbers({
     },
   },
 });
+import { normalizeEditorText } from './editorText';
+export { normalizeEditorText };
 // 记录选区、滚动坐标和可视区起点。旧记录只有坐标时仍可恢复。
 export type EditorPosition={anchor:number;head:number;top:number;left:number;viewportAnchor?:number;viewportMargin?:number};
-// Editor offsets and selections are measured against CodeMirror's LF document.
-export const normalizeEditorText=(value:string)=>value.replace(/\r\n?/g,"\n");
 // `WorkroomPage.tsx` 提供当前标签的草稿、字号、定位和保存选区回调，`Panels.tsx` 负责懒加载。
 export function EditorView({
   editorRef,

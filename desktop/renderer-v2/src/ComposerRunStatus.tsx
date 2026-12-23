@@ -6,7 +6,7 @@ import type { EventRow, Runtime } from "./generated";
 import { UiIcon } from "./UiIcon";
 
 export type Status = {
-  kind: "running" | "reconnecting" | "waiting" | "failed";
+  kind: "running" | "reconnecting" | "waiting" | "paused" | "failed";
   label: UiMessage;
   modelName?: string;
   attempt?: number;
@@ -228,16 +228,20 @@ export function presentRunStatus({ runtime, end, events, runtimeReadFailed, awai
   const phase = end ? end.status : runtime?.state;
   const runId = runtime?.run_id;
 
+  const endWhy = typeof end?.why === "string" && end.why.trim() ? end.why.trim() : undefined;
+
   if (phase === "success" || phase === "completed") return;
   if (phase === "failed" || phase === "error" || phase === "paused") {
     const provider = runId ? providerStatus(events, runId, end, phase) : undefined;
     if (provider?.kind === "failed") return provider;
-    return phase === "paused" ? { kind: "waiting", label: "本轮已暂停" } : { kind: "failed", label: "本轮运行失败" };
+    return phase === "paused"
+      ? { kind: "paused", label: "本轮已暂停", detail: endWhy }
+      : { kind: "failed", label: "本轮运行失败", detail: endWhy };
   }
-  if (phase === "interrupted") return { kind: "waiting", label: "本轮已中断" };
+  if (phase === "interrupted") return { kind: "waiting", label: "本轮已中断", detail: endWhy };
   if (phase === "needs_human") return { kind: "waiting", label: "等待回应" };
-  if (phase === "stuck") return { kind: "failed", label: "本轮执行受阻" };
-  if (phase === "budget") return { kind: "waiting", label: "本轮达到运行上限" };
+  if (phase === "stuck") return { kind: "failed", label: "本轮执行受阻", detail: endWhy };
+  if (phase === "budget") return { kind: "waiting", label: "本轮达到运行上限", detail: endWhy };
   if (end) return unconfirmed;
 
   if (runtimeReadFailed) return runtime?.active ? unconfirmed : undefined;
@@ -305,7 +309,7 @@ export function ComposerFeedback({ runtime, end, events, runtimeReadFailed, awai
     return () => window.clearInterval(timer);
   }, [liveStartedAtMs]);
   const statusText = visibleStatus ? formatStatusSummary(visibleStatus, elapsedSec, t) : undefined;
-  const statusDetail = visibleStatus?.kind === "failed" && visibleStatus.detail ? visibleStatus.detail : undefined;
+  const statusDetail = visibleStatus?.detail ? visibleStatus.detail : undefined;
   const message = error || notice;
   const resumeHint = canResumeRun
     ? t(resumingRun ? "正在恢复…" : "点击 ▶ 继续原任务，或输入新消息")

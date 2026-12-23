@@ -64,13 +64,22 @@ function childEnv() {
     env.HARNESS_MODELS = path.join(env.HARNESS_DATA, 'models.json')
     env.HARNESS_CREDS = path.join(env.HARNESS_DATA, 'credentials.env')
     env.PYTHONNOUSERSITE = "1"
+    env.PYTHONUTF8 = "1"
+    env.PYTHONIOENCODING = "utf-8"
     env.HARNESS_GIT = path.join(process.resourcesPath, "app.asar.unpacked", "git", "cmd", "git.exe")
   }
   env.HARNESS_ATLAS_NODE = process.execPath
   env.HARNESS_ATLAS_NODE_MODE = 'electron'
   return env
 }
-const PORT = Number(process.env.HARNESS_PORT || 18791)
+function resolveDefaultPort() {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'))
+    if (Number.isInteger(pkg.defaultPort) && pkg.defaultPort > 0) return pkg.defaultPort
+  } catch {}
+  return 8788
+}
+const PORT = Number(process.env.HARNESS_PORT || resolveDefaultPort())
 const compiledCore = !app.isPackaged && process.env.HARNESS_COMPILED_CORE
   ? path.resolve(process.env.HARNESS_COMPILED_CORE) : null
 
@@ -161,10 +170,24 @@ const lifecycle = require('./lifecycle-v2.cjs')({
     else wakeFromEfficiency()
   },
 })
+const { createUpdater } = require('./app-updater.cjs')
+const appUpdater = createUpdater({
+  desktopDir: __dirname,
+  userDataDir: app.getPath('userData'),
+  openPath: filePath => shell.openPath(filePath),
+  showItemInFolder: filePath => shell.showItemInFolder(filePath),
+  openExternal: url => shell.openExternal(url),
+  onStateChange: state => {
+    if (win && !win.isDestroyed()) {
+      try { win.webContents.send('workbench:app-update-state', state) } catch {}
+    }
+  },
+})
 const bridge = require('./bridge-v2.cjs')({getWindow:()=>win,port:PORT,readToken,root:ROOT,
   packageRoot:app.isPackaged ? appDir() : ROOT, dataRoot:path.dirname(tokenFile()),reconnectBackend,isQuitting:()=>quitting,
   attachOwnedChild,
-  closeBehavior:lifecycle.closeBehavior,displayLanguage:lifecycle.displayLanguage,interfaceZoom:lifecycle.interfaceZoom,chromeTheme:lifecycle.chromeTheme})
+  closeBehavior:lifecycle.closeBehavior,displayLanguage:lifecycle.displayLanguage,interfaceZoom:lifecycle.interfaceZoom,chromeTheme:lifecycle.chromeTheme,
+  appUpdate: command => appUpdater.handleCommand(command)})
 if (app.isPackaged) app.on('second-instance', lifecycle.show)
 
 // ★ 这个应用只访问 127.0.0.1，不该走系统代理。
@@ -378,6 +401,7 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
+  appUpdater.scheduleStartupCheck()
   if (compiledCore && (!process.env.HARNESS_DATA || !process.env.HARNESS_USER_DATA)) {
     bootError = '编译后端测试需要单独指定数据目录与 Electron 配置目录。'
     createWindow()
@@ -463,6 +487,7 @@ app.on('before-quit', event => {
         })
       }
       lifecycle?.dispose()
+      appUpdater?.dispose()
       cleanupDone = true
       // 第二次 quit 放行 Electron 的原始退出流程。
       app.quit()

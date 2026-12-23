@@ -29,7 +29,7 @@ export function EditorView(
 ) {
   return (
     <PanelBoundary>
-      <Suspense fallback={<p>加载编辑器…</p>}>
+      <Suspense fallback={<div className="panel-lazy-loading" role="status"><span className="workroom-loading-pill"><i className="workroom-loading-dot" aria-hidden="true"/>加载编辑器…</span></div>}>
         <Editor {...props} />
       </Suspense>
     </PanelBoundary>
@@ -61,7 +61,7 @@ export function TerminalPane(
 ) {
   return (
     <PanelBoundary>
-      <Suspense fallback={<p>加载终端…</p>}>
+      <Suspense fallback={<div className="panel-lazy-loading" role="status"><span className="workroom-loading-pill"><i className="workroom-loading-dot" aria-hidden="true"/>加载终端…</span></div>}>
         <Terminal {...props} />
       </Suspense>
     </PanelBoundary>
@@ -72,7 +72,7 @@ export function DebugPane(
 ) {
   return (
     <PanelBoundary>
-      <Suspense fallback={<p>加载调试器…</p>}>
+      <Suspense fallback={<div className="panel-lazy-loading" role="status"><span className="workroom-loading-pill"><i className="workroom-loading-dot" aria-hidden="true"/>加载调试器…</span></div>}>
         <Debug {...props} />
       </Suspense>
     </PanelBoundary>

@@ -71,6 +71,8 @@ export function useWorkroomRuntime({
     queryKey: ["checks", workspace],
     queryFn: () => api(base + "/checks"),
     enabled: visible && !!workspace,
+    staleTime: 2000,
+    placeholderData: (prev) => prev,
     refetchInterval: visible ? 2000 : false,
   });
   const currentRun = selectedRun?.workspaceId === workspaceId
@@ -173,6 +175,19 @@ export function useWorkroomRuntime({
       showTool("terminal");
       await refresh();
     } catch (error) {
+      // 若工作区已有运行中终端，刷新并自动切回该活跃终端，避免用户被拦在空白面板。
+      try {
+        const res = await api<{ processes?: (ProcessRun & { started?: number })[] }>(base + "/terminals");
+        const active = (res.processes ?? [])
+          .filter(p => p.kind === "terminal" && (p.state === "running" || p.state === "starting"))
+          .sort((a, b) => (b.started ?? 0) - (a.started ?? 0))[0];
+        if (active) {
+          setSelectedRun(active);
+          showTool("terminal");
+          await refresh();
+          return;
+        }
+      } catch {}
       fail(error);
     }
   }

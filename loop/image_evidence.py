@@ -283,9 +283,6 @@ def for_submission(messages, question, images, attachment_ids=()):
     if images:
         content = question.content
         blocks = [dict(type="text", text=content)] if isinstance(content, str) else list(content)
-        # Keep the source actions on the merged wire row for the local receipt ledger.
-        current.context_parts += tuple(("imageAction", image.image_action["id"])
-                                       for image in images if image.image_action)
         for image in images:
             blocks.extend(image.content)
         current.content = blocks
@@ -297,17 +294,6 @@ def _part_url(part):
         image = part.get("image_url")
         if isinstance(image, dict) and isinstance(image.get("url"), str):
             return image["url"]
-
-
-def request_image_actions(body):
-    """Local message annotations follow projection and never enter provider JSON."""
-    included = set()
-    for index, message in enumerate(body["messages"]):
-        content = message.get("content")
-        if isinstance(content, list) and any(_part_url(part) for part in content):
-            included.update(value for kind, value in getattr(body, "parts", {}).get(index, ())
-                            if kind == "imageAction")
-    return included
 
 
 def request_image_urls(messages):
@@ -326,7 +312,7 @@ def confirm_model_images(emit, requested, messages, role, *, input_images=None):
         marker = getattr(message, "image_action", None)
         if (marker and not marker.get("confirmed") and marker["id"] not in confirmed
                 and isinstance(message.content, list)
-                and any((url := _part_url(part)) and (input_images is None or marker["id"] in input_images)
+                and any((url := _part_url(part)) and (input_images is None or url in input_images)
                         for part in message.content)):
             if marker.get("attachment"):
                 emit("attachment_input", attachmentId=marker["id"], run_id=marker["run"], role=role, bytes=marker["bytes"])

@@ -1,5 +1,3 @@
-// 通过宿主管理私库导入的 SSH 身份，界面使用身份状态和公钥。
-// 主要引用方包括 `RepositoryImportHelp.tsx`。
 import {useState} from "react";
 import {api} from "./client";
 import {useUiLanguage} from "./UiLanguage";

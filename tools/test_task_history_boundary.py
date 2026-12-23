@@ -158,8 +158,6 @@ class TaskHistoryBoundaryTests(unittest.TestCase):
                         self.assertEqual(task_input.classify(text, checkpoint), "select")
 
     def test_recent_public_dialogue_keeps_multi_turn_history_unfinished_runs_and_respects_scope(self):
-        from unittest.mock import patch
-
         with tempfile.TemporaryDirectory() as folder:
             directory = Path(folder)
             rows = [
@@ -189,8 +187,13 @@ class TaskHistoryBoundaryTests(unittest.TestCase):
             checkpoint = dict(run_id="r4", status="success", public_reply_persisted=True,
                               final="在的，有什么我可以帮你的？",
                               taskInput={"id": "r4", "userMessageSeq": 10, "readBindings": {"repo": "v1"}})
-            with patch("loop.projects.retained_run_reads", side_effect=lambda _d, rid, role: scopes.get((rid, role))):
-                entries = task_input.recent_public_dialogue(checkpoint, directory, exclude_run_ids={"r5"})
+            snapshots = directory / "context-requests"
+            snapshots.mkdir()
+            for (run, role), bindings in scopes.items():
+                resources = [dict(id=rid, pathVersion=version) for rid, version in bindings.items()]
+                snapshot = dict(runId=run, role=role, resourceScope=dict(resources=resources))
+                (snapshots / f"{run}-1.json").write_text(json.dumps(snapshot), encoding="utf-8")
+            entries = task_input.recent_public_dialogue(checkpoint, directory, exclude_run_ids={"r5"})
             self.assertEqual(len(entries), 4)
             rendered = task_input.render_recent_dialogue(entries, {"repo": "v1"})
             data = json.loads(rendered)["近期公开对话"]

@@ -1,17 +1,19 @@
 {
-  "name": "modot-public-preview",
-  "version": "1.1.4",
+  "name": "harness-desktop",
+  "version": "0.2.0-agent-first.1",
   "private": true,
-  "description": "A customizable desktop AI agent with project workrooms, replaceable memory, and specialist task cores.",
+  "license": "SEE LICENSE IN ../LICENSE",
+  "description": "harness 桌面应用 —— 外壳。内核是 Python（bin/server.py），这里只做界面。",
   "main": "main.js",
   "scripts": {
     "setup:v2": "npm --prefix renderer-v2 ci",
     "build:v2": "npm --prefix renderer-v2 run build",
     "start": "npm run build:v2 && node launch.cjs",
     "prepare:python": "node scripts/prepare-python.cjs",
-    "pack": "node scripts/build-release.cjs --dir",
-    "dist": "node scripts/build-release.cjs --nsis --signed",
-    "dist:local": "node scripts/build-release.cjs --nsis"
+    "pack": "npm run build:v2 && node scripts/build-release.cjs --dir",
+    "dist": "npm run build:v2 && node scripts/build-release.cjs --nsis",
+    "dist:pilot": "node scripts/build-release.cjs --pilot --nsis",
+    "dist:clihub": "node clihub/build-clihub.cjs --nsis"
   },
   "devDependencies": {
     "electron": "^45.0.0",
@@ -19,7 +21,5 @@
     "@types/node": "24.19.2",
     "undici-types": "7.24.6"
   },
-  "productName": "Modot Preview",
-  "author": "Modot contributors",
-  "license": "SEE LICENSE IN LICENSE"
+  "pilotVersion": "0.2.0-pilot.21"
 }

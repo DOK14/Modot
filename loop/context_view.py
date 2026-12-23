@@ -216,11 +216,17 @@ def enabled(session, role):
     return role == 'executor' and getattr(session, 'executor_core', None) is not None
 
 
-def _scopes(session):
+def _live_scope(session):
     from . import projects, workbench as W
     try:
-        live = projects.scope(Path(session.dir).name)
+        return projects.scope(Path(session.dir).name)
     except W.Problem:
+        return None
+
+
+def _scopes(session):
+    live = _live_scope(session)
+    if live is None:
         return None, None, None
     # 仅按可读资料（id, path）定界，避免用户把权限从 ask 升到 full（仅放宽 write/execute）时作废工作摘要与压缩检查点。
     grants = sorted((r['id'], r.get('path'))
@@ -232,16 +238,75 @@ def _scopes(session):
 
 def _legacy_scopes(session):
     """兼容 1.0.0 旧版摘要/检查点：按原 (id, path, permission, write, execute) 五元组计算范围指纹。"""
-    from . import projects, workbench as W
-    try:
-        live = projects.scope(Path(session.dir).name)
-    except W.Problem:
+    live = _live_scope(session)
+    if live is None:
         return None, None, None
     grants = sorted((r['id'], r.get('path'), r.get('permission'), bool(r.get('write')), bool(r.get('execute')))
                     for r in live['resources'])
     captured = getattr(session, 'context_scope', {}) or {}
     history = fingerprint([Path(session.dir).name, live.get('projectId'), grants, captured.get('plugins', [])])
     return fingerprint([getattr(session, 'task_input', {}).get('id'), grants]), history, grants
+
+
+def _partition_read_grants(resources):
+    non_att = sorted(
+        (r['id'], r.get('path'))
+        for r in resources
+        if isinstance(r, dict) and 'id' in r and r.get('permission') == 'read' and r.get('kind') != 'attachment'
+    )
+    att = {
+        (r['id'], r.get('path'))
+        for r in resources
+        if isinstance(r, dict) and 'id' in r and r.get('permission') == 'read' and r.get('kind') == 'attachment'
+    }
+    return non_att, att
+
+
+def _additive_attachment_scope_compatible(session, row, live, *, for_history=False):
+    """核验仅新增会话附件时的摘要兼容性：非附件可读资料须完全一致，且旧附件不得撤销或改路径。"""
+    if not isinstance(live, dict) or not isinstance(live.get('resources'), list):
+        return False
+    record = committed_record(session, row.get('checkpointId'))
+    if record.get('role') != 'executor' or record.get('workSummary') != row:
+        return False
+    old_scope = record.get('resourceScope') or {}
+    old_resources = old_scope.get('resources')
+    if not isinstance(old_resources, list):
+        return False
+    old_non_att, old_att = _partition_read_grants(old_resources)
+    live_non_att, live_att = _partition_read_grants(live['resources'])
+    if old_non_att != live_non_att or not old_att.issubset(live_att):
+        return False
+    current = getattr(session, 'context_scope', {}) or {}
+    if (old_scope.get('projectId') != live.get('projectId')
+            or old_scope.get('plugins', []) != current.get('plugins', [])):
+        return False
+    old_read_grants = sorted(
+        (r['id'], r.get('path'))
+        for r in old_resources if isinstance(r, dict) and 'id' in r and r.get('permission') == 'read'
+    )
+    old_legacy_grants = sorted(
+        (r['id'], r.get('path'), r.get('permission'), bool(r.get('write')), bool(r.get('execute')))
+        for r in old_resources if isinstance(r, dict) and 'id' in r
+    )
+    if for_history:
+        if 'historyScope' in row:
+            expected_new = fingerprint([
+                Path(session.dir).name, old_scope.get('projectId'), old_read_grants, old_scope.get('plugins', []),
+            ])
+            expected_old = fingerprint([
+                Path(session.dir).name, old_scope.get('projectId'), old_legacy_grants, old_scope.get('plugins', []),
+            ])
+            return row['historyScope'] in (expected_new, expected_old)
+        return row.get('scope') in (
+            fingerprint([record.get('runId'), old_read_grants]),
+            fingerprint([record.get('runId'), old_legacy_grants]),
+        )
+    task_id = getattr(session, 'task_input', {}).get('id')
+    return row.get('scope') in (
+        fingerprint([task_id, old_read_grants]),
+        fingerprint([task_id, old_legacy_grants]),
+    )
 
 
 def _legacy_record_compatible(session, row, live_read_grants, *, for_history=False):
@@ -306,6 +371,8 @@ def _state(session):
             return row
         if _legacy_record_compatible(session, row, read_grants, for_history=False):
             return row
+        if _additive_attachment_scope_compatible(session, row, _live_scope(session), for_history=False):
+            return row
     except (OSError, ValueError, TypeError, AttributeError):
         pass
     return {}
@@ -338,7 +405,9 @@ def _same_history_scope(session, row, history_scope, grants):
         _, legacy_history, _ = _legacy_scopes(session)
         if legacy_history is not None and row['historyScope'] == legacy_history:
             return True
-        return _legacy_record_compatible(session, row, grants, for_history=True)
+        if _legacy_record_compatible(session, row, grants, for_history=True):
+            return True
+        return _additive_attachment_scope_compatible(session, row, _live_scope(session), for_history=True)
     # Previously committed checkpoints bind resources to the original task ID.
     key = (fingerprint(row),history_scope)
     if getattr(session,'_verified_history_scope',None) == key:
@@ -359,6 +428,9 @@ def _same_history_scope(session, row, history_scope, grants):
     if _legacy_record_compatible(session, row, grants, for_history=True):
         session._verified_history_scope = key
         return True
+    if _additive_attachment_scope_compatible(session, row, _live_scope(session), for_history=True):
+        session._verified_history_scope = key
+        return True
     return False
 
 
@@ -376,6 +448,8 @@ def checkpoint(session, source):
             task, history, grants = _scopes(session)
             if row['scope'] == task:
                 return dict(row,sourceCount=cutoff)
+            if _additive_attachment_scope_compatible(session, row, _live_scope(session), for_history=False):
+                return dict(row, sourceCount=cutoff, scope=task, historyScope=history)
             if 'messageStart' not in getattr(session,'task_input',{}) and _same_history_scope(session,row,history,grants):
                 return dict(row,sourceCount=cutoff,scope=task,historyScope=history,runtime={},toolResults={})
     except (OSError, ValueError, KeyError, TypeError):
@@ -886,16 +960,34 @@ def summarize(provider, session, role, body, should_stop, capacity=0, *, retain_
     positions = getattr(body,'source_positions',{})
     if not positions:
         positions = getattr(session,'_context_view_positions',(None,{}))[1]
-    boundaries = _summary_boundaries(code_receipts(session,body),capacity,positions,retain_tokens=retain_tokens)
+    receipt_body = code_receipts(session, body)
     # project() already inserted the verified checkpoint. On a second pass
     # use this pass's candidate, not the older pointer still on disk.
     base = getattr(body, 'work_summary', None) or checkpoint(session, source)
     start = base['sourceCount'] if base and base.get('summaryFormat') == H.FORMAT else 0
-    if start:
-        boundaries = [end for end in boundaries if positions[end - 1] >= start]
+
+    def _pick_boundaries(retain):
+        found = _summary_boundaries(receipt_body, capacity, positions, retain_tokens=retain)
+        if start:
+            found = [end for end in found if positions[end - 1] >= start]
+        return found
+
+    boundaries = _pick_boundaries(retain_tokens)
+    if not boundaries and (retain_tokens is None or retain_tokens > 0):
+        # 当最近一轮或大工具组本身超过 retainTokens 时，逐档放松尾部保留量（始终保留 currentSend），
+        # 避免预检压缩卡在“没有可提炼的旧工作结论”。
+        base_retain = (int((capacity or sum(H.measure(receipt_body)['nodes'])) * .16)
+                       if retain_tokens is None else retain_tokens)
+        for relaxed in (base_retain // 2, base_retain // 4, 0):
+            if relaxed >= base_retain:
+                continue
+            boundaries = _pick_boundaries(relaxed)
+            if boundaries:
+                break
     if not boundaries:
         raise HistoryCapacityBlocked('context_blocked: 没有可提炼的旧工作结论，当前输入不能安全缩减')
     recoveries = 0
+    capacity_clipped = False
     while True:
         end = boundaries[-1]
         # Summarize the actual old prefix, including tool evidence and scripts;
@@ -925,30 +1017,84 @@ def summarize(provider, session, role, body, should_stop, capacity=0, *, retain_
             wire = code_receipts(session,provider._body(msgs,tools))
             meter = H.measured(provider,wire,capacity)
             if capacity and meter['tokens'] >= capacity:
+                if tools and meter['source'] == 'unmeasured_input_bound':
+                    # 若仅 system + tools + SUMMARY_INSTRUCTION 就已达到冷上界（任何边界都不可能放下），
+                    # 直接去掉不参与摘要调用的 tools，避免把有效历史一路对半裁成 1 条消息。
+                    base_msgs = [msgs[0], msgs[-1]] if msgs and msgs[0].role in ('system', 'developer') else [msgs[-1]]
+                    fixed_wire = code_receipts(session, provider._body(base_msgs, tools))
+                    if H.measured(provider, fixed_wire, capacity)['tokens'] >= capacity:
+                        no_tools_wire = code_receipts(session, provider._body(msgs, []))
+                        if H.measured(provider, no_tools_wire, capacity)['tokens'] < meter['tokens']:
+                            tools = []
+                            wire = no_tools_wire
+                            meter = H.measured(provider, wire, capacity)
+            if capacity and meter['tokens'] >= capacity:
                 if len(boundaries)==1:
-                    raise HistoryCapacityBlocked('context_blocked: 最小工作结论输入仍超限，原始记录保留')
-                if meter['source']=='unmeasured_input_bound':
-                    cost = H._unmeasured_bytes([wire['messages'][-1]],wire.get('tools',[])) + 32
-                    fit = 0
-                    for i,message in enumerate(wire['messages'][:end],1):
-                        cost += H._unmeasured_bytes([message],[])
-                        if cost>=capacity:
-                            break
-                        fit = i
-                    smaller = [b for b in boundaries if b<=fit]
-                    if 0<len(smaller)<len(boundaries):
-                        boundaries = smaller
-                        continue
-                boundaries = boundaries[:max(1,len(boundaries)//2)]
-                continue
+                    if tools:
+                        no_tools_wire = code_receipts(session, provider._body(msgs, []))
+                        if H.measured(provider, no_tools_wire, capacity)['tokens'] < capacity:
+                            tools = []
+                            wire = no_tools_wire
+                            meter = H.measured(provider, wire, capacity)
+                    if meter['tokens'] >= capacity:
+                        raise HistoryCapacityBlocked('context_blocked: 最小工作结论输入仍超限，原始记录保留')
+                else:
+                    capacity_clipped = True
+                    if meter['source']=='unmeasured_input_bound':
+                        # 与 H.measured() 统一使用 _cold_token_bound（避免中文按 UTF-8 3 字节过度裁切），
+                        # 并在已有已测 system+tools overhead 时复用该上界。
+                        from .context_manager import dialogue_meter_for, _input_header
+                        overhead = dialogue_meter_for(provider).get('overhead')
+                        wire_msgs = wire['messages']
+                        wire_tools = wire.get('tools', [])
+                        if (isinstance(overhead, dict) and type(overhead.get('tokens')) is int and overhead['tokens'] > 0
+                                and wire_msgs and wire_msgs[0].get('role') == 'system'
+                                and overhead.get('system') == fingerprint(wire_msgs[0])
+                                and isinstance(overhead.get('tools'), list)
+                                and overhead.get('header') == _input_header(wire, include_tools=False)):
+                            unseen_tools = H._unseen(wire_tools, overhead['tools'])
+                            cost = overhead['tokens'] + H._cold_token_bound([wire_msgs[-1]], unseen_tools) + H.COLD_INPUT_OVERHEAD
+                            start_idx = 1
+                            fit = 1 if cost < capacity else 0
+                        else:
+                            cost = H._cold_token_bound([wire_msgs[-1]], wire_tools) + H.COLD_INPUT_OVERHEAD
+                            start_idx = 0
+                            fit = 0
+                        for i in range(start_idx, min(end, len(wire_msgs) - 1)):
+                            cost += H._cold_token_bound([wire_msgs[i]], [])
+                            if cost >= capacity:
+                                break
+                            fit = i + 1
+                        smaller = [b for b in boundaries if b<=fit]
+                        if 0<len(smaller)<len(boundaries):
+                            boundaries = smaller
+                            continue
+                    boundaries = boundaries[:max(1,len(boundaries)//2)]
+                    continue
             from .execution_policy import consume
             consume(session,role)
             reply = provider.chat(msgs,tools,should_stop=should_stop)
+            if tools and getattr(reply, 'tool_calls', None):
+                # 摘要调用携带 tools 以复用 KV Cache；若模型仍误吐 tool_calls，显式以 tool_choice="none" 重试一次。
+                if should_stop and should_stop():
+                    raise Interrupted('用户停止，未提炼工作结论')
+                prev_disable = getattr(session, '_summary_tool_choice_none', False)
+                session._summary_tool_choice_none = True
+                try:
+                    consume(session, role)
+                    retry_reply = provider.chat(msgs, tools, should_stop=should_stop)
+                    reply = retry_reply
+                except ProviderError as retry_err:
+                    if retry_err.kind != 'bad_request':
+                        raise
+                finally:
+                    session._summary_tool_choice_none = prev_disable
         except ProviderError as error:
             if not getattr(error,'context_limit',None):
                 raise
             if recoveries>=3 or len(boundaries)==1:
                 raise HistoryCapacityBlocked('context_blocked: 摘要请求仍超出模型输入窗口') from error
+            capacity_clipped = True
             boundaries = boundaries[:max(1,len(boundaries)//2)]
             recoveries += 1
             session.emit('context_summary_recovery',role=role,attempt=recoveries,
@@ -998,9 +1144,13 @@ def summarize(provider, session, role, body, should_stop, capacity=0, *, retain_
     # Build and validate the projected candidate before committing the pointer.
     candidate = project(session,role,source,work_summary=row)
     if H.measure(candidate)['tokens'] >= H.measure(body)['tokens']:
-        raise HistoryCapacityBlocked('context_blocked: 工作结论没有减少上下文，未采纳')
+        err = HistoryCapacityBlocked('context_blocked: 工作结论没有减少上下文，未采纳')
+        err.attempted_end = end
+        err.summary_tokens = H.message_tokens(dict(role='assistant', content=H.frame(text)))
+        raise err
     candidate.work_summary = row
     candidate.retired_end = end
+    candidate.summary_clipped = capacity_clipped
     return candidate
 
 
@@ -1040,23 +1190,47 @@ def compact(provider, session, role, body, should_stop, capacity, *, policy=None
             prunedToolResults=sum(m.get('role')=='tool' and fingerprint(m) in result.work_summary['toolResults']
                 for m in session._context_view_source['messages']))
     else:
-        result, strategy = summarize(provider,session,role,trimmed,should_stop,capacity,
-            retain_tokens=0 if overflow else policy['retainTokens']), 'effective-work-checkpoint'
-        # Ordinarily one convergence retry suffices. A cold byte bound can
-        # require several disjoint spans. Each must retire further canonical
-        # history; never publish an intermediate pointer or replay a tool.
-        measured = H.measured(provider,native_receipts(session,result),capacity)
+        initial_retain = 0 if overflow else policy['retainTokens']
+        try:
+            result = summarize(provider, session, role, trimmed, should_stop, capacity, retain_tokens=initial_retain)
+        except HistoryCapacityBlocked as err:
+            if initial_retain <= 0:
+                raise
+            # 仅当放宽到 retain_tokens=0 确实能覆盖更多历史消息且可摘要前缀大于本次摘要开销时才重试，
+            # 避免对膨胀无收益摘要或相同前缀重复调用模型。
+            attempted_end = getattr(err, 'attempted_end', None)
+            if attempted_end is not None:
+                receipt_trimmed = native_receipts(session, trimmed)
+                positions = getattr(trimmed, 'source_positions', None) or getattr(session, '_context_view_positions', (None, {}))[1]
+                wider = _summary_boundaries(receipt_trimmed, capacity, positions, retain_tokens=0)
+                if not wider or wider[-1] <= attempted_end:
+                    raise
+                summary_tokens = getattr(err, 'summary_tokens', 0)
+                first_idx = 1 if receipt_trimmed['messages'] and receipt_trimmed['messages'][0].get('role') in ('system', 'developer') else 0
+                wider_tokens = sum(H.measure(receipt_trimmed)['nodes'][first_idx:wider[-1]])
+                if summary_tokens and wider_tokens <= summary_tokens:
+                    raise
+            result = summarize(provider, session, role, trimmed, should_stop, capacity, retain_tokens=0)
+        strategy = 'effective-work-checkpoint'
+        # Ordinarily one convergence retry suffices. A cold byte bound or a long
+        # uncompacted history can require several disjoint spans. Each must retire
+        # further canonical history; never publish an intermediate pointer or replay a tool.
+        measured = H.measured(provider, native_receipts(session, result), capacity)
         retries = 0
         while not input_budget.fits_after_compaction(result, measured['tokens'], policy, capacity):
-            if retries and measured['source'] != 'unmeasured_input_bound':
+            clipped = bool(getattr(result, 'summary_clipped', False))
+            max_retries = 6 if (clipped or measured['source'] == 'unmeasured_input_bound') else 2
+            if retries >= max_retries:
                 raise HistoryCapacityBlocked('context_blocked: 两次历史摘要后仍超过 DSH 触发阈值，原始记录保留')
             previous_cut = result.work_summary['sourceCount']
-            result = summarize(provider,session,role,result,should_stop,capacity,
-                retain_tokens=0 if overflow or measured['source']=='unmeasured_input_bound' else policy['retainTokens'])
+            next_retain = (policy['retainTokens']
+                           if (clipped and not overflow and measured['source'] != 'unmeasured_input_bound' and retries == 0)
+                           else 0)
+            result = summarize(provider, session, role, result, should_stop, capacity, retain_tokens=next_retain)
             if result.work_summary['sourceCount'] <= previous_cut:
                 raise HistoryCapacityBlocked('context_blocked: 历史切口没有前移，原始记录保留')
             retries += 1
-            measured = H.measured(provider,native_receipts(session,result),capacity)
+            measured = H.measured(provider, native_receipts(session, result), capacity)
     return _handoff(session, role, body, result, policy, strategy, checkpoint_id)
 
 

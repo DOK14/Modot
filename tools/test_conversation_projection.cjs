@@ -245,6 +245,90 @@ const mixedTurnSteps = groupConversationSteps(project([
   {seq:3,run_id:'b',act:'action',tool:'run_project_check',state:'running',action_id:'next',turn:2},
 ]));
 assert.deepEqual(Array.from(mixedTurnSteps, group=>group.items.length),[2,1]);
+
+// Project the same action/start/tool sequence used by the chat, including generated notes.
+const desktopRows = rows => readableProcess(project(rows.map((row,i) =>
+  ({seq:i+1,act:'action',role:'executor',state:'completed',run_id:'desktop',...row}))));
+const desktopStep = (id, turn, target, extra={}) => ({
+  action_id:id, turn, tool:'desktop_act', args:{target_id:target}, ...extra,
+});
+const desktopGroups = rows => groupConversationSteps(desktopRows(rows), () => true);
+const stepsOf = groups => Array.from(groups, g =>
+  Array.from(g.items.filter(i=>!i.event.toolPreludeFallback), i=>i.event.action_id || i.text));
+const generated = turn => ({act:'say',turn,toolPrelude:true,toolPreludeFallback:true,text:'接下来会执行这批工具操作。'});
+const desktopChain = desktopGroups([
+  generated(1),
+  {tool:'desktop_open_page',turn:1,action_id:'open',approvalRefs:['auto-open'],desktopMeta:{targetId:'tab:A',title:'收件箱'}},
+  generated(2),
+  desktopStep('act',2,'tab:A',{state:'running'}),
+  desktopStep('act',2,'tab:A',{state:'failed',approvalRefs:['auto-act'],desktopMeta:{targetId:'tab:A',errorCode:'control_not_found'}}),
+  desktopStep('act',2,'tab:A',{act:'tool',state:undefined,ok:false}),
+  generated(3),
+  desktopStep('read',3,'tab:A',{tool:'desktop_observe',eventCard:'imageView',approvalRefs:['auto-capture'],desktopMeta:{targetId:'tab:A',title:'正文',imageSent:true}}),
+  desktopStep('other',3,'tab:B',{desktopMeta:{targetId:'tab:B',title:'正文'}}),
+  desktopStep('again',3,'tab:A'),
+  {act:'say',turn:4,toolPrelude:true,text:'我现在核对第二封邮件。'},
+  desktopStep('after',4,'tab:A'),
+  {act:'say',turn:5,text:'已完成。'},
+]);
+assert.deepEqual(stepsOf(desktopChain),[['open','act','read'],['other'],['again'],['我现在核对第二封邮件。'],['after'],['已完成。']]);
+const firstSteps = desktopChain[0].items.filter(item=>item.kind==='activity');
+assert.equal(firstSteps[1].event.state,'failed');
+assert.equal(firstSteps[1].event.desktopMeta.errorCode,'control_not_found');
+assert.deepEqual(firstSteps[1].event.approvalRefs,['auto-act']);
+assert.equal(firstSteps[2].event.desktopMeta.imageSent,true);
+assert.equal(firstSteps[2].event.eventCard,'imageView');
+assert.ok(firstSteps.every(item=>item.event.run_id==='desktop' && item.event.action_id));
+const withDetail = desktopRows([
+  desktopStep('start',1,'win:A'),
+  {act:'agent_thought_chunk',turn:2,text:'核对目标窗口'},
+  generated(2),desktopStep('end',2,'win:A'),
+]);
+const compactDetail = groupConversationSteps(withDetail, () => true);
+assert.equal(compactDetail.length,1);
+assert.deepEqual(Array.from(compactDetail[0].items, i=>i.id),Array.from(withDetail,i=>i.id));
+assert.equal(compactDetail[0].items.find(i=>i.thoughtOnly).explanation,'核对目标窗口');
+assert.equal(groupConversationSteps(withDetail,i=>!i.thoughtOnly).length,3);
+assert.equal(groupConversationSteps(withDetail.map(i=>i.thoughtOnly ? {...i,pendingExplanation:true} : i),()=>true).length,3);
+for (const boundary of [
+  {run_id:'other'}, {role:'reviewer'}, {childId:'sub'}, {agent_id:'sub'},
+  {tool:'desktop_list_targets'}, {args:{}}, {tool:'inspect_code'}, {state:'waiting_approval'},
+  {approvalRefs:['grant'],state:'waiting_approval'}, {tool:'desktop_request_input'}, {tool:'desktop_wait',desktopMeta:{until:'user_resumed'}},
+  {desktopMeta:{ambiguousTargets:[{targetId:'tab:A'},{targetId:'tab:B'}]}},
+]) {
+  const grouped = desktopGroups([desktopStep('first',1,'hwnd:A'),desktopStep('boundary',1,'hwnd:A',boundary),desktopStep('last',1,'hwnd:A')]);
+  assert.deepEqual(stepsOf(grouped),[['first'],['boundary'],['last']],JSON.stringify(boundary));
+}
+console.log('Desktop receipts group consecutive actions by run, actor and target, preserving prose, failures and evidence.');
+
+// Exercise the card itself. A later click must not inherit verification from a previous fill.
+{
+  const Module = require('node:module');
+  const filename = path.join(__dirname,'../desktop/renderer-v2/src/DesktopActivityCards.tsx');
+  const deps = Module.createRequire(filename);
+  const React = deps('react');
+  const {renderToStaticMarkup} = deps('react-dom/server');
+  const card = new Module(filename, module);
+  card.require = name => name === './UiLanguage' ? {useUiLanguage:()=>({t:(s,v)=>s.replace('{n}',v?.n??'')})}
+    : name === '@tanstack/react-query' ? {useQueryClient:()=>({})} : name === './client' ? {} : deps(name);
+  card._compile(buildSync({entryPoints:[filename],bundle:true,platform:'node',format:'cjs',jsx:'automatic',
+    write:false,loader:{'.css':'empty'},external:['react','react/jsx-runtime','./UiLanguage','./client','@tanstack/react-query']}).outputFiles[0].text, filename);
+  const render = (...steps) => renderToStaticMarkup(React.createElement(card.exports.DesktopReceiptCard,{
+    items:desktopRows(steps),active:true,onEvidence(){},
+  }));
+  const fill = desktopStep('fill',1,'win:A',{desktopMeta:{action:'set_value',highlightLabel:'输入内容',valueMatched:true}});
+  const click = desktopStep('click',2,'win:A',{desktopMeta:{action:'invoke',highlightLabel:'点开邮件'}});
+  const unconfirmed = desktopStep('bad',1,'win:A',{state:'failed',desktopMeta:{
+    action:'set_value',valueMatched:false,errorCode:'value_unconfirmed',
+  }});
+  assert.match(render(fill), /输入值已核对/);
+  assert.doesNotMatch(render(fill,click), /输入值已核对|已验证结果/);
+  const retry = render(unconfirmed,click);
+  assert.match(retry,/1 步失败/);
+  assert.match(retry,/未能核对输入值/);
+  assert.doesNotMatch(retry,/输入值不匹配/);
+  assert.match(retry,/已执行.*点开邮件/);
+}
 const checkEvents = [
   {seq:1,run_id:'checks',act:'action',action_id:'check',tool:'run_project_check',state:'running',backgroundPending:true},
   {seq:2,run_id:'checks',act:'action',action_id:'stop',tool:'stop_project_check',state:'completed'},
@@ -410,3 +494,265 @@ assert.equal(afterToolStarts.length, 1);
 assert.equal(afterToolStarts[0].event.action_id, 'a1');
 assert.equal(afterToolStarts[0].explanation, '准备写文件');
 console.log('Transient tool_prepare displays live while streaming args and vanishes cleanly without breaking thought pairing.');
+
+// Stage-aware provider recovery & non-spamming provider_stream_interrupted projection
+const stagedRecovery = project([
+  {seq:1, at:100, run_id:'r-stage', act:'tool_prepare', role:'executor', turn:1, tool:'write_project_file'},
+  {seq:2, at:105, run_id:'r-stage', act:'provider_stream_interrupted', role:'executor', turn:1, retrying:true},
+  {seq:3, at:106, run_id:'r-stage', act:'provider_recovery', role:'executor', requestId:'req-1', state:'waiting', errorKind:'incomplete_stream', stage:'streaming', modelName:'models/gemini-4-neon', attempt:1},
+  {seq:4, at:112, run_id:'r-stage', act:'provider_stream_interrupted', role:'executor', turn:1, retrying:true},
+  {seq:5, at:113, run_id:'r-stage', act:'provider_recovery', role:'executor', requestId:'req-1', state:'waiting', errorKind:'network', requestSent:false, stage:'connecting', attempt:2},
+  {seq:6, at:130, run_id:'r-stage', act:'provider_stream_interrupted', role:'executor', turn:1, retrying:false},
+  {seq:7, at:131, run_id:'r-stage', act:'provider_recovery', role:'executor', requestId:'req-1', state:'exhausted', errorKind:'network', attempt:3},
+]);
+const interruptedItems = stagedRecovery.filter(item => item.event.act === 'provider_stream_interrupted');
+assert.equal(interruptedItems.length, 1, 'repeated stream interrupts in same turn update in place without spamming');
+assert.equal(interruptedItems[0].text, '上次响应中断，未执行其中的工具；已停止自动重试');
+const recoveryItems = stagedRecovery.filter(item => item.event.act === 'provider_recovery');
+assert.equal(recoveryItems.length, 1);
+assert.equal(recoveryItems[0].event.recoveryStartedAt, 106, 'earliest recovery timestamp preserved across retries');
+assert.equal(recoveryItems[0].event.modelName, 'models/gemini-4-neon', 'modelName preserved across updates');
+assert.equal(recoveryItems[0].text, '上游暂不可用，进度已保存');
+assert.equal(stagedRecovery.filter(item => item.event.act === 'tool_prepare').length, 0);
+
+const repeatedDrafts = project(['same', 'same', 'distinct'].flatMap((text, n) => [
+  {seq:2*n+1, run_id:'retry', act:'agent_message_chunk', turn:1, text},
+  {seq:2*n+2, run_id:'retry', act:'provider_stream_interrupted', turn:1, retrying:true},
+]).concat([
+  {seq:7, run_id:'retry', act:'provider_recovery', requestId:'retry', state:'recovered'},
+  {seq:8, run_id:'retry', act:'agent_message_chunk', turn:2, text:'same'},
+  {seq:9, run_id:'retry', act:'provider_stream_interrupted', turn:2, retrying:false},
+]));
+assert.deepEqual(Array.from(repeatedDrafts.filter(x => x.kind === 'message'), x => x.text), ['same', 'distinct', 'same']);
+assert.ok(!repeatedDrafts.some(x => x.text.includes('正在重新请求')));
+
+const waitingLabels = {
+  incomplete_stream: '响应输出中断，正在重试，任务进度保留',
+  no_first_chunk: '请求已发送但未收到首段响应，正在重试，任务进度保留',
+  heartbeat_timeout: '上游仅返回保活无有效输出，正在重试，任务进度保留',
+  rate_limit: '模型服务限流，等待重试，任务进度保留',
+};
+for (const [errorKind, expectedText] of Object.entries(waitingLabels)) {
+  const rows = project([
+    {seq:1, at:200, run_id:'r-kind', act:'provider_recovery', role:'executor', requestId:`req-${errorKind}`, state:'waiting', errorKind},
+  ]);
+  assert.equal(rows[0].text, expectedText);
+}
+const offlineRow = project([
+  {seq:1, at:200, run_id:'r-net', act:'provider_recovery', role:'executor', requestId:'req-net', state:'waiting', errorKind:'network', requestSent:false},
+]);
+assert.equal(offlineRow[0].text, '等待网络恢复，任务进度保留');
+
+// Verify ComposerRunStatus (presentRunStatus + formatStatusSummary) and AgentWaitingPresence (deriveWaitingState)
+function loadRendererModule(entryRel) {
+  const res = buildSync({
+    entryPoints: [path.join(__dirname, '../desktop/renderer-v2/src', entryRel)],
+    bundle: true,
+    write: false,
+    format: 'cjs',
+    platform: 'node',
+    jsx: 'automatic',
+    loader: { '.css': 'empty' },
+    external: ['react', 'react-dom', 'react/jsx-runtime'],
+  });
+  const mod = { exports: {} };
+  const fakeRequire = id => {
+    if (id === 'react' || id === 'react-dom' || id === 'react/jsx-runtime') {
+      return {
+        useEffect: () => {}, useMemo: fn => fn(), useState: v => [typeof v === 'function' ? v() : v, () => {}],
+        createContext: v => ({ Provider: () => null, _v: v }), useContext: () => ({ t: s => s }),
+        forwardRef: fn => fn, memo: fn => fn, createElement: () => null,
+        jsx: () => null, jsxs: () => null, Fragment: () => null,
+      };
+    }
+    throw new Error('Unexpected require: ' + id);
+  };
+  vm.runInNewContext(res.outputFiles[0].text, { module: mod, exports: mod.exports, require: fakeRequire, window: {} });
+  return mod.exports;
+}
+
+const { presentRunStatus, formatStatusSummary } = loadRendererModule('ComposerRunStatus.tsx');
+const { deriveWaitingState } = loadRendererModule('AgentWaitingPresence.tsx');
+const { translator } = loadRendererModule('uiMessages.ts');
+const tZh = translator('zh-CN');
+
+// 1) Waiting for first chunk shows actual model & anchor timestamp
+const waitFirstEvents = [
+  {seq:1, at:1000, run_id:'run-1', act:'user', text:'hello'},
+  {seq:2, at:1001, run_id:'run-1', act:'model_request_sent', role:'executor', requestId:'rq1', attempt:1, modelName:'models/gemini-4-neon'},
+];
+const sFirst = presentRunStatus({ runtime: { run_id: 'run-1', active: true, state: 'running' }, events: waitFirstEvents, runtimeReadFailed: false, awaitingApproval: false });
+assert.equal(sFirst.kind, 'running');
+assert.equal(sFirst.label, '等待首段响应');
+assert.equal(sFirst.modelName, 'models/gemini-4-neon');
+assert.equal(sFirst.startedAtMs, 1001000);
+assert.equal(formatStatusSummary(sFirst, 12, tZh), '等待首段响应 · models/gemini-4-neon · 12 秒');
+
+// 2) Mid-stream interrupt -> retry attempt 2 sent -> both ComposerRunStatus and AgentWaitingPresence stay aligned
+const retrySentEvents = [
+  ...waitFirstEvents,
+  {seq:3, at:1010, run_id:'run-1', act:'provider_recovery', role:'executor', requestId:'rq1', state:'waiting', errorKind:'incomplete_stream', modelName:'models/gemini-4-neon', attempt:1},
+  {seq:4, at:1012, run_id:'run-1', act:'model_request_sent', role:'executor', requestId:'rq1', attempt:2, modelName:'models/gemini-4-neon'},
+];
+const sRetry = presentRunStatus({ runtime: { run_id: 'run-1', active: true, state: 'running' }, events: retrySentEvents, runtimeReadFailed: false, awaitingApproval: false });
+const backoff = presentRunStatus({runtime:{run_id:'run-1', active:true, state:'running'}, events:retrySentEvents.slice(0,-1)});
+assert.equal(backoff.label, '输出中断 · 正在重试');
+assert.equal(backoff.startedAtMs, 1010000);
+assert.equal(sRetry.kind, 'running');
+assert.equal(sRetry.label, '等待首段响应');
+assert.equal(sRetry.attempt, 2);
+assert.equal(sRetry.startedAtMs, 1012000);
+assert.equal(formatStatusSummary(sRetry, 25, tZh), '等待首段响应 · 第 2 次 · models/gemini-4-neon · 25 秒');
+
+const waitPresence = deriveWaitingState({
+  events: retrySentEvents,
+  items: project(retrySentEvents),
+  active: true,
+  runId: 'run-1',
+  runStatus: 'running',
+  hasOutcome: false,
+});
+assert.ok(waitPresence, 'AgentWaitingPresence reappears when retry attempt has been sent');
+assert.equal(waitPresence.phase, 'waiting_model');
+assert.equal(waitPresence.modelLabel, 'models/gemini-4-neon');
+assert.equal(waitPresence.attempt, 2);
+assert.equal(waitPresence.startedAt, 1012000);
+
+// 3) Paused on provider_unavailable displays paused + model + total attempts
+const pausedEvents = [
+  ...retrySentEvents,
+  {seq:5, at:1060, run_id:'run-1', act:'provider_recovery', role:'executor', requestId:'rq1', state:'exhausted', errorKind:'network', modelName:'models/gemini-4-neon', attempt:4},
+  {seq:6, at:1060, run_id:'run-1', act:'provider_unavailable', role:'executor', requestId:'rq1', errorKind:'network', modelName:'models/gemini-4-neon', attempt:4},
+  {seq:7, at:1060, run_id:'run-1', act:'end', role:'executor', status:'paused'},
+];
+const sPaused = presentRunStatus({
+  runtime: { run_id: 'run-1', active: false, state: 'paused' },
+  end: pausedEvents.at(-1),
+  events: pausedEvents,
+  runtimeReadFailed: false,
+  awaitingApproval: false,
+});
+assert.equal(sPaused.kind, 'failed');
+assert.equal(sPaused.label, '已暂停 · 模型服务暂不可用');
+assert.equal(formatStatusSummary(sPaused, undefined, tZh), '已暂停 · 模型服务暂不可用 · 共 4 次 · models/gemini-4-neon');
+
+// 4) Finalized formal reply before `end` lands must NOT resurrect continuing waiting/optical eye
+const finalizedReplyEvents = [
+  {seq:1, at:2000, run_id:'run-2', act:'user', text:'总结一下'},
+  {seq:2, at:2001, run_id:'run-2', act:'model_request_sent', role:'executor', requestId:'rq2', attempt:1, modelName:'models/gemini-4-neon'},
+  {seq:3, at:2003, run_id:'run-2', act:'say', role:'executor', text:'这是正式总结正文，已经完整输出。'},
+];
+assert.equal(
+  deriveWaitingState({
+    events: finalizedReplyEvents,
+    items: project(finalizedReplyEvents),
+    active: true,
+    runId: 'run-2',
+    runStatus: 'running',
+    hasOutcome: false,
+  }),
+  null,
+  'Finalized formal reply before end event must not emit continuing waiting state',
+);
+const preludeEvents = [
+  {seq:1, at:2000, run_id:'run-3', act:'user', text:'查文件'},
+  {seq:2, at:2001, run_id:'run-3', act:'say', role:'executor', toolPrelude:true, text:'我先查看代码。'},
+];
+assert.equal(
+  deriveWaitingState({
+    events: preludeEvents,
+    items: project(preludeEvents),
+    active: true,
+    runId: 'run-3',
+    runStatus: 'running',
+    hasOutcome: false,
+  })?.phase,
+  'continuing',
+  'Tool prelude message before tool call still keeps continuing waiting state',
+);
+
+// 5) ProviderError immediately following provider_recovery(failed) is deduplicated and quota 403 maps cleanly
+const quotaFailEvents = [
+  {seq:1, at:3000, run_id:'run-q', act:'user', text:'继续写报告'},
+  {seq:2, at:3001, run_id:'run-q', act:'model_request_sent', role:'executor', requestId:'rqq', attempt:1, modelName:'claude-fable-5-2'},
+  {seq:3, at:3002, run_id:'run-q', act:'provider_recovery', role:'executor', state:'failed', requestId:'rqq', attempt:1, errorKind:'auth', httpStatus:403, detail:'insufficient_user_quota: Not enough quota'},
+  {seq:4, at:3003, run_id:'run-q', act:'error', error:'ProviderError: 模型接口 HTTP 403（insufficient_user_quota: Not enough quota）'},
+  {seq:5, at:3004, run_id:'run-q', act:'end', status:'error', why:'模型接口 HTTP 403'},
+];
+const quotaItems = project(quotaFailEvents);
+assert.equal(quotaItems.filter(it => it.kind === 'error').length, 0, 'Duplicate ProviderError box should be suppressed when provider_recovery already covered it');
+const quotaRec = quotaItems.find(it => it.event.act === 'provider_recovery');
+assert.ok(quotaRec, 'Expected structured provider_recovery card');
+assert.equal(quotaRec.text, '模型余额或配额不足');
+
+// 6) Attachment-only user event (empty text + attachments) must still project into the timeline
+const attOnlyEvents = [
+  {seq:1, at:4000, run_id:'run-att', act:'user', text:'', attachments:[{id:'a1', name:'粘贴文档.md', mime:'text/markdown', bytes:2400}]},
+  {seq:2, at:4001, run_id:'run-att', act:'say', role:'executor', roleSummary:true, text:'已收到文档。'},
+];
+const attOnlyItems = project(attOnlyEvents);
+const attUser = attOnlyItems.find(it => it.role === 'user');
+assert.ok(attUser, 'Attachment-only user message must not be dropped by timeline projection');
+assert.equal(attUser.text, '');
+assert.equal(attUser.event.attachments?.[0]?.name, '粘贴文档.md');
+
+// 7) model_output_continued across turns (e.g. Grok incomplete_stream confirmation or length continuation)
+// must merge in-place into ONE final reply instead of rendering both turn 8 draft and turn 9 say.
+const contConfirmEvents = [
+  {seq:1, at:5000, run_id:'run-cont1', act:'user', text:'实测一下'},
+  {seq:2, at:5001, run_id:'run-cont1', act:'agent_thought_chunk', role:'executor', turn:8, text:'已获取结果'},
+  {seq:3, at:5002, run_id:'run-cont1', act:'agent_message_chunk', role:'executor', turn:8, text:'「跨会话实测」这条独立分支已经跑完。'},
+  {seq:4, at:5060, run_id:'run-cont1', act:'llm', role:'executor', turn:8, reasoning:'已获取结果'},
+  {seq:5, at:5060, run_id:'run-cont1', act:'model_output_continued', role:'executor', turn:8, chars:18, reason:'incomplete_stream'},
+  {seq:6, at:5065, run_id:'run-cont1', act:'agent_thought_chunk', role:'executor', turn:9, text:'正在核对上一段正文是否完整。'},
+  {seq:7, at:5070, run_id:'run-cont1', act:'say', role:'executor', turn:9, roleSummary:true, t:'16:49:54', model:'grok-4.7', text:'「跨会话实测」这条独立分支已经跑完。'},
+  {seq:8, at:5070, run_id:'run-cont1', act:'end', status:'success'},
+];
+const contConfirmItems = project(contConfirmEvents);
+const contConfirmReplies = contConfirmItems.filter(it => it.kind === 'message' && it.role !== 'user');
+assert.equal(contConfirmReplies.length, 1, 'Incomplete-stream confirmation must render a single merged reply');
+assert.equal(contConfirmReplies[0].text, '「跨会话实测」这条独立分支已经跑完。');
+assert.equal(contConfirmReplies[0].streaming, false);
+assert.equal(contConfirmReplies[0].roleSummary, true);
+assert.equal(contConfirmReplies[0].event.t, '16:49:54');
+assert.equal(contConfirmReplies[0].id, project(contConfirmEvents.slice(0, 3)).find(it => it.kind === 'message' && it.role !== 'user').id,
+  'Finalized continuation reply preserves original streamed item id for zero-jump settling');
+
+// 7b) Length/incomplete continuation where turn 9 streams additional chunks
+const contTailEvents = [
+  {seq:1, at:5100, run_id:'run-cont2', act:'agent_message_chunk', role:'executor', turn:1, text:'第一部分正文'},
+  {seq:2, at:5105, run_id:'run-cont2', act:'model_output_continued', role:'executor', turn:1, chars:6, reason:'length'},
+  {seq:3, at:5106, run_id:'run-cont2', act:'agent_thought_chunk', role:'executor', turn:2, text:'接着补完后半段'},
+  {seq:4, at:5107, run_id:'run-cont2', act:'agent_message_chunk', role:'executor', turn:2, text:'以及第二部分结尾。'},
+  {seq:5, at:5108, run_id:'run-cont2', act:'say', role:'executor', turn:2, roleSummary:true, text:'第一部分正文以及第二部分结尾。'},
+];
+const contTailReplies = project(contTailEvents).filter(it => it.kind === 'message');
+assert.equal(contTailReplies.length, 1, 'Multi-turn continued stream must collapse into one canonical reply');
+assert.equal(contTailReplies[0].text, '第一部分正文以及第二部分结尾。');
+assert.equal(contTailReplies[0].streaming, false);
+
+// 7c) Continuation interrupted by a tool call before final say removes stale pre-tool draft and keeps final say after tool
+const contToolEvents = [
+  {seq:1, at:5200, run_id:'run-cont3', act:'agent_message_chunk', role:'executor', turn:1, text:'先说一半'},
+  {seq:2, at:5201, run_id:'run-cont3', act:'model_output_continued', role:'executor', turn:1, chars:4, reason:'incomplete_stream'},
+  {seq:3, at:5202, run_id:'run-cont3', act:'action', role:'executor', turn:2, action_id:'act-cont', tool:'inspect_code', state:'completed', summary:'核对文件'},
+  {seq:4, at:5203, run_id:'run-cont3', act:'say', role:'executor', turn:3, roleSummary:true, text:'先说一半，核对后完整结论如下。'},
+];
+const contToolItems = project(contToolEvents);
+const contToolReplies = contToolItems.filter(it => it.kind === 'message');
+assert.equal(contToolReplies.length, 1);
+assert.equal(contToolReplies[0].text, '先说一半，核对后完整结论如下。');
+assert.ok(contToolItems.indexOf(contToolReplies[0]) > contToolItems.findIndex(it => it.event.action_id === 'act-cont'),
+  'Final say after intervening tool call must stay ordered after the tool');
+
+// 7d) Continuation ended without say still preserves partial text as non-streaming
+const contAbortedItems = project([
+  {seq:1, at:5300, run_id:'run-cont4', act:'agent_message_chunk', role:'executor', turn:1, text:'截断前内容'},
+  {seq:2, at:5301, run_id:'run-cont4', act:'model_output_continued', role:'executor', turn:1, chars:5, reason:'length'},
+  {seq:3, at:5302, run_id:'run-cont4', act:'end', status:'budget'},
+]);
+assert.equal(contAbortedItems.length, 1);
+assert.equal(contAbortedItems[0].text, '截断前内容');
+assert.equal(contAbortedItems[0].streaming, false);
+
+console.log('Stage-aware recovery projection, ComposerRunStatus, and AgentWaitingPresence checks passed.');

@@ -1,0 +1,16 @@
+const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
+const {transformSync}=require('../desktop/renderer-v2/node_modules/esbuild');
+const box={exports:{}};
+vm.runInNewContext(transformSync(fs.readFileSync('desktop/renderer-v2/src/codeDiff.ts','utf8'),{loader:'ts',format:'cjs'}).code,{module:box,exports:box.exports});
+const {diffLines,splitLines,fullLines}=box.exports;
+const rows=diffLines({text:'--- a/x\n+++ b/x\n@@ -10,2 +20,2 @@\n context\n-++old\n+++new\n\\ No newline at end of file\n'});
+assert.equal(rows[1].oldLine,10);assert.equal(rows[1].newLine,20);
+assert.equal(rows[2].text,'++old');assert.equal(rows[2].oldLine,11);
+assert.equal(rows[3].text,'++new');assert.equal(rows[3].newLine,21);
+assert.equal(rows[4].kind,'notice');
+const split=splitLines(rows);assert.equal(split[2].left.text,'++old');assert.equal(split[2].right.text,'++new');
+const continuation=diffLines({text:'-older\n+newer\n',inHunk:true,oldLineStart:301,newLineStart:407});
+assert.equal(continuation[0].oldLine,301);assert.equal(continuation[1].newLine,407);
+const full=fullLines({text:'partial\r\nnext',view:'after',lineStart:99,columnStart:12,hasMore:true});
+assert.equal(full[0].newLine,99);assert.equal(full[0].text,'partial');assert.equal(full[1].newLine,100);
+console.log('Retained diff line numbers, literal +/- source, split rows, EOF and continuation passed');

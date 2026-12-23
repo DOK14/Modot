@@ -155,11 +155,20 @@ def publish(
             data = text.encode("utf-8")
             if len(data) > 1024 * 1024:
                 raise W.Problem("artifact_limit", "文本成果最多 1 MiB", 413)
-            form = body.get("format", "markdown")
-            if form not in {"markdown", "text"}:
-                raise W.Problem("invalid_format", "成果格式必须是 Markdown 或纯文本")
-            mime = "text/markdown" if form == "markdown" else "text/plain"
-            extension = ".md" if form == "markdown" else ".txt"
+            form = str(body.get("format", "markdown") or "markdown").strip().lower()
+            text_formats = {
+                "markdown": ("text/markdown", ".md"),
+                "md": ("text/markdown", ".md"),
+                "text": ("text/plain", ".txt"),
+                "txt": ("text/plain", ".txt"),
+                "html": ("text/html", ".html"),
+                "svg": ("image/svg+xml", ".svg"),
+                "json": ("application/json", ".json"),
+                "csv": ("text/csv", ".csv"),
+            }
+            if form not in text_formats:
+                raise W.Problem("invalid_format", "成果格式必须是 Markdown、纯文本、HTML、SVG、JSON 或 CSV")
+            mime, extension = text_formats[form]
         if video is None:
             size, digest = len(data), W.digest(data)
         if size > remaining:
@@ -275,6 +284,11 @@ def read_version(ident, aid, vid, download=False, *, media_offset=None):
         result["dataUrl"] = (
             "data:" + version["mime"] + ";base64," + base64.b64encode(data).decode()
         )
+        if version["mime"] == "image/svg+xml":
+            try:
+                result["text"] = data.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                pass
     else:
         result["text"] = data.decode("utf-8-sig")
     return result

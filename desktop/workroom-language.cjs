@@ -1,5 +1,4 @@
 // Semantic queries are tied to an authenticated shell, a mounted checkout and an installed revision.
-// 主要引用方包括 `bridge-v2.cjs`。
 const { Worker } = require('node:worker_threads');
 const path = require('node:path');
 const fs = require('node:fs');

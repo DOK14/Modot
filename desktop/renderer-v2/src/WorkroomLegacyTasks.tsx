@@ -159,7 +159,7 @@ export function WorkroomLegacyHistory({ tasks, defaultPolicy, onHandoff }: {
         <article className={"event " + event.act} key={event.sourceOffset ?? event.seq} data-conversation-item-id={event.sourceOffset ?? event.seq}>
           <small>{event.act === "user" ? t("你") : event.act === "say" ? "Agent" : event.act}{" "}· #{event.seq}</small>
           <Message text={String(event.text || event.question || event.error || event.status ||
-            (timeline ? JSON.stringify(event) : ""))} />
+            (timeline ? JSON.stringify(event) : ""))} preserveLineBreaks={event.act === "user"} />
           {event.act === "needs_human" && <button onClick={tasks.openInbox}>前往待处理，核对授权范围</button>}
         </article>
       ))}

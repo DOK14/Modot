@@ -13,8 +13,8 @@ import "./context-inspection.css";
 
 const pageSize = 20;
 const preferenceFields = [
-  ["facts", "会话事实区头部"],
-  ["skills", "可用技能名称及用途"],
+  ["facts", "自动带入会话背景与项目摘要", "每轮请求附带当前工作目录与基础状态，减少重复交代背景。"],
+  ["skills", "自动告知可用技能列表", "让 AI 了解当前已启用的技能（Skills）及用途，按需自动调用。"],
 ] as const;
 const resourceKinds = new Map([
   ["code", "代码"],
@@ -494,11 +494,13 @@ function NextPreferences({
   id,
   prefs,
   onSaved,
+  onReload,
   onError,
 }: {
   id: string;
   prefs: ContextPreferences;
   onSaved: () => Promise<ContextPreferences>;
+  onReload: () => Promise<void>;
   onError: (e: unknown) => void;
 }) {
   const [scope, setScope] = useState("conversation");
@@ -509,12 +511,13 @@ function NextPreferences({
   const [busy, setBusy] = useState(false);
   const layer =
     prefs.layers[scope === "global" ? 0 : scope === "project" ? 1 : 2];
+  const hasDraft = Object.keys(draft).length > 0;
   // 把当前层草稿与原修订提交给会话偏好接口，成功后用读回的偏好更新基准。
   async function save() {
     if (
       scope !== "conversation" &&
       !confirm(
-        "此变更会影响此范围内的后续运行。偏好不授予任何资源权限。确认保存？",
+        "此修改会影响该范围内的后续对话（不会改动任何目录或文件权限），确认保存？",
       )
     )
       return;
@@ -540,52 +543,77 @@ function NextPreferences({
     }
   }
   return (
-    <fieldset disabled={busy}>
-      <legend>后续运行的系统注入偏好</legend>
-      <label>
-        设置范围{" "}
+    <fieldset className="settings-plain-fieldset context-pref-fieldset" disabled={busy}>
+      <label className="settings-line">
+        <span className="settings-line-copy">
+          <strong>生效范围</strong>
+          <small>仅影响后续发出的请求，不会授予或收回任何目录权限。</small>
+        </span>
         <select
+          aria-label="设置范围"
           value={scope}
           onChange={(e) => {
             setScope(e.target.value);
           }}
         >
-          <option value="conversation">本会话</option>
+          <option value="conversation">仅当前会话</option>
           <option value="project" disabled={!prefs.layers[1]?.scope}>
-            关联项目
+            当前关联项目
           </option>
           <option value="global">全局默认</option>
         </select>
       </label>
-      {preferenceFields.map(([name, label]) => (
-        <label key={name}>
-          {label}{" "}
-          <select
-            aria-label={label + "偏好"}
-            value={
-              draft[name] ??
-              (layer.values[name] === undefined
-                ? "inherit"
-                : layer.values[name]
-                  ? "on"
-                  : "off")
-            }
-            onChange={(e) => setDraft({ ...draft, [name]: e.target.value })}
-          >
-            <option value="inherit">继承</option>
-            <option value="on">开启</option>
-            <option value="off">关闭</option>
-          </select>
-          当前有效：{prefs.effective[name] ? "开启" : "关闭"}（来自
-          {prefs.sources[name]}）
-        </label>
-      ))}
-      <button disabled={!Object.keys(draft).length||prefs.revision!==revision} onClick={save}>
-        保存后续偏好
-      </button>
+      {preferenceFields.map(([name, label, desc]) => {
+        const effectiveOn = !!prefs.effective[name];
+        const sourceText = prefs.sources[name];
+        return (
+          <label className="settings-line" key={name}>
+            <span className="settings-line-copy">
+              <strong>
+                {label}
+                <span className={"settings-inline-badge" + (effectiveOn ? " is-on" : "")}>
+                  当前{effectiveOn ? "开启" : "关闭"}
+                </span>
+              </strong>
+              <small>
+                {desc}{sourceText ? `（当前继承自：${sourceText}）` : ""}
+              </small>
+            </span>
+            <select
+              aria-label={label + "偏好"}
+              value={
+                draft[name] ??
+                (layer.values[name] === undefined
+                  ? "inherit"
+                  : layer.values[name]
+                    ? "on"
+                    : "off")
+              }
+              onChange={(e) => setDraft({ ...draft, [name]: e.target.value })}
+            >
+              <option value="inherit">跟随上级默认</option>
+              <option value="on">开启</option>
+              <option value="off">关闭</option>
+            </select>
+          </label>
+        );
+      })}
       {prefs.revision !== revision && (
-        <p role="alert">偏好已被其他入口修改；草稿保留，刷新核对后再保存。</p>
+        <p role="alert">偏好已在其他位置修改；当前草稿已保留，刷新核对后再保存。</p>
       )}
+      <div className="settings-inline-actions">
+        <button
+          type="button"
+          className={hasDraft ? "primary" : undefined}
+          disabled={!hasDraft || prefs.revision !== revision}
+          onClick={save}
+        >
+          {busy ? "保存中…" : "保存上下文设置"}
+        </button>
+        <button type="button" onClick={() => void onReload()}>
+          刷新核对
+        </button>
+      </div>
     </fieldset>
   );
 }
@@ -600,22 +628,38 @@ export function ContextPreferenceSettings({ id }: { id: string }) {
     enabled: open,
     queryFn: () => api("/api/v2/conversations/threads/" + encodeURIComponent(id) + "/context"),
   });
-  return <details onToggle={event=>setOpen(event.currentTarget.open)}>
-    <summary>上下文偏好</summary>
-    {preferences.isFetching&&!preferences.data&&<p role="status">读取偏好中…</p>}
-    {(error||preferences.error)&&<p role="alert">{error||preferences.error?.message}</p>}
-    {preferences.data&&<NextPreferences key={version} id={id} prefs={preferences.data.preferences}
-      onError={cause=>setError(cause instanceof Error?cause.message:String(cause))}
-      onSaved={async()=>{
-        const result = await preferences.refetch({throwOnError:true});
-        setError("");
-        return result.data!.preferences;
-      }}/>}
-    <button onClick={async()=>{
-      if (preferences.data&&!confirm("重新载入会丢弃未保存的偏好，继续？")) return;
-      const result = await preferences.refetch();
-      if (result.isSuccess){setVersion(value=>value+1);setError("");}
-    }}>重新核对偏好</button>
+  async function reloadPrefs() {
+    if (preferences.data && !confirm("重新载入会丢弃尚未保存的修改，继续？")) return;
+    const result = await preferences.refetch();
+    if (result.isSuccess) {
+      setVersion(value => value + 1);
+      setError("");
+    }
+  }
+  const effective = preferences.data?.preferences?.effective;
+  const prefPill = effective
+    ? (effective.facts && effective.skills ? "已全开" : !effective.facts && !effective.skills ? "已关闭" : "部分开启")
+    : "按需展开";
+  return <details className="settings-disclosure context-pref-disclosure" onToggle={event=>setOpen(event.currentTarget.open)}>
+    <summary>
+      <span className="settings-disclosure-copy">
+        <strong>上下文自动附带内容</strong>
+        <small>控制每轮对话默认附带的背景摘要与可用技能清单</small>
+      </span>
+      <span className="settings-disclosure-pill">{prefPill}</span>
+    </summary>
+    <div className="settings-disclosure-body">
+      {preferences.isFetching&&!preferences.data&&<p role="status">正在读取当前偏好…</p>}
+      {(error||preferences.error)&&<p role="alert">{error||preferences.error?.message}</p>}
+      {preferences.data&&<NextPreferences key={version} id={id} prefs={preferences.data.preferences}
+        onError={cause=>setError(cause instanceof Error?cause.message:String(cause))}
+        onReload={reloadPrefs}
+        onSaved={async()=>{
+          const result = await preferences.refetch({throwOnError:true});
+          setError("");
+          return result.data!.preferences;
+        }}/>}
+    </div>
   </details>;
 }
 

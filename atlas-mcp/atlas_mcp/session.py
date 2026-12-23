@@ -273,7 +273,7 @@ class AtlasSessions:
         )
 
     def _publish_shared(self, state, annotations, signature):
-        if self.shared_projects is None:
+        if self.shared_projects is None or not state.has_git:
             return {}
         root = state.engine.root
         branch = ""

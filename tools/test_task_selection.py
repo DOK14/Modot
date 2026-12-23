@@ -19,6 +19,50 @@ def paused():
 
 
 class TaskSelectionTests(unittest.TestCase):
+    def test_old_task_recovers_only_the_annotated_goal_and_keeps_receipts(self):
+        from loop import task_input
+        from loop.projects import RESOURCE_NOTICE
+
+        quoted = '请核对原目录和这段示例' + RESOURCE_NOTICE + '[{"id":"user-example"}]'
+        runtime = RESOURCE_NOTICE + '[{"id":"old-root"}]'
+        prepared = quoted + '\n宿主说明' + runtime + '\n'
+        question = Msg('user', '[goal]\n' + prepared, context_parts=[
+            ('task', quoted), ('system', '\n宿主说明'), ('resources', runtime)])
+        receipt = Msg('tool', '{"resourceId":"old-root"}', tool_call_id='history')
+        state = paused()
+        old = state['effectiveRequirements']
+        old['entries'][0]['text'] = prepared
+        old['entries'].append(dict(kind='amend', text='保留 old-root 这个名称'))
+        state.update(msgs=[question.dump(), receipt.dump()], task=task_input.effective_text(old))
+        before = deepcopy(state['msgs'])
+        parked = deepcopy(old)
+        parked['taskId'] = 'other'
+        state['dialogueTasks'] = dict(tasks={'other': dict(id='other', effectiveRequirements=parked)})
+
+        task_input.restore_user_goals(state)
+        for material in (old, parked):
+            self.assertEqual(material['entries'][0]['text'], quoted)
+            self.assertEqual(material['entries'][1]['text'], '保留 old-root 这个名称')
+            self.assertEqual(material['contentHash'], task_input.requirements_hash(material))
+        self.assertEqual(state['msgs'], before)
+        self.assertEqual(state['task'], task_input.effective_text(old))
+        selected = TaskSelection(state)
+        _, goal = selected.resolve('resume:1', 'again', '接着做')
+        self.assertEqual(goal['entries'], old['entries'])
+        self.assertNotIn(runtime, task_input.effective_text(goal))
+
+    def test_user_pasted_catalogue_is_not_a_host_annotation(self):
+        from loop import task_input
+        from loop.projects import RESOURCE_NOTICE
+
+        goal = '请解释' + RESOURCE_NOTICE + '[{"id":"old-root"}]'
+        state = paused()
+        state['effectiveRequirements']['entries'][0]['text'] = goal
+        state['msgs'] = [Msg('user', goal, context_parts=[('task', goal)]).dump()]
+        before = deepcopy(state)
+        task_input.restore_user_goals(state)
+        self.assertEqual(before, state)
+
     def test_stream_split_at_every_character_preserves_indentation_and_hides_header(self):
         for answer in ('    pass\n', '[[action:7]]\n    pass', '答复中提到 [[task:new]]'):
             out = []
@@ -167,17 +211,19 @@ class TaskSelectionTests(unittest.TestCase):
             self.assertNotIn('wait', selector.directory['handoffs'])
 
     def test_interrupted_progress_and_wait_question_are_scoped_to_their_original_run(self):
-        checkpoint = dict(paused(), waitQuestion='private question')
+        checkpoint = dict(paused(), waitQuestion='private question',
+                          interruptedWrites=[dict(actionId='saved-action', path='done.txt')])
         pick = TaskSelection(checkpoint, reads={'repo': 'one'})
         pick.interrupted(dict(runId='unrelated', said_tail=['other answer']))
         self.assertNotIn('other answer', pick.instructions())
         pick.interrupted(dict(runId='last', said_tail=['working note'], tools_tail=['read(ok)']))
         self.assertIn('working note', pick.instructions())
+        self.assertIn('saved-action', pick.instructions())
         reopened = dict(run_id='ping', taskInput={'selection': 'aside'}, dialogueTasks=pick.directory)
         limited = TaskSelection(reopened, reads={'repo': 'different'})
         note = limited.instructions()
         self.assertIn('fix math', note)
-        for fragment in ('working note', 'read(ok)', 'private question'):
+        for fragment in ('working note', 'read(ok)', 'private question', 'saved-action', 'done.txt'):
             self.assertNotIn(fragment, note)
 
 

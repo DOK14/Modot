@@ -1,5 +1,3 @@
-// 将语言服务的补全、悬停和签名结果接到 CodeMirror。
-// 主要引用方包括 `EditorView.tsx`。
 import { EditorState, StateEffect, StateField, Prec } from '@codemirror/state';
 import {
   EditorView,

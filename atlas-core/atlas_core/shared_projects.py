@@ -15,7 +15,7 @@ from tempfile import NamedTemporaryFile
 from threading import Lock
 from weakref import WeakValueDictionary
 
-from .boundaries import BoundaryError, is_link, project_root
+from .boundaries import BoundaryError, io_path, is_link, project_root, resolved_path
 from .engine import ATLAS_GRAPH_VERSION, cache_directory, cache_io_path
 
 
@@ -23,6 +23,125 @@ _PACKAGE = "shared-graph-v1.jsonl"
 _OVERVIEW_PACKAGE = "shared-overview-v1.json"
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _UNSPECIFIED = object()
+_MAX_GIT_CONFIG_BYTES = 256 * 1024
+_REMOTE_SECTION_RE = re.compile(r'^\s*\[\s*remote\s+"([^"]+)"\s*\]\s*$')
+_SECTION_RE = re.compile(r"^\s*\[")
+_URL_LINE_RE = re.compile(r"^\s*url\s*=\s*(.+?)\s*$")
+
+
+def git_common_dir(root: Path) -> Path | None:
+    """只读定位当前目录所属 Git 仓库的公共 .git 目录（同一仓库的主目录与所有 worktree 返回同一路径）。"""
+    cur = root
+    while True:
+        dot_git = io_path(cur / ".git")
+        try:
+            info = dot_git.lstat()
+        except OSError:
+            info = None
+        if info is not None and not is_link(info):
+            if dot_git.is_dir():
+                try:
+                    return resolved_path(dot_git)
+                except OSError:
+                    return None
+            if dot_git.is_file():
+                try:
+                    first = dot_git.read_text(encoding="utf-8", errors="ignore").splitlines()[0].strip()
+                except (OSError, IndexError):
+                    return None
+                if first.lower().startswith("gitdir:"):
+                    raw = first.split(":", 1)[1].strip()
+                    gd = Path(raw)
+                    try:
+                        gd = resolved_path(cur / gd)
+                        common_file = io_path(gd / "commondir")
+                        if common_file.is_file() and not is_link(common_file.lstat()):
+                            rel = common_file.read_text(encoding="utf-8", errors="ignore").strip()
+                            if rel:
+                                return resolved_path(gd / rel)
+                        return gd
+                    except OSError:
+                        return None
+                return None
+        if cur.parent == cur:
+            return None
+        cur = cur.parent
+
+
+def _repo_name_from_remote_url(url: str) -> str:
+    raw = str(url or "").strip().strip('"').strip("'")
+    if not raw:
+        return ""
+    cleaned = raw.replace("\\", "/").rstrip("/")
+    if cleaned.lower().endswith("/.git"):
+        cleaned = cleaned[:-5]
+    if ":" in cleaned and "://" not in cleaned:
+        # SCP 风格地址：git@host:org/repo.git
+        cleaned = cleaned.split(":", 1)[1].rstrip("/")
+    leaf = cleaned.rsplit("/", 1)[-1].strip()
+    if leaf.lower().endswith(".git"):
+        leaf = leaf[:-4].strip()
+    if not leaf or leaf in {".", ".."}:
+        return ""
+    return leaf
+
+
+def _read_git_remote_repo_name(common_git: Path) -> str:
+    cfg = io_path(common_git / "config")
+    try:
+        info = cfg.lstat()
+        if is_link(info) or not cfg.is_file() or info.st_size > _MAX_GIT_CONFIG_BYTES:
+            return ""
+        text = cfg.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ""
+    origin_url = ""
+    first_url = ""
+    cur_remote = None
+    for line in text.splitlines():
+        m_sec = _REMOTE_SECTION_RE.match(line)
+        if m_sec:
+            cur_remote = m_sec.group(1)
+            continue
+        if _SECTION_RE.match(line):
+            cur_remote = None
+            continue
+        if cur_remote is not None:
+            m_url = _URL_LINE_RE.match(line)
+            if m_url:
+                url_val = m_url.group(1).strip()
+                if cur_remote == "origin" and not origin_url:
+                    origin_url = url_val
+                    break
+                if not first_url:
+                    first_url = url_val
+    return _repo_name_from_remote_url(origin_url or first_url)
+
+
+def resolve_git_repository(root: Path) -> dict | None:
+    """仅当目录绑定真实 Git 仓库时返回规范仓库身份（以远端仓库名或主仓目录名为准，非 worktree/临时目录名）。"""
+    common = git_common_dir(root)
+    if common is None:
+        return None
+    repo_name = _read_git_remote_repo_name(common)
+    if not repo_name:
+        if common.name.lower() == ".git" and common.parent.name:
+            repo_name = common.parent.name
+        elif common.name.lower().endswith(".git") and len(common.name) > 4:
+            repo_name = common.name[:-4]
+        else:
+            repo_name = root.name
+    repo_id = sha256(os.path.normcase(str(common)).encode("utf-8")).hexdigest()
+    try:
+        is_wt = io_path(root / ".git").is_file()
+    except OSError:
+        is_wt = False
+    return {
+        "repoId": repo_id,
+        "repoName": repo_name,
+        "commonGitDir": str(common),
+        "isWorktree": is_wt,
+    }
 
 
 def shared_cache_root(explicit=None) -> Path:
@@ -225,7 +344,7 @@ def _indexed_rows(body):
                     raise ValueError("Invalid shared Atlas array")
 
 
-def _project_entry(line: str, project_id: str) -> dict | None:
+def _project_entry(line: str, project_id: str, *, require_git: bool = False) -> dict | None:
     try:
         entry = json.loads(line)
         if (
@@ -240,10 +359,23 @@ def _project_entry(line: str, project_id: str) -> dict | None:
         if not path.is_absolute() or _project_id(path) != project_id:
             return None
         try:
-            available = _project_id(project_root(path)) == project_id
+            resolved_root = project_root(path)
+            available = _project_id(resolved_root) == project_id
         except BoundaryError:
+            resolved_root = path
             available = False
-        return {**entry, "available": available}
+        name = entry["name"]
+        if available:
+            repo = resolve_git_repository(resolved_root)
+            if repo is None:
+                if require_git:
+                    return None
+            else:
+                name = repo["repoName"]
+        elif require_git and not entry.get("branch"):
+            # 历史非 Git 目录或已失效的无分支临时 worktree 缓存，不纳入共享仓库库
+            return None
+        return {**entry, "name": name, "available": available}
     except (OSError, TypeError, ValueError):
         return None
 
@@ -273,20 +405,20 @@ class SharedProjects:
             return None
         return path
 
-    def _load(self, project_id: str, *, with_graph=False) -> dict | None:
+    def _load(self, project_id: str, *, with_graph=False, require_git: bool = False) -> dict | None:
         path = self._path(project_id)
         if path is None:
             return None
         with _graph_read_lock(path.parent):
-            return self._read_path(path, project_id, with_graph=with_graph)
+            return self._read_path(path, project_id, with_graph=with_graph, require_git=require_git)
 
     @staticmethod
-    def _read_path(path: Path, project_id: str, *, with_graph=False) -> dict | None:
+    def _read_path(path: Path, project_id: str, *, with_graph=False, require_git: bool = False) -> dict | None:
         try:
             with path.open("rb") as handle:
                 header = handle.readline().decode("utf-8")
                 content = handle.readline().rstrip(b"\r\n") if with_graph else b""
-            entry = _project_entry(header, project_id)
+            entry = _project_entry(header, project_id, require_git=require_git)
             if entry is None or not with_graph:
                 return entry
             graph = json.loads(content)
@@ -370,15 +502,15 @@ class SharedProjects:
         except (OSError, ValueError):
             return None
 
-    def list_projects(self) -> list[dict]:
+    def list_projects(self, *, git_only: bool = True) -> list[dict]:
         entries = (
-            self.metadata(path.parent.name)
+            self._load(path.parent.name, require_git=git_only)
             for path in self._io_root.glob(f"*/{_PACKAGE}")
         )
         return sorted((entry for entry in entries if entry), key=lambda entry: entry["updatedAt"], reverse=True)
 
-    def prune_unavailable(self) -> dict[str, int]:
-        """Remove cached graph packages whose original checkout directory no longer exists."""
+    def prune_unavailable(self, *, prune_non_git: bool = True) -> dict[str, int]:
+        """Remove cached graph packages whose original checkout is unavailable or not bound to Git."""
         removed = 0
         for package_path in list(self._io_root.glob(f"*/{_PACKAGE}")):
             project_id = package_path.parent.name
@@ -387,8 +519,11 @@ class SharedProjects:
                 continue
             # Another host may already be waiting to open this same lock.
             with write_lock(path.parent / "shared-graph.lock"):
-                entry = self._read_path(path, project_id)
-                if entry is None or entry["available"]:
+                entry = self._read_path(path, project_id, require_git=False)
+                if entry is None:
+                    continue
+                is_valid_git = entry["available"] and resolve_git_repository(Path(entry["path"])) is not None
+                if entry["available"] and (not prune_non_git or is_valid_git):
                     continue
                 try:
                     path.unlink()
@@ -449,9 +584,14 @@ class SharedProjects:
 
     def publish(
         self, root, graph: dict, *, host: str, branch: str = "", annotation_signature=_UNSPECIFIED,
+        require_git: bool = True,
     ) -> dict | None:
-        """Save a graph, or return None if its source annotations have since changed."""
+        """Save a graph for a Git-bound repository, or return None if not Git-bound or annotations changed."""
         root = project_root(root)
+        repo_info = resolve_git_repository(root)
+        if require_git and repo_info is None:
+            return None
+        repo_name = repo_info["repoName"] if repo_info is not None else root.name
         if (
             graph.get("version") != ATLAS_GRAPH_VERSION
             or not isinstance(graph.get("overview"), dict) or not isinstance(graph.get("symbols"), dict)
@@ -483,7 +623,7 @@ class SharedProjects:
                 if AnnotationStore(root, self.cache_root).disk_signature() != annotation_signature:
                     return None
             if self._path(project_id) is not None:
-                if (current := self._read_path(path, project_id)) and current["revision"] == revision:
+                if (current := self._read_path(path, project_id)) and current["revision"] == revision and current["name"] == repo_name:
                     if not (directory / _OVERVIEW_PACKAGE).exists():
                         self._write_overview_locked(directory, current, payload)
                     return current
@@ -492,7 +632,7 @@ class SharedProjects:
             entry = {
                 "id": project_id,
                 "path": str(root),
-                "name": root.name,
+                "name": repo_name,
                 "branch": branch,
                 "host": host,
                 "updatedAt": datetime.now(timezone.utc).isoformat(),

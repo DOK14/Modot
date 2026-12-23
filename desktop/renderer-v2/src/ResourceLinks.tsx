@@ -1,5 +1,3 @@
-// 按原会话范围路由网页与文件链接，并提供工作间和只读预览入口。
-// 主要引用方包括 `Message.tsx`、`AgentHome.tsx` 和 `App.tsx`。
 import { useUiLanguage } from "./UiLanguage";
 import {createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode} from "react";
 import {createPortal} from "react-dom";
@@ -100,7 +98,7 @@ async function resolveFile(target:ResourceTarget):Promise<LinkedFileTarget> {
 }
 
 function reviewable(target:ResourceTarget):target is LinkedFileTarget {
-  return target.kind==="file"&&!!target.file&&(!!target.file.revision||target.file.mode==="binary");
+  return target.kind==="file"&&!!target.file&&target.file.mode!=="directory"&&(!!target.file.revision||target.file.mode==="binary");
 }
 
 type NativeAction = Parameters<Window["workbench"]["linkedFileAction"]>[0]["action"];
@@ -121,10 +119,12 @@ export function ResourceLinks({owner,scope,onWeb,onFile,onReview,children}:{
   const panel=useRef<HTMLDivElement>(null);
   const inAppWeb=(t:ResourceTarget)=>t.kind==="web"&&!!owner;
   const localFile=(t:ResourceTarget):t is LinkedFileTarget=>t.kind==="file"&&!!t.file;
+  const isDirectory=(t:ResourceTarget):t is LinkedFileTarget=>localFile(t)&&t.file.mode==="directory";
+  const isRegularFile=(t:ResourceTarget):t is LinkedFileTarget=>localFile(t)&&t.file.mode!=="directory";
   const openFile=(target:ResourceTarget,readonly:boolean)=>{
     if(target.kind!=="file"||!target.file)return;
-    const {conversationId,resourceId,path,scopeRevision,revision}=target.file;
-    onFile({conversationId,resourceId,path,scopeRevision,revision,line:target.line,
+    const {conversationId,resourceId,path,scopeRevision,revision,absolutePath}=target.file;
+    onFile({conversationId,resourceId,path,scopeRevision,revision,absolutePath,line:target.line,
       kind:readonly?"linked-file-readonly":undefined});
   };
   const native=(action:NativeAction)=>async(target:ResourceTarget)=>{
@@ -140,14 +140,15 @@ export function ResourceLinks({owner,scope,onWeb,onFile,onReview,children}:{
   const builtins:ResourceOpener[]=[
     {id:"right",label:t("在右栏新建标签页"),accepts:inAppWeb,open:t=>onWeb(t,"sidebar")},
     {id:"workroom-web",label:t("在工作间打开网页"),accepts:inAppWeb,open:t=>onWeb(t,"workroom")},
+    {id:"dir-open",label:t("在资源管理器中打开"),accepts:isDirectory,open:native("open")},
     {id:"file-review",label:t("在右栏审查"),accepts:reviewable,open:t=>{if(reviewable(t))onReview(t);}},
     {id:"workroom-edit",label:t("在工作间编辑"),accepts:t=>t.file?.mode==="edit",open:t=>openFile(t,false)},
-    {id:"workroom-read",label:t("在工作间只读查看"),accepts:t=>t.file?.mode==="readonly"||t.file?.mode==="binary",open:t=>openFile(t,true)},
-    {id:"file-open",label:t("使用默认应用打开"),accepts:t=>!!t.file?.defaultOpen,open:native("open")},
-    {id:"file-choose",label:t("选择应用打开…"),accepts:localFile,open:native("choose")},
+    {id:"workroom-read",label:t("在工作间只读查看"),accepts:t=>(t.file?.mode==="readonly"||t.file?.mode==="binary")&&t.file?.resourceId!=="local",open:t=>openFile(t,true)},
+    {id:"file-open",label:t("使用默认应用打开"),accepts:t=>isRegularFile(t)&&!!t.file.defaultOpen,open:native("open")},
+    {id:"file-choose",label:t("选择应用打开…"),accepts:isRegularFile,open:native("choose")},
     {id:"file-reveal",label:t("在资源管理器中定位"),accepts:localFile,open:native("reveal")},
-    {id:"file-save",label:t("另存为…"),accepts:localFile,open:native("save")},
-    {id:"file-copy-path",label:t("复制路径"),accepts:localFile,open:t=>{if(localFile(t))return copy(t.file.absolutePath,"文件路径已复制");}},
+    {id:"file-save",label:t("另存为…"),accepts:isRegularFile,open:native("save")},
+    {id:"file-copy-path",label:t("复制路径"),accepts:localFile,open:t=>{if(localFile(t))return copy(t.file.absolutePath,isDirectory(t)?"目录路径已复制":"文件路径已复制");}},
     {id:"file-copy-content",label:t("复制文件内容"),accepts:t=>reviewable(t)&&t.file.mode!=="binary",open:async t=>{
       if(!reviewable(t)||t.file.mode==="binary")return;
       const openedFor={serial:serial.current,scope:currentScope.current};
@@ -198,7 +199,7 @@ export function ResourceLinks({owner,scope,onWeb,onFile,onReview,children}:{
         error:String(error instanceof Error?error.message:error)});
     });
   }
-  async function approveExternalLink(origin:Menu, scopeChoice:"once"|"session") {
+  async function approveExternalLink(origin:Menu, scopeChoice:"once"|"session", afterAction:"open"|"reveal"|"menu"="open") {
     if(origin.pending||!owns(origin)||origin.target.kind!=="file"||!origin.target.conversationId)return;
     setMenu({...origin,pending:true,error:undefined});
     try {
@@ -209,12 +210,24 @@ export function ResourceLinks({owner,scope,onWeb,onFile,onReview,children}:{
       });
       if(!owns(origin))return;
       const resolved:LinkedFileTarget={...origin.target,file};
-      if(origin.autoOpen && reviewable(resolved)){
-        close();
-        onReview(resolved);
-      }else{
-        setMenu({...origin,target:resolved,pending:false,approvalRequired:false,error:undefined});
+      if(afterAction==="reveal"){
+        await native("reveal")(resolved);
+        if(owns(origin))close();
+        return;
       }
+      if(afterAction==="open"){
+        if(file.mode==="directory"){
+          await native("open")(resolved);
+          if(owns(origin))close();
+          return;
+        }
+        if(origin.autoOpen && reviewable(resolved)){
+          close();
+          onReview(resolved);
+          return;
+        }
+      }
+      setMenu({...origin,target:resolved,pending:false,approvalRequired:false,error:undefined});
     }catch(error){
       if(owns(origin))setMenu({...origin,pending:false,error:String(error instanceof Error?error.message:error)});
     }
@@ -237,6 +250,14 @@ export function ResourceLinks({owner,scope,onWeb,onFile,onReview,children}:{
       const next={...menuAt(event,target),autoOpen:true};
       setMenu(undefined);
       resolveMenuFile(next,resolved=>{
+        if(resolved.file.mode==="directory"){
+          void native("open")(resolved).then(()=>{
+            onOpened?.();
+          },error=>{
+            if(owns(next))setMenu({...next,target:resolved,pending:false,error:String(error instanceof Error?error.message:error)});
+          });
+          return;
+        }
         if(reviewable(resolved)){onOpened?.();onReview(resolved);}
         else setMenu({...next,target:resolved,pending:false});
       });
@@ -313,12 +334,14 @@ export function ResourceLinks({owner,scope,onWeb,onFile,onReview,children}:{
     {visible&&createPortal(<div className="workroom-file-context-menu resource-link-menu" aria-label={t("链接打开方式")}
       role="group" tabIndex={-1} ref={panel}>
       {visible.approvalRequired && visible.target.kind==="file" ? <div className="resource-link-approval">
-        <p>{t("该本机文件不在当前项目目录内，确认后将在右栏只读打开")}</p>
+        <p>{t("该本机路径不在当前项目目录内，确认后可访问或定位")}</p>
         <code className="resource-link-approval-path">{visible.target.path}</code>
         <button type="button" className="resource-link-approve-primary" disabled={visible.pending}
-          onClick={()=>void approveExternalLink(visible,"once")}>{t("仅打开这一次")}</button>
+          onClick={()=>void approveExternalLink(visible,"once","open")}>{t("仅打开这一次")}</button>
         <button type="button" disabled={visible.pending}
-          onClick={()=>void approveExternalLink(visible,"session")}>{t("本会话允许该目录")}</button>
+          onClick={()=>void approveExternalLink(visible,"once","reveal")}>{t("在资源管理器中定位")}</button>
+        <button type="button" disabled={visible.pending}
+          onClick={()=>void approveExternalLink(visible,"session",visible.autoOpen?"open":"menu")}>{t("本会话允许该目录")}</button>
         <button type="button" disabled={visible.pending} onClick={close}>{t("取消")}</button>
       </div> : resourceOpeners(visible.target,builtins).map(opener=><button key={opener.id} type="button"
         disabled={visible.pending} onClick={()=>void choose(opener.id,visible)}>{opener.label}</button>)}

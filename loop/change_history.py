@@ -458,6 +458,204 @@ def finish(ident, cid, ws, outcome="observed", extra=(), verified=(), *, cancell
     return row
 
 
+def _cli_blob_meta(db, raw, *, root=None):
+    if raw is None:
+        return dict(kind="absent", hash=None)
+    if isinstance(raw, dict) and raw.get("kind") in {"large", "symlink", "protected", "unsupported", "absent"}:
+        return dict(raw)
+    if not isinstance(raw, (bytes, bytearray)):
+        raw = str(raw).encode("utf-8", errors="replace")
+    raw_bytes = bytes(raw)
+    if len(raw_bytes) > W.LIMIT:
+        return dict(kind="large", hash=None, bytes=len(raw_bytes))
+    kind = "text"
+    try:
+        if b"\0" in raw_bytes:
+            raise UnicodeError()
+        raw_bytes.decode("utf-8-sig")
+    except UnicodeError:
+        kind = "binary"
+    digest = put_object(db, raw_bytes, root=root)
+    return dict(
+        kind=kind,
+        hash=digest,
+        bytes=len(raw_bytes),
+        bom=raw_bytes.startswith(b"\xef\xbb\xbf"),
+        eol="CRLF" if b"\r\n" in raw_bytes else "LF",
+        mode="100644",
+    )
+
+
+def record_external_cli_changes(
+    ident,
+    resource,
+    ws,
+    *,
+    run_id,
+    action_id,
+    engine,
+    model="",
+    files_diff=(),
+    branch=None,
+    head=None,
+):
+    """Persist before/after file snapshots observed for an external CLI turn into Modot's native change history.
+
+    Supports both Git repositories and ordinary non-Git conversation work folders so RunChangeCard,
+    CodeReviewDrawer, and ConversationFileLink work uniformly across API and external CLI engines.
+    """
+    entries = [item for item in (files_diff or ()) if isinstance(item, dict) and item.get("path")]
+    if not entries or not run_id:
+        return None
+    from .project_activity import project_id, record_change
+
+    activity_project = project_id(projects.conversation(ident))
+    object_root = (W.home() / "change-objects").resolve()
+    now = time.time()
+    cid = "cli_" + str(action_id or W.digest(f"{ident}:{run_id}:{now}".encode())[:24])[:48]
+    with FileLock(W.home() / "change-store.lock"), database() as db:
+        metadata_capacity(db, 16 * 1024 * 1024)
+        if db.execute("SELECT 1 FROM changes WHERE id=?", (cid,)).fetchone():
+            cid = cid[:36] + "_" + W.digest(f"{cid}:{now}".encode())[:8]
+        before_files = {}
+        after_files = {}
+        changed = []
+        for item in entries:
+            try:
+                rel = relative_name(ws, item["path"])
+            except W.Problem:
+                continue
+            a = _cli_blob_meta(db, item.get("beforeBytes"), root=object_root)
+            b = _cli_blob_meta(db, item.get("afterBytes"), root=object_root)
+            if a == b and a["kind"] in {"text", "absent", "binary"}:
+                continue
+            before_files[rel] = a
+            after_files[rel] = b
+            status = (
+                "unknown"
+                if a["kind"] not in {"text", "binary", "absent"} or b["kind"] not in {"text", "binary", "absent"}
+                else "added"
+                if a["kind"] == "absent"
+                else "deleted"
+                if b["kind"] == "absent"
+                else "modified"
+            )
+            changed.append(
+                dict(
+                    path=rel,
+                    before=a,
+                    after=b,
+                    status=status,
+                    attribution="observed_during_action",
+                )
+            )
+        if not changed:
+            return None
+
+        before_row = dict(
+            version=1,
+            files=before_files,
+            workspaceRevision=version(dict(head=head, files=before_files)),
+            head=head,
+            coverage="cli-workspace-snapshot",
+            ignoredFilesIncluded=False,
+            unsupported=sum(f["kind"] not in {"text", "absent"} for f in before_files.values()),
+        )
+        after_row = dict(
+            version=1,
+            files=after_files,
+            workspaceRevision=version(dict(head=head, files=after_files)),
+            head=head,
+            coverage="cli-workspace-snapshot",
+            ignoredFilesIncluded=False,
+            unsupported=sum(f["kind"] not in {"text", "absent"} for f in after_files.values()),
+        )
+        before_id = store_snapshot(db, before_row)
+        after_id = store_snapshot(db, after_row)
+
+        existing_base = db.execute(
+            "SELECT snapshot FROM baselines WHERE thread=? AND resource=?",
+            (ident, resource["id"]),
+        ).fetchone()
+        existing_run_base = db.execute(
+            "SELECT snapshot FROM run_baselines WHERE thread=? AND resource=? AND run=?",
+            (ident, resource["id"], run_id),
+        ).fetchone()
+        if not existing_base:
+            db.execute("INSERT OR IGNORE INTO baselines VALUES(?,?,?)", (ident, resource["id"], before_id))
+            baseline_id = before_id
+        else:
+            baseline_id = existing_base[0]
+            try:
+                base_snap = load_snapshot(db, baseline_id)
+                if base_snap.get("coverage") == "cli-workspace-snapshot":
+                    missing = {k: v for k, v in before_files.items() if k not in (base_snap.get("files") or {})}
+                    if missing:
+                        merged_files = dict(base_snap.get("files") or {})
+                        merged_files.update(missing)
+                        merged_row = dict(
+                            base_snap,
+                            files=merged_files,
+                            workspaceRevision=version(dict(head=base_snap.get("head"), files=merged_files)),
+                            unsupported=sum(f["kind"] not in {"text", "absent"} for f in merged_files.values()),
+                        )
+                        baseline_id = store_snapshot(db, merged_row)
+                        db.execute(
+                            "UPDATE baselines SET snapshot=? WHERE thread=? AND resource=?",
+                            (baseline_id, ident, resource["id"]),
+                        )
+            except Exception:
+                pass
+        if not existing_run_base:
+            db.execute(
+                "INSERT OR IGNORE INTO run_baselines VALUES(?,?,?,?)",
+                (ident, resource["id"], run_id, before_id),
+            )
+        row = dict(
+            id=cid,
+            conversationId=ident,
+            resourceId=resource["id"],
+            activityProject=activity_project,
+            workspaceId=ws["id"],
+            resourcePath=resource["path"],
+            source=dict(
+                runId=run_id,
+                actionId=action_id,
+                actor="agent",
+                tool=f"cli:{engine}",
+                model=model or engine,
+            ),
+            operation="cli_turn",
+            started=now,
+            finished=now,
+            state="observed",
+            branch=branch,
+            head=head,
+            capturePaths=sorted(before_files.keys()),
+            before=before_id,
+            baseline=baseline_id,
+            after=after_id,
+            files=changed,
+            coverage="cli-workspace-snapshot",
+            unsupported=after_row["unsupported"],
+            notice=f"外部 CLI（{engine}）本轮运行前后工作目录快照核对的真实文件变化，已留存前后字节供差异审查。",
+        )
+        row["observationOrder"] = db.execute("INSERT INTO observations(change_id) VALUES(?)", (cid,)).lastrowid
+        row["revision"] = version(row)
+        db.execute(
+            "INSERT INTO changes(id,thread,data) VALUES(?,?,?)",
+            (cid, ident, json.dumps(row, ensure_ascii=False)),
+        )
+        record_change(db, row)
+        metadata_capacity(db)
+    try:
+        from .index import note_atlas_change
+        note_atlas_change(ws["path"], [item["path"] for item in changed])
+    except (OSError, ValueError, sqlite3.Error):
+        pass
+    return row
+
+
 def candidate_baseline(db, ident, resource_id, source_path, runs):
     for run in dict.fromkeys(runs):
         row = db.execute(

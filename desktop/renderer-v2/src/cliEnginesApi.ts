@@ -1,0 +1,490 @@
+// 外部官方 CLI 引擎（AGY / Codex / WorkBuddy / 自定义）与 Modot Local MCP 的前端 API 与辅助方法。
+import { useQuery } from "@tanstack/react-query";
+import { api, queryString } from "./client";
+import type { Conversation, EngineBinding } from "./generated";
+
+export type CliModelOption = {
+  id: string;
+  label: string;
+};
+
+export type CliQuotaBucket = {
+  id: string;
+  window: string;
+  label: string;
+  remainingPercent: number | null;
+  resetAt?: string;
+  resetIn?: string;
+  description?: string;
+};
+
+export type CliQuotaGroup = {
+  name: string;
+  description?: string;
+  buckets: CliQuotaBucket[];
+};
+
+export type CliQuotaInfo = {
+  available: boolean;
+  source: string;
+  description?: string;
+  groups?: CliQuotaGroup[];
+  fetchedAt?: number;
+  note?: string;
+  text?: string;
+  raw?: unknown;
+  primaryUsedPercent?: number | null;
+  primaryResetsAt?: number | string | null;
+  secondaryUsedPercent?: number | null;
+  secondaryResetsAt?: number | string | null;
+  snapshotAt?: number;
+};
+
+export type CliEngineInfo = {
+  id: string;
+  name: string;
+  vendor?: string;
+  shortBadge?: string;
+  icon?: string;
+  installHint?: string;
+  docsUrl?: string;
+  supportsQuotaJson?: boolean;
+  supportsLocalSessions?: boolean;
+  supportsEffort?: boolean;
+  enabled: boolean;
+  installed: boolean;
+  executablePath: string;
+  configuredPath: string;
+  executableDir: string;
+  inProcessPath: boolean;
+  inUserPath: boolean;
+  version: string;
+  defaultModel: string;
+  defaultEffort: string;
+  roleNote?: string;
+  costTier?: "low" | "medium" | "high" | "";
+  models: CliModelOption[];
+  efforts: string[];
+  localSessionsCount: number;
+  authNotice?: string;
+  authStatus?: {
+    authenticated: boolean;
+    source: string;
+    detail?: string;
+  };
+  quota?: CliQuotaInfo;
+};
+
+export type CliApiProfile = {
+  id: string;
+  name: string;
+  model: string;
+  isMain: boolean;
+  roleNote?: string;
+  costTier?: "low" | "medium" | "high" | "";
+};
+
+export type CliDispatchPolicy = {
+  inheritParentPermission: boolean;
+  allowAutonomousCrossProject: boolean;
+  allowAgentCreateProject: boolean;
+  maxConcurrentChildren: number;
+};
+
+export type McpGroupInfo = {
+  id: string;
+  label: string;
+  description: string;
+  enabled: boolean;
+};
+
+export type ExternalMcpSnippets = {
+  enabled: boolean;
+  hasToken: boolean;
+  endpoint: string;
+  groups: string[];
+  mcpJson: string;
+  codexAddCommand: string;
+  agyAddCommand: string;
+};
+
+export type TeamRosterPreset = {
+  id: string;
+  name: string;
+  description?: string;
+  builtin?: boolean;
+  engines: Record<string, { roleNote: string; costTier: "" | "low" | "medium" | "high" }>;
+};
+
+export type WarmPoolSession = {
+  engineId: string;
+  protocol: string;
+  conversationId: string;
+  title?: string;
+  projectId?: string;
+  projectName?: string;
+  pid: number;
+  alive: boolean;
+  busy: boolean;
+  turnsServed: number;
+  idleSec: number;
+  ramMb: number;
+  model?: string;
+  externalSessionId?: string;
+  cwd?: string;
+};
+
+export type WarmPoolEngineSummary = {
+  engineId: string;
+  protocol: string;
+  count: number;
+  busyCount?: number;
+  idleCount?: number;
+  maxSessions: number;
+  ttlSec: number;
+  totalRamMb: number;
+  sessions: WarmPoolSession[];
+};
+
+export type WarmPoolStatus = {
+  ok: boolean;
+  totalCount: number;
+  busyCount?: number;
+  idleCount?: number;
+  maxTotal: number;
+  totalRamMb: number;
+  released?: number;
+  skippedBusy?: number;
+  notice?: string;
+  engines: Record<string, WarmPoolEngineSummary>;
+  sessions: WarmPoolSession[];
+};
+
+export type CockpitEngineOverview = {
+  id: string;
+  name: string;
+  shortBadge: string;
+  installed: boolean;
+  authenticated: boolean | null;
+  roleNote: string;
+  costTier: "" | "low" | "medium" | "high";
+  warmSupported: boolean;
+  warmProtocol: string;
+  warmCount: number;
+  warmBusy: number;
+  warmIdle: number;
+  warmMax: number;
+  warmRamMb: number;
+};
+
+export type CockpitTotals = {
+  runningSessions: number;
+  activeSessionCount: number;
+  teamCount: number;
+  totalWorkers: number;
+  installedEngines: number;
+  totalEngines: number;
+  warmTotal: number;
+  warmBusy: number;
+  warmIdle: number;
+  warmMax: number;
+  warmRamMb: number;
+};
+
+export type TeamCockpitNode = {
+  id: string;
+  title: string;
+  projectId: string;
+  projectName: string;
+  engineKind: string;
+  engine: string;
+  model: string;
+  branch: string;
+  worktree: boolean;
+  state: "running" | "completed" | "failed" | "attention" | "idle";
+  added: number;
+  removed: number;
+  filesChanged: number;
+  updatedAt: number;
+  archived?: boolean;
+  warm?: {
+    active: boolean;
+    busy: boolean;
+    protocol: string;
+    ramMb: number;
+    turnsServed: number;
+    idleSec: number;
+  } | null;
+};
+
+export type TeamCockpitGroup = {
+  controller: TeamCockpitNode;
+  children: TeamCockpitNode[];
+  summary: {
+    total: number;
+    running: number;
+    completed: number;
+    failed: number;
+    attention: number;
+    totalAdded: number;
+    totalRemoved: number;
+  };
+};
+
+export type TeamCockpitResponse = {
+  ok: boolean;
+  teams: TeamCockpitGroup[];
+  activeSessions?: TeamCockpitNode[];
+  engineOverview?: CockpitEngineOverview[];
+  totals?: CockpitTotals;
+  warmPool: WarmPoolStatus;
+  rosterPresets: TeamRosterPreset[];
+  activeRosterPresetId?: string;
+};
+
+export type CliEnginesSummary = {
+  ok: boolean;
+  engines: CliEngineInfo[];
+  apiProfiles: CliApiProfile[];
+  mcpGroups: McpGroupInfo[];
+  dispatchPolicy?: CliDispatchPolicy;
+  externalMcp: ExternalMcpSnippets;
+  rosterPresets?: TeamRosterPreset[];
+  activeRosterPresetId?: string;
+};
+
+export type CliLocalSession = {
+  id: string;
+  engine: string;
+  title: string;
+  cwd: string;
+  updatedAt: string | number;
+  branch?: string;
+  source?: string;
+};
+
+export type CliLocalSessionPreview = {
+  ok: boolean;
+  engine?: string;
+  sessionId?: string;
+  title?: string;
+  cwd?: string;
+  messageCount?: number;
+  messages?: Array<{ role: string; text: string }>;
+  error?: string;
+};
+
+export function useCliEngines(enabled = true) {
+  return useQuery({
+    queryKey: ["cli-engines"],
+    queryFn: () => api<CliEnginesSummary>("/api/v2/cli-engines"),
+    enabled,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
+  });
+}
+
+export function useCliEngineQuotas(enabled = false) {
+  return useQuery({
+    queryKey: ["cli-engines", "quotas"],
+    queryFn: () => api<CliEnginesSummary>("/api/v2/cli-engines?quota=1"),
+    enabled,
+    staleTime: 120_000,
+    refetchOnWindowFocus: false,
+  });
+}
+
+export async function refreshCliEngines(includeQuota = false) {
+  const qs = includeQuota ? "?refresh=1&quota=1" : "?refresh=1";
+  return api<CliEnginesSummary>(`/api/v2/cli-engines${qs}`);
+}
+
+export async function saveCliEnginesConfig(patch: Record<string, unknown>) {
+  return api<CliEnginesSummary>("/api/v2/cli-engines/config", patch);
+}
+
+export async function probeCliEngineStatus(engineId: string) {
+  return api<{ ok: boolean; engine: CliEngineInfo }>(`/api/v2/cli-engines/${queryString(engineId)}/status`);
+}
+
+export async function configureCliUserPath(engineId: string, action: "add" | "remove", directory?: string) {
+  return api<{ ok: boolean; message?: string; error?: string; engine: CliEngineInfo }>(
+    `/api/v2/cli-engines/${queryString(engineId)}/configure-path`,
+    { action, ...(directory ? { directory } : {}) },
+  );
+}
+
+export async function launchCliOfficialAuth(engineId: string, action: "login" | "logout") {
+  return api<{ ok: boolean; notice?: string; error?: string }>(
+    `/api/v2/cli-engines/${queryString(engineId)}/auth`,
+    { action },
+  );
+}
+
+export async function listCliLocalSessions(engineId: string, cwd = "") {
+  const qs = cwd ? `?cwd=${encodeURIComponent(cwd)}` : "";
+  return api<{ ok: boolean; engine: string; sessions: CliLocalSession[] }>(
+    `/api/v2/cli-engines/${queryString(engineId)}/local-sessions${qs}`,
+  );
+}
+
+export async function previewCliLocalSession(engineId: string, sessionId: string) {
+  return api<CliLocalSessionPreview>(
+    `/api/v2/cli-engines/${queryString(engineId)}/local-sessions/${queryString(sessionId)}`,
+  );
+}
+
+export async function attachCliLocalSession(
+  engineId: string,
+  payload: { sessionId: string; title?: string; projectId?: string | null; model?: string; effort?: string },
+) {
+  return api<Conversation & { ok: boolean; previewMessageCount?: number }>(
+    `/api/v2/cli-engines/${queryString(engineId)}/attach-session`,
+    payload,
+  );
+}
+
+export async function setConversationEngine(conversationId: string, engineBinding: EngineBinding | null) {
+  return api<Conversation>(
+    `/api/v2/conversations/threads/${queryString(conversationId)}/engine`,
+    engineBinding ? { engineBinding } : { clear: true },
+  );
+}
+
+export async function toggleConversationTakeover(conversationId: string, paused: boolean) {
+  return api<Conversation & { ok: boolean; supervisorPaused: boolean }>(
+    `/api/v2/conversations/threads/${queryString(conversationId)}/takeover`,
+    { paused },
+  );
+}
+
+export function useWarmPoolStatus(enabled = true) {
+  return useQuery({
+    queryKey: ["cli-engines", "warm-pool"],
+    queryFn: () => api<WarmPoolStatus>("/api/v2/cli-engines/warm-pool"),
+    enabled,
+    staleTime: 4_000,
+    refetchInterval: enabled ? 8_000 : false,
+    refetchOnWindowFocus: false,
+  });
+}
+
+export async function releaseWarmPool(payload: {
+  conversationId?: string;
+  engineId?: string;
+  idleOnly?: boolean;
+  force?: boolean;
+}) {
+  return api<WarmPoolStatus>("/api/v2/cli-engines/warm-pool/release", payload);
+}
+
+export function useTeamCockpit(enabled = false) {
+  return useQuery({
+    queryKey: ["cli-engines", "team-cockpit"],
+    queryFn: () => api<TeamCockpitResponse>("/api/v2/cli-engines/team-cockpit"),
+    enabled,
+    staleTime: 3_000,
+    refetchInterval: enabled ? 5_000 : false,
+    refetchOnWindowFocus: false,
+  });
+}
+
+export async function saveRosterPreset(payload: {
+  id?: string;
+  name: string;
+  description?: string;
+  engines?: Record<string, { roleNote: string; costTier: "" | "low" | "medium" | "high" }>;
+}) {
+  return api<{ ok: boolean; preset: TeamRosterPreset; presets: TeamRosterPreset[]; activeRosterPresetId: string }>(
+    "/api/v2/cli-engines/roster-presets",
+    payload,
+  );
+}
+
+export async function applyRosterPreset(id: string) {
+  return api<CliEnginesSummary>("/api/v2/cli-engines/roster-presets/apply", { id });
+}
+
+export async function deleteRosterPreset(id: string) {
+  return api<{ ok: boolean; presets: TeamRosterPreset[]; activeRosterPresetId: string }>(
+    "/api/v2/cli-engines/roster-presets/delete",
+    { id },
+  );
+}
+
+export type EngineBadgeTone = "agy" | "codex" | "workbuddy" | "grok" | "api" | "custom";
+
+function detectApiBrandMeta(rawModel: string): { shortLabel: string; glyph: string; tone: EngineBadgeTone } {
+  const m = rawModel.trim();
+  const low = m.toLowerCase();
+  if (!m) return { shortLabel: "API", glyph: "◆", tone: "api" };
+  if (low.includes("deepseek")) return { shortLabel: "DeepSeek", glyph: "◆", tone: "api" };
+  if (low.includes("grok") || low.includes("xai")) return { shortLabel: "Grok", glyph: "◉", tone: "api" };
+  if (low.includes("claude") || low.includes("anthropic")) return { shortLabel: "Claude", glyph: "✻", tone: "api" };
+  if (low.includes("gemini")) return { shortLabel: "Gemini", glyph: "✦", tone: "agy" };
+  if (low.includes("gpt") || /\bo[134]\b/.test(low) || low.includes("openai")) return { shortLabel: "OpenAI", glyph: "⌘", tone: "codex" };
+  if (low.includes("qwen")) return { shortLabel: "Qwen", glyph: "◇", tone: "api" };
+  if (low.includes("kimi") || low.includes("moonshot")) return { shortLabel: "Kimi", glyph: "◐", tone: "api" };
+  if (low.includes("glm") || low.includes("zhipu")) return { shortLabel: "GLM", glyph: "◈", tone: "api" };
+  const compact = m.split(/[:/]/).pop() || m;
+  return { shortLabel: compact.length > 14 ? `${compact.slice(0, 13)}…` : compact, glyph: "◆", tone: "api" };
+}
+
+export function engineBadgeMeta(binding?: EngineBinding | null): {
+  groupKey: string;
+  groupLabel: string;
+  shortLabel: string;
+  detailLabel: string;
+  glyph: string;
+  tone: EngineBadgeTone;
+  isCli: boolean;
+} {
+  if (!binding || binding.kind === "api") {
+    const model = binding?.label || binding?.model || "";
+    const brand = detectApiBrandMeta(model);
+    return {
+      groupKey: "api",
+      groupLabel: "Modot 内置 API",
+      shortLabel: brand.shortLabel,
+      detailLabel: model || "Modot 默认 API",
+      glyph: brand.glyph,
+      tone: brand.tone,
+      isCli: false,
+    };
+  }
+  const eid = (binding.engine || "").toLowerCase();
+  const baseLabel =
+    eid === "agy" ? "AGY"
+    : eid === "codex" ? "Codex"
+    : eid === "workbuddy" ? "WorkBuddy"
+    : eid === "grok" ? "Grok"
+    : binding.engine || "CLI";
+  const glyph =
+    eid === "agy" ? "✦"
+    : eid === "codex" ? "⌘"
+    : eid === "workbuddy" ? "◆"
+    : eid === "grok" ? "◉"
+    : "▸";
+  const groupLabel =
+    eid === "agy" ? "AGY CLI"
+    : eid === "codex" ? "Codex CLI"
+    : eid === "workbuddy" ? "WorkBuddy CLI"
+    : eid === "grok" ? "Grok Build CLI"
+    : `${baseLabel} CLI`;
+  const tone: EngineBadgeTone =
+    eid === "agy" ? "agy"
+    : eid === "codex" ? "codex"
+    : eid === "workbuddy" ? "workbuddy"
+    : eid === "grok" ? "grok"
+    : "custom";
+  const parts = [baseLabel, binding.model || "", binding.effort || ""].filter(Boolean);
+  return {
+    groupKey: `cli:${eid}`,
+    groupLabel,
+    shortLabel: baseLabel,
+    detailLabel: parts.join(" · "),
+    glyph,
+    tone,
+    isCli: true,
+  };
+}

@@ -6,7 +6,7 @@ pypdf==6.21.4
 openpyxl==3.1.5
 et_xmlfile==2.0.0
 defusedxml==0.7.1
-# PyAV comes from the verified video wheel in installer/video-runtime.json.
+av==19.0.2
 PyYAML==6.0.3
 tzdata==2026.6
 dulwich==1.2.21

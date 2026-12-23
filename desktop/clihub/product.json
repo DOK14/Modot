@@ -1,0 +1,31 @@
+{
+  "builderConfig": "clihub/electron-builder.clihub.yml",
+  "exeName": "Modot CLI Hub.exe",
+  "sourceBundlePrefix": "Modot-CLI-Hub-",
+  "extraVerifyModules": [
+    "agy_warm_pool",
+    "cli_engines",
+    "cli_warm_pool",
+    "codex_app_server_pool",
+    "modot_mcp_server"
+  ],
+  "packageOverrides": {
+    "name": "modot-cli-hub",
+    "productName": "Modot CLI Hub",
+    "appId": "org.modot.clihub.desktop",
+    "defaultPort": 8795,
+    "version": "1.1.16",
+    "description": "Modot CLI Hub — Multi-CLI Orchestration & AI Agent Desktop Workbench",
+    "author": "DOK14 (Modot Author)",
+    "license": "SEE LICENSE IN ../LICENSE",
+    "updateChannel": "clihub",
+    "updateConfig": {
+      "repo": "DOK14/Modot",
+      "manifestUrls": [
+        "https://dok14.github.io/Modot/updates/clihub.json",
+        "https://raw.githubusercontent.com/DOK14/Modot/gh-pages/updates/clihub.json"
+      ],
+      "releaseUrl": "https://github.com/DOK14/Modot/releases"
+    }
+  }
+}

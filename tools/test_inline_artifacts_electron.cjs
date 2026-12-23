@@ -20,6 +20,7 @@ async function run() {
   const guard = path.join(out, "offscreen.json");
   const report = { passed: false, checks: [] };
   let reply = "";
+  let imageRead;
   let deliveredFlowchartGuide = false;
   const provider = http.createServer(async (req, res) => {
     if (req.method === "GET") {
@@ -35,6 +36,13 @@ async function run() {
       deliveredFlowchartGuide = true;
     }
     res.writeHead(200, { "Content-Type": "text/event-stream" });
+    if (imageRead) {
+      const call = {index:0, id:"inspect-image", type:"function",
+        function:{name:"read_project_resource", arguments:JSON.stringify(imageRead)}};
+      imageRead = undefined;
+      res.end("data: " + JSON.stringify({choices:[{index:0,delta:{tool_calls:[call]},finish_reason:"tool_calls"}]}) + "\n\ndata: [DONE]\n\n");
+      return;
+    }
     res.end("data: " + JSON.stringify({
       id: "inline-fixture",
       choices: [{ index: 0, delta: { content: reply }, finish_reason: "stop" }],
@@ -42,7 +50,7 @@ async function run() {
   });
   await new Promise(resolve => provider.listen(0, "127.0.0.1", resolve));
   const driver = new Driver({
-    exe: require(path.join(root, "desktop/node_modules/electron")),
+    exe: process.env.HARNESS_ELECTRON || require(path.join(root, "desktop/node_modules/electron")),
     out,
     entry: __filename,
     env: {
@@ -51,7 +59,7 @@ async function run() {
       HARNESS_GIT: process.env.HARNESS_GIT,
       HARNESS_SANDBOX_PYTHON_ROOT: process.env.HARNESS_SANDBOX_PYTHON_ROOT,
       HARNESS_BASE_URL: "http://127.0.0.1:" + provider.address().port + "/v1",
-      HARNESS_API_KEY: "local-mock-placeholder",
+      HARNESS_API_KEY: "inline-fixture-key",
       HARNESS_MODEL: "inline-fixture",
       MODOT_INLINE_GUARD: guard,
       PYTHONUTF8: "1",
@@ -261,6 +269,86 @@ async function run() {
       await evaluate(invalid + "[0]?.scrollIntoView({block:'center'})");
       await wait(() => evaluate(invalid + ".length===2 && " + invalid +
         ".every(e=>e.dataset.state==='source' && !e.querySelector('img') && e.querySelector('code'))"), 10000);
+    });
+    await check("Image cards fit the thumbnail and wheel zoom never resizes the preview dialog", async () => {
+      await select(other.id);
+      const file = path.join(out, "landscape.png");
+      execFileSync(process.env.HARNESS_PYTHON || "python", ["-c",
+        "from PIL import Image,ImageDraw; import sys; im=Image.new('RGB',(1749,1076),'#dae7fc'); ImageDraw.Draw(im).rectangle((0,0,1748,1075),outline='#274367',width=28); im.save(sys.argv[1])",
+        file], {windowsHide:true});
+      const image = await api(otherConversation + "/attachments", {name:"landscape.png",data:fs.readFileSync(file).toString("base64")});
+      await api(otherConversation + "/scope", {resourceIds:[image.id]});
+      imageRead = {resource_id:image.id, path:"landscape.png"};
+      await send(otherConversation, "Read the image.", "Image read.", "IMAGE_VIEW_COMPLETE");
+      const card = node('#feed [data-event-card="imageView"]');
+      // The live card moves under the completed turn's disclosure when the last text finishes streaming.
+      await wait(() => evaluate("!!" + card + "?.closest('details.conversation-process[data-expanded=false]')"), 5000);
+      await evaluate(card + ".closest('details[data-expanded=false]')?.querySelector('summary')?.click()");
+      await evaluate(card + "?.scrollIntoView({block:'center'})");
+      await wait(() => evaluate(card + "?.querySelector('.conversation-image-zoom img')?.naturalWidth>0"), 8000);
+      const size = await evaluate(`(() => {
+        const card = ${card}, img = card.querySelector('img');
+        const box = card.getBoundingClientRect(), {x,width,height} = img.getBoundingClientRect();
+        return {card:box.width, available:card.parentElement.clientWidth, width, height,
+          centered:Math.abs(x + width/2 - box.left - box.width/2) < 1};
+      })()`);
+      assert.ok(size.centered && size.card < size.available, JSON.stringify(size));
+      assert.ok(Math.abs(size.width - 1749/1076 * size.height) < 1);
+      await evaluate(card + ".querySelector('.conversation-image-zoom').click()");
+      const dialog = node('.conversation-image-preview dialog[open]');
+      await wait(() => evaluate(dialog + "?.querySelector('.image-reader-hint') != null"), 5000);
+      const samples = await evaluate(`(async () => {
+        const box = ${dialog}, view = box.querySelector('.image-viewport'), img = view.querySelector('img');
+        await Promise.all(box.getAnimations().map(a=>a.finished));
+        const data = [];
+        for (const deltaY of [0,-120,-120,-120,120,120,120]) {
+          const r = view.getBoundingClientRect();
+          if (deltaY) view.dispatchEvent(new WheelEvent('wheel',{deltaY,clientX:r.x+r.width/2,clientY:r.y+r.height/2,cancelable:true}));
+          await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+          const frame = box.getBoundingClientRect(), picture = img.getBoundingClientRect();
+          data.push({top:frame.top,height:frame.height,overflow:box.scrollHeight-box.clientHeight,
+            visible:img.checkVisibility({visibilityProperty:true}),
+            viewport:view.getBoundingClientRect().height,imgTop:picture.top,width:picture.width});
+        }
+        return data;
+      })()`);
+      assert.ok(samples[3].width > samples[0].width);
+      for (const s of samples) {
+        assert.ok(s.visible);
+        assert.equal(s.overflow, 0);
+        assert.equal(s.top, samples[0].top);
+        assert.equal(s.height, samples[0].height);
+        assert.equal(s.viewport, samples[0].viewport);
+      }
+      assert.ok(Math.abs(samples[6].imgTop - samples[0].imgTop) < 1);
+      assert.ok(Math.abs(samples[6].width - samples[0].width) < 1);
+      const {actions} = await api(otherConversation + "/evidence?tool=read_project_resource");
+      const route = otherConversation + "/evidence/" + actions[0].id + "/image";
+      const meta = await api(route + "?meta=1");
+      assert.equal(meta.scopeRevision, (await api(otherConversation + "/scope")).revision);
+      const view = dialog + "?.querySelector('.image-viewport')";
+      await evaluate(dialog + ".querySelector('.image-view-controls button:nth-child(2)').click()");
+      await wait(() => evaluate(view + "?.querySelector('img').width===1749"), 5000);
+      // A genuine scope change must be checked without losing the original reading position.
+      await evaluate(`(() => {
+        const view=${view}, card=view.closest(".conversation-image-preview");
+        view.scrollTo(75,64);
+        const observer=new MutationObserver(()=>{
+          if (card.ariaBusy==="true") {
+            view.dataset.masked=String(getComputedStyle(view.querySelector('img')).visibility==="hidden");
+            observer.disconnect();
+          }
+        });
+        observer.observe(card,{attributes:true,attributeFilter:['aria-busy']});
+      })()`);
+      const extra = await api(otherConversation + "/attachments", {name:"note.txt",data:Buffer.from("note").toString("base64")});
+      await api(otherConversation + "/scope", {resourceIds:[image.id,extra.id]});
+      await wait(() => evaluate(view + "?.dataset.masked==='true' && " + view + "?.querySelector('img').checkVisibility({visibilityProperty:true})"), 8000);
+      assert.deepEqual(await evaluate(`[ ${view}.scrollLeft, ${view}.scrollTop, ${view}.querySelector('img').width ]`), [75,64,1749]);
+      await api(otherConversation + "/attachments", {remove:image.id});
+      await api(route + "?full=1", undefined, 403);
+      await wait(() => evaluate("!" + dialog + " && !" + card + "?.querySelector('img')"), 8000);
+      return {size,samples};
     });
     report.passed = true;
   } finally {

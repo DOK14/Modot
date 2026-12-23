@@ -52,10 +52,10 @@ class ImageEventTests(unittest.TestCase):
             events.append(dict(act=act, **event))
 
         image.confirm_model_images(
-            emit, [message], [message], "executor", input_images=omitted.input_image_actions,
+            emit, [message], [message], "executor", input_images=omitted.input_image_urls,
         )
         self.assertEqual(events, [])
         image.confirm_model_images(
-            emit, [message], [message], "executor", input_images=included.input_image_actions,
+            emit, [message], [message], "executor", input_images=included.input_image_urls,
         )
         self.assertEqual([row["action_id"] for row in events], ["a" * 32])

@@ -1,5 +1,3 @@
-// 登记资源链接的解析器，将受支持的地址交给对应的打开入口。
-// 主要引用方包括 `Message.tsx`、`ResourceLinks.tsx` 和 `App.tsx`。
 import type {LinkedWorkroomFile} from "./generated";
 import type {ReviewLocation} from "./InlineCodeChanges";
 

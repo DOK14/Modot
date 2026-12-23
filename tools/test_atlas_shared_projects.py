@@ -1,11 +1,13 @@
 """Atlas project and annotation sharing across local host processes."""
 
 from pathlib import Path
+from hashlib import sha256
+import json
 import os
 import shutil
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, gettempdir
 from time import monotonic, sleep
 import unittest
 from unittest.mock import patch
@@ -13,16 +15,21 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "atlas-core"))
 
 from atlas_core.annotations import AnnotationStore
-from atlas_core.engine import ATLAS_GRAPH_VERSION, AtlasEngine, ScanLimits
+from atlas_core.boundaries import BoundaryError
+from atlas_core.engine import ATLAS_GRAPH_VERSION, AtlasEngine, ScanLimits, cache_io_path
 from atlas_core.graph import build_graph
 from atlas_core.shared_projects import SharedProjects, read_lock, shared_cache_root
 
 
 class SharedProjectsTests(unittest.TestCase):
     def setUp(self):
-        self.temp = Path(self.enterContext(TemporaryDirectory(prefix="atlas-shared-projects-")))
+        # 清理器需要能删除超长文件，被测接口仍传入普通路径。
+        parent = Path(gettempdir())
+        scratch = self.enterContext(TemporaryDirectory(prefix="atlas-shared-projects-", dir=cache_io_path(parent)))
+        self.temp = parent / Path(scratch).name
         self.root = self.temp / "项目"
         self.root.mkdir()
+        (self.root / ".git").mkdir()
         self.cache = self.temp / "shared"
         self.store = SharedProjects(self.cache)
 
@@ -38,6 +45,43 @@ class SharedProjectsTests(unittest.TestCase):
             )
         return build_graph(before, after, annotations=annotations.load(), run_id="native-session")
 
+    def test_batched_symbols_keep_v1_bytes_revision_and_windows_newlines(self):
+        graph = self.graph(self.root, "def run(): pass")
+        graph["symbols"]["nodes"] = [dict(path="源码/样例.py", id=str(i), text="📍" if i == 512 else "")
+                                      for i in range(1025)]
+        branch = "试验/主线"
+        project = self.store.publish(self.root, graph, host="Modot", branch=branch)
+        path = self.cache / project["id"] / "shared-graph-v1.jsonl"
+        header, content = path.read_bytes().splitlines()
+        saved = self.store.read(project["id"])["graph"]
+        self.assertEqual(saved["symbols"], graph["symbols"])
+        canonical = json.dumps(saved, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode()
+        self.assertEqual(content, canonical)
+        self.assertEqual(project["revision"], sha256(canonical + b"\n" + branch.encode()).hexdigest())
+        path.write_bytes(header + b"\r\n" + content + b"\r\n")
+        self.assertEqual(self.store.read(project["id"])["graph"], saved)
+
+    def test_shared_index_locations_survive_multibyte_chunks_and_historical_crlf(self):
+        graph = self.graph(self.root, "def run(): pass")
+        nodes = graph["symbols"]["nodes"] = [
+            {"id": str(i), "path": "源码/入口.py", "doc": '表情📍\n},{"' * 32,
+             "effects": [{"name": "嵌套字段", "tags": ["标注", "📍"]}]}
+            for i in range(1025)
+        ]
+        project = self.store.publish(self.root, graph, host="Codex", branch="功能/分支")
+        path = self.cache / project["id"] / "shared-graph-v1.jsonl"
+        header, content = path.read_bytes().splitlines()
+        path.write_bytes(header + b"\r\n" + content + b"\r\n")
+        rows = [(item, span) for key, item, span in self.store.indexed_rows(project) if key == "nodes"]
+        self.assertEqual([item for item, _ in rows], nodes)
+        with self.store.open_revision(project["id"], project["revision"]) as handle:
+            start = handle.tell()
+            for row, (position, size) in rows:
+                handle.seek(start + position)
+                self.assertEqual(json.loads(handle.read(size)), row)
+        path.write_bytes(header + b"\n" + content.replace(b"1024", b"2048") + b"\n")
+        self.assertIsNone(self.store.indexed_rows(project))
+
     def test_default_cache_roots_and_overrides(self):
         local, configured = self.temp / "local", self.temp / "custom"
         with patch.dict(os.environ, {"LOCALAPPDATA": str(local), "MODOT_ATLAS_SHARED_CACHE": ""}):
@@ -47,6 +91,98 @@ class SharedProjectsTests(unittest.TestCase):
                 self.assertEqual(shared_cache_root(self.cache), self.cache)
         self.assertEqual(self.store.list_projects(), [])
         self.assertFalse(self.cache.exists())
+
+    def _long_cache(self, depth):
+        path = self.temp / "长目录"
+        while len(str(path)) < depth:
+            path /= "深" * min(80, depth - len(str(path)))
+        return path
+
+    def test_long_cache_reopens_snapshot_archive_and_only_reads_edits(self):
+        # 缓存根和项目目录都能建好，只有正式的 JSON 和 ZIP 文件名超长。
+        cache = self._long_cache(150)
+        for name in ("first.py", "second.py"):
+            (self.root / name).write_bytes(b"def before(): pass\n")
+
+        def open_engine():
+            return AtlasEngine(self.root, cache, ScanLimits(8192, 30))
+
+        first = open_engine().scan_worktree()
+        reader = open_engine()
+        self.assertEqual(reader.load_snapshot(first.revision), first)
+        self.assertEqual(reader.load_worktree_snapshot(), first)
+        self.assertEqual(reader.scan_worktree(first), first)
+        self.assertEqual(reader.files_read, ())
+        (self.root / "second.py").write_bytes(b"def after_edit(): pass\n")
+        edited = reader.scan_worktree(first)
+        self.assertEqual(reader.files_read, ("second.py",))
+        self.assertNotEqual(first.revision, edited.revision)
+        self.assertEqual(open_engine().load_worktree_snapshot(), edited)
+
+    def test_long_shared_cache_lists_and_opens_existing_project_without_changing_identity(self):
+        graph = self.graph(self.root, "def first(): pass\n", white="已有白话")
+        entry = self.store.publish(self.root, graph, host="Codex")
+        cache = self._long_cache(210)
+        # 根本身还很短。把已发布的原始文件搬到这里，以独立验证读取与枚举。
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        self.cache.rename(cache)
+        reopened = SharedProjects(cache)
+        self.assertEqual(reopened.cache_root, cache)
+        self.assertEqual(reopened.list_projects(), [entry])
+        self.assertEqual(reopened.prune_unavailable(), {"removed": 0, "remaining": 1})
+        self.assertEqual(reopened.read(entry["id"])["graph"]["symbols"], graph["symbols"])
+        self.assertEqual(reopened.read_overview(entry["id"])["graph"]["overview"]["files"][0]["summary"], "已有白话")
+        self.assertEqual(AnnotationStore(self.root, cache).load()["files"]["main.py"]["summary"], "已有白话")
+
+    def test_long_cache_publishes_shared_graph_and_inherits_repository_annotations(self):
+        root, sibling = self._init_git_worktrees(("other",))
+        self.cache = self._long_cache(292)
+        graph = self.graph(root, "def live(): pass\n", white="主目录说明")
+        entry = SharedProjects(self.cache).publish(root, graph, host="Modot")
+        self.assertEqual(entry["id"], self.store.project_id(root))
+        self.assertEqual(entry["path"], str(root))
+        self.assertEqual(AnnotationStore(sibling, self.cache).load()["files"]["main.py"]["summary"], "主目录说明")
+        self.graph(sibling, "def live(): pass\n", white="工作树说明")
+        self.assertEqual(AnnotationStore(root, self.cache).load()["files"]["main.py"]["summary"], "主目录说明")
+        reopened = SharedProjects(self.cache)
+        self.assertEqual(reopened.list_projects(), [entry])
+        self.assertEqual(reopened.read_overview(entry["id"])["project"], entry)
+        self.assertEqual(reopened.read(entry["id"])["graph"]["symbols"], graph["symbols"])
+        self.assertTrue(list(reopened.indexed_rows(entry)))
+
+    def test_long_checkout_keeps_logical_identity_and_is_not_pruned(self):
+        root = self._long_cache(309)
+        native = cache_io_path(root)
+        (native / ".git").mkdir(parents=True)
+        (native / "src").mkdir(parents=True)
+        (native / "src" / "main.py").write_bytes(b"def live(): pass\n")
+        (native / "nested" / ".git").mkdir(parents=True)
+        (native / "nested" / "other.py").write_bytes(b"def other(): pass\n")
+        engine = AtlasEngine(root, self.cache, ScanLimits(8192, 30))
+        snapshot = engine.scan_worktree()
+        self.assertEqual(list(snapshot.files), ["src/main.py"])
+        self.assertEqual(snapshot.project_root, str(root))
+        graph = build_graph(engine.snapshot_sources({}), snapshot, run_id="long-checkout")
+        entry = self.store.publish(root, graph, host="Codex")
+        expected = sha256(os.path.normcase(str(root)).encode("utf-8")).hexdigest()
+        self.assertEqual((entry["id"], entry["path"]), (expected, str(root)))
+        self.assertEqual(self.store.project_id(native), expected)
+        self.assertEqual(self.store.prune_unavailable(), {"removed": 0, "remaining": 1})
+        self.assertEqual(self.store.list_projects(), [entry])
+        self.assertEqual(self.store.read_overview(expected)["graph"]["scope"]["projectRoot"], str(root))
+        with self.assertRaises(BoundaryError):
+            AtlasEngine(root, native / "cache", ScanLimits(8192, 30))
+
+    def test_long_checkout_uses_the_real_git_common_dir_for_white_notes(self):
+        # 先在短目录创建真实工作树，再将检出目录移到深层，避免依赖 Git 的进程工作目录上限。
+        root, sibling = self._init_git_worktrees(("sibling",))
+        deep = self._long_cache(309)
+        cache_io_path(deep.parent).mkdir(parents=True, exist_ok=True)
+        sibling.rename(cache_io_path(deep))
+        self.graph(root, "def live(): pass\n", white="仓库说明")
+        notes = AnnotationStore(deep, self.cache)
+        self.assertEqual(notes.repo_common_dir, root / ".git")
+        self.assertEqual(notes.load()["files"]["main.py"]["summary"], "仓库说明")
 
     def test_multi_host_publish_current_graph_and_keep_annotation(self):
         first = self.graph(self.root, "def first(): return 1\n", white="Codex 写的文件说明")
@@ -104,6 +240,18 @@ class SharedProjectsTests(unittest.TestCase):
         self.assertEqual(lock.stat().st_ino, lock_inode)
         self.assertIsNone(self.store.read(entry["id"]))
         self.assertEqual((moved / "main.py").read_text(encoding="utf-8"), source)
+
+    def test_index_read_releases_a_pruned_snapshot_between_lookup_and_open(self):
+        graph = self.graph(self.root, "def run(): pass")
+        entry = self.store.publish(self.root, graph, host="Modot")
+        self.root.rename(self.temp / "moved")
+
+        def prune_before_read(path):
+            self.assertEqual(self.store.prune_unavailable()["removed"], 1)
+            return read_lock(path)
+
+        with patch("atlas_core.shared_projects.read_lock", side_effect=prune_before_read):
+            self.assertIsNone(self.store.indexed_rows(entry))
 
     def test_stale_annotation_projection_cannot_replace_a_newer_graph(self):
         source = "def first(): return 1\n"
@@ -611,6 +759,46 @@ print(json.dumps({'ok': True, 'elapsed': round(monotonic() - t0, 4), 'files': {k
         overview = self.store.read_overview(published["id"])
         main_row = next(f for f in overview["graph"]["overview"]["files"] if f["path"] == "main.py")
         self.assertEqual(main_row["summary"], "旧宿主更新后白话")
+
+
+    def test_non_git_conversation_directory_is_rejected_and_pruned(self):
+        plain_dir = self.temp / "会话-20261220-011947"
+        plain_dir.mkdir()
+        graph = self.graph(plain_dir, "def scratch(): pass\n")
+        self.assertIsNone(self.store.publish(plain_dir, graph, host="Modot", branch=""))
+        self.assertEqual(self.store.list_projects(), [])
+        # 即使磁盘上存在旧版遗留的非 Git 共享缓存，也会被列表过滤并在 prune 时清理
+        legacy = self.store.publish(plain_dir, graph, host="Modot", branch="", require_git=False)
+        self.assertIsNotNone(legacy)
+        self.assertEqual(self.store.list_projects(), [])
+        self.assertEqual(self.store.prune_unavailable(), {"removed": 1, "remaining": 0})
+
+    def test_shared_repository_uses_canonical_git_remote_name_over_folder_name(self):
+        repo_dir = self.temp / "应用"
+        (repo_dir / ".git").mkdir(parents=True)
+        (repo_dir / ".git" / "config").write_text(
+            '[core]\n\trepositoryformatversion = 0\n'
+            '[remote "origin"]\n\turl = git@git.code.tencent.com:yituanwuxiaoxiao/yituanGZT.git\n',
+            encoding="utf-8",
+        )
+        graph = self.graph(repo_dir, "def app(): pass\n")
+        entry = self.store.publish(repo_dir, graph, host="Modot", branch="master")
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry["name"], "yituanGZT")
+        listed = self.store.list_projects()
+        self.assertEqual([item["name"] for item in listed], ["yituanGZT"])
+
+    def test_worktree_uses_main_repository_name_not_worktree_folder_name(self):
+        root, sibling = self._init_git_worktrees(("provider-wait-recovery-worktree",))
+        (root / ".git" / "config").write_text(
+            (root / ".git" / "config").read_text(encoding="utf-8")
+            + '\n[remote "origin"]\n\turl = https://github.com/DOK14/Modot.git\n',
+            encoding="utf-8",
+        )
+        graph = self.graph(sibling, "def wt(): pass\n")
+        entry = self.store.publish(sibling, graph, host="Modot", branch="fix-wait")
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry["name"], "Modot")
 
 
 if __name__ == "__main__":

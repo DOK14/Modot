@@ -1,5 +1,4 @@
 """Track and reclaim named staging directories created by repository imports."""
-# 主要引用方包括 `repository_import.py` 和 `server.py`。
 
 from contextlib import contextmanager
 import ctypes

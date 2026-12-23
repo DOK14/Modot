@@ -365,6 +365,11 @@ export function ProjectWork({ conversationId, open: controlledOpen, onOpenChange
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [failure, setFailure] = useState("");
+  useEffect(() => {
+    setChoice(undefined);
+    setNotice("");
+    setFailure("");
+  }, [conversationId]);
   const path = "/api/v2/conversations/threads/" + encodeURIComponent(conversationId) + "/project-work";
   const query = useQuery({
     queryKey: [path], queryFn: () => api<ProjectFiles>(path),

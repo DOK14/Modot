@@ -5,7 +5,7 @@ import { APIError, api, loadJSON, saveJSON } from "./client";
 import { hasSelectedWorktree, prepareConversationWorktree, type WorktreeChoice } from "./ConversationWorkspace";
 import { executorBody } from "./executorEntry";
 import { useUiLanguage } from "./UiLanguage";
-import type { Conversation, ConversationScope, ExecutionConfig, ExecutionView } from "./generated";
+import type { Conversation, ConversationScope, EngineBinding, ExecutionConfig, ExecutionView } from "./generated";
 import type { CreationAttempt, SetupDraft } from "./NewConversationSetup";
 import { moveFailedSendDrafts, type useComposerDrafts } from "./useComposerDrafts";
 import type { useComposerRequests } from "./useComposerRequests";
@@ -86,12 +86,13 @@ type CreationOptions = {
   readNewChatFiles: (owner: string) => readonly { id: string; file: File }[];
   restoreUploadedAttachments: (owner: string, ids: readonly string[]) => void;
   discardAttachmentSelection: (owner: string, ids: readonly string[]) => void;
+  engineBinding?: EngineBinding | null;
 };
 
 export function useNewConversationCreation({
   selected, selectionRef, destination, composer, currentScope, defaultExecution, sendComposerMessage,
   getBlockedReason, destinationError, firstSendBlocked, setError, fail, refreshConversations,
-  showConversation, focusNewConversation, uploadNewChatFiles, readNewChatFiles, restoreUploadedAttachments, discardAttachmentSelection,
+  showConversation, focusNewConversation, uploadNewChatFiles, readNewChatFiles, restoreUploadedAttachments, discardAttachmentSelection, engineBinding,
 }: CreationOptions) {
   const { t } = useUiLanguage();
   const queryClient = useQueryClient();
@@ -136,6 +137,7 @@ export function useNewConversationCreation({
         ...(requested.projectId && { worktreeMode: requested.worktreeResourceId ? "manual" : requested.worktreeMode ?? "auto" }),
         ...(requested.permissionMode && { permissionMode: requested.permissionMode, confirmFullAccess: requested.permissionMode === "full" }),
         ...(typeof requested.sandboxDraft === "boolean" && { sandboxDraft: requested.sandboxDraft }),
+        ...(engineBinding ? { engineBinding } : {}),
       },
       worktreeResourceId: requested.projectId ? requested.worktreeResourceId : undefined,
       worktreeSource: requested.worktreeSource,

@@ -1,5 +1,3 @@
-// 同步语言插件状态，并将当前检出目录和编辑器草稿绑定到语义查询。
-// 主要引用方包括 `WorkroomPage.tsx`、`EditorView.tsx` 和 `LanguagePluginRow.tsx`。
 import { useEffect, useMemo } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type { WorkroomContext, WorkroomOpened } from './generated';

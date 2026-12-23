@@ -155,6 +155,20 @@ async function run() {
     },
   });
   const js = expr => driver.evaluate(expr);
+  const visitAtlas = async () => {
+    const firstVisit = await js("!document.querySelector('[data-surface=atlas]')");
+    await js("document.querySelector('[data-builtin-app=atlas]').click()");
+    if (firstVisit) {
+      await wait(() => js("document.querySelector('[data-atlas-entry-confirm]')?.checkVisibility()"));
+      await js("document.querySelector('[data-atlas-entry-confirm]').click()");
+    }
+    await wait(() => js("document.querySelector('[data-surface=atlas]')?.checkVisibility()"));
+  };
+  const returnToChat = async () => {
+    await js("document.querySelector('.application-rail-brand').click()");
+    await wait(() => js("document.querySelector('[data-surface=agent]')?.checkVisibility()"));
+  };
+  const sidebarState = id => js(`document.querySelector('[data-conversation-id="${id}"] .sidebar-status-dot')?.dataset.state`);
   const api = async (route, body) => {
     const res = await driver.request(route, body);
     assert.equal(res.status, 200, route + ": " + JSON.stringify(res.body));
@@ -299,6 +313,9 @@ async function run() {
       const noteInput = card.querySelector('input.composer-approval-note');
       return !!allowSession && !allowSession.disabled && !!noteInput;
     })()`), 15000);
+    await visitAtlas();
+    await wait(async () => (await sidebarState(askChat.id)) === "waiting");
+    await returnToChat();
     await js("document.querySelector('.composer-approval button.approval-allow-session').click()");
     await wait(() => js(`(() => {
       const pane = document.querySelector('.side-tab-body:not([hidden]) .linked-file-review');
@@ -370,11 +387,16 @@ async function run() {
     const started = await wait(() => shellResults.find(result => result.background === true), 15000);
     assert.ok(started.operationId && started.awaitResult, started);
     assert.ok(!fs.existsSync(shellGate), "The tool must return while the real command is still waiting");
+    await visitAtlas();
     fs.writeFileSync(shellGate, "finish", "utf8");
     const eventRoute = "/api/v2/conversations/threads/" + encodeURIComponent(shellChat.id) + "/events";
     const terminal = await wait(async () => (await api(eventRoute + "?tail=1&limit=500")).events.find(
       row => row.backgroundProcess && row.operationId === started.operationId && row.checkState === "completed"), 12000);
     assert.equal(terminal.state, "completed");
+    await wait(async () => (await sidebarState(shellChat.id)) === "unread", 15000);
+    await returnToChat();
+    await wait(async () => !(await sidebarState(shellChat.id)), 10000);
+    console.log("PASS switching to Atlas preserves pending approval and unread background completion");
     console.log("PASS an external host command returns a background receipt before exit and publishes its own terminal result");
 
     // 8. 超过 2 MiB 的大外部 Markdown 文件在右栏自动进入分页渲染预览，并支持点击「继续加载更多」。

@@ -2,9 +2,9 @@
 // 执行和授权结果由后端提供，本地存储保留界面状态及用户尚未提交的内容。
 // 主要引用方包括 `main.tsx` 和 `AgentHome.tsx`。
 
-import { useCallback, lazy,Suspense,useEffect,useMemo,useRef,useState} from "react";
+import { useCallback, lazy,Suspense,useEffect,useMemo,useRef,useState,type CSSProperties} from "react";
 import {useQuery, useQueryClient} from '@tanstack/react-query';
-import {api, loadJSON,saveJSON} from "./client";
+import {api, loadJSON,saveJSON, type AppUpdateState} from "./client";
 import {DEFAULT_SHORTCUTS,bound,type ShortcutName} from "./shortcuts";
 import {ApplicationSettings,useApplicationSettings} from "./ApplicationSettings";
 import type {ReadingWidth} from "./Settings";
@@ -36,8 +36,12 @@ import type {ResourceTarget} from "./resourceOpeners";
 import {BrowserPane} from "./BrowserPane";
 import { ATLAS_SIDECAR_CHANGED_EVENT, readAtlasSidecarActivity, type AtlasActivity, type AtlasFocusRequest, type AtlasOpenTarget } from "./workroomAtlasData";
 import type { AtlasSharedOpened, Conversation, Project } from "./generated";
-import type { WorkroomBindingRequest } from "./useProjectWorkroomBinding";
+import { prefetchWorkroomPipeline, type WorkroomBindingRequest } from "./useProjectWorkroomBinding";
 import { installScopedSelectAll, performScopedSelectAll } from "./scopedSelectAll";
+import { persistentDraftOwner } from "./workroomWindowDrafts";
+import "./project-workroom.css";
+import "./workroom-layout.css";
+import "./workroom-conversation.css";
 import "./workroom-link-pages.css";
 const WorkroomPage=lazy(()=>import("./WorkroomPage"));
 const AtlasApplicationPage=lazy(()=>import("./AtlasApplicationPage"));
@@ -60,7 +64,8 @@ export function App() {
     window.addEventListener("hashchange", sync);
     return () => window.removeEventListener("hashchange", sync);
   }, []);
-  const [conversationId,setConversationId]=useState("");
+  const [conversationId,setConversationId]=useState(()=>loadJSON<string>('conversation-selected',''));
+  useEffect(()=>saveJSON('conversation-selected',conversationId),[conversationId]);
   function clearDeletedConversation(id:string) {
     setConversationId(current=>current===id?"":current);
   }
@@ -150,11 +155,85 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
     if (!settingsPage && pluginSurface && catalog.complete && !activeApp) openCatalog({page:'packages'});
   }, [settingsPage,pluginSurface,catalog.complete,activeApp]);
   const [toolsVisited, setToolsVisited] = useState(false);
+  useEffect(() => { void persistentDraftOwner(); }, []);
+  const workroomChunkPreloaded = useRef(false);
+  const editorChunkPreloaded = useRef(false);
+  const preloadEditorChunk = useCallback(() => {
+    if (editorChunkPreloaded.current) return;
+    editorChunkPreloaded.current = true;
+    void import("./EditorView").catch(() => {
+      editorChunkPreloaded.current = false;
+    });
+  }, []);
+  const preloadWorkroom = useCallback((eagerEditor = false) => {
+    const chunkPromise = workroomChunkPreloaded.current
+      ? Promise.resolve()
+      : (() => {
+          workroomChunkPreloaded.current = true;
+          return import("./WorkroomPage").catch(() => {
+            workroomChunkPreloaded.current = false;
+          });
+        })();
+    void persistentDraftOwner();
+    void prefetchWorkroomPipeline(queryClient, conversationId).then(wsId => {
+      if (!wsId) return;
+      const savedLayout = loadJSON<{ activeFile?: string } | null>("workroom-layout:" + wsId, null);
+      const savedTabs = loadJSON<unknown[]>("workroom-tabs:" + wsId, []);
+      if (eagerEditor || savedLayout?.activeFile || savedTabs.length > 0) {
+        void chunkPromise.then(() => preloadEditorChunk());
+      }
+    });
+    if (eagerEditor) {
+      void chunkPromise.then(() => preloadEditorChunk());
+    }
+  }, [conversationId, queryClient, preloadEditorChunk]);
+  useEffect(() => {
+    if (surface === "workbench") return;
+    const idleApi = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    let editorTimer: number | undefined;
+    const run = () => {
+      preloadWorkroom(false);
+      // 首屏稳定后再静默预热 CodeMirror，打开文件或恢复标签时零卡顿。
+      editorTimer = window.setTimeout(() => preloadEditorChunk(), 900);
+    };
+    if (typeof idleApi.requestIdleCallback === "function") {
+      const id = idleApi.requestIdleCallback(run, { timeout: 1800 });
+      return () => {
+        idleApi.cancelIdleCallback?.(id);
+        if (editorTimer !== undefined) window.clearTimeout(editorTimer);
+      };
+    }
+    const timer = window.setTimeout(run, 900);
+    return () => {
+      window.clearTimeout(timer);
+      if (editorTimer !== undefined) window.clearTimeout(editorTimer);
+    };
+  }, [preloadWorkroom, preloadEditorChunk, surface]);
   const [leftOpen, setLeftOpen] = useState(() => loadJSON("conversation-left-open", !matchMedia("(max-width: 780px)").matches));
   const [command, setCommand] = useState<ChromeCommand>();
   const [newChatBlockedReason, setNewChatBlockedReason] = useState("");
   const [menu, setMenu] = useState<"" | keyof typeof menus>("");
   const [help, setHelp] = useState<"" | keyof typeof helpPages>("");
+  const [appUpdateState, setAppUpdateState] = useState<AppUpdateState | null>(null);
+  useEffect(() => {
+    let active = true;
+    const apiCall = window.workbench.appUpdate;
+    if (!apiCall) return;
+    void apiCall({ action: "status" })
+      .then(res => { if (active && res && "currentVersion" in res) setAppUpdateState(res); })
+      .catch(() => {});
+    const off = window.workbench.onAppUpdateState?.(next => { if (active) setAppUpdateState(next); });
+    return () => { active = false; off?.(); };
+  }, []);
+  const showUpdatePill = !!(
+    appUpdateState &&
+    (appUpdateState.status === "available" || appUpdateState.status === "downloaded") &&
+    appUpdateState.latest?.version &&
+    appUpdateState.latest.version !== appUpdateState.dismissedVersion
+  );
   const [paletteOpen, setPaletteOpen] = useState(false);
   const paletteConversations = useQuery<{ threads: Conversation[] }>({
     queryKey: conversationsKey,
@@ -585,8 +664,8 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
     },
     ...(
       [
-        ["standard", "标准 (760px)"],
-        ["wide", "宽屏 (980px)"],
+        ["standard", "标准 (850px)"],
+        ["wide", "宽屏 (1020px)"],
         ["xwide", "超宽 (1200px)"],
         ["full", "自适应铺满"],
       ] as readonly [ReadingWidth, UiMessage][]
@@ -613,7 +692,7 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
   ];
   const navigation=<ApplicationNavigation surface={surface} theme={theme} settingsOpen={!!settingsPage}
     atlasBusy={!!atlasSidecarActivity.data?.active} atlasStatusMessage={atlasSidecarActivity.data?.message || ""}
-    onSelect={switchSurface} onSettings={()=>{setMenu("");openSettingsAt('appearance');}}
+    onSelect={switchSurface} onPreload={id => { if (id === "workbench") preloadWorkroom(true); }} onSettings={()=>{setMenu("");openSettingsAt('appearance');}}
     applications={shortcuts} onSelectApplication={openApplication} onApplications={()=>openCatalog({page:'applications'})}/>;
   return (
     <ResourceLinks owner={conversationId} scope={conversationId+":"+surface+":"+!!settingsPage}
@@ -642,8 +721,8 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
                   value={preferences.readingWidth ?? "standard"}
                   onChange={event => updatePreferences({ readingWidth: event.currentTarget.value as ReadingWidth })}
                 >
-                  <option value="standard">{t("标准 (760px)")}</option>
-                  <option value="wide">{t("宽屏 (980px)")}</option>
+                  <option value="standard">{t("标准 (850px)")}</option>
+                  <option value="wide">{t("宽屏 (1020px)")}</option>
                   <option value="xwide">{t("超宽 (1200px)")}</option>
                   <option value="full">{t("自适应铺满")}</option>
                 </select>
@@ -668,6 +747,48 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
           <span className="global-palette-trigger-label">{t("搜索命令或跳转…")}</span>
           <Kbd>Ctrl K</Kbd>
         </button>
+        {showUpdatePill && appUpdateState?.latest && (
+          <span
+            className="app-update-pill"
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 4,
+              marginInlineStart: 6,
+              padding: "2px 8px",
+              borderRadius: 999,
+              fontSize: "var(--text-xs)",
+              background: "var(--accent-soft, rgba(217,119,6,0.14))",
+              color: "var(--accent-text, var(--accent))",
+              border: "1px solid var(--border-subtle)",
+              WebkitAppRegion: "no-drag",
+            } as CSSProperties}
+          >
+            <button
+              type="button"
+              style={{ all: "unset", cursor: "pointer", fontWeight: 500 }}
+              onClick={() => {
+                setMenu("");
+                openSettingsAt("general");
+              }}
+            >
+              {appUpdateState.status === "downloaded"
+                ? t("更新已就绪 v{version}", { version: appUpdateState.latest.version })
+                : t("新版本 v{version}", { version: appUpdateState.latest.version })}
+            </button>
+            <button
+              type="button"
+              aria-label={t("暂时隐藏本次更新提示")}
+              title={t("暂时隐藏本次更新提示")}
+              style={{ all: "unset", cursor: "pointer", opacity: 0.75, paddingInlineStart: 2, lineHeight: 1 }}
+              onClick={() => {
+                void window.workbench.appUpdate?.({ action: "dismiss", version: appUpdateState.latest?.version });
+              }}
+            >
+              ×
+            </button>
+          </span>
+        )}
       </header>
       {navigation}
       {github && visitedGitHub === github.id && <div className="application-surface" data-surface={githubSurface}
@@ -730,7 +851,29 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
           </div>)}
         </nav>}
         <div className="workroom-file-view" hidden={!!activeWorkroomPage}>
-        <PanelBoundary><Suspense fallback={<p role="status">正在打开工作间…</p>}><WorkroomPage conversationId={conversationId} chromeCommand={command}
+        <PanelBoundary><Suspense fallback={
+          <div className="workroom-suspense-shell" role="status" aria-live="polite">
+            <div className="workroom-suspense-bar" aria-hidden="true">
+              <span className="workroom-skeleton-pill" style={{ width: 132 }}/>
+              <span className="workroom-skeleton-pill" style={{ width: 76, marginInlineStart: "auto" }}/>
+              <span className="workroom-skeleton-pill" style={{ width: 58 }}/>
+            </div>
+            <div className="workroom-loading-shell">
+              <div className="workroom-loading-sidebar" aria-hidden="true">
+                <div className="workroom-skeleton-row" style={{ width: "54%" }}/>
+                <div className="workroom-skeleton-row" style={{ width: "78%" }}/>
+                <div className="workroom-skeleton-row" style={{ width: "64%" }}/>
+                <div className="workroom-skeleton-row" style={{ width: "86%" }}/>
+                <div className="workroom-skeleton-row" style={{ width: "48%" }}/>
+                <div className="workroom-skeleton-row" style={{ width: "70%" }}/>
+              </div>
+              <div className="workroom-loading-main">
+                <span className="workroom-loading-pill"><i className="workroom-loading-dot" aria-hidden="true"/>{t("正在打开工作间…")}</span>
+              </div>
+            </div>
+            <div className="workroom-loading-statusbar" aria-hidden="true"/>
+          </div>
+        }><WorkroomPage conversationId={conversationId} chromeCommand={command}
           fileRequest={workroomFile} rootRequest={sharedRoot?.conversationId === conversationId ? sharedRoot : undefined}
           onClearFileRequest={()=>{setWorkroomFile(undefined);setSharedRoot(undefined)}} onOpenConversation={()=>switchSurface('agent')}
           onOpenFile={openWorkroomFile} onOpenFullAtlas={openAtlasApp}
@@ -764,9 +907,25 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
           <div className="application-about-hero">
             <span className="application-about-mark" aria-hidden="true"><ModotBrandMark framed/></span>
             <div className="application-about-meta">
-              <strong>Modot</strong>
-              <p className="application-help-version">Modot {desktopPackage.version}</p>
+              <strong>{appUpdateState?.productName || "Modot"}</strong>
+              <p className="application-help-version">
+                {(appUpdateState?.productName || "Modot") + " " + (appUpdateState?.currentVersion || desktopPackage.version)}
+              </p>
             </div>
+            {window.workbench.appUpdate && (
+              <Button
+                variant="secondary"
+                size="sm"
+                style={{ marginInlineStart: "auto" }}
+                onClick={() => {
+                  setHelp("");
+                  openSettingsAt("general");
+                  void window.workbench.appUpdate?.({ action: "check" });
+                }}
+              >
+                {t("检查更新")}
+              </Button>
+            )}
           </div>
           <p className="application-about-desc">{t("面向工程任务与长期项目的本地优先 AI 桌面工作台，内置可核验执行证据、可控工作间与 4D 代码架构图谱。")}</p>
           <div className="application-about-links" aria-label={t("开源仓库")}>

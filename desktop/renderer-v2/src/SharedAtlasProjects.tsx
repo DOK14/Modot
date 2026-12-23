@@ -284,15 +284,15 @@ export function SharedAtlasProjects({ visible, onOpen, onClose }: {
             type="search"
             className="atlas-shared-search"
             value={filterText}
-            placeholder={t("筛选共享项目、分支或路径…")}
+            placeholder={t("筛选共享仓库、分支或路径…")}
             onChange={event => setFilterText(event.target.value)}
           />
         </div>
       )}
-      <nav className="atlas-shared-chip-grid" aria-label={t("共享项目")}>
+      <nav className="atlas-shared-chip-grid" aria-label={t("共享仓库")}>
         {availableProjects.map(renderChip)}
         {!availableProjects.length && keyword && (
-          <span className="atlas-shared-notice">{t("没有匹配的可用共享项目。")}</span>
+          <span className="atlas-shared-notice">{t("没有匹配的可用共享仓库。")}</span>
         )}
       </nav>
       {totalUnavailableCount > 0 && (
@@ -328,7 +328,7 @@ export function SharedAtlasProjects({ visible, onOpen, onClose }: {
     </>
   );
 
-  return <section className="atlas-shared-library" aria-label={t("共享项目")}>
+  return <section className="atlas-shared-library" aria-label={t("共享仓库")}>
     <header className="atlas-shared-bar">
       {onClose && (
         <button type="button" className="atlas-shared-back-btn" data-atlas-shared-projects aria-pressed="true"
@@ -341,9 +341,9 @@ export function SharedAtlasProjects({ visible, onOpen, onClose }: {
         className="atlas-shared-picker"
         onToggle={event => setPickerOpen(event.currentTarget.open)}
       >
-        <summary className="atlas-shared-picker-trigger" title={project?.path || t("选择共享项目")}>
+        <summary className="atlas-shared-picker-trigger" title={project?.path || t("选择共享仓库")}>
           <UiIcon name="folder-open" size="sm" />
-          <strong>{project ? project.name : t("共享项目 ({count})", { count: allProjects.length })}</strong>
+          <strong>{project ? project.name : t("共享仓库 ({count})", { count: allProjects.length })}</strong>
           {project?.branch && <span className="atlas-shared-picker-branch">{project.branch}</span>}
           <span className="atlas-shared-picker-caret" aria-hidden="true">▾</span>
         </summary>
@@ -381,11 +381,11 @@ export function SharedAtlasProjects({ visible, onOpen, onClose }: {
       <div className="atlas-shared-empty-stage">
         <div className="atlas-empty-card atlas-shared-landing-card">
           <div className="atlas-shared-landing-head">
-            <h2>{t("共享项目图谱库")}</h2>
-            <p>{t("点选任意本地共享图谱即可秒开预览，选中后顶部自动收拢为单行释放全部画布空间。")}</p>
+            <h2>{t("共享仓库图谱库")}</h2>
+            <p>{t("仅收纳已绑定 Git 的仓库并按仓库名统一归档；点选即可秒开预览，选中后顶部自动收拢释放全部画布空间。")}</p>
           </div>
-          {query.isPending && <p role="status">{t("正在读取共享项目…")}</p>}
-          {query.isSuccess && !allProjects.length && <p>{t("共享目录里还没有图谱。")}</p>}
+          {query.isPending && <p role="status">{t("正在读取共享仓库…")}</p>}
+          {query.isSuccess && !allProjects.length && <p>{t("共享目录里还没有绑定 Git 的仓库图谱。")}</p>}
           {query.isSuccess && allProjects.length > 0 && renderProjectDirectory()}
         </div>
       </div>

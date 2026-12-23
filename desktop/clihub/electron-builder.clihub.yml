@@ -1,0 +1,23 @@
+extends: ./electron-builder.yml
+appId: org.modot.clihub.desktop
+productName: Modot CLI Hub
+artifactName: Modot-CLI-Hub-${version}-${arch}-Setup.${ext}
+win:
+  target: nsis
+  icon: icons/modot.ico
+nsis:
+  oneClick: false
+  perMachine: false
+  allowElevation: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: always
+  createStartMenuShortcut: true
+  runAfterFinish: true
+  deleteAppDataOnUninstall: false
+  installerIcon: icons/modot.ico
+  uninstallerIcon: icons/modot.ico
+  include: installer/finish-page.nsh
+  installerLanguages:
+    - zh_CN
+    - en_US
+    - zh_TW

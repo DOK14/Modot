@@ -1,5 +1,4 @@
 """Local calendar plans and durable dispatch history for the desktop host."""
-# 主要引用方包括 `server.py` 和 `workbench.py`。
 
 from contextlib import contextmanager
 from datetime import date, datetime, time as wall_time, timedelta, timezone

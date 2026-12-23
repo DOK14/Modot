@@ -2,12 +2,13 @@ import { useUiLanguage } from "./UiLanguage";
 import type { PermissionMode } from "./ComposerPermissions";
 import { useLayoutEffect, useRef, type ReactNode, type RefObject } from "react";
 import { useApplicationSettings } from "./ApplicationSettings";
-import type { Project } from "./generated";
+import type { EngineBinding, Project } from "./generated";
 import { groupSidebarConversations } from "./conversationSidebarGroups";
 import { UiIcon, type UiIconName } from "./UiIcon";
 import { ModotBrandMark } from "./ModotBrandMark";
 import { WorktreeSourceSelect, type WorktreeSource } from "./ConversationWorkspace";
 import { PendingMessageBubble, type PendingUserMessage } from "./ConversationTimeline";
+import { handleComposerEnterKey } from "./composerShortcuts";
 import { AgentWaitingPresence } from "./AgentWaitingPresence";
 import type { UiMessage } from "./uiMessages";
 import "./new-conversation-setup.css";
@@ -18,7 +19,7 @@ export type ConversationSetup = {
 };
 export type CreationAttempt = {
   id: string;
-  body: ConversationSetup & { permissionMode?: PermissionMode; confirmFullAccess?: boolean; sandboxDraft?: boolean };
+  body: ConversationSetup & { permissionMode?: PermissionMode; confirmFullAccess?: boolean; sandboxDraft?: boolean; engineBinding?: EngineBinding };
   worktreeResourceId?: string;
   worktreeSource?: WorktreeSource;
   firstMessage?: string;
@@ -263,9 +264,12 @@ export function NewConversationHome({ draft, text, projects, heading, blockedRea
                 plainPasteUntil.current = Date.now() + 400;
                 return;
               }
-              if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || event.keyCode === 229 || composing.current) return;
-              event.preventDefault();
-              if (!sendDisabled) onConfirm(true);
+              handleComposerEnterKey(event, {
+                value: text,
+                composing: composing.current,
+                onChange: onText,
+                onSend: () => { if (!sendDisabled) onConfirm(true); },
+              });
             }}/>
           <div className="composer-toolbar new-conversation-toolbar">
             {addMenu}

@@ -53,6 +53,20 @@ class DesktopBackend:
     def focus(self, target_id: str, payload: dict) -> dict:
         return dict(ok=True, skipped=True)
 
+    def restore_window(self, target_id: str, *, should_stop=None) -> dict:
+        """还原处于最小化状态的宿主机 Windows 窗口（SW_RESTORE），不侵占键鼠。"""
+        try:
+            hwnd = self._parse_hwnd(target_id)
+        except Exception:
+            return dict(ok=False, errorCode="invalid_target", error=f"无效的桌面窗口标识：{target_id}")
+        use_elev = self._elevated.active()
+        res = self._dispatch("restore_window", {"hwnd": hwnd}, use_elevated=use_elev, timeout=6.0, should_stop=should_stop)
+        if isinstance(res, dict):
+            res.setdefault("targetId", target_id)
+            res.setdefault("executionBackend", self.name)
+            res.setdefault("isolatedInput", False)
+        return res
+
     def observe(self, target_id: str, **kwargs) -> dict:
         raise NotImplementedError
 
@@ -157,7 +171,20 @@ class BuiltinBrowserCdpBackend(IsolatedDesktopBackend):
                 previewId=tab.get("previewId"),
                 isGithub=bool(tab.get("isGithub")),
             ))
-        return targets, dict(status="ready" if targets else "empty", tabCount=len(targets))
+        return targets, dict(
+            status=(
+                "ready" if targets
+                else ("filtered_empty" if (bool(str(query or "").strip()) and int(res.get("totalTabCount") or 0) > 0) else "empty")
+            ),
+            tabCount=len(targets),
+            totalTabCount=int(res.get("totalTabCount") if res.get("totalTabCount") is not None else len(targets)),
+            supportedActions=[
+                "click", "click_at", "double_click", "right_click", "move", "drag",
+                "scroll", "scroll_at", "scroll_until", "invoke", "toggle", "set_value",
+                "select", "type_text", "paste_text", "press_key", "keypress", "hotkey",
+                "navigate", "wait_ms", "verify_input_text", "assert_changed", "sequence", "batch", "annotate",
+            ],
+        )
 
     def list_targets(self, query: str = "", include_minimized: bool = True) -> list[dict]:
         targets, _ = self.list_targets_with_status(query=query, include_minimized=include_minimized)
@@ -184,6 +211,20 @@ class BuiltinBrowserCdpBackend(IsolatedDesktopBackend):
         self._focus_active = not is_clear
         return self._call("/cdp/focus", {"id": tab_id, **payload}, timeout=3.0)
 
+    def restore_window(self, target_id: str, *, should_stop=None) -> dict:
+        """还原处于最小化状态的宿主机 Windows 窗口（SW_RESTORE），不侵占键鼠。"""
+        try:
+            hwnd = self._parse_hwnd(target_id)
+        except Exception:
+            return dict(ok=False, errorCode="invalid_target", error=f"无效的桌面窗口标识：{target_id}")
+        use_elev = self._elevated.active()
+        res = self._dispatch("restore_window", {"hwnd": hwnd}, use_elevated=use_elev, timeout=6.0, should_stop=should_stop)
+        if isinstance(res, dict):
+            res.setdefault("targetId", target_id)
+            res.setdefault("executionBackend", self.name)
+            res.setdefault("isolatedInput", False)
+        return res
+
     def observe(self, target_id: str, **kwargs) -> dict:
         tab_id = target_id.split("tab:", 1)[1]
         res = self._call("/cdp/observe", {
@@ -194,6 +235,7 @@ class BuiltinBrowserCdpBackend(IsolatedDesktopBackend):
             "max_nodes": int(kwargs.get("max_nodes") or 160),
             "text_offset": int(kwargs.get("text_offset") or 0),
             "max_text_chars": int(kwargs.get("max_text_chars") or 6000),
+            "zoom_scale": float(kwargs.get("zoom_scale") or 1.0),
         })
         if res.get("ok"):
             self._focus_active = True
@@ -234,7 +276,12 @@ class _StdioHelperProcess:
         if self._proc is not None and self._proc.poll() is None:
             return self._proc
         src_root = Path(__file__).resolve().parent.parent
-        env = dict(os.environ, PYTHONPATH=str(src_root) + (os.pathsep + os.environ["PYTHONPATH"] if os.environ.get("PYTHONPATH") else ""))
+        env = dict(
+            os.environ,
+            PYTHONPATH=str(src_root) + (os.pathsep + os.environ["PYTHONPATH"] if os.environ.get("PYTHONPATH") else ""),
+            PYTHONUTF8="1",
+            PYTHONIOENCODING="utf-8",
+        )
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         self._proc = subprocess.Popen(
             [self._python, "-m", "loop.desktop_helper", "--stdio"],
@@ -245,6 +292,7 @@ class _StdioHelperProcess:
             env=env,
             text=True,
             encoding="utf-8",
+            errors="replace",
             bufsize=1,
             creationflags=flags,
         )
@@ -277,7 +325,7 @@ class _StdioHelperProcess:
             proc = self._ensure_started()
             self._seq += 1
             req_id = self._seq
-            line = json.dumps({"id": req_id, "method": method, "params": params or {}}, ensure_ascii=False) + "\n"
+            line = json.dumps({"id": req_id, "method": method, "params": params or {}}, ensure_ascii=True) + "\n"
             result_box: list[dict | None] = [None]
             err_box: list[Exception | None] = [None]
 
@@ -433,15 +481,43 @@ class HostDesktopBackend(DesktopBackend):
             return self._elevated.call(method, params, timeout=timeout)
         return self._helper.call(method, params, timeout=timeout, should_stop=should_stop)
 
-    def list_targets(self, query: str = "", include_minimized: bool = True, should_stop=None) -> list[dict]:
+    def list_targets_with_status(self, query: str = "", include_minimized: bool = True, should_stop=None) -> tuple[list[dict], dict]:
+        """枚举宿主机 Windows 窗口并显式透出诊断状态（绝不把助手崩溃/超时静默吞成空列表）。"""
+        supported_actions = [
+            "click", "click_at", "double_click", "right_click", "move", "drag",
+            "scroll", "scroll_at", "scroll_read", "scroll_until", "restore", "click_text",
+            "double_click_text", "right_click_text", "context_menu", "invoke",
+            "toggle", "set_value", "select", "expand", "collapse", "type_text",
+            "paste_text", "press_key", "keypress", "hotkey", "wait_ms",
+            "verify_input_text", "click_menu_item", "assert_changed", "sequence", "batch", "annotate",
+        ]
         res = self._dispatch("list_windows", {"query": query, "include_minimized": include_minimized}, timeout=8.0, should_stop=should_stop)
         if not res.get("ok"):
-            return []
+            return [], dict(
+                status="error",
+                errorCode=str(res.get("errorCode") or "host_desktop_list_failed"),
+                error=str(res.get("error") or "宿主机桌面窗口枚举失败"),
+                supportedActions=supported_actions,
+            )
         out = []
         for item in res.get("targets") or []:
             item["isolatedInput"] = False
             out.append(item)
-        return out
+        total_visible = int(res.get("totalWindowCount") if res.get("totalWindowCount") is not None else len(out))
+        st_name = (
+            "ready" if out
+            else ("filtered_empty" if (bool(str(query or "").strip()) and total_visible > 0) else "empty")
+        )
+        return out, dict(
+            status=st_name,
+            windowCount=len(out),
+            totalWindowCount=total_visible,
+            supportedActions=supported_actions,
+        )
+
+    def list_targets(self, query: str = "", include_minimized: bool = True, should_stop=None) -> list[dict]:
+        items, _ = self.list_targets_with_status(query=query, include_minimized=include_minimized, should_stop=should_stop)
+        return items
 
     def focus(self, target_id: str, payload: dict) -> dict:
         """更新或清除外部 Windows 窗口上的原生透明穿透模拟焦点层（带遮挡检测，绝不画到前台应用上）。"""
@@ -473,6 +549,20 @@ class HostDesktopBackend(DesktopBackend):
                 timeout=3.0,
             )
         return live_res
+
+    def restore_window(self, target_id: str, *, should_stop=None) -> dict:
+        """还原处于最小化状态的宿主机 Windows 窗口（SW_RESTORE），不侵占键鼠。"""
+        try:
+            hwnd = self._parse_hwnd(target_id)
+        except Exception:
+            return dict(ok=False, errorCode="invalid_target", error=f"无效的桌面窗口标识：{target_id}")
+        use_elev = self._elevated.active()
+        res = self._dispatch("restore_window", {"hwnd": hwnd}, use_elevated=use_elev, timeout=6.0, should_stop=should_stop)
+        if isinstance(res, dict):
+            res.setdefault("targetId", target_id)
+            res.setdefault("executionBackend", self.name)
+            res.setdefault("isolatedInput", False)
+        return res
 
     def observe(self, target_id: str, **kwargs) -> dict:
         hwnd = self._parse_hwnd(target_id)
@@ -514,15 +604,22 @@ class HostDesktopBackend(DesktopBackend):
             "status_path": str(kwargs.get("status_path") or ""),
         }
         if action_l in {"click_text", "double_click_text", "right_click_text"}:
+            eff_type = str(kwargs.get("type_text") or "")
+            eff_enter = bool(kwargs.get("press_enter", False))
+            raw_verify = kwargs.get("verify_before_enter")
+            eff_verify = (bool(eff_enter and eff_type) if raw_verify is None else bool(raw_verify))
             return self._dispatch(
                 "act_click_text",
                 {
                     "hwnd": hwnd,
                     "action": action_l,
                     "text": str(kwargs.get("text") or kwargs.get("anchor_text") or kwargs.get("name") or ""),
-                    "type_text": str(kwargs.get("type_text") or ""),
-                    "press_enter": bool(kwargs.get("press_enter", False)),
+                    "type_text": eff_type,
+                    "press_enter": eff_enter,
                     "select_all": bool(kwargs.get("select_all", False)),
+                    "input_method": str(kwargs.get("input_method") or "auto"),
+                    "verify_before_enter": eff_verify,
+                    "menu_item": str(kwargs.get("menu_item") or ""),
                     "region_bounds": kwargs.get("region_bounds"),
                     "occurrence": kwargs.get("occurrence"),
                     "exact": bool(kwargs.get("exact", False)),
@@ -536,13 +633,17 @@ class HostDesktopBackend(DesktopBackend):
                 timeout=float(kwargs.get("timeout") or 30.0),
                 should_stop=kwargs.get("should_stop"),
             )
-        if action_l == "scroll_read":
+        if action_l in {"scroll_read", "scroll_until"}:
+            req_pages = int(kwargs.get("pages") or 3)
+            default_timeout = max(50.0, min(120.0, float(req_pages) * 6.5))
             return self._dispatch(
                 "act_scroll_read",
                 {
                     "hwnd": hwnd,
                     "direction": str(kwargs.get("direction") or kwargs.get("value") or "up"),
-                    "pages": int(kwargs.get("pages") or 3),
+                    "pages": req_pages,
+                    "stop_text": str(kwargs.get("stop_text") or ""),
+                    "stop_regex": str(kwargs.get("stop_regex") or ""),
                     "region_bounds": kwargs.get("region_bounds"),
                     "element_id": str(kwargs.get("element_id") or ""),
                     "snapshot_version": str(kwargs.get("snapshot_version") or ""),
@@ -555,7 +656,7 @@ class HostDesktopBackend(DesktopBackend):
                     **coop_extra,
                 },
                 use_elevated=use_elev,
-                timeout=float(kwargs.get("timeout") or 50.0),
+                timeout=float(kwargs.get("timeout") or default_timeout),
                 should_stop=kwargs.get("should_stop"),
             )
         if kwargs.get("input_steps"):

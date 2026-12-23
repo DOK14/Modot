@@ -184,7 +184,8 @@
           "enum": [
             "edit",
             "readonly",
-            "binary"
+            "binary",
+            "directory"
           ]
         },
         "mimeType": {
@@ -2848,6 +2849,86 @@
         }
       }
     },
+    "EngineBinding": {
+      "type": "object",
+      "required": [
+        "kind",
+        "engine"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "api",
+            "cli"
+          ]
+        },
+        "engine": {
+          "type": "string"
+        },
+        "profileId": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "effort": {
+          "type": "string"
+        },
+        "externalSessionId": {
+          "type": "string"
+        },
+        "attachedFromLocal": {
+          "type": "boolean"
+        }
+      }
+    },
+    "WorktreeDiffSummary": {
+      "type": "object",
+      "required": [
+        "available",
+        "filesChanged",
+        "added",
+        "removed"
+      ],
+      "properties": {
+        "available": {
+          "type": "boolean"
+        },
+        "filesChanged": {
+          "type": "number"
+        },
+        "added": {
+          "type": "number"
+        },
+        "removed": {
+          "type": "number"
+        },
+        "branch": {
+          "type": "string"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "status": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "path"
+            ]
+          }
+        }
+      }
+    },
     "Conversation": {
       "type": "object",
       "required": [
@@ -2922,6 +3003,18 @@
             "number",
             "null"
           ]
+        },
+        "engineBinding": {
+          "$ref": "#/$defs/EngineBinding"
+        },
+        "reworkCount": {
+          "type": "number"
+        },
+        "supervisorPaused": {
+          "type": "boolean"
+        },
+        "lastDiffSummary": {
+          "$ref": "#/$defs/WorktreeDiffSummary"
         }
       }
     },

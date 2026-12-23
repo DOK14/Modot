@@ -1,5 +1,3 @@
-// 从变更审查定位到工作间，保留会话、资源、文件和原差异版本。
-// 主要引用方包括 `AgentHome.tsx`、`CodeReviewDrawer.tsx` 和 `WorkroomPage.tsx`。
 import { createContext, useContext, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { api, queryString } from "./client";
@@ -32,7 +30,6 @@ export function workroomLine(target: EventTarget) {
   return Number.isSafeInteger(line) && line > 0 ? line : undefined;
 }
 
-// 从审查接口回读实际保留的差异，再用会话、资源与版本锁定工作间要打开的位置。
 async function resolveTarget(target: ChangeTarget): Promise<WorkroomFileTarget> {
   const prefix = `/api/v2/conversations/threads/${queryString(target.conversationId)}/${target.kind === "range" ? "change-ranges" : "changes"}/${queryString(target.changeId)}`;
   const source = await api<SourceChange | SourceRange>(`${prefix}?fileOffset=${target.fileIndex}`);
@@ -112,7 +109,6 @@ export function WorkroomChangeLinks({ onOpen, active, children }: { onOpen: (tar
     setError("");
     try {
       const target = await resolveTarget(origin.target);
-      // 切会话或重新打开菜单后，旧回执不再触发文件跳转。
       if (current.current === origin) { close(); onOpen(target); }
     } catch (failure) {
       if (current.current === origin) setError(failure instanceof Error ? failure.message : String(failure));

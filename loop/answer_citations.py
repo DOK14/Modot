@@ -1,5 +1,4 @@
 """Read-only presentation of the exact receipt cited in an assistant reply."""
-# 主要引用方包括 `evidence.py`。
 
 from . import action_review, code_service, evidence, evidence_targets, projects, workbench as W
 from .evidence_redaction import redact, terminal_command

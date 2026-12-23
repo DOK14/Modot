@@ -1,5 +1,4 @@
 """Short-lived VSIX transfer across the desktop bridge's per-request size limit."""
-# 主要引用方包括 `app_hosted_extensions.py`。
 
 # 供 `app_hosted_extensions.py` 复用。应用卡片经桌面桥接上载超出单请求容量的 VSIX，再交给安装入口。
 import base64

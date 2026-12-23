@@ -7,7 +7,7 @@ import {PackageDisplayIcon} from './ApplicationIcon';
 import {CatalogPackageManagement, InstallPackageButton, ReplacePackageDialog, RestoreBundledPackageButton} from './CatalogPackageManagement';
 import type {PluginLogin} from './usePluginLogin';
 import {CatalogSkillDetail} from './CatalogSkillDetail';
-import {contributions, localSkill, packageCategoryLabels, packageKinds, packageSkill, packageStatus, sameInstallation, skillSourceLabel, useInstalledPackages, useLocalSkills, type CatalogPackage, type CatalogSkill} from './extensionCatalog';
+import {contributions, localSkill, packageKinds, packageSkill, packageStatus, sameInstallation, skillSourceLabel, useInstalledPackages, useLocalSkills, type CatalogPackage, type CatalogSkill} from './extensionCatalog';
 import {useUiLanguage} from './UiLanguage';
 import {SkillToolsPane} from './SkillToolsPane';
 import {MemoryProviderControl} from './MemoryProviderControl';
@@ -184,11 +184,7 @@ export default function PluginManagementShell({visible, request, conversationId,
   const matches = (...text:string[]) => text.join(' ').toLocaleLowerCase().includes(search.trim().toLocaleLowerCase());
   const shownSkills = skills.filter(item => (source === '全部' || item.group === source) &&
     matches(item.name,item.description,skillSourceLabel(item,t)));
-  const shownPackages = catalog.packages.map(item=>({
-    item, categories:packageCategoryLabels(item, appsFor(item).length>0),
-  })).filter(({item,categories})=>(kind==='全部'||categories.some(value=>value===kind)) &&
-    matches(labelFor(item),item.name,item.description,...contributions(item),...categories,...categories.map(value=>t(value))));
-  const filters = skillPage ? (['全部','个人','项目','来自插件'] as const) : (['全部',...packageKinds] as const);
+  const shownPackages = catalog.packages.filter(item => (kind === '全部' || contributions(item).some(value => value === kind)) && matches(labelFor(item),item.name,item.description,...contributions(item)));
   const listPage = skillPage || view.page === 'packages';
   const localRelevant = needLocal && (view.page === 'skill' ? !skill?.pkg : source !== '来自插件');
   const packageRelevant = !skillPage || source === '全部' || source === '来自插件';
@@ -237,11 +233,11 @@ export default function PluginManagementShell({visible, request, conversationId,
             <div className="catalog-actions"><label className="catalog-search"><UiIcon name="search"/><input type="search" aria-label={skillPage ? '搜索技能' : '搜索插件'}
               placeholder={skillPage ? '搜索技能' : '搜索插件'} value={search} onChange={e => (skillPage ? setSkillSearch : setPackageSearch)(e.target.value)}/></label>
               {!skillPage && visible && <InstallPackageButton/>}</div></header>
-          <div className="catalog-filters" role="group" aria-label={t(skillPage ? '技能来源' : '筛选插件')}>
-            {filters.map(value => <button key={value} type="button" aria-pressed={value === filter}
-              onClick={() => (skillPage ? setSource : setKind)(value)}>{t(value)}</button>)}
+          <div className="catalog-filters" role="group" aria-label={skillPage ? '技能来源' : '贡献类型'}>
+            {(skillPage ? ['全部','个人','项目','来自插件'] : ['全部',...packageKinds]).map(value => <button key={value} aria-pressed={value === filter}
+              onClick={() => (skillPage ? setSource : setKind)(value)}>{value}</button>)}
           </div>
-          {!skillPage && visible && (kind==='全部'||kind==='应用') && units(packageSearch)}
+          {!skillPage && visible && kind==='全部' && units(packageSearch)}
           {skillPage && source !== '来自插件' && !!locals.data?.sources.length && <label className="catalog-scope">代码目录
             <select value={resourceId} onChange={e => setSelection({owner:conversationId, id:e.target.value})}>
               <option value="">{locals.data.sources.length === 1 ? '当前项目（自动）' : '仅用户技能'}</option>
@@ -250,13 +246,13 @@ export default function PluginManagementShell({visible, request, conversationId,
           {readStatus}
           {!skillPage && replacementNotice && <p role="status">{replacementNotice}</p>}
           <h2 className="catalog-list-heading">{search.trim() ? (skillPage ? '搜索结果' : '插件包搜索结果') : skillPage ? '技能列表' : '已安装的 Modot 插件包'} {complete && <small>{skillPage ? shownSkills.length : shownPackages.length}</small>}</h2>
-          <div className="catalog-grid">{skillPage ? shownSkills.map(skillRow) : shownPackages.map(({item,categories}) => <CatalogRow key={item.id} rowKey={item.id} disabled={!catalog.complete}
-            name={labelFor(item)} description={appFor(item)?.description || item.description} source={['v'+item.version,...categories.map(value=>t(value)),packageStatus(item)].join(' · ')}
+          <div className="catalog-grid">{skillPage ? shownSkills.map(skillRow) : shownPackages.map(item => <CatalogRow key={item.id} rowKey={item.id} disabled={!catalog.complete}
+            name={labelFor(item)} description={appFor(item)?.description || item.description} source={'v' + item.version + ' · ' + (contributions(item).join('、') || item.format) + ' · ' + packageStatus(item)}
             icon={iconFor(item)} onClick={() => go({page:'package',id:item.id})}/>)}</div>
           {complete && !(skillPage ? shownSkills : shownPackages).length && <p className="catalog-note">{filter !== '全部' || search.trim() ? (skillPage?'没有匹配项。':'没有匹配的 Modot 插件包。') : skillPage ? '当前范围内没有技能。' : '尚未安装 Modot 插件包，可从本机目录安装。'}
             {(filter !== '全部' || !!search.trim()) && <button className="catalog-link" onClick={() => {if (skillPage) {setSource('全部');setSkillSearch('');} else {setKind('全部');setPackageSearch('');}}}>清除筛选</button>}</p>}
           {!skillPage && bundleError && <p role="alert">随附插件暂不可用。{bundleError} <button onClick={onRetryBundle}>重新核对</button></p>}
-          {!skillPage && catalog.complete && offer && (kind==='全部'||kind==='工具'||kind==='应用') && matches(offer.name,offer.packageName,offer.kind) &&
+          {!skillPage && catalog.complete && offer && (kind==='全部'||kind===offer.kind) && matches(offer.name,offer.packageName,offer.kind) &&
             <section><h2>随 Modot 提供</h2><RestoreBundledPackageButton offer={offer}/></section>}
         </>}
         {(view.page === 'package' || view.page === 'skill') && <>{backButton}{readStatus}</>}
