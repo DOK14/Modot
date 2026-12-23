@@ -15,7 +15,7 @@ module.exports=async({win,js,wait,request,out,passed,setFixture,restartBackend})
   if(v.process?.id){const raw=JSON.parse(fs.readFileSync(path.join(out,'data/runs/workbench/processes',v.process.id+'.json'),'utf8'));v.measured=raw.timingsMs;}
   receipts.push(v);env=v.process?.environmentId||env;return v;
  };
- const benchmark='C:/Users/dev/AppData/Local/harness-public-benchmark/expanded-paired-v1';
+ const benchmark=path.join(require('node:os').homedir(),'AppData','Local','harness-public-benchmark','expanded-paired-v1');
  function framework(kind){
   // New disposable fixture only; upstream archive/old cases remain untouched.
   const source=path.join(benchmark,'source',kind==='django'?'django__django-16560':'sphinx-doc__sphinx-10673');

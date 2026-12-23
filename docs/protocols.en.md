@@ -18,9 +18,9 @@ The desktop renderer calls a local HTTP backend through a restricted preload and
 
 A minimal attachment payload is `{"name":"sample.csv","data":"YSxiCjEsMgo="}`. It contains a two-column CSV. After importing it, use the returned attachment ID and the locator `sheet-1-row-2` to read the data row. Action completion, file access, and inclusion of an image in the current model request can each be verified independently.
 
-From the repository root, run the following commands with the Python environment set up in the development guide. They check that the generated Workroom protocol matches the source and exercise the attachment entry point. [Development guide](frontend-preview.md)
+From the repository root, run the following commands with the Python environment set up in the development guide. They check that the generated Workroom protocol matches the source and exercise the attachment entry point. [Development guide](install.md)
 
 ```powershell
 python tools/generate_workbench_protocol.py --check
-python -m unittest tools.test_documents tools.test_image_event_cards tools.test_attachments
+python -m unittest tools.test_documents tools.test_image_event_cards tools.test_public_preview
 ```
