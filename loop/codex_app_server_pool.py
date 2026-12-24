@@ -29,7 +29,7 @@ from .cli_warm_pool import (
     process_ram_mb,
     register_pool,
 )
-from .core_runtime import tool_python
+from .core_runtime import mcp_server_command, tool_python
 
 _DEFAULT_CODEX_MAX_SESSIONS = 3
 _RPC_INIT_TIMEOUT_SEC = 12.0
@@ -671,8 +671,7 @@ class CodexAppServerPool:
                 permission_mode=permission_mode,
                 persistent=True,
             )
-            py_exe = tool_python() or sys.executable
-            mcp_cmd = [py_exe, "-m", "loop.modot_mcp_server"]
+            mcp_cmd = mcp_server_command()
             mcp_env = {
                 "PYTHONPATH": CE._modot_pythonpath(),
                 "MODOT_MCP_URL": mcp_endpoint,

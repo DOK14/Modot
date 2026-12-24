@@ -20,7 +20,7 @@ from typing import Any, Callable
 
 from . import modot_mcp_server as MODOT_MCP
 from . import workbench as W
-from .core_runtime import tool_python
+from .core_runtime import mcp_server_command, tool_python
 from .engines.acp_base import (
     AcpStdioClient, acp_list_sessions, normalize_acp_cwd, translate_acp_notification,
 )
@@ -311,15 +311,18 @@ def external_mcp_snippets(origin: str, cfg: dict[str, Any] | None = None) -> dic
     ext = c.get("externalMcp") if isinstance(c.get("externalMcp"), dict) else {}
     enabled = bool(ext.get("enabled"))
     token = str(ext.get("token") or "") if enabled else "<请先开启外部终端接入>"
-    py = tool_python() or sys.executable
+    mcp_argv = mcp_server_command()
+    mcp_bin = mcp_argv[0]
+    mcp_args = mcp_argv[1:]
+    mcp_tail = f'"{mcp_bin}"' + ((" " + " ".join(mcp_args)) if mcp_args else "")
     url = (origin.rstrip("/") if origin else "http://127.0.0.1:18791") + "/api/v2/cli-engines/mcp-call"
     groups_csv = ",".join(enabled_mcp_groups(c))
     py_path = _modot_pythonpath()
     mcp_json = {
         "mcpServers": {
             "modot": {
-                "command": py,
-                "args": ["-m", "loop.modot_mcp_server"],
+                "command": mcp_bin,
+                "args": mcp_args,
                 "env": {
                     "PYTHONPATH": py_path,
                     "MODOT_MCP_URL": url,
@@ -333,13 +336,13 @@ def external_mcp_snippets(origin: str, cfg: dict[str, Any] | None = None) -> dic
         f'codex mcp add modot --env PYTHONPATH="{py_path}" '
         f'--env MODOT_MCP_URL="{url}" '
         f'--env MODOT_MCP_TOKEN="{token}" '
-        f'--env MODOT_MCP_GROUPS="{groups_csv}" -- "{py}" -m loop.modot_mcp_server'
+        f'--env MODOT_MCP_GROUPS="{groups_csv}" -- {mcp_tail}'
     )
     agy_cmd = (
         f'agy mcp add -e PYTHONPATH="{py_path}" '
         f'-e MODOT_MCP_URL="{url}" '
         f'-e MODOT_MCP_TOKEN="{token}" '
-        f'-e MODOT_MCP_GROUPS="{groups_csv}" modot -- "{py}" -m loop.modot_mcp_server'
+        f'-e MODOT_MCP_GROUPS="{groups_csv}" modot -- {mcp_tail}'
     )
     return {
         "enabled": enabled,
@@ -1489,8 +1492,7 @@ def run_cli_turn(
     mcp_cmd = None
     mcp_env = None
     if mcp_endpoint and mcp_token and groups:
-        py_exe = tool_python() or sys.executable
-        mcp_cmd = [py_exe, "-m", "loop.modot_mcp_server"]
+        mcp_cmd = mcp_server_command()
         mcp_env = {
             "PYTHONPATH": _modot_pythonpath(),
             "MODOT_MCP_URL": mcp_endpoint,

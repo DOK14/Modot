@@ -352,6 +352,22 @@ class TestCliHubMacosEngines(unittest.TestCase):
         self.assertEqual(img_blocks[0]["mimeType"], "image/jpeg")
         self.assertLessEqual(len(img_blocks[0]["data"]), MCP._DEFAULT_MCP_IMAGE_HARD_CAP_B64)
 
+    def test_compiled_core_mcp_server_command_and_entry(self) -> None:
+        import harness_core
+        from loop import core_runtime
+
+        self.assertIn("mcp-server", harness_core.ENTRIES)
+        with mock.patch.dict(os.environ, {"HARNESS_COMPILED_CORE": "/opt/modot/harness-core"}, clear=False):
+            self.assertEqual(core_runtime.mcp_server_command(), ["/opt/modot/harness-core", "mcp-server"])
+            snips = CE.external_mcp_snippets("http://127.0.0.1:8795")
+            parsed = json.loads(snips["mcpJson"])
+            self.assertEqual(parsed["mcpServers"]["modot"]["command"], "/opt/modot/harness-core")
+            self.assertEqual(parsed["mcpServers"]["modot"]["args"], ["mcp-server"])
+        env_clean = {k: v for k, v in os.environ.items() if k != "HARNESS_COMPILED_CORE"}
+        with mock.patch.dict(os.environ, env_clean, clear=True):
+            cmd = core_runtime.mcp_server_command()
+            self.assertEqual(cmd[-2:], ["-m", "loop.modot_mcp_server"])
+
     def test_desktop_cu_macos_labels_and_privacy_trim(self) -> None:
         lbl = WM._format_desktop_action_label(
             "click_text",

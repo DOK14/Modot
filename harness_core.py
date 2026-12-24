@@ -8,7 +8,7 @@ import sys
 
 ENTRIES = {
     "owned-process", "server", "run-task", "job", "plan", "review",
-    "probe_judge", "render", "board", "contract", "crosscheck",
+    "probe_judge", "render", "board", "contract", "crosscheck", "mcp-server",
 }
 
 
@@ -21,6 +21,9 @@ def main():
         executable = Path(sys.argv[0]).resolve()
         os.environ["HARNESS_COMPILED_CORE"] = str(executable)
         os.environ.setdefault("HARNESS_APP", str(executable.parent))
+    if command == "mcp-server":
+        sys.argv[0] = "loop/modot_mcp_server.py"
+        return importlib.import_module("loop.modot_mcp_server").serve_stdio()
     sys.argv[0] = "bin/" + command + ".py"
     return importlib.import_module("bin." + command).main()
 
