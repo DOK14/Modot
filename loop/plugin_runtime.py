@@ -243,19 +243,28 @@ def invoke(ident,operation,args,validate_live=lambda:None,human=False,expected_r
                          target.get('url') or '隔离本机服务:'+server)
             hints = spec.get('annotations') if isinstance(spec.get('annotations'), dict) else {}
             destructive = hints.get('destructiveHint') is True
+            tool_title = str(spec.get('title') or '').strip()[:120]
+            tool_desc = ' '.join(str(spec.get('description') or '').split())[:240]
             action = dict(
                 kind='remote-plugin',
                 pluginId=pid,
+                pluginName=str(value.get('name') or pid),
                 pluginRevision=revision,
+                server=server,
                 destination=destination,
                 tool=name,
                 schemaHash=tool_hash,
                 arguments=arguments,
+                readonly=readonly,
             )
+            if tool_title:
+                action['toolTitle'] = tool_title
+            if tool_desc:
+                action['toolDescription'] = tool_desc
+            if not readonly:
+                action['destructive'] = destructive
             if host_trusted:
-                action.update(loopback=True, hostTrusted=True, readonly=readonly)
-                if not readonly:
-                    action['destructive'] = destructive
+                action.update(loopback=True, hostTrusted=True)
                 # 仅对白名单内的回环宿主插件放宽：只读在 auto/full 档免弹窗；
                 # 非破坏性写操作支持「本会话允许」并在 full 档直接放行；破坏性写操作仍强制逐次人工确认。
                 human_only = (not readonly) and destructive
