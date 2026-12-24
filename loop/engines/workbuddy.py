@@ -271,6 +271,12 @@ class WorkBuddyAdapter(CliEngineAdapter):
                             out.append({"id": mid, "label": mid})
         return out
 
+    def check_auth_status(self, exe_path: str) -> dict[str, Any] | None:
+        # CodeBuddy CLI (@tencent-ai/codebuddy-code) 没有独立的 `auth status` 子命令；
+        # 若传 `auth status` 会被当成普通对话消息直接发往 copilot.tencent.com，既慢又白耗额度。
+        # 因此不主动发网络探针，交由实际对话遇 401 时引导用户运行 `/login`。
+        return None
+
     def query_quota(self, exe_path: str) -> dict[str, Any]:
         return {
             "available": False,

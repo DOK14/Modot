@@ -1520,9 +1520,9 @@ export function ConversationSidebar({
                             title={
                               authState === "authed"
                                 ? `切换 ${eng.name} 账号（拉起官方登录终端）`
-                                : eng.id === "workbuddy"
-                                  ? "WorkBuddy 已可直接对话；仅在首次登录或切换账号时需拉起官方终端"
-                                  : `打开 ${eng.name} 官方登录终端`
+                                : authState === "unauthed"
+                                  ? `打开 ${eng.name} 官方登录终端完成登录`
+                                  : `打开 ${eng.name} 官方终端登录或切换账号`
                             }
                             onClick={() => {
                               void launchCliOfficialAuth(eng.id, "login").then(r => {
@@ -1530,7 +1530,7 @@ export function ConversationSidebar({
                               });
                             }}
                           >
-                            {authState === "authed" || eng.id === "workbuddy" ? "切号" : "登录"}
+                            {authState === "authed" ? "切号" : "登录"}
                           </button>
                           {eng.supportsLocalSessions && (
                             <button

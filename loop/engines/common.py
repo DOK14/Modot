@@ -179,7 +179,7 @@ _ENGINE_META: dict[str, dict[str, Any]] = {
     },
     "workbuddy": {
         "id": "workbuddy",
-        "name": "WorkBuddy CLI",
+        "name": "WorkBuddy / CodeBuddy CLI",
         "vendor": "Tencent CodeBuddy",
         "shortBadge": "WorkBuddy",
         "icon": "◈",

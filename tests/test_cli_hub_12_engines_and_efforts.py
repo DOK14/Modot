@@ -159,6 +159,11 @@ class CliHub12EnginesAndEffortsTests(unittest.TestCase):
         ids = {m["id"] for m in models}
         self.assertTrue({"hy4std", "glm-5.4", "deepseek-v4-pro"}.issubset(ids))
 
+        # CodeBuddy CLI has no `auth status` subcommand; check_auth_status must NOT invoke any subprocess/LLM call.
+        self.assertIn("CodeBuddy", CE._ENGINE_META["workbuddy"]["name"])
+        with mock.patch("loop.engines.workbuddy._run_quick_cmd", side_effect=AssertionError("must not call codebuddy auth status")):
+            self.assertIsNone(wb.check_auth_status("codebuddy.cmd"))
+
     def test_06_tier1_claude_cursor_gemini_copilot_adapters(self) -> None:
         with tempfile.TemporaryDirectory(prefix="modot-tier1-") as td:
             root = Path(td)

@@ -789,9 +789,11 @@ export function CliEnginesSettings({
                             <Badge tone="info">可直接对话</Badge>
                           )}
                           {eng.installed ? (
-                            <Badge tone={eng.inProcessPath || eng.inUserPath ? "success" : "warning"}>
-                              {eng.inProcessPath || eng.inUserPath ? "已就绪" : "未进 PATH"}
-                            </Badge>
+                            !eng.inProcessPath && !eng.inUserPath ? (
+                              <Badge tone="warning">未进 PATH</Badge>
+                            ) : eng.authStatus?.authenticated === false ? null : (
+                              <Badge tone="success">已就绪</Badge>
+                            )
                           ) : (
                             <Badge tone="neutral">未安装</Badge>
                           )}
@@ -801,7 +803,7 @@ export function CliEnginesSettings({
                               size="sm"
                               onClick={() => setExpandedAdvanced(prev => ({ ...prev, [eng.id]: !prev[eng.id] }))}
                             >
-                              {advancedOpen ? "收起路径" : eng.installed ? "路径/退出" : "配置路径"}
+                              {advancedOpen ? "收起路径" : eng.installed ? (eng.authStatus?.authenticated === false ? "路径" : "路径/退出") : "配置路径"}
                             </Button>
                           )}
                         </div>
@@ -814,7 +816,7 @@ export function CliEnginesSettings({
                               {eng.authStatus.detail}
                             </span>
                           ) : eng.id === "workbuddy" ? (
-                            <span className="cli-muted">支持 Modot 静默直连</span>
+                            <span className="cli-muted">支持 Modot 静默直连；若首次使用或提示 401，点「登录 / 切号」在终端执行 /login</span>
                           ) : null}
                           <span className="cli-engine-path" title={eng.executablePath}>
                             {eng.executablePath}
@@ -896,7 +898,11 @@ export function CliEnginesSettings({
                               disabled={busyKey.startsWith(`auth:${eng.id}`)}
                               onClick={() => void handleAuth(eng, "login")}
                             >
-                              {eng.authStatus?.authenticated || eng.id === "workbuddy" ? "切号" : "官方登录"}
+                              {eng.authStatus?.authenticated === true
+                                ? "切号"
+                                : eng.authStatus?.authenticated === false
+                                  ? "官方登录"
+                                  : "登录 / 切号"}
                             </Button>
                             {(eng.supportsQuotaJson || eng.id === "agy" || eng.id === "codex" || eng.id === "grok") && (
                               <Button
@@ -950,7 +956,7 @@ export function CliEnginesSettings({
                                 {eng.inUserPath ? "移出用户 PATH" : "写入用户 PATH"}
                               </Button>
                             )}
-                            {eng.installed && (
+                            {eng.installed && eng.authStatus?.authenticated !== false && (
                               <Button
                                 variant="ghost"
                                 size="sm"
