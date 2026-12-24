@@ -8,9 +8,9 @@ from loop import executor_core as EC, plugin_runtime as R, plugins
 from tools.test_l0_core_slimming import CORE, NativeToolsFixture, exposed
 
 
-def _loopback_plugin(name="host-workbench", server="workbench", url="http://127.0.0.1:43123/mcp", desc="工作台回环 MCP"):
+def _loopback_plugin(name="demo-workbench", server="workbench", url="http://127.0.0.1:43123/mcp", desc="工作台回环 MCP"):
     return {
-        "id": "p_gzt_wb",
+        "id": "p_demo_wb",
         "name": name,
         "version": "1.0.0",
         "description": desc,
@@ -33,7 +33,7 @@ class TestPluginPromptBlock(unittest.TestCase):
         servers.insert(0, {"name": "bad-srv", "supported": False, "url": "http://127.0.0.1:4099/mcp"})
         enabled_row = {
             "id": "pid-remote",
-            "name": "host-workbench",
+            "name": "demo-workbench",
             "version": "1.2.0",
             "description": long_desc,
             "skillsEnabled": False,
@@ -112,17 +112,17 @@ class TestPreloadAndPromptPriority(NativeToolsFixture):
             "desktop": {"desktop_list_targets", "desktop_open_page", "desktop_observe", "desktop_act"},
             "plugins": {"list_plugins", "inspect_plugin_tools", "call_plugin_tool"},
         }
-        enabled = [_loopback_plugin(name="host-workbench", server="workbench")]
+        enabled = [_loopback_plugin(name="demo-workbench", server="workbench")]
         env = {
             "MODOT_HOST_PREFER_MCP": "1",
-            "MODOT_HOST_APP_NAME": "HostStudio",
-            "MODOT_HOST_MCP_PLUGINS": "host-workbench",
+            "MODOT_HOST_APP_NAME": "演示宿主",
+            "MODOT_HOST_MCP_PLUGINS": "demo-workbench",
         }
         with patch.dict(os.environ, env, clear=False):
             # Host page/navigation/theme queries should NOT preload desktop.
             for prompt in (
                 "看看工作台当前在哪页",
-                "切到投放作业",
+                "切到任务列表",
                 "切成浅色主题",
                 "打开网页看一下当前页面",
                 "打开桌面窗口看一下工作台",
@@ -146,7 +146,7 @@ class TestPreloadAndPromptPriority(NativeToolsFixture):
                         EC._infer_preloaded_tool_groups(prompt, groups, enabled_plugins=enabled),
                     )
             # Mentioning plugin name / server name / MCP preloads plugins.
-            self.assertIn("plugins", EC._infer_preloaded_tool_groups("用 host-workbench 查一下当前项目", groups, enabled_plugins=enabled))
+            self.assertIn("plugins", EC._infer_preloaded_tool_groups("用 demo-workbench 查一下当前项目", groups, enabled_plugins=enabled))
             self.assertIn("plugins", EC._infer_preloaded_tool_groups("调用 workbench 切换页面", groups, enabled_plugins=enabled))
             self.assertIn("plugins", EC._infer_preloaded_tool_groups("用 MCP 查一下数据", groups, enabled_plugins=enabled))
 
@@ -154,8 +154,8 @@ class TestPreloadAndPromptPriority(NativeToolsFixture):
         env = {
             "MODOT_PRELOAD_TOOL_GROUPS": "plugins",
             "MODOT_HOST_PREFER_MCP": "1",
-            "MODOT_HOST_APP_NAME": "HostStudio",
-            "MODOT_HOST_MCP_PLUGINS": "host-workbench",
+            "MODOT_HOST_APP_NAME": "演示宿主",
+            "MODOT_HOST_MCP_PLUGINS": "demo-workbench",
             "MODOT_DISABLE_DESKTOP_TOOLS": "",
         }
         with patch.dict(os.environ, env, clear=False), \
@@ -163,8 +163,8 @@ class TestPreloadAndPromptPriority(NativeToolsFixture):
             _, _reg = self.registry()
             instr = self.session.executor_core.instruction()
             self.assertIn("MCP 插件优先于桌面操控", instr)
-            self.assertIn("嵌入式宿主边界（HostStudio）", instr)
-            self.assertIn("host-workbench", instr)
+            self.assertIn("嵌入式宿主边界（演示宿主）", instr)
+            self.assertIn("demo-workbench", instr)
             self.assertIn("禁止走 Computer Use", instr)
             # Priority guidance appears before desktop fallback prompt.
             if "desktop_list_targets" in self.session.executor_core._advertised_tools:
@@ -198,7 +198,7 @@ class TestLoopbackInspectPagination(unittest.TestCase):
 
         value = {
             "id": "pid-1",
-            "name": "host-workbench",
+            "name": "demo-workbench",
             "fingerprint": "b" * 64,
             "revision": 3,
             "remoteEnabled": True,
@@ -233,8 +233,8 @@ class TestLoopbackInspectPagination(unittest.TestCase):
 
 
 class TestTrustedLoopbackHostMcpPermissions(unittest.TestCase):
-    def _invoke_call(self, *, url, tool_spec, env_plugins="", plugin_id="pid-host", plugin_name="host-workbench",
-                     server="line-operator", write_enabled=True):
+    def _invoke_call(self, *, url, tool_spec, env_plugins="", plugin_id="pid-host", plugin_name="demo-workbench",
+                     server="demo-operator", write_enabled=True):
         value = {
             "id": plugin_id,
             "name": plugin_name,
@@ -285,17 +285,17 @@ class TestTrustedLoopbackHostMcpPermissions(unittest.TestCase):
     def test_trusted_loopback_readonly_auto_allows_via_rule_review(self):
         from loop import permissions
         spec = {
-            "name": "line_status",
+            "name": "demo_status",
             "inputSchema": {"type": "object", "properties": {}},
             "annotations": {"readOnlyHint": True, "destructiveHint": False},
         }
-        # Match by plugin name (HostStudio sets MODOT_HOST_MCP_PLUGINS=host-workbench)
+        # Match by plugin name (embedded host sets MODOT_HOST_MCP_PLUGINS=demo-workbench)
         res, captured = self._invoke_call(
             url="http://127.0.0.1:43123/mcp",
             tool_spec=spec,
-            env_plugins="host-workbench",
+            env_plugins="demo-workbench",
             plugin_id="p_uuid_01",
-            plugin_name="host-workbench",
+            plugin_name="demo-workbench",
         )
         self.assertTrue(res["ok"])
         self.assertEqual(len(captured), 1)
@@ -311,7 +311,7 @@ class TestTrustedLoopbackHostMcpPermissions(unittest.TestCase):
     def test_trusted_loopback_non_destructive_write_supports_session_grant_and_full_mode(self):
         from loop import permissions
         spec = {
-            "name": "line_set_schedule",
+            "name": "demo_set_schedule",
             "inputSchema": {"type": "object", "properties": {}},
             "annotations": {"readOnlyHint": False, "destructiveHint": False},
         }
@@ -322,7 +322,7 @@ class TestTrustedLoopbackHostMcpPermissions(unittest.TestCase):
             env_plugins="pid-host",
             plugin_id="pid-host",
             plugin_name="other-name",
-            server="line-operator",
+            server="demo-operator",
         )
         self.assertTrue(res["ok"])
         action, human_only, session_scope = captured[0]
@@ -335,8 +335,8 @@ class TestTrustedLoopbackHostMcpPermissions(unittest.TestCase):
             session_scope,
             {
                 "kind": "host-mcp-server",
-                "target": "pid-host:line-operator",
-                "label": "本会话允许 line-operator 常规操作",
+                "target": "pid-host:demo-operator",
+                "label": "本会话允许 demo-operator 常规操作",
             },
         )
         # In auto mode, rule_review still asks user once (with session allow button)
@@ -345,14 +345,14 @@ class TestTrustedLoopbackHostMcpPermissions(unittest.TestCase):
     def test_trusted_loopback_destructive_write_remains_human_only(self):
         from loop import permissions
         spec = {
-            "name": "line_cleanup",
+            "name": "demo_cleanup",
             "inputSchema": {"type": "object", "properties": {}},
             "annotations": {"readOnlyHint": False, "destructiveHint": True},
         }
         res, captured = self._invoke_call(
             url="http://127.0.0.1:43123/mcp",
             tool_spec=spec,
-            env_plugins="host-workbench",
+            env_plugins="demo-workbench",
         )
         self.assertTrue(res["ok"])
         action, human_only, session_scope = captured[0]
@@ -364,12 +364,12 @@ class TestTrustedLoopbackHostMcpPermissions(unittest.TestCase):
     def test_untrusted_loopback_and_public_remote_keep_strict_baseline(self):
         from loop import permissions
         ro_spec = {
-            "name": "wb_status",
+            "name": "demo_wb_status",
             "inputSchema": {"type": "object", "properties": {}},
             "annotations": {"readOnlyHint": True, "destructiveHint": False},
         }
         wr_spec = {
-            "name": "wb_ui_action",
+            "name": "demo_ui_switch",
             "inputSchema": {"type": "object", "properties": {}},
             "annotations": {"readOnlyHint": False, "destructiveHint": False},
         }
@@ -389,7 +389,7 @@ class TestTrustedLoopbackHostMcpPermissions(unittest.TestCase):
 
         # 2) Public remote URL EVEN IF name matches MODOT_HOST_MCP_PLUGINS
         _, cap_remote_wr = self._invoke_call(
-            url="https://example.com/mcp", tool_spec=wr_spec, env_plugins="host-workbench"
+            url="https://example.com/mcp", tool_spec=wr_spec, env_plugins="demo-workbench"
         )
         # First authorize call is approve_network; if write is not approved by user it calls authorize again,
         # here approved_by_user=True covers network_grant, so check the recorded call has no hostTrusted.
@@ -405,13 +405,13 @@ class TestTrustedLoopbackHostMcpPermissions(unittest.TestCase):
         from loop.tools import reset_call, set_call
         with tempfile.TemporaryDirectory() as tmp:
             with patch.object(W.P, "data_root", return_value=Path(tmp)):
-                scope = {"kind": "host-mcp-server", "target": "pid-host:line-operator", "label": "本会话允许 line-operator 常规操作"}
+                scope = {"kind": "host-mcp-server", "target": "pid-host:demo-operator", "label": "本会话允许 demo-operator 常规操作"}
                 action = {
                     "kind": "remote-plugin",
                     "pluginId": "pid-host",
                     "pluginRevision": 1,
                     "destination": "http://127.0.0.1:43123/mcp",
-                    "tool": "line_set_schedule",
+                    "tool": "demo_set_schedule",
                     "schemaHash": "h1",
                     "arguments": {},
                     "loopback": True,
@@ -444,7 +444,7 @@ class TestTrustedLoopbackHostMcpPermissions(unittest.TestCase):
                     reset_call(tok2)
 
                 # 3) Auto mode with readonly trusted host MCP bypasses popup without any session grant
-                ro_action = dict(action, tool="line_status", readonly=True)
+                ro_action = dict(action, tool="demo_status", readonly=True)
                 ro_action.pop("destructive", None)
                 sid3 = "3" * 32
                 run_id3 = "e" * 32
@@ -463,16 +463,16 @@ class TestTrustedLoopbackHostMcpPermissions(unittest.TestCase):
                     "plugins": {
                         "pid-host": {
                             "id": "pid-host",
-                            "name": "host-workbench",
+                            "name": "demo-workbench",
                             "revision": 1,
                             "remoteEnabled": True,
                             "writeEnabled": True,
                             "removed": False,
-                            "servers": [{"name": "line-operator", "url": "http://127.0.0.1:43123/mcp", "supported": True}],
+                            "servers": [{"name": "demo-operator", "url": "http://127.0.0.1:43123/mcp", "supported": True}],
                         }
                     }
                 })
-                dest_action = dict(action, tool="line_cleanup", destructive=True)
+                dest_action = dict(action, tool="demo_cleanup", destructive=True)
                 sid4 = "4" * 32
                 run_id4 = "9" * 32
                 permissions.save_new_chat_profile(sid4, {"mode": "full", "sandboxMode": "danger-full-access", "sandboxDraft": False, "revision": 1})
