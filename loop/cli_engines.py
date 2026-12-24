@@ -52,7 +52,10 @@ from .engines.agy import (
     _ensure_git_info_exclude, _parse_agy_conversations_list_text, _parse_agy_models_output,
     _prepare_agy_workspace_mcp,
 )
-from .engines.workbuddy import WorkBuddyAdapter
+from .engines.workbuddy import (
+    WorkBuddyAdapter, clear_workbuddy_auth_failure, is_workbuddy_auth_error_text,
+    record_workbuddy_auth_failure,
+)
 from .engines.grok import GrokAdapter, _prepare_grok_workspace_mcp
 from .engines.claude import ClaudeAdapter
 from .engines.cursor import CursorAdapter
@@ -216,6 +219,17 @@ def _apply_cfg_overlay(row: dict[str, Any], ecfg: dict[str, Any], eid: str) -> d
     return out
 
 
+def invalidate_engine_probe_cache(engine_id: str = "") -> None:
+    """清理指定（或全部）外部 CLI 引擎的探测缓存，确保登录/登出/401 失效后 UI 立即刷新。"""
+    eid = str(engine_id or "").strip().lower()
+    with _PROBE_CACHE_LOCK:
+        if not eid:
+            _PROBE_CACHE.clear()
+            return
+        for k in [key for key in _PROBE_CACHE if key == eid or key.startswith(f"{eid}:")]:
+            _PROBE_CACHE.pop(k, None)
+
+
 def probe_engine(engine_id: str, *, force: bool = False, include_quota: bool = False) -> dict[str, Any]:
     cfg = load_config()
     eid = str(engine_id or "").strip().lower()
@@ -234,6 +248,11 @@ def probe_engine(engine_id: str, *, force: bool = False, include_quota: bool = F
             hit = _PROBE_CACHE.get(cache_key)
             if hit and (now - hit[0]) < _PROBE_TTL_SEC:
                 cached = _apply_cfg_overlay(hit[1], ecfg, eid)
+                if eid == "workbuddy" and cached.get("installed"):
+                    # WorkBuddy 鉴权状态纯本地 stat/日志尾部探测（<2ms、零子进程），命中缓存时也实时同步
+                    fresh_auth = WorkBuddyAdapter().check_auth_status(str(cached.get("executablePath") or ""))
+                    if fresh_auth is not None:
+                        cached["authStatus"] = fresh_auth
                 if include_quota and cached.get("installed"):
                     adapter = get_adapter(eid, cfg)
                     q = _cached_quota(eid, adapter, cached["executablePath"], force=False)
@@ -365,9 +384,36 @@ def launch_official_auth(engine_id: str, action: str = "login") -> dict[str, Any
         return {"ok": False, "code": "not_installed", "error": f"本机尚未检测到 {eid} 可执行文件，请先安装或填写路径。"}
     adapter = get_adapter(eid, cfg)
     argv = adapter.official_auth_command(exe, action)
+    invalidate_engine_probe_cache(eid)
+    if eid == "workbuddy":
+        clear_workbuddy_auth_failure()
+    try:
+        from . import cli_warm_pool as _cwp
+        _cwp.release_all(engine_id=eid, idle_only=True)
+    except Exception:
+        pass
+    wb_banner_lines: list[str] = []
+    if eid == "workbuddy":
+        if action == "logout":
+            wb_banner_lines = [
+                "=== Modot · WorkBuddy / CodeBuddy CLI 官方退出指引 ===",
+                "进入交互界面后，请直接输入 /logout 并回车完成退出。",
+                "完成后关闭此窗口回到 Modot 即可。",
+            ]
+        else:
+            wb_banner_lines = [
+                "=== Modot · WorkBuddy / CodeBuddy CLI 官方登录指引 ===",
+                "CodeBuddy CLI 使用交互式斜杠命令登录：",
+                "  1) 若此前提示 401 登录过期：请先输入 /logout 并回车，再输入 /login 并回车；",
+                "  2) 若首次登录：进入界面后直接输入 /login 并回车并在浏览器完成授权。",
+                "完成后关闭此窗口回到 Modot，状态将自动同步为「已登录」。",
+            ]
     if IS_WINDOWS:
         cmd_str = " ".join(f'"{a}"' if " " in a else a for a in argv)
-        ps_cmd = f'& {cmd_str}; Write-Host ""; Write-Host "官方认证命令已结束，可关闭此窗口回到 Modot。"'
+        prefix_ps = "".join(f'Write-Host "{ln}" -ForegroundColor Cyan; ' for ln in wb_banner_lines)
+        if prefix_ps:
+            prefix_ps += 'Write-Host ""; '
+        ps_cmd = f'{prefix_ps}& {cmd_str}; Write-Host ""; Write-Host "官方认证命令已结束，可关闭此窗口回到 Modot。"'
         subprocess.Popen(
             ["powershell.exe", "-NoExit", "-Command", ps_cmd],
             env=ensure_subprocess_env(exe),
@@ -375,12 +421,20 @@ def launch_official_auth(engine_id: str, action: str = "login") -> dict[str, Any
         )
     else:
         subprocess.Popen(argv, env=ensure_subprocess_env(exe))
+    if eid == "workbuddy":
+        notice = (
+            "已在独立终端打开 WorkBuddy / CodeBuddy CLI；请在终端输入 /logout 并回车退出。"
+            if action == "logout"
+            else "已在独立终端打开 WorkBuddy / CodeBuddy CLI；若此前遇 401 失效，请先输入 /logout 再输入 /login 完成重新授权。"
+        )
+    else:
+        notice = f"已在独立终端窗口拉起 {eid} 官方 {action} 流程，请在浏览器/终端完成官方认证后回到 Modot。"
     return {
         "ok": True,
         "engine": eid,
         "action": action,
         "command": " ".join(argv),
-        "notice": f"已在独立终端窗口拉起 {eid} 官方 {action} 流程，请在浏览器/终端完成官方认证后回到 Modot。",
+        "notice": notice,
     }
 
 
@@ -1697,6 +1751,11 @@ def run_cli_turn(
             or headless_perm_err
             or ("\n".join(stderr_lines[-8:]) if stderr_lines else f"{eid} CLI 返回非零退出码 {rc}")
         )
+        if eid == "workbuddy" and is_workbuddy_auth_error_text(err_msg + "\n" + text_out):
+            record_workbuddy_auth_failure(err_msg)
+            invalidate_engine_probe_cache("workbuddy")
+    elif eid == "workbuddy":
+        clear_workbuddy_auth_failure()
     return {
         "ok": ok,
         "exitCode": rc,

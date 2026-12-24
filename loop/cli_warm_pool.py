@@ -980,10 +980,20 @@ class StreamJsonWarmPool:
                 if is_term:
                     sess.turns_served += 1
                     sess.last_active_at = time.monotonic()
-                    if is_term_err and not sess.external_session_id:
+                    is_auth_fail = bool(is_term_err) and (
+                        self.engine_id == "workbuddy" and CE.is_workbuddy_auth_error_text(line)
+                    )
+                    if is_auth_fail:
+                        # 鉴权 401 失效时立即驱逐旧暖进程并刷新探测缓存，避免旧进程持续复用失效会话
+                        completed_cleanly = False
+                        CE.record_workbuddy_auth_failure(line)
+                        CE.invalidate_engine_probe_cache(self.engine_id)
+                    elif is_term_err and not sess.external_session_id:
                         completed_cleanly = False
                     else:
                         completed_cleanly = True
+                        if not is_term_err and self.engine_id == "workbuddy":
+                            CE.clear_workbuddy_auth_failure()
                     yield json.dumps(
                         {
                             "_modot_warm_end": True,
