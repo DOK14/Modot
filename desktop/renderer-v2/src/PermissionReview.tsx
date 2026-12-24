@@ -16,6 +16,25 @@ import './desktop-activity.css';
 // `sessionId` 和 `runId` 定位申请的运行，`fingerprint` 将用户的决定绑定到看到的具体动作；
 // `sessionScope` 标识该动作是否可按目录/命令类型授予「本会话允许」临时白名单。
 type SessionScope = { kind: string; target: string; label?: string };
+type ApprovalRiskLevel = "low" | "medium" | "high" | "critical";
+type HumanApprovalTarget = { label: string; value: string; emphasis?: "danger" | "warn" | "normal" };
+type HumanApprovalView = {
+  riskLevel: ApprovalRiskLevel;
+  riskBadge: string;
+  headline: string;
+  summary: string;
+  riskReasons: string[];
+  targets: HumanApprovalTarget[];
+  reversible: boolean;
+  aiNote?: string;
+  rawLabel: string;
+  rawContent: string;
+};
+type HumanApprovalSummary = {
+  headline: string;
+  riskLevel: ApprovalRiskLevel;
+  riskBadge?: string;
+};
 type Request = {
   id: string;
   fingerprint: string;
@@ -26,8 +45,113 @@ type Request = {
   reason: string;
   action: unknown;
   sessionScope?: SessionScope;
+  humanView?: HumanApprovalView;
+  humanSummary?: HumanApprovalSummary;
 };
 const labels:Partial<Record<string,UiMessage>>={pending:'等待批准',reviewing:'安全审查中',consumed:'已批准并使用',denied:'已拒绝',expired:'已过期',revoked:'已撤销',approved:'已批准'};
+
+const KIND_FALLBACK_TITLES: Record<string, string> = {
+  "host-shell": "运行本机终端命令",
+  "cli-tool-approval": "外部 CLI 工具调用",
+  "remote-plugin": "调用插件/MCP 写入工具",
+  "export-artifact": "导出产物到项目目录",
+  "plugin-install": "安装内置目录插件",
+  "plugin-install-local": "安装本地插件包",
+  "plugin-enable": "启用插件组件",
+  "local-write": "写入项目外文件",
+  "local-edit": "修改项目外文件",
+  "local-read": "读取项目外文件",
+  "local-search": "搜索项目外目录",
+  "open-local-file": "打开本机文件",
+  "project-download": "下载外部文件到项目",
+  "repository-import": "导入外部 Git 仓库",
+};
+
+function currentOsLabel(): string {
+  if (typeof navigator !== "undefined") {
+    const plat = `${navigator.platform || ""} ${navigator.userAgent || ""}`.toLowerCase();
+    if (plat.includes("mac")) return "macOS";
+    if (plat.includes("win")) return "Windows";
+  }
+  return "当前系统";
+}
+
+function buildFallbackHumanView(action: Record<string, unknown> | undefined, rowReason?: string): HumanApprovalView | undefined {
+  if (!action) return undefined;
+  const kind = typeof action.kind === "string" ? action.kind : "";
+  if (kind === "remote-plugin") {
+    const server = typeof action.server === "string" ? action.server : "";
+    const pluginName = typeof action.pluginName === "string" ? action.pluginName : "";
+    const pluginId = typeof action.pluginId === "string" ? action.pluginId : "";
+    const tool = typeof action.tool === "string" ? action.tool : "未知工具";
+    const toolTitle = typeof action.toolTitle === "string" ? action.toolTitle : "";
+    const toolDesc = typeof action.toolDescription === "string" ? action.toolDescription : "";
+    const destructive = action.destructive === true;
+    const source = server || pluginName || pluginId || "MCP 插件";
+    const targets: HumanApprovalTarget[] = [
+      { label: "插件 / 服务", value: pluginName && server && pluginName !== server ? `${pluginName}（${server}）` : source },
+      { label: "调用工具", value: tool, emphasis: destructive ? "danger" : "normal" },
+    ];
+    if (typeof action.destination === "string" && action.destination && action.destination !== source) {
+      targets.push({ label: "目标端点", value: action.destination });
+    }
+    const args = action.arguments && typeof action.arguments === "object" ? (action.arguments as Record<string, unknown>) : undefined;
+    if (args) {
+      for (const [k, v] of Object.entries(args).slice(0, 6)) {
+        if (v === undefined || v === null || v === "") continue;
+        targets.push({
+          label: k,
+          value: typeof v === "string" ? v.slice(0, 160) : JSON.stringify(v).slice(0, 160),
+        });
+      }
+    }
+    return {
+      riskLevel: destructive ? "high" : "medium",
+      riskBadge: destructive ? "高危写入 · 谨慎确认" : "受控写入",
+      headline: `${destructive ? "调用插件高危写入" : "调用插件写入"}：${source} · ${toolTitle || tool}`,
+      summary: toolDesc || `将调用「${source}」的工具 ${tool} 执行写入操作，请核对下方关键参数。`,
+      riskReasons: [
+        destructive
+          ? "该工具声明为破坏性/高影响写入操作，可能发送外部消息、修改业务数据或删除记录"
+          : "该工具属于写入型插件调用，会对插件对应的数据或业务产生变更",
+      ],
+      targets,
+      reversible: false,
+      rawLabel: "查看原始插件调用参数 (JSON)",
+      rawContent: JSON.stringify(action, null, 2),
+    };
+  }
+  if (kind === "host-shell") {
+    const argv = Array.isArray(action.argv) ? action.argv.map(String) : [];
+    const cmd = argv.join(" ");
+    const targets: HumanApprovalTarget[] = [];
+    if (typeof action.cwd === "string" && action.cwd) {
+      targets.push({ label: "工作目录", value: action.cwd });
+    }
+    return {
+      riskLevel: "medium",
+      riskBadge: "受控操作",
+      headline: "运行本机终端命令",
+      summary: `将以当前 ${currentOsLabel()} 用户身份运行该命令，可访问项目外文件和网络。`,
+      riskReasons: [rowReason || "该命令不在自动放行只读白名单内，请核对后放行"],
+      targets,
+      reversible: false,
+      rawLabel: "查看原始终端命令",
+      rawContent: cmd || JSON.stringify(action, null, 2),
+    };
+  }
+  return {
+    riskLevel: "medium",
+    riskBadge: "安全确认",
+    headline: KIND_FALLBACK_TITLES[kind] || "确认高风险操作",
+    summary: rowReason || "该操作不在自动放行范围内，需要你核对后批准。",
+    riskReasons: [rowReason || "当前安全策略要求人工确认"],
+    targets: [],
+    reversible: false,
+    rawLabel: "查看原始技术参数 (JSON)",
+    rawContent: JSON.stringify(action, null, 2),
+  };
+}
 
 function repositoryAction(action: unknown) {
   if (!action || typeof action !== "object") return;
@@ -179,6 +303,19 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
  const effectiveMainModel = modelsQuery.data?.effective?.main?.model || "";
  const selectedScheduleModelId = chosenModelId !== undefined ? chosenModelId : (scheduledAction?.modelProfileId ?? "");
  const sessionScope = checked ? detail.data?.sessionScope : undefined;
+ const hasBespokeCard = !!(
+   media ||
+   kind === 'account-balance' ||
+   (kind === 'project-download' && download) ||
+   scope ||
+   localFile ||
+   desktopAction ||
+   conversationAction ||
+   scheduledAction
+ );
+ const humanView: HumanApprovalView | undefined = checked && !hasBespokeCard
+   ? (detail.data?.humanView ?? buildFallbackHumanView(action, row.reason))
+   : undefined;
  const heading: UiMessage = media
    ? (media.kind === 'generate-image' ? "批准这次 Grok 图片生成" : "批准这次 Grok 视频生成")
    : kind === 'account-balance' ? "查询 DeepSeek 账户余额"
@@ -209,8 +346,17 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
    : scope?.ssh ? "核对这次私库导入"
    : "等待你的安全批准";
  const canApprove = !busy && checked && !detail.error && detail.data?.state === 'pending';
+ const compactCard = !!(scheduledAction || humanView);
  return <>
-  {composer && scheduledAction ? <>
+  {composer && humanView ? <>
+    <div className="schedule-approval-head">
+      <div className="approval-human-head-title">
+        <span className="approval-risk-badge" data-risk={humanView.riskLevel}>{humanView.riskBadge}</span>
+        <strong>{humanView.headline}</strong>
+      </div>
+    </div>
+    <p className="schedule-approval-sub">{humanView.summary}</p>
+  </> : composer && scheduledAction ? <>
     <div className="schedule-approval-head">
       <strong>{t(heading)}</strong>
       {kind === "scheduled-task-create" && typeof scheduledAction.enabled === "boolean" && (
@@ -235,10 +381,10 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
       : sessionScope ? "当前动作已等待你的决定。可仅批准这一次，或允许本会话同类操作。"
       : "当前动作已等待你的决定。批准只对这一次操作有效。")}</small>
   </>}
-  {!(composer && ((scope?.ssh && row.reason === "等待批准") || desktopAction || scheduledAction)) &&
+  {!(composer && ((scope?.ssh && row.reason === "等待批准") || desktopAction || compactCard)) &&
     <p>{row.reviewer === "human" && (row.reason === "等待批准" || row.reason === "用户批准一次" || row.reason === "用户拒绝") ? t(row.reason) : row.reason}</p>}
   {detail.error&&<p role="alert">{t("具体动作暂不可读取，不能批准")}</p>}
-  {hostShell && <p>{t(
+  {hostShell && !humanView && <p>{t(
     typeof navigator !== "undefined" && navigator.platform.startsWith("Mac")
       ? "这条命令将以当前 macOS 用户身份运行，可访问项目外文件和网络。"
       : typeof navigator !== "undefined" && !navigator.platform.startsWith("Win")
@@ -267,11 +413,50 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
     <dt>{t(kind === "open-local-file" ? "文件路径" : "目标路径")}</dt>
     <dd><code>{localFile.path || localFile.directory}</code></dd>
     {sessionScope?.label && <><dt>{t("批准范围")}</dt><dd>{sessionScope.label}</dd></>}
-  </dl> : hostShell ? <dl className="repository-approval-scope">
-    <dt>{t("执行命令")}</dt><dd><code>{(hostShell.argv ?? []).join(" ")}</code></dd>
-    {hostShell.cwd && <><dt>{t("工作目录")}</dt><dd><code>{hostShell.cwd}</code></dd></>}
-    {sessionScope?.label && <><dt>{t("批准范围")}</dt><dd>{sessionScope.label}</dd></>}
-  </dl> : desktopAction ? <dl className="desktop-approval-scope">
+  </dl> : humanView ? <div className="approval-human-body">
+    {!composer && (
+      <div className="approval-human-inline-head">
+        <span className="approval-risk-badge" data-risk={humanView.riskLevel}>{humanView.riskBadge}</span>
+        <strong>{humanView.headline}</strong>
+      </div>
+    )}
+    {!composer && <p className="approval-human-summary">{humanView.summary}</p>}
+    {humanView.riskReasons.length > 0 && (
+      <div className="approval-risk-box" data-risk={humanView.riskLevel}>
+        <span className="approval-section-label">{t("为什么需要确认")}</span>
+        <ul className="approval-risk-list">
+          {humanView.riskReasons.map((item, idx) => <li key={idx}>{item}</li>)}
+        </ul>
+      </div>
+    )}
+    {(humanView.targets.length > 0 || sessionScope?.label) && (
+      <dl className="approval-human-targets">
+        {humanView.targets.map((target, idx) => (
+          <div key={`${target.label}-${idx}`} className="approval-target-row" data-emphasis={target.emphasis || "normal"}>
+            <dt>{target.label}</dt>
+            <dd><code>{target.value}</code></dd>
+          </div>
+        ))}
+        {sessionScope?.label && (
+          <div className="approval-target-row">
+            <dt>{t("本会话放行范围")}</dt>
+            <dd>{sessionScope.label}</dd>
+          </div>
+        )}
+      </dl>
+    )}
+    {humanView.aiNote && (
+      <p className="approval-ai-note">
+        <strong>{t("AI 说明（仅供参考）")}：</strong>{humanView.aiNote}
+      </p>
+    )}
+    {humanView.rawContent && (
+      <details className="approval-raw-details">
+        <summary>{humanView.rawLabel || t("查看原始命令 / 技术参数")}</summary>
+        <pre>{humanView.rawContent}</pre>
+      </details>
+    )}
+  </div> : desktopAction ? <dl className="desktop-approval-scope">
     {desktopAction.target && <><dt>{t("操作目标")}</dt><dd><code>{desktopAction.target}</code></dd></>}
     <dt>{t("执行通道")}</dt>
     <dd>{t(
@@ -409,9 +594,14 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
         <dd className="schedule-approval-instructions">{scheduledAction.instructionsPreview}</dd>
       </div>
     )}
-  </dl> : detail.data && <pre style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',maxHeight:220,overflow:'auto'}}>{JSON.stringify(detail.data.action,null,2)}</pre>}
+  </dl> : detail.data && (
+    <details className="approval-raw-details">
+      <summary>{t("查看原始技术参数 (JSON)")}</summary>
+      <pre>{JSON.stringify(detail.data.action, null, 2)}</pre>
+    </details>
+  )}
   {row.state==='pending' && (
-    scheduledAction ? <div className="schedule-approval-footer">
+    compactCard ? <div className="schedule-approval-footer">
       <input
         type="text"
         className="composer-approval-note"
@@ -439,6 +629,17 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
         >
           {t("批准这一次")}
         </button>
+        {!scheduledAction && sessionScope && (
+          <button
+            type="button"
+            className="approval-allow-session"
+            disabled={!canApprove}
+            title={sessionScope.label || sessionScope.target}
+            onClick={() => onDecide(row, 'allow_session')}
+          >
+            {t("本会话允许")}
+          </button>
+        )}
         <button type="button" disabled={busy} onClick={()=>onDecide(row,'deny',denyNote)}>{t("拒绝")}</button>
       </div>
     </div> : <>
@@ -477,16 +678,23 @@ function RequestDetails({row,busy,onDecide}:{row:Request;busy:boolean;onDecide:(
   if(row.state==="unavailable")return <p className="permission-review-unavailable" role="status">{t("此会话权限暂不可读取")} · {row.sessionId}</p>;
   const stateLabel = labels[row.state] ? t(labels[row.state]!) : row.state;
   const actionObj = row.action && typeof row.action === "object" ? (row.action as { kind?: unknown; summary?: unknown; title?: unknown }) : undefined;
-  const actionTitle = typeof actionObj?.summary === "string" && actionObj.summary.trim()
-    ? actionObj.summary.trim()
-    : typeof actionObj?.title === "string" && actionObj.title.trim()
-      ? actionObj.title.trim()
-      : typeof actionObj?.kind === "string"
-        ? actionObj.kind
-        : row.sessionId.slice(0, 10);
+  const rawKind = typeof actionObj?.kind === "string" ? actionObj.kind : "";
+  const actionTitle = row.humanSummary?.headline
+    ? row.humanSummary.headline
+    : typeof actionObj?.summary === "string" && actionObj.summary.trim()
+      ? actionObj.summary.trim()
+      : typeof actionObj?.title === "string" && actionObj.title.trim()
+        ? actionObj.title.trim()
+        : (rawKind && KIND_FALLBACK_TITLES[rawKind]) || rawKind || row.sessionId.slice(0, 10);
+  const riskLevel = row.humanSummary?.riskLevel;
   return <details className="permission-review-item" data-state={row.state} open={open} onToggle={e=>setOpen(e.currentTarget.open)}>
     <summary>
       <span className="permission-state-badge" data-state={row.state}>{stateLabel}</span>
+      {(riskLevel === "critical" || riskLevel === "high") && (
+        <span className="approval-risk-badge is-compact" data-risk={riskLevel}>
+          {row.humanSummary?.riskBadge || (riskLevel === "critical" ? "高危" : "高风险")}
+        </span>
+      )}
       <span className="permission-review-title">{actionTitle}</span>
       <small className="permission-review-meta">{t(reviewerLabel(row.reviewer))}</small>
     </summary>
@@ -500,8 +708,17 @@ export function ComposerApproval({row,refetch}:{row:Request;refetch:()=>Promise<
  const {busy,error,decide}=usePermissionDecision(refetch);
  const dock=useConversationDock();
  const actionKind = row.action && typeof row.action === "object" ? (row.action as { kind?: unknown }).kind : undefined;
- const isScheduled = typeof actionKind === "string" && actionKind.startsWith("scheduled-task-");
- const content=<section className={"composer-question composer-approval" + (isScheduled ? " composer-approval-schedule" : "")} role="group" aria-label={t("安全批准请求")} aria-live="polite">
+ const isCompactApproval = typeof actionKind === "string" && (
+   actionKind.startsWith("scheduled-task-")
+   || actionKind === "host-shell"
+   || actionKind === "cli-tool-approval"
+   || actionKind === "remote-plugin"
+   || actionKind === "export-artifact"
+   || actionKind === "plugin-install"
+   || actionKind === "plugin-install-local"
+   || actionKind === "plugin-enable"
+ );
+ const content=<section className={"composer-question composer-approval" + (isCompactApproval ? " composer-approval-schedule" : "")} role="group" aria-label={t("安全批准请求")} aria-live="polite">
   <RequestAction row={row} enabled busy={!!busy} onDecide={decide} composer/>
   {error&&<p role="alert">{error}</p>}
  </section>;

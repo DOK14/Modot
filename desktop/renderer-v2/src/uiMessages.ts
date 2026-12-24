@@ -1946,6 +1946,11 @@ export const english = {
   "已结束": "Exited",
   "已中断": "Stopped",
   "该目录已有运行中的交互终端，已自动切回；如需全新会话可点「重启终端」。": "An active terminal is already running here and has been reattached. Click \"Restart terminal\" for a fresh shell.",
+  "为什么需要确认": "Why confirmation is required",
+  "本会话放行范围": "Session allowlist scope",
+  "AI 说明（仅供参考）": "AI note (for reference only)",
+  "查看原始命令 / 技术参数": "View raw command / technical details",
+  "查看原始技术参数 (JSON)": "View raw technical details (JSON)",
 } as const;
 
 export type UiMessage = keyof typeof english;

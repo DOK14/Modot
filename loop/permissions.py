@@ -550,12 +550,15 @@ def listing(summary=False, session=None):
             if changed:
                 _put(db, row)
     if summary:
+        from . import approval_presenter
         for row in rows:
+            full_action = row.get("action") if isinstance(row.get("action"), dict) else {}
+            row["humanSummary"] = approval_presenter.summarize_action(full_action, row=row)
             row["action"] = {
-                k: v for k, v in row["action"].items()
+                k: v for k, v in full_action.items()
                 if k in {
-                    "kind", "tool", "destination", "pluginId", "sourceKind",
-                    "path", "directory", "cwd",
+                    "kind", "tool", "destination", "pluginId", "pluginName", "server", "toolTitle",
+                    "sourceKind", "path", "directory", "cwd",
                     "targetProjectId", "targetProjectName", "targetConversationId",
                     "targetTitle", "crossProject", "handoffMode",
                 }
@@ -820,10 +823,15 @@ def rule_review(action):
         return dict(decision="human", reason="创建、立即运行、启停或删除定时任务必须由用户亲自核对并批准")
     # 3. 宿主终端命令分类判定
     if kind == "host-shell":
+        from . import approval_presenter
         argv = action.get("argv")
         joined = _shell_command_text(argv)
-        if _DANGEROUS_SHELL_RE.search(joined):
-            return dict(decision="human", reason="检测到潜在破坏性或远端变更命令，请人工确认")
+        shell_info = approval_presenter.analyze_shell_command(
+            joined, argv=argv if isinstance(argv, list) else None, cwd=str(action.get("cwd") or ""),
+        )
+        if shell_info["dangerous"] or _DANGEROUS_SHELL_RE.search(joined):
+            top_reason = shell_info["riskReasons"][0] if shell_info["riskReasons"] else "检测到潜在破坏性或远端变更命令"
+            return dict(decision="human", reason=f"高危命令（{shell_info['headline']}）：{top_reason}，请人工确认")
         if _is_safe_dev_command(argv):
             return dict(decision="allow", reason="规则引擎：常规只读或开发测试命令直接放行")
         return dict(decision="human", reason="通用终端命令涉及未知副作用，请人工确认或设为本会话允许")
@@ -1218,6 +1226,7 @@ def route(method, parts, body, query=None):
     if not parts and method == "GET":
         return read_view(query or {})
     if len(parts) == 1 and method == "GET":
+        from . import approval_presenter
         from .evidence_redaction import redact
         with database() as db:
             found = db.execute("SELECT data FROM requests WHERE id=?", (parts[0],)).fetchone()
@@ -1226,6 +1235,7 @@ def route(method, parts, body, query=None):
             row = json.loads(found[0])
             if expire(row):
                 _put(db, row)
+        row["humanView"] = approval_presenter.present_action(row.get("action"), row=row)
         return 200, redact(row)
     if not parts and method == "POST":
         return 200, change_preset(body)
