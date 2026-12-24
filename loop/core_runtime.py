@@ -23,6 +23,14 @@ def tool_python():
     return sys.executable
 
 
+def mcp_server_command():
+    """Return argv to launch Modot Local MCP stdio server (works in both source/packaged Python and no-source Nuitka core)."""
+    core = os.environ.get("HARNESS_COMPILED_CORE")
+    if core:
+        return [core, "mcp-server"]
+    return [tool_python() or sys.executable, "-m", "loop.modot_mcp_server"]
+
+
 def git_for_windows_binaries(source):
     """Find native executables behind the Git for Windows launcher."""
     if not source:

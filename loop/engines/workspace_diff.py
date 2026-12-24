@@ -297,7 +297,7 @@ def _is_modot_ephemeral_agy_mcp(
         return False
     for raw_buf in (a_raw, b_raw):
         if isinstance(raw_buf, bytes) and (
-            (b"MODOT_MCP_TOKEN" in raw_buf and b"loop.modot_mcp_server" in raw_buf)
+            (b"MODOT_MCP_TOKEN" in raw_buf and (b"loop.modot_mcp_server" in raw_buf or b"mcp-server" in raw_buf))
             or b'"_modotEphemeral"' in raw_buf
         ):
             return True
@@ -312,7 +312,7 @@ def _is_modot_ephemeral_agy_mcp(
         cfg_p = root / norm_rel
         if cfg_p.is_file() and cfg_p.stat().st_size <= 64 * 1024:
             txt = cfg_p.read_text(encoding="utf-8", errors="replace")
-            if ("MODOT_MCP_TOKEN" in txt and "loop.modot_mcp_server" in txt) or '"_modotEphemeral"' in txt:
+            if ("MODOT_MCP_TOKEN" in txt and ("loop.modot_mcp_server" in txt or "mcp-server" in txt)) or '"_modotEphemeral"' in txt:
                 return True
     except OSError:
         pass
