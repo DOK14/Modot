@@ -2023,6 +2023,12 @@ export const english = {
   "接口协议": "API protocol",
   "自动识别（推荐）": "Auto-detect (Recommended)",
   "当前协议": "Protocol",
+  "这条命令将以当前 macOS 用户身份运行，可访问项目外文件和网络。": "This command runs as the current macOS user and can access files outside the project and the network.",
+  "为什么需要确认": "Why confirmation is required",
+  "本会话放行范围": "Session allow scope",
+  "AI 说明（仅供参考）": "AI note (for reference only)",
+  "查看原始命令 / 技术参数": "View raw command / technical parameters",
+  "查看原始技术参数 (JSON)": "View raw technical parameters (JSON)",
 } as const;
 
 export type UiMessage = keyof typeof english;

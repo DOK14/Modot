@@ -83,6 +83,7 @@
     "loop/app_formatting.py",
     "loop/app_hosted_extensions.py",
     "loop/app_testing.py",
+    "loop/approval_presenter.py",
     "loop/archived_conversations.py",
     "loop/artifacts.py",
     "loop/attachment_references.py",
