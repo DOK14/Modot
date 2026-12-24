@@ -292,26 +292,12 @@ class TestCliHubMacosEngines(unittest.TestCase):
                 self.assertEqual(len(preview["messages"]), 2)
                 self.assertEqual(preview["messages"][1]["role"], "assistant")
 
-    def test_workbuddy_check_auth_status_parsing(self) -> None:
+    def test_workbuddy_check_auth_status_does_not_probe_chat_endpoint(self) -> None:
+        # CodeBuddy CLI 没有 `auth status` 子命令，传入会被当成对话消息发送，因此必须静默返回 None 不拉起子进程
         adapter = WB.WorkBuddyAdapter()
-        with mock.patch.object(
-            CE,
-            "_run_quick_cmd",
-            return_value=(1, "", "Authentication required. Please use /login command to sign in to your account"),
-        ):
-            st = adapter.check_auth_status("/usr/local/bin/codebuddy")
-        self.assertIsNotNone(st)
-        self.assertFalse(st["authenticated"])
-        self.assertEqual(st["source"], "codebuddy_auth_status")
-
-        with mock.patch.object(CE, "_run_quick_cmd", return_value=(0, "Logged in as dev@example.com\n", "")):
-            st_ok = adapter.check_auth_status("/usr/local/bin/codebuddy")
-        self.assertIsNotNone(st_ok)
-        self.assertTrue(st_ok["authenticated"])
-        self.assertIn("dev@example.com", st_ok["detail"])
-
-        with mock.patch.object(CE, "_run_quick_cmd", return_value=(1, "", "error: unknown command 'auth'")):
+        with mock.patch.object(CE, "_run_quick_cmd", side_effect=AssertionError("must not call codebuddy auth status")):
             self.assertIsNone(adapter.check_auth_status("/usr/local/bin/codebuddy"))
+        self.assertIn("CodeBuddy", COMMON._ENGINE_META["workbuddy"]["name"])
 
     def test_mcp_server_strips_nested_images_and_compacts_large_png(self) -> None:
         import base64

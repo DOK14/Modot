@@ -411,62 +411,9 @@ class WorkBuddyAdapter(CliEngineAdapter):
         }
 
     def check_auth_status(self, exe_path: str) -> dict[str, Any] | None:
-        if not exe_path:
-            return None
-        run_cmd = _ce_attr("_run_quick_cmd", _run_quick_cmd)
-        rc, out, err = run_cmd(_wrap_windows_argv([exe_path, "auth", "status"]), exe_path=exe_path, timeout=6.0)
-        raw = (out or err or "").strip()
-        low = raw.lower()
-        if any(
-            marker in low
-            for marker in (
-                "authentication required",
-                "not logged in",
-                "unauthenticated",
-                "not authenticated",
-                "please use /login",
-                "sign in to your account",
-                "尚未登录",
-                "未登录",
-            )
-        ):
-            return {
-                "authenticated": False,
-                "source": "codebuddy_auth_status",
-                "detail": raw.splitlines()[0][:200] if raw else "尚未登录，请运行 codebuddy 后执行 /login",
-            }
-        if any(marker in low for marker in ("unknown command", "unknown option", "usage:")):
-            return None
-        if raw:
-            b0, b1 = raw.find("{"), raw.rfind("}")
-            if b0 >= 0 and b1 > b0:
-                try:
-                    parsed = json.loads(raw[b0 : b1 + 1])
-                    if isinstance(parsed, dict):
-                        for key in ("authenticated", "isAuthenticated", "loggedIn"):
-                            if isinstance(parsed.get(key), bool):
-                                authed = bool(parsed[key])
-                                detail = str(
-                                    parsed.get("email")
-                                    or parsed.get("account")
-                                    or parsed.get("user")
-                                    or ("已登录" if authed else "尚未登录")
-                                )[:200]
-                                return {"authenticated": authed, "source": "codebuddy_auth_status", "detail": detail}
-                except ValueError:
-                    pass
-        if rc == 0:
-            return {
-                "authenticated": True,
-                "source": "codebuddy_auth_status",
-                "detail": raw.splitlines()[0][:200] if raw else "已登录",
-            }
-        if rc in (1, 2):
-            return {
-                "authenticated": False,
-                "source": "codebuddy_auth_status",
-                "detail": raw.splitlines()[0][:200] if raw else "尚未登录",
-            }
+        # CodeBuddy CLI (@tencent-ai/codebuddy-code) 没有独立的 `auth status` 子命令；
+        # 若传 `auth status` 会被当成普通对话消息直接发往 copilot.tencent.com，既慢又白耗额度。
+        # 因此不主动发网络探针，交由实际对话遇 401 时引导用户运行 `/login`。
         return None
 
     def query_quota(self, exe_path: str) -> dict[str, Any]:
