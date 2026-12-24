@@ -211,6 +211,7 @@ export function ConversationSidebar({
       setEngineSearch("");
       return;
     }
+    void cliEngines.refetch();
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
       if (!target) return;

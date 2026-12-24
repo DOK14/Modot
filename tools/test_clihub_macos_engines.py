@@ -293,10 +293,12 @@ class TestCliHubMacosEngines(unittest.TestCase):
                 self.assertEqual(preview["messages"][1]["role"], "assistant")
 
     def test_workbuddy_check_auth_status_does_not_probe_chat_endpoint(self) -> None:
-        # CodeBuddy CLI 没有 `auth status` 子命令，传入会被当成对话消息发送，因此必须静默返回 None 不拉起子进程
+        # CodeBuddy CLI 没有 `auth status` 子命令，必须走纯本地存在性/日志检测，绝不拉起子进程发送对话消息
         adapter = WB.WorkBuddyAdapter()
         with mock.patch.object(CE, "_run_quick_cmd", side_effect=AssertionError("must not call codebuddy auth status")):
-            self.assertIsNone(adapter.check_auth_status("/usr/local/bin/codebuddy"))
+            st = adapter.check_auth_status("/usr/local/bin/codebuddy")
+            self.assertIsInstance(st, dict)
+            self.assertIn("authenticated", st)
         self.assertIn("CodeBuddy", COMMON._ENGINE_META["workbuddy"]["name"])
 
     def test_mcp_server_strips_nested_images_and_compacts_large_png(self) -> None:

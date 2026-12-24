@@ -3,18 +3,212 @@
 """Tencent WorkBuddy / CodeBuddy CLI 薄适配器。"""
 from __future__ import annotations
 
+from datetime import datetime
 import json
+import os
 from pathlib import Path
 import re
+import sys
 import tempfile
+import threading
+import time
 import uuid
 from typing import Any, Callable
 
 from .common import (
-    CliEngineAdapter, _DEFAULT_MODELS, _ce_attr, _classify_tool_kind, _human_tool_title,
+    CliEngineAdapter, _DEFAULT_MODELS, _PROBE_CACHE, _PROBE_CACHE_LOCK,
+    _ce_attr, _classify_tool_kind, _human_tool_title,
     _norm_dir, _run_quick_cmd, _wrap_windows_argv, ir_attention, ir_message,
     ir_session, ir_step, ir_thought, ir_usage,
 )
+
+_WB_AUTH_LOCK = threading.Lock()
+_WB_LAST_AUTH_FAILURE: dict[str, Any] = {}
+_WB_DATE_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_WB_LOG_TS_RE = re.compile(r"^\[(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?\]")
+_WB_AUTH_401_RE = re.compile(
+    r"(?:^|\b)401\b.*(?:unauthorized|authentication\s+required|authentication\s+failed)|please\s+use\s+/login",
+    re.I,
+)
+
+WORKBUDDY_AUTH_EXPIRED_MESSAGE = (
+    "WorkBuddy / CodeBuddy CLI 登录态已过期或失效（HTTP 401）。"
+    "由于 CodeBuddy CLI 在会话失效时可能保留旧凭证而不自动提示登录，"
+    "请在 Modot 左下角或「设置 → 外部 CLI 与 MCP」点击 WorkBuddy 的「登录」，"
+    "在弹出的终端中先输入 `/logout` 再输入 `/login` 重新授权，完成后重试。"
+)
+
+
+def _workbuddy_auth_file_path() -> Path:
+    """定位 CodeBuddy CLI 官方会话文件路径（仅用于存在性与 mtime 检查，绝不读取文件内容或 Token）。"""
+    home = Path.home()
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
+    elif sys.platform == "darwin":
+        base = home / "Library" / "Application Support"
+    else:
+        base = Path(os.environ.get("XDG_DATA_HOME") or (home / ".local" / "share"))
+    return base / "CodeBuddyExtension" / "Data" / "Public" / "auth" / "Tencent-Cloud.coding-copilot.info"
+
+
+def _workbuddy_auth_mtime(auth_path: Path | None = None) -> float:
+    p = auth_path or _workbuddy_auth_file_path()
+    try:
+        return float(p.stat().st_mtime) if p.is_file() else 0.0
+    except OSError:
+        return 0.0
+
+
+def _has_workbuddy_env_auth() -> bool:
+    return bool(
+        (os.environ.get("CODEBUDDY_API_KEY") or "").strip()
+        or (os.environ.get("CODEBUDDY_AUTH_TOKEN") or "").strip()
+    )
+
+
+def _invalidate_workbuddy_probe_cache() -> None:
+    with _PROBE_CACHE_LOCK:
+        for k in [key for key in _PROBE_CACHE if key == "workbuddy" or key.startswith("workbuddy:")]:
+            _PROBE_CACHE.pop(k, None)
+
+
+def record_workbuddy_auth_failure(detail: str = "") -> None:
+    """记录运行期观测到的 WorkBuddy 401 鉴权失效（绑定当前会话文件 mtime，重新 /login 后自动失效）。"""
+    cur_mtime = _workbuddy_auth_mtime()
+    with _WB_AUTH_LOCK:
+        _WB_LAST_AUTH_FAILURE.clear()
+        _WB_LAST_AUTH_FAILURE.update(
+            auth_mtime=cur_mtime,
+            ts=time.time(),
+            detail=str(detail or "").strip()[:240],
+        )
+    _invalidate_workbuddy_probe_cache()
+
+
+def clear_workbuddy_auth_failure() -> None:
+    """在 WorkBuddy 成功完成一轮响应或触发官方登录流程后清理运行期 401 标记。"""
+    changed = False
+    with _WB_AUTH_LOCK:
+        if _WB_LAST_AUTH_FAILURE:
+            _WB_LAST_AUTH_FAILURE.clear()
+            changed = True
+    if changed:
+        _invalidate_workbuddy_probe_cache()
+
+
+def _parse_cb_log_timestamp(line: str) -> float | None:
+    m = _WB_LOG_TS_RE.match(line)
+    if not m:
+        return None
+    try:
+        base_ts = datetime.strptime(m.group(1), "%Y/%m/%d %H:%M:%S").timestamp()
+    except ValueError:
+        return None
+    frac = m.group(2)
+    if frac:
+        base_ts += int(frac.ljust(6, "0")[:6]) / 1_000_000.0
+    return base_ts
+
+
+def _latest_codebuddy_log_shows_auth_expired(
+    auth_mtime: float,
+    *,
+    logs_root: Path | None = None,
+) -> bool:
+    """只读检查 ~/.codebuddy/logs 最近日志尾部：判断在当前本地凭证写入之后是否持续触发 401 失效。"""
+    root = logs_root or (Path.home() / ".codebuddy" / "logs")
+    if not root.is_dir():
+        return False
+    try:
+        date_dirs = sorted(
+            (d for d in root.iterdir() if d.is_dir() and _WB_DATE_DIR_RE.match(d.name)),
+            key=lambda p: p.name,
+            reverse=True,
+        )[:2]
+    except OSError:
+        return False
+
+    candidates: list[tuple[float, Path]] = []
+    cutoff = float(auth_mtime) + 1.0
+    for ddir in date_dirs:
+        try:
+            for f in ddir.iterdir():
+                if not f.is_file() or f.suffix.lower() != ".log":
+                    continue
+                try:
+                    st_m = float(f.stat().st_mtime)
+                except OSError:
+                    continue
+                if st_m > cutoff:
+                    candidates.append((st_m, f))
+        except OSError:
+            continue
+    if not candidates:
+        return False
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+
+    latest_ts = 0.0
+    latest_kind = ""
+    for _, log_path in candidates[:3]:
+        try:
+            size = log_path.stat().st_size
+            with log_path.open("rb") as fh:
+                if size > 65536:
+                    fh.seek(size - 65536)
+                chunk = fh.read().decode("utf-8", errors="ignore")
+        except OSError:
+            continue
+        for line in chunk.splitlines():
+            ts = _parse_cb_log_timestamp(line)
+            if ts is None or ts <= cutoff:
+                continue
+            is_ok = (
+                "[AuthRefresh] succeeded" in line
+                or ('"event_name":"agent.turn.completed"' in line and '"result":"success"' in line)
+                or ('"event_name":"agent.model_call.completed"' in line and '"result":"success"' in line)
+            )
+            if is_ok:
+                if ts >= latest_ts:
+                    latest_ts = ts
+                    latest_kind = "ok"
+                continue
+            is_expired = (
+                "401 Authentication required" in line
+                or "Failed to refresh token (session site mismatch)" in line
+                or '"error_subcategory":"auth_expired"' in line
+                or "Error response: status=401" in line
+                or "[AuthInterceptor] business API 401" in line
+            )
+            if is_expired and ts >= latest_ts:
+                latest_ts = ts
+                latest_kind = "expired"
+    return latest_kind == "expired"
+
+
+def is_workbuddy_auth_error_text(text: str, errors_info: Any = None) -> bool:
+    if isinstance(errors_info, list):
+        for item in errors_info:
+            if not isinstance(item, dict):
+                continue
+            status = item.get("status") or item.get("code")
+            category = str(item.get("category") or "").strip().lower()
+            details = str(item.get("details") or item.get("message") or "")
+            if status in (401, "401") or (category == "auth" and ("401" in details or "/login" in details.lower())):
+                return True
+    s = str(text or "").strip()
+    if not s:
+        return False
+    low = s.lower()
+    if low in {"401 unauthorized", "http 401", "401"}:
+        return True
+    return bool(_WB_AUTH_401_RE.search(s))
+
+
+def format_workbuddy_error(raw_text: str, errors_info: Any = None) -> tuple[str, bool]:
+    if is_workbuddy_auth_error_text(raw_text, errors_info):
+        return WORKBUDDY_AUTH_EXPIRED_MESSAGE, True
+    cleaned = str(raw_text or "").strip()
+    return (cleaned or "WorkBuddy 执行失败"), False
 
 class WorkBuddyAdapter(CliEngineAdapter):
     """Tencent WorkBuddy 官方底层 CLI（`@tencent-ai/codebuddy-code` / `codebuddy`）。"""
@@ -116,7 +310,10 @@ class WorkBuddyAdapter(CliEngineAdapter):
                     events.append(ir_message(str(delta_obj["text"]), delta=True))
             return events
         if etype == "assistant" and isinstance(obj.get("message"), dict):
-            content = obj["message"].get("content")
+            msg_obj = obj["message"]
+            content = msg_obj.get("content")
+            msg_usage = msg_obj.get("usage") if isinstance(msg_obj.get("usage"), dict) else {}
+            zero_out = int(msg_usage.get("output_tokens") or 0) == 0 and msg_obj.get("stop_reason") is None
             if isinstance(content, list):
                 for blk in content:
                     if not isinstance(blk, dict):
@@ -126,7 +323,13 @@ class WorkBuddyAdapter(CliEngineAdapter):
                         if not self._streamed_thinking:
                             events.append(ir_thought(str(blk["thinking"])))
                     elif bt == "text" and blk.get("text"):
-                        events.append(ir_message(str(blk["text"]), delta=False))
+                        txt_val = str(blk["text"])
+                        if zero_out and is_workbuddy_auth_error_text(txt_val):
+                            friendly, _ = format_workbuddy_error(txt_val)
+                            record_workbuddy_auth_failure(txt_val)
+                            events.append(ir_attention(friendly, level="error"))
+                        else:
+                            events.append(ir_message(txt_val, delta=False))
                     elif bt == "tool_use":
                         tname = str(blk.get("name") or "tool")
                         inp = blk.get("input") if isinstance(blk.get("input"), dict) else None
@@ -185,6 +388,35 @@ class WorkBuddyAdapter(CliEngineAdapter):
             ))
             return events
         if etype in {"assistant", "message", "result", "text"}:
+            sub_low = str(obj.get("subtype") or "").strip().lower()
+            is_result_err = etype == "result" and (
+                bool(obj.get("is_error"))
+                or bool(obj.get("error"))
+                or sub_low.startswith("error")
+            )
+            if is_result_err:
+                raw_errs: list[str] = []
+                if isinstance(obj.get("errors"), list):
+                    raw_errs.extend(str(x).strip() for x in obj["errors"] if str(x or "").strip())
+                errors_info = obj.get("errors_info") if isinstance(obj.get("errors_info"), list) else None
+                if not raw_errs and isinstance(errors_info, list):
+                    for ei in errors_info:
+                        if isinstance(ei, dict):
+                            det = str(ei.get("details") or ei.get("message") or "").strip()
+                            if det:
+                                raw_errs.append(det)
+                if not raw_errs:
+                    fallback = str(obj.get("error") or obj.get("result") or obj.get("message") or "").strip()
+                    if fallback:
+                        raw_errs.append(fallback)
+                joined = "; ".join(raw_errs)
+                friendly, is_auth_err = format_workbuddy_error(joined, errors_info)
+                if is_auth_err:
+                    record_workbuddy_auth_failure(joined)
+                events.append(ir_attention(friendly, level="error"))
+                return events
+            if etype == "result":
+                clear_workbuddy_auth_failure()
             txt = obj.get("text") or obj.get("result") or obj.get("content") or ""
             if txt:
                 events.append(ir_message(str(txt), delta=(etype == "text")))
@@ -216,7 +448,11 @@ class WorkBuddyAdapter(CliEngineAdapter):
                 ))
             return events
         if etype == "error":
-            events.append(ir_attention(str(obj.get("error") or obj.get("message") or "WorkBuddy 执行失败")))
+            raw_err = str(obj.get("error") or obj.get("message") or "WorkBuddy 执行失败")
+            friendly, is_auth_err = format_workbuddy_error(raw_err)
+            if is_auth_err:
+                record_workbuddy_auth_failure(raw_err)
+            events.append(ir_attention(friendly, level="error"))
             return events
         if not events:
             events.append(ir_step(f"WorkBuddy · {etype or 'event'}", kind="raw", detail=json.dumps(obj, ensure_ascii=False)[:500]))
@@ -412,9 +648,44 @@ class WorkBuddyAdapter(CliEngineAdapter):
 
     def check_auth_status(self, exe_path: str) -> dict[str, Any] | None:
         # CodeBuddy CLI (@tencent-ai/codebuddy-code) 没有独立的 `auth status` 子命令；
-        # 若传 `auth status` 会被当成普通对话消息直接发往 copilot.tencent.com，既慢又白耗额度。
-        # 因此不主动发网络探针，交由实际对话遇 401 时引导用户运行 `/login`。
-        return None
+        # 绝不发送 `codebuddy auth status`（会被当成对话消息白耗额度），也绝不读取任何 Token 内容。
+        # 仅通过零网络/零密钥读取方式检查：环境变量存在性 + 会话文件/登出标记存在性与 mtime + 运行期/日志 401 状态。
+        if not exe_path:
+            return None
+        if _has_workbuddy_env_auth():
+            return {
+                "authenticated": True,
+                "source": "workbuddy_env",
+                "detail": "已检测到环境变量鉴权（CODEBUDDY_API_KEY / AUTH_TOKEN）",
+            }
+        auth_file = _workbuddy_auth_file_path()
+        logout_marker = Path(f"{auth_file}.logged-out")
+        if logout_marker.is_file() or not auth_file.is_file():
+            return {
+                "authenticated": False,
+                "source": "workbuddy_local_state",
+                "detail": "本机尚未登录 WorkBuddy / CodeBuddy CLI，请点击「登录」在终端中输入 /login 完成授权",
+            }
+        cur_mtime = _workbuddy_auth_mtime(auth_file)
+        with _WB_AUTH_LOCK:
+            last_fail = dict(_WB_LAST_AUTH_FAILURE)
+        if last_fail and abs(float(last_fail.get("auth_mtime") or 0.0) - cur_mtime) < 1.5:
+            return {
+                "authenticated": False,
+                "source": "workbuddy_runtime_401",
+                "detail": "WorkBuddy / CodeBuddy CLI 登录态已失效（401），请点击「登录」在终端先输入 /logout 再输入 /login 重新授权",
+            }
+        if _latest_codebuddy_log_shows_auth_expired(cur_mtime):
+            return {
+                "authenticated": False,
+                "source": "workbuddy_log_401",
+                "detail": "检测到 CodeBuddy CLI 最近请求返回 401（本地会话已失效但未自动清除），请点击「登录」在终端先输入 /logout 再输入 /login 重新授权",
+            }
+        return {
+            "authenticated": True,
+            "source": "workbuddy_local_state",
+            "detail": "已检测到本机 CodeBuddy CLI 登录态",
+        }
 
     def query_quota(self, exe_path: str) -> dict[str, Any]:
         return {

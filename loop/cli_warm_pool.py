@@ -82,30 +82,11 @@ def process_ram_mb(pid: int | None) -> float:
             return 0.0
         return 0.0
     try:
-        statm_p = Path(f"/proc/{pid_i}/statm")
-        if statm_p.is_file():
-            statm = statm_p.read_text(encoding="ascii").strip().split()
-            if len(statm) >= 2:
-                rss_pages = int(statm[1])
-                page_size = os.sysconf("SC_PAGE_SIZE")
-                return round((rss_pages * page_size) / (1024.0 * 1024.0), 1)
-    except Exception:
-        pass
-    # macOS (无 /proc) 及兜底 POSIX：通过 ps 读取单进程 RSS（KiB -> MiB）
-    try:
-        ps_bin = "/bin/ps" if Path("/bin/ps").is_file() else "ps"
-        res = subprocess.run(
-            [ps_bin, "-o", "rss=", "-p", str(pid_i)],
-            capture_output=True,
-            text=True,
-            encoding="ascii",
-            errors="replace",
-            timeout=1.5,
-        )
-        if res.returncode == 0 and res.stdout.strip():
-            rss_kb = int(res.stdout.strip().split()[0])
-            if rss_kb > 0:
-                return round(rss_kb / 1024.0, 1)
+        statm = Path(f"/proc/{pid_i}/statm").read_text(encoding="ascii").strip().split()
+        if len(statm) >= 2:
+            rss_pages = int(statm[1])
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            return round((rss_pages * page_size) / (1024.0 * 1024.0), 1)
     except Exception:
         pass
     return 0.0
@@ -744,7 +725,6 @@ class StreamJsonWarmPool:
                 errors="replace",
                 bufsize=1,
                 env=env,
-                start_new_session=(not CE.IS_WINDOWS),
                 creationflags=CE._CREATE_NO_WINDOW,
             )
         except Exception:
@@ -1000,10 +980,20 @@ class StreamJsonWarmPool:
                 if is_term:
                     sess.turns_served += 1
                     sess.last_active_at = time.monotonic()
-                    if is_term_err and not sess.external_session_id:
+                    is_auth_fail = bool(is_term_err) and (
+                        self.engine_id == "workbuddy" and CE.is_workbuddy_auth_error_text(line)
+                    )
+                    if is_auth_fail:
+                        # 鉴权 401 失效时立即驱逐旧暖进程并刷新探测缓存，避免旧进程持续复用失效会话
+                        completed_cleanly = False
+                        CE.record_workbuddy_auth_failure(line)
+                        CE.invalidate_engine_probe_cache(self.engine_id)
+                    elif is_term_err and not sess.external_session_id:
                         completed_cleanly = False
                     else:
                         completed_cleanly = True
+                        if not is_term_err and self.engine_id == "workbuddy":
+                            CE.clear_workbuddy_auth_failure()
                     yield json.dumps(
                         {
                             "_modot_warm_end": True,
