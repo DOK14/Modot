@@ -140,7 +140,6 @@ export function ConversationSidebar({
   const [parentExpansion, setParentExpansion] = useState<Map<string, boolean>>(() => new Map());
   const [engineBarOpen, setEngineBarOpen] = useState(false);
   const [engineSearch, setEngineSearch] = useState("");
-  const [showUninstalledCli, setShowUninstalledCli] = useState(false);
   const [enginePopoverStyle, setEnginePopoverStyle] = useState<CSSProperties>({});
   const engineToggleRef = useRef<HTMLButtonElement>(null);
   const enginePopoverRef = useRef<HTMLDivElement>(null);
@@ -161,10 +160,6 @@ export function ConversationSidebar({
   );
   const installedCliEngines = useMemo(
     () => sortedCliEngines.filter(e => e.installed),
-    [sortedCliEngines],
-  );
-  const uninstalledCliEngines = useMemo(
-    () => sortedCliEngines.filter(e => !e.installed),
     [sortedCliEngines],
   );
   const installedEngines = useMemo(
@@ -214,7 +209,6 @@ export function ConversationSidebar({
   useEffect(() => {
     if (!engineBarOpen) {
       setEngineSearch("");
-      setShowUninstalledCli(false);
       return;
     }
     const onPointerDown = (event: PointerEvent) => {
@@ -1318,8 +1312,8 @@ export function ConversationSidebar({
         const toggleLabel = installedCliEngines.length === 0
           ? "CLI 未安装"
           : unauthedCount > 0
-            ? `${installedCliEngines.length} CLI · ${unauthedCount} 待登`
-            : `${installedCliEngines.length} CLI 就绪`;
+            ? `${installedCliEngines.length} CLI · ${unauthedCount}待登`
+            : `${installedCliEngines.length} CLI`;
         const toggleTitle = installedCliEngines.length > 0
           ? installedCliEngines
               .map(e => {
@@ -1378,9 +1372,7 @@ export function ConversationSidebar({
       const matchEngine = (eng: (typeof sortedCliEngines)[number]) =>
         !q || `${eng.name} ${eng.shortBadge || ""} ${eng.id} ${eng.defaultModel || ""}`.toLocaleLowerCase().includes(q);
       const filteredInstalled = installedCliEngines.filter(matchEngine);
-      const filteredUninstalled = uninstalledCliEngines.filter(matchEngine);
-      const showSearch = installedCliEngines.length >= 5 || showUninstalledCli || !!q;
-      const uninstalledExpanded = showUninstalledCli || (!!q && filteredUninstalled.length > 0);
+      const showSearch = installedCliEngines.length >= 5 || !!q;
       const popoverEl = (
         <div
           ref={enginePopoverRef}
@@ -1391,9 +1383,9 @@ export function ConversationSidebar({
         >
           <header className="sidebar-engine-pop-head">
             <div className="sidebar-engine-pop-title">
-              <strong>外部 CLI</strong>
+              <strong>已安装 CLI</strong>
               <span className="sidebar-engine-pop-count">
-                已装 {installedCliEngines.length}/{sortedCliEngines.length}
+                {installedCliEngines.length}
               </span>
             </div>
             <div className="sidebar-engine-pop-head-actions">
@@ -1563,41 +1555,8 @@ export function ConversationSidebar({
               </div>
             ) : (
               <p className="sidebar-engine-pop-empty">
-                {q ? "没有匹配的已安装 CLI" : "尚未检测到已安装的外部 CLI，可在设置中查看安装方式或指定路径。"}
+                {q ? "没有匹配的已安装 CLI" : "尚未检测到已安装的外部 CLI，可点击右上角「设置」查看安装方式或指定路径。"}
               </p>
-            )}
-
-            {filteredUninstalled.length > 0 && (
-              <div className="sidebar-engine-uninstalled">
-                <button
-                  type="button"
-                  className="sidebar-engine-uninstalled-toggle"
-                  aria-expanded={uninstalledExpanded}
-                  onClick={() => setShowUninstalledCli(v => !v)}
-                >
-                  <UiIcon name={uninstalledExpanded ? "chevron-down" : "chevron-right"} size="sm" />
-                  <span>未安装 · {filteredUninstalled.length} 个官方 CLI</span>
-                </button>
-                {uninstalledExpanded && (
-                  <div className="sidebar-engine-uninstalled-grid">
-                    {filteredUninstalled.map(eng => (
-                      <button
-                        key={eng.id}
-                        type="button"
-                        className="sidebar-engine-uninstalled-chip"
-                        title={`${eng.name}：未安装（点击打开设置查看安装方式或指定路径）`}
-                        onClick={() => {
-                          setEngineBarOpen(false);
-                          onOpenEngineSettings?.();
-                        }}
-                      >
-                        <span className="sidebar-engine-dot" data-auth="missing" aria-hidden="true" />
-                        <span>{eng.shortBadge || eng.id}</span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
             )}
           </div>
         </div>

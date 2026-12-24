@@ -76,6 +76,7 @@ export function TeamCockpitDialog({
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const [tab, setTab] = useState<"teams" | "warm">(initialTab);
+  const [showUninstalledMatrix, setShowUninstalledMatrix] = useState(false);
   const [busyKey, setBusyKey] = useState("");
   const cockpit = useTeamCockpit(open);
 
@@ -416,14 +417,30 @@ export function TeamCockpitDialog({
             </div>
 
             {/* 区块 C：引擎就绪与当前分工矩阵 */}
-            {engineOverview.length > 0 && (
+            {engineOverview.length > 0 && (() => {
+              const installedOverview = engineOverview.filter(e => e.installed);
+              const uninstalledCount = engineOverview.length - installedOverview.length;
+              const shownOverview = showUninstalledMatrix || installedOverview.length === 0
+                ? engineOverview
+                : installedOverview;
+              return (
               <div className="cockpit-section">
                 <div className="cockpit-section-head">
-                  <h4>多引擎就绪与编组分工矩阵</h4>
-                  <small>可在上方下拉框一键切换编组预设</small>
+                  <h4>已安装引擎与编组分工矩阵</h4>
+                  <small>
+                    {uninstalledCount > 0 ? (
+                      <button
+                        type="button"
+                        className="cockpit-inline-link"
+                        onClick={() => setShowUninstalledMatrix(v => !v)}
+                      >
+                        {showUninstalledMatrix ? "仅看已安装引擎" : `展开其余 ${uninstalledCount} 个未安装 CLI`}
+                      </button>
+                    ) : "可在上方下拉框一键切换编组预设"}
+                  </small>
                 </div>
                 <div className="cockpit-engine-matrix">
-                  {engineOverview.map(eng => {
+                  {shownOverview.map(eng => {
                     const tier = costTierLabel(eng.costTier);
                     const pct = eng.warmMax > 0 ? Math.min(100, Math.round((eng.warmCount / eng.warmMax) * 100)) : 0;
                     return (
@@ -453,7 +470,8 @@ export function TeamCockpitDialog({
                   })}
                 </div>
               </div>
-            )}
+              );
+            })()}
           </div>
         ) : (
           <div className="cockpit-warm-section">
@@ -481,7 +499,7 @@ export function TeamCockpitDialog({
             </p>
             {warmSessions.length === 0 ? (
               <p className="cli-muted">
-                当前没有活跃常驻暖进程（AGY / WorkBuddy / Codex 会在首次对话后自动保活）。
+                当前没有活跃常驻暖进程（AGY / WorkBuddy / Codex / Claude Code 会在首次对话后自动保活）。
               </p>
             ) : (
               <div className="cockpit-warm-list">

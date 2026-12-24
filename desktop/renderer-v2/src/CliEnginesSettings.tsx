@@ -81,13 +81,47 @@ export function CliQuotaCard({
   if (!quota) return null;
   const groups = quota.groups?.filter(g => g.buckets?.length) ?? [];
   if (groups.length > 0) {
+    if (compact) {
+      return (
+        <div className="cli-quota-card" data-compact="true">
+          {groups.map(group => (
+            <div key={group.name} className="cli-quota-compact-group">
+              <span className="cli-quota-compact-title" title={group.description || group.name}>{group.name}</span>
+              <div className="cli-quota-compact-pills">
+                {group.buckets.map((b: CliQuotaBucket) => {
+                  const clock = formatLocalResetClock(b.resetAt);
+                  const resetLine = b.resetIn
+                    ? `${b.resetIn}后重置${clock ? `（${clock}）` : ""}`
+                    : clock
+                      ? `${clock} 重置`
+                      : "满额待使用";
+                  const shortLabel = b.window === "5h" ? "5h" : b.window === "weekly" ? "周" : b.label;
+                  return (
+                    <span
+                      key={b.id || b.label}
+                      className="cli-quota-compact-pill"
+                      data-tone={quotaTone(b.remainingPercent)}
+                      title={`${group.name} · ${b.label}：${typeof b.remainingPercent === "number" ? `${b.remainingPercent}% 剩余` : "未知"}（${resetLine}）`}
+                    >
+                      <small>{shortLabel}</small>
+                      <strong>{typeof b.remainingPercent === "number" ? `${b.remainingPercent}%` : "?"}</strong>
+                      <QuotaRingGauge percent={b.remainingPercent} />
+                    </span>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
+        </div>
+      );
+    }
     return (
-      <div className="cli-quota-card" data-compact={compact ? "true" : undefined}>
+      <div className="cli-quota-card">
         {groups.map(group => (
           <div key={group.name} className="cli-quota-group">
             <div className="cli-quota-group-head" title={group.description || group.name}>
               <strong>{group.name}</strong>
-              {!compact && group.description && <small>{group.description}</small>}
+              {group.description && <small>{group.description}</small>}
             </div>
             <div className="cli-quota-buckets">
               {group.buckets.map((b: CliQuotaBucket) => {
@@ -343,7 +377,7 @@ export function CliEnginesSettings({
   const [cockpitOpen, setCockpitOpen] = useState(false);
   const [engineFilter, setEngineFilter] = useState<"auto" | "installed" | "uninstalled" | "all">("auto");
   const [engineSearch, setEngineSearch] = useState("");
-  const [expandedUninstalled, setExpandedUninstalled] = useState<Record<string, boolean>>({});
+  const [expandedAdvanced, setExpandedAdvanced] = useState<Record<string, boolean>>({});
   const [showAllRosterCli, setShowAllRosterCli] = useState(false);
   const warmPool = useWarmPoolStatus(true);
 
@@ -723,7 +757,7 @@ export function CliEnginesSettings({
                 />
               </div>
 
-              <div className="cli-engine-cards">
+              <div className="cli-engine-cards" data-layout={!q && effectiveFilter === "uninstalled" ? "grid" : "list"}>
                 {filteredEngines.length === 0 ? (
                   <p className="cli-muted">
                     {q ? "没有匹配的外部 CLI 引擎。" : effectiveFilter === "installed" ? "当前尚未检测到已安装的外部 CLI，可切换到「未安装」查看安装方式或指定路径。" : "当前分类下暂无 CLI 引擎。"}
@@ -735,9 +769,10 @@ export function CliEnginesSettings({
                   const isBuiltIn = eng.builtin !== false;
                   const effortMeta = resolveCliModelEffortMeta(eng, eng.defaultModel);
                   const showQuotaLoading = eng.installed && (eng.supportsQuotaJson || eng.id === "agy" || eng.id === "codex" || eng.id === "grok") && quotaQuery.isPending && !eng.quota;
-                  const isExpanded = eng.installed || !!expandedUninstalled[eng.id];
+                  const pathMissing = eng.installed && !eng.inProcessPath && !eng.inUserPath;
+                  const advancedOpen = !!expandedAdvanced[eng.id] || (eng.installed && pathMissing);
                   return (
-                    <article key={eng.id} className="cli-engine-card" data-installed={eng.installed ? "true" : "false"} data-compact={!isExpanded ? "true" : undefined}>
+                    <article key={eng.id} className="cli-engine-card" data-installed={eng.installed ? "true" : "false"} data-compact={!eng.installed && !advancedOpen ? "true" : undefined}>
                       <div className="cli-engine-card-head">
                         <div className="cli-engine-title">
                           <span className="cli-engine-pill" data-engine={eng.id}>{eng.shortBadge || eng.id}</span>
@@ -755,173 +790,177 @@ export function CliEnginesSettings({
                           )}
                           {eng.installed ? (
                             <Badge tone={eng.inProcessPath || eng.inUserPath ? "success" : "warning"}>
-                              {eng.inProcessPath || eng.inUserPath ? "已就绪" : "已找到 · 未进 PATH"}
+                              {eng.inProcessPath || eng.inUserPath ? "已就绪" : "未进 PATH"}
                             </Badge>
                           ) : (
-                            <>
-                              <Badge tone="neutral">未检测到</Badge>
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                onClick={() => setExpandedUninstalled(prev => ({ ...prev, [eng.id]: !prev[eng.id] }))}
-                              >
-                                {isExpanded ? "收起配置" : "配置路径"}
-                              </Button>
-                            </>
+                            <Badge tone="neutral">未安装</Badge>
+                          )}
+                          {isBuiltIn && (
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => setExpandedAdvanced(prev => ({ ...prev, [eng.id]: !prev[eng.id] }))}
+                            >
+                              {advancedOpen ? "收起路径" : eng.installed ? "路径/退出" : "配置路径"}
+                            </Button>
                           )}
                         </div>
                       </div>
 
                       {eng.installed ? (
-                        <div className="cli-engine-meta">
-                          <p className="cli-engine-path" title={eng.executablePath}>
-                            路径：{eng.executablePath}
-                          </p>
+                        <div className="cli-engine-meta-inline">
                           {eng.authStatus?.detail ? (
-                            <p className="cli-auth-detail" data-authenticated={eng.authStatus.authenticated ? "true" : "false"}>
-                              {eng.authStatus.authenticated ? "登录态：" : "认证提示："}{eng.authStatus.detail}
-                            </p>
+                            <span className="cli-auth-detail" data-authenticated={eng.authStatus.authenticated ? "true" : "false"}>
+                              {eng.authStatus.detail}
+                            </span>
                           ) : eng.id === "workbuddy" ? (
-                            <p className="cli-muted">
-                              已支持 Modot 静默直连（无需弹终端）；仅在首次登录或切换账号时才需点击下方「官方终端登录 / 切号」。
-                            </p>
+                            <span className="cli-muted">支持 Modot 静默直连</span>
                           ) : null}
+                          <span className="cli-engine-path" title={eng.executablePath}>
+                            {eng.executablePath}
+                          </span>
                         </div>
                       ) : (
                         <p className="cli-muted">{eng.installHint || "请安装官方 CLI 或点击右上角「配置路径」手动指定可执行文件。"}</p>
                       )}
 
-                      {isExpanded && isBuiltIn && (
-                        <div className="cli-engine-row">
-                          <label className="cli-inline-field cli-grow">
-                            <span>自定义路径（留空自动探测）</span>
-                            <input
-                              value={pathDraft}
-                              placeholder={eng.executablePath || "可粘贴可执行文件绝对路径…"}
-                              onChange={e => setPathDrafts(prev => ({ ...prev, [eng.id]: e.target.value }))}
-                            />
-                          </label>
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            disabled={busyKey === `save:${eng.id}`}
-                            onClick={() => void updateEnginePatch(eng.id, { executablePath: pathDraft.trim() }, `已更新 ${eng.name} 路径`)}
-                          >
-                            保存路径
-                          </Button>
-                          {eng.installed && eng.executableDir && (
-                            <Button
-                              variant={eng.inUserPath ? "ghost" : "secondary"}
-                              size="sm"
-                              disabled={busyKey === `path:${eng.id}`}
-                              onClick={() => void handleTogglePath(eng)}
-                            >
-                              {eng.inUserPath ? "从用户 PATH 移除" : "一键写入用户 PATH"}
-                            </Button>
-                          )}
-                        </div>
-                      )}
-
-                      {isExpanded && isBuiltIn && (
-                        <div className="cli-engine-row">
-                          <label className="cli-inline-field">
-                            <span>默认模型</span>
-                            <select
-                              value={eng.defaultModel}
-                              onChange={e => {
-                                const nextModel = e.target.value;
-                                const nextMeta = resolveCliModelEffortMeta(eng, nextModel);
-                                const keepEffort = !nextMeta.embedded && eng.defaultEffort && nextMeta.efforts.includes(eng.defaultEffort)
-                                  ? eng.defaultEffort
-                                  : "";
-                                const patch: Record<string, unknown> = { defaultModel: nextModel };
-                                if (keepEffort !== eng.defaultEffort) patch.defaultEffort = keepEffort;
-                                void updateEnginePatch(eng.id, patch, `已保存 ${eng.name} 默认模型`);
-                              }}
-                            >
-                              {(eng.models || []).map(m => (
-                                <option key={m.id || "__default"} value={m.id}>{m.label}</option>
-                              ))}
-                            </select>
-                          </label>
-                          {effortMeta.supported ? (
+                      {eng.installed && isBuiltIn && (
+                        <div className="cli-engine-controls-bar">
+                          <div className="cli-engine-row">
                             <label className="cli-inline-field">
-                              <span>推理强度</span>
-                              {effortMeta.embedded ? (
-                                <select
-                                  value={effortMeta.embeddedEffort}
-                                  onChange={e => {
-                                    const nextSlug = effortMeta.tierMap[e.target.value];
-                                    if (nextSlug) {
-                                      void updateEnginePatch(
-                                        eng.id,
-                                        { defaultModel: nextSlug, defaultEffort: "" },
-                                        `已切换 ${eng.name} 思考档为 ${e.target.value}`,
-                                      );
-                                    }
-                                  }}
-                                >
-                                  {effortMeta.efforts.map(ef => (
-                                    <option key={ef} value={ef}>{ef}</option>
-                                  ))}
-                                </select>
-                              ) : (
-                                <select
-                                  value={effortMeta.efforts.includes(eng.defaultEffort) ? eng.defaultEffort : ""}
-                                  onChange={e => void updateEnginePatch(eng.id, { defaultEffort: e.target.value }, `已保存 ${eng.name} 推理强度`)}
-                                >
-                                  <option value="">
-                                    {effortMeta.defaultEffort ? `跟随 CLI 默认（${effortMeta.defaultEffort}）` : "跟随 CLI 默认"}
-                                  </option>
-                                  {effortMeta.efforts.map(ef => (
-                                    <option key={ef} value={ef} title={effortMeta.descriptions[ef] || ""}>
-                                      {ef}
-                                    </option>
-                                  ))}
-                                </select>
-                              )}
+                              <span>默认模型</span>
+                              <select
+                                value={eng.defaultModel}
+                                onChange={e => {
+                                  const nextModel = e.target.value;
+                                  const nextMeta = resolveCliModelEffortMeta(eng, nextModel);
+                                  const keepEffort = !nextMeta.embedded && eng.defaultEffort && nextMeta.efforts.includes(eng.defaultEffort)
+                                    ? eng.defaultEffort
+                                    : "";
+                                  const patch: Record<string, unknown> = { defaultModel: nextModel };
+                                  if (keepEffort !== eng.defaultEffort) patch.defaultEffort = keepEffort;
+                                  void updateEnginePatch(eng.id, patch, `已保存 ${eng.name} 默认模型`);
+                                }}
+                              >
+                                {(eng.models || []).map(m => (
+                                  <option key={m.id || "__default"} value={m.id}>{m.label}</option>
+                                ))}
+                              </select>
                             </label>
-                          ) : effortMeta.hint ? (
-                            <span className="cli-effort-inline-note">{effortMeta.hint}</span>
-                          ) : null}
-                        </div>
-                      )}
+                            {effortMeta.supported ? (
+                              <label className="cli-inline-field cli-effort-field">
+                                <span>推理强度</span>
+                                {effortMeta.embedded ? (
+                                  <select
+                                    value={effortMeta.embeddedEffort}
+                                    onChange={e => {
+                                      const nextSlug = effortMeta.tierMap[e.target.value];
+                                      if (nextSlug) {
+                                        void updateEnginePatch(
+                                          eng.id,
+                                          { defaultModel: nextSlug, defaultEffort: "" },
+                                          `已切换 ${eng.name} 思考档为 ${e.target.value}`,
+                                        );
+                                      }
+                                    }}
+                                  >
+                                    {effortMeta.efforts.map(ef => (
+                                      <option key={ef} value={ef}>{ef}</option>
+                                    ))}
+                                  </select>
+                                ) : (
+                                  <select
+                                    value={effortMeta.efforts.includes(eng.defaultEffort) ? eng.defaultEffort : ""}
+                                    onChange={e => void updateEnginePatch(eng.id, { defaultEffort: e.target.value }, `已保存 ${eng.name} 推理强度`)}
+                                  >
+                                    <option value="">
+                                      {effortMeta.defaultEffort ? `跟随默认（${effortMeta.defaultEffort}）` : "跟随默认"}
+                                    </option>
+                                    {effortMeta.efforts.map(ef => (
+                                      <option key={ef} value={ef} title={effortMeta.descriptions[ef] || ""}>
+                                        {ef}
+                                      </option>
+                                    ))}
+                                  </select>
+                                )}
+                              </label>
+                            ) : effortMeta.hint ? (
+                              <span className="cli-effort-inline-note">{effortMeta.hint}</span>
+                            ) : null}
+                          </div>
 
-                      {eng.installed && (
-                        <div className="cli-engine-actions">
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            disabled={busyKey.startsWith(`auth:${eng.id}`)}
-                            onClick={() => void handleAuth(eng, "login")}
-                          >
-                            {eng.id === "workbuddy" ? "官方终端登录 / 切号" : "官方登录 / 切换账号"}
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            disabled={busyKey.startsWith(`auth:${eng.id}`)}
-                            onClick={() => void handleAuth(eng, "logout")}
-                          >
-                            官方退出
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            disabled={busyKey === `quota:${eng.id}`}
-                            onClick={() => void handleProbeQuota(eng)}
-                          >
-                            {busyKey === `quota:${eng.id}` ? "刷新中…" : "刷新余量"}
-                          </Button>
-                          {eng.supportsLocalSessions && (
+                          <div className="cli-engine-actions">
                             <Button
                               variant="secondary"
                               size="sm"
-                              onClick={() => setAttachTarget({ id: eng.id, name: eng.name })}
+                              disabled={busyKey.startsWith(`auth:${eng.id}`)}
+                              onClick={() => void handleAuth(eng, "login")}
                             >
-                              挂接本机会话{eng.localSessionsCount > 0 ? ` (${eng.localSessionsCount})` : ""}
+                              {eng.authStatus?.authenticated || eng.id === "workbuddy" ? "切号" : "官方登录"}
                             </Button>
-                          )}
+                            {(eng.supportsQuotaJson || eng.id === "agy" || eng.id === "codex" || eng.id === "grok") && (
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                disabled={busyKey === `quota:${eng.id}`}
+                                onClick={() => void handleProbeQuota(eng)}
+                              >
+                                {busyKey === `quota:${eng.id}` ? "刷新中…" : "刷新余量"}
+                              </Button>
+                            )}
+                            {eng.supportsLocalSessions && (
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                onClick={() => setAttachTarget({ id: eng.id, name: eng.name })}
+                              >
+                                挂接会话{eng.localSessionsCount > 0 ? ` (${eng.localSessionsCount})` : ""}
+                              </Button>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      {advancedOpen && isBuiltIn && (
+                        <div className="cli-engine-advanced-drawer">
+                          <div className="cli-engine-row">
+                            <label className="cli-inline-field cli-grow">
+                              <span>自定义路径（留空自动探测）</span>
+                              <input
+                                value={pathDraft}
+                                placeholder={eng.executablePath || "可粘贴可执行文件绝对路径…"}
+                                onChange={e => setPathDrafts(prev => ({ ...prev, [eng.id]: e.target.value }))}
+                              />
+                            </label>
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              disabled={busyKey === `save:${eng.id}`}
+                              onClick={() => void updateEnginePatch(eng.id, { executablePath: pathDraft.trim() }, `已更新 ${eng.name} 路径`)}
+                            >
+                              保存路径
+                            </Button>
+                            {eng.installed && eng.executableDir && (
+                              <Button
+                                variant={eng.inUserPath ? "ghost" : "secondary"}
+                                size="sm"
+                                disabled={busyKey === `path:${eng.id}`}
+                                onClick={() => void handleTogglePath(eng)}
+                              >
+                                {eng.inUserPath ? "移出用户 PATH" : "写入用户 PATH"}
+                              </Button>
+                            )}
+                            {eng.installed && (
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                disabled={busyKey.startsWith(`auth:${eng.id}`)}
+                                onClick={() => void handleAuth(eng, "logout")}
+                              >
+                                官方退出
+                              </Button>
+                            )}
+                          </div>
                         </div>
                       )}
 
