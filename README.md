@@ -36,7 +36,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/readme-hero-dark.png" />
   <source media="(prefers-color-scheme: light)" srcset="docs/images/readme-hero-light.png" />
-  <img src="docs/images/readme-hero-dark.png" alt="Modot 桌面工作台主界面" width="100%" />
+  <img src="docs/images/readme-hero-dark.png" alt="Modot CLI Hub 桌面工作台主界面与多 CLI 浮层面板" width="100%" />
 </picture>
 
 </div>
@@ -53,9 +53,9 @@
 | :--- | :--- | :--- |
 | **源码分支** | Windows：[`clihub`](https://github.com/DOK14/Modot/tree/clihub) · macOS：[`clihub-macos`](https://github.com/DOK14/Modot/tree/clihub-macos) | Windows：[`master`](https://github.com/DOK14/Modot/tree/master) · macOS：[`macos`](https://github.com/DOK14/Modot/tree/macos) |
 | **源码与许可** | 本仓库完整源码公开（[Modot Source-Available License 1.1](LICENSE)），安装包与校验码同仓托管于 Releases | 本仓库完整源码公开（[Modot Source-Available License 1.1](LICENSE)），支持个人非商业、组织内部自用与上游 PR |
-| **核心能力** | 包含 Harness 全套工作台能力 + **12 家官方/开源 CLI 集群编排**（Codex / AGY / WorkBuddy / Grok / Claude Code / Cursor / Gemini / Copilot / Kimi / Qwen / OpenCode / Qoder，纯原生子进程托管，零凭据接触） | 独立 Agent 工作台：25+ 官方 API（含 OpenAI `/responses` 与 Anthropic `/messages`）与本地模型、代码工作间、4D 架构图谱、内置浏览器、双树记忆、Skill / MCP / 副核心 |
-| **多引擎协同** | 会话内热切 CLI 与 API、按模型真实规则适配推理强度、一句话多路 Worktree 并行、5 小时/周剩余额度看板、团队排班（省钱编组 / 全明星）、暖池驾驶舱与 Modot Local MCP 反向赋能 | 主核心 + 视觉/图谱专项副核心 + 子 Agent 委派 |
-| **最新安装包** | **[Modot CLI Hub v1.1.16（Windows x64）](https://github.com/DOK14/Modot/releases/tag/clihub-v1.1.16)**（最新 12 家 CLI 升级已在 `clihub` / `clihub-macos` 源码就绪） | **[Modot Harness v1.1.4（Windows x64）](https://github.com/DOK14/Modot/releases/tag/v1.1.4)** |
+| **核心能力** | 包含 Harness 全套工作台能力 + **12 家官方/开源 CLI 集群编排**（Codex / AGY / WorkBuddy / Grok / Claude Code / Cursor / Gemini / Copilot / Kimi / Qwen / OpenCode / Qoder，纯原生子进程托管，零凭据接触） | 独立 Agent 工作台：25+ 官方 API（含 OpenAI `/responses`、Gemini `v1beta` 与 Anthropic `/messages`）与本地模型、代码工作间、4D 架构图谱、内置浏览器、双树记忆、Skill / MCP / 副核心 |
+| **多引擎协同** | 会话内热切 CLI 与 API、按模型真实规则适配推理强度、侧栏多 CLI 浮层总控与筛选、双向协议审批卡、一句话多路 Worktree 并行、5 小时/周剩余额度看板、团队排班、暖池驾驶舱与 Modot Local MCP 反向赋能 | 主核心 + 视觉/图谱专项副核心 + 子 Agent 委派 |
+| **最新安装包** | **[Modot CLI Hub v1.1.16（Windows x64）](https://github.com/DOK14/Modot/releases/tag/clihub-v1.1.16)**（已内置全部 12 家 CLI、逐模型推理强度、多 CLI 浮层交互与现代 API 协议） | **[Modot Harness v1.1.4（Windows x64）](https://github.com/DOK14/Modot/releases/tag/v1.1.4)** |
 
 ---
 
@@ -78,7 +78,8 @@
 不用在聊天客户端和编辑器之间来回切屏。在会话里选定本地项目文件夹（支持普通目录或独立 Git Worktree），切进**代码工作间**看到的正是 Agent 正在处理的那份文件 —— 左边文件树与变更 Diff，中间直接编辑，右边停靠主会话与运行输出。
 
 - **运行中随时插话**：支持「等本步完成再插话 / 立即打断重审 / 等本轮结束发送」三档模式，发现模型走偏一秒拉回，告别干等死循环。
-- **会话权限**：按需要切换「请求批准 / 帮我批准 / 完全访问权限」，控制项目外操作和联网何时需要确认。
+- **会话权限与双向审批卡**：按需要切换「请求批准 / 帮我批准 / 完全访问权限」，控制项目外操作和联网何时需要确认；外部 CLI 在「请求批准」档下执行命令或修改文件前也会实时弹出 Modot 原生审批卡片。
+- **项目外文件直访与右键定位**：对话气泡自动识别项目内源码与项目外文件/目录，支持右键在资源管理器中定位或用默认应用打开安全数据与压缩包（可执行文件始终禁止自动运行）。
 
 <p align="center">
   <img src="docs/images/readme-workroom.png" alt="Modot 代码工作间与停靠会话" width="100%" />
@@ -104,12 +105,12 @@ Vibe Coding 最怕“代码能跑，但架构已经看不懂了”。Modot 内�
 
 Modot 不绑定任何单一模型或云端套餐，采用 **「主核心 + 专项副核心」** 架构，把擅长的事交给擅长的模型：
 
-- **25+ 官方直连与本地服务预设（现代协议原生支持）**：原生支持 **OpenAI / Azure / xAI Responses API（`/responses`）** 与 **Anthropic 原生 Messages API（`/messages`，含 Adaptive Thinking 与 Prompt Caching）**，覆盖 DeepSeek、xAI Grok、Google Gemini、Anthropic Claude、OpenAI、智谱 GLM、Kimi、通义千问、豆包、MiniMax、Perplexity、OpenRouter、Mistral、Groq、Ollama、LM Studio 等；自带 30 家厂商官方矢量图标与 `Ctrl+K` 全能命令面板，切模型像切标签页一样顺手。
+- **25+ 官方直连与本地服务预设（现代协议原生支持）**：原生支持 **OpenAI / Azure / xAI Responses API（`/responses`，兼容 GPT-6 / GPT-5.4+）**、**Google Gemini `v1beta`** 与 **Anthropic 原生 Messages API（`/messages`，含 Adaptive Thinking 与 Prompt Caching）**，覆盖 DeepSeek、xAI Grok、Google Gemini、Anthropic Claude、OpenAI、智谱 GLM、Kimi、通义千问、豆包、MiniMax、Perplexity、OpenRouter、Mistral、Groq、Ollama、LM Studio 等；内置流式断流静默续写防重答机制、30 家厂商官方矢量图标与 `Ctrl+K` 全能命令面板，切模型像切标签页一样顺手。
 - **主核心 + 副核心协同**：默认 **L0 主核心**独立负责日常对话、编码与执行；按需挂载独立选模的专项**副核心 / 任务核心** —— 如 **视觉核心**（精确读图、选图与复核）、**图谱副核心**（后台异步生成 4D 架构白话解读，不打扰主任务），或按契约扩展你自己的专项副核心。
-- **模型能力与会话预算**：读取服务端点提供的上下文窗口、输出上限和思考档位，未返回的信息沿用模型配置。会话预算可随所选模型自动调整，也可手动设置。
+- **API / 外部 CLI 统一热切与实时额度**：在输入框底部一键在「Modot API」与「外部 CLI」双栏间热切，实时读取模型上下文窗口、逐模型合法推理强度与 5 小时/周剩余额度。
 
 <p align="center">
-  <img src="docs/images/readme-models.png" alt="Modot 对话流与多模型能力切换器" width="100%" />
+  <img src="docs/images/readme-models.png" alt="Modot API 与外部 CLI 统一模型切换器（含推理强度与实时额度看板）" width="100%" />
 </p>
 
 ---
@@ -123,8 +124,13 @@ Modot 不绑定任何单一模型或云端套餐，采用 **「主核心 + 专�
   - **第一梯队**：**Claude Code**（Anthropic，`low ~ max` + 常驻暖池）、**Cursor CLI**（`agent` / `cursor-agent`）、**Gemini CLI**（Google 开源版，`minimal ~ high`）、**GitHub Copilot CLI**（`low ~ max`）
   - **第二梯队**：**Kimi Code CLI**（月之暗面，`off / low ~ max`）、**Qwen Code CLI**（阿里通义，`low ~ max`）、**OpenCode CLI**（开源模型无关，`minimal ~ max` + 零污染环境变量注入）、**Qoder CLI**（阿里，原 iFlow 官方继任）
 - **按各家模型真实规则适配推理强度**：全引擎支持「跟随 CLI 默认」不强行覆盖，切模型时自动按真实能力过滤合法档位，杜绝静默降档或参数冲突。
-- **合规零凭据接触**：纯原生子进程托管，100% 复用官方 CLI 本机登录态，绝不读取、复制或代理任何订阅凭据。
+- **面向多 CLI 的高密度清爽交互**：侧栏底部收起态固定为单行彩色状态点簇 + 就绪计数，展开为 340px 独立浮层面板（不挤占侧栏与顶栏、完整展示名称与余量、未安装 CLI 自动折叠为紧凑网格）；设置页与切换器支持 `已安装 / 未安装 / 全部` 分段筛选与搜索，装满 12+ 家 CLI 依然顺手。
+- **合规零凭据接触 & 本机会话只读挂接**：纯原生子进程托管，100% 复用官方 CLI 本机登录态，绝不读取、复制或代理任何订阅凭据；支持只读扫描并挂接本机官方历史会话，在 Modot 里无缝续聊。
 - **Modot Local MCP 反向赋能 & 暖池驾驶舱**：运行时自动向外部 CLI 注入 Modot 独门能力（桌面操控 Computer Use、内置浏览器、4D 图谱、双树记忆、插件与多引擎子会话派单）；AGY / Codex / WorkBuddy / Claude Code 支持会话级常驻暖进程，二轮追问毫秒级响应。
+
+<p align="center">
+  <img src="docs/images/readme-clihub.png" alt="Modot CLI Hub 外部 CLI 设置页：12 家 CLI 筛选、推理强度配置与实时环形额度看板" width="100%" />
+</p>
 
 ---
 
@@ -136,7 +142,7 @@ Modot 不绑定任何单一模型或云端套餐，采用 **「主核心 + 专�
 | **双树透明记忆** | 区分**会话私有记忆、项目约定、跨项目习惯**，所记即所见、随时可编辑删除；也可替换为你自己的记忆存储实现。 |
 | **Markdown Skill & MCP 工具** | 用几行 Markdown 就能沉淀固定工作流（Skill），通过标准 MCP 协议接入外部工具，还能按页面协议给工作台扩展独立插件应用页。 |
 | **子 Agent、副核心与定时任务** | 把耗时调研委派给沿用主模型的独立子 Agent，把读图、图谱解读等专项交给独立选模的副核心 / 任务核心，把周期性巡检交给内置定时任务。 |
-| **本地优先桌面质感** | 深浅双主题、Win11 Mica / macOS 原生质感、离线内置 Noto Sans SC Variable 与 Inter 字体、中英双语即时切换，界面资源随应用提供。 |
+| **本地优先桌面质感与应用内更新** | 深浅双主题、总控树形侧栏（按项目/按引擎分组）、Win11 Mica / macOS 原生质感、离线内置 Noto Sans SC Variable 与 Inter 字体、中英双语即时切换，以及零服务器应用内检查更新（SHA-256 强校验、CLI Hub 与 Harness 频道严格隔离）。 |
 
 ---
 
@@ -172,8 +178,8 @@ Modot 不绑定任何单一模型或云端套餐，采用 **「主核心 + 专�
 ### 安装包下载与源码分支切换
 
 - **Modot CLI Hub（12 家官方/开源 CLI 编排 + 实时额度看板）**：
-  - 安装包：下载并运行 **[Modot CLI Hub v1.1.16 安装包](https://github.com/DOK14/Modot/releases/download/clihub-v1.1.16/Modot-CLI-Hub-1.1.16-x64-Setup.exe)**（[SHA256](https://github.com/DOK14/Modot/releases/download/clihub-v1.1.16/SHA256SUMS.txt) · [发布说明](https://github.com/DOK14/Modot/releases/tag/clihub-v1.1.16)），内置应用内检查更新（**设置 → 常规 → 版本与更新**）；
-  - 源码运行（抢先体验最新 12 家 CLI 与按模型推理强度）：克隆仓库后切换 `git checkout clihub`（Windows）或 `git checkout clihub-macos`（macOS）。
+  - **Windows 安装包**：下载并运行 **[Modot CLI Hub v1.1.16 安装包](https://github.com/DOK14/Modot/releases/download/clihub-v1.1.16/Modot-CLI-Hub-1.1.16-x64-Setup.exe)**（[SHA256](https://github.com/DOK14/Modot/releases/download/clihub-v1.1.16/SHA256SUMS.txt) · [发布说明](https://github.com/DOK14/Modot/releases/tag/clihub-v1.1.16)），已完整内置 12 家 CLI、逐模型推理强度、多 CLI 浮层面板与应用内检查更新（**设置 → 常规 → 版本与更新**）；
+  - **macOS / 源码运行**：克隆仓库后切换 `git checkout clihub-macos`（macOS）或 `git checkout clihub`（Windows）。
 - **Modot Harness（纯净独立工作台）**：下载并运行 [Modot Harness v1.1.4 安装包](https://github.com/DOK14/Modot/releases/download/v1.1.4/Modot-1.1.4-x64-Setup.exe)，或直接从 `master`（Windows）/ `macos`（macOS）源码运行。
 
 覆盖升级前关闭正在运行的 Modot，安装后原有项目、会话和设置完整保留。核对文件或从源码运行时见 [安装说明](docs/install.md)。
@@ -181,7 +187,7 @@ Modot 不绑定任何单一模型或云端套餐，采用 **「主核心 + 专�
 ### 3 步上手
 
 1. **连接模型（或免填 Key 直连本机官方 CLI）**：
-   - **Modot CLI Hub 用户**：若本机已登录任意官方/开源 CLI（Codex / AGY / WorkBuddy / Grok / Claude Code / Cursor / Gemini / Copilot / Kimi / Qwen / OpenCode / Qoder），启动后左下角会自动探测并显示状态，**免填 API Key 直接开跑**；
+   - **Modot CLI Hub 用户**：若本机已登录任意官方/开源 CLI（Codex / AGY / WorkBuddy / Grok / Claude Code / Cursor / Gemini / Copilot / Kimi / Qwen / OpenCode / Qoder），启动后左下角单行状态条会自动探测并汇总就绪数量，点击浮层即可查看余量、切号或挂接本机会话，**免填 API Key 直接开跑**；
    - **自备 API / Modot Harness 用户**：打开左下角 **设置 → 供应商与 API Key**，选一家常用服务（DeepSeek / Gemini / OpenAI / Anthropic / 本地模型等）填好 Key，拉取模型并设为默认模型。
 2. **绑定项目**：点 **新聊天**，选择一个本地代码目录（普通目录即可，Git 仓库自动解锁 Diff 与 Worktree）。
 3. **发第一句任务**：试试输入：
