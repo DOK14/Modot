@@ -1,6 +1,7 @@
 // 按项目 ID 组织会话入口，项目内保留置顶、搜索、改名与归档。
 import { useUiLanguage } from "./UiLanguage";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { UiIcon } from "./UiIcon";
 import { useToast } from "./ui";
@@ -138,6 +139,11 @@ export function ConversationSidebar({
   // 用户手动展开/收起过的总控会话；未操作过的按「有运行中/待审批/当前选中子任务才展开」的默认策略。
   const [parentExpansion, setParentExpansion] = useState<Map<string, boolean>>(() => new Map());
   const [engineBarOpen, setEngineBarOpen] = useState(false);
+  const [engineSearch, setEngineSearch] = useState("");
+  const [showUninstalledCli, setShowUninstalledCli] = useState(false);
+  const [enginePopoverStyle, setEnginePopoverStyle] = useState<CSSProperties>({});
+  const engineToggleRef = useRef<HTMLButtonElement>(null);
+  const enginePopoverRef = useRef<HTMLDivElement>(null);
   const [cockpitOpen, setCockpitOpen] = useState(false);
   const [cockpitTab, setCockpitTab] = useState<"teams" | "warm">("teams");
   const [coolingWarm, setCoolingWarm] = useState(false);
@@ -149,10 +155,90 @@ export function ConversationSidebar({
     () => new Map((cliQuotas.data?.engines ?? []).map(e => [e.id, e.quota])),
     [cliQuotas.data?.engines],
   );
-  const installedEngines = useMemo(
-    () => (cliEngines.data?.engines ?? []).filter(e => e.enabled),
+  const sortedCliEngines = useMemo(
+    () => sortCliEnginesForDisplay(cliEngines.data?.engines ?? []),
     [cliEngines.data?.engines],
   );
+  const installedCliEngines = useMemo(
+    () => sortedCliEngines.filter(e => e.installed),
+    [sortedCliEngines],
+  );
+  const uninstalledCliEngines = useMemo(
+    () => sortedCliEngines.filter(e => !e.installed),
+    [sortedCliEngines],
+  );
+  const installedEngines = useMemo(
+    () => sortedCliEngines.filter(e => e.enabled && e.installed),
+    [sortedCliEngines],
+  );
+
+  const updateEnginePopoverPosition = useCallback(() => {
+    const btn = engineToggleRef.current;
+    if (!btn) return;
+    const rect = btn.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const margin = 10;
+    const gap = 8;
+    let maxRight = vw - margin;
+    const rightPane = document.querySelector<HTMLElement>(".side-tabs-pane:not([hidden]), .browser-pane:not([hidden])");
+    if (rightPane) {
+      const pr = rightPane.getBoundingClientRect();
+      if (pr.width > 40 && pr.left > margin + 220 && rect.left < pr.left) {
+        maxRight = Math.min(maxRight, pr.left - 8);
+      }
+    }
+    const width = Math.min(340, Math.max(248, maxRight - margin));
+    const left = Math.round(Math.max(margin, Math.min(rect.left, maxRight - width)));
+    const spaceAbove = rect.top - 48 - gap;
+    const maxHeight = Math.round(Math.min(500, Math.max(220, spaceAbove)));
+    setEnginePopoverStyle({
+      left: `${left}px`,
+      bottom: `${Math.round(vh - rect.top + gap)}px`,
+      width: `${width}px`,
+      maxHeight: `${maxHeight}px`,
+    });
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!engineBarOpen) return;
+    updateEnginePopoverPosition();
+    window.addEventListener("resize", updateEnginePopoverPosition);
+    window.addEventListener("scroll", updateEnginePopoverPosition, true);
+    return () => {
+      window.removeEventListener("resize", updateEnginePopoverPosition);
+      window.removeEventListener("scroll", updateEnginePopoverPosition, true);
+    };
+  }, [engineBarOpen, updateEnginePopoverPosition]);
+
+  useEffect(() => {
+    if (!engineBarOpen) {
+      setEngineSearch("");
+      setShowUninstalledCli(false);
+      return;
+    }
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (!engineToggleRef.current?.contains(target) && !enginePopoverRef.current?.contains(target)) {
+        setEngineBarOpen(false);
+      }
+    };
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setEngineBarOpen(false);
+        engineToggleRef.current?.focus({ preventScroll: true });
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [engineBarOpen]);
   const [removedOpen, setRemovedOpen] = useState(false);
   const [restoringProject, setRestoringProject] = useState("");
   const [restoreError, setRestoreError] = useState("");
@@ -1120,12 +1206,12 @@ export function ConversationSidebar({
           }}>
             Modot 默认 API 会话
           </button>
-          {installedEngines.map(eng => (
+          {installedEngines.length > 0 ? installedEngines.map(eng => (
             <button
               key={eng.id}
               type="button"
-              disabled={!!newChatBlockedReason || !eng.installed}
-              title={eng.installed ? `${eng.name} (${eng.defaultModel || eng.id})` : `未检测到 ${eng.name}，请在设置安装或指定路径`}
+              disabled={!!newChatBlockedReason}
+              title={`${eng.name} (${eng.defaultModel || eng.id})`}
               onClick={event => {
                 closeMenu(event.currentTarget.closest("details"), false);
                 const effortMeta = resolveCliModelEffortMeta(eng, eng.defaultModel);
@@ -1142,9 +1228,13 @@ export function ConversationSidebar({
                 else onStartNewChat(current?.projectId ?? null);
               }}
             >
-              {eng.shortBadge || eng.id} · {eng.installed ? (eng.defaultModel || "官方 CLI") : "未安装"}
+              {eng.shortBadge || eng.id} · {eng.defaultModel || "官方 CLI"}
             </button>
-          ))}
+          )) : (
+            <button type="button" disabled>
+              尚未检测到已安装的外部 CLI
+            </button>
+          )}
           <div className="sidebar-menu-sep" role="separator" />
           <button type="button" onClick={event => {
             closeMenu(event.currentTarget.closest("details"), false);
@@ -1223,31 +1313,130 @@ export function ConversationSidebar({
     {restoreError && <p role="alert">{restoreError}</p>}
     {error && <p role="alert">{error}</p>}
     <section className="sidebar-engine-bar" aria-label="外部 CLI 引擎状态">
-      {engineBarOpen && (
-        <div className="sidebar-engine-bar-panel">
-          <div className="sidebar-engine-bar-tools">
-            {onOpenEngineSettings && (
-              <button type="button" className="sidebar-engine-bar-manage" title="外部 CLI 与 MCP 设置" onClick={onOpenEngineSettings}>
-                <UiIcon name="terminal" size="sm" />
-                <span>设置</span>
+      {(() => {
+        const unauthedCount = installedCliEngines.filter(e => e.authStatus?.authenticated === false).length;
+        const toggleLabel = installedCliEngines.length === 0
+          ? "CLI 未安装"
+          : unauthedCount > 0
+            ? `${installedCliEngines.length} CLI · ${unauthedCount} 待登`
+            : `${installedCliEngines.length} CLI 就绪`;
+        const toggleTitle = installedCliEngines.length > 0
+          ? installedCliEngines
+              .map(e => {
+                const st = e.authStatus?.authenticated === true
+                  ? "已登录"
+                  : e.authStatus?.authenticated === false
+                    ? "未登录"
+                    : "就绪";
+                return `${e.shortBadge || e.name} (${st})`;
+              })
+              .join(" · ")
+          : "尚未检测到已安装的外部 CLI，点击展开或前往设置配置";
+        const visibleDots = installedCliEngines.slice(0, 6);
+        const extraDots = Math.max(0, installedCliEngines.length - visibleDots.length);
+        return (
+          <button
+            ref={engineToggleRef}
+            type="button"
+            className="sidebar-engine-bar-toggle"
+            aria-expanded={engineBarOpen}
+            aria-haspopup="dialog"
+            title={toggleTitle}
+            onClick={() => setEngineBarOpen(v => !v)}
+          >
+            <span className="sidebar-engine-bar-summary">
+              <span className="sidebar-engine-dot-cluster" aria-hidden="true">
+                {visibleDots.length > 0 ? visibleDots.map(eng => {
+                  const authState = eng.authStatus?.authenticated === true
+                    ? "authed"
+                    : eng.authStatus?.authenticated === false
+                      ? "unauthed"
+                      : "installed";
+                  return <span key={eng.id} className="sidebar-engine-dot" data-auth={authState} />;
+                }) : <span className="sidebar-engine-dot" data-auth="missing" />}
+                {extraDots > 0 && <span className="sidebar-engine-dot-more">+{extraDots}</span>}
+              </span>
+              <span className="sidebar-engine-bar-label">{toggleLabel}</span>
+            </span>
+            <span className="sidebar-engine-bar-right">
+              {(warmPool.data?.totalCount ?? 0) > 0 && (
+                <span
+                  className="sidebar-warm-mini"
+                  title={`当前常驻暖进程 ${warmPool.data?.totalCount}/${warmPool.data?.maxTotal}（${Math.round(warmPool.data?.totalRamMb ?? 0)} MB）`}
+                >
+                  暖 {warmPool.data?.totalCount}
+                </span>
+              )}
+              <UiIcon name={engineBarOpen ? "chevron-down" : "chevron-up"} size="sm" />
+            </span>
+          </button>
+        );
+      })()}
+    </section>
+    {engineBarOpen && (() => {
+      const q = engineSearch.trim().toLocaleLowerCase();
+      const matchEngine = (eng: (typeof sortedCliEngines)[number]) =>
+        !q || `${eng.name} ${eng.shortBadge || ""} ${eng.id} ${eng.defaultModel || ""}`.toLocaleLowerCase().includes(q);
+      const filteredInstalled = installedCliEngines.filter(matchEngine);
+      const filteredUninstalled = uninstalledCliEngines.filter(matchEngine);
+      const showSearch = installedCliEngines.length >= 5 || showUninstalledCli || !!q;
+      const uninstalledExpanded = showUninstalledCli || (!!q && filteredUninstalled.length > 0);
+      const popoverEl = (
+        <div
+          ref={enginePopoverRef}
+          className="sidebar-engine-popover"
+          role="dialog"
+          aria-label="外部 CLI 引擎状态面板"
+          style={enginePopoverStyle}
+        >
+          <header className="sidebar-engine-pop-head">
+            <div className="sidebar-engine-pop-title">
+              <strong>外部 CLI</strong>
+              <span className="sidebar-engine-pop-count">
+                已装 {installedCliEngines.length}/{sortedCliEngines.length}
+              </span>
+            </div>
+            <div className="sidebar-engine-pop-head-actions">
+              <button
+                type="button"
+                className="sidebar-engine-pop-tool"
+                title="打开多引擎总控驾驶舱与暖池监控"
+                onClick={() => {
+                  setEngineBarOpen(false);
+                  setCockpitTab("teams");
+                  setCockpitOpen(true);
+                }}
+              >
+                驾驶舱
               </button>
-            )}
-            <button
-              type="button"
-              className="sidebar-engine-bar-manage"
-              title="打开多引擎总控驾驶舱与暖池监控"
-              onClick={() => { setCockpitTab("teams"); setCockpitOpen(true); }}
-            >
-              <span>驾驶舱</span>
-            </button>
-          </div>
+              {onOpenEngineSettings && (
+                <button
+                  type="button"
+                  className="sidebar-engine-pop-tool"
+                  title="外部 CLI 与 MCP 设置"
+                  onClick={() => {
+                    setEngineBarOpen(false);
+                    onOpenEngineSettings();
+                  }}
+                >
+                  <UiIcon name="terminal" size="sm" />
+                  <span>设置</span>
+                </button>
+              )}
+            </div>
+          </header>
+
           {warmPool.data && (
             <div className="sidebar-warm-strip">
               <button
                 type="button"
                 className="sidebar-warm-summary"
-                title="查看并管理 AGY / WorkBuddy / Codex 常驻暖进程与内存占用"
-                onClick={() => { setCockpitTab("warm"); setCockpitOpen(true); }}
+                title="查看并管理常驻暖进程与内存占用"
+                onClick={() => {
+                  setEngineBarOpen(false);
+                  setCockpitTab("warm");
+                  setCockpitOpen(true);
+                }}
               >
                 <span className="sidebar-warm-dot" data-active={warmPool.data.totalCount > 0 ? "true" : "false"} aria-hidden="true" />
                 <span>
@@ -1290,108 +1479,131 @@ export function ConversationSidebar({
               ) : null}
             </div>
           )}
-          {sortCliEnginesForDisplay(cliEngines.data?.engines ?? []).map(eng => {
-            const authState = !eng.installed
-              ? "missing"
-              : eng.authStatus?.authenticated === true
-                ? "authed"
-                : eng.authStatus?.authenticated === false
-                  ? "unauthed"
-                  : "installed";
-            const badgeText = authState === "authed"
-              ? "已登录"
-              : authState === "unauthed"
-                ? "未登录"
-                : authState === "installed"
-                  ? "就绪"
-                  : "未安装";
-            const quotaPill = formatCompactQuotaPill(quotaByEngine.get(eng.id) ?? eng.quota);
-            const subLine = quotaPill ? `${badgeText} · ${quotaPill.text}` : badgeText;
-            return (
-              <div key={eng.id} className="sidebar-engine-bar-item">
-                <div className="sidebar-engine-bar-row">
-                  <span className="sidebar-engine-bar-name" title={`${eng.name}（${badgeText}）${eng.authStatus?.detail ? ` · ${eng.authStatus.detail}` : ""}`}>
-                    <span className="sidebar-engine-dot-chip" data-online={eng.installed ? "true" : "false"} data-auth={authState}>
-                      <span className="sidebar-engine-dot" aria-hidden="true" />
-                      <strong>{eng.shortBadge || eng.id}</strong>
-                    </span>
-                  </span>
-                  <span className="sidebar-engine-bar-actions">
-                    {eng.installed && (
+
+          {showSearch && (
+            <div className="sidebar-engine-pop-search">
+              <UiIcon name="search" size="sm" />
+              <input
+                type="search"
+                aria-label="筛选外部 CLI"
+                placeholder="搜索 CLI 名称或模型…"
+                value={engineSearch}
+                onChange={e => setEngineSearch(e.target.value)}
+              />
+            </div>
+          )}
+
+          <div className="sidebar-engine-pop-body">
+            {filteredInstalled.length > 0 ? (
+              <div className="sidebar-engine-pop-list">
+                {filteredInstalled.map(eng => {
+                  const authState = eng.authStatus?.authenticated === true
+                    ? "authed"
+                    : eng.authStatus?.authenticated === false
+                      ? "unauthed"
+                      : "installed";
+                  const badgeText = authState === "authed"
+                    ? "已登录"
+                    : authState === "unauthed"
+                      ? "未登录"
+                      : "就绪";
+                  const quotaPill = formatCompactQuotaPill(quotaByEngine.get(eng.id) ?? eng.quota);
+                  const subLine = quotaPill ? `${badgeText} · ${quotaPill.text}` : badgeText;
+                  return (
+                    <div key={eng.id} className="sidebar-engine-pop-item">
+                      <div className="sidebar-engine-bar-row">
+                        <span
+                          className="sidebar-engine-bar-name"
+                          title={`${eng.name}（${badgeText}）${eng.authStatus?.detail ? ` · ${eng.authStatus.detail}` : ""}`}
+                        >
+                          <span className="sidebar-engine-dot-chip" data-online="true" data-auth={authState}>
+                            <span className="sidebar-engine-dot" aria-hidden="true" />
+                            <strong>{eng.shortBadge || eng.name}</strong>
+                          </span>
+                          {eng.version && <small className="sidebar-engine-ver">{eng.version}</small>}
+                        </span>
+                        <span className="sidebar-engine-bar-actions">
+                          <button
+                            type="button"
+                            title={
+                              authState === "authed"
+                                ? `切换 ${eng.name} 账号（拉起官方登录终端）`
+                                : eng.id === "workbuddy"
+                                  ? "WorkBuddy 已可直接对话；仅在首次登录或切换账号时需拉起官方终端"
+                                  : `打开 ${eng.name} 官方登录终端`
+                            }
+                            onClick={() => {
+                              void launchCliOfficialAuth(eng.id, "login").then(r => {
+                                toast({ title: r.notice || "已打开官方登录终端", tone: r.ok ? "info" : "danger", durationMs: 3600 });
+                              });
+                            }}
+                          >
+                            {authState === "authed" || eng.id === "workbuddy" ? "切号" : "登录"}
+                          </button>
+                          {eng.supportsLocalSessions && (
+                            <button
+                              type="button"
+                              title="只读扫描并挂接本机会话"
+                              onClick={() => {
+                                setEngineBarOpen(false);
+                                setAttachModal({ id: eng.id, name: eng.name });
+                              }}
+                            >
+                              挂接
+                            </button>
+                          )}
+                        </span>
+                      </div>
+                      <small className="sidebar-engine-quota-line" data-auth={authState} title={quotaPill?.title || badgeText}>
+                        {subLine}
+                      </small>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="sidebar-engine-pop-empty">
+                {q ? "没有匹配的已安装 CLI" : "尚未检测到已安装的外部 CLI，可在设置中查看安装方式或指定路径。"}
+              </p>
+            )}
+
+            {filteredUninstalled.length > 0 && (
+              <div className="sidebar-engine-uninstalled">
+                <button
+                  type="button"
+                  className="sidebar-engine-uninstalled-toggle"
+                  aria-expanded={uninstalledExpanded}
+                  onClick={() => setShowUninstalledCli(v => !v)}
+                >
+                  <UiIcon name={uninstalledExpanded ? "chevron-down" : "chevron-right"} size="sm" />
+                  <span>未安装 · {filteredUninstalled.length} 个官方 CLI</span>
+                </button>
+                {uninstalledExpanded && (
+                  <div className="sidebar-engine-uninstalled-grid">
+                    {filteredUninstalled.map(eng => (
                       <button
+                        key={eng.id}
                         type="button"
-                        title={
-                          authState === "authed"
-                            ? `切换 ${eng.name} 账号（拉起官方登录终端）`
-                            : eng.id === "workbuddy"
-                              ? "WorkBuddy 已可直接对话；仅在首次登录或切换账号时需拉起官方终端"
-                              : `打开 ${eng.name} 官方登录终端`
-                        }
+                        className="sidebar-engine-uninstalled-chip"
+                        title={`${eng.name}：未安装（点击打开设置查看安装方式或指定路径）`}
                         onClick={() => {
-                          void launchCliOfficialAuth(eng.id, "login").then(r => {
-                            toast({ title: r.notice || "已打开官方登录终端", tone: r.ok ? "info" : "danger", durationMs: 3600 });
-                          });
+                          setEngineBarOpen(false);
+                          onOpenEngineSettings?.();
                         }}
                       >
-                        {authState === "authed" || eng.id === "workbuddy" ? "切号" : "登录"}
+                        <span className="sidebar-engine-dot" data-auth="missing" aria-hidden="true" />
+                        <span>{eng.shortBadge || eng.id}</span>
                       </button>
-                    )}
-                    {eng.installed && eng.supportsLocalSessions && (
-                      <button type="button" title="只读扫描并挂接本机会话" onClick={() => setAttachModal({ id: eng.id, name: eng.name })}>
-                        挂接
-                      </button>
-                    )}
-                  </span>
-                </div>
-                <small className="sidebar-engine-quota-line" data-auth={authState} title={quotaPill?.title || badgeText}>
-                  {subLine}
-                </small>
+                    ))}
+                  </div>
+                )}
               </div>
-            );
-          })}
+            )}
+          </div>
         </div>
-      )}
-      <button
-        type="button"
-        className="sidebar-engine-bar-toggle"
-        aria-expanded={engineBarOpen}
-        onClick={() => setEngineBarOpen(v => !v)}
-      >
-        <span className="sidebar-engine-bar-dots">
-          {sortCliEnginesForDisplay(cliEngines.data?.engines ?? []).slice(0, 4).map(eng => {
-            const authState = !eng.installed
-              ? "missing"
-              : eng.authStatus?.authenticated === true
-                ? "authed"
-                : eng.authStatus?.authenticated === false
-                  ? "unauthed"
-                  : "installed";
-            const statusText = authState === "authed"
-              ? `已登录${eng.authStatus?.detail ? `（${eng.authStatus.detail}）` : ""}`
-              : authState === "unauthed"
-                ? "未登录"
-                : authState === "installed"
-                  ? "已安装"
-                  : "未安装";
-            return (
-              <span key={eng.id} className="sidebar-engine-dot-chip" data-online={eng.installed ? "true" : "false"} data-auth={authState} title={`${eng.name}：${statusText}`}>
-                <span className="sidebar-engine-dot" aria-hidden="true" />
-                <span>{eng.shortBadge || eng.id}</span>
-              </span>
-            );
-          })}
-        </span>
-        {(warmPool.data?.totalCount ?? 0) > 0 && (
-          <span
-            className="sidebar-warm-mini"
-            title={`当前常驻暖进程 ${warmPool.data?.totalCount}/${warmPool.data?.maxTotal}（${Math.round(warmPool.data?.totalRamMb ?? 0)} MB）`}
-          >
-            暖 {warmPool.data?.totalCount}
-          </span>
-        )}
-        <UiIcon name={engineBarOpen ? "chevron-down" : "chevron-up"} size="sm" />
-      </button>
-    </section>
+      );
+      return typeof document !== "undefined" ? createPortal(popoverEl, document.body) : popoverEl;
+    })()}
     <TeamCockpitDialog
       open={cockpitOpen}
       initialTab={cockpitTab}
