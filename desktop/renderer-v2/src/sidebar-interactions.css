@@ -1035,57 +1035,6 @@
   font-size: var(--text-2xs);
   text-align: center;
 }
-.sidebar-engine-uninstalled {
-  display: grid;
-  gap: var(--space-1_5);
-  padding-top: var(--space-1_5);
-  border-top: 1px solid var(--border-hairline);
-}
-.sidebar-engine-uninstalled-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
-  padding: var(--space-0_5) var(--space-1);
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--fg-subtle);
-  font-size: var(--text-2xs);
-  cursor: pointer;
-  justify-self: start;
-}
-.sidebar-engine-uninstalled-toggle:hover {
-  background: var(--bg-hover);
-  color: var(--fg-default);
-}
-.sidebar-engine-uninstalled-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: var(--space-1);
-}
-.sidebar-engine-uninstalled-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
-  min-width: 0;
-  padding: var(--space-1) var(--space-1_5);
-  border: 1px solid var(--border-hairline);
-  border-radius: var(--radius-sm);
-  background: var(--bg-surface);
-  color: var(--fg-muted);
-  font-size: var(--text-2xs);
-  cursor: pointer;
-}
-.sidebar-engine-uninstalled-chip > span:last-child {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.sidebar-engine-uninstalled-chip:hover {
-  border-color: var(--border-control);
-  background: var(--bg-hover);
-  color: var(--fg-default);
-}
 
 /* ── P3: 侧栏底部暖池状态条与驾驶舱快捷入口 ── */
 .sidebar-warm-strip {

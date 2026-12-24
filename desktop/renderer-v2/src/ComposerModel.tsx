@@ -174,7 +174,6 @@ export function ComposerModel({
   const [popoverStyle, setPopoverStyle] = useState<CSSProperties>({});
   const [filter, setFilter] = useState("");
   const [cliFilter, setCliFilter] = useState("");
-  const [showUninstalledCli, setShowUninstalledCli] = useState(false);
   const [resettingBudget, setResettingBudget] = useState(false);
   const host = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -259,7 +258,7 @@ export function ComposerModel({
   }, [open, updatePopoverPosition]);
 
   useEffect(() => {
-    if (!open) { setFilter(""); setCliFilter(""); setShowUninstalledCli(false); return; }
+    if (!open) { setFilter(""); setCliFilter(""); return; }
     setSwitcherTab(engineBinding?.kind === "cli" && !!onEngineBindingChange ? "cli" : "api");
     const closeOutside = (event: PointerEvent) => {
       const target = event.target as Node | null;
@@ -407,16 +406,12 @@ export function ComposerModel({
       )}
 
       {activeTab === "cli" ? (() => {
-        const allClis = sortCliEnginesForDisplay(cliEngines.data?.engines ?? []);
-        const installedClis = allClis.filter(e => e.installed);
-        const uninstalledClis = allClis.filter(e => !e.installed);
+        const installedClis = sortCliEnginesForDisplay(cliEngines.data?.engines ?? []).filter(e => e.installed);
         const cq = cliFilter.trim().toLocaleLowerCase();
-        const matchCli = (eng: CliEngineInfo) =>
-          !cq || `${eng.name} ${eng.shortBadge || ""} ${eng.id} ${eng.defaultModel || ""}`.toLocaleLowerCase().includes(cq);
-        const filteredInstalled = installedClis.filter(matchCli);
-        const filteredUninstalled = uninstalledClis.filter(matchCli);
-        const showCliSearch = installedClis.length >= 5 || showUninstalledCli || !!cq;
-        const uninstalledOpen = showUninstalledCli || (!!cq && filteredUninstalled.length > 0);
+        const filteredInstalled = installedClis.filter(eng =>
+          !cq || `${eng.name} ${eng.shortBadge || ""} ${eng.id} ${eng.defaultModel || ""}`.toLocaleLowerCase().includes(cq),
+        );
+        const showCliSearch = installedClis.length >= 5 || !!cq;
         return (
         <div className="composer-cli-section" role="tabpanel" aria-label="外部官方 CLI 引擎">
           {showCliSearch && (
@@ -424,8 +419,8 @@ export function ComposerModel({
               <UiIcon name="search" size="sm" />
               <input
                 type="search"
-                aria-label="筛选外部 CLI"
-                placeholder="搜索 CLI 名称或模型…"
+                aria-label="筛选已安装的外部 CLI"
+                placeholder="搜索已安装 CLI 名称或模型…"
                 value={cliFilter}
                 onChange={event => setCliFilter(event.target.value)}
               />
@@ -473,40 +468,11 @@ export function ComposerModel({
               );
             }) : (
               <p className="composer-cli-hint">
-                {cq ? "没有匹配的已安装外部 CLI。" : "尚未检测到已安装的外部 CLI，可点击下方「外部 CLI」前往设置。"}
+                {cq ? "没有匹配的已安装外部 CLI。" : "尚未检测到已安装的外部 CLI，可点击下方「外部 CLI」前往设置安装或指定路径。"}
               </p>
             )}
           </div>
-          {filteredUninstalled.length > 0 && (
-            <div className="composer-cli-uninstalled">
-              <button
-                type="button"
-                className="composer-cli-uninstalled-toggle"
-                aria-expanded={uninstalledOpen}
-                onClick={() => setShowUninstalledCli(v => !v)}
-              >
-                <UiIcon name={uninstalledOpen ? "chevron-down" : "chevron-right"} size="sm" />
-                <span>未安装 · {filteredUninstalled.length} 个官方 CLI</span>
-              </button>
-              {uninstalledOpen && (
-                <div className="composer-cli-uninstalled-grid">
-                  {filteredUninstalled.map(eng => (
-                    <button
-                      key={eng.id}
-                      type="button"
-                      className="composer-cli-uninstalled-chip"
-                      title={`${eng.name}：未安装（点击前往设置查看安装说明或配置路径）`}
-                      onClick={() => {
-                        if (onOpenCliSettings) openFromMenu(onOpenCliSettings);
-                      }}
-                    >
-                      <span>{eng.shortBadge || eng.id}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
+          <div className="composer-cli-active-panel">
           {isCliMode && activeCliInfo ? (() => {
             const activeCliModel = engineBinding?.model ?? activeCliInfo.defaultModel ?? "";
             const effortMeta = resolveCliModelEffortMeta(activeCliInfo, activeCliModel);
@@ -601,6 +567,7 @@ export function ComposerModel({
               点击上方已安装的官方 CLI 即可绑定到本会话；绑定后可在此直接切换 CLI 模型与推理强度。
             </p>
           )}
+          </div>
         </div>
         );
       })() : (
