@@ -148,6 +148,23 @@ def get_adapter(engine_id: str, cfg: dict[str, Any] | None = None) -> CliEngineA
 
 # ─────────────────────────── 引擎探测与状态汇总 ───────────────────────────
 
+# 按引擎粒度串行化探测与额度查询（跨引擎仍并发）：
+# 防止同一 CLI 在同一毫秒内被并发拉起多个鉴权子命令（如 status + models + ls + usage），
+# 避免触发一次性轮换 Refresh Token 防重放吊销或冷启守护进程踩踏。
+_ENGINE_PROBE_LOCKS_GUARD = threading.Lock()
+_ENGINE_PROBE_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _engine_probe_lock(engine_id: str) -> threading.RLock:
+    eid = str(engine_id or "").strip().lower()
+    with _ENGINE_PROBE_LOCKS_GUARD:
+        lock = _ENGINE_PROBE_LOCKS.get(eid)
+        if lock is None:
+            lock = threading.RLock()
+            _ENGINE_PROBE_LOCKS[eid] = lock
+        return lock
+
+
 def _cached_quota(eid: str, adapter: CliEngineAdapter, exe: str, *, force: bool = False) -> dict[str, Any] | None:
     if not exe:
         return None
@@ -157,11 +174,18 @@ def _cached_quota(eid: str, adapter: CliEngineAdapter, exe: str, *, force: bool 
             hit = _QUOTA_CACHE.get(eid)
             if hit and (now - hit[0]) < _QUOTA_TTL_SEC:
                 return dict(hit[1])
-    q = adapter.query_quota(exe)
-    if isinstance(q, dict):
-        with _QUOTA_CACHE_LOCK:
-            _QUOTA_CACHE[eid] = (now, dict(q))
-    return q
+    with _engine_probe_lock(eid):
+        now = time.monotonic()
+        if not force:
+            with _QUOTA_CACHE_LOCK:
+                hit = _QUOTA_CACHE.get(eid)
+                if hit and (now - hit[0]) < _QUOTA_TTL_SEC:
+                    return dict(hit[1])
+        q = adapter.query_quota(exe)
+        if isinstance(q, dict):
+            with _QUOTA_CACHE_LOCK:
+                _QUOTA_CACHE[eid] = (time.monotonic(), dict(q))
+        return q
 
 
 def _fast_local_sessions_count(eid: str, adapter: CliEngineAdapter, exe: str) -> int:
@@ -244,84 +268,96 @@ def probe_engine(engine_id: str, *, force: bool = False, include_quota: bool = F
             meta.update(name=str(custom.get("name") or eid), vendor="自定义 CLI", shortBadge=str(custom.get("shortBadge") or eid[:8]))
 
     cache_key = f"{eid}:{ecfg.get('executablePath', '')}"
-    now = time.monotonic()
-    if not force:
+    def _try_cache_hit() -> dict[str, Any] | None:
+        if force:
+            return None
+        cur_now = time.monotonic()
         with _PROBE_CACHE_LOCK:
             hit = _PROBE_CACHE.get(cache_key)
-            if hit and (now - hit[0]) < _PROBE_TTL_SEC:
-                cached = _apply_cfg_overlay(hit[1], ecfg, eid)
-                if eid == "workbuddy" and cached.get("installed"):
-                    # WorkBuddy 鉴权状态纯本地 stat/日志尾部探测（<2ms、零子进程），命中缓存时也实时同步
-                    fresh_auth = WorkBuddyAdapter().check_auth_status(str(cached.get("executablePath") or ""))
-                    if fresh_auth is not None:
-                        cached["authStatus"] = fresh_auth
-                if include_quota and cached.get("installed"):
-                    adapter = get_adapter(eid, cfg)
-                    q = _cached_quota(eid, adapter, cached["executablePath"], force=False)
-                    if q is not None:
-                        cached["quota"] = q
-                return cached
+            if not hit or (cur_now - hit[0]) >= _PROBE_TTL_SEC:
+                return None
+            base_snapshot = dict(hit[1])
+        cached = _apply_cfg_overlay(base_snapshot, ecfg, eid)
+        if eid == "workbuddy" and cached.get("installed"):
+            # WorkBuddy 鉴权状态纯本地 stat/日志尾部探测（<2ms、零子进程），命中缓存时也实时同步
+            fresh_auth = WorkBuddyAdapter().check_auth_status(str(cached.get("executablePath") or ""))
+            if fresh_auth is not None:
+                cached["authStatus"] = fresh_auth
+        if include_quota and cached.get("installed"):
+            adapter_q = get_adapter(eid, cfg)
+            q = _cached_quota(eid, adapter_q, cached["executablePath"], force=False)
+            if q is not None:
+                cached["quota"] = q
+        return cached
 
-    exe, in_proc_path = detect_executable(eid, configured_path=str(ecfg.get("executablePath") or ""))
-    installed = bool(exe)
-    exe_dir = (str(Path(exe).resolve().parent) if IS_WINDOWS else os.path.dirname(os.path.abspath(exe))) if installed else ""
-    user_path_str = read_user_path() if installed else ""
-    in_user_path = _dir_in_path(exe_dir, user_path_str) if installed else False
-    adapter = get_adapter(eid, cfg)
+    fast_hit = _try_cache_hit()
+    if fast_hit is not None:
+        return fast_hit
 
-    version = ""
-    models: list[dict[str, str]] = list(_DEFAULT_MODELS.get(eid, []))
-    auth_status: dict[str, Any] | None = None
-    quota: dict[str, Any] | None = None
-    local_sessions_count = 0
+    with _engine_probe_lock(eid):
+        # Single-flight 二次查缓存：同一引擎并发探测请求直接复用首路结果，避免重复拉起 CLI 子进程
+        coalesced = _try_cache_hit()
+        if coalesced is not None:
+            return coalesced
 
-    if installed:
-        def _get_ver() -> str:
-            rc, out, err = _run_quick_cmd(_wrap_windows_argv([exe, "--version"]), exe_path=exe, timeout=8.0)
-            text = (out or err or "").strip().splitlines()
-            return text[0].strip()[:80] if (rc == 0 and text) else ""
+        exe, in_proc_path = detect_executable(eid, configured_path=str(ecfg.get("executablePath") or ""))
+        installed = bool(exe)
+        exe_dir = (str(Path(exe).resolve().parent) if IS_WINDOWS else os.path.dirname(os.path.abspath(exe))) if installed else ""
+        user_path_str = read_user_path() if installed else ""
+        in_user_path = _dir_in_path(exe_dir, user_path_str) if installed else False
+        adapter = get_adapter(eid, cfg)
 
-        with ThreadPoolExecutor(max_workers=5) as pool:
-            f_ver = pool.submit(_get_ver)
-            f_models = pool.submit(adapter.list_models, exe)
-            f_auth = pool.submit(adapter.check_auth_status, exe)
-            f_sess = pool.submit(_fast_local_sessions_count, eid, adapter, exe) if meta.get("supportsLocalSessions") else None
-            f_quota = pool.submit(_cached_quota, eid, adapter, exe, force=force) if include_quota else None
-            version = f_ver.result()
-            models = f_models.result()
-            auth_status = f_auth.result()
-            if f_sess is not None:
-                local_sessions_count = f_sess.result()
-            if f_quota is not None:
-                quota = f_quota.result()
-    elif meta.get("supportsLocalSessions"):
-        local_sessions_count = len(adapter.list_local_sessions(limit=50, exe_path=""))
+        version = ""
+        models: list[dict[str, str]] = list(_DEFAULT_MODELS.get(eid, []))
+        auth_status: dict[str, Any] | None = None
+        quota: dict[str, Any] | None = None
+        local_sessions_count = 0
 
-    if quota is None and installed:
-        with _QUOTA_CACHE_LOCK:
-            qhit = _QUOTA_CACHE.get(eid)
-            if qhit and (now - qhit[0]) < _QUOTA_TTL_SEC * 2:
-                quota = dict(qhit[1])
+        if installed:
+            def _get_ver() -> str:
+                rc, out, err = _run_quick_cmd(_wrap_windows_argv([exe, "--version"]), exe_path=exe, timeout=8.0)
+                text = (out or err or "").strip().splitlines()
+                return text[0].strip()[:80] if (rc == 0 and text) else ""
 
-    base_row = {
-        **meta,
-        "installed": installed,
-        "executablePath": exe,
-        "executableDir": exe_dir,
-        "inProcessPath": in_proc_path,
-        "inUserPath": in_user_path,
-        "version": version,
-        "models": models,
-        "localSessionsCount": local_sessions_count,
-        "authNotice": "账号登录态由官方 CLI 自行管理；Modot 不读取或保存任何订阅 Token。",
-        **({"authStatus": auth_status} if auth_status is not None else {}),
-    }
-    row = _apply_cfg_overlay(base_row, ecfg, eid)
-    if quota is not None:
-        row["quota"] = quota
-    with _PROBE_CACHE_LOCK:
-        _PROBE_CACHE[cache_key] = (now, dict(base_row))
-    return row
+            # 同引擎内各探测子命令严格串行执行（版本 → 鉴权态 → 模型 → 本地会话 → 额度）：
+            # 若 CLI 在鉴权探测时触发 OAuth Token 刷新，必须先完整落盘再执行后续子命令，
+            # 彻底避免同一 CLI 并发撞一次性轮换 Refresh Token 导致会话被服务端吊销。
+            version = _get_ver()
+            auth_status = adapter.check_auth_status(exe)
+            models = adapter.list_models(exe)
+            if meta.get("supportsLocalSessions"):
+                local_sessions_count = _fast_local_sessions_count(eid, adapter, exe)
+            if include_quota:
+                quota = _cached_quota(eid, adapter, exe, force=force)
+        elif meta.get("supportsLocalSessions"):
+            local_sessions_count = len(adapter.list_local_sessions(limit=50, exe_path=""))
+
+        now = time.monotonic()
+        if quota is None and installed:
+            with _QUOTA_CACHE_LOCK:
+                qhit = _QUOTA_CACHE.get(eid)
+                if qhit and (now - qhit[0]) < _QUOTA_TTL_SEC * 2:
+                    quota = dict(qhit[1])
+
+        base_row = {
+            **meta,
+            "installed": installed,
+            "executablePath": exe,
+            "executableDir": exe_dir,
+            "inProcessPath": in_proc_path,
+            "inUserPath": in_user_path,
+            "version": version,
+            "models": models,
+            "localSessionsCount": local_sessions_count,
+            "authNotice": "账号登录态由官方 CLI 自行管理；Modot 不读取或保存任何订阅 Token。",
+            **({"authStatus": auth_status} if auth_status is not None else {}),
+        }
+        row = _apply_cfg_overlay(base_row, ecfg, eid)
+        if quota is not None:
+            row["quota"] = quota
+        with _PROBE_CACHE_LOCK:
+            _PROBE_CACHE[cache_key] = (now, dict(base_row))
+        return row
 
 
 def external_mcp_snippets(origin: str, cfg: dict[str, Any] | None = None) -> dict[str, Any]:

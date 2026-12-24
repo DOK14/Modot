@@ -198,6 +198,70 @@ class TestWorkBuddyAuth(unittest.TestCase):
         self.assertEqual(len(att), 1)
         self.assertIn("503 Service Unavailable", att[0]["text"])
 
+    def test_list_models_never_spawns_help_subprocess(self) -> None:
+        with mock.patch("subprocess.run", side_effect=AssertionError("list_models must not spawn subprocess")):
+            models = WB.WorkBuddyAdapter().list_models("/usr/bin/codebuddy")
+        ids = {m["id"] for m in models}
+        for required in ("default-model", "hy4.1-flash", "deepseek-v4.1-flash", "glm-5.4", "qwen4-max"):
+            self.assertIn(required, ids)
+
+    def test_probe_engine_serializes_same_engine_and_coalesces_concurrent_callers(self) -> None:
+        import concurrent.futures
+        import threading
+
+        active_lock = threading.Lock()
+        active = 0
+        max_active = 0
+        order: list[str] = []
+
+        def _enter(step: str) -> None:
+            nonlocal active, max_active
+            with active_lock:
+                active += 1
+                max_active = max(max_active, active)
+                order.append(step)
+            time.sleep(0.03)
+            with active_lock:
+                active -= 1
+
+        class _FakeAdapter:
+            def check_auth_status(self, exe: str):
+                _enter("auth")
+                return {"authenticated": True, "source": "fake", "detail": "ok"}
+
+            def list_models(self, exe: str):
+                _enter("models")
+                return [{"id": "", "label": "default"}]
+
+            def list_local_sessions(self, *, cwd: str = "", limit: int = 40, exe_path: str = ""):
+                _enter("sessions")
+                return []
+
+            def query_quota(self, exe: str):
+                _enter("quota")
+                return {"available": True, "source": "fake", "groups": []}
+
+        def _fake_ver(argv, **kwargs):
+            _enter("version")
+            return 0, "1.0.0", ""
+
+        CE.invalidate_engine_probe_cache("grok")
+        with CE._QUOTA_CACHE_LOCK:
+            CE._QUOTA_CACHE.pop("grok", None)
+
+        with mock.patch.object(CE, "detect_executable", return_value=("/usr/bin/grok", True)), \
+             mock.patch.object(CE, "read_user_path", return_value="/usr/bin"), \
+             mock.patch.object(CE, "get_adapter", return_value=_FakeAdapter()), \
+             mock.patch.object(CE, "_run_quick_cmd", side_effect=_fake_ver):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                futs = [pool.submit(CE.probe_engine, "grok", force=False, include_quota=True) for _ in range(4)]
+                rows = [f.result() for f in futs]
+
+        self.assertEqual(max_active, 1, "同一引擎内探测子命令严禁并发执行，避免刷新令牌踩踏")
+        self.assertEqual(order, ["version", "auth", "models", "sessions", "quota"])
+        self.assertEqual(len(rows), 4)
+        self.assertTrue(all(r["version"] == "1.0.0" for r in rows))
+
 
 if __name__ == "__main__":
     unittest.main()
