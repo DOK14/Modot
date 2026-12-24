@@ -226,8 +226,29 @@ def invoke(ident,operation,args,validate_live=lambda:None,human=False,expected_r
             approved_revision=permissions.profile(ident)['revision']
             destination=(client.destination(name,arguments) if target.get('transport')=='app-host' else
                          target.get('url') or '隔离本机服务:'+server)
-            permissions.authorize(dict(kind='remote-plugin',pluginId=pid,pluginRevision=revision,
-                destination=destination,tool=name,schemaHash=tool_hash,arguments=arguments),human_only=not readonly,validate_live=validate_access)
+            hints = spec.get('annotations') if isinstance(spec.get('annotations'), dict) else {}
+            destructive = hints.get('destructiveHint') is True
+            tool_title = str(spec.get('title') or '').strip()[:120]
+            tool_desc = ' '.join(str(spec.get('description') or '').split())[:240]
+            action = dict(
+                kind='remote-plugin',
+                pluginId=pid,
+                pluginName=str(value.get('name') or pid),
+                pluginRevision=revision,
+                server=server,
+                destination=destination,
+                tool=name,
+                schemaHash=tool_hash,
+                arguments=arguments,
+                readonly=readonly,
+            )
+            if tool_title:
+                action['toolTitle'] = tool_title
+            if tool_desc:
+                action['toolDescription'] = tool_desc
+            if not readonly:
+                action['destructive'] = destructive
+            permissions.authorize(action, human_only=not readonly, validate_live=validate_access)
             validate_access()
             # Approval has its own lifetime. Do not charge human waiting to a
             # network deadline or reuse an idle remote session after that wait.
