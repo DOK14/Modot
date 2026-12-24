@@ -17,7 +17,7 @@ from typing import Any, Callable
 
 from .common import (
     CliEngineAdapter, _DEFAULT_MODELS, _PROBE_CACHE, _PROBE_CACHE_LOCK,
-    _classify_tool_kind, _human_tool_title, _norm_dir, _run_quick_cmd,
+    _classify_tool_kind, _human_tool_title, _norm_dir,
     _wrap_windows_argv, ir_attention, ir_message, ir_session, ir_step,
     ir_thought, ir_usage,
 )
@@ -495,16 +495,10 @@ class WorkBuddyAdapter(CliEngineAdapter):
                             out.append(entry)
             except (OSError, ValueError):
                 pass
-        if exe_path:
-            rc, h_out, _ = _run_quick_cmd(_wrap_windows_argv([exe_path, "--help"]), exe_path=exe_path, timeout=8.0)
-            if rc == 0 and h_out:
-                m = re.search(r"Currently supported:\s*\(([^)]+)\)", h_out, re.I)
-                if m:
-                    for tok in m.group(1).split(","):
-                        mid = tok.strip()
-                        if mid and mid not in seen:
-                            seen.add(mid)
-                            out.append({"id": mid, "label": mid})
+        # 严禁在探测阶段执行 `codebuddy --help`：官方入口仅对 `--version` 有快路径，
+        # `--help` 会拉起完整 headless 容器并触发立即 `AuthRefresh`（向服务端发送一次性轮换
+        # Refresh Token）后在数百毫秒内 `process.exit(0)`，极易在未落盘或并发时引发
+        # `12153: refresh token revoked` 会话吊销。内置模型清单 + 本地 `models.json` 已完整覆盖。
         return out
 
     def check_auth_status(self, exe_path: str) -> dict[str, Any] | None:
