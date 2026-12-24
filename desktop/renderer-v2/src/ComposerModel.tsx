@@ -173,6 +173,8 @@ export function ComposerModel({
   const cliQuotas = useCliEngineQuotas(open && switcherTab === "cli");
   const [popoverStyle, setPopoverStyle] = useState<CSSProperties>({});
   const [filter, setFilter] = useState("");
+  const [cliFilter, setCliFilter] = useState("");
+  const [showUninstalledCli, setShowUninstalledCli] = useState(false);
   const [resettingBudget, setResettingBudget] = useState(false);
   const host = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -257,7 +259,7 @@ export function ComposerModel({
   }, [open, updatePopoverPosition]);
 
   useEffect(() => {
-    if (!open) { setFilter(""); return; }
+    if (!open) { setFilter(""); setCliFilter(""); setShowUninstalledCli(false); return; }
     setSwitcherTab(engineBinding?.kind === "cli" && !!onEngineBindingChange ? "cli" : "api");
     const closeOutside = (event: PointerEvent) => {
       const target = event.target as Node | null;
@@ -404,10 +406,33 @@ export function ComposerModel({
         </div>
       )}
 
-      {activeTab === "cli" ? (
+      {activeTab === "cli" ? (() => {
+        const allClis = sortCliEnginesForDisplay(cliEngines.data?.engines ?? []);
+        const installedClis = allClis.filter(e => e.installed);
+        const uninstalledClis = allClis.filter(e => !e.installed);
+        const cq = cliFilter.trim().toLocaleLowerCase();
+        const matchCli = (eng: CliEngineInfo) =>
+          !cq || `${eng.name} ${eng.shortBadge || ""} ${eng.id} ${eng.defaultModel || ""}`.toLocaleLowerCase().includes(cq);
+        const filteredInstalled = installedClis.filter(matchCli);
+        const filteredUninstalled = uninstalledClis.filter(matchCli);
+        const showCliSearch = installedClis.length >= 5 || showUninstalledCli || !!cq;
+        const uninstalledOpen = showUninstalledCli || (!!cq && filteredUninstalled.length > 0);
+        return (
         <div className="composer-cli-section" role="tabpanel" aria-label="外部官方 CLI 引擎">
+          {showCliSearch && (
+            <div className="composer-model-search">
+              <UiIcon name="search" size="sm" />
+              <input
+                type="search"
+                aria-label="筛选外部 CLI"
+                placeholder="搜索 CLI 名称或模型…"
+                value={cliFilter}
+                onChange={event => setCliFilter(event.target.value)}
+              />
+            </div>
+          )}
           <div className="composer-cli-list">
-            {sortCliEnginesForDisplay(cliEngines.data?.engines ?? []).map(eng => {
+            {filteredInstalled.length > 0 ? filteredInstalled.map(eng => {
               const selectedCli = isCliMode && engineBinding?.engine === eng.id;
               const auth = cliAuthBadge(eng);
               const badge = engineBadgeMeta({ kind: "cli", engine: eng.id });
@@ -420,10 +445,8 @@ export function ComposerModel({
                   key={eng.id}
                   type="button"
                   aria-pressed={selectedCli}
-                  disabled={!eng.installed || cliSaving}
-                  title={eng.installed
-                    ? `${eng.name} · ${eng.authStatus?.detail || eng.version || eng.executablePath}`
-                    : `尚未检测到 ${eng.name}，请在设置安装或指定路径`}
+                  disabled={cliSaving}
+                  title={`${eng.name} · ${eng.authStatus?.detail || eng.version || eng.executablePath}`}
                   onClick={() => {
                     const meta = resolveCliModelEffortMeta(eng, eng.defaultModel);
                     const initEffort = meta.supported && !meta.embedded && eng.defaultEffort && meta.efforts.includes(eng.defaultEffort)
@@ -442,14 +465,48 @@ export function ComposerModel({
                   </span>
                   <span className="composer-model-option-copy">
                     <strong>{eng.name}</strong>
-                    <small>{eng.installed ? activeModelLabel : "未安装"}</small>
+                    <small>{activeModelLabel}</small>
                   </span>
                   <span className="composer-cli-auth-pill" data-auth={auth.tone}>{auth.text}</span>
                   {selectedCli && <span className="composer-model-check"><UiIcon name="check" size="sm" /></span>}
                 </button>
               );
-            })}
+            }) : (
+              <p className="composer-cli-hint">
+                {cq ? "没有匹配的已安装外部 CLI。" : "尚未检测到已安装的外部 CLI，可点击下方「外部 CLI」前往设置。"}
+              </p>
+            )}
           </div>
+          {filteredUninstalled.length > 0 && (
+            <div className="composer-cli-uninstalled">
+              <button
+                type="button"
+                className="composer-cli-uninstalled-toggle"
+                aria-expanded={uninstalledOpen}
+                onClick={() => setShowUninstalledCli(v => !v)}
+              >
+                <UiIcon name={uninstalledOpen ? "chevron-down" : "chevron-right"} size="sm" />
+                <span>未安装 · {filteredUninstalled.length} 个官方 CLI</span>
+              </button>
+              {uninstalledOpen && (
+                <div className="composer-cli-uninstalled-grid">
+                  {filteredUninstalled.map(eng => (
+                    <button
+                      key={eng.id}
+                      type="button"
+                      className="composer-cli-uninstalled-chip"
+                      title={`${eng.name}：未安装（点击前往设置查看安装说明或配置路径）`}
+                      onClick={() => {
+                        if (onOpenCliSettings) openFromMenu(onOpenCliSettings);
+                      }}
+                    >
+                      <span>{eng.shortBadge || eng.id}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
           {isCliMode && activeCliInfo ? (() => {
             const activeCliModel = engineBinding?.model ?? activeCliInfo.defaultModel ?? "";
             const effortMeta = resolveCliModelEffortMeta(activeCliInfo, activeCliModel);
@@ -545,7 +602,8 @@ export function ComposerModel({
             </p>
           )}
         </div>
-      ) : (
+        );
+      })() : (
         <div className="composer-model-body" role="tabpanel" aria-label="Modot API 模型">
           {profiles.length >= 5 && (
             <div className="composer-model-search">
