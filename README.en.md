@@ -36,7 +36,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/readme-hero-dark.png" />
   <source media="(prefers-color-scheme: light)" srcset="docs/images/readme-hero-light.png" />
-  <img src="docs/images/readme-hero-dark.png" alt="The Modot desktop workbench" width="100%" />
+  <img src="docs/images/readme-hero-dark.png" alt="Modot CLI Hub desktop workbench with the floating multi-CLI popover" width="100%" />
 </picture>
 
 </div>
@@ -53,9 +53,9 @@ This repository maintains 4 baseline branches across Windows and macOS. Both edi
 | :--- | :--- | :--- |
 | **Source Branches** | Windows: [`clihub`](https://github.com/DOK14/Modot/tree/clihub) · macOS: [`clihub-macos`](https://github.com/DOK14/Modot/tree/clihub-macos) | Windows: [`master`](https://github.com/DOK14/Modot/tree/master) · macOS: [`macos`](https://github.com/DOK14/Modot/tree/macos) |
 | **Source & License** | Full source published in this repo ([Modot Source-Available License 1.1](LICENSE)), plus verified installers & `SHA256SUMS.txt` on Releases | Full source published in this repo ([Modot Source-Available License 1.1](LICENSE)); free for personal use, internal org work, and upstream PR contributions |
-| **Core Capabilities** | Everything in Harness + **12 built-in official/open-source CLI engines** (Codex / AGY / WorkBuddy / Grok / Claude Code / Cursor / Gemini / Copilot / Kimi / Qwen / OpenCode / Qoder — native subprocesses, zero credential touching) | Standalone desktop agent: 25+ BYO API presets (with OpenAI `/responses` & Anthropic `/messages`) and local models, Code Workroom, 4D Atlas, built-in browser, two-tree memory, Skills / MCP / task cores |
-| **Multi-Engine Workflow** | Mid-thread hot-swap across CLIs & APIs, accurate per-model reasoning effort rules, 1-prompt parallel Git worktrees, live 5h/weekly quota meter, team routing presets, warm-pool cockpit & Modot Local MCP bridge | Main L0 core + specialist Vision/Atlas secondary cores + child agent delegation |
-| **Latest Installer** | **[Modot CLI Hub v1.1.16 (Windows x64)](https://github.com/DOK14/Modot/releases/tag/clihub-v1.1.16)** (latest 12-CLI upgrade live on `clihub` / `clihub-macos`) | **[Modot Harness v1.1.4 (Windows x64)](https://github.com/DOK14/Modot/releases/tag/v1.1.4)** |
+| **Core Capabilities** | Everything in Harness + **12 built-in official/open-source CLI engines** (Codex / AGY / WorkBuddy / Grok / Claude Code / Cursor / Gemini / Copilot / Kimi / Qwen / OpenCode / Qoder — native subprocesses, zero credential touching) | Standalone desktop agent: 25+ BYO API presets (with OpenAI `/responses`, Gemini `v1beta` & Anthropic `/messages`) and local models, Code Workroom, 4D Atlas, built-in browser, two-tree memory, Skills / MCP / task cores |
+| **Multi-Engine Workflow** | Mid-thread hot-swap across CLIs & APIs, accurate per-model reasoning effort rules, scalable floating CLI popover & filters, bidirectional approval cards, 1-prompt parallel Git worktrees, live 5h/weekly quota meter, team routing presets, warm-pool cockpit & Modot Local MCP bridge | Main L0 core + specialist Vision/Atlas secondary cores + child agent delegation |
+| **Latest Installer** | **[Modot CLI Hub v1.1.16 (Windows x64)](https://github.com/DOK14/Modot/releases/tag/clihub-v1.1.16)** (ships all 12 CLIs, per-model reasoning efforts, scalable multi-CLI UI & modern wire protocols) | **[Modot Harness v1.1.4 (Windows x64)](https://github.com/DOK14/Modot/releases/tag/v1.1.4)** |
 
 ---
 
@@ -78,7 +78,8 @@ When you use AI on real engineering work, the model is rarely the bottleneck. Th
 No more jumping between a chat client and an editor. Pick a local project folder for the chat (a plain folder or a dedicated Git worktree), then open the **Workroom** to see the exact files the agent is working on: file tree and diffs on the left, an editor in the middle, and the docked chat with run output on the right.
 
 - **Interrupt at any time:** choose to *wait for the current step*, *interrupt and rethink now*, or *send after this turn*. Pull the model back the moment it drifts instead of waiting out a loop.
-- **Chat permissions:** switch between *Ask for approval*, *Approve for me* and *Full access* to decide when actions outside the project or network access need confirmation.
+- **Chat permissions & bidirectional approval cards:** switch between *Ask for approval*, *Approve for me* and *Full access* to decide when actions outside the project or network access need confirmation; in *Ask* mode, external CLIs also pop up native Modot approval cards before running commands or editing files.
+- **Direct access to out-of-project files:** chat bubbles link both project files and external local paths/folders so you can reveal them in Explorer/Finder or open safe archives/data files via right-click (executables remain blocked from auto-running).
 
 <p align="center">
   <img src="docs/images/readme-workroom.png" alt="The Modot workroom with the docked chat" width="100%" />
@@ -104,12 +105,12 @@ The worst outcome of vibe coding is code that runs but an architecture nobody un
 
 Modot isn't tied to any single model or cloud plan. It uses a **main core + specialist secondary cores** design, so each job goes to the model that's best at it:
 
-- **25+ official and local provider presets (modern protocols):** native **OpenAI / Azure / xAI Responses API (`/responses`)** and **Anthropic Messages API (`/messages`, with Adaptive Thinking & Prompt Caching)** alongside DeepSeek, xAI Grok, Google Gemini, Anthropic Claude, OpenAI, Zhipu GLM, Kimi, Qwen, Doubao, MiniMax, Perplexity, OpenRouter, Mistral, Groq, Ollama, LM Studio and more. Official vector icons for 30 vendors and a `Ctrl+K` command palette make switching models as quick as switching tabs.
+- **25+ official and local provider presets (modern protocols):** native **OpenAI / Azure / xAI Responses API (`/responses`, GPT-6 / GPT-5.4+ ready)**, **Google Gemini `v1beta`**, and **Anthropic Messages API (`/messages`, with Adaptive Thinking & Prompt Caching)** alongside DeepSeek, xAI Grok, Google Gemini, Anthropic Claude, OpenAI, Zhipu GLM, Kimi, Qwen, Doubao, MiniMax, Perplexity, OpenRouter, Mistral, Groq, Ollama, LM Studio and more. Built-in stream continuation deduplication, official vector icons for 30 vendors, and a `Ctrl+K` command palette make switching models as quick as switching tabs.
 - **Main core + secondary cores:** by default the **L0 main core** handles everyday chat, coding and execution on its own. Attach specialist **secondary cores / task cores** with their own models when needed, such as the **Vision core** (precise image reading, selection and review), the **Atlas secondary core** (plain-language 4D architecture notes generated in the background without disturbing the main task), or your own core built against the contract.
-- **Model capabilities and chat budget:** Modot reads the context window, output limit and reasoning levels reported by the endpoint, and falls back to the model configuration for anything it doesn't report. The chat budget can follow the selected model or be set by hand.
+- **Unified API / external CLI switcher & live quotas:** hot-swap between **Modot API** and **External CLIs** right in the composer, with dynamic per-model reasoning efforts, context windows, and live 5-hour/weekly quota rings.
 
 <p align="center">
-  <img src="docs/images/readme-models.png" alt="Modot chat with the multi-model switcher" width="100%" />
+  <img src="docs/images/readme-models.png" alt="Unified Modot API and External CLI switcher with per-model reasoning effort and live quota meter" width="100%" />
 </p>
 
 ---
@@ -123,8 +124,13 @@ On the [`clihub`](https://github.com/DOK14/Modot/tree/clihub) / [`clihub-macos`]
   - **Tier 1:** **Claude Code** (Anthropic, `low ~ max` + warm pool), **Cursor CLI** (`agent` / `cursor-agent`), **Gemini CLI** (Google OSS, `minimal ~ high`), **GitHub Copilot CLI** (`low ~ max`)
   - **Tier 2:** **Kimi Code CLI** (Moonshot AI, `off / low ~ max`), **Qwen Code CLI** (Alibaba Qwen, `low ~ max`), **OpenCode CLI** (open-source BYOK, `--variant minimal ~ max` + zero-pollution `OPENCODE_CONFIG_CONTENT`), **Qoder CLI** (Alibaba, official iFlow successor)
 - **Accurate per-model reasoning effort:** always supports "Follow CLI default" without silent downgrades, dynamically filters allowed effort tiers per model, and avoids vendor flag conflicts.
-- **Zero credential touching:** spawns official CLIs as native subprocesses using each CLI's own local login state — Modot never reads, copies or proxies subscription tokens.
+- **Scalable multi-CLI UI:** the sidebar footer stays a single crisp row of status dots + ready count even with 12+ CLIs installed, opening a 340px floating popover with live quotas and a collapsible grid for uninstalled CLIs; Settings and the composer switcher include `Installed / Uninstalled / All` filters and instant search.
+- **Zero credential touching & local session attach:** spawns official CLIs as native subprocesses using each CLI's own local login state (never reading, copying or proxying tokens) and lets you attach existing local CLI sessions read-only to continue them inside Modot.
 - **Modot Local MCP bridge & warm process pools:** automatically exposes Modot's Computer Use, built-in browser, 4D Atlas, shared memory, plugins and supervised multi-engine delegation over local MCP; AGY, Codex, WorkBuddy and Claude Code support persistent warm pools with safe cooldown monitoring in the Team Cockpit.
+
+<p align="center">
+  <img src="docs/images/readme-clihub.png" alt="Modot CLI Hub settings with 12-CLI filter tabs, per-model reasoning effort and circular quota meters" width="100%" />
+</p>
 
 ---
 
@@ -136,7 +142,7 @@ On the [`clihub`](https://github.com/DOK14/Modot/tree/clihub) / [`clihub-macos`]
 | **Transparent two-tree memory** | Separates **chat-private memory, project conventions and cross-project habits**. What's remembered is what you see, and every entry can be edited or deleted. You can also swap in your own memory store. |
 | **Markdown Skills & MCP tools** | Capture a repeatable workflow as a Skill in a few lines of Markdown, connect external tools over the standard MCP protocol, and add standalone plugin pages to the workbench through the page protocol. |
 | **Child agents, secondary cores and schedules** | Delegate long research to an independent child agent that reuses the main model, hand image reading or atlas notes to a secondary/task core with its own model, and run recurring checks with the built-in scheduler. |
-| **Local-first desktop polish** | Light and dark themes, Windows 11 Mica / native macOS feel, bundled offline Noto Sans SC Variable and Inter fonts, and instant switching between English and Chinese. UI assets ship with the app. |
+| **Local-first desktop polish & updates** | Light and dark themes, supervisor tree sidebar (group by project or engine), Windows 11 Mica / native macOS feel, bundled offline Noto Sans SC Variable and Inter fonts, instant English/Chinese switching, and serverless SHA-256 verified in-app updates (strictly isolated between CLI Hub and Harness channels). |
 
 ---
 
@@ -172,8 +178,8 @@ On one Windows 11 machine, three desktop clients fixed the same generated file i
 ### Installers & Source Branches
 
 - **Modot CLI Hub (12 official/open-source CLIs + live quota tracking):**
-  - Installer: download and run **[Modot CLI Hub v1.1.16](https://github.com/DOK14/Modot/releases/download/clihub-v1.1.16/Modot-CLI-Hub-1.1.16-x64-Setup.exe)** ([SHA256](https://github.com/DOK14/Modot/releases/download/clihub-v1.1.16/SHA256SUMS.txt) · [Release notes](https://github.com/DOK14/Modot/releases/tag/clihub-v1.1.16)), with built-in SHA-256 verified update checks in **Settings → General → Version & Updates**.
-  - Run from source (latest 12-CLI & per-model reasoning effort build): check out `git checkout clihub` (Windows) or `git checkout clihub-macos` (macOS).
+  - **Windows installer:** download and run **[Modot CLI Hub v1.1.16](https://github.com/DOK14/Modot/releases/download/clihub-v1.1.16/Modot-CLI-Hub-1.1.16-x64-Setup.exe)** ([SHA256](https://github.com/DOK14/Modot/releases/download/clihub-v1.1.16/SHA256SUMS.txt) · [Release notes](https://github.com/DOK14/Modot/releases/tag/clihub-v1.1.16)) — ships all 12 CLIs, per-model reasoning efforts, the floating multi-CLI UI, and built-in SHA-256 verified update checks in **Settings → General → Version & Updates**.
+  - **macOS / run from source:** clone the repo and switch to `git checkout clihub-macos` (macOS) or `git checkout clihub` (Windows).
 - **Modot Harness (standalone BYO API / local models):** download and run the [Modot Harness v1.1.4 installer](https://github.com/DOK14/Modot/releases/download/v1.1.4/Modot-1.1.4-x64-Setup.exe), or run from `master` (Windows) / `macos` (macOS).
 
 Close Modot before upgrading in place; your projects, chats and settings carry over. To verify the files or run from source, see the [installation guide](docs/install.md).
@@ -181,7 +187,7 @@ Close Modot before upgrading in place; your projects, chats and settings carry o
 ### Get going in 3 steps
 
 1. **Connect a model (or use your signed-in local CLIs):**
-   - **Modot CLI Hub users:** if you already have any supported official/OSS CLI signed in (Codex, AGY, WorkBuddy, Grok, Claude Code, Cursor, Gemini, Copilot, Kimi, Qwen, OpenCode, Qoder), CLI Hub auto-detects it in the bottom-left panel — **no API key required to get started**;
+   - **Modot CLI Hub users:** if you already have any supported official/OSS CLI signed in (Codex, AGY, WorkBuddy, Grok, Claude Code, Cursor, Gemini, Copilot, Kimi, Qwen, OpenCode, Qoder), the compact status bar in the bottom-left corner auto-detects them and opens a floating panel for quotas, account switching, and session attach — **no API key required to get started**;
    - **BYO API / Modot Harness users:** open **Settings → Providers & API keys** in the bottom-left corner, pick a service (DeepSeek, Gemini, OpenAI, Anthropic, local Ollama/Qwen, etc.), enter your key, fetch models, and set a default.
 2. **Bind a project:** click **New chat** and pick a local code folder. A plain folder works; a Git repository also unlocks diffs and worktrees.
 3. **Send your first task:** try:
