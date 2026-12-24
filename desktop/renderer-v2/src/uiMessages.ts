@@ -1895,6 +1895,12 @@ export const english = {
   "尚未确认默认保存目录，点击「使用 Modot 默认目录」或「更改目录…」即可导入。": "Confirm a save folder first: click \"Use Modot default folder\" or \"Change folder…\".",
   "已恢复为 Modot 默认工作目录": "Restored Modot default workspace folder",
   "恢复默认目录": "Restore default folder",
+  "这条命令将以当前 macOS 用户身份运行，可访问项目外文件和网络。": "This command will run as your macOS user and can access files outside the project and the network.",
+  "为什么需要确认": "Why confirmation is required",
+  "本会话放行范围": "Session allowlist scope",
+  "AI 说明（仅供参考）": "AI note (for reference only)",
+  "查看原始命令 / 技术参数": "View raw command / technical details",
+  "查看原始技术参数 (JSON)": "View raw technical details (JSON)",
 } as const;
 
 export type UiMessage = keyof typeof english;

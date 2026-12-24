@@ -191,3 +191,189 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* ── 高危操作审批卡片人话语义视图 ── */
+.approval-human-head-title,
+.approval-human-inline-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-1_5);
+  min-width: 0;
+}
+.approval-human-inline-head {
+  margin-bottom: var(--space-1);
+}
+.approval-human-inline-head strong {
+  font-size: var(--text-sm);
+  color: var(--fg-default);
+}
+.approval-risk-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-control);
+  background: var(--bg-surface);
+  color: var(--fg-muted);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  white-space: nowrap;
+  flex: none;
+}
+.approval-risk-badge.is-compact {
+  padding: 1px var(--space-1_5);
+}
+.approval-risk-badge[data-risk="critical"],
+.approval-risk-badge[data-risk="high"] {
+  background: var(--danger-subtle);
+  border-color: var(--danger-border);
+  color: var(--danger-text);
+}
+.approval-risk-badge[data-risk="medium"] {
+  background: var(--warning-subtle);
+  border-color: var(--warning-border);
+  color: var(--warning-text);
+}
+.approval-risk-badge[data-risk="low"] {
+  background: var(--info-subtle);
+  border-color: var(--border-control);
+  color: var(--info-text);
+}
+.approval-human-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  margin-bottom: var(--space-2);
+  scrollbar-width: thin;
+  scrollbar-color: var(--app-scroll-thumb) transparent;
+}
+.approval-human-summary {
+  margin: 0;
+  color: var(--fg-muted);
+  font-size: var(--text-xs);
+  line-height: 1.48;
+}
+.approval-risk-box {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-2) var(--space-2);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+}
+.approval-risk-box[data-risk="critical"],
+.approval-risk-box[data-risk="high"] {
+  background: var(--danger-subtle);
+  border-color: var(--danger-border);
+}
+.approval-risk-box[data-risk="medium"] {
+  background: var(--warning-subtle);
+  border-color: var(--warning-border);
+}
+.approval-section-label {
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  color: var(--fg-default);
+}
+.approval-risk-box[data-risk="critical"] > .approval-section-label,
+.approval-risk-box[data-risk="high"] > .approval-section-label {
+  color: var(--danger-text);
+}
+.approval-risk-box[data-risk="medium"] > .approval-section-label {
+  color: var(--warning-text);
+}
+.approval-risk-list {
+  margin: 0;
+  padding-inline-start: var(--space-4);
+  display: grid;
+  gap: var(--space-0_5);
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  color: var(--fg-default);
+}
+.approval-human-targets {
+  display: grid;
+  gap: var(--space-1_5);
+  margin: 0;
+  padding: var(--space-2);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+}
+.approval-target-row {
+  display: grid;
+  grid-template-columns: minmax(84px, auto) minmax(0, 1fr);
+  gap: var(--space-1) var(--space-2);
+  align-items: baseline;
+  min-width: 0;
+}
+.approval-target-row dt {
+  margin: 0;
+  font-size: var(--text-2xs);
+  font-weight: 500;
+  color: var(--fg-muted);
+  white-space: nowrap;
+}
+.approval-target-row dd {
+  margin: 0;
+  min-width: 0;
+  font-size: var(--text-xs);
+  color: var(--fg-default);
+  overflow-wrap: anywhere;
+}
+.approval-target-row dd code {
+  font-size: var(--text-2xs);
+  color: var(--fg-default);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.approval-target-row[data-emphasis="danger"] dd code {
+  color: var(--danger-text);
+  font-weight: 600;
+}
+.approval-target-row[data-emphasis="warn"] dd code {
+  color: var(--warning-text);
+}
+.approval-ai-note {
+  margin: 0;
+  padding: var(--space-1_5) var(--space-2);
+  border: 1px dashed var(--border-control);
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  color: var(--fg-muted);
+  font-size: var(--text-2xs);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.approval-raw-details {
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--bg-canvas);
+}
+.approval-raw-details > summary {
+  padding: var(--space-1_5) var(--space-2);
+  font-size: var(--text-2xs);
+  color: var(--fg-muted);
+  cursor: pointer;
+  user-select: none;
+}
+.approval-raw-details > summary:hover {
+  color: var(--fg-default);
+}
+.approval-raw-details > pre {
+  margin: 0;
+  padding: var(--space-2);
+  border-top: 1px solid var(--border-hairline);
+  font-size: var(--text-2xs);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 180px;
+  overflow: auto;
+  color: var(--fg-muted);
+}
