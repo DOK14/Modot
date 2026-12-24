@@ -10,9 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
-import signal
 import subprocess
-import time
 from typing import Any
 
 from .. import workbench as W
@@ -299,7 +297,7 @@ def _is_modot_ephemeral_agy_mcp(
         return False
     for raw_buf in (a_raw, b_raw):
         if isinstance(raw_buf, bytes) and (
-            (b"MODOT_MCP_TOKEN" in raw_buf and b"loop.modot_mcp_server" in raw_buf)
+            (b"MODOT_MCP_TOKEN" in raw_buf and (b"loop.modot_mcp_server" in raw_buf or b"mcp-server" in raw_buf))
             or b'"_modotEphemeral"' in raw_buf
         ):
             return True
@@ -314,7 +312,7 @@ def _is_modot_ephemeral_agy_mcp(
         cfg_p = root / norm_rel
         if cfg_p.is_file() and cfg_p.stat().st_size <= 64 * 1024:
             txt = cfg_p.read_text(encoding="utf-8", errors="replace")
-            if ("MODOT_MCP_TOKEN" in txt and "loop.modot_mcp_server" in txt) or '"_modotEphemeral"' in txt:
+            if ("MODOT_MCP_TOKEN" in txt and ("loop.modot_mcp_server" in txt or "mcp-server" in txt)) or '"_modotEphemeral"' in txt:
                 return True
     except OSError:
         pass
@@ -436,25 +434,6 @@ def _kill_process_tree(proc: subprocess.Popen) -> None:
             )
         except Exception:
             pass
-    else:
-        # POSIX 子进程以 start_new_session=True 拉起时，pid 即进程组首领；向整个进程组发 SIGTERM -> SIGKILL 杜绝孤儿节点
-        try:
-            pgid = os.getpgid(proc.pid)
-        except OSError:
-            pgid = None
-        if pgid and pgid == proc.pid:
-            try:
-                os.killpg(pgid, signal.SIGTERM)
-            except OSError:
-                pass
-            deadline = time.monotonic() + 0.35
-            while proc.poll() is None and time.monotonic() < deadline:
-                time.sleep(0.03)
-            if proc.poll() is None:
-                try:
-                    os.killpg(pgid, signal.SIGKILL)
-                except OSError:
-                    pass
     try:
         if proc.poll() is None:
             proc.kill()

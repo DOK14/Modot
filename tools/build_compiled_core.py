@@ -33,6 +33,7 @@ ASSET_DIRS = (
 )
 
 BASE_INCLUDE_MODULES = (
+    "loop.approval_presenter",
     "loop.legacy_migration",
     "loop.cost",
     "loop.wire_protocols",
