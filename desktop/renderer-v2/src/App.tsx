@@ -72,7 +72,7 @@ export function App() {
   if (gallery) {
     return <Suspense fallback={null}><DesignGallery onExit={() => { window.location.hash = ""; }} /></Suspense>;
   }
-  return <UiLanguageProvider><ToastProvider><ApplicationSettings conversationId={conversationId} onConversationDeleted={clearDeletedConversation}><ConversationDockProvider owner={conversationId}>
+  return <UiLanguageProvider><ToastProvider><ApplicationSettings conversationId={conversationId} onSelectConversation={setConversationId} onConversationDeleted={clearDeletedConversation}><ConversationDockProvider owner={conversationId}>
     <ApplicationShell conversationId={conversationId} onSelection={setConversationId} onConversationDeleted={clearDeletedConversation}/>
   </ConversationDockProvider></ApplicationSettings></ToastProvider></UiLanguageProvider>;
 }
@@ -81,7 +81,7 @@ export function App() {
 function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{conversationId:string;onSelection:(id:string)=>void;onConversationDeleted:(id:string)=>void}) {
   const {t} = useUiLanguage();
   const {toast} = useToast();
-  const {preferences,updatePreferences,zoom,theme,openSettingsAt,closeSettings,settingsPage,catalogRequest}=useApplicationSettings();
+  const {preferences,updatePreferences,zoom,theme,openSettingsAt,closeSettings,settingsPage,catalogRequest,conversationJumpRequest}=useApplicationSettings();
   useEffect(()=>{window.workbench.chromeTheme(theme).catch(()=>{});},[theme]);
   useEffect(() => {
     const cleanupKey = installScopedSelectAll();
@@ -427,6 +427,10 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
     setManagementRequest(old => ({serial:(old?.serial ?? 0) + 1, target}));
   }
   useEffect(() => { if (catalogRequest) openCatalog({page:'packages'}); }, [catalogRequest]);
+  useEffect(() => {
+    if (!conversationJumpRequest) return;
+    if (activateSurface("agent")) onSelection(conversationJumpRequest.id);
+  }, [conversationJumpRequest]);
   // 插件页面的内容交给原会话草稿，归属已切换时丢弃迟到的交接。
   function addToDraft(value:ToolHandoff, owner:string) {
     if (owner !== conversationId) return;

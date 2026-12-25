@@ -52,11 +52,12 @@ _PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"), "github-token"),
     (re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}"), "slack-token"),
     (re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}"), "google-key"),
+    (re.compile(r"\bmmcp_[A-Za-z0-9_.\-:]{16,}"), "modot-mcp-token"),
 ]
 
 _CONFIG_KIND = "配置里的密钥"
 _CONFIG_NAME = re.compile(
-    r"(?i)api[_-]?key|apikey|secret|passwd|password|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key"
+    r"(?i)api[_-]?key|apikey|secret|passwd|password|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|mcp[_-]?token"
 )
 _CONFIG_ASSIGNMENT = re.compile(r"""(?i)(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]+)["']?\s*[:=]\s*["']?""")
 _CONFIG_VALUE = re.compile(r"(?i)[A-Za-z0-9_\-+/=.]{16,}")
@@ -72,7 +73,7 @@ def _line_of(text: str, pos: int) -> int:
 
 
 def has_high_confidence_secret(text: str) -> bool:
-    """只匹配高置信度真实凭据形状（私钥块、sk-、AKIA、ghp_、xox-、AIza），避免误伤普通代码标识符。"""
+    """只匹配高置信度真实凭据形状（私钥块、sk-、AKIA、ghp_、xox-、AIza、mmcp_），避免误伤普通代码标识符。"""
     t = str(text or "")
     return bool(t and any(pat.search(t) for pat, _ in _PATTERNS))
 
@@ -197,5 +198,5 @@ def where(hits: list[dict], limit: int = 6) -> str:
 
 def describe() -> str:
     """一行（进启动日志 / 诊断包）。"""
-    return ("内容检测：%d 类（私钥 / sk- / AWS / GitHub / Slack / Google / 配置里的密钥），"
+    return ("内容检测：%d 类（私钥 / sk- / AWS / GitHub / Slack / Google / Modot MCP / 配置里的密钥），"
             "只遮值不遮名字，写回带标记的内容一律拒" % len(_PATTERNS))

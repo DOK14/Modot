@@ -236,7 +236,7 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
  const [denyNote, setDenyNote] = useState("");
  const [chosenModelId, setChosenModelId] = useState<string | undefined>(undefined);
  const [chosenDeleteConv, setChosenDeleteConv] = useState<boolean | undefined>(undefined);
- const detail=useQuery<Request>({queryKey:['permission-request',row.id],queryFn:()=>api(`/api/v2/permissions/${row.id}`),enabled});
+ const detail=useQuery<Request>({queryKey:['permission-request',row.id,row.state,row.fingerprint],queryFn:()=>api(`/api/v2/permissions/${row.id}`),enabled});
  // 详情查询独立于列表轮询，三项身份都匹配后才开放批准，以免列表已经更新而用户确认了旧动作。
  const checked=detail.data?.fingerprint===row.fingerprint && detail.data?.sessionId===row.sessionId && detail.data?.runId===row.runId;
  const action = checked ? detail.data?.action as Record<string, unknown> | undefined : undefined;

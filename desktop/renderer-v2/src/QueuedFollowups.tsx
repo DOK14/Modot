@@ -1,7 +1,7 @@
 // 用操作编号跟踪已接收的输入，直到对应运行出现在正文或原回执说明无法启动。
 import {useCallback, useEffect, useRef, useState} from "react";
 import {useQuery} from "@tanstack/react-query";
-import {api, followupIds, trackFollowup} from "./client";
+import {api, clearPendingReceipt, followupIds, trackFollowup} from "./client";
 import {parentEvent, type ConversationItem} from "./conversationProjection";
 import {useUiLanguage} from "./UiLanguage";
 
@@ -71,7 +71,12 @@ function FollowupRow({
     if (!receiptSettled) return;
     onFailedChange?.(id, blocksResume, blocksResume && canRestore);
   }, [id, receiptSettled, blocksResume, canRestore, onFailedChange]);
-  useEffect(() => { if (shown) trackFollowup(owner, id, false); }, [owner, id, shown]);
+  useEffect(() => {
+    if (shown) {
+      trackFollowup(owner, id, false);
+      clearPendingReceipt(id);
+    }
+  }, [owner, id, shown]);
   useEffect(() => {
     if (suppressedByPending && op?.state === "completed" && run) {
       onRunId?.(id, run);
@@ -108,7 +113,10 @@ function FollowupRow({
         )}
         {!waiting && <button type="button" className="followup-dismiss-btn"
           aria-label={t("收起回执")} title={t("收起回执")}
-          onClick={() => trackFollowup(owner, id, false)}>×</button>}
+          onClick={() => {
+            trackFollowup(owner, id, false);
+            clearPendingReceipt(id);
+          }}>×</button>}
       </div>
     </div>
   </article>;

@@ -124,17 +124,65 @@ class QoderAdapter(CliEngineAdapter):
                         ))
                 if events:
                     return events
+        if etype == "user" and isinstance(obj.get("message"), dict):
+            self._streamed_thinking = False
+            content = obj["message"].get("content")
+            if isinstance(content, list):
+                for blk in content:
+                    if isinstance(blk, dict) and str(blk.get("type") or "").lower() == "tool_result":
+                        out_c = blk.get("content")
+                        out_txt = json.dumps(out_c, ensure_ascii=False)[:4000] if isinstance(out_c, (dict, list)) else str(out_c or "")[:4000]
+                        events.append(ir_step(
+                            "Qoder · 工具回执",
+                            kind="tool",
+                            state="completed",
+                            detail=out_txt,
+                            step_id=str(blk.get("tool_use_id") or ""),
+                            ok=not bool(blk.get("is_error")),
+                            tool="tool_result",
+                        ))
+            return events
         if etype in {"tool_use", "tool_call", "tool_result"}:
+            subtype = str(obj.get("subtype") or "").strip().lower()
+            status_low = str(obj.get("status") or "").strip().lower()
             tname = str(obj.get("name") or obj.get("tool") or etype)
-            inp = obj.get("input") or obj.get("arguments")
+            inp = obj.get("input") if "input" in obj else obj.get("arguments")
+            if isinstance(inp, str):
+                try:
+                    inp = json.loads(inp)
+                except ValueError:
+                    pass
             inp_dict = inp if isinstance(inp, dict) else None
+            done = (
+                etype == "tool_result"
+                or subtype in {"completed", "failed", "done", "error"}
+                or status_low in {"completed", "failed", "done", "error"}
+            )
+            ok_flag = not bool(
+                obj.get("is_error")
+                or obj.get("error")
+                or subtype in {"failed", "error"}
+                or status_low in {"failed", "error"}
+            )
+            if done:
+                self._streamed_thinking = False
+            detail_raw = (
+                obj.get("output") or obj.get("result") or obj.get("error") or inp or ""
+                if done
+                else (inp or obj.get("output") or "")
+            )
+            detail_txt = (
+                json.dumps(detail_raw, ensure_ascii=False)[:2000]
+                if isinstance(detail_raw, (dict, list))
+                else str(detail_raw)[:2000]
+            )
             events.append(ir_step(
                 _human_tool_title(tname, inp_dict, prefix="Qoder · "),
                 kind=_classify_tool_kind(tname),
-                state="completed" if etype == "tool_result" else "running",
-                detail=json.dumps(obj.get("output") or obj.get("result") or inp or "", ensure_ascii=False)[:2000],
-                step_id=str(obj.get("id") or obj.get("tool_use_id") or ""),
-                ok=not bool(obj.get("is_error") or obj.get("error")),
+                state=("completed" if ok_flag else "failed") if done else "running",
+                detail=detail_txt,
+                step_id=str(obj.get("id") or obj.get("call_id") or obj.get("tool_call_id") or obj.get("tool_use_id") or ""),
+                ok=ok_flag,
                 tool=tname,
                 args=inp_dict,
             ))

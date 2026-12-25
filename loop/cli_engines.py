@@ -25,16 +25,22 @@ from .engines.acp_base import (
     AcpStdioClient, acp_list_sessions, normalize_acp_cwd, translate_acp_notification,
 )
 from .engines.common import (
-    CliEngineAdapter, ENGINE_IDS, IS_MACOS, IS_WINDOWS, _CREATE_NEW_CONSOLE, _CREATE_NO_WINDOW,
-    _DEFAULT_MODELS, _EFFORT_OPTIONS, _ENGINE_META, _MCP_SESSION_TOKENS, _MCP_TOKENS_LOCK,
-    _PROBE_CACHE, _PROBE_CACHE_LOCK, _PROBE_TTL_SEC, _QUOTA_CACHE, _QUOTA_CACHE_LOCK,
-    _QUOTA_TTL_SEC, _all_roster_presets, _builtin_roster_presets, _candidate_executables,
-    _canonical_cwd, _classify_tool_kind, _default_config, _dir_in_path, _format_reset_countdown,
-    _human_tool_title, _modot_pythonpath, _norm_dir, _run_quick_cmd, _short_shell_label,
-    _toml_str, _wrap_windows_argv, authorize_mcp_token, config_path, configure_user_path,
-    detect_executable, enabled_mcp_groups, ensure_subprocess_env, ir_attention, ir_message,
-    ir_session, ir_step, ir_thought, ir_usage, issue_run_mcp_token, load_config, read_user_path,
-    register_mcp_session_token, revoke_mcp_session_token, revoke_run_mcp_token, save_config,
+    CliEngineAdapter, ENGINE_IDS, IS_MACOS, IS_WINDOWS, _ASYNC_BACKGROUND_TOOLS,
+    _CREATE_NEW_CONSOLE, _CREATE_NO_WINDOW, _DEFAULT_MODELS, _EFFORT_OPTIONS,
+    _ENGINE_META, _MCP_SESSION_TOKENS, _MCP_TOKENS_LOCK, _PROBE_CACHE,
+    _PROBE_CACHE_LOCK, _PROBE_STALE_MAX_SEC, _PROBE_TTL_SEC, _QUOTA_CACHE,
+    _QUOTA_CACHE_LOCK, _QUOTA_STALE_MAX_SEC, _QUOTA_TTL_SEC,
+    _WAIT_CAPABLE_TOOLS, _all_roster_presets, _builtin_roster_presets,
+    _candidate_executables, _canonical_cwd, _classify_tool_kind,
+    _default_config, _dir_in_path, _format_reset_countdown, _human_tool_title,
+    _is_async_background_tool, _is_wait_capable_tool, _modot_pythonpath,
+    _norm_dir, _normalize_tool_name, _run_quick_cmd, _short_shell_label,
+    _toml_str, _unwrap_nested_tool_call, _wrap_windows_argv,
+    authorize_mcp_token, config_path, configure_user_path, detect_executable,
+    enabled_mcp_groups, ensure_subprocess_env, ir_attention, ir_message,
+    ir_session, ir_step, ir_thought, ir_usage, issue_run_mcp_token,
+    load_config, read_user_path, register_mcp_session_token,
+    revoke_mcp_session_token, revoke_run_mcp_token, save_config,
     update_mcp_token_run_id,
 )
 from .engines.workspace_diff import (
@@ -153,6 +159,12 @@ def get_adapter(engine_id: str, cfg: dict[str, Any] | None = None) -> CliEngineA
 # 避免触发一次性轮换 Refresh Token 防重放吊销或冷启守护进程踩踏。
 _ENGINE_PROBE_LOCKS_GUARD = threading.Lock()
 _ENGINE_PROBE_LOCKS: dict[str, threading.RLock] = {}
+_BG_REFRESH_LOCK = threading.Lock()
+_PROBE_REFRESHING: set[str] = set()
+_QUOTA_REFRESHING: set[str] = set()
+_PROBE_REFRESH_FAIL_AT: dict[str, float] = {}
+_QUOTA_REFRESH_FAIL_AT: dict[str, float] = {}
+_BG_REFRESH_FAIL_COOLDOWN_SEC = 60.0
 
 
 def _engine_probe_lock(engine_id: str) -> threading.RLock:
@@ -165,27 +177,181 @@ def _engine_probe_lock(engine_id: str) -> threading.RLock:
         return lock
 
 
-def _cached_quota(eid: str, adapter: CliEngineAdapter, exe: str, *, force: bool = False) -> dict[str, Any] | None:
+def _schedule_quota_refresh(
+    eid: str,
+    exe: str = "",
+    adapter: CliEngineAdapter | None = None,
+    *,
+    configured_path: str = "",
+) -> bool:
+    """按引擎去重拉起最多 1 个后台守护线程（持 `_engine_probe_lock(eid)`）异步刷新余量缓存；失败后进入冷却防止轮询风暴。"""
+    key = str(eid or "").strip().lower()
+    if not key:
+        return False
+    now = time.monotonic()
+    with _BG_REFRESH_LOCK:
+        if key in _QUOTA_REFRESHING:
+            return True
+        fail_at = _QUOTA_REFRESH_FAIL_AT.get(key)
+        if fail_at is not None and (now - fail_at) < _BG_REFRESH_FAIL_COOLDOWN_SEC:
+            return False
+        _QUOTA_REFRESHING.add(key)
+
+    def _worker() -> None:
+        succeeded = False
+        try:
+            with _engine_probe_lock(key):
+                with _QUOTA_CACHE_LOCK:
+                    cur = _QUOTA_CACHE.get(key)
+                    if cur and (time.monotonic() - cur[0]) < _QUOTA_TTL_SEC:
+                        succeeded = True
+                        return
+                eff_exe = exe
+                if not eff_exe:
+                    eff_exe, _ = detect_executable(key, configured_path=configured_path)
+                if not eff_exe:
+                    return
+                adp = adapter if adapter is not None else get_adapter(key, load_config())
+                q_new = adp.query_quota(eff_exe)
+                if isinstance(q_new, dict):
+                    with _QUOTA_CACHE_LOCK:
+                        prev = _QUOTA_CACHE.get(key)
+                        prev_avail = bool(prev[1].get("available")) if (prev and isinstance(prev[1], dict)) else False
+                        if prev_avail and q_new.get("available") is False:
+                            # 保留旧有效快照不覆盖，同时进入失败冷却防止前端 2.5s 轮询风暴
+                            succeeded = False
+                        else:
+                            _QUOTA_CACHE[key] = (time.monotonic(), dict(q_new))
+                            succeeded = True
+        except Exception:
+            succeeded = False
+        finally:
+            with _BG_REFRESH_LOCK:
+                _QUOTA_REFRESHING.discard(key)
+                if succeeded:
+                    _QUOTA_REFRESH_FAIL_AT.pop(key, None)
+                else:
+                    _QUOTA_REFRESH_FAIL_AT[key] = time.monotonic()
+
+    threading.Thread(target=_worker, name=f"cli-quota-swr-{key}", daemon=True).start()
+    return True
+
+
+def _cached_quota_meta(
+    eid: str,
+    adapter: CliEngineAdapter,
+    exe: str,
+    *,
+    force: bool = False,
+) -> tuple[dict[str, Any] | None, bool, bool]:
+    """Stale-While-Revalidate 余量读取：返回 `(quota, stale, refreshing)`。"""
     if not exe:
-        return None
+        return None, False, False
+    if force:
+        with _BG_REFRESH_LOCK:
+            _QUOTA_REFRESH_FAIL_AT.pop(eid, None)
     now = time.monotonic()
     if not force:
         with _QUOTA_CACHE_LOCK:
             hit = _QUOTA_CACHE.get(eid)
-            if hit and (now - hit[0]) < _QUOTA_TTL_SEC:
-                return dict(hit[1])
+        if hit is not None:
+            age = now - hit[0]
+            if age < _QUOTA_TTL_SEC:
+                return dict(hit[1]), False, False
+            if age < _QUOTA_STALE_MAX_SEC:
+                refreshing = _schedule_quota_refresh(eid, exe, adapter=adapter)
+                return dict(hit[1]), True, refreshing
     with _engine_probe_lock(eid):
         now = time.monotonic()
         if not force:
             with _QUOTA_CACHE_LOCK:
                 hit = _QUOTA_CACHE.get(eid)
-                if hit and (now - hit[0]) < _QUOTA_TTL_SEC:
-                    return dict(hit[1])
+            if hit is not None:
+                age = now - hit[0]
+                if age < _QUOTA_TTL_SEC:
+                    return dict(hit[1]), False, False
+                if age < _QUOTA_STALE_MAX_SEC:
+                    refreshing = _schedule_quota_refresh(eid, exe, adapter=adapter)
+                    return dict(hit[1]), True, refreshing
         q = adapter.query_quota(exe)
         if isinstance(q, dict):
             with _QUOTA_CACHE_LOCK:
                 _QUOTA_CACHE[eid] = (time.monotonic(), dict(q))
-        return q
+            with _BG_REFRESH_LOCK:
+                _QUOTA_REFRESH_FAIL_AT.pop(eid, None)
+        return q, False, False
+
+
+def _cached_quota(eid: str, adapter: CliEngineAdapter, exe: str, *, force: bool = False) -> dict[str, Any] | None:
+    q, _, _ = _cached_quota_meta(eid, adapter, exe, force=force)
+    return q
+
+
+def get_engine_quota(engine_id: str, *, force: bool = False) -> dict[str, Any]:
+    """轻量按引擎独立余量查询：仅查余量（不跑 `--version`/auth/models/sessions），默认走 SWR 毫秒返回。"""
+    cfg = load_config()
+    eid = str(engine_id or "").strip().lower()
+    ecfg = (cfg.get("engines") or {}).get(eid) or {}
+    if not ecfg:
+        custom = next((c for c in (cfg.get("customEngines") or []) if str(c.get("id") or "").lower() == eid), None)
+        if custom:
+            ecfg = custom
+    adapter = get_adapter(eid, cfg)
+    configured_path = str(ecfg.get("executablePath") or "")
+
+    # 快路径：force=False 且命中有效/可 SWR 复用缓存时直接 <1ms 返回，避免同步扫描 Windows PATH
+    if not force:
+        now = time.monotonic()
+        with _QUOTA_CACHE_LOCK:
+            qhit = _QUOTA_CACHE.get(eid)
+        if qhit is not None:
+            age = now - qhit[0]
+            if age < _QUOTA_TTL_SEC:
+                return {
+                    "ok": True,
+                    "engineId": eid,
+                    "quota": dict(qhit[1]),
+                    "stale": False,
+                    "refreshing": False,
+                }
+            if age < _QUOTA_STALE_MAX_SEC:
+                cached_exe = ""
+                cache_key = f"{eid}:{configured_path}"
+                with _PROBE_CACHE_LOCK:
+                    phit = _PROBE_CACHE.get(cache_key)
+                    if phit and isinstance(phit[1], dict):
+                        cached_exe = str(phit[1].get("executablePath") or "")
+                refreshing = _schedule_quota_refresh(
+                    eid,
+                    cached_exe,
+                    adapter=adapter,
+                    configured_path=configured_path,
+                )
+                return {
+                    "ok": True,
+                    "engineId": eid,
+                    "quota": dict(qhit[1]),
+                    "stale": True,
+                    "refreshing": bool(refreshing),
+                }
+
+    exe, _ = detect_executable(eid, configured_path=configured_path)
+    if not exe:
+        return {
+            "ok": True,
+            "engineId": eid,
+            "quota": None,
+            "stale": False,
+            "refreshing": False,
+        }
+    quota, stale, refreshing = _cached_quota_meta(eid, adapter, exe, force=force)
+    return {
+        "ok": True,
+        "engineId": eid,
+        "quota": quota,
+        "stale": bool(stale),
+        "refreshing": bool(refreshing),
+    }
 
 
 def _fast_local_sessions_count(eid: str, adapter: CliEngineAdapter, exe: str) -> int:
@@ -194,6 +360,10 @@ def _fast_local_sessions_count(eid: str, adapter: CliEngineAdapter, exe: str) ->
         rc, out, _ = _run_quick_cmd(_wrap_windows_argv([exe, "conversations", "list", "--limit", "50"]), exe_path=exe, timeout=6.0)
         if rc == 0 and out.strip():
             return len(_parse_agy_conversations_list_text(out, limit=50))
+        return 0
+    if eid == "grok" and isinstance(adapter, GrokAdapter):
+        # Grok CLI 的 `grok sessions list` 同步子进程耗时 ~5.76s；探测热路径跳过，
+        # 保留 `GrokAdapter.list_local_sessions()` 供「挂接会话」弹窗按需调用。
         return 0
     return len(adapter.list_local_sessions(limit=50, exe_path=exe))
 
@@ -240,14 +410,66 @@ def _apply_cfg_overlay(row: dict[str, Any], ecfg: dict[str, Any], eid: str) -> d
     out["costTier"] = ct_val if ct_val in {"low", "medium", "high"} else ""
     with _QUOTA_CACHE_LOCK:
         qhit = _QUOTA_CACHE.get(eid)
-        if qhit and (time.monotonic() - qhit[0]) < _QUOTA_TTL_SEC * 2 and "quota" not in out:
+        if qhit and (time.monotonic() - qhit[0]) < _QUOTA_STALE_MAX_SEC and "quota" not in out:
             out["quota"] = dict(qhit[1])
     return out
 
 
+def _schedule_probe_refresh(
+    eid: str,
+    cache_key: str,
+    *,
+    include_quota: bool = False,
+) -> bool:
+    """按引擎去重拉起最多 1 个后台守护线程（持 `_engine_probe_lock(eid)`）异步刷新探测快照；失败后进入冷却。"""
+    key = str(eid or "").strip().lower()
+    if not key:
+        return False
+    now = time.monotonic()
+    with _BG_REFRESH_LOCK:
+        if key in _PROBE_REFRESHING:
+            return True
+        fail_at = _PROBE_REFRESH_FAIL_AT.get(key)
+        if fail_at is not None and (now - fail_at) < _BG_REFRESH_FAIL_COOLDOWN_SEC:
+            return False
+        _PROBE_REFRESHING.add(key)
+
+    def _worker() -> None:
+        succeeded = False
+        try:
+            with _engine_probe_lock(key):
+                with _PROBE_CACHE_LOCK:
+                    cur = _PROBE_CACHE.get(cache_key)
+                    if cur and (time.monotonic() - cur[0]) < _PROBE_TTL_SEC:
+                        succeeded = True
+                        return
+                res = probe_engine(key, force=True, include_quota=include_quota)
+                if isinstance(res, dict):
+                    succeeded = True
+        except Exception:
+            succeeded = False
+        finally:
+            with _BG_REFRESH_LOCK:
+                _PROBE_REFRESHING.discard(key)
+                if succeeded:
+                    _PROBE_REFRESH_FAIL_AT.pop(key, None)
+                else:
+                    _PROBE_REFRESH_FAIL_AT[key] = time.monotonic()
+
+    threading.Thread(target=_worker, name=f"cli-probe-swr-{key}", daemon=True).start()
+    return True
+
+
 def invalidate_engine_probe_cache(engine_id: str = "") -> None:
-    """清理指定（或全部）外部 CLI 引擎的探测缓存，确保登录/登出/401 失效后 UI 立即刷新。"""
+    """清理指定（或全部）外部 CLI 引擎的探测缓存与后台刷新失败冷却，确保登录/登出/401 失效后 UI 立即刷新。"""
     eid = str(engine_id or "").strip().lower()
+    with _BG_REFRESH_LOCK:
+        if not eid:
+            _PROBE_REFRESH_FAIL_AT.clear()
+            _QUOTA_REFRESH_FAIL_AT.clear()
+        else:
+            _PROBE_REFRESH_FAIL_AT.pop(eid, None)
+            _QUOTA_REFRESH_FAIL_AT.pop(eid, None)
     with _PROBE_CACHE_LOCK:
         if not eid:
             _PROBE_CACHE.clear()
@@ -259,6 +481,11 @@ def invalidate_engine_probe_cache(engine_id: str = "") -> None:
 def probe_engine(engine_id: str, *, force: bool = False, include_quota: bool = False) -> dict[str, Any]:
     cfg = load_config()
     eid = str(engine_id or "").strip().lower()
+    if force:
+        with _BG_REFRESH_LOCK:
+            _PROBE_REFRESH_FAIL_AT.pop(eid, None)
+            if include_quota:
+                _QUOTA_REFRESH_FAIL_AT.pop(eid, None)
     meta = dict(_ENGINE_META.get(eid) or {"id": eid, "name": eid, "vendor": "Custom", "shortBadge": eid[:8], "icon": "▸"})
     ecfg = (cfg.get("engines") or {}).get(eid) or {}
     if not ecfg:
@@ -274,8 +501,12 @@ def probe_engine(engine_id: str, *, force: bool = False, include_quota: bool = F
         cur_now = time.monotonic()
         with _PROBE_CACHE_LOCK:
             hit = _PROBE_CACHE.get(cache_key)
-            if not hit or (cur_now - hit[0]) >= _PROBE_TTL_SEC:
+            if not hit:
                 return None
+            age = cur_now - hit[0]
+            if age >= _PROBE_STALE_MAX_SEC:
+                return None
+            is_stale = age >= _PROBE_TTL_SEC
             base_snapshot = dict(hit[1])
         cached = _apply_cfg_overlay(base_snapshot, ecfg, eid)
         if eid == "workbuddy" and cached.get("installed"):
@@ -283,11 +514,14 @@ def probe_engine(engine_id: str, *, force: bool = False, include_quota: bool = F
             fresh_auth = WorkBuddyAdapter().check_auth_status(str(cached.get("executablePath") or ""))
             if fresh_auth is not None:
                 cached["authStatus"] = fresh_auth
+        if is_stale:
+            _schedule_probe_refresh(eid, cache_key, include_quota=include_quota)
         if include_quota and cached.get("installed"):
-            adapter_q = get_adapter(eid, cfg)
-            q = _cached_quota(eid, adapter_q, cached["executablePath"], force=False)
-            if q is not None:
-                cached["quota"] = q
+            if not (is_stale and "quota" in cached):
+                adapter_q = get_adapter(eid, cfg)
+                q = _cached_quota(eid, adapter_q, cached["executablePath"], force=False)
+                if q is not None:
+                    cached["quota"] = q
         return cached
 
     fast_hit = _try_cache_hit()
@@ -336,7 +570,7 @@ def probe_engine(engine_id: str, *, force: bool = False, include_quota: bool = F
         if quota is None and installed:
             with _QUOTA_CACHE_LOCK:
                 qhit = _QUOTA_CACHE.get(eid)
-                if qhit and (now - qhit[0]) < _QUOTA_TTL_SEC * 2:
+                if qhit and (now - qhit[0]) < _QUOTA_STALE_MAX_SEC:
                     quota = dict(qhit[1])
 
         base_row = {
@@ -664,84 +898,9 @@ def build_runtime_context_preamble(
     return "\n".join(lines) + "\n\n"
 
 
-_WAIT_CAPABLE_TOOLS = frozenset({
-    # Modot Local MCP 长等待/协作工具
-    "modot_wait_for_conversations",
-    "modot_fork_conversation",
-    "modot_send_to_conversation",
-    "modot_create_project",
-    "modot_create_subtask",
-    "modot_create_scheduled_task",
-    "modot_delete_scheduled_task",
-    "modot_delegate_plugin_worker",
-    # 外部官方 CLI 原生长耗时命令 / 子代理 / 工作流 / 调度工具
-    "run_command",
-    "run_in_terminal",
-    "bash",
-    "shell",
-    "exec",
-    "exec_command",
-    "execute_command",
-    "terminal",
-    "powershell",
-    "cmd",
-    "command_status",
-    "run_workflow",
-    "invoke_subagent",
-    "swarm",
-    "schedule",
-    "task",
-    "agent",
-    "call_subagent",
-    "dispatch_agent",
-})
-
-# 调用本身可能瞬间返回 completed，但随后主 CLI 会在后台静默等待子代理/后台任务/定时器回执的工具集合
-_ASYNC_BACKGROUND_TOOLS = frozenset({
-    "invoke_subagent",
-    "run_workflow",
-    "swarm",
-    "schedule",
-    "task",
-    "agent",
-    "call_subagent",
-    "dispatch_agent",
-    "modot_fork_conversation",
-    "modot_send_to_conversation",
-    "modot_create_subtask",
-    "modot_delegate_plugin_worker",
-})
-
 _POST_EXIT_STDOUT_DRAIN_SEC = 1.2
 _POST_RESULT_EXIT_GRACE_SEC = 2.5
 _LIVENESS_CPU_DELTA_MIN_SEC = 0.25
-
-
-def _normalize_tool_name(tool_name: str) -> str:
-    raw = str(tool_name or "").strip().lower()
-    if not raw:
-        return ""
-    for prefix in ("mcp__modot__", "modot.", "modot:", "modot/", "default_api:", "functions."):
-        if raw.startswith(prefix):
-            raw = raw[len(prefix):]
-    return raw
-
-
-def _is_wait_capable_tool(tool_name: str) -> bool:
-    return _normalize_tool_name(tool_name) in _WAIT_CAPABLE_TOOLS
-
-
-def _is_async_background_tool(tool_name: str, args: dict[str, Any] | None = None, detail: str = "") -> bool:
-    norm = _normalize_tool_name(tool_name)
-    if norm in _ASYNC_BACKGROUND_TOOLS:
-        return True
-    if norm in {"run_command", "run_in_terminal", "bash", "shell", "exec", "exec_command"}:
-        if isinstance(args, dict) and (args.get("run_in_background") or args.get("IsDaemon")):
-            return True
-        low_d = (detail or "").lower()
-        if "running as a background task" in low_d or "background task" in low_d:
-            return True
-    return False
 
 
 def _parse_ps_cputime_sec(raw: str) -> float | None:
@@ -1379,6 +1538,36 @@ class _CliTurnState:
         return is_term
 
 
+def _is_oneshot_subtask_conversation(conversation_id: str) -> bool:
+    """只读检测给定会话是否为一次性 `subtaskOf` 子任务（无法接收二轮追问，绝不占常驻暖池槽位与 ~200MB 内存）。"""
+    cid = str(conversation_id or "").strip()
+    if not cid:
+        return False
+    try:
+        reg = W.registry()
+        threads = reg.get("threads") if isinstance(reg, dict) else None
+        th = threads.get(cid) if isinstance(threads, dict) else None
+        if isinstance(th, dict) and bool(th.get("subtaskOf")):
+            return True
+    except Exception:
+        pass
+    for base_dir in (
+        W.home() / "runs" / cid,
+        Path(os.environ.get("HARNESS_RUN_DIR", "")) if os.environ.get("HARNESS_RUN_DIR") else None,
+    ):
+        if base_dir is None:
+            continue
+        try:
+            sf = base_dir / "session.json"
+            if sf.is_file():
+                sdata = W.read(sf)
+                if isinstance(sdata, dict) and bool(sdata.get("subtaskOf")):
+                    return True
+        except Exception:
+            pass
+    return False
+
+
 def _try_run_agy_warm_turn(
     *,
     mcp_endpoint: str,
@@ -1391,13 +1580,23 @@ def _try_run_agy_warm_turn(
     wait_limit: float,
     wall_limit: float,
 ) -> dict[str, Any] | None:
-    """尝试通过宿主机 `/api/v2/cli-engines/warm-turn` 流式复用 AGY 常驻暖进程；不可用或要求降级时返回 None 自动回退单次子进程。"""
+    """尝试通过宿主机 `/api/v2/cli-engines/warm-turn` 流式复用常驻暖进程；不可用或要求降级时先止损服务端再回退 oneshot。"""
     import http.client
     from urllib.parse import urlparse
 
     base = str(mcp_endpoint or "").strip().rstrip("/")
     if not base.endswith("/mcp-call") or not mcp_token:
         return None
+    if should_stop and should_stop():
+        return {
+            "warmHit": False,
+            "rc": -1,
+            "stopped": True,
+            "timedOut": False,
+            "timeoutKind": "",
+            "stderrLines": [],
+        }
+
     root_url = base[: -len("/mcp-call")]
     turn_u = urlparse(root_url + "/warm-turn")
     stop_u = urlparse(root_url + "/warm-stop")
@@ -1405,66 +1604,26 @@ def _try_run_agy_warm_turn(
     port = turn_u.port or (443 if turn_u.scheme == "https" else 80)
     turn_path = turn_u.path or "/api/v2/cli-engines/warm-turn"
     stop_path = stop_u.path or "/api/v2/cli-engines/warm-stop"
+    raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    conv_id = str(payload.get("conversationId") or "")
+    engine_id = str(payload.get("engineId") or "agy")
 
-    conn: http.client.HTTPConnection | None = None
-    try:
-        conn = http.client.HTTPConnection(host, port, timeout=15.0)
-        raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        conn.request(
-            "POST",
-            turn_path,
-            body=raw_body,
-            headers={
-                "Content-Type": "application/json; charset=utf-8",
-                "X-Modot-Mcp-Token": mcp_token,
-            },
-        )
-        resp = conn.getresponse()
-        if resp.status != 200:
-            conn.close()
-            return None
-        first_raw = resp.readline()
-        if not first_raw:
-            conn.close()
-            return None
-        try:
-            first_meta = json.loads(first_raw.decode("utf-8", errors="replace").strip())
-        except ValueError:
-            conn.close()
-            return None
-        if not isinstance(first_meta, dict) or not first_meta.get("_modot_warm"):
-            conn.close()
-            return None
-        if first_meta.get("fallback"):
-            conn.close()
-            return None
-    except Exception:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
-        return None
+    conn_lock = threading.Lock()
+    conn_box: list[Any] = [None]
+    resp_box: list[Any] = [None]
+    sock_box: list[Any] = [None]
+    stop_sent = [False]
 
-    warm_hit = bool(first_meta.get("warmHit"))
-    warm_pid = int(first_meta.get("pid") or 0) or None
-    liveness = _CliLivenessTracker(pid=warm_pid, cwd=str(payload.get("cwd") or ""), started_mono=started_at)
-    # 关键修复：服务端响应带 `Connection: close` 时，Python `conn.getresponse()` 会把 `conn.sock` 置为 None，
-    # 并将带 15s 超时的真实底层 socket 移交给 `resp.fp.raw._sock`；必须清掉该 socket 的超时，
-    # 否则模型长思考超过 15 秒就会被误判为 TimeoutError 导致 rc=-1。
-    resp_sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
-    for sk in (resp_sock, conn.sock):
-        if sk is not None:
-            try:
-                sk.settimeout(None)
-            except OSError:
-                pass
-
+    warm_hit_box = [False]
+    warm_pid_box: list[int | None] = [None]
+    warm_ready = [False]
+    connected_200 = [False]
+    http_rejected = [False]
+    fallback_reason = [""]
+    bad_protocol = [False]
     end_meta: dict[str, Any] = {}
     stderr_lines: list[str] = []
     stream_exc: list[str] = []
-    stop_sent = [False]
-    conv_id = str(payload.get("conversationId") or "")
 
     def _fire_warm_stop() -> None:
         stop_sent[0] = True
@@ -1474,7 +1633,7 @@ def _try_run_agy_warm_turn(
                 "POST",
                 stop_path,
                 body=json.dumps(
-                    {"conversationId": conv_id, "engineId": str(payload.get("engineId") or "agy")},
+                    {"conversationId": conv_id, "engineId": engine_id},
                     ensure_ascii=False,
                 ).encode("utf-8"),
                 headers={
@@ -1486,20 +1645,64 @@ def _try_run_agy_warm_turn(
             sc.close()
         except Exception:
             pass
-        try:
-            resp.close()
-        except Exception:
-            pass
-        for sk in (resp_sock, getattr(conn, "sock", None)):
+        with conn_lock:
+            r_cur = resp_box[0]
+            c_cur = conn_box[0]
+            s_cur = sock_box[0]
+        if r_cur is not None:
+            try:
+                r_cur.close()
+            except Exception:
+                pass
+        for sk in (s_cur, getattr(c_cur, "sock", None)):
             if sk is not None:
                 try:
                     sk.close()
                 except Exception:
                     pass
+        if c_cur is not None:
+            try:
+                c_cur.close()
+            except Exception:
+                pass
+
+    liveness = _CliLivenessTracker(pid=None, cwd=str(payload.get("cwd") or ""), started_mono=started_at)
 
     def _read_stream() -> None:
-        nonlocal warm_hit
         try:
+            conn = http.client.HTTPConnection(host, port, timeout=15.0)
+            with conn_lock:
+                conn_box[0] = conn
+            conn.request(
+                "POST",
+                turn_path,
+                body=raw_body,
+                headers={
+                    "Content-Type": "application/json; charset=utf-8",
+                    "X-Modot-Mcp-Token": mcp_token,
+                },
+            )
+            resp = conn.getresponse()
+            with conn_lock:
+                resp_box[0] = resp
+            if resp.status != 200:
+                http_rejected[0] = True
+                return
+            connected_200[0] = True
+            # 关键修复：服务端响应带 `Connection: close` 时，Python `conn.getresponse()` 会把 `conn.sock` 置为 None，
+            # 并将带建连超时的底层 socket 移交给 `resp.fp.raw._sock`；在读取首行前立刻清掉超时，
+            # 既防止 Codex 27s 慢握手或模型长思考触发 15s TimeoutError，也防止回退 oneshot 造成双执行竞态。
+            resp_sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+            with conn_lock:
+                sock_box[0] = resp_sock
+            for sk in (resp_sock, conn.sock):
+                if sk is not None:
+                    try:
+                        sk.settimeout(None)
+                    except OSError:
+                        pass
+
+            saw_warm_protocol = False
             while True:
                 raw_b = resp.readline()
                 if not raw_b:
@@ -1513,6 +1716,25 @@ def _try_run_agy_warm_turn(
                     except ValueError:
                         ctrl = None
                     if isinstance(ctrl, dict):
+                        if ctrl.get("_modot_warm_starting"):
+                            saw_warm_protocol = True
+                            if ctrl.get("pid"):
+                                warm_pid_box[0] = int(ctrl["pid"])
+                            if "warmHit" in ctrl:
+                                warm_hit_box[0] = bool(ctrl["warmHit"])
+                            state.touch_activity()
+                            continue
+                        if ctrl.get("_modot_warm"):
+                            saw_warm_protocol = True
+                            if ctrl.get("fallback"):
+                                fallback_reason[0] = str(ctrl["fallback"])
+                                break
+                            warm_hit_box[0] = bool(ctrl.get("warmHit"))
+                            if ctrl.get("pid"):
+                                warm_pid_box[0] = int(ctrl["pid"])
+                            warm_ready[0] = True
+                            state.touch_activity()
+                            continue
                         if "_modot_warm_approval_wait" in ctrl:
                             wait_k = f"warm_appr:{ctrl.get('id', '')}"
                             with state.lock:
@@ -1529,19 +1751,22 @@ def _try_run_agy_warm_turn(
                         if ctrl.get("_modot_warm_end"):
                             end_meta.update(ctrl)
                             break
-                        if ctrl.get("_modot_warm"):
-                            warm_hit = bool(ctrl.get("warmHit"))
-                            continue
+                if not saw_warm_protocol:
+                    bad_protocol[0] = True
+                    break
                 state.consume_line(line)
         except Exception as exc:
             if not stop_sent[0]:
                 stream_exc.append(f"warm stream interrupted ({type(exc).__name__}: {exc})")
 
+    # 从 t=0 就在后台线程建连并读流，主线程每 50ms 轮询 should_stop()，彻底消除冷启与慢握手期间的停止盲区
     t_out = threading.Thread(target=_read_stream, daemon=True)
     t_out.start()
 
+    startup_limit = min(wall_limit, max(35.0 if idle_limit >= 10.0 else max(idle_limit * 2.0, 5.0), idle_limit))
     stopped = False
     timed_out = False
+    startup_timed_out = False
     timeout_kind = ""
     try:
         while t_out.is_alive():
@@ -1549,7 +1774,16 @@ def _try_run_agy_warm_turn(
                 stopped = True
                 _fire_warm_stop()
                 break
+            if warm_pid_box[0] and liveness.pid != warm_pid_box[0]:
+                liveness.pid = warm_pid_box[0]
             now_mono = time.monotonic()
+            if not warm_ready[0]:
+                if (now_mono - started_at) > startup_limit:
+                    startup_timed_out = True
+                    _fire_warm_stop()
+                    break
+                time.sleep(0.05)
+                continue
             last_act, last_wall, in_wait, got_term, term_at, _ = state.snapshot_timing()
             if got_term and term_at is not None and (now_mono - term_at) >= 1.5:
                 break
@@ -1572,13 +1806,44 @@ def _try_run_agy_warm_turn(
             time.sleep(0.05)
         t_out.join(timeout=0.8)
     finally:
-        # 若未收到正常 _modot_warm_end 且尚未显式通知停机，主动通知服务端清理孤儿暖进程
-        if not end_meta and not state.got_terminal_result and not stop_sent[0]:
+        # 若服务端已接受请求但未收到正常 _modot_warm_end 且尚未显式通知停机，主动止损清理孤儿暖进程
+        if connected_200[0] and not end_meta and not state.got_terminal_result and not stop_sent[0]:
             _fire_warm_stop()
-        try:
-            conn.close()
-        except Exception:
-            pass
+        with conn_lock:
+            c_fin = conn_box[0]
+        if c_fin is not None:
+            try:
+                c_fin.close()
+            except Exception:
+                pass
+
+    if stopped:
+        return {
+            "warmHit": warm_hit_box[0],
+            "rc": -1,
+            "stopped": True,
+            "timedOut": False,
+            "timeoutKind": "",
+            "stderrLines": stderr_lines,
+        }
+    if end_meta.get("aborted") and not timed_out:
+        return {
+            "warmHit": warm_hit_box[0],
+            "rc": -1,
+            "stopped": True,
+            "timedOut": False,
+            "timeoutKind": "",
+            "stderrLines": stderr_lines,
+        }
+    if http_rejected[0]:
+        return None
+    # 任何尚未产生内容前的回退（pool_full / cwd_busy / handshake 失败或超时 / 协议异常），
+    # 必先保证服务端已收到 warm-stop 止损（杜绝 Codex 慢握手回退 oneshot 的双执行竞态）再返回 None。
+    no_content_yet = (not state.got_terminal_result) and (state.first_event_at is None) and (not end_meta)
+    if fallback_reason[0] or bad_protocol[0] or startup_timed_out or (not warm_ready[0] and no_content_yet):
+        if connected_200[0] and not stop_sent[0]:
+            _fire_warm_stop()
+        return None
 
     if stream_exc:
         stderr_lines.extend(stream_exc)
@@ -1587,8 +1852,6 @@ def _try_run_agy_warm_turn(
         stderr_lines.extend(str(x) for x in end_meta["stderr"] if x)
     if end_meta.get("error"):
         stderr_lines.append(str(end_meta["error"]))
-    if end_meta.get("aborted") and not timed_out:
-        stopped = True
 
     if end_meta.get("ok") is True:
         rc = 0
@@ -1600,7 +1863,7 @@ def _try_run_agy_warm_turn(
         rc = -1
 
     return {
-        "warmHit": warm_hit,
+        "warmHit": warm_hit_box[0],
         "rc": rc,
         "stopped": stopped,
         "timedOut": timed_out,
@@ -1743,6 +2006,7 @@ def run_cli_turn(
     warm_result: dict[str, Any] | None = None
     _warm_engine_enabled = (
         acp_result is None
+        and not _is_oneshot_subtask_conversation(conversation_id)
         and os.environ.get("MODOT_CLI_WARM_DISABLED") != "1"
         and (
             (
@@ -1851,8 +2115,8 @@ def run_cli_turn(
                 errors="replace",
                 bufsize=1,
                 env=env,
-                creationflags=_CREATE_NO_WINDOW,
                 start_new_session=(not IS_WINDOWS),
+                creationflags=_CREATE_NO_WINDOW,
             )
             if stdin_text is not None and proc.stdin is not None:
                 try:

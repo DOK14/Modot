@@ -82,6 +82,42 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request, 
   let panelMeta = null;
   let nativeBounds = null;
   let revision = 0;
+  let attachedHost = null;
+
+  function onHostNavigation(event, _url, inPlace, mainFrame) {
+    const isSameDoc = typeof inPlace === 'boolean' ? inPlace : Boolean(event?.isSameDocument);
+    const isMain = typeof mainFrame === 'boolean' ? mainFrame : (event?.isMainFrame !== false);
+    if (isMain && !isSameDoc) stop();
+  }
+
+  function onHostGone() {
+    stop();
+  }
+
+  function detachHost() {
+    if (attachedHost && !attachedHost.isDestroyed()) {
+      try {
+        attachedHost.webContents?.removeListener('did-start-navigation', onHostNavigation);
+        attachedHost.webContents?.removeListener('render-process-gone', onHostGone);
+        attachedHost.removeListener('closed', onHostGone);
+      } catch {}
+    }
+    attachedHost = null;
+  }
+
+  function attachHost() {
+    const host = getWindow?.();
+    if (!host || host.isDestroyed()) {
+      detachHost();
+      return;
+    }
+    if (attachedHost === host) return;
+    detachHost();
+    attachedHost = host;
+    host.webContents?.on('did-start-navigation', onHostNavigation);
+    host.webContents?.on('render-process-gone', onHostGone);
+    host.on('closed', onHostGone);
+  }
 
   function useNativeMacPanel() {
     return Boolean(
@@ -268,6 +304,7 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request, 
   }
 
   function create() {
+    attachHost();
     const win = new BrowserWindow({
       width,
       height,
@@ -479,6 +516,7 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request, 
   }
 
   function stop() {
+    detachHost();
     const prevTarget = current.targetId;
     pause();
     if (prevTarget.startsWith('mac:') && macDesktopHost?.stopStream) {
@@ -625,6 +663,7 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request, 
     }
     clearAutoShow();
     if (useNativeMacPanel()) {
+      attachHost();
       const wasShowing = showing;
       const rect = computeTargetRect({ dodgePoint: false });
       const payload = buildHeaderPayload(!hasPicture && !sampling);
@@ -719,6 +758,7 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request, 
     const active = Boolean(body?.active && focus?.active && focus?.stage !== 'cleared' && isExternalWin);
 
     if (op === 'toggle') {
+      attachHost();
       if (showing && (useNativeMacPanel() || (popup && !popup.isDestroyed()))) {
         pinned = false;
         dismissedKey = `${conversationId}:${runId || targetId}`;
@@ -746,6 +786,7 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request, 
         if (current.active || showing) stop();
         return status();
       }
+      attachHost();
       const prevTarget = current.targetId;
       const switchedTarget = Boolean(prevTarget && prevTarget !== targetId);
       current = {

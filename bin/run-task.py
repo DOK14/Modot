@@ -54,8 +54,8 @@ APP = Path(__file__).resolve().parent.parent
 #   为什么不干脆把符号换成 ASCII：符号是有用的（★ 标重点、⇒ 标因果），
 #   削符号是让内容将就环境；修编码是让环境适应内容。
 try:
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
 except Exception:                    # 被重定向成不可配置的对象时，静默跳过
     pass
 sys.path.insert(0, str(APP))
@@ -380,7 +380,7 @@ def _resume_input_scope(prior_config, *, native_l0, scheduled_new_task, delegati
     return same_delegation, fresh_native
 
 
-def _prepare_run_context(a, provider):
+def _prepare_run_context(a, provider, *, should_stop=None, probe_timeout: float = 4.0, negative_ttl: float = 900.0):
     """Resolve the provider window and prepare per-run compaction settings."""
     from loop import execution_policy
     from loop.context_manager import provider_capability_limit
@@ -391,17 +391,23 @@ def _prepare_run_context(a, provider):
     api_window = provider_capability_limit(provider, "totalContextTokens")
     input_ceiling = provider_capability_limit(provider, "maxInputTokens")
     output_limit = getattr(provider, "model_output_limit", None)
-    if not api_window or not output_limit:
+    stopped_before_probe = bool(should_stop and should_stop())
+    if (not api_window or not output_limit) and not stopped_before_probe:
+        eff_timeout = min(3.0, float(probe_timeout)) if api_window else float(probe_timeout)
+        probe_kw = {"allow_input_hint": not input_ceiling, "negative_ttl": float(negative_ttl)}
+        if should_stop is not None:
+            probe_kw["should_stop"] = should_stop
         window, output = probe_limits(
             getattr(provider, "base_url", ""), getattr(provider, "api_key", ""),
-            getattr(provider, "model", ""), timeout=3.0 if api_window else 20.0,
-            allow_input_hint=not input_ceiling,
+            getattr(provider, "model", ""), timeout=eff_timeout,
+            **probe_kw,
         )
-        api_window = api_window or window or 0
-        if not output_limit and output:
-            provider.model_output_limit = output
-            if getattr(provider, "max_tokens", 0) > output:
-                provider.max_tokens = output
+        if not (should_stop and should_stop()):
+            api_window = api_window or window or 0
+            if not output_limit and output:
+                provider.model_output_limit = output
+                if getattr(provider, "max_tokens", 0) > output:
+                    provider.max_tokens = output
     if int(getattr(a, "ctx", 0) or 0) <= 0:
         try:
             configured_window = int(config.get("context_limit") or 0)
@@ -901,14 +907,24 @@ def _publish_cli_outcome(a, _sess, out, r, t0, _need_human):
     return ok
 
 
-def _complete_cli_exit(a, _sess, r, trace, out, *, scoped, _scope_bad, ok):
+def _complete_cli_exit(a, _sess, r, trace, out, *, scoped, _scope_bad, ok, skip_render: bool = False):
     """Save the final receipts before returning the CLI exit status."""
     _write_summary(getattr(_sess, "dir", ""), r, trace, a)
-    _post(trace, out.parent, _sess if scoped else None)
+    _post(trace, out.parent, _sess if scoped else None, skip_render=skip_render)
     if _scope_bad:
         print("⚠ 这一轮越界了（rc=5）：%d 个文件在范围外" % len(_scope_bad))
         return 5
     return 0 if ok else 1
+
+
+def _retire_interrupt_file(run_dir: Path) -> None:
+    """归档清理 interrupt.json → interrupt.used.json，避免外部 CLI 未消费导致后续切回原生 API 被历史旧插话污染。"""
+    ip = Path(run_dir) / "interrupt.json"
+    if ip.exists():
+        try:
+            ip.replace(Path(run_dir) / "interrupt.used.json")
+        except OSError:
+            pass
 
 
 _HANDOFF_HOST_TAIL_MARKERS = (
@@ -1051,6 +1067,7 @@ def _execute_external_cli_engine(
     )
     if _runtime is None:
         return 7
+    _retire_interrupt_file(_run_dir)
 
     _sess = Session(_run_dir, on_event=lambda row: print(fmt_event(row)))
     _sess.run_id = _runtime["run_id"]
@@ -1407,6 +1424,7 @@ def _execute_external_cli_engine(
     step_action_ids: dict[str, str] = {}
     step_action_meta: dict[str, dict] = {}
     step_captured: set[str] = set()
+    steer_boundary_hit = {"v": False}
 
     def _on_ir(ev: dict) -> None:
         etype = ev.get("type")
@@ -1524,6 +1542,8 @@ def _execute_external_cli_engine(
                     **({"error": detail[:600]} if not ok_flag and detail else {}),
                 )
                 actions_log.append(row if isinstance(row, dict) else {"act": "tool", "action_id": aid, "tool": eff_tool, "summary": eff_summary, "out": detail, "ok": ok_flag})
+                if not step_action_ids and (_watch.after_turn() or _watch.immediate()):
+                    steer_boundary_hit["v"] = True
             return
         if etype == "message":
             txt = str(ev.get("text") or "")
@@ -1531,8 +1551,12 @@ def _execute_external_cli_engine(
                 thought_state["in_stream"] = False
                 thought_state["last_was_delta"] = False
                 streamed_msg_chunks.append(txt)
-                # 必须带 turn=1 与终稿 say(turn=1) 对齐，让前端原位收尾而非重复渲染第二条回复
-                _sess.emit("agent_message_chunk", role="executor", turn=1, text=txt[:2000])
+                # 必须带 turn=1 与终稿 say(turn=1) 对齐，让前端原位收尾而非重复渲染第二条回复；
+                # 超长增量按 2000 字循环分片发出，避免静默截断。
+                for offset in range(0, len(txt), 2000):
+                    chunk = txt[offset : offset + 2000]
+                    if chunk:
+                        _sess.emit("agent_message_chunk", role="executor", turn=1, text=chunk)
             return
         if etype == "usage":
             _sess.emit(
@@ -1563,7 +1587,19 @@ def _execute_external_cli_engine(
     max_wall_sec = float(os.environ.get("MODOT_CLI_MAX_WALL_SEC") or 7200.0)
     max_transient_retries = max(0, min(4, int(os.environ.get("MODOT_CLI_TRANSIENT_RETRIES") or 2)))
     retry_delays = (8.0, 20.0, 35.0, 50.0)
-    should_stop_fn = lambda: bool(_stop["v"] or _watch.interrupt_model())
+
+    def _should_stop_cli() -> bool:
+        if _stop["v"] or _watch.interrupt_model() or _watch.immediate():
+            return True
+        if steer_boundary_hit["v"]:
+            return True
+        if actions_log and not step_action_ids and _watch.after_turn():
+            steer_boundary_hit["v"] = True
+            return True
+        return False
+
+    should_stop_fn = _should_stop_cli
+    hard_stop_fn = lambda: bool(_stop["v"] or _watch.interrupt_model() or _watch.immediate())
 
     cur_prompt = prompt_text
     cur_resume_sid = ext_sid
@@ -1601,7 +1637,17 @@ def _execute_external_cli_engine(
             new_sid = str(res.get("externalSessionId") or "").strip()
             if new_sid:
                 cur_resume_sid = new_sid
+            if steer_boundary_hit["v"] and not res.get("ok"):
+                res = {
+                    **res,
+                    "stopped": True,
+                    "code": "interrupted",
+                    "error": "当前步骤已完成；收到插话请求，已交还控制权给下一轮调整。",
+                }
             if res.get("ok") or res.get("stopped") or retry_count >= max_transient_retries:
+                break
+            if _stop["v"] or _watch.after_turn() or _watch.immediate() or _watch.interrupt_model():
+                res = {**res, "stopped": True, "code": "interrupted", "error": "收到插话或停止请求，放弃自动重试并交还控制权。"}
                 break
             can_retry, retry_reason = CE.classify_cli_transient_failure(res)
             if not can_retry:
@@ -1633,7 +1679,7 @@ def _execute_external_cli_engine(
             step_action_ids.clear()
             sleep_until = time.monotonic() + delay_sec
             while time.monotonic() < sleep_until:
-                if should_stop_fn():
+                if _stop["v"] or _watch.after_turn() or _watch.immediate() or _watch.interrupt_model():
                     res = {**res, "stopped": True, "code": "interrupted", "error": "已在自动重试等待期间按你的请求停止。"}
                     break
                 time.sleep(0.2)
@@ -1642,6 +1688,7 @@ def _execute_external_cli_engine(
             if cur_resume_sid:
                 cur_prompt = "上一轮执行因上游瞬态波动或长静默被安全中断，请先检查当前工作区已有进度，并直接从中断处继续完成剩余任务（不要重复已完成的工作）。"
     finally:
+        _retire_interrupt_file(_run_dir)
         try:
             _think_path.write_text("", encoding="utf-8")
         except OSError:
@@ -1674,7 +1721,7 @@ def _execute_external_cli_engine(
             from loop import subtasks as _SUBTASKS
             _SUBTASKS.join(
                 _sess,
-                should_stop=should_stop_fn,
+                should_stop=hard_stop_fn,
                 cancel_pending=True,
                 timeout=10.0,
             )
@@ -1890,18 +1937,27 @@ def _execute_external_cli_engine(
             )
             # 仅在 Git 仓库确有实质源码改动且模型未主动登记 Atlas 轮次时，宿主零负担补记一条可读摘要
             if st != "failed":
-                from loop import atlas_annotations as _ATLAS_ANN
-                _ATLAS_ANN.auto_record_git_turn_if_needed(
-                    conv_id,
-                    code_res["id"],
-                    code_res["path"],
-                    task_text=clean_task_label,
-                    final_text=final_txt,
-                    changed_paths=[str(c.get("path") or "") for c in turn_changes if isinstance(c, dict)],
-                    engine_label=eid,
-                )
-        except Exception:
-            pass
+                try:
+                    from loop import atlas_annotations as _ATLAS_ANN
+                    _ATLAS_ANN.auto_record_git_turn_if_needed(
+                        conv_id,
+                        code_res["id"],
+                        code_res["path"],
+                        task_text=clean_task_label,
+                        final_text=final_text,
+                        changed_paths=[str(c.get("path") or "") for c in turn_changes if isinstance(c, dict)],
+                        engine_label=eid,
+                    )
+                except Exception as _exc_atlas:
+                    print(
+                        f"[cli-atlas] 自动补记 Atlas 轮次失败（非致命）：{type(_exc_atlas).__name__}: {_exc_atlas}",
+                        file=sys.stderr,
+                    )
+        except Exception as _exc_ch:
+            print(
+                f"[cli-change-history] 记录变更历史失败（非致命）：{type(_exc_ch).__name__}: {_exc_ch}",
+                file=sys.stderr,
+            )
 
     # 更新外部会话 ID、每引擎同步水位线与最新 Worktree/工作目录 Diff 摘要到线程注册表
     stale_sid_err = bool(
@@ -1980,8 +2036,9 @@ def _execute_external_cli_engine(
     _scope_bad = _collect_cli_changes(a, _sess, work_root)
     ok = _publish_cli_outcome(a, _sess, out, r_obj, t0, None)
     return _complete_cli_exit(
-        a, _sess, r_obj, trace, out, scoped=execution_config is not None,
-        _scope_bad=_scope_bad, ok=ok,
+        a, _sess, r_obj, trace, out,
+        scoped=bool(execution_config is not None or bound_thread),
+        _scope_bad=_scope_bad, ok=ok, skip_render=True,
     )
 
 
@@ -2068,8 +2125,13 @@ def main(argv=None) -> int:
         print("✗ %s" % (e.message if isinstance(e, _EXECUTION.W.Problem) else e), file=sys.stderr)
         return 2
 
-    _cfg, _api_window, _compact_cfg, _lim = _prepare_run_context(a, prov)
+    _cfg: dict = {}
+    _api_window = 0
+    _compact_cfg: dict = {}
+    _lim = 0
     _compact_at = 0
+    _managed_child = False
+    _watch = None
 
     # ── 会话落盘 + 续跑 ──
     #    ★ 每一条事件立刻写一行、每轮存一次 msgs。这两件事就是"看得见"和"接得上"的地基。
@@ -2104,14 +2166,21 @@ def main(argv=None) -> int:
 
     def _prepare_session_provider(session, provider):
         """Apply the run configuration and connect the session to its model provider."""
-        session.context_compaction_enabled = not a.no_compact
-        session.request_context_limit = _lim
-        session.context_user_limit = int(getattr(a, 'ctx', 0) or 0)
+        nonlocal _cfg, _api_window, _compact_cfg, _lim, _managed_child, _watch
+        # 先发出 L1 run_config 并初始化 StopWatch，再进行短超时窗口探测（探测前后与探测期间均响应停止信号）。
         session.emit(
             "run_config", run_id=_runtime["run_id"],
             crew=_execution_config["crew"] if _execution_config else 'l0',
             requestedRoles={"planner": False, "executor": True, "reviewer": False},
         )
+        _managed_child, _watch = _prepare_cli_stop_watch(session, _execution_config)
+        _probe_stop = lambda: bool(_stop["v"] or _watch.immediate())
+        _cfg, _api_window, _compact_cfg, _lim = _prepare_run_context(
+            a, provider, should_stop=_probe_stop, probe_timeout=4.0, negative_ttl=900.0,
+        )
+        session.context_compaction_enabled = not a.no_compact
+        session.request_context_limit = _lim
+        session.context_user_limit = int(getattr(a, 'ctx', 0) or 0)
         if _execution_config is not None:
             session.request_context_limit = _lim
             _EXECUTION.begin(session, _execution_config, work_root, entry='native_l0' if _drafting else None)
@@ -2380,7 +2449,8 @@ def main(argv=None) -> int:
     #   让人分不清这一轮到底按哪个判。判据只在一处说（上面的 if/else 分支）。
     print("-" * 60)
 
-    _managed_child, _watch = _prepare_cli_stop_watch(_sess, _execution_config)
+    if _watch is None:
+        _managed_child, _watch = _prepare_cli_stop_watch(_sess, _execution_config)
 
     _display, _prepared_parts, _message_attachments, _user_event = _record_cli_submission(
         a, _sess, task, _asked_before=_asked_before, _native_l0=_native_l0, _iw=_iw,
@@ -2748,7 +2818,7 @@ def main(argv=None) -> int:
     ok = _publish_cli_outcome(a, _sess, out, r, t0, _need_human)
 
     return _complete_cli_exit(
-        a, _sess, r, trace, out, scoped=_execution_config is not None,
+        a, _sess, r, trace, out, scoped=bool(_execution_config is not None or _bound_thread),
         _scope_bad=_scope_bad, ok=ok,
     )
 
@@ -2902,33 +2972,35 @@ def _write_summary(sess_dir, r: dict,
 
 
 # 将本轮 trace 和已生成的报告交给后处理，作用范围按受控会话确定。
-def _post(trace: Path | None, workdir: Path, scoped_session=None) -> None:
+def _post(trace: Path | None, workdir: Path, scoped_session=None, *, skip_render: bool = False) -> None:
     import subprocess
     try:
-        rep = workdir / "report.html"
-        cmd = core_command("render.py")
-        if trace and trace.exists():
+        if not skip_render and trace and trace.exists():
+            rep = workdir / "report.html"
+            cmd = core_command("render.py")
             cmd += ["--trace", str(trace)]
-        ben = workdir / "benni-model.md" if scoped_session is None else None
-        if scoped_session is None and not ben.exists():
-            ben = workdir / "benni.md"
-        if ben is not None and ben.exists():
-            cmd += ["--benni", str(ben)]
-        cmd += ["--out", str(rep)]
-        pr = subprocess.run(cmd, capture_output=True, text=True,
-                            encoding="utf-8", errors="replace")
-        if rep.exists():
-            print("  报告：%s" % rep)
-        else:
-            print("  （没渲染出来：%s）" % ((pr.stderr or pr.stdout) or "").strip()[:90])
+            ben = workdir / "benni-model.md" if scoped_session is None else None
+            if scoped_session is None and not ben.exists():
+                ben = workdir / "benni.md"
+            if ben is not None and ben.exists():
+                cmd += ["--benni", str(ben)]
+            cmd += ["--out", str(rep)]
+            pr = subprocess.run(cmd, capture_output=True, text=True,
+                                encoding="utf-8", errors="replace")
+            if rep.exists():
+                print("  报告：%s" % rep)
+            else:
+                print("  （没渲染出来：%s）" % ((pr.stderr or pr.stdout) or "").strip()[:90])
 
-        pb = subprocess.run(core_command("board.py"),
-                            capture_output=True, text=True,
-                            encoding="utf-8", errors="replace")
-        if (ROOT / "runs" / "index.html").exists():
-            print("  看板：%s" % (ROOT / "runs" / "index.html"))
-        else:
-            print("  （看板没刷新：%s）" % ((pb.stderr or pb.stdout) or "").strip()[:90])
+        # 桌面托管会话跳过每轮同步 board.py 全盘扫描与无锁覆写 index.html。
+        if scoped_session is None:
+            pb = subprocess.run(core_command("board.py"),
+                                capture_output=True, text=True,
+                                encoding="utf-8", errors="replace")
+            if (ROOT / "runs" / "index.html").exists():
+                print("  看板：%s" % (ROOT / "runs" / "index.html"))
+            else:
+                print("  （看板没刷新：%s）" % ((pb.stderr or pb.stdout) or "").strip()[:90])
     except Exception as e:                       # 这一步不许带崩主流程
         print("  （渲染/看板出错，不影响跑出来的结果：%s）" % e)
 

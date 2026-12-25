@@ -374,15 +374,46 @@ class WorkBuddyAdapter(CliEngineAdapter):
                 events.append(ir_thought(str(txt), delta=is_delta))
             return events
         if etype in {"tool_use", "tool_call", "tool_result"}:
+            subtype = str(obj.get("subtype") or "").strip().lower()
+            status_low = str(obj.get("status") or "").strip().lower()
             tname = str(obj.get("name") or obj.get("tool") or etype)
-            inp = obj.get("input") if isinstance(obj.get("input"), dict) else None
+            raw_inp = obj.get("input") if "input" in obj else obj.get("arguments")
+            if isinstance(raw_inp, str):
+                try:
+                    raw_inp = json.loads(raw_inp)
+                except ValueError:
+                    pass
+            inp = raw_inp if isinstance(raw_inp, dict) else None
+            done = (
+                etype == "tool_result"
+                or subtype in {"completed", "failed", "done", "error"}
+                or status_low in {"completed", "failed", "done", "error"}
+            )
+            ok_flag = not bool(
+                obj.get("is_error")
+                or obj.get("error")
+                or subtype in {"failed", "error"}
+                or status_low in {"failed", "error"}
+            )
+            if done:
+                self._streamed_thinking = False
+            detail_raw = (
+                obj.get("output") or obj.get("result") or obj.get("error") or raw_inp or ""
+                if done
+                else (raw_inp or obj.get("output") or "")
+            )
+            detail_txt = (
+                json.dumps(detail_raw, ensure_ascii=False)[:2000]
+                if isinstance(detail_raw, (dict, list))
+                else str(detail_raw)[:2000]
+            )
             events.append(ir_step(
                 _human_tool_title(tname, inp, prefix="WorkBuddy · "),
                 kind=_classify_tool_kind(tname),
-                state="completed" if etype == "tool_result" else "running",
-                detail=json.dumps(obj.get("input") or obj.get("output") or "", ensure_ascii=False)[:2000],
-                step_id=str(obj.get("id") or obj.get("tool_use_id") or ""),
-                ok=not bool(obj.get("error")),
+                state=("completed" if ok_flag else "failed") if done else "running",
+                detail=detail_txt,
+                step_id=str(obj.get("id") or obj.get("call_id") or obj.get("tool_call_id") or obj.get("tool_use_id") or ""),
+                ok=ok_flag,
                 tool=tname,
                 args=inp,
             ))

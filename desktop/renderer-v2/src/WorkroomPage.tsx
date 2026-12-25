@@ -3,7 +3,6 @@ import { useUiLanguage } from "./UiLanguage";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  reconcileReceipts,
   api,
   workbenchBootstrapPath,
   wsPath,
@@ -216,17 +215,6 @@ function WorkbenchApp({
     window.addEventListener("workbench-storage-error", warn);
     return () => window.removeEventListener("workbench-storage-error", warn);
   }, []);
-  useEffect(() => {
-    // 写请求的回复可能未确认；核对原回执并显示提示，避免用户误判结果后直接重做。
-    if (!visible) return;
-    const check = () =>
-      reconcileReceipts().then((notes) => {
-        if (notes.length) setError(notes.join("\n"));
-      });
-    check();
-    const timer = setInterval(check, 5000);
-    return () => clearInterval(timer);
-  }, [visible]);
   const legacyDraft = useWorkroomLegacyDraft(initialWorkspaceId, ui.workspaceId, ui.threadId);
   useEffect(() => {
     persistWindowTabs(initialWorkspaceId,primary,tabs);

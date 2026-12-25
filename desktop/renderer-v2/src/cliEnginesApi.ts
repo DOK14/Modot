@@ -1,6 +1,6 @@
 // 外部官方 CLI 引擎（AGY / Codex / WorkBuddy / 自定义）与 Modot Local MCP 的前端 API 与辅助方法。
-import { useQuery } from "@tanstack/react-query";
-import { api, queryString } from "./client";
+import { useQuery, type QueryClient } from "@tanstack/react-query";
+import { api, APIError, queryString } from "./client";
 import type { Conversation, EngineBinding } from "./generated";
 
 export type CliModelOption = {
@@ -283,12 +283,58 @@ export type CliLocalSessionPreview = {
   error?: string;
 };
 
+export type CliEngineQuota = CliQuotaInfo;
+
+export type CliEngineQuotaResponse = {
+  ok: boolean;
+  engineId: string;
+  quota: CliQuotaInfo | null;
+  stale?: boolean;
+  refreshing?: boolean;
+};
+
+export function engineSupportsQuota(
+  eng?: Pick<CliEngineInfo, "id" | "installed" | "supportsQuotaJson"> | null,
+): boolean {
+  return Boolean(
+    eng?.installed &&
+      (eng.supportsQuotaJson || eng.id === "agy" || eng.id === "codex" || eng.id === "grok"),
+  );
+}
+
+export function cliEngineQuotaQueryKey(engineId: string) {
+  return ["cli-engines", "quota", engineId] as const;
+}
+
+export async function fetchCliEngineQuota(
+  engineId: string,
+  refresh = false,
+): Promise<CliEngineQuotaResponse> {
+  const qs = refresh ? "?refresh=1" : "";
+  try {
+    return await api<CliEngineQuotaResponse>(
+      `/api/v2/cli-engines/${queryString(engineId)}/quota${qs}`,
+    );
+  } catch (err) {
+    // 兼容旧后端（尚未提供单引擎 /quota 接口时回退到既有聚合接口）
+    if (err instanceof APIError && err.status === 404) {
+      const summary = await api<CliEnginesSummary>(
+        refresh ? "/api/v2/cli-engines?refresh=1&quota=1" : "/api/v2/cli-engines?quota=1",
+      );
+      const matched = (summary.engines ?? []).find(e => e.id === engineId);
+      return { ok: true, engineId, quota: matched?.quota ?? null };
+    }
+    throw err;
+  }
+}
+
 export function useCliEngines(enabled = true) {
   return useQuery({
     queryKey: ["cli-engines"],
     queryFn: () => api<CliEnginesSummary>("/api/v2/cli-engines"),
     enabled,
     staleTime: 60_000,
+    gcTime: 10 * 60_000,
     refetchOnWindowFocus: false,
   });
 }
@@ -299,7 +345,73 @@ export function useCliEngineQuotas(enabled = false) {
     queryFn: () => api<CliEnginesSummary>("/api/v2/cli-engines?quota=1"),
     enabled,
     staleTime: 120_000,
+    gcTime: 10 * 60_000,
     refetchOnWindowFocus: false,
+  });
+}
+
+export function useCliEngineQuota(engineId?: string | null, enabled = true) {
+  const id = (engineId ?? "").trim();
+  return useQuery({
+    queryKey: cliEngineQuotaQueryKey(id),
+    queryFn: () => fetchCliEngineQuota(id, false),
+    enabled: enabled && !!id,
+    staleTime: 120_000,
+    gcTime: 10 * 60_000,
+    refetchOnWindowFocus: false,
+    refetchInterval: query => (query.state.data?.refreshing ? 2500 : false),
+  });
+}
+
+const pendingAuthRefreshEngines = new Map<string, number>();
+let authFocusListenerInstalled = false;
+let authRefreshQueryClient: QueryClient | null = null;
+
+// 点击外部终端「登录 / 切号」后，在窗口重新获焦时主动刷新一次 auth 与目标引擎余量。
+export function scheduleCliAuthRefreshOnFocus(engineId: string, queryClient: QueryClient) {
+  authRefreshQueryClient = queryClient;
+  pendingAuthRefreshEngines.set(engineId, Date.now());
+  if (authFocusListenerInstalled || typeof window === "undefined") return;
+  authFocusListenerInstalled = true;
+  window.addEventListener("focus", () => {
+    const qc = authRefreshQueryClient;
+    if (!qc || pendingAuthRefreshEngines.size === 0) return;
+    const now = Date.now();
+    const readyIds: string[] = [];
+    for (const [eid, armedAt] of pendingAuthRefreshEngines.entries()) {
+      if (now - armedAt >= 400) {
+        readyIds.push(eid);
+        pendingAuthRefreshEngines.delete(eid);
+      }
+    }
+    if (!readyIds.length) return;
+    void refreshCliEngines(false)
+      .then(fresh => {
+        qc.setQueryData(["cli-engines"], fresh);
+      })
+      .catch(() => {
+        void qc.invalidateQueries({ queryKey: ["cli-engines"] });
+      });
+    for (const eid of readyIds) {
+      void fetchCliEngineQuota(eid, true)
+        .then(res => {
+          qc.setQueryData(cliEngineQuotaQueryKey(eid), res);
+          if (res.quota) {
+            qc.setQueryData<CliEnginesSummary>(["cli-engines", "quotas"], old => {
+              if (!old?.engines) return old;
+              return {
+                ...old,
+                engines: old.engines.map(item =>
+                  item.id === eid ? { ...item, quota: res.quota ?? undefined } : item,
+                ),
+              };
+            });
+          }
+        })
+        .catch(() => {
+          void qc.invalidateQueries({ queryKey: cliEngineQuotaQueryKey(eid) });
+        });
+    }
   });
 }
 

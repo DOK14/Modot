@@ -13,12 +13,12 @@ import time
 import uuid
 from typing import Any, Callable
 
-from .agy import _agy_workspace_lock, _ensure_git_info_exclude
+from .agy import _agy_workspace_lock, _ensure_git_info_exclude, prepare_workspace_json_overlay
 from .common import (
     CliEngineAdapter, _DEFAULT_MODELS, _ce_attr, _classify_tool_kind,
     _format_reset_countdown, _human_tool_title, _norm_dir, _run_quick_cmd,
-    _wrap_windows_argv, ir_attention, ir_message, ir_session, ir_step,
-    ir_thought, ir_usage,
+    _unwrap_nested_tool_call, _wrap_windows_argv, ir_attention, ir_message,
+    ir_session, ir_step, ir_thought, ir_usage,
 )
 
 def _prepare_grok_workspace_mcp(
@@ -26,44 +26,23 @@ def _prepare_grok_workspace_mcp(
     mcp_bridge_cmd: list[str],
     mcp_bridge_env: dict[str, str] | None = None,
 ) -> Callable[[], None] | None:
-    """将 Modot Local MCP 临时注入 `<workspace>/.mcp.json`（Grok Build CLI 官方兼容格式），轮次结束原样还原并清理。"""
+    """将 Modot Local MCP 线程安全地临时注入 `<workspace>/.mcp.json`（Grok Build CLI 官方兼容格式），轮次结束原样还原并清理。"""
     if not cwd or not mcp_bridge_cmd:
         return None
-    root = Path(cwd)
-    if not root.is_dir():
-        return None
-    _ensure_git_info_exclude(root, (".mcp.json", ".agents/mcp_config.json"))
-    cfg_path = root / ".mcp.json"
-    modot_entry = {
-        "command": mcp_bridge_cmd[0],
-        "args": list(mcp_bridge_cmd[1:]),
-        "env": dict(mcp_bridge_env or {}),
-    }
-    existed = cfg_path.is_file()
-    orig_bytes = cfg_path.read_bytes() if existed else None
-    merged: dict[str, Any] = {}
-    if orig_bytes:
-        try:
-            parsed = json.loads(orig_bytes.decode("utf-8", errors="replace"))
-            if isinstance(parsed, dict):
-                merged = parsed
-        except ValueError:
-            merged = {}
-    servers = dict(merged.get("mcpServers") or {}) if isinstance(merged.get("mcpServers"), dict) else {}
-    servers["modot"] = modot_entry
-    merged["mcpServers"] = servers
-    cfg_path.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    def _cleanup() -> None:
-        try:
-            if existed and orig_bytes is not None:
-                cfg_path.write_bytes(orig_bytes)
-            else:
-                cfg_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-    return _cleanup
+    return prepare_workspace_json_overlay(
+        cwd,
+        ".mcp.json",
+        {
+            "mcpServers": {
+                "modot": {
+                    "command": mcp_bridge_cmd[0],
+                    "args": list(mcp_bridge_cmd[1:]),
+                    "env": dict(mcp_bridge_env or {}),
+                }
+            }
+        },
+        exclude_patterns=(".mcp.json", ".agents/mcp_config.json"),
+    )
 
 
 class GrokAdapter(CliEngineAdapter):
@@ -238,19 +217,18 @@ class GrokAdapter(CliEngineAdapter):
                 events.append(ir_message(str(txt), delta=etype in {"text", "text_delta", "delta"}))
             return events
         if etype in {"tool_call", "tool_call_update", "tool_use", "tool_result"}:
-            tname = str(obj.get("name") or obj.get("tool") or etype)
-            inp = obj.get("arguments") or obj.get("input")
-            inp_dict = inp if isinstance(inp, dict) else None
-            done = etype == "tool_result" or str(obj.get("status") or "").lower() in {"completed", "failed", "done", "error"}
-            detail_raw = obj.get("output") or obj.get("result") or obj.get("error") or inp or ""
-            detail_txt = json.dumps(detail_raw, ensure_ascii=False)[:3000] if isinstance(detail_raw, (dict, list)) else str(detail_raw)[:3000]
+            self._streamed_thinking = False
+            self._streamed_text_buf = ""
+            parsed_tc = _unwrap_nested_tool_call(obj, etype=etype, subtype=subtype, max_detail_chars=3000)
+            tname = parsed_tc["tool"]
+            inp_dict = parsed_tc["args"]
             events.append(ir_step(
                 _human_tool_title(tname, inp_dict, prefix="Grok · "),
                 kind=_classify_tool_kind(tname),
-                state="completed" if done else "running",
-                detail=detail_txt,
-                step_id=str(obj.get("id") or obj.get("call_id") or obj.get("tool_call_id") or ""),
-                ok=not bool(obj.get("error") or obj.get("is_error") or str(obj.get("status") or "").lower() == "failed"),
+                state=parsed_tc["state"],
+                detail=parsed_tc["detail"],
+                step_id=parsed_tc["step_id"],
+                ok=parsed_tc["ok"],
                 tool=tname,
                 args=inp_dict,
             ))

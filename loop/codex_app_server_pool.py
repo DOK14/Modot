@@ -26,6 +26,12 @@ from .cli_warm_pool import (
     _DEFAULT_REAP_INTERVAL_SEC,
     _HEARTBEAT_INTERVAL_SEC,
     _STDOUT_QUEUE_MAXSIZE,
+    _WarmAbortedError,
+    _WarmSlotReservation,
+    _WinProcessJob,
+    _attach_win_job,
+    _reap_process_tree,
+    _snapshot_win_descendants,
     process_ram_mb,
     register_pool,
 )
@@ -285,6 +291,8 @@ class CodexAppServerSession:
         proc: subprocess.Popen,
         warm_mcp_token: str,
         thread_id: str = "",
+        abort_event: threading.Event | None = None,
+        win_job: _WinProcessJob | None = None,
     ) -> None:
         self.conversation_id = conversation_id
         self.fingerprint = fingerprint
@@ -293,6 +301,7 @@ class CodexAppServerSession:
         self.permission_mode = permission_mode
         self.current_run_id = ""
         self.proc = proc
+        self._win_job = win_job if win_job is not None else _attach_win_job(proc)
         self.warm_mcp_token = warm_mcp_token
         self.external_session_id = str(thread_id or "")
         self.active_turn_id = ""
@@ -305,7 +314,7 @@ class CodexAppServerSession:
         self.busy = False
         self.closed = False
         self._close_lock = threading.Lock()
-        self.abort_event = threading.Event()
+        self.abort_event = abort_event if abort_event is not None else threading.Event()
         self.msg_queue: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=_STDOUT_QUEUE_MAXSIZE)
         self.stderr_tail: list[str] = []
         self._t_out = threading.Thread(
@@ -476,14 +485,20 @@ class CodexAppServerSession:
     def wait_response(self, req_id: int, *, timeout: float) -> dict[str, Any]:
         deadline = time.monotonic() + max(0.5, float(timeout))
         while time.monotonic() < deadline:
-            rem = max(0.05, min(0.25, deadline - time.monotonic()))
+            if self.abort_event.is_set() or self.closed:
+                raise _WarmAbortedError("codex app-server aborted")
+            rem = max(0.05, min(0.15, deadline - time.monotonic()))
             try:
                 msg = self.msg_queue.get(timeout=rem)
             except queue.Empty:
+                if self.abort_event.is_set() or self.closed:
+                    raise _WarmAbortedError("codex app-server aborted")
                 if self.proc.poll() is not None:
                     raise RuntimeError(f"codex app-server exited ({self.proc.returncode})")
                 continue
             if msg is None:
+                if self.abort_event.is_set() or self.closed:
+                    raise _WarmAbortedError("codex app-server aborted")
                 raise RuntimeError("codex app-server EOF")
             if "method" in msg and "id" in msg:
                 self.handle_server_request(msg)
@@ -520,6 +535,7 @@ class CodexAppServerSession:
                 return
             self.closed = True
             self.abort_event.set()
+            pre_desc = _snapshot_win_descendants(getattr(self.proc, "pid", None)) if self._win_job is None else []
             try:
                 if graceful and self.proc.poll() is None and self.proc.stdin is not None:
                     try:
@@ -530,8 +546,9 @@ class CodexAppServerSession:
                         self.proc.wait(timeout=1.5)
                     except subprocess.TimeoutExpired:
                         pass
-                if self.proc.poll() is None:
-                    CE._kill_process_tree(self.proc)
+                # 即使 graceful=True 且父进程先行退出，也按进程组 / Windows Job 清理残留孙进程
+                _reap_process_tree(self.proc, win_job=self._win_job, pre_exit_descendants=pre_desc)
+                self._win_job = None
             finally:
                 if self.proc.stdin is not None:
                     try:
@@ -582,7 +599,7 @@ class CodexAppServerPool:
         self._max_override = max_sessions
         self._reap_interval = float(reap_interval_sec if reap_interval_sec is not None else _DEFAULT_REAP_INTERVAL_SEC)
         self._lock = threading.Lock()
-        self._sessions: dict[str, CodexAppServerSession] = {}
+        self._sessions: dict[str, CodexAppServerSession | _WarmSlotReservation] = {}
         self._conv_locks: dict[str, threading.Lock] = {}
         self._reaper_stop = threading.Event()
         self._reaper_thread: threading.Thread | None = None
@@ -646,7 +663,7 @@ class CodexAppServerPool:
                 pass
         return len(to_close)
 
-    def _spawn_and_bind(
+    def _spawn_process(
         self,
         *,
         conversation_id: str,
@@ -659,7 +676,10 @@ class CodexAppServerPool:
         resume_session_id: str,
         mcp_endpoint: str,
         mcp_groups: list[str],
+        reservation: _WarmSlotReservation | None = None,
     ) -> CodexAppServerSession:
+        if reservation is not None and (reservation.abort_event.is_set() or reservation.closed):
+            raise _WarmAbortedError("codex app-server aborted before Popen")
         warm_token = ""
         mcp_cmd: list[str] | None = None
         mcp_env: dict[str, str] | None = None
@@ -683,20 +703,33 @@ class CodexAppServerPool:
 
         argv = build_codex_app_server_command(exe, mcp_bridge_cmd=mcp_cmd, mcp_bridge_env=mcp_env)
         env = CE.ensure_subprocess_env(exe, extra_env={"MODOT_CONVERSATION_ID": conversation_id})
-        proc = subprocess.Popen(
-            argv,
-            cwd=cwd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            env=env,
-            start_new_session=(not CE.IS_WINDOWS),
-            creationflags=CE._CREATE_NO_WINDOW,
-        )
+        win_job: _WinProcessJob | None = None
+        try:
+            proc = subprocess.Popen(
+                argv,
+                cwd=cwd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                env=env,
+                start_new_session=(not CE.IS_WINDOWS),
+                creationflags=CE._CREATE_NO_WINDOW,
+            )
+            win_job = _attach_win_job(proc)
+            if reservation is not None and not reservation.attach_proc(proc, win_job=win_job):
+                win_job = None
+                raise _WarmAbortedError("codex app-server aborted after Popen")
+        except Exception:
+            if win_job is not None:
+                win_job.terminate_and_close()
+            if warm_token:
+                CE.revoke_mcp_session_token(warm_token)
+            raise
+
         sess = CodexAppServerSession(
             conversation_id=conversation_id,
             fingerprint=fingerprint,
@@ -706,44 +739,96 @@ class CodexAppServerPool:
             proc=proc,
             warm_mcp_token=warm_token,
             thread_id=resume_session_id,
+            abort_event=(reservation.abort_event if reservation is not None else None),
+            win_job=win_job,
+        )
+        sess.busy = True
+        if reservation is not None and not reservation.attach_session(sess):
+            raise _WarmAbortedError("codex app-server aborted")
+        return sess
+
+    def _handshake_session(
+        self,
+        sess: CodexAppServerSession,
+        *,
+        cwd: str,
+        model: str,
+        permission_mode: str,
+        resume_session_id: str,
+    ) -> None:
+        init_id = sess.send_rpc(
+            "initialize",
+            {"clientInfo": {"name": "modot-cli-hub", "title": "Modot CLI Hub", "version": "1.1.6"}},
+        )
+        init_res = sess.wait_response(init_id, timeout=_RPC_INIT_TIMEOUT_SEC)
+        if init_res.get("error"):
+            raise RuntimeError(f"initialize failed: {init_res['error']}")
+        sess.send_rpc("initialized", {}, is_notification=True)
+
+        sb = _SANDBOX_MAP.get(permission_mode, "workspace-write")
+        approval_policy = "untrusted" if permission_mode == "ask" else "never"
+        base_params: dict[str, Any] = {
+            "cwd": cwd,
+            "approvalPolicy": approval_policy,
+            "sandbox": sb,
+        }
+        if model and model.lower() != "default":
+            base_params["model"] = model
+
+        if resume_session_id:
+            r_params = dict(base_params)
+            r_params["threadId"] = resume_session_id
+            rid = sess.send_rpc("thread/resume", r_params)
+            r_res = sess.wait_response(rid, timeout=_RPC_THREAD_TIMEOUT_SEC)
+            if r_res.get("error"):
+                raise RuntimeError(f"thread/resume failed: {r_res['error']}")
+            tid = str(((r_res.get("result") or {}).get("thread") or {}).get("id") or resume_session_id)
+        else:
+            sid_req = sess.send_rpc("thread/start", base_params)
+            s_res = sess.wait_response(sid_req, timeout=_RPC_THREAD_TIMEOUT_SEC)
+            if s_res.get("error"):
+                raise RuntimeError(f"thread/start failed: {s_res['error']}")
+            tid = str(((s_res.get("result") or {}).get("thread") or {}).get("id") or "")
+        if not tid:
+            raise RuntimeError("codex app-server returned empty thread id")
+        sess.external_session_id = tid
+
+    def _spawn_and_bind(
+        self,
+        *,
+        conversation_id: str,
+        run_id: str,
+        fingerprint: tuple[Any, ...],
+        exe: str,
+        cwd: str,
+        model: str,
+        permission_mode: str,
+        resume_session_id: str,
+        mcp_endpoint: str,
+        mcp_groups: list[str],
+        reservation: _WarmSlotReservation | None = None,
+    ) -> CodexAppServerSession:
+        sess = self._spawn_process(
+            conversation_id=conversation_id,
+            run_id=run_id,
+            fingerprint=fingerprint,
+            exe=exe,
+            cwd=cwd,
+            model=model,
+            permission_mode=permission_mode,
+            resume_session_id=resume_session_id,
+            mcp_endpoint=mcp_endpoint,
+            mcp_groups=mcp_groups,
+            reservation=reservation,
         )
         try:
-            init_id = sess.send_rpc(
-                "initialize",
-                {"clientInfo": {"name": "modot-cli-hub", "title": "Modot CLI Hub", "version": "1.1.6"}},
+            self._handshake_session(
+                sess,
+                cwd=cwd,
+                model=model,
+                permission_mode=permission_mode,
+                resume_session_id=resume_session_id,
             )
-            init_res = sess.wait_response(init_id, timeout=_RPC_INIT_TIMEOUT_SEC)
-            if init_res.get("error"):
-                raise RuntimeError(f"initialize failed: {init_res['error']}")
-            sess.send_rpc("initialized", {}, is_notification=True)
-
-            sb = _SANDBOX_MAP.get(permission_mode, "workspace-write")
-            approval_policy = "untrusted" if permission_mode == "ask" else "never"
-            base_params: dict[str, Any] = {
-                "cwd": cwd,
-                "approvalPolicy": approval_policy,
-                "sandbox": sb,
-            }
-            if model and model.lower() != "default":
-                base_params["model"] = model
-
-            if resume_session_id:
-                r_params = dict(base_params)
-                r_params["threadId"] = resume_session_id
-                rid = sess.send_rpc("thread/resume", r_params)
-                r_res = sess.wait_response(rid, timeout=_RPC_THREAD_TIMEOUT_SEC)
-                if r_res.get("error"):
-                    raise RuntimeError(f"thread/resume failed: {r_res['error']}")
-                tid = str(((r_res.get("result") or {}).get("thread") or {}).get("id") or resume_session_id)
-            else:
-                sid_req = sess.send_rpc("thread/start", base_params)
-                s_res = sess.wait_response(sid_req, timeout=_RPC_THREAD_TIMEOUT_SEC)
-                if s_res.get("error"):
-                    raise RuntimeError(f"thread/start failed: {s_res['error']}")
-                tid = str(((s_res.get("result") or {}).get("thread") or {}).get("id") or "")
-            if not tid:
-                raise RuntimeError("codex app-server returned empty thread id")
-            sess.external_session_id = tid
             return sess
         except Exception:
             sess.close(graceful=False)
@@ -783,17 +868,22 @@ class CodexAppServerPool:
         conv_lock = self._conv_lock(cid)
         conv_lock.acquire()
         sess: CodexAppServerSession | None = None
+        reservation: _WarmSlotReservation | None = None
         completed_cleanly = False
         try:
-            to_close: list[CodexAppServerSession] = []
+            to_close: list[CodexAppServerSession | _WarmSlotReservation] = []
+            fallback_reason = ""
             with self._lock:
                 existing = self._sessions.get(cid)
                 if existing is not None:
                     sid_ok = (
-                        (bool(resume_session_id) and existing.external_session_id == resume_session_id)
-                        or ((not resume_session_id) and existing.turns_served == 0)
+                        isinstance(existing, CodexAppServerSession)
+                        and (
+                            (bool(resume_session_id) and existing.external_session_id == resume_session_id)
+                            or ((not resume_session_id) and existing.turns_served == 0)
+                        )
                     )
-                    if existing.is_alive() and existing.fingerprint == fingerprint and sid_ok:
+                    if isinstance(existing, CodexAppServerSession) and existing.is_alive() and existing.fingerprint == fingerprint and sid_ok:
                         existing.busy = True
                         existing.abort_event.clear()
                         existing.last_active_at = time.monotonic()
@@ -815,24 +905,40 @@ class CodexAppServerPool:
                     while len(self._sessions) >= limit:
                         idle_cands = [s for s in self._sessions.values() if not s.busy]
                         if not idle_cands:
-                            for old in to_close:
-                                old.close(graceful=True)
-                            yield json.dumps({"_modot_warm": True, "fallback": "pool_full"}, ensure_ascii=False)
-                            return
+                            fallback_reason = "pool_full"
+                            break
                         victim = min(idle_cands, key=lambda s: s.last_active_at)
                         self._sessions.pop(victim.conversation_id, None)
                         to_close.append(victim)
 
+                    if not fallback_reason:
+                        # 持锁原子占位，防止并发冷启绕过 max_sessions 且消除慢握手期间 abort 盲区
+                        reservation = _WarmSlotReservation(
+                            engine_id="codex",
+                            conversation_id=cid,
+                            cwd=cwd_str,
+                            norm_cwd=CE._norm_dir(cwd_str) if cwd_str else "",
+                            model=eff_model,
+                            external_session_id=resume_session_id,
+                        )
+                        self._sessions[cid] = reservation
+                        self._ensure_reaper()
+
+            # 严禁在持 self._lock 期间调用 old.close() 或 yield（防止 HTTP 阻塞导致全局死锁）
             for old in to_close:
                 try:
                     old.close(graceful=True)
                 except Exception:
                     pass
 
+            if fallback_reason:
+                yield json.dumps({"_modot_warm": True, "fallback": fallback_reason}, ensure_ascii=False)
+                return
+
             warm_hit = sess is not None
             if sess is None:
                 try:
-                    sess = self._spawn_and_bind(
+                    sess = self._spawn_process(
                         conversation_id=cid,
                         run_id=run_id,
                         fingerprint=fingerprint,
@@ -843,17 +949,61 @@ class CodexAppServerPool:
                         resume_session_id=resume_session_id,
                         mcp_endpoint=mcp_endpoint,
                         mcp_groups=groups,
+                        reservation=reservation,
                     )
+                except _WarmAbortedError:
+                    yield json.dumps({"_modot_warm_end": True, "aborted": True}, ensure_ascii=False)
+                    return
                 except Exception as exc:
                     yield json.dumps(
                         {"_modot_warm": True, "fallback": f"codex_app_server_init:{str(exc)[:180]}"},
                         ensure_ascii=False,
                     )
                     return
-                sess.busy = True
+
                 with self._lock:
-                    self._sessions[cid] = sess
-                    self._ensure_reaper()
+                    if reservation is not None and (self._sessions.get(cid) is not reservation or reservation.abort_event.is_set()):
+                        aborted_spawn = True
+                    else:
+                        self._sessions[cid] = sess
+                        self._ensure_reaper()
+                        aborted_spawn = False
+                if aborted_spawn:
+                    yield json.dumps({"_modot_warm_end": True, "aborted": True}, ensure_ascii=False)
+                    return
+
+                # 慢握手（initialize + thread/start|resume，最长可达 27s）前先发出 starting 帧，
+                # 让客户端立刻掌握 PID 并持续轮询 should_stop()，同时不阻塞在首行读取超时上。
+                yield json.dumps(
+                    {
+                        "_modot_warm": True,
+                        "_modot_warm_starting": True,
+                        "engineId": "codex",
+                        "protocol": "app-server",
+                        "warmHit": False,
+                        "pid": sess.proc.pid,
+                        "turnsServed": 0,
+                    },
+                    ensure_ascii=False,
+                )
+
+                try:
+                    self._handshake_session(
+                        sess,
+                        cwd=cwd_str,
+                        model=eff_model,
+                        permission_mode=pm,
+                        resume_session_id=resume_session_id,
+                    )
+                except _WarmAbortedError:
+                    yield json.dumps({"_modot_warm_end": True, "aborted": True}, ensure_ascii=False)
+                    return
+                except Exception as exc:
+                    yield json.dumps(
+                        {"_modot_warm": True, "fallback": f"codex_app_server_init:{str(exc)[:180]}"},
+                        ensure_ascii=False,
+                    )
+                    return
 
             sess.current_run_id = str(run_id or "")
             turn_params: dict[str, Any] = {
@@ -875,13 +1025,30 @@ class CodexAppServerPool:
                     yield json.dumps({"_modot_warm": True, "fallback": "codex_app_server_pipe"}, ensure_ascii=False)
                     return
                 broken = sess
+                respawn_resv = _WarmSlotReservation(
+                    engine_id="codex",
+                    conversation_id=cid,
+                    cwd=cwd_str,
+                    norm_cwd=CE._norm_dir(cwd_str) if cwd_str else "",
+                    model=eff_model,
+                    external_session_id=resume_session_id or broken.external_session_id,
+                )
                 with self._lock:
-                    if self._sessions.get(cid) is broken:
+                    if broken.abort_event.is_set():
                         self._sessions.pop(cid, None)
+                        respawn_aborted = True
+                    else:
+                        self._sessions[cid] = respawn_resv
+                        respawn_aborted = False
                 broken.close(graceful=False)
+                sess = None
+                reservation = respawn_resv
+                if respawn_aborted:
+                    yield json.dumps({"_modot_warm_end": True, "aborted": True}, ensure_ascii=False)
+                    return
                 warm_hit = False
                 try:
-                    sess = self._spawn_and_bind(
+                    sess = self._spawn_process(
                         conversation_id=cid,
                         run_id=run_id,
                         fingerprint=fingerprint,
@@ -892,13 +1059,38 @@ class CodexAppServerPool:
                         resume_session_id=resume_session_id or broken.external_session_id,
                         mcp_endpoint=mcp_endpoint,
                         mcp_groups=groups,
+                        reservation=respawn_resv,
                     )
-                    sess.busy = True
                     with self._lock:
+                        if self._sessions.get(cid) is not respawn_resv or respawn_resv.abort_event.is_set():
+                            raise _WarmAbortedError("codex app-server respawn aborted")
                         self._sessions[cid] = sess
                         self._ensure_reaper()
+                    yield json.dumps(
+                        {
+                            "_modot_warm": True,
+                            "_modot_warm_starting": True,
+                            "engineId": "codex",
+                            "protocol": "app-server",
+                            "warmHit": False,
+                            "pid": sess.proc.pid,
+                            "turnsServed": 0,
+                        },
+                        ensure_ascii=False,
+                    )
+                    self._handshake_session(
+                        sess,
+                        cwd=cwd_str,
+                        model=eff_model,
+                        permission_mode=pm,
+                        resume_session_id=resume_session_id or broken.external_session_id,
+                    )
+                    sess.current_run_id = str(run_id or "")
                     turn_params["threadId"] = sess.external_session_id
                     turn_req_id = sess.send_rpc("turn/start", turn_params)
+                except _WarmAbortedError:
+                    yield json.dumps({"_modot_warm_end": True, "aborted": True}, ensure_ascii=False)
+                    return
                 except Exception as exc:
                     yield json.dumps(
                         {"_modot_warm": True, "fallback": f"codex_app_server_respawn:{str(exc)[:180]}"},
@@ -1059,12 +1251,20 @@ class CodexAppServerPool:
                         sess.last_active_at = time.monotonic()
                 else:
                     with self._lock:
-                        if self._sessions.get(cid) is sess:
+                        if self._sessions.get(cid) in (sess, reservation):
                             self._sessions.pop(cid, None)
                     try:
                         sess.close(graceful=False)
                     except Exception:
                         pass
+            elif reservation is not None:
+                with self._lock:
+                    if self._sessions.get(cid) is reservation:
+                        self._sessions.pop(cid, None)
+                try:
+                    reservation.close(graceful=False)
+                except Exception:
+                    pass
             conv_lock.release()
 
     def abort_session(self, conversation_id: str) -> bool:
@@ -1076,7 +1276,13 @@ class CodexAppServerPool:
             sess = self._sessions.get(cid)
             if sess is None:
                 return False
-            if sess.busy and sess.external_session_id and sess.active_turn_id and sess.is_alive():
+            if (
+                isinstance(sess, CodexAppServerSession)
+                and sess.busy
+                and sess.external_session_id
+                and sess.active_turn_id
+                and sess.is_alive()
+            ):
                 sess.abort_event.set()
                 sess.try_interrupt_turn()
                 return True
@@ -1142,14 +1348,15 @@ class CodexAppServerPool:
         total_ram = 0.0
         for s in items:
             alive = s.is_alive()
-            ram = process_ram_mb(s.proc.pid) if alive else 0.0
+            pid_v = s.proc.pid if getattr(s, "proc", None) is not None else 0
+            ram = process_ram_mb(pid_v) if (alive and pid_v) else 0.0
             total_ram += ram
             rows.append(
                 {
                     "engineId": "codex",
                     "protocol": "app-server",
                     "conversationId": s.conversation_id,
-                    "pid": s.proc.pid,
+                    "pid": pid_v,
                     "alive": alive,
                     "busy": s.busy,
                     "turnsServed": s.turns_served,

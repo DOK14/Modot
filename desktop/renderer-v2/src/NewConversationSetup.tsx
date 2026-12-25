@@ -78,7 +78,7 @@ const STARTER_CARDS: ReadonlyArray<{
   },
 ];
 
-export function NewConversationHome({ draft, text, projects, heading, blockedReason, sendBlocked, busy, error, pendingMessage, onChange, onText, onConfirm, onReturn, onNewProject, addMenu, attachments, hasAttachments, onFiles, onPasteText, permissions, model, children }: {
+export function NewConversationHome({ draft, text, projects, heading, blockedReason, sendBlocked, busy, error, onDismissError, pendingMessage, onChange, onText, onConfirm, onReturn, onNewProject, addMenu, attachments, hasAttachments, onFiles, onPasteText, permissions, model, children }: {
   draft: SetupDraft;
   text: string;
   projects: readonly Project[];
@@ -87,6 +87,7 @@ export function NewConversationHome({ draft, text, projects, heading, blockedRea
   sendBlocked: string;
   busy: boolean;
   error: string;
+  onDismissError?: () => void;
   pendingMessage?: PendingUserMessage;
   onChange: (value: SetupDraft) => void;
   onText: (value: string) => void;
@@ -284,7 +285,22 @@ export function NewConversationHome({ draft, text, projects, heading, blockedRea
             <button id="go" className="primary" type="submit" aria-label={t("发送")} title={sendDisabled || t("发送并开始会话")}
               disabled={!!sendDisabled}><UiIcon name="send"/></button>
           </div>
-          {error && <p className="new-conversation-feedback" role="alert">{error}</p>}
+          {error && (
+            <p className="new-conversation-feedback" role="alert">
+              <span>{error}</span>
+              {onDismissError && (
+                <button
+                  type="button"
+                  className="composer-error-dismiss"
+                  aria-label={t("关闭提示")}
+                  title={t("关闭提示")}
+                  onClick={onDismissError}
+                >
+                  <UiIcon name="close" size="sm" />
+                </button>
+              )}
+            </p>
+          )}
           <p className="new-conversation-feedback" id="new-conversation-feedback" role="status">{shownFeedback}</p>
         </div>
       </form>

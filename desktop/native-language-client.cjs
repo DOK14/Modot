@@ -236,7 +236,7 @@ class NativeLanguageClient {
     });
     if (this.child.pid && typeof attachOwnedChild === 'function') {
       try {
-        attachOwnedChild(this.child.pid);
+        attachOwnedChild(this.child.pid, this.child);
       } catch {}
     }
     this.exit = new Promise((resolve) => {

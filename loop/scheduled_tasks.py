@@ -90,9 +90,11 @@ def _db_path():
 
 @contextmanager
 def _database(write=False):
-    db = sqlite3.connect(_db_path(), timeout=5)
+    db = sqlite3.connect(_db_path(), timeout=10)
     db.row_factory = sqlite3.Row
     try:
+        db.execute("PRAGMA busy_timeout=10000")
+        db.execute("PRAGMA journal_mode=WAL")
         db.execute("""CREATE TABLE IF NOT EXISTS plans (
             id TEXT PRIMARY KEY, next_due INTEGER, data TEXT NOT NULL
         )""")

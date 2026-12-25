@@ -248,6 +248,11 @@ def _host_lifecycle_route(method, parts, q, b, sv):
                 pass
         for d in list(_wb()._debuggers.values()):
             d.close()
+        try:
+            from .. import cli_warm_pool as _cwp_lifecycle
+            _cwp_lifecycle.shutdown_all()
+        except Exception:
+            pass
         return 200, {"stopRequested": True}
     return None
 
@@ -401,11 +406,94 @@ def _workspace_thread_read(thread, directory, action, get):
     raise _wb().Problem("invalid_method", "此会话命令需要 POST", 405)
 
 
+def _parse_stop_children(b) -> bool:
+    if not isinstance(b, dict) or "stopChildren" not in b or b["stopChildren"] is None:
+        return False
+    val = b["stopChildren"]
+    if type(val) is not bool:
+        raise _wb().Problem("invalid_command", "stopChildren 必须是布尔值")
+    return val
+
+
+def _stop_supervised_children(parent_id: str, sv, *, reason: str, code: str) -> list[str]:
+    """级联停止由父会话通过 handoffFrom / forkOf 派生且当前活跃的子会话（含递归后代与防环）。"""
+    from .. import control
+
+    threads = _wb().registry().get("threads") or {}
+    queue = [parent_id]
+    visited = {parent_id}
+    descendants: list[dict] = []
+    while queue:
+        cur = queue.pop(0)
+        for tid, t in threads.items():
+            if not isinstance(t, dict) or tid in visited or t.get("archived"):
+                continue
+            hf = t.get("handoffFrom") or {}
+            fk = t.get("forkOf") or {}
+            if (isinstance(hf, dict) and hf.get("conversationId") == cur) or (
+                isinstance(fk, dict) and fk.get("conversationId") == cur
+            ):
+                visited.add(tid)
+                descendants.append(t)
+                queue.append(tid)
+
+    stopped_ids: list[str] = []
+    for child in descendants:
+        cid = child["id"]
+        cd = sv._resolve_sid(cid) if sv and hasattr(sv, "_resolve_sid") else None
+        if not cd:
+            continue
+        c_proc = sv._active_proc(cd) if sv and hasattr(sv, "_active_proc") else None
+        c_rt_status = _wb().RT.status(cd)
+        if c_proc is None and not c_rt_status.get("active"):
+            continue
+        if child.get("projectless"):
+            try:
+                from ..repository_import import cancel_private_import
+
+                cancel_private_import(cd, _wb().RT.read(cd).get("run_id"))
+            except Exception:
+                pass
+        try:
+            c_rt = _wb().RT.read(cd)
+            control.request_stop(
+                cd,
+                why=reason,
+                after_turn=not child.get("projectless"),
+                target_pid=c_proc.pid if c_proc is not None else c_rt.get("pid"),
+                target_run_id=c_rt.get("run_id"),
+            )
+            stopped_ids.append(cid)
+        except OSError:
+            pass
+        try:
+            from .. import cli_warm_pool as _cwp_child
+
+            _cwp_child.abort_conversation_everywhere(cid)
+        except Exception:
+            pass
+        if child.get("projectless"):
+            try:
+                from .. import debugging
+
+                debugging.stop_conversation(cid)
+            except Exception:
+                pass
+            try:
+                from ..subtasks import cancel_all
+
+                cancel_all(cid, sv, code=code, reason=reason)
+            except Exception:
+                pass
+    return stopped_ids
+
+
 # 处理已核对归属的会话控制、验收和人工决定。
 def _workspace_thread_control_route(w, thread, d, action, b, sv):
     if action == "stop":
         from .. import control
 
+        stop_children = _parse_stop_children(b)
         if thread.get("projectless"):
             from ..repository_import import cancel_private_import
 
@@ -439,7 +527,12 @@ def _workspace_thread_control_route(w, thread, d, action, b, sv):
 
             cancel_all(thread["id"], sv,code='user_stop',reason='用户停止了父任务')
 
-        return 200, {"ok": True, "state": "stopping"}
+        res = {"ok": True, "state": "stopping"}
+        if stop_children:
+            res["stoppedChildren"] = _stop_supervised_children(
+                thread["id"], sv, reason="父会话已停止，级联停止子会话", code="user_stop"
+            )
+        return 200, res
     if action == "accept":
         if not _wb().git_status(w)["available"]:
             raise _wb().Problem(
@@ -465,16 +558,22 @@ def _workspace_thread_control_route(w, thread, d, action, b, sv):
         return 200, _wb().change_registry(accept)
     if action == "archive":
         from .. import operations
+        stop_children = _parse_stop_children(b)
         if _wb().RT.status(d)["active"]:
             raise _wb().Problem("active_run", "运行中的任务不能归档", 409)
-        if thread.get("projectless") and b.get("archived", True):
+        archived = bool(b.get("archived", True))
+        if thread.get("projectless") and archived:
             from .. import debugging
 
             debugging.stop_conversation(thread["id"])
             from ..subtasks import cancel_all
 
             cancel_all(thread["id"], sv,code='archived',reason='父会话已归档')
-        archived = bool(b.get("archived", True))
+        stopped_children = []
+        if archived and stop_children:
+            stopped_children = _stop_supervised_children(
+                thread["id"], sv, reason="父会话已归档，级联停止子会话", code="archived"
+            )
         if thread.get("archived") and not archived:
             operations.cancel_waiting_inputs(_wb().P.data_root(), d)
         _wb().change_registry(lambda data: data["threads"][thread["id"]].update(archived=archived))
@@ -485,7 +584,10 @@ def _workspace_thread_control_route(w, thread, d, action, b, sv):
             except Exception:
                 pass
             operations.cancel_waiting_inputs(_wb().P.data_root(), d)
-        return 200, {"ok": True}
+        res = {"ok": True}
+        if archived and stop_children:
+            res["stoppedChildren"] = stopped_children
+        return 200, res
     if action == "resolve":
         if b.get("confirm") is not True:
             raise _wb().Problem("confirmation", "请先核对日志与实际产出")
@@ -567,7 +669,31 @@ def _workspace_thread_send(w, thread, d, workspace_threads, b, sv, *, conversati
         options["scheduled_start"] = True
     from .. import operations
     proc = sv._active_proc(d) if hasattr(sv, "_active_proc") else None
-    if proc is not None or operations.waiting_inputs(d):
+    waiting = operations.waiting_inputs(d)
+    pending_claimed = getattr(sv, "PENDING_CLAIMED", "pending-after.claimed.json")
+    pending_result = getattr(sv, "PENDING_RESULT", "pending-after.result.json")
+    has_unconfirmed_claimed = (d / pending_claimed).exists() and not (d / pending_result).exists()
+    if proc is None and has_unconfirmed_claimed:
+        if not waiting:
+            raise _wb().Problem(
+                "pending_unknown",
+                "存在上次中断未确认的待办请求，请先核对日志与产出并归档待办后再发送",
+                409,
+            )
+        claimed_rec = _wb().read(d / pending_claimed) or {}
+        disp = claimed_rec.get("dispatcher") or {}
+        live_dispatch = (
+            bool(disp.get("pid"))
+            and disp.get("pid") == os.getpid()
+            and disp.get("identity") == _wb().RT.identity(os.getpid())
+        )
+        if not live_dispatch:
+            raise _wb().Problem(
+                "pending_unknown",
+                "存在上次中断未确认的待办请求，请先核对日志与产出并归档待办后再发送",
+                409,
+            )
+    if proc is not None or waiting:
         if scheduled_start:
             raise _wb().Problem("active_run", "定时会话仍有运行正在执行", 409)
         if proc is not None and conversation and text in {'继续','继续。','continue','resume'} and not (b.get('images') or b.get('attachmentIds')):
@@ -617,6 +743,10 @@ def _workspace_thread_send(w, thread, d, workspace_threads, b, sv, *, conversati
                         sv,
                         code="user_interrupt",
                         reason="用户立即打断重审",
+                    )
+                if _parse_stop_children(b):
+                    _stop_supervised_children(
+                        thread["id"], sv, reason="用户立即打断父会话，级联停止子会话", code="user_interrupt"
                     )
         return 200, operations.followup_receipt(request, {
             "queued": True,

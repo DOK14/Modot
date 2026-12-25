@@ -164,6 +164,16 @@ def _posix_server(config, cfg):
     birth = cfg.get("ownerIdentity")
     if owner != os.getppid() or birth in (None, "unknown") or RT.identity(owner) != birth:
         raise RuntimeError("无法核实桌面服务的启动进程")
+    terminated = False
+
+    def _on_sigterm(_signum, _frame):
+        nonlocal terminated
+        terminated = True
+
+    try:
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+    except (AttributeError, ValueError, OSError):
+        prev_sigterm = None
     child = subprocess.Popen(
         core_runtime.command("owned-process.py", "--member", config, isolated=True),
         stdin=subprocess.PIPE, start_new_session=True,
@@ -181,15 +191,19 @@ def _posix_server(config, cfg):
             raise RuntimeError("无法核实桌面服务进程组")
         atomic_json(cfg["readyFile"], ownership)
         print("HARNESS_OWNERSHIP " + json.dumps(ownership), flush=True)
-        if os.getppid() != owner:
+        if terminated or os.getppid() != owner:
             return code
         child.stdin.write(b"G")
         child.stdin.flush()
         # Electron already requests graceful shutdown via /lifecycle. EOF
-        # handles a crashed owner. Do not reap the leader until group teardown
-        # so its PID cannot be reused for an unrelated process group.
-        while os.getppid() == owner:
+        # handles a crashed owner, and SIGTERM handles owned.kill() fallback so
+        # we always run finally: os.killpg(...) instead of terminating abruptly.
+        # Do not reap the leader until group teardown so its PID cannot be
+        # reused for an unrelated process group.
+        while not terminated and os.getppid() == owner:
             readable, _, _ = select.select([sys.stdin], [], [], 0.25)
+            if terminated:
+                break
             if readable:
                 line = sys.stdin.buffer.readline()
                 if not line or line.strip() == b"stop":
@@ -231,6 +245,11 @@ def _posix_server(config, cfg):
             nonce=cfg["nonce"], exitCode=code,
             familyTerminationConfirmed=confirmed, finishedAt=time.time(),
         ))
+        if prev_sigterm is not None:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except (AttributeError, ValueError, OSError):
+                pass
     return code
 
 

@@ -801,9 +801,37 @@ def _finish_locked(row, state, reason, result=None, *, failure=None):
     return row
 
 
+def _abort_child_warm_pool(child_id):
+    if not child_id:
+        return
+    try:
+        from . import cli_warm_pool
+
+        cli_warm_pool.abort_conversation_everywhere(child_id)
+    except Exception:
+        pass
+
+
+def _close_child_warm_pool(child_id):
+    if not child_id:
+        return
+    try:
+        from . import cli_warm_pool
+
+        cli_warm_pool.close_conversation_everywhere(child_id, graceful=True)
+    except Exception:
+        pass
+
+
 def finish_task(parent, ident, state, reason, result=None, *, failure=None):
     with W._lock, FileLock(directory(parent) / "queue.lock"):
-        return _finish_locked(load(parent, ident), state, reason, result, failure=failure)
+        done = _finish_locked(load(parent, ident), state, reason, result, failure=failure)
+    if done["state"] not in ACTIVE and done.get("childId"):
+        if done.get("stopRequested") or done["state"] == "cancelled":
+            _abort_child_warm_pool(done["childId"])
+        else:
+            _close_child_warm_pool(done["childId"])
+    return done
 
 
 def reconcile(row, sv):
@@ -840,6 +868,7 @@ def settle_interrupted_children(parent, sv, *, parent_run_id=None, reason=None):
     if sv is None or not (W.home() / "subtasks" / parent).is_dir():
         return []
     settled = []
+    settled_child_ids = []
     with W._lock, FileLock(directory(parent) / "queue.lock"):
         for row in listing(parent):
             if row.get("worker") or row["state"] not in ACTIVE:
@@ -854,6 +883,8 @@ def settle_interrupted_children(parent, sv, *, parent_run_id=None, reason=None):
                 continue
             note = reason or "应用退出导致子任务中断，已核实进程退出；不自动重放，由父任务按需继续或重新派发"
             row = _finish_locked(row, "cancelled", note)
+            if row.get("childId"):
+                settled_child_ids.append(row["childId"])
             settled.append(
                 dict(
                     id=row["id"],
@@ -862,6 +893,8 @@ def settle_interrupted_children(parent, sv, *, parent_run_id=None, reason=None):
                     goal=row.get("goal", "")[:240],
                 )
             )
+    for child_id in settled_child_ids:
+        _close_child_warm_pool(child_id)
     return settled
 
 
@@ -1121,6 +1154,12 @@ def _worker(parent, ident, sv):
             getattr(error, "message", str(error))[:2000],
         )
     finally:
+        child_id = row.get("childId") if isinstance(row, dict) else None
+        if child_id:
+            if row.get("stopRequested") or row.get("state") == "cancelled":
+                _abort_child_warm_pool(child_id)
+            else:
+                _close_child_warm_pool(child_id)
         try:
             with W._lock, FileLock(directory(parent) / "queue.lock"):
                 _workers.pop(ident, None)
@@ -1151,6 +1190,7 @@ def cancel(parent, ident, sv, *, reason='子任务取消请求', code='cancelled
         from .control import request_stop
 
         request_stop(d, why="子任务取消请求")
+    _abort_child_warm_pool(row.get("childId"))
     if (row.get("worker") or row["state"] == "unknown") and d and not W.RT.status(d)["active"]:
         with W._lock, FileLock(directory(parent) / "queue.lock"):
             return reconcile(load(parent, ident), sv)
@@ -1177,6 +1217,8 @@ def cancel_all(parent, sv, *, code='parent_stopped', reason='父任务已停止'
                 save(row)
         if row["state"] in ACTIVE:
             cancel(parent, row["id"], sv,code=code,reason=reason)
+        elif row.get("childId"):
+            _close_child_warm_pool(row["childId"])
 
 
 def join(session, should_stop=None, cancel_pending=False, timeout=None, *, wait=True, accept=None):
@@ -1339,6 +1381,8 @@ def command_environment(task_id):
         "NUMBER_OF_PROCESSORS",
         "PROCESSOR_ARCHITECTURE",
     }
+    if os.name != "nt":
+        keep.update({"TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "USER", "LOGNAME", "SHELL"})
     env = {k: v for k, v in os.environ.items() if k.upper() in keep}
     home = W.P.data_root() / "task-environments" / task_id
     home.mkdir(parents=True, exist_ok=True)

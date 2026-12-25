@@ -374,7 +374,8 @@ function MacAppUpdateCard({
   const { t } = useUiLanguage();
   const isMac = typeof navigator !== "undefined" && navigator.platform.startsWith("Mac");
   const bridge = typeof window !== "undefined" ? window.workbench?.macAppUpdate : undefined;
-  const [busy, setBusy] = useState<"" | "install" | "cleanup">("");
+  const [busy, setBusy] = useState<"" | "install" | "force-install" | "cleanup">("");
+  const [pendingSourceApp, setPendingSourceApp] = useState<string>("");
   const [notice, setNotice] = useState<{ tone: "info" | "warning" | "danger"; text: string } | null>(null);
 
   const statusQuery = useQuery({
@@ -390,19 +391,31 @@ function MacAppUpdateCard({
   const legacyCount = Number(st?.legacyCount || 0);
   const isFixedCert = st && !st.isAdhoc;
 
-  async function installLocalUpdate() {
+  async function installLocalUpdate(opts?: { sourceApp?: string; allowSignatureChange?: boolean }) {
     if (busy || !bridge) return;
-    setBusy("install");
+    const isForce = Boolean(opts?.allowSignatureChange);
+    setBusy(isForce ? "force-install" : "install");
     setNotice(null);
     try {
-      const res = await bridge({ operation: "install-local", cleanupLegacy: true });
+      const payload: Record<string, unknown> = { operation: "install-local", cleanupLegacy: true };
+      if (opts?.sourceApp) payload.sourceApp = opts.sourceApp;
+      if (isForce) payload.allowSignatureChange = true;
+      const res = await bridge(payload);
       if (res?.cancelled) {
+        if (!isForce) setPendingSourceApp("");
         return;
       }
       if (res?.ok && res?.restarting) {
+        setPendingSourceApp("");
         setNotice({ tone: "info", text: t("正在退出并替换到最新应用，请稍候…") });
         return;
       }
+      if (res?.errorCode === "signature_mismatch" && typeof res?.sourceApp === "string" && res.sourceApp.trim()) {
+        setPendingSourceApp(res.sourceApp.trim());
+        setNotice({ tone: "warning", text: res?.error || t("更新操作未完成。") });
+        return;
+      }
+      setPendingSourceApp("");
       setNotice({ tone: res?.errorCode === "signature_mismatch" ? "warning" : "danger", text: res?.error || t("更新操作未完成。") });
     } catch (err) {
       setNotice({ tone: "danger", text: err instanceof Error ? err.message : t("更新操作未完成。") });
@@ -456,6 +469,17 @@ function MacAppUpdateCard({
           >
             {t("安装本地更新包…")}
           </Button>
+          {pendingSourceApp && (
+            <Button
+              variant="danger"
+              size="sm"
+              loading={busy === "force-install"}
+              disabled={!!busy}
+              onClick={() => void installLocalUpdate({ sourceApp: pendingSourceApp, allowSignatureChange: true })}
+            >
+              {t("强制替换")}
+            </Button>
+          )}
           {legacyCount > 0 && (
             <Button
               variant="secondary"
@@ -548,6 +572,7 @@ export function Settings({
   onDisplay,
   onChange,
   onClose,
+  onSelectConversation,
   onConversationDeleted,
   canLeave,
   onError,
@@ -566,6 +591,7 @@ export function Settings({
   onDisplay: (v: DisplayPreferences) => void;
   onChange: (p: Preferences) => void;
   onClose: () => void;
+  onSelectConversation?: (id: string) => void;
   onConversationDeleted: (id: string) => void;
   canLeave: RefObject<(() => boolean) | null>;
   onError: (e: unknown) => void;
@@ -1531,7 +1557,14 @@ export function Settings({
 
         <section id="settings-engines" role="tabpanel" aria-labelledby="tab-engines" hidden={tab !== "engines"}>
           <div data-setting-item="cli-engines" data-highlight={highlight("cli-engines")}>
-            {tab === "engines" && <CliEnginesSettings onSelectConversation={() => onClose()} />}
+            {tab === "engines" && (
+              <CliEnginesSettings
+                onSelectConversation={id => {
+                  if (onSelectConversation) onSelectConversation(id);
+                  else onClose();
+                }}
+              />
+            )}
           </div>
         </section>
 

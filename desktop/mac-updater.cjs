@@ -231,10 +231,13 @@ function buildUpdateHelperScript() {
     'cleanup() { rm -rf "$STAGED" "$SELF" 2>/dev/null || true; }',
     "trap cleanup EXIT",
     "i=0",
-    'while kill -0 "$OLD_PID" 2>/dev/null && [ "$i" -lt 150 ]; do',
+    'while kill -0 "$OLD_PID" 2>/dev/null && [ "$i" -lt 360 ]; do',
     "  sleep 0.1",
     "  i=$((i + 1))",
     "done",
+    'if kill -0 "$OLD_PID" 2>/dev/null; then',
+    "  exit 1",
+    "fi",
     'mkdir -p "$APPS_DIR"',
     'rm -rf "$STAGED" "$BACKUP" 2>/dev/null || true',
     '/usr/bin/ditto "$SRC_APP" "$STAGED"',
@@ -325,6 +328,7 @@ function scheduleLocalUpdate({
         return {
           ok: false,
           errorCode: "signature_mismatch",
+          sourceApp: inspected.appPath,
           currentDesignated: curSig.designated,
           newDesignated: inspected.designated,
           error:

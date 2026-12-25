@@ -147,6 +147,24 @@ class QwenAdapter(CliEngineAdapter):
                         ))
                 if events:
                     return events
+        if etype == "user" and isinstance(obj.get("message"), dict):
+            self._streamed_thinking = False
+            content = obj["message"].get("content")
+            if isinstance(content, list):
+                for blk in content:
+                    if isinstance(blk, dict) and str(blk.get("type") or "").lower() == "tool_result":
+                        out_c = blk.get("content")
+                        out_txt = json.dumps(out_c, ensure_ascii=False)[:4000] if isinstance(out_c, (dict, list)) else str(out_c or "")[:4000]
+                        events.append(ir_step(
+                            "Qwen · 工具回执",
+                            kind="tool",
+                            state="completed",
+                            detail=out_txt,
+                            step_id=str(blk.get("tool_use_id") or ""),
+                            ok=not bool(blk.get("is_error")),
+                            tool="tool_result",
+                        ))
+            return events
         if etype == "message":
             if str(obj.get("role") or "assistant").lower() == "user":
                 return events
@@ -172,6 +190,7 @@ class QwenAdapter(CliEngineAdapter):
             ))
             return events
         if etype == "tool_result":
+            self._streamed_thinking = False
             out_v = obj.get("output") or obj.get("result") or ""
             events.append(ir_step(
                 "Qwen · 工具回执",
