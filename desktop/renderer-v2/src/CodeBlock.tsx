@@ -1,23 +1,16 @@
-// 呈现消息或证据中的代码块，统一处理复制、换行和语法着色。
-// 主要引用方包括 `CodeActivity.tsx` 和 `ContextResultEvidence.tsx`。
-import {memo,useEffect,useLayoutEffect,useRef,useState} from "react";
+// 呈现消息或证据中的代码块，统一处理吸顶复制、换行和语法着色。
+// 主要引用方包括 `Message.tsx`、`CodeActivity.tsx` 和 `ContextResultEvidence.tsx`。
+import {memo,useEffect,useRef,useState} from "react";
 import {colorSource, MAX_SYNTAX_CHARS} from "./useSourceSyntax";
 import {SyntaxText} from "./SyntaxText";
 import type {SyntaxLines} from "./syntaxEngine";
-import {useToast} from "./ui";
+import {CopyActionButton} from "./CopyActionButton";
 import {useUiLanguage} from "./UiLanguage";
-import './message-reading.css';
+import "./message-reading.css";
 
 export const CodeBlock=memo(function CodeBlock({text,language="",label,streaming=false}:{text:string;language?:string;label?:string;streaming?:boolean}) {
   const {t} = useUiLanguage();
-  const {toast} = useToast();
   const [syntax,setSyntax]=useState<{language:string;tokens:SyntaxLines}>();
-  const [copyStatus,setCopyStatus]=useState("");
-  const copyRequest=useRef(0);
-  useLayoutEffect(()=>{
-    copyRequest.current++;setCopyStatus('');
-    return()=>{copyRequest.current++;};
-  },[text]);
   const [wrap,setWrap]=useState(false);
   const viewport=useRef<HTMLDivElement>(null);
   const follow=useRef(true);
@@ -47,16 +40,19 @@ export const CodeBlock=memo(function CodeBlock({text,language="",label,streaming
   },[canColor,language,finalText,streaming]);
   return <div className="message-code-block" data-code-language={language}>
     <div className="message-code-toolbar">
-      <span>{label||language||"纯文本"}</span>
-      <button type="button" aria-pressed={wrap} onClick={()=>setWrap(value=>!value)}>换行</button>
-      <button type="button" aria-label="复制代码" onClick={async()=>{
-        const request=++copyRequest.current;setCopyStatus('正在复制…');
-        try{await navigator.clipboard.writeText(text);if(copyRequest.current===request){setCopyStatus("已复制");toast({id:"copy-code",title:t("已复制代码"),tone:"success",durationMs:2000});}}
-        catch{if(copyRequest.current===request)setCopyStatus("复制失败");}
-      }}>复制</button>
-      <span className="message-copy-feedback" role="status" aria-atomic="true">{copyStatus}</span>
+      <span className="message-code-lang">{label||language||t("纯文本")}</span>
+      <div className="message-code-actions">
+        <button type="button" className="message-code-wrap-btn" aria-pressed={wrap} onClick={()=>setWrap(value=>!value)}>{t("换行")}</button>
+        <CopyActionButton
+          text={text}
+          label={t("复制代码")}
+          toastTitle={t("已复制代码")}
+          toastId="copy-code"
+          className="message-code-copy-btn"
+        />
+      </div>
     </div>
-    <div ref={viewport} className={`message-code-scroll ${wrap?"wrap":""}`} role="region" aria-label="代码内容" tabIndex={0}
+    <div ref={viewport} className={`message-code-scroll ${wrap?"wrap":""}`} role="region" aria-label={t("代码内容")} tabIndex={0}
       onScroll={event=>{const view=event.currentTarget;follow.current=view.scrollHeight-view.scrollTop-view.clientHeight<16;}}>
       <pre><code>{canColor&&syntax?.language===language?text.split("\n").map((line,index)=><span key={index}>
         {index>0?"\n":""}<SyntaxText text={line} tokens={syntax.tokens[index]}/>

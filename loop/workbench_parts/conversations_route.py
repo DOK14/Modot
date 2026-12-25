@@ -141,6 +141,14 @@ def conversation_route(
             return subtasks.route(parts[2], parts[4:], method, b, sv)
         if question.get("subtaskOf") and method != "GET" and parts[3] != "questions":
             raise _wb().Problem("managed_child", "子任务会话只供审查，请从父任务控制", 403)
+        if parts[3:] in (["rewind"], ["rewind", "undo"]):
+            if method != "POST":
+                raise _wb().Problem("invalid_method", "此撤回接口需要 POST", 405)
+            from .. import turn_rewind
+
+            if parts[3:] == ["rewind"]:
+                return turn_rewind.rewind_route(question, b, sv)
+            return turn_rewind.undo_route(question, b, sv)
         if parts[3:] == ["permissions"]:
             from .. import permissions
             if method == "GET":

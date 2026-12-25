@@ -25,10 +25,10 @@ import { ConversationWorkflowSettings, type ConversationWorkflowPane } from "./C
 import { AgentOverviewPane, RelatedChatPane, SideStartPage, SideTabs, SideToolbar, SourcesPane, WorkspaceSidePane, sideLabels, useSubtaskOverview, type SearchSource, type SideTab, type WebSource } from "./ConversationSideTabs";
 import { ConversationWorkspace } from "./ConversationWorkspace";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, APIError, followupIds, loadJSON, queryString, saveJSON, reconcileReceipts, trackFollowup, type ReconciledReceipt } from "./client";
+import { api, APIError, clearPendingReceipt, followupIds, loadJSON, queryString, saveJSON, reconcileReceipts, trackFollowup, type ReconciledReceipt } from "./client";
 import { useToast } from "./ui";
 import { useThreadReader } from "./useThreadReader";
-import { ConversationTimeline } from "./ConversationTimeline";
+import { clearTimelineSessionCache, ConversationTimeline } from "./ConversationTimeline";
 import type { BlockedFollowupStatus } from "./QueuedFollowups";
 import { useConversationScroll } from "./useConversationScroll";
 import {ForkOrigin} from "./ForkOrigin";
@@ -55,6 +55,7 @@ import { Message } from "./Panels";
 import { useApplicationSettings } from "./ApplicationSettings";
 import {executorBody,executorConfig,needsExecutor} from "./executorEntry";
 import "./conversation-composer.css";
+import "./conversation-record.css";
 import { appendDraftText, type DraftTarget, type PendingHandoff, type WriteActiveDraft } from "./ToolHandoff";
 import type {
   Conversation,
@@ -85,6 +86,53 @@ import { EvidenceInspector } from "./EvidenceInspector";
 import { DiscussionDraftDialog } from "./DiscussionContext";
 import { readAtlasActivity, type AtlasActivity } from "./workroomAtlasData";
 const base = "/api/v2/conversations";
+type RewindFileRollback = {
+  status: "rolled_back" | "no_changes" | "no_checkpoint" | "partial";
+  restored: string[];
+  removed: string[];
+  skipped: string[];
+  warnings: string[];
+};
+type RewindResponse = {
+  ok: boolean;
+  rewindId?: string;
+  restoredText?: string;
+  restoredAttachments?: unknown[];
+  generation?: string;
+  remainingTurns?: number;
+  stoppedRunning?: boolean;
+  cliSessionReset?: boolean;
+  cancelledQueued?: boolean;
+  fileRollback?: RewindFileRollback;
+};
+type RewindUndoResponse = {
+  ok: boolean;
+  rewindId: string;
+  generation?: string;
+  restoredFiles?: string[];
+  warnings?: string[];
+};
+type UndoableRewind = {
+  rewindId: string;
+  title: string;
+  description?: string;
+  restoredText?: string;
+  restoredAttachmentIds?: string[];
+};
+function extractRestoredAttachmentIds(raw?: unknown[]): string[] {
+  if (!Array.isArray(raw)) return [];
+  const ids: string[] = [];
+  for (const item of raw) {
+    const id =
+      typeof item === "string"
+        ? item.trim()
+        : item && typeof item === "object" && typeof (item as { id?: unknown }).id === "string"
+          ? (item as { id: string }).id.trim()
+          : "";
+    if (id && !ids.includes(id)) ids.push(id);
+  }
+  return ids;
+}
 const PENDING_TERMINAL_STATES = new Set([
   "failed",
   "interrupted",
@@ -121,6 +169,13 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   const { toast, dismiss } = useToast();
   const [forkingMessage, setForkingMessage] = useState(false);
   const forkingMessageRef = useRef(false);
+  const [rewindingOwners, setRewindingOwners] = useState<Record<string, boolean>>({});
+  const rewindingRef = useRef(new Set<string>());
+  const [undoableRewinds, setUndoableRewinds] = useState<Record<string, UndoableRewind>>({});
+  const undoableRewindsRef = useRef(undoableRewinds);
+  undoableRewindsRef.current = undoableRewinds;
+  const [undoingRewinds, setUndoingRewinds] = useState<Record<string, boolean>>({});
+  const undoingRewindRef = useRef(new Set<string>());
   const [dockedProjectPanel, setDockedProjectPanel] = useState<"" | "activity" | "work">("");
   const emptyDraftFeedback = t("输入内容后发送。");
   const { preferences, theme, openSettings,openSettingsAt,closeSettings,workflowSettings,workflowVisible,newExecution,setNewExecution, display:look, settingsVisible } = useApplicationSettings();
@@ -837,6 +892,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     const hasInput = Boolean(text.trim() || hasDraftAttachments);
     if(thread?.archived)return t('此对话已归档，草稿保留。');
     if(thread?.subtaskOf)return t('请返回主会话继续输入。');
+    if(selected && rewindingOwners[selected])return t('正在撤回…');
     if(busy||isSubmitting(inputOwner))return t('正在提交，草稿仍可继续编辑。');
     if(interjectionHandoff)return hasInput ? t('正在结合插话调整…') : emptyDraftFeedback;
     if(nativeEnd&&thread?.runtime?.active)return t('正在同步本轮结束状态…');
@@ -849,14 +905,383 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     if(awaitingQuestion&&!currentConfig&&executionRun?.state!=='retired')return t('正在核对待答轮次…');
     return hasInput ? "" : emptyDraftFeedback;
   }
+  function setOwnerRewinding(owner: string, value: boolean) {
+    if (value) rewindingRef.current.add(owner);
+    else rewindingRef.current.delete(owner);
+    setRewindingOwners(old => (old[owner] === value ? old : { ...old, [owner]: value }));
+  }
+  function setOwnerUndoingRewind(owner: string, value: boolean) {
+    if (value) undoingRewindRef.current.add(owner);
+    else undoingRewindRef.current.delete(owner);
+    setUndoingRewinds(old => (old[owner] === value ? old : { ...old, [owner]: value }));
+  }
+  function clearUndoableRewind(owner: string) {
+    dismiss(`rewind:${owner}`);
+    setUndoableRewinds(old => {
+      if (!old[owner]) return old;
+      const next = { ...old };
+      delete next[owner];
+      return next;
+    });
+  }
+  function focusComposerEnd(owner: string) {
+    requestAnimationFrame(() => {
+      const field = composerInput.current;
+      if (selectionRef.current !== owner || !field?.getClientRects().length || field.closest("[hidden],[inert]")) return;
+      field.focus({ preventScroll: true });
+      field.setSelectionRange(field.value.length, field.value.length);
+    });
+  }
+  function formatRewindFeedback(result: RewindResponse): { title: string; description?: string; tone: "success" | "warning" } {
+    if (result.cancelledQueued) {
+      return {
+        title: t("已撤回排队中的消息"),
+        description: t("原消息已回填到输入框，可修改后重新发送。"),
+        tone: "success",
+      };
+    }
+    const rb = result.fileRollback;
+    const changedCount = (rb?.restored?.length ?? 0) + (rb?.removed?.length ?? 0);
+    let title: string;
+    let tone: "success" | "warning" = "success";
+    if (rb?.status === "rolled_back" && changedCount > 0) {
+      title = t("已撤回，并还原了 {n} 个文件改动", { n: changedCount });
+    } else if (rb?.status === "partial") {
+      tone = "warning";
+      title = changedCount > 0
+        ? t("已撤回，已还原 {n} 个文件改动（部分文件跳过）", { n: changedCount })
+        : t("已撤回对话记录（部分文件改动未能自动还原）");
+    } else if (rb?.status === "no_checkpoint") {
+      title = t("已撤回对话记录（该历史轮次无文件快照）");
+    } else {
+      title = t("已撤回（无文件改动）");
+    }
+    const descParts: string[] = [];
+    if (result.stoppedRunning) descParts.push(t("已停止当前运行并回退本轮。"));
+    if (result.cliSessionReset) descParts.push(t("外部 CLI 将在下次发送时以干净上下文续接。"));
+    if (rb?.warnings?.length) descParts.push(...rb.warnings.slice(0, 2));
+    return {
+      title,
+      description: descParts.length ? descParts.join(" ") : undefined,
+      tone,
+    };
+  }
+  async function refreshAfterRewind(owner: string) {
+    clearTimelineSessionCache(owner);
+    if (lastInterjectionAt.current?.owner === owner) lastInterjectionAt.current = null;
+    await historyState.resetHistory(owner);
+    historyNavigation.reset();
+    await Promise.all([
+      conversations.refetch(),
+      selectionRef.current === owner
+        ? history.refetch()
+        : queryClient.invalidateQueries({ queryKey: ["history", base, owner] }),
+      queryClient.invalidateQueries({ queryKey: ["scope", owner] }),
+      queryClient.invalidateQueries({ queryKey: ["execution", owner] }),
+      queryClient.invalidateQueries({ queryKey: ["run-changes", owner] }),
+      queryClient.invalidateQueries({ queryKey: ["context-usage", owner] }),
+      queryClient.invalidateQueries({ queryKey: ["session-usage-breakdown", owner] }),
+      queryClient.invalidateQueries({ queryKey: ["agents", owner] }),
+      queryClient.invalidateQueries({ queryKey: ["subtasks", owner] }),
+      queryClient.invalidateQueries({ queryKey: ["search-sources", owner] }),
+      queryClient.invalidateQueries({ queryKey: ["artifacts", owner] }),
+      queryClient.invalidateQueries({ queryKey: ["history-round", owner] }),
+    ]);
+  }
+  async function handleUndoRewind(owner: string, rewindId: string) {
+    if (!owner || !rewindId || undoingRewindRef.current.has(owner)) return;
+    const savedUndo = undoableRewindsRef.current[owner];
+    setOwnerUndoingRewind(owner, true);
+    try {
+      const res = await api<RewindUndoResponse>(
+        `${base}/threads/${queryString(owner)}/rewind/undo`,
+        { rewindId },
+        true,
+      );
+      clearUndoableRewind(owner);
+      const restoredSeed = savedUndo?.restoredText?.trim();
+      if (restoredSeed) {
+        setDrafts(old => ((old[owner] ?? "").trim() === restoredSeed ? { ...old, [owner]: "" } : old));
+      }
+      if (savedUndo?.restoredAttachmentIds?.length) {
+        discardAttachmentSelection(owner, savedUndo.restoredAttachmentIds);
+      }
+      await refreshAfterRewind(owner);
+      const restoredCount = res.restoredFiles?.length ?? 0;
+      const warnings = res.warnings?.filter(Boolean) ?? [];
+      toast({
+        id: `rewind-undo:${owner}`,
+        title: restoredCount > 0
+          ? t("已撤销撤回，并恢复了 {n} 个文件", { n: restoredCount })
+          : t("已撤销撤回，对话已恢复"),
+        description: warnings.length ? warnings.slice(0, 2).join(" ") : undefined,
+        tone: warnings.length ? "warning" : "success",
+        durationMs: 3600,
+      });
+    } catch (failure) {
+      if (failure instanceof APIError && [404, 409, 410].includes(failure.status)) {
+        clearUndoableRewind(owner);
+      }
+      toast({
+        id: `rewind-undo-err:${owner}`,
+        title: t("撤销撤回失败"),
+        description: failure instanceof Error ? failure.message : String(failure),
+        tone: "danger",
+        durationMs: 4200,
+      });
+    } finally {
+      setOwnerUndoingRewind(owner, false);
+    }
+  }
+  const canRewindThread = Boolean(
+    selected &&
+    thread &&
+    !thread.readonlyEvidence &&
+    !thread.subtaskOf &&
+    !thread.scheduledPlanId &&
+    !thread.archived &&
+    !historyBefore,
+  );
+  function clearAllQueuedFollowups(owner: string) {
+    for (const fid of followupIds(owner)) {
+      trackFollowup(owner, fid, false);
+      clearPendingReceipt(fid);
+      queryClient.removeQueries({ queryKey: ["followup-receipt", owner, fid] });
+    }
+  }
+  async function handleRewindLastTurn(meta?: { expectedRunId?: string; fallbackText?: string }) {
+    const owner = selected;
+    if (!owner || !canRewindThread || rewindingRef.current.has(owner)) return;
+    setOwnerRewinding(owner, true);
+    clearUndoableRewind(owner);
+    setError("", owner);
+    try {
+      const payload: Record<string, unknown> = {
+        target: "last_turn",
+        restoreFiles: true,
+        stopIfRunning: true,
+      };
+      if (history.data?.generation) payload.expectedGeneration = history.data.generation;
+      const expectedRunId = meta?.expectedRunId || thread?.runtime?.run_id;
+      if (expectedRunId) payload.expectedRunId = expectedRunId;
+      const result = await api<RewindResponse>(
+        `${base}/threads/${queryString(owner)}/rewind`,
+        payload,
+        true,
+      );
+      if (pendingMessage) settleMessage(owner, pendingMessage.id);
+      clearAllQueuedFollowups(owner);
+      const restoredText = result.restoredText ?? meta?.fallbackText ?? "";
+      if (restoredText.trim()) {
+        restoreDraftToComposer(owner, result.rewindId || crypto.randomUUID(), restoredText);
+      }
+      const restoredAttachmentIds = extractRestoredAttachmentIds(result.restoredAttachments);
+      for (const attId of restoredAttachmentIds) {
+        addAttachmentSelection(owner, attId, false);
+      }
+      await refreshAfterRewind(owner);
+      focusComposerEnd(owner);
+      const feedback = formatRewindFeedback(result);
+      const rewindId = result.rewindId;
+      if (rewindId) {
+        setUndoableRewinds(old => ({
+          ...old,
+          [owner]: {
+            rewindId,
+            title: feedback.title,
+            description: feedback.description,
+            restoredText,
+            restoredAttachmentIds,
+          },
+        }));
+      }
+      toast({
+        id: `rewind:${owner}`,
+        title: feedback.title,
+        description: feedback.description,
+        tone: feedback.tone,
+        durationMs: rewindId ? 8500 : 4200,
+        action: rewindId
+          ? {
+              label: t("撤销撤回"),
+              onClick: () => handleUndoRewind(owner, rewindId),
+            }
+          : undefined,
+      });
+    } catch (failure) {
+      toast({
+        id: `rewind-err:${owner}`,
+        title: t("撤回失败"),
+        description: failure instanceof Error ? failure.message : String(failure),
+        tone: "danger",
+        durationMs: 4200,
+      });
+    } finally {
+      setOwnerRewinding(owner, false);
+    }
+  }
+  async function handleEditResendLastTurn(
+    editedText: string,
+    meta?: { expectedRunId?: string; fallbackText?: string },
+  ): Promise<{ ok: boolean; error?: string }> {
+    const owner = selected;
+    if (!owner || !canRewindThread || rewindingRef.current.has(owner)) {
+      return { ok: false, error: t("撤回失败") };
+    }
+    setOwnerRewinding(owner, true);
+    setError("", owner);
+    let rewindResult: RewindResponse;
+    try {
+      const payload: Record<string, unknown> = {
+        target: "last_turn",
+        restoreFiles: true,
+        stopIfRunning: true,
+      };
+      if (history.data?.generation) payload.expectedGeneration = history.data.generation;
+      const expectedRunId = meta?.expectedRunId || thread?.runtime?.run_id;
+      if (expectedRunId) payload.expectedRunId = expectedRunId;
+      rewindResult = await api<RewindResponse>(
+        `${base}/threads/${queryString(owner)}/rewind`,
+        payload,
+        true,
+      );
+    } catch (failure) {
+      const message = failure instanceof Error ? failure.message : String(failure);
+      toast({
+        id: `rewind-err:${owner}`,
+        title: t("撤回失败"),
+        description: message,
+        tone: "danger",
+        durationMs: 4200,
+      });
+      setOwnerRewinding(owner, false);
+      return { ok: false, error: message };
+    }
+    try {
+      clearUndoableRewind(owner);
+      if (pendingMessage) settleMessage(owner, pendingMessage.id);
+      clearAllQueuedFollowups(owner);
+      await refreshAfterRewind(owner);
+      const restoredAttachmentIds = extractRestoredAttachmentIds(rewindResult.restoredAttachments);
+      const sent = await send(editedText, {
+        afterRewind: true,
+        extraAttachmentIds: restoredAttachmentIds,
+        preserveDraft: true,
+      });
+      if (!sent) {
+        if (editedText.trim()) {
+          restoreDraftToComposer(owner, rewindResult.rewindId || crypto.randomUUID(), editedText);
+          focusComposerEnd(owner);
+        }
+        for (const attId of restoredAttachmentIds) addAttachmentSelection(owner, attId, false);
+        toast({
+          id: `rewind-resend-err:${owner}`,
+          title: t("撤回成功，但重新发送失败，已将修改后的内容保留在输入框"),
+          tone: "danger",
+          durationMs: 4800,
+        });
+        return { ok: true };
+      }
+      const rb = rewindResult.fileRollback;
+      const changedCount = (rb?.restored?.length ?? 0) + (rb?.removed?.length ?? 0);
+      toast({
+        id: `rewind-resend:${owner}`,
+        title: changedCount > 0
+          ? t("已还原 {n} 个文件改动并重新发送", { n: changedCount })
+          : t("已编辑并重新发送"),
+        description: rewindResult.cliSessionReset
+          ? t("外部 CLI 将在下次发送时以干净上下文续接。")
+          : undefined,
+        tone: "success",
+        durationMs: 3200,
+      });
+      return { ok: true };
+    } finally {
+      setOwnerRewinding(owner, false);
+    }
+  }
+  async function handleRewindQueued(followupId: string, fallbackText: string) {
+    const owner = selected;
+    if (!owner || !canRewindThread) return;
+    try {
+      const result = await api<RewindResponse>(
+        `${base}/threads/${queryString(owner)}/rewind`,
+        { target: "queued", requestId: followupId },
+        true,
+      );
+      trackFollowup(owner, followupId, false);
+      clearPendingReceipt(followupId);
+      queryClient.removeQueries({ queryKey: ["followup-receipt", owner, followupId] });
+      if (pendingMessage?.followupId === followupId) settleMessage(owner, pendingMessage.id);
+      const restoredText = result.restoredText ?? fallbackText ?? "";
+      if (restoredText.trim()) {
+        restoreDraftToComposer(owner, result.rewindId || followupId, restoredText);
+      }
+      const restoredAttachmentIds = extractRestoredAttachmentIds(result.restoredAttachments);
+      for (const attId of restoredAttachmentIds) {
+        addAttachmentSelection(owner, attId, false);
+      }
+      focusComposerEnd(owner);
+      await Promise.all([conversations.refetch(), history.refetch()]);
+      const feedback = formatRewindFeedback({ ...result, cancelledQueued: true });
+      const rewindId = result.rewindId;
+      if (rewindId) {
+        setUndoableRewinds(old => ({
+          ...old,
+          [owner]: {
+            rewindId,
+            title: feedback.title,
+            description: feedback.description,
+            restoredText,
+            restoredAttachmentIds,
+          },
+        }));
+      }
+      toast({
+        id: `rewind-queued:${owner}`,
+        title: feedback.title,
+        description: feedback.description,
+        tone: feedback.tone,
+        durationMs: rewindId ? 7000 : 3200,
+        action: rewindId
+          ? {
+              label: t("撤销撤回"),
+              onClick: () => handleUndoRewind(owner, rewindId),
+            }
+          : undefined,
+      });
+    } catch (failure) {
+      toast({
+        id: `rewind-queued-err:${owner}`,
+        title: t("撤回失败"),
+        description: failure instanceof Error ? failure.message : String(failure),
+        tone: "danger",
+        durationMs: 4200,
+      });
+    }
+  }
   // 发送前要求资料/配置读取成功且附件取消已核对；修订号交给后端检查期间发生的并发变化。
-  async function send(replyText = draft) {
-    if(!selected||sendReason(replyText))return;
+  async function send(
+    replyText = draft,
+    options?: { afterRewind?: boolean; extraAttachmentIds?: readonly string[]; preserveDraft?: boolean },
+  ): Promise<boolean> {
+    if (!selected) return false;
+    const afterRewind = !!options?.afterRewind;
+    const extraAttachmentIds = options?.extraAttachmentIds ?? [];
+    if (!afterRewind) {
+      if (sendReason(replyText)) return false;
+    } else {
+      const hasInput = Boolean(replyText.trim() || extraAttachmentIds.length > 0);
+      if (!hasInput || thread?.archived || thread?.subtaskOf || busy || isSubmitting(selected) || modelUnavailable) {
+        return false;
+      }
+    }
     const id = selected, text = replyText;
-    const githubPage = conversationDock?.expanded ? conversationDock.captureGitHubPage?.() : undefined;
-    const localFilesForSend = [...(newChatFilesRef.current[id] ?? [])];
-    const selectedEntriesForSend = readAttachmentSelection(id);
-    const initialAttachmentIds = selectedEntriesForSend.map(entry => entry.id);
+    clearUndoableRewind(id);
+    const githubPage = !afterRewind && conversationDock?.expanded ? conversationDock.captureGitHubPage?.() : undefined;
+    const localFilesForSend = afterRewind ? [] : [...(newChatFilesRef.current[id] ?? [])];
+    const selectedEntriesForSend = afterRewind ? [] : readAttachmentSelection(id);
+    const initialAttachmentIds = [...new Set([...selectedEntriesForSend.map(entry => entry.id), ...extraAttachmentIds])];
     const attachmentList = queryClient.getQueryData<typeof attachments.data>(["attachments", id]) ?? attachments.data;
     const resolvedAttachments = initialAttachmentIds.flatMap(attachmentId =>
       attachmentList?.attachments.find(item => item.id === attachmentId && item.permission === "read") ?? []);
@@ -867,7 +1292,8 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     setBusy(true,id);
     setError('',id);
     try {
-      const activeSendMode = thread?.runtime?.active ? runningSendMode : undefined;
+      const effectivelyActive = afterRewind ? false : !!thread?.runtime?.active;
+      const activeSendMode = effectivelyActive ? runningSendMode : undefined;
       outgoing = presentMessage(
         id,
         text,
@@ -876,17 +1302,19 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         activeSendMode,
       );
       // 确认发送瞬间把正文与已选附件同步移出输入栏，和暂态气泡一起飞出；若后续失败在 catch 里无损恢复。
-      if (replyText === draft && text) {
+      if (!options?.preserveDraft && replyText === draft && text) {
         clearedDraft = true;
         setDrafts((old) => (old[id] === text ? { ...old, [id]: "" } : old));
       }
-      if (initialAttachmentIds.length) {
+      if (selectedEntriesForSend.length) {
         clearedSelections = true;
-        discardAttachmentSelection(id, initialAttachmentIds);
+        discardAttachmentSelection(id, selectedEntriesForSend.map(entry => entry.id));
       }
       // 运行中插话沿用原来的阅读位置。已在底部时，滚动组件会继续平滑跟随新消息。
-      if (!thread?.runtime?.active || nativeEnd) historyNavigation.toLatest(false, true);
-      let scopeRevision = currentScope.data?.revision;
+      if (!effectivelyActive || nativeEnd) historyNavigation.toLatest(false, true);
+      let scopeRevision = afterRewind
+        ? (await api<ConversationScope>(`${base}/threads/${encodeURIComponent(id)}/scope`)).revision
+        : currentScope.data?.revision;
       let attachmentsForSend = initialAttachmentIds;
       if (localFilesForSend.length) {
         // 重试新会话留下的附件。任一项仍失败时，本次问题和附件都恢复到原草稿。
@@ -896,7 +1324,9 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       }
       const sendReceipt = await sendExistingReply({
         owner: id, text, operationId: outgoing.id, scopeRevision,
-        attachmentIds: attachmentsForSend, githubPage, answerRunId, active: thread?.runtime?.active,
+        attachmentIds: attachmentsForSend, githubPage,
+        answerRunId: afterRewind ? undefined : answerRunId,
+        active: effectivelyActive,
         sendMode: runningSendMode, execution: execution.data, fallback: newExecution,
       });
       // 运行中插话（立即打断/步边界调整）在后端返回 queued+requestId 时继续保持暂态气泡接力，
@@ -914,13 +1344,14 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       setWebSources(old => old[id] ? {...old,[id]:old[id].map(item =>
         text.includes("地址：" + item.url + "\n") ? {...item,sent:true} : item)} : old);
       // 若之前未乐观清空，成功发送后只清空原文，等待期间已被用户改写的草稿继续保留。
-      if (!clearedDraft) {
+      if (!options?.preserveDraft && !clearedDraft) {
         setDrafts((old) => ({ ...old, [id]: old[id] === text ? "" : old[id] }));
       }
       if(attachmentsForSend.length)discardAttachmentSelection(id,attachmentsForSend);
       // 发送请求已成功落盘并清空输入栏，立刻释放提交态，避免用户在后台列表/历史刷新期间粘贴图片被误拒。
       setBusy(false,id);
       await Promise.all([conversations.refetch(), history.refetch()]);
+      return true;
     } catch (e) {
       if (outgoing) settleMessage(id,outgoing.id);
       if (clearedDraft && outgoing) restoreFailedSendDraft(id, outgoing.id, text);
@@ -929,6 +1360,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         for (const uploadedId of newlyUploadedIds) addAttachmentSelection(id, uploadedId, true);
       }
       fail(e,id);await conversations.refetch();
+      return false;
     } finally {
       setBusy(false,id);
     }
@@ -1624,6 +2056,37 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       </div>}
       <small>{t("也可以在下方输入自己的回复。")}</small>
     </section>}
+    {selected && undoableRewinds[selected] && (
+      <div className="composer-rewind-undo-bar" role="status">
+        <span className="composer-rewind-undo-icon" aria-hidden="true">
+          <UiIcon name="undo" size="sm" />
+        </span>
+        <div className="composer-rewind-undo-copy">
+          <strong>{undoableRewinds[selected].title}</strong>
+          {undoableRewinds[selected].description && (
+            <span>{undoableRewinds[selected].description}</span>
+          )}
+        </div>
+        <button
+          type="button"
+          className="composer-rewind-undo-btn"
+          disabled={!!undoingRewinds[selected]}
+          onClick={() => void handleUndoRewind(selected, undoableRewinds[selected].rewindId)}
+        >
+          {t(undoingRewinds[selected] ? "正在撤销撤回…" : "撤销撤回")}
+        </button>
+        <button
+          type="button"
+          className="composer-rewind-undo-close"
+          aria-label={t("关闭撤回提示")}
+          title={t("关闭撤回提示")}
+          disabled={!!undoingRewinds[selected]}
+          onClick={() => clearUndoableRewind(selected)}
+        >
+          <UiIcon name="close" size="sm" />
+        </button>
+      </div>
+    )}
     {recoverDrafts}
     {selected&&<MessageAttachments key={selected} conversationId={selected}
       items={selectedAttachmentIds.flatMap(id=>attachments.data?.attachments.find(a=>a.id===id&&
@@ -1926,6 +2389,10 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
               showFollowups={conversationVisible && !historyBefore}
               onMessageSettled={settleMessage}
               onRestoreFollowup={!thread?.archived && !thread?.subtaskOf ? restoreFollowupToComposer : undefined}
+              onRewindQueued={canRewindThread ? handleRewindQueued : undefined}
+              onRewindLastTurn={canRewindThread ? handleRewindLastTurn : undefined}
+              onEditResendLastTurn={canRewindThread ? handleEditResendLastTurn : undefined}
+              rewinding={!!(selected && rewindingOwners[selected])}
               onFailedFollowupsChange={handleFailedFollowupsChange}
               onSummary={historyBefore?undefined:onHandoffPresentation}
               conversationId={selected} onReview={openCodeReview}

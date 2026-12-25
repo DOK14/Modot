@@ -24,7 +24,7 @@ import type { EyeChoreographyPhase } from "./ModotThinkingEye";
 import {Fragment,memo,useContext,useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState,type ReactNode} from "react";
 import {createPortal} from "react-dom";
 import {UiIcon} from "./UiIcon";
-import {useToast} from "./ui";
+import {CopyActionButton, markdownToPlainText} from "./CopyActionButton";
 import {useApplicationSettings} from "./ApplicationSettings";
 import {StreamingMessage} from "./StreamingMessage";
 import {AnswerCitations} from "./AnswerCitation";
@@ -51,6 +51,7 @@ import {ConversationSubtasks} from "./ConversationSideTabs";
 import {deriveWaitingState, formatWaitingPrimaryCopy, formatWaitingSlowHint, isSlowWaitingPhase} from "./AgentWaitingPresence";
 import {DesktopReceiptCard, hasInteractiveDesktopCard, isPureDesktopBatch} from "./DesktopActivityCards";
 import "./cross-conversation.css";
+import "./conversation-record.css";
 
 // 思考正文由运行投影传入；跟随其局部滚动，展开期间保留读者的位置。
 interface RunTokenUsage {
@@ -180,34 +181,102 @@ function ReplyFileContext({conversationId,run,revision,children}:{
   return <ReplyFiles.Provider value={files}>{children}</ReplyFiles.Provider>;
 }
 
-function CopyMarkdownButton({ text }: { text: string }) {
+function UserMessageInlineEditor({
+  initialText,
+  running,
+  busy,
+  error,
+  hasAttachments,
+  onCancel,
+  onSubmit,
+}: {
+  initialText: string;
+  running: boolean;
+  busy: boolean;
+  error: string;
+  hasAttachments: boolean;
+  onCancel: () => void;
+  onSubmit: (text: string) => void;
+}) {
   const { t } = useUiLanguage();
-  const { toast } = useToast();
-  const [copied, setCopied] = useState(false);
-  const timer = useRef<number>(0);
-  useEffect(() => () => window.clearTimeout(timer.current), []);
-  async function copy() {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopied(true);
-      window.clearTimeout(timer.current);
-      timer.current = window.setTimeout(() => setCopied(false), 1800);
-      toast({ id: "copy-markdown", title: t("已复制 Markdown 原文"), tone: "success", durationMs: 2000 });
-    } catch {
-      toast({ id: "copy-markdown-fail", title: t("复制失败"), tone: "danger", durationMs: 2600 });
-    }
+  const [draft, setDraft] = useState(initialText);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const composingRef = useRef(false);
+
+  const resize = useCallback(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(260, Math.max(64, el.scrollHeight))}px`;
+  }, []);
+
+  useLayoutEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    resize();
+    el.focus({ preventScroll: true });
+    el.setSelectionRange(el.value.length, el.value.length);
+  }, [resize]);
+
+  const canSubmit = !busy && (!!draft.trim() || hasAttachments);
+
+  function submitNow() {
+    if (!canSubmit) return;
+    onSubmit(draft.trim());
   }
-  const label = copied ? t("已复制") : t("复制 Markdown 原文");
+
   return (
-    <button
-      type="button"
-      data-copied={copied || undefined}
-      title={label}
-      aria-label={label}
-      onClick={() => void copy()}
-    >
-      <UiIcon name={copied ? "check" : "copy"} size="sm" />
-    </button>
+    <div className="user-inline-editor">
+      <textarea
+        ref={textareaRef}
+        aria-label={t("编辑消息内容")}
+        value={draft}
+        disabled={busy}
+        onCompositionStart={() => { composingRef.current = true; }}
+        onCompositionEnd={() => { composingRef.current = false; }}
+        onChange={event => {
+          setDraft(event.target.value);
+          requestAnimationFrame(resize);
+        }}
+        onKeyDown={event => {
+          if (event.key === "Escape" && !busy) {
+            event.preventDefault();
+            onCancel();
+            return;
+          }
+          if (!composingRef.current && (event.ctrlKey || event.metaKey) && event.key === "Enter") {
+            event.preventDefault();
+            submitNow();
+          }
+        }}
+      />
+      {error && (
+        <p className="user-inline-editor-error" role="alert">
+          {error}
+        </p>
+      )}
+      <div className="user-inline-editor-footer">
+        <small className="user-inline-editor-hint">{t("Ctrl/Cmd + Enter 发送 · Esc 取消")}</small>
+        <div className="user-inline-editor-actions">
+          <button
+            type="button"
+            className="user-inline-editor-cancel"
+            disabled={busy}
+            onClick={onCancel}
+          >
+            {t("取消")}
+          </button>
+          <button
+            type="button"
+            className="user-inline-editor-submit"
+            disabled={!canSubmit}
+            onClick={submitNow}
+          >
+            {t(busy ? (running ? "正在停止并重发…" : "正在重发…") : "重发")}
+          </button>
+        </div>
+      </div>
+    </div>
   );
 }
 
@@ -975,6 +1044,13 @@ type TimelineProps = {
   showFollowups?: boolean;
   onMessageSettled?: (owner: string, messageId: string, runId?: string, followupId?: string) => void;
   onRestoreFollowup?: (followupId: string, text: string) => void;
+  onRewindQueued?: (followupId: string, text: string) => Promise<void> | void;
+  onRewindLastTurn?: (meta?: { expectedRunId?: string; fallbackText?: string }) => Promise<void> | void;
+  onEditResendLastTurn?: (
+    text: string,
+    meta?: { expectedRunId?: string; fallbackText?: string },
+  ) => Promise<{ ok: boolean; error?: string }>;
+  rewinding?: boolean;
   onFailedFollowupsChange?: (owner: string, failed: BlockedFollowupStatus[]) => void;
   subtasks?: readonly SubtaskOverviewItem[];
   onSubtask?: (task: SubtaskOverviewItem) => void;
@@ -983,12 +1059,12 @@ type TimelineProps = {
 };
 
 // 输入草稿时宿主会重建操作回调。保持按钮引用稳定，点击时仍读本次提交的会话和草稿。
-function useAction<A extends unknown[]>(action: (...args: A) => void): (...args: A) => void;
-function useAction<A extends unknown[]>(action?: (...args: A) => void): ((...args: A) => void) | undefined;
-function useAction<A extends unknown[]>(action?: (...args: A) => void) {
+function useAction<A extends unknown[], R>(action: (...args: A) => R): (...args: A) => R;
+function useAction<A extends unknown[], R>(action?: (...args: A) => R): ((...args: A) => R) | undefined;
+function useAction<A extends unknown[], R>(action?: (...args: A) => R) {
   const latest = useRef(action);
   useLayoutEffect(() => { latest.current = action; }, [action]);
-  const invoke = useCallback((...args: A) => latest.current?.(...args), []);
+  const invoke = useCallback((...args: A) => latest.current!(...args), []);
   return action && invoke;
 }
 
@@ -1000,6 +1076,9 @@ export function ConversationTimeline(props: TimelineProps) {
     onArtifact={useAction(props.onArtifact)} onSubtask={useAction(props.onSubtask)}
     onOpenConversation={useAction(props.onOpenConversation)}
     onRestoreFollowup={useAction(props.onRestoreFollowup)}
+    onRewindQueued={useAction(props.onRewindQueued)}
+    onRewindLastTurn={useAction(props.onRewindLastTurn)}
+    onEditResendLastTurn={useAction(props.onEditResendLastTurn)}
     onFailedFollowupsChange={useAction(props.onFailedFollowupsChange)} />;
 }
 
@@ -1018,6 +1097,11 @@ type TimelineSessionCache = {
   lastActiveRun?: string;
 };
 const timelineSessionCache = new Map<string, TimelineSessionCache>();
+
+export function clearTimelineSessionCache(conversationId: string) {
+  if (!conversationId) return;
+  timelineSessionCache.delete(conversationId);
+}
 
 function getTimelineSessionCache(conversationId: string | undefined, defaultLook: string): TimelineSessionCache | null {
   if (!conversationId) return null;
@@ -1047,7 +1131,7 @@ function getTimelineSessionCache(conversationId: string | undefined, defaultLook
   return fresh;
 }
 
-const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importRecovery, onEvidence, onDiscuss, onSendReply, onForkAt, forkBusy, active,runId,activeRunId,runStatus,historyLoading,awaitingApproval,awaitingQuestion,submitting,conversationId,onReview,onSummary,onSources,onArtifact,pendingMessage,localPreviews,onMessageSettled,onRestoreFollowup,onFailedFollowupsChange,showFollowups,subtasks,onSubtask,conversations,onOpenConversation }: TimelineProps) {
+const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importRecovery, onEvidence, onDiscuss, onSendReply, onForkAt, forkBusy, active,runId,activeRunId,runStatus,historyLoading,awaitingApproval,awaitingQuestion,submitting,conversationId,onReview,onSummary,onSources,onArtifact,pendingMessage,localPreviews,onMessageSettled,onRestoreFollowup,onRewindQueued,onRewindLastTurn,onEditResendLastTurn,rewinding,onFailedFollowupsChange,showFollowups,subtasks,onSubtask,conversations,onOpenConversation }: TimelineProps) {
   const { t } = useUiLanguage();
   const scope=usePanelQuery<ConversationScope>({queryKey:["scope",conversationId],enabled:!!conversationId,
     queryFn:()=>api(`/api/v2/conversations/threads/${queryString(conversationId!)}/scope`),
@@ -1067,6 +1151,10 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
   const [openBatches, setOpenBatches] = useState(() => new Set<string>(sessionCache?.openBatches));
   const [openExplorations, setOpenExplorations] = useState(() => new Set<string>(sessionCache?.openExplorations));
   const [pinnedTopIds, setPinnedTopIds] = useState(() => new Set<string>());
+  const [editingState, setEditingState] = useState<{ itemId: string; busy: boolean; error: string } | null>(null);
+  useEffect(() => {
+    setEditingState(null);
+  }, [conversationId]);
   const shown=useRef(new Set<string>());
   const folded=useRef(new Map<string,string>());
   const settledRendered=useRef(sessionCache?.settledRendered ?? new Map<string,string>());
@@ -1084,6 +1172,15 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
   }, [sessionCache, openExplorations]);
   const wasOffTail=useRef(false);
   const items=useMemo(()=>projectConversation(events),[events]);
+  const lastUserItemId = useMemo(() => {
+    for (let i = items.length - 1; i >= 0; i--) {
+      const item = items[i];
+      if (item.kind === "message" && item.role === "user" && parentEvent(item.event)) {
+        return item.id;
+      }
+    }
+    return undefined;
+  }, [items]);
   const queryClient = useQueryClient();
   const newestVideo = useMemo(() => {
     for (let i = items.length - 1; i >= 0; i--)
@@ -1548,7 +1645,14 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
         {detailsVisible&&open&&action&&conversationId&&onReview&&scope.data&&!scope.error&&<InlineCodeChanges key={scope.data.revision} accessVersion={scope.data.revision} conversationId={conversationId} actionId={action} active={active} onReview={onReview}/>}
         </>}
       </CallDetails> : <>
-        {item.role==='user'?<div className="msg user">
+        {item.role==='user'?(() => {
+          const isLastUserTurn = !hasPendingBubble && item.id === lastUserItemId && parentEvent(e);
+          const canRewindHere = isLastUserTurn && !!onRewindLastTurn;
+          const canEditResendHere = isLastUserTurn && !!onEditResendLastTurn;
+          const isEditingThis = canEditResendHere && editingState?.itemId === item.id;
+          const hasUserText = !!item.text.trim();
+          const hasUserAttachments = !!e.attachments?.length;
+          return <div className="msg user" data-editing={isEditingThis ? "true" : undefined}>
           <span className="sr-only">{label}</span>
           {(() => {
             const relayed = e.relayedFrom as RelayedFrom | undefined;
@@ -1572,40 +1676,131 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
               </div>
             );
           })()}
-          <UserMessageBody
-            text={item.text}
-            conversationId={conversationId}
-            attachments={e.attachments}
-            localPreviews={localPreviews}
-            collapsible={!!(e.relayedFrom as RelayedFrom | undefined)?.conversationId}
-            reducedMotion={reducedMotion||preferences.interfaceMode==="minimal"}
-            expelAt={(() => {
-              if (!parentEvent(e) || typeof e.at !== "number") return undefined;
-              if (choreography?.phase === "expelling" && typeof choreography.expelledAt === "number" &&
-                item.text === choreography.text && e.at * 1000 >= choreography.submittedAt - 1000) {
-                return choreography.expelledAt;
-              }
-              for (const rec of expelledBubbleAnchors.current.values()) {
-                if (item.text === rec.text && e.at * 1000 >= rec.submittedAt - 1000 &&
-                  Date.now() - rec.expelledAt < EXPEL_TOTAL_MS) {
-                  return rec.expelledAt;
+          {isEditingThis ? (
+            <>
+              {conversationId && hasUserAttachments && (
+                <MessageAttachments conversationId={conversationId} items={e.attachments!} localPreviews={localPreviews} />
+              )}
+              <UserMessageInlineEditor
+                initialText={item.text}
+                running={!!active}
+                busy={!!editingState.busy || !!rewinding}
+                error={editingState.error}
+                hasAttachments={hasUserAttachments}
+                onCancel={() => setEditingState(null)}
+                onSubmit={async nextText => {
+                  setEditingState({ itemId: item.id, busy: true, error: "" });
+                  try {
+                    const res = await onEditResendLastTurn!(nextText, {
+                      expectedRunId: e.run_id ?? undefined,
+                      fallbackText: item.text,
+                    });
+                    if (res?.ok) {
+                      setEditingState(null);
+                    } else {
+                      setEditingState({
+                        itemId: item.id,
+                        busy: false,
+                        error: res?.error || t("撤回失败"),
+                      });
+                    }
+                  } catch (err) {
+                    setEditingState({
+                      itemId: item.id,
+                      busy: false,
+                      error: err instanceof Error ? err.message : String(err),
+                    });
+                  }
+                }}
+              />
+            </>
+          ) : (
+            <>
+              <UserMessageBody
+                text={item.text}
+                conversationId={conversationId}
+                attachments={e.attachments}
+                localPreviews={localPreviews}
+                collapsible={!!(e.relayedFrom as RelayedFrom | undefined)?.conversationId}
+                reducedMotion={reducedMotion||preferences.interfaceMode==="minimal"}
+                expelAt={(() => {
+                  if (!parentEvent(e) || typeof e.at !== "number") return undefined;
+                  if (choreography?.phase === "expelling" && typeof choreography.expelledAt === "number" &&
+                    item.text === choreography.text && e.at * 1000 >= choreography.submittedAt - 1000) {
+                    return choreography.expelledAt;
+                  }
+                  for (const rec of expelledBubbleAnchors.current.values()) {
+                    if (item.text === rec.text && e.at * 1000 >= rec.submittedAt - 1000 &&
+                      Date.now() - rec.expelledAt < EXPEL_TOTAL_MS) {
+                      return rec.expelledAt;
+                    }
+                  }
+                  return undefined;
+                })()}
+                handoffSubmittedAt={
+                  recentSubmission.current &&
+                  parentEvent(e) &&
+                  (recentSubmission.current.runId
+                    ? e.run_id === recentSubmission.current.runId
+                    : item.text === recentSubmission.current.text &&
+                      typeof e.at === "number" &&
+                      e.at * 1000 >= recentSubmission.current.submittedAt - 5000)
+                    ? recentSubmission.current.submittedAt
+                    : undefined
                 }
-              }
-              return undefined;
-            })()}
-            handoffSubmittedAt={
-              recentSubmission.current &&
-              parentEvent(e) &&
-              (recentSubmission.current.runId
-                ? e.run_id === recentSubmission.current.runId
-                : item.text === recentSubmission.current.text &&
-                  typeof e.at === "number" &&
-                  e.at * 1000 >= recentSubmission.current.submittedAt - 5000)
-                ? recentSubmission.current.submittedAt
-                : undefined
-            }
-          />
-        </div>: item.kind === "error" ? (() => {
+              />
+              {(hasUserText || canEditResendHere || canRewindHere) && (
+                <div
+                  className="user-message-actions"
+                  data-active={canRewindHere && rewinding ? "true" : undefined}
+                >
+                  {hasUserText && (
+                    <CopyActionButton
+                      text={item.text}
+                      label={t("复制")}
+                      toastTitle={t("已复制消息内容")}
+                      toastId={`copy-user:${item.id}`}
+                      className="user-msg-action-btn"
+                    />
+                  )}
+                  {canEditResendHere && (
+                    <button
+                      type="button"
+                      className="user-msg-action-btn"
+                      disabled={!!rewinding}
+                      title={t("编辑这条消息并重新发送")}
+                      aria-label={t("编辑重发")}
+                      onClick={() => setEditingState({ itemId: item.id, busy: false, error: "" })}
+                    >
+                      <UiIcon name="edit" size="sm" />
+                      <span>{t("编辑重发")}</span>
+                    </button>
+                  )}
+                  {canRewindHere && (
+                    <button
+                      type="button"
+                      className="user-msg-action-btn user-msg-rewind-btn"
+                      disabled={!!rewinding}
+                      data-busy={rewinding ? "true" : undefined}
+                      title={t("撤回最后一条消息并回填到输入框")}
+                      aria-label={t(rewinding ? (active ? "正在停止并撤回…" : "正在撤回…") : "撤回")}
+                      onClick={() =>
+                        void onRewindLastTurn!({
+                          expectedRunId: e.run_id ?? undefined,
+                          fallbackText: item.text,
+                        })
+                      }
+                    >
+                      <UiIcon name="undo" size="sm" />
+                      <span>{t(rewinding ? (active ? "正在停止并撤回…" : "正在撤回…") : "撤回")}</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+        </div>;
+        })(): item.kind === "error" ? (() => {
           const errInfo = classifyTimelineError(e, item.text);
           const cleanDetail = item.text.replace(/^ProviderError:\s*/, "").trim();
           const errModel = typeof e.modelName === "string" && e.modelName
@@ -1642,7 +1837,18 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
               {e.act === "context_blocked" && e.inputBudget ? (
                 <InputBudgetDetails budget={e.inputBudget} />
               ) : cleanDetail ? (
-                <pre className="conversation-error-detail">{cleanDetail}</pre>
+                <div className="conversation-error-detail-wrap">
+                  <pre className="conversation-error-detail">{cleanDetail}</pre>
+                  <div className="conversation-error-detail-actions">
+                    <CopyActionButton
+                      text={cleanDetail}
+                      label={t("复制报错")}
+                      toastTitle={t("已复制报错详情")}
+                      toastId={`copy-error:${item.id}`}
+                      className="conversation-error-copy-btn"
+                    />
+                  </div>
+                </div>
               ) : null}
             </div>
           );
@@ -1685,7 +1891,26 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
               })()}
             </div>
             {(canStartChat || action) && <div className="conversation-message-side">
-              {canStartChat && item.text.trim() && <CopyMarkdownButton text={item.text}/>}
+              {canStartChat && item.text.trim() && (
+                <>
+                  <CopyActionButton
+                    text={item.text}
+                    label={t("复制 Markdown")}
+                    toastTitle={t("已复制 Markdown 原文")}
+                    toastId={`copy-markdown:${item.id}`}
+                    icon="copy"
+                    className="message-side-copy-btn"
+                  />
+                  <CopyActionButton
+                    text={() => markdownToPlainText(item.text)}
+                    label={t("复制纯文本")}
+                    toastTitle={t("已复制纯文本")}
+                    toastId={`copy-plain:${item.id}`}
+                    icon="plain-text"
+                    className="message-side-copy-btn"
+                  />
+                </>
+              )}
               {canForkHere && <button type="button" disabled={forkBusy}
                 title={t("从此处分支，沿用到此处的问答和分叉时的工作进度")} aria-label={t("从此处分支")}
                 onClick={() => onForkAt(e.sourceOffset!)}><UiIcon name="branch" size="sm"/></button>}
@@ -3387,6 +3612,7 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
         onFollowupRunId={handleFollowupRunId}
         onReleasePending={handleReleasePendingFollowup}
         onRestoreToDraft={onRestoreFollowup}
+        onRewindQueued={onRewindQueued}
         onFailedFollowupsChange={onFailedFollowupsChange}
       />
     )}

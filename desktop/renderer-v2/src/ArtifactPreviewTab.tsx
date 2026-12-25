@@ -14,6 +14,7 @@ import type { ReactCodeMirrorRef } from "@uiw/react-codemirror";
 import { useApplicationSettings } from "./ApplicationSettings";
 import { imageArtifact, useArtifactList } from "./artifactImages";
 import { api } from "./client";
+import { CopyActionButton } from "./CopyActionButton";
 import { EditorView } from "./EditorView";
 import type { ArtifactRead } from "./generated";
 import { ImageViewport } from "./ImageViewport";
@@ -344,6 +345,15 @@ export default function ArtifactPreviewTab({
                 </option>
               ))}
             </select>
+          )}
+          {readable && !isVideo && !isImage && !content.data?.first.dataUrl && content.data && !content.error && fullText.length > 0 && (
+            <CopyActionButton
+              text={fullText}
+              label={t("复制全文")}
+              toastTitle={t("已复制全文")}
+              toastId={`copy-artifact:${page.artifactId}:${activeVersion?.id ?? ""}`}
+              className="linked-file-copy-btn"
+            />
           )}
           {readable && canRenderRich && (
             <button type="button" onClick={() => setSourceView(v => !v)}>

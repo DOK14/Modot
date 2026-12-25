@@ -2,7 +2,9 @@
 import {useCallback, useEffect, useRef, useState} from "react";
 import {useQuery} from "@tanstack/react-query";
 import {api, clearPendingReceipt, followupIds, trackFollowup} from "./client";
+import {CopyActionButton} from "./CopyActionButton";
 import {parentEvent, type ConversationItem} from "./conversationProjection";
+import {UiIcon} from "./UiIcon";
 import {useUiLanguage} from "./UiLanguage";
 
 type DispatchReceipt = {
@@ -26,6 +28,7 @@ function FollowupRow({
   onRunId,
   onReleasePending,
   onRestoreToDraft,
+  onRewindQueued,
   onFailedChange,
 }: {
   owner: string;
@@ -36,9 +39,11 @@ function FollowupRow({
   onRunId?: (followupId: string, runId: string) => void;
   onReleasePending?: (followupId: string) => void;
   onRestoreToDraft?: (followupId: string, text: string) => void;
+  onRewindQueued?: (followupId: string, text: string) => Promise<void> | void;
   onFailedChange?: (followupId: string, failed: boolean, restorable: boolean) => void;
 }) {
   const {t} = useUiLanguage();
+  const [rewinding, setRewinding] = useState(false);
   const query = useQuery({
     queryKey: ["followup-receipt", owner, id],
     queryFn: async () => {
@@ -57,14 +62,19 @@ function FollowupRow({
   const run = op?.response?.out?.runId;
   const shown = op?.state === "completed" && !!run && items.some(item =>
     item.role === "user" && parentEvent(item.event) && item.event.run_id === run);
+  const rewoundCode = op?.response?.out?.code;
+  const rewound =
+    op?.state === "not_dispatched" &&
+    (rewoundCode === "rewound" || rewoundCode === "rewound_queued");
   const failedOrUnknown =
-    query.isError ||
-    (!!op && op.state !== "queued" && op.state !== "processing" && op.state !== "completed") ||
-    (op?.state === "completed" && !run);
+    !rewound &&
+    (query.isError ||
+      (!!op && op.state !== "queued" && op.state !== "processing" && op.state !== "completed") ||
+      (op?.state === "completed" && !run));
   const archived = op?.response?.out?.code === "archived_conversation";
   const bodyText = op?.response?.messageText || fallbackText || "";
   const canRestore = op?.state === "failed" && !archived && !!bodyText.trim() && !!onRestoreToDraft;
-  const blocksResume = !shown && failedOrUnknown && !archived;
+  const blocksResume = !shown && !rewound && failedOrUnknown && !archived;
   // 先上报失败态（含是否可一键恢复到输入框），再释放 pendingMessage，防止 composerPrimaryMode 在两帧之间闪回「继续原任务」。
   const receiptSettled = !!op || query.isError;
   useEffect(() => {
@@ -72,22 +82,22 @@ function FollowupRow({
     onFailedChange?.(id, blocksResume, blocksResume && canRestore);
   }, [id, receiptSettled, blocksResume, canRestore, onFailedChange]);
   useEffect(() => {
-    if (shown) {
+    if (shown || rewound) {
       trackFollowup(owner, id, false);
       clearPendingReceipt(id);
     }
-  }, [owner, id, shown]);
+  }, [owner, id, shown, rewound]);
   useEffect(() => {
     if (suppressedByPending && op?.state === "completed" && run) {
       onRunId?.(id, run);
     }
   }, [suppressedByPending, op?.state, run, id, onRunId]);
   useEffect(() => {
-    if (suppressedByPending && failedOrUnknown) {
+    if (suppressedByPending && (failedOrUnknown || rewound)) {
       onReleasePending?.(id);
     }
-  }, [suppressedByPending, failedOrUnknown, id, onReleasePending]);
-  if (shown || (suppressedByPending && !failedOrUnknown)) return null;
+  }, [suppressedByPending, failedOrUnknown, rewound, id, onReleasePending]);
+  if (shown || rewound || (suppressedByPending && !failedOrUnknown)) return null;
   const waiting = !op || op.state === "queued" || op.state === "processing";
   const status = op?.state === "completed" ? t("已启动") :
     op?.state === "unknown" || query.isError ? t("派发结果待核对") :
@@ -102,6 +112,36 @@ function FollowupRow({
       {bodyText && <div className="body">{bodyText}</div>}
       <div className="followup-delivery">
         <small role="status">{label}</small>
+        {bodyText.trim() && (
+          <CopyActionButton
+            text={bodyText}
+            label={t("复制")}
+            toastTitle={t("已复制消息内容")}
+            toastId={`copy-queued:${id}`}
+            className="followup-copy-btn"
+          />
+        )}
+        {waiting && !archived && onRewindQueued && (
+          <button
+            type="button"
+            className="followup-rewind-btn"
+            disabled={rewinding}
+            title={t("撤回这条排队中的消息")}
+            aria-label={t(rewinding ? "正在撤回…" : "撤回")}
+            onClick={async () => {
+              if (rewinding) return;
+              setRewinding(true);
+              try {
+                await onRewindQueued(id, bodyText);
+              } finally {
+                setRewinding(false);
+              }
+            }}
+          >
+            <UiIcon name="undo" size="sm" />
+            <span>{t(rewinding ? "正在撤回…" : "撤回")}</span>
+          </button>
+        )}
         {canRestore && (
           <button
             type="button"
@@ -130,6 +170,7 @@ export function QueuedFollowups({
   onFollowupRunId,
   onReleasePending,
   onRestoreToDraft,
+  onRewindQueued,
   onFailedFollowupsChange,
 }: {
   owner: string;
@@ -139,6 +180,7 @@ export function QueuedFollowups({
   onFollowupRunId?: (followupId: string, runId: string) => void;
   onReleasePending?: (followupId: string) => void;
   onRestoreToDraft?: (followupId: string, text: string) => void;
+  onRewindQueued?: (followupId: string, text: string) => Promise<void> | void;
   onFailedFollowupsChange?: (owner: string, failed: BlockedFollowupStatus[]) => void;
 }) {
   const [ids, setIds] = useState(() => followupIds(owner));
@@ -221,6 +263,7 @@ export function QueuedFollowups({
         onRunId={onFollowupRunId}
         onReleasePending={onReleasePending}
         onRestoreToDraft={onRestoreToDraft}
+        onRewindQueued={onRewindQueued}
         onFailedChange={handleRowFailedChange}
       />
     ))}

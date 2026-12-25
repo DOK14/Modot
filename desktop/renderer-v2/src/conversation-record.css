@@ -33,3 +33,357 @@
 .workroom-image-preview {display:grid;place-items:center;flex:1;min-height:0;min-width:0;overflow:auto;padding:16px}
 .workroom-image-preview img {display:block;max-width:100%;max-height:100%;min-height:0;object-fit:contain}
 .workroom-binary-bytes {white-space:pre;overflow-wrap:normal;font-variant-ligatures:none}
+
+/* ── Assistant bottom action bar visibility & dual copy pills ──────────────── */
+.legacy-conversation .conversation-message-side {
+  gap: 4px;
+  flex-wrap: wrap;
+  opacity: 0.94;
+}
+.legacy-conversation .conversation-message-side button {
+  color: var(--fg-muted);
+}
+.legacy-conversation .conversation-message-side .message-side-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  inline-size: auto;
+  block-size: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--bg-surface) 72%, transparent);
+  color: var(--fg-muted);
+  font-size: var(--text-2xs);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.legacy-conversation .conversation-message-side .message-side-copy-btn:enabled:is(:hover, :focus-visible) {
+  border-color: var(--border-control);
+  background: var(--bg-hover);
+  color: var(--fg-default);
+}
+.legacy-conversation .conversation-message-side .message-side-copy-btn[data-copied="true"],
+.legacy-conversation .conversation-message-side .message-side-copy-btn[data-copied="true"]:enabled:hover {
+  border-color: var(--success-border);
+  background: var(--success-subtle);
+  color: var(--success-text);
+}
+.legacy-conversation .conversation-message-side .message-side-copy-btn svg {
+  width: 13px;
+  height: 13px;
+}
+
+/* ── User bubble quick actions (copy / edit-resend / rewind) ──────────────── */
+.user-message-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-width: 100%;
+  margin-top: -1px;
+  opacity: 0.72;
+  transition: opacity var(--dur-fast) var(--ease-standard);
+}
+.conversation-item:is(:hover, :focus-within) .user-message-actions,
+.user-message-actions:is(:hover, :focus-within),
+.user-message-actions[data-active="true"],
+.user-message-actions:has([data-copied="true"]) {
+  opacity: 1;
+}
+@media (hover: none) {
+  .user-message-actions {
+    opacity: 1;
+  }
+}
+.user-msg-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-muted);
+  font-family: inherit;
+  font-size: var(--text-2xs);
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-fast) var(--ease-standard),
+    border-color var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard),
+    transform var(--dur-instant) var(--ease-standard);
+}
+.user-msg-action-btn:hover:not(:disabled) {
+  border-color: var(--border-hairline);
+  background: var(--bg-hover);
+  color: var(--fg-default);
+}
+.user-msg-action-btn:active:not(:disabled) {
+  transform: scale(0.96);
+}
+.user-msg-action-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.user-msg-action-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.user-msg-action-btn svg {
+  width: 13px;
+  height: 13px;
+  flex: none;
+}
+.user-msg-rewind-btn:hover:not(:disabled) {
+  border-color: var(--warning-border);
+  background: var(--warning-subtle);
+  color: var(--warning-text);
+}
+.user-msg-rewind-btn[data-busy="true"] {
+  border-color: var(--accent-border);
+  background: var(--accent-subtle);
+  color: var(--accent-text);
+  opacity: 1;
+}
+
+/* ── Inline user message editor (edit & resend) ───────────────────────────── */
+.user-inline-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(100%, 580px);
+  max-width: 84%;
+  box-sizing: border-box;
+  padding: 10px 12px;
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-xl);
+  background: var(--bg-surface-raised);
+  box-shadow: var(--shadow-sm);
+}
+.user-inline-editor:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+.legacy-conversation .user-inline-editor textarea,
+.user-inline-editor textarea {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 64px;
+  max-height: 260px;
+  margin: 0;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--fg-default);
+  font-family: inherit;
+  font-size: var(--text-sm);
+  line-height: 1.65;
+  resize: vertical;
+  outline: none;
+}
+.user-inline-editor-error {
+  margin: 0;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--danger-border);
+  background: var(--danger-subtle);
+  color: var(--danger-text);
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.user-inline-editor-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-hairline);
+}
+.user-inline-editor-hint {
+  color: var(--fg-subtle);
+  font-size: var(--text-2xs);
+}
+.user-inline-editor-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+.user-inline-editor-cancel,
+.user-inline-editor-submit {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: var(--radius-md);
+  font-family: inherit;
+  font-size: var(--text-xs);
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-fast) var(--ease-standard),
+    border-color var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard);
+}
+.user-inline-editor-cancel {
+  border: 1px solid var(--border-control);
+  background: var(--bg-surface);
+  color: var(--fg-default);
+}
+.user-inline-editor-cancel:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+.user-inline-editor-submit {
+  border: 1px solid var(--accent-solid);
+  background: var(--accent-solid);
+  color: var(--fg-on-accent);
+  font-weight: 600;
+}
+.user-inline-editor-submit:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+.user-inline-editor-cancel:disabled,
+.user-inline-editor-submit:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* ── Queued followup rewind & copy actions ────────────────────────────────── */
+.followup-delivery button.followup-rewind-btn,
+.followup-delivery button.followup-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--fg-muted);
+  font-size: var(--text-2xs);
+  font-weight: 500;
+  line-height: 1.4;
+}
+.followup-delivery button.followup-rewind-btn:hover:not(:disabled) {
+  border-color: var(--warning-border);
+  background: var(--warning-subtle);
+  color: var(--warning-text);
+}
+.followup-delivery button.followup-copy-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--fg-default);
+}
+.followup-delivery button.followup-copy-btn[data-copied="true"] {
+  border-color: var(--success-border);
+  background: var(--success-subtle);
+  color: var(--success-text);
+}
+.followup-delivery button.followup-rewind-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.followup-delivery button.followup-rewind-btn svg,
+.followup-delivery button.followup-copy-btn svg {
+  width: 12px;
+  height: 12px;
+  flex: none;
+}
+
+/* ── Lightweight dismissible rewind-undo recovery bar above composer ──────── */
+.composer-rewind-undo-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border-hairline);
+  border-top-left-radius: var(--radius-xl);
+  border-top-right-radius: var(--radius-xl);
+  background: color-mix(in srgb, var(--accent-subtle) 52%, var(--bg-surface-raised));
+  color: var(--fg-default);
+  font-size: var(--text-xs);
+}
+.composer-rewind-undo-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  color: var(--accent-text);
+}
+.composer-rewind-undo-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  line-height: 1.45;
+}
+.composer-rewind-undo-copy strong {
+  font-weight: 600;
+  color: var(--fg-default);
+}
+.composer-rewind-undo-copy span {
+  color: var(--fg-muted);
+  font-size: var(--text-2xs);
+}
+.composer-rewind-undo-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  color: var(--accent-text);
+  font-family: inherit;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-fast) var(--ease-standard),
+    border-color var(--dur-fast) var(--ease-standard);
+}
+.composer-rewind-undo-btn:hover:not(:disabled) {
+  background: var(--accent-subtle-hover);
+  border-color: var(--accent);
+}
+.composer-rewind-undo-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.composer-rewind-undo-close {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-full);
+  background: transparent;
+  color: var(--fg-muted);
+  cursor: pointer;
+}
+.composer-rewind-undo-close:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--fg-default);
+}
+.composer-rewind-undo-close:disabled {
+  opacity: 0.45;
+  cursor: default;
+}

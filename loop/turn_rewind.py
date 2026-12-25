@@ -1,0 +1,2426 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""回合前轻量检查点、最后一条用户消息原地撤回、磁盘文件自动回滚、一键撤销撤回与外部 CLI 干净续接。"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from typing import Any
+import uuid
+
+from . import event_index as EI
+from . import operations as OPS
+from . import workbench as W
+from .filelock import FileLock, atomic_json, read_text
+from .windows_paths import io_path, resolve_path
+
+MAX_CHECKPOINTS = 5
+MAX_BACKUPS = 3
+
+GIT_MAX_FILE_BYTES = 20 * 1024 * 1024
+GIT_MAX_TOTAL_BYTES = 200 * 1024 * 1024
+
+FS_MAX_FILE_BYTES = 5 * 1024 * 1024
+FS_MAX_TOTAL_BYTES = 100 * 1024 * 1024
+FS_MAX_FILES = 15000
+
+STOP_WAIT_TIMEOUT_SEC = 6.0
+STOP_POLL_INTERVAL_SEC = 0.08
+
+_GIT_IGNORE_DIRS = frozenset({
+    ".git",
+    ".agents",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".cache",
+    ".next",
+    ".nuxt",
+})
+
+_FS_IGNORE_DIRS = _GIT_IGNORE_DIRS | frozenset({
+    "dist",
+    "build",
+    "target",
+    ".tox",
+    ".eggs",
+    ".gradle",
+    ".idea",
+    ".vs",
+    "out",
+    "coverage",
+})
+
+_EPHEMERAL_MCP_PATHS = frozenset({
+    ".agents/mcp_config.json",
+    ".mcp.json",
+    ".cursor/mcp.json",
+    ".gemini/settings.json",
+    ".qwen/settings.json",
+    ".qoder/mcp.json",
+})
+
+_RECORD_FILE_RE = re.compile(r"^会话记录(?: \((?:[2-9]|[1-9][0-9]+)\))?\.md$")
+_TEMP_RECORD_RE = re.compile(r"^\.modot-record-[A-Za-z0-9_]+\.tmp$")
+_HEX_ID_RE = re.compile(r"^[0-9a-fA-F]{8,64}$")
+
+_PRELUDE_ACTS = frozenset({
+    "run_config",
+    "execution_config",
+    "model",
+    "model_switch",
+    "prep",
+    "context_preferences",
+})
+
+_IS_WINDOWS = os.name == "nt"
+_CREATE_NO_WINDOW = 0x08000000 if _IS_WINDOWS else 0
+
+
+# ---------------------------------------------------------------------------
+# 基础工具：路径安全、过滤规则、原子落盘与内容寻址 Blob
+# ---------------------------------------------------------------------------
+
+
+def _blobs_dir(run_dir: Path) -> Path:
+    return run_dir / "rewind-blobs"
+
+
+def _checkpoints_dir(run_dir: Path) -> Path:
+    return run_dir / "rewind-checkpoints"
+
+
+def _backups_dir(run_dir: Path) -> Path:
+    return run_dir / "rewind-backups"
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    target = io_path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".rw-", suffix=".tmp", dir=target.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            try:
+                os.fsync(stream.fileno())
+            except OSError:
+                pass
+        deadline = time.monotonic() + 1.0
+        while True:
+            try:
+                os.replace(tmp_name, target)
+                break
+            except PermissionError as err:
+                if (
+                    not _IS_WINDOWS
+                    or getattr(err, "winerror", None) not in (5, 32, 33)
+                    or time.monotonic() >= deadline
+                ):
+                    raise
+                time.sleep(0.01)
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def _store_blob(run_dir: Path, data: bytes) -> tuple[str, int]:
+    """内容去重写入 `<run_dir>/rewind-blobs/<sha256>`，返回 `(sha256, newly_written_bytes)`。"""
+    digest = _sha256_bytes(data)
+    bdir = _blobs_dir(run_dir)
+    dest = bdir / digest
+    if io_path(dest).is_file():
+        return digest, 0
+    _atomic_write_bytes(dest, data)
+    return digest, len(data)
+
+
+def _load_blob(run_dir: Path, digest: str) -> bytes | None:
+    if not digest or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        return None
+    p = io_path(_blobs_dir(run_dir) / digest)
+    if not p.is_file():
+        return None
+    try:
+        return p.read_bytes()
+    except OSError:
+        return None
+
+
+def _normalize_rel(rel: str) -> str:
+    norm = str(rel or "").replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/")
+
+
+def _is_ephemeral_mcp_file(root: Path, rel: str, raw: bytes | None = None) -> bool:
+    norm = _normalize_rel(rel).lower()
+    if norm not in _EPHEMERAL_MCP_PATHS:
+        return False
+    if norm == ".agents/mcp_config.json":
+        return True
+    if isinstance(raw, bytes) and (
+        (b"MODOT_MCP_TOKEN" in raw and (b"loop.modot_mcp_server" in raw or b"mcp-server" in raw))
+        or b'"_modotEphemeral"' in raw
+    ):
+        return True
+    try:
+        from .engines.workspace_diff import _is_modot_ephemeral_agy_mcp
+
+        if _is_modot_ephemeral_agy_mcp(root, norm, a_raw=raw):
+            return True
+    except Exception:
+        pass
+    try:
+        p = io_path(root / norm)
+        if p.is_file() and p.stat().st_size <= 64 * 1024:
+            txt = p.read_text(encoding="utf-8", errors="replace")
+            if ("MODOT_MCP_TOKEN" in txt and ("loop.modot_mcp_server" in txt or "mcp-server" in txt)) or '"_modotEphemeral"' in txt:
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def _should_ignore_rel(root: Path, rel: str, *, is_git: bool, raw: bytes | None = None) -> bool:
+    norm = _normalize_rel(rel)
+    if not norm:
+        return True
+    parts = [p for p in norm.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        return True
+    ignore_dirs = _GIT_IGNORE_DIRS if is_git else _FS_IGNORE_DIRS
+    if any(p in ignore_dirs for p in parts[:-1]):
+        return True
+    if parts[0] in ignore_dirs:
+        return True
+    if len(parts) == 1 and (_RECORD_FILE_RE.match(parts[0]) or _TEMP_RECORD_RE.match(parts[0])):
+        return True
+    if _is_ephemeral_mcp_file(root, norm, raw=raw):
+        return True
+    return False
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    """检测符号链接与 Windows NTFS 目录联接（Junction），防止穿越工作区边界。"""
+    p = io_path(path)
+    try:
+        if p.is_symlink():
+            return True
+    except OSError:
+        return True
+    is_junction = getattr(os.path, "isjunction", None)
+    if callable(is_junction):
+        try:
+            if is_junction(p):
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _safe_target_path(root: Path, rel: str) -> Path | None:
+    """校验相对路径无目录穿越且不逃逸出工作区根（禁止通过符号链接或 NTFS 目录联接写越界路径）。"""
+    norm = str(rel or "").replace("\\", "/")
+    if not norm or norm.startswith("/") or "\x00" in norm:
+        return None
+    rel_path = Path(norm)
+    if rel_path.is_absolute() or any(part in ("..", "") for part in rel_path.parts):
+        return None
+    if any(part.lower() == ".git" for part in rel_path.parts):
+        return None
+    root_resolved = resolve_path(root)
+    candidate = root_resolved / rel_path
+    # 逐级检查已存在的父目录和目标，拒绝任意符号链接与 NTFS 目录联接
+    cur = root_resolved
+    for part in rel_path.parts:
+        cur = cur / part
+        if _is_link_or_junction(cur):
+            return None
+    try:
+        resolved = resolve_path(candidate)
+    except OSError:
+        return None
+    if not resolved.is_relative_to(root_resolved):
+        return None
+    return resolved
+
+
+def _prune_empty_parents(path: Path, stop_root: Path) -> None:
+    root_resolved = resolve_path(stop_root)
+    cur = path.parent
+    while cur != root_resolved and cur.is_relative_to(root_resolved):
+        if _is_link_or_junction(cur):
+            break
+        try:
+            cur.rmdir()
+        except OSError:
+            break
+        cur = cur.parent
+
+
+def _git_run(root: Path, *args: str, timeout: float = 15.0) -> tuple[int, bytes, bytes]:
+    exe = W.git_exe()
+    if not exe:
+        return -1, b"", b"git unavailable"
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
+    try:
+        proc = subprocess.run(
+            [exe, "--no-optional-locks", "-c", "core.longpaths=true", "-c", "core.quotepath=false", "-C", str(root), *args],
+            capture_output=True,
+            timeout=timeout,
+            env=env,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        return proc.returncode, proc.stdout or b"", proc.stderr or b""
+    except Exception as exc:
+        return -1, b"", str(exc).encode("utf-8", errors="replace")
+
+
+def _is_git_repo_root(root: Path) -> bool:
+    if not (io_path(root / ".git").exists()):
+        return False
+    if not W.git_exe():
+        return False
+    rc, out, _ = _git_run(root, "rev-parse", "--is-inside-work-tree")
+    return rc == 0 and out.decode("utf-8", errors="replace").strip().lower() == "true"
+
+
+def _parse_git_status_z(raw: bytes) -> dict[str, str]:
+    """解析 `git status --porcelain=v1 -uall -z` 输出，返回 `{rel_posix: XY}`。"""
+    entries: dict[str, str] = {}
+    tokens = raw.split(b"\0")
+    idx = 0
+    while idx < len(tokens):
+        rec = tokens[idx]
+        idx += 1
+        if len(rec) < 4:
+            continue
+        xy = rec[:2].decode("ascii", errors="replace")
+        rel = rec[3:].decode("utf-8", errors="replace").replace("\\", "/")
+        if rel:
+            entries[rel] = xy
+        if (xy[0] in ("R", "C") or xy[1] in ("R", "C")) and idx < len(tokens):
+            old_rel = tokens[idx].decode("utf-8", errors="replace").replace("\\", "/")
+            idx += 1
+            if old_rel and old_rel not in entries:
+                entries[old_rel] = xy
+    return entries
+
+
+# ---------------------------------------------------------------------------
+# 工作区解析（供 run-task.py 捕获检查点）
+# ---------------------------------------------------------------------------
+
+
+def resolve_turn_workspaces(
+    run_dir: Path | str,
+    work_root: Path | str | None = None,
+    bound_thread: dict[str, Any] | None = None,
+) -> list[str]:
+    """解析本轮涉及的可写工作区目录列表（按真实路径去重，自动覆盖项目 worktree 与独立工作目录）。"""
+    run_path = Path(run_dir)
+    conv_id = (bound_thread or {}).get("id") or run_path.name
+    candidates: list[Path] = []
+
+    try:
+        from . import projects as _PRJ
+
+        if conv_id and (W.registry().get("threads") or {}).get(conv_id):
+            sc = _PRJ.scope(conv_id)
+            for item in sc.get("resources") or []:
+                if isinstance(item, dict) and item.get("kind") == "code" and item.get("path"):
+                    candidates.append(Path(item["path"]))
+    except Exception:
+        pass
+
+    if isinstance(bound_thread, dict):
+        wr = bound_thread.get("workResource")
+        if isinstance(wr, dict) and wr.get("path"):
+            candidates.append(Path(wr["path"]))
+
+    # 若无显式代码工作区，或 work_root 不是内部空对话容器目录，则纳入 work_root（及 session.json.cwd）
+    internal_convs: Path | None = None
+    try:
+        internal_convs = resolve_path(W.home() / "conversations")
+    except Exception:
+        internal_convs = None
+
+    fallback_roots: list[Path] = []
+    if work_root:
+        fallback_roots.append(Path(work_root))
+    session_file = run_path / "session.json"
+    if session_file.is_file():
+        try:
+            st = json.loads(read_text(session_file))
+            if isinstance(st, dict) and st.get("cwd"):
+                fallback_roots.append(Path(st["cwd"]))
+        except Exception:
+            pass
+
+    for fr in fallback_roots:
+        try:
+            res = resolve_path(fr)
+        except OSError:
+            continue
+        if not io_path(res).is_dir():
+            continue
+        is_internal_conv = bool(internal_convs and res.is_relative_to(internal_convs))
+        if not is_internal_conv or not candidates:
+            candidates.append(res)
+
+    seen: set[str] = set()
+    result: list[str] = []
+    run_resolved: Path | None = None
+    try:
+        run_resolved = resolve_path(run_path)
+    except OSError:
+        run_resolved = None
+
+    for cand in candidates:
+        try:
+            res = resolve_path(cand)
+        except OSError:
+            continue
+        if not io_path(res).is_dir():
+            continue
+        if run_resolved is not None and res == run_resolved:
+            continue
+        key = str(res).lower() if _IS_WINDOWS else str(res)
+        if key not in seen:
+            seen.add(key)
+            result.append(str(res))
+    return result
+
+
+# ---------------------------------------------------------------------------
+# 1. 回合前自动检查点捕获与保留/孤立 Blob 回收
+# ---------------------------------------------------------------------------
+
+
+def _capture_git_workspace(run_dir: Path, root: Path) -> dict[str, Any]:
+    rc_h, head_b, _ = _git_run(root, "rev-parse", "--verify", "HEAD")
+    before_head = head_b.decode("utf-8", errors="replace").strip() if rc_h == 0 else ""
+
+    rc_s, st_b, _ = _git_run(root, "status", "--porcelain=v1", "-uall", "-z")
+    dirty_map = _parse_git_status_z(st_b) if rc_s == 0 else {}
+
+    before_dirty: dict[str, dict[str, Any]] = {}
+    skipped: list[dict[str, Any]] = []
+    total_stored = 0
+
+    for rel in sorted(dirty_map.keys()):
+        xy = dirty_map[rel]
+        if _should_ignore_rel(root, rel, is_git=True):
+            continue
+        target = _safe_target_path(root, rel)
+        if target is None:
+            continue
+        io_t = io_path(target)
+        if not io_t.exists():
+            before_dirty[rel] = {"exists": False, "status": xy}
+            continue
+        if not io_t.is_file():
+            continue
+        try:
+            st = io_t.stat()
+        except OSError:
+            continue
+        size = int(st.st_size)
+        if size > GIT_MAX_FILE_BYTES:
+            before_dirty[rel] = {
+                "exists": True,
+                "status": xy,
+                "size": size,
+                "skipped": True,
+                "reason": "file_too_large",
+            }
+            skipped.append({"path": rel, "reason": "file_too_large", "size": size})
+            continue
+        try:
+            raw = io_t.read_bytes()
+        except OSError:
+            before_dirty[rel] = {
+                "exists": True,
+                "status": xy,
+                "size": size,
+                "skipped": True,
+                "reason": "read_error",
+            }
+            skipped.append({"path": rel, "reason": "read_error", "size": size})
+            continue
+        if _is_ephemeral_mcp_file(root, rel, raw=raw):
+            continue
+        digest = _sha256_bytes(raw)
+        already_cached = io_path(_blobs_dir(run_dir) / digest).is_file()
+        if not already_cached and total_stored + len(raw) > GIT_MAX_TOTAL_BYTES:
+            before_dirty[rel] = {
+                "exists": True,
+                "status": xy,
+                "size": len(raw),
+                "sha256": digest,
+                "skipped": True,
+                "reason": "total_budget_exceeded",
+            }
+            skipped.append({"path": rel, "reason": "total_budget_exceeded", "size": len(raw)})
+            continue
+        blob_id, written = _store_blob(run_dir, raw)
+        total_stored += written
+        before_dirty[rel] = {
+            "exists": True,
+            "status": xy,
+            "size": len(raw),
+            "sha256": digest,
+            "blob": blob_id,
+        }
+
+    return {
+        "root": str(resolve_path(root)),
+        "mode": "git",
+        "beforeHead": before_head,
+        "beforeDirty": before_dirty,
+        "skipped": skipped,
+    }
+
+
+def _excluded_subdirs_for_fs(root: Path, run_dir: Path) -> set[Path]:
+    excluded: set[Path] = set()
+    root_res = resolve_path(root)
+    for candidate in (run_dir, W.P.data_root() / "runs"):
+        try:
+            cand_res = resolve_path(candidate)
+            if cand_res != root_res and cand_res.is_relative_to(root_res):
+                excluded.add(cand_res)
+        except OSError:
+            pass
+    return excluded
+
+
+def _walk_fs_files(root: Path, run_dir: Path) -> tuple[dict[str, Path], bool]:
+    root_res = resolve_path(root)
+    excluded = _excluded_subdirs_for_fs(root_res, run_dir)
+    found: dict[str, Path] = {}
+    truncated = False
+    count = 0
+
+    for base, dirs, names in os.walk(str(root_res), followlinks=False):
+        base_path = Path(base)
+        kept_dirs: list[str] = []
+        for dname in sorted(dirs):
+            if dname in _FS_IGNORE_DIRS:
+                continue
+            full_d = base_path / dname
+            try:
+                if _is_link_or_junction(full_d):
+                    continue
+                d_res = resolve_path(full_d)
+                if not d_res.is_relative_to(root_res):
+                    continue
+                if any(d_res == ex or d_res.is_relative_to(ex) for ex in excluded):
+                    continue
+            except OSError:
+                continue
+            kept_dirs.append(dname)
+        dirs[:] = kept_dirs
+
+        for fname in sorted(names):
+            full_f = base_path / fname
+            try:
+                if _is_link_or_junction(full_f):
+                    continue
+                rel = full_f.relative_to(root_res).as_posix()
+            except (OSError, ValueError):
+                continue
+            if _should_ignore_rel(root_res, rel, is_git=False):
+                continue
+            count += 1
+            if count > FS_MAX_FILES:
+                truncated = True
+                return found, truncated
+            found[rel] = full_f
+    return found, truncated
+
+
+def _capture_fs_workspace(run_dir: Path, root: Path) -> dict[str, Any]:
+    root_res = resolve_path(root)
+    found, truncated = _walk_fs_files(root_res, run_dir)
+    files: dict[str, dict[str, Any]] = {}
+    skipped: list[dict[str, Any]] = []
+    total_stored = 0
+
+    for rel, full_f in found.items():
+        io_f = io_path(full_f)
+        try:
+            st = io_f.stat()
+        except OSError:
+            continue
+        size = int(st.st_size)
+        mtime_ns = int(st.st_mtime_ns)
+        if size > FS_MAX_FILE_BYTES:
+            files[rel] = {
+                "size": size,
+                "mtimeNs": mtime_ns,
+                "skipped": True,
+                "reason": "file_too_large",
+            }
+            skipped.append({"path": rel, "reason": "file_too_large", "size": size})
+            continue
+        try:
+            raw = io_f.read_bytes()
+        except OSError:
+            files[rel] = {
+                "size": size,
+                "mtimeNs": mtime_ns,
+                "skipped": True,
+                "reason": "read_error",
+            }
+            skipped.append({"path": rel, "reason": "read_error", "size": size})
+            continue
+        if _is_ephemeral_mcp_file(root_res, rel, raw=raw):
+            continue
+        digest = _sha256_bytes(raw)
+        already_cached = io_path(_blobs_dir(run_dir) / digest).is_file()
+        if not already_cached and total_stored + len(raw) > FS_MAX_TOTAL_BYTES:
+            files[rel] = {
+                "size": len(raw),
+                "mtimeNs": mtime_ns,
+                "sha256": digest,
+                "skipped": True,
+                "reason": "total_budget_exceeded",
+            }
+            skipped.append({"path": rel, "reason": "total_budget_exceeded", "size": len(raw)})
+            continue
+        blob_id, written = _store_blob(run_dir, raw)
+        total_stored += written
+        files[rel] = {
+            "size": len(raw),
+            "mtimeNs": mtime_ns,
+            "sha256": digest,
+            "blob": blob_id,
+        }
+
+    return {
+        "root": str(root_res),
+        "mode": "fs",
+        "files": files,
+        "truncated": truncated,
+        "skipped": skipped,
+    }
+
+
+def _collect_referenced_blobs(run_dir: Path) -> set[str]:
+    refs: set[str] = set()
+    cp_dir = _checkpoints_dir(run_dir)
+    if cp_dir.is_dir():
+        for cp_file in cp_dir.glob("*.json"):
+            try:
+                data = json.loads(read_text(cp_file))
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+            sb = data.get("sessionBlob")
+            if isinstance(sb, str) and sb:
+                refs.add(sb)
+            for ws in data.get("workspaces") or []:
+                if not isinstance(ws, dict):
+                    continue
+                for entry in (ws.get("beforeDirty") or {}).values():
+                    if isinstance(entry, dict) and isinstance(entry.get("blob"), str):
+                        refs.add(entry["blob"])
+                for entry in (ws.get("files") or {}).values():
+                    if isinstance(entry, dict) and isinstance(entry.get("blob"), str):
+                        refs.add(entry["blob"])
+
+    bk_dir = _backups_dir(run_dir)
+    if bk_dir.is_dir():
+        for manifest_path in bk_dir.glob("*/manifest.json"):
+            try:
+                manifest = json.loads(read_text(manifest_path))
+            except Exception:
+                continue
+            if not isinstance(manifest, dict):
+                continue
+            for ws_rec in manifest.get("fileChanges") or []:
+                if not isinstance(ws_rec, dict):
+                    continue
+                for entry in ws_rec.get("entries") or []:
+                    if isinstance(entry, dict) and isinstance(entry.get("afterBlob"), str):
+                        refs.add(entry["afterBlob"])
+    return refs
+
+
+def _gc_orphan_blobs(run_dir: Path) -> int:
+    bdir = _blobs_dir(run_dir)
+    if not bdir.is_dir():
+        return 0
+    keep = _collect_referenced_blobs(run_dir)
+    removed = 0
+    for item in bdir.iterdir():
+        if not item.is_file():
+            continue
+        if item.name not in keep:
+            try:
+                item.unlink()
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+def _prune_checkpoints(run_dir: Path, keep: int = MAX_CHECKPOINTS) -> None:
+    cp_dir = _checkpoints_dir(run_dir)
+    if not cp_dir.is_dir():
+        return
+    rows: list[tuple[float, Path]] = []
+    for p in cp_dir.glob("*.json"):
+        created = 0.0
+        try:
+            data = json.loads(read_text(p))
+            created = float(data.get("createdAt") or p.stat().st_mtime)
+        except Exception:
+            try:
+                created = p.stat().st_mtime
+            except OSError:
+                created = 0.0
+        rows.append((created, p))
+    rows.sort(key=lambda pair: (pair[0], pair[1].name))
+    for _, old_path in rows[:-keep] if len(rows) > keep else ():
+        try:
+            old_path.unlink()
+        except OSError:
+            pass
+    _gc_orphan_blobs(run_dir)
+
+
+def _prune_backups(run_dir: Path, keep: int = MAX_BACKUPS) -> None:
+    bk_dir = _backups_dir(run_dir)
+    if not bk_dir.is_dir():
+        return
+    rows: list[tuple[float, Path]] = []
+    for sub in bk_dir.iterdir():
+        if not sub.is_dir():
+            continue
+        created = 0.0
+        mf = sub / "manifest.json"
+        if mf.is_file():
+            try:
+                created = float(json.loads(read_text(mf)).get("createdAt") or sub.stat().st_mtime)
+            except Exception:
+                try:
+                    created = sub.stat().st_mtime
+                except OSError:
+                    created = 0.0
+        else:
+            try:
+                created = sub.stat().st_mtime
+            except OSError:
+                created = 0.0
+        rows.append((created, sub))
+    rows.sort(key=lambda pair: (pair[0], pair[1].name))
+    for _, old_sub in rows[:-keep] if len(rows) > keep else ():
+        try:
+            shutil.rmtree(old_sub, ignore_errors=True)
+        except OSError:
+            pass
+    _gc_orphan_blobs(run_dir)
+
+
+def capture_turn_checkpoint(
+    run_dir: Path | str,
+    run_id: str,
+    workspaces: list[str | Path] | tuple[str | Path, ...] | None = None,
+    *,
+    session_path: Path | str | None = None,
+    conversation_id: str | None = None,
+) -> dict[str, Any]:
+    """在回合执行（任何写工具或外部 CLI 启动）前捕获完整轻量检查点。"""
+    rdir = Path(run_dir)
+    rdir.mkdir(parents=True, exist_ok=True)
+    rid = str(run_id or "").strip() or uuid.uuid4().hex
+    sp = Path(session_path) if session_path is not None else (rdir / "session.json")
+    ev_path = rdir / "events.jsonl"
+
+    with FileLock(rdir / "rewind.lock"):
+        events_exists = io_path(ev_path).is_file()
+        events_offset = int(io_path(ev_path).stat().st_size) if events_exists else 0
+
+        has_session = False
+        session_blob: str | None = None
+        if io_path(sp).is_file():
+            try:
+                sess_bytes = io_path(sp).read_bytes()
+                session_blob, _ = _store_blob(rdir, sess_bytes)
+                has_session = True
+            except OSError:
+                has_session = False
+
+        ws_records: list[dict[str, Any]] = []
+        seen_roots: set[str] = set()
+        for raw_ws in workspaces or ():
+            if not raw_ws:
+                continue
+            try:
+                ws_root = resolve_path(Path(raw_ws))
+            except OSError:
+                continue
+            if not io_path(ws_root).is_dir():
+                continue
+            key = str(ws_root).lower() if _IS_WINDOWS else str(ws_root)
+            if key in seen_roots:
+                continue
+            seen_roots.add(key)
+            if _is_git_repo_root(ws_root):
+                ws_records.append(_capture_git_workspace(rdir, ws_root))
+            else:
+                ws_records.append(_capture_fs_workspace(rdir, ws_root))
+
+        now = time.time()
+        checkpoint = {
+            "version": 1,
+            "runId": rid,
+            "conversationId": str(conversation_id or rdir.name),
+            "createdAt": now,
+            "eventsExists": events_exists,
+            "eventsOffset": events_offset,
+            "hasSessionSnapshot": has_session,
+            "sessionBlob": session_blob,
+            "workspaces": ws_records,
+        }
+        cp_dir = _checkpoints_dir(rdir)
+        cp_dir.mkdir(parents=True, exist_ok=True)
+        safe_rid = re.sub(r"[^A-Za-z0-9_.-]+", "_", rid)[:80]
+        atomic_json(cp_dir / f"{safe_rid}.json", checkpoint)
+        _prune_checkpoints(rdir, keep=MAX_CHECKPOINTS)
+        return checkpoint
+
+
+def load_turn_checkpoint(run_dir: Path | str, run_id: str) -> dict[str, Any] | None:
+    rdir = Path(run_dir)
+    rid = str(run_id or "").strip()
+    if not rid:
+        return None
+    cp_dir = _checkpoints_dir(rdir)
+    if not cp_dir.is_dir():
+        return None
+    safe_rid = re.sub(r"[^A-Za-z0-9_.-]+", "_", rid)[:80]
+    direct = cp_dir / f"{safe_rid}.json"
+    if io_path(direct).is_file():
+        try:
+            data = json.loads(read_text(direct))
+            if isinstance(data, dict) and data.get("runId") == rid:
+                return data
+        except Exception:
+            pass
+    for p in cp_dir.glob("*.json"):
+        try:
+            data = json.loads(read_text(p))
+            if isinstance(data, dict) and data.get("runId") == rid:
+                return data
+        except Exception:
+            continue
+    return None
+
+
+# ---------------------------------------------------------------------------
+# 事件流解析与干净历史提取（供撤回定位、无检查点 session 重建、外部 CLI 干净续接）
+# ---------------------------------------------------------------------------
+
+
+def _scan_event_lines(events_path: Path) -> list[tuple[int, int, dict[str, Any] | None]]:
+    if not io_path(events_path).is_file():
+        return []
+    rows: list[tuple[int, int, dict[str, Any] | None]] = []
+    with io_path(events_path).open("rb") as stream:
+        while True:
+            pos = stream.tell()
+            line = stream.readline()
+            if not line:
+                break
+            parsed: dict[str, Any] | None = None
+            stripped = line.strip()
+            if stripped:
+                try:
+                    val = json.loads(stripped)
+                    if isinstance(val, dict):
+                        parsed = val
+                except Exception:
+                    parsed = None
+            rows.append((pos, len(line), parsed))
+    return rows
+
+
+def _is_top_level_user(row: dict[str, Any] | None) -> bool:
+    return (
+        isinstance(row, dict)
+        and row.get("act") == "user"
+        and not row.get("agent_id")
+        and not row.get("childId")
+    )
+
+
+def _locate_last_user_turn(events_path: Path) -> dict[str, Any] | None:
+    """定位 `events.jsonl` 中最后一轮顶层用户消息及其前导同 `run_id` 配置行起始偏移。"""
+    lines = _scan_event_lines(events_path)
+    user_indices = [idx for idx, (_, _, row) in enumerate(lines) if _is_top_level_user(row)]
+    if not user_indices:
+        return None
+
+    last_idx = user_indices[-1]
+    user_pos, _, user_row = lines[last_idx]
+    assert isinstance(user_row, dict)
+
+    rewound_run_id = str(user_row.get("run_id") or "").strip()
+    cut_idx = last_idx
+
+    # 回溯紧邻在该 user 之前、属于同一 run_id 的前导配置/模型行，避免留下孤立 run_config/execution_config
+    j = last_idx - 1
+    while j >= 0:
+        _, _, prev_row = lines[j]
+        if not isinstance(prev_row, dict):
+            break
+        if prev_row.get("agent_id") or prev_row.get("childId"):
+            break
+        prev_act = str(prev_row.get("act") or "")
+        prev_rid = str(prev_row.get("run_id") or "").strip()
+        if rewound_run_id:
+            if prev_rid == rewound_run_id and prev_act in _PRELUDE_ACTS:
+                cut_idx = j
+                j -= 1
+                continue
+        else:
+            if not prev_rid and prev_act in _PRELUDE_ACTS:
+                cut_idx = j
+                j -= 1
+                continue
+        break
+
+    cut_offset = lines[cut_idx][0]
+
+    # 识别该轮次使用的外部 CLI 引擎（若存在）
+    rewound_engine = ""
+    for k in range(cut_idx, len(lines)):
+        _, _, r = lines[k]
+        if not isinstance(r, dict):
+            continue
+        if rewound_run_id and str(r.get("run_id") or "").strip() != rewound_run_id:
+            continue
+        if r.get("act") == "run_config" and r.get("crew") == "cli" and r.get("engine"):
+            rewound_engine = str(r["engine"]).strip().lower()
+            break
+
+    full_text = user_row.get("recordText")
+    if not isinstance(full_text, str) or not full_text:
+        full_text = str(user_row.get("text") or "")
+    raw_atts = user_row.get("attachments")
+    attachments = copy.deepcopy(raw_atts) if isinstance(raw_atts, list) else []
+
+    return {
+        "cutOffset": cut_offset,
+        "userOffset": user_pos,
+        "runId": rewound_run_id,
+        "rewoundEngine": rewound_engine,
+        "restoredText": full_text,
+        "restoredAttachments": attachments,
+        "remainingTurns": len(user_indices) - 1,
+        "userEvent": user_row,
+    }
+
+
+def extract_clean_turns_from_events(
+    events_path: Path | str,
+    *,
+    exclude_run_id: str = "",
+) -> list[dict[str, Any]]:
+    """从 `events.jsonl` 提取干净的顶层对话轮次列表 `[{role, text, runId, engine}]`。"""
+    p = Path(events_path)
+    lines = _scan_event_lines(p)
+    if not lines:
+        return []
+
+    ex_rid = str(exclude_run_id or "").strip()
+    run_engines: dict[str, str] = {}
+    items: list[dict[str, Any]] = []
+
+    for _, _, row in lines:
+        if not isinstance(row, dict):
+            continue
+        if row.get("agent_id") or row.get("childId"):
+            continue
+        rid = str(row.get("run_id") or "").strip()
+        if ex_rid and rid == ex_rid:
+            continue
+        act = str(row.get("act") or "")
+        if act == "run_config" and rid and row.get("crew") == "cli" and row.get("engine"):
+            run_engines[rid] = f"cli:{str(row['engine']).strip().lower()}"
+        elif act == "user":
+            txt = row.get("recordText") if isinstance(row.get("recordText"), str) and row.get("recordText") else str(row.get("text") or "")
+            txt = txt.strip()
+            if not txt:
+                atts = row.get("attachments")
+                if isinstance(atts, list) and atts:
+                    names = [str(a.get("name") or "").strip() for a in atts if isinstance(a, dict) and str(a.get("name") or "").strip()]
+                    if names:
+                        txt = f"[附件：{'、'.join(names[:5])}]"
+            if txt:
+                items.append({
+                    "role": "user",
+                    "text": txt,
+                    "runId": rid,
+                    "engine": run_engines.get(rid, ""),
+                })
+        elif act == "say":
+            if row.get("toolPreludeFallback"):
+                continue
+            txt = str(row.get("text") or "").strip()
+            if not txt:
+                continue
+            if txt.startswith("外部引擎 `") and "执行未完成" in txt:
+                continue
+            # 同一 run 的多个 say 仅保留/合并最新一条正式回复，避免重复堆叠
+            if items and items[-1]["role"] == "assistant" and items[-1]["runId"] == rid and rid:
+                items[-1]["text"] = txt
+            else:
+                items.append({
+                    "role": "assistant",
+                    "text": txt,
+                    "runId": rid,
+                    "engine": run_engines.get(rid, ""),
+                })
+        elif act == "ask_human":
+            q_txt = str(row.get("question") or row.get("text") or "").strip()
+            if q_txt:
+                items.append({
+                    "role": "assistant",
+                    "text": q_txt,
+                    "runId": rid,
+                    "engine": run_engines.get(rid, ""),
+                })
+    return items
+
+
+def build_clean_cli_continuation_context(
+    run_dir: Path | str,
+    prior_msgs: list[dict[str, Any]] | None = None,
+    *,
+    exclude_run_id: str = "",
+    after_rewind: bool = False,
+    max_chars: int = 6000,
+) -> str:
+    """将剩余干净历史轮次（1..N-1）整理为简洁前序对话上下文，供外部 CLI 新会话干净续接。"""
+    rdir = Path(run_dir)
+    turns = extract_clean_turns_from_events(rdir / "events.jsonl", exclude_run_id=exclude_run_id)
+
+    # 若 events.jsonl 没有提取到（如极简测试只写了 prior_msgs），回退读取 prior_msgs
+    if not turns and prior_msgs:
+        for m in prior_msgs:
+            if not isinstance(m, dict):
+                continue
+            role = str(m.get("role") or "").strip().lower()
+            if role not in {"user", "assistant"}:
+                continue
+            raw_c = m.get("content")
+            if isinstance(raw_c, list):
+                txt = "\n".join(
+                    str(part.get("text") or "")
+                    for part in raw_c
+                    if isinstance(part, dict) and part.get("type") == "text"
+                ).strip()
+            else:
+                txt = str(raw_c or "").strip()
+            if not txt or (role == "user" and txt.startswith("[context-update:")):
+                continue
+            turns.append({
+                "role": role,
+                "text": txt,
+                "runId": "",
+                "engine": str(m.get("engine") or ""),
+            })
+
+    if not turns:
+        return ""
+
+    user_turn_count = sum(1 for t in turns if t["role"] == "user")
+    selected: list[str] = []
+    total_chars = 0
+    for item in reversed(turns):
+        role_cn = "用户" if item["role"] == "user" else "助手"
+        budget = 1600 if len(selected) < 4 else 700
+        body = item["text"]
+        snippet = body if len(body) <= budget else (body[:budget] + "…(已截断)")
+        entry = f"- [{role_cn}] {snippet}"
+        if (total_chars + len(entry) > max_chars or len(selected) >= 16) and selected:
+            break
+        selected.append(entry)
+        total_chars += len(entry)
+    selected.reverse()
+
+    if not selected:
+        return ""
+
+    if after_rewind:
+        header = (
+            f"[撤回后干净上下文续接 — 此前已保留的 {user_turn_count} 轮有效对话"
+            "（被撤回的轮次已彻底移除，请仅基于以下历史与当前磁盘状态继续）]"
+        )
+    else:
+        header = f"[会话前序历史续接 — 本会话已有 {user_turn_count} 轮对话摘要]"
+    return header + "\n" + "\n".join(selected)
+
+
+def clear_cli_rewind_context_flag(run_dir: Path | str, conversation_id: str | None = None) -> None:
+    """在外部 CLI 新会话启动后清除 `cliRewindNeedsContext` 标志。"""
+    rdir = Path(run_dir)
+    cid = str(conversation_id or rdir.name).strip()
+    if cid:
+        try:
+            def _clear_reg(data):
+                th = (data.get("threads") or {}).get(cid)
+                if isinstance(th, dict):
+                    th.pop("cliRewindNeedsContext", None)
+
+            W.change_registry(_clear_reg)
+        except Exception:
+            pass
+    sp = rdir / "session.json"
+    if io_path(sp).is_file():
+        try:
+            with FileLock(rdir / "runtime.lock"), FileLock(rdir / "state.lock"):
+                st = json.loads(read_text(sp))
+                if isinstance(st, dict) and st.get("cliRewindNeedsContext"):
+                    st.pop("cliRewindNeedsContext", None)
+                    atomic_json(sp, st)
+        except Exception:
+            pass
+
+
+def _rebuild_session_from_events(run_dir: Path, existing_session: dict[str, Any], remaining_turns: int) -> dict[str, Any]:
+    """老历史轮次无检查点时，根据截断后剩余 `events.jsonl` 重建干净的 `session.json`（绝不残留被撤回轮次）。"""
+    base: dict[str, Any] = {}
+    for k in ("id", "created", "cwd", "out", "effective_policy", "model", "profile", "contract", "round", "job", "engineBinding"):
+        if k in existing_session:
+            base[k] = copy.deepcopy(existing_session[k])
+    base.setdefault("id", run_dir.name)
+
+    if remaining_turns <= 0:
+        base.update({
+            "run_id": "",
+            "status": "idle",
+            "why": "",
+            "final": "",
+            "task": "",
+            "msgs": [],
+            "public_reply_persisted": False,
+        })
+        return base
+
+    turns = extract_clean_turns_from_events(run_dir / "events.jsonl")
+    msgs: list[dict[str, Any]] = []
+    last_user_text = ""
+    last_assistant_text = ""
+    last_run_id = ""
+    user_entries: list[dict[str, str]] = []
+    for item in turns:
+        row: dict[str, Any] = {"role": item["role"], "content": item["text"]}
+        if item.get("engine"):
+            row["engine"] = item["engine"]
+        msgs.append(row)
+        if item.get("runId"):
+            last_run_id = item["runId"]
+        if item["role"] == "user":
+            last_user_text = item["text"]
+            user_entries.append({
+                "kind": "goal" if not user_entries else "amend",
+                "text": item["text"],
+            })
+        elif item["role"] == "assistant":
+            last_assistant_text = item["text"]
+
+    # 查找最后一个 end 事件状态
+    last_status = "success"
+    last_why = ""
+    for _, _, ev in reversed(_scan_event_lines(run_dir / "events.jsonl")):
+        if isinstance(ev, dict) and ev.get("act") == "end" and not ev.get("agent_id") and not ev.get("childId"):
+            last_status = str(ev.get("status") or "success")
+            last_why = str(ev.get("why") or "")
+            if not last_run_id and ev.get("run_id"):
+                last_run_id = str(ev["run_id"])
+            break
+
+    base.update({
+        "run_id": last_run_id,
+        "status": last_status,
+        "why": last_why,
+        "final": last_assistant_text,
+        "task": last_user_text[:2000],
+        "msgs": msgs,
+        "public_reply_persisted": bool(last_assistant_text),
+    })
+    if user_entries:
+        from . import task_input as _TI
+
+        eff = {
+            "taskId": last_run_id or uuid.uuid4().hex,
+            "revision": len(user_entries),
+            "entries": user_entries,
+        }
+        eff["contentHash"] = _TI.requirements_hash(eff)
+        base["taskInput"] = {
+            "id": eff["taskId"],
+            "revision": eff["revision"],
+            "kind": "new" if len(user_entries) == 1 else "amend",
+            "messageStart": 0,
+        }
+        base["effectiveRequirements"] = eff
+    return base
+
+
+# ---------------------------------------------------------------------------
+# 磁盘文件回滚（Git 与非 Git 工作区）+ 回滚前 after-blobs 备份
+# ---------------------------------------------------------------------------
+
+
+def _display_rel(ws_root: Path, rel: str, multi_ws: bool) -> str:
+    if not multi_ws:
+        return rel
+    name = ws_root.name or str(ws_root)
+    return f"{name}/{rel}"
+
+
+def _backup_disk_before_mutate(run_dir: Path, target: Path, rel: str, action: str) -> dict[str, Any]:
+    """在修改或删除工作区文件前，把其当前字节存入 `rewind-blobs` 以便 `/rewind/undo` 完整还原。"""
+    io_t = io_path(target)
+    if io_t.is_file():
+        st = io_t.stat()
+        size = int(st.st_size)
+        if size > GIT_MAX_FILE_BYTES:
+            return {
+                "rel": rel,
+                "action": action,
+                "existedBeforeRollback": True,
+                "afterBlob": None,
+                "afterSize": size,
+                "afterSkipped": True,
+            }
+        raw = io_t.read_bytes()
+        blob_id, _ = _store_blob(run_dir, raw)
+        return {
+            "rel": rel,
+            "action": action,
+            "existedBeforeRollback": True,
+            "afterBlob": blob_id,
+            "afterSize": len(raw),
+        }
+    return {
+        "rel": rel,
+        "action": action,
+        "existedBeforeRollback": False,
+        "afterBlob": None,
+        "afterSize": 0,
+    }
+
+
+def _rollback_git_workspace(
+    run_dir: Path,
+    ws_cp: dict[str, Any],
+    *,
+    multi_ws: bool,
+) -> dict[str, Any]:
+    root = Path(ws_cp["root"])
+    restored: list[str] = []
+    removed: list[str] = []
+    skipped: list[str] = []
+    warnings: list[str] = []
+    backup_entries: list[dict[str, Any]] = []
+    partial = False
+
+    if not io_path(root).is_dir() or not _is_git_repo_root(root):
+        warnings.append(f"工作区 {root.name} 已不存在或不再是 Git 仓库，跳过文件回滚。")
+        return {
+            "restored": restored,
+            "removed": removed,
+            "skipped": skipped,
+            "warnings": warnings,
+            "partial": True,
+            "backup": {"root": str(root), "entries": backup_entries},
+        }
+
+    before_head = str(ws_cp.get("beforeHead") or "")
+    before_dirty: dict[str, dict[str, Any]] = dict(ws_cp.get("beforeDirty") or {})
+
+    rc_h, after_head_b, _ = _git_run(root, "rev-parse", "--verify", "HEAD")
+    after_head = after_head_b.decode("utf-8", errors="replace").strip() if rc_h == 0 else ""
+
+    candidates: set[str] = set(before_dirty.keys())
+
+    if after_head != before_head:
+        # 校验未处于分离头且 before_head 是 after_head 的合法祖先
+        rc_sym, _, _ = _git_run(root, "symbolic-ref", "--quiet", "HEAD")
+        detached = rc_sym != 0
+        is_ancestor = False
+        if before_head and after_head and not detached:
+            rc_anc, _, _ = _git_run(root, "merge-base", "--is-ancestor", before_head, after_head)
+            is_ancestor = rc_anc == 0
+        if detached or not is_ancestor:
+            warnings.append(
+                f"仓库 {root.name} 的 HEAD 已发生分支切换/重置或处于分离头状态，为避免破坏无关提交已跳过该仓库自动回滚。"
+            )
+            return {
+                "restored": restored,
+                "removed": removed,
+                "skipped": skipped,
+                "warnings": warnings,
+                "partial": True,
+                "backup": {"root": str(root), "entries": backup_entries},
+            }
+        # 本轮内产生了前向本地提交：不破坏 HEAD/.git/index，仅还原受影响工作区文件并明确提示 partial
+        partial = True
+        warnings.append(
+            f"仓库 {root.name} 在本轮期间产生了新的本地提交（{before_head[:8]} → {after_head[:8]}），"
+            "已将工作区文件还原至本轮前状态并保留提交历史（未修改 HEAD/.git/index），如需撤销提交请手动检查 git log。"
+        )
+        rc_d, diff_b, _ = _git_run(root, "diff", "--name-only", "-z", before_head, after_head)
+        if rc_d == 0:
+            for token in diff_b.split(b"\0"):
+                rel = token.decode("utf-8", errors="replace").replace("\\", "/")
+                if rel and not _should_ignore_rel(root, rel, is_git=True):
+                    candidates.add(rel)
+
+    rc_s, st_b, _ = _git_run(root, "status", "--porcelain=v1", "-uall", "-z")
+    if rc_s == 0:
+        for rel in _parse_git_status_z(st_b).keys():
+            if not _should_ignore_rel(root, rel, is_git=True):
+                candidates.add(rel)
+
+    for rel in sorted(candidates):
+        if _should_ignore_rel(root, rel, is_git=True):
+            continue
+        disp = _display_rel(root, rel, multi_ws)
+        target = _safe_target_path(root, rel)
+        if target is None:
+            skipped.append(disp)
+            warnings.append(f"路径不安全或包含符号链接，已跳过：{disp}")
+            partial = True
+            continue
+        io_t = io_path(target)
+        cur_exists = io_t.is_file()
+        cur_bytes: bytes | None = None
+        if cur_exists:
+            try:
+                if io_t.stat().st_size <= GIT_MAX_FILE_BYTES:
+                    cur_bytes = io_t.read_bytes()
+            except OSError:
+                cur_bytes = None
+        if _is_ephemeral_mcp_file(root, rel, raw=cur_bytes):
+            continue
+
+        if rel in before_dirty:
+            b_info = before_dirty[rel]
+            if b_info.get("skipped"):
+                skipped.append(disp)
+                warnings.append(f"文件超过快照限制，未自动回滚：{disp}")
+                partial = True
+                continue
+            if not b_info.get("exists"):
+                # 本轮前该文件处于缺失状态：若当前存在则删除
+                if cur_exists:
+                    try:
+                        bk = _backup_disk_before_mutate(run_dir, target, rel, "removed")
+                        io_t.unlink()
+                        _prune_empty_parents(target, root)
+                        backup_entries.append(bk)
+                        removed.append(disp)
+                    except OSError as exc:
+                        skipped.append(disp)
+                        warnings.append(f"删除文件失败 {disp}：{exc}")
+                        partial = True
+                continue
+            blob_id = str(b_info.get("blob") or "")
+            desired = _load_blob(run_dir, blob_id)
+            if desired is None:
+                skipped.append(disp)
+                warnings.append(f"缺少回滚前快照数据，已跳过：{disp}")
+                partial = True
+                continue
+            if cur_exists and cur_bytes is not None and _sha256_bytes(cur_bytes) == b_info.get("sha256"):
+                continue
+            try:
+                bk = _backup_disk_before_mutate(run_dir, target, rel, "restored")
+                _atomic_write_bytes(target, desired)
+                backup_entries.append(bk)
+                restored.append(disp)
+            except OSError as exc:
+                skipped.append(disp)
+                warnings.append(f"还原文件失败 {disp}：{exc}")
+                partial = True
+        else:
+            # 本轮前该文件要么干净地存在于 before_head，要么本轮新建
+            in_head = False
+            head_bytes: bytes | None = None
+            if before_head:
+                rc_show, out_show, _ = _git_run(root, "show", f"{before_head}:{rel}")
+                if rc_show == 0:
+                    in_head = True
+                    head_bytes = out_show
+            if in_head and head_bytes is not None:
+                if cur_exists and cur_bytes is not None and cur_bytes == head_bytes:
+                    continue
+                try:
+                    bk = _backup_disk_before_mutate(run_dir, target, rel, "restored")
+                    _atomic_write_bytes(target, head_bytes)
+                    backup_entries.append(bk)
+                    restored.append(disp)
+                except OSError as exc:
+                    skipped.append(disp)
+                    warnings.append(f"还原已跟踪文件失败 {disp}：{exc}")
+                    partial = True
+            else:
+                # 本轮新建的未跟踪/新增文件：备份后删除
+                if cur_exists:
+                    try:
+                        bk = _backup_disk_before_mutate(run_dir, target, rel, "removed")
+                        io_t.unlink()
+                        _prune_empty_parents(target, root)
+                        backup_entries.append(bk)
+                        removed.append(disp)
+                    except OSError as exc:
+                        skipped.append(disp)
+                        warnings.append(f"删除本轮新建文件失败 {disp}：{exc}")
+                        partial = True
+
+    try:
+        W._invalidate_git_changes_cache({"path": str(root)})
+    except Exception:
+        pass
+
+    return {
+        "restored": restored,
+        "removed": removed,
+        "skipped": skipped,
+        "warnings": warnings,
+        "partial": partial,
+        "backup": {"root": str(root), "entries": backup_entries},
+    }
+
+
+def _rollback_fs_workspace(
+    run_dir: Path,
+    ws_cp: dict[str, Any],
+    *,
+    multi_ws: bool,
+) -> dict[str, Any]:
+    root = Path(ws_cp["root"])
+    restored: list[str] = []
+    removed: list[str] = []
+    skipped: list[str] = []
+    warnings: list[str] = []
+    backup_entries: list[dict[str, Any]] = []
+    partial = False
+
+    if not io_path(root).is_dir():
+        warnings.append(f"工作目录 {root.name} 已不存在，跳过文件回滚。")
+        return {
+            "restored": restored,
+            "removed": removed,
+            "skipped": skipped,
+            "warnings": warnings,
+            "partial": True,
+            "backup": {"root": str(root), "entries": backup_entries},
+        }
+
+    before_files: dict[str, dict[str, Any]] = dict(ws_cp.get("files") or {})
+    cp_truncated = bool(ws_cp.get("truncated"))
+    current_files, cur_truncated = _walk_fs_files(root, run_dir)
+    if cp_truncated or cur_truncated:
+        partial = True
+        warnings.append(f"工作目录 {root.name} 文件数超过扫描上限，仅还原已记录的既有文件，不删除未纳入基线的新增文件。")
+
+    all_rels = sorted(set(before_files.keys()) | (set() if (cp_truncated or cur_truncated) else set(current_files.keys())))
+    for rel in all_rels:
+        if _should_ignore_rel(root, rel, is_git=False):
+            continue
+        disp = _display_rel(root, rel, multi_ws)
+        target = _safe_target_path(root, rel)
+        if target is None:
+            skipped.append(disp)
+            warnings.append(f"路径不安全或包含符号链接，已跳过：{disp}")
+            partial = True
+            continue
+        io_t = io_path(target)
+        in_before = rel in before_files
+        in_now = rel in current_files and io_t.is_file()
+
+        if in_before and in_now:
+            b = before_files[rel]
+            if b.get("skipped"):
+                try:
+                    st = io_t.stat()
+                    if int(st.st_size) == int(b.get("size", -1)) and int(st.st_mtime_ns) == int(b.get("mtimeNs", -1)):
+                        continue
+                except OSError:
+                    pass
+                skipped.append(disp)
+                warnings.append(f"文件超过快照限制，未自动回滚：{disp}")
+                partial = True
+                continue
+            try:
+                cur_bytes = io_t.read_bytes()
+            except OSError as exc:
+                skipped.append(disp)
+                warnings.append(f"读取当前文件失败 {disp}：{exc}")
+                partial = True
+                continue
+            if _is_ephemeral_mcp_file(root, rel, raw=cur_bytes):
+                continue
+            if _sha256_bytes(cur_bytes) == b.get("sha256"):
+                continue
+            desired = _load_blob(run_dir, str(b.get("blob") or ""))
+            if desired is None:
+                skipped.append(disp)
+                warnings.append(f"缺少回滚前快照数据，已跳过：{disp}")
+                partial = True
+                continue
+            try:
+                bk = _backup_disk_before_mutate(run_dir, target, rel, "restored")
+                _atomic_write_bytes(target, desired)
+                backup_entries.append(bk)
+                restored.append(disp)
+            except OSError as exc:
+                skipped.append(disp)
+                warnings.append(f"还原文件失败 {disp}：{exc}")
+                partial = True
+        elif in_before and not in_now:
+            b = before_files[rel]
+            if b.get("skipped") or not b.get("blob"):
+                skipped.append(disp)
+                warnings.append(f"缺失文件原超出快照限制，无法恢复：{disp}")
+                partial = True
+                continue
+            desired = _load_blob(run_dir, str(b.get("blob") or ""))
+            if desired is None:
+                skipped.append(disp)
+                warnings.append(f"缺少回滚前快照数据，无法恢复：{disp}")
+                partial = True
+                continue
+            try:
+                bk = _backup_disk_before_mutate(run_dir, target, rel, "restored")
+                _atomic_write_bytes(target, desired)
+                backup_entries.append(bk)
+                restored.append(disp)
+            except OSError as exc:
+                skipped.append(disp)
+                warnings.append(f"恢复被删文件失败 {disp}：{exc}")
+                partial = True
+        elif not in_before and in_now:
+            try:
+                cur_bytes = io_t.read_bytes() if io_t.stat().st_size <= 64 * 1024 else None
+            except OSError:
+                cur_bytes = None
+            if _is_ephemeral_mcp_file(root, rel, raw=cur_bytes):
+                continue
+            try:
+                bk = _backup_disk_before_mutate(run_dir, target, rel, "removed")
+                io_t.unlink()
+                _prune_empty_parents(target, root)
+                backup_entries.append(bk)
+                removed.append(disp)
+            except OSError as exc:
+                skipped.append(disp)
+                warnings.append(f"删除本轮新建文件失败 {disp}：{exc}")
+                partial = True
+
+    return {
+        "restored": restored,
+        "removed": removed,
+        "skipped": skipped,
+        "warnings": warnings,
+        "partial": partial,
+        "backup": {"root": str(root), "entries": backup_entries},
+    }
+
+
+def _rollback_workspaces(run_dir: Path, checkpoint: dict[str, Any] | None, *, restore_files: bool) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    if not restore_files:
+        return {
+            "status": "no_changes",
+            "restored": [],
+            "removed": [],
+            "skipped": [],
+            "warnings": [],
+        }, []
+    if checkpoint is None:
+        return {
+            "status": "no_checkpoint",
+            "restored": [],
+            "removed": [],
+            "skipped": [],
+            "warnings": ["该历史轮次没有保存回合前文件快照，仅撤回对话记录，未修改磁盘文件。"],
+        }, []
+
+    ws_list = [ws for ws in (checkpoint.get("workspaces") or []) if isinstance(ws, dict) and ws.get("root")]
+    multi_ws = len(ws_list) > 1
+    restored: list[str] = []
+    removed: list[str] = []
+    skipped: list[str] = []
+    warnings: list[str] = []
+    file_backups: list[dict[str, Any]] = []
+    any_partial = False
+
+    for ws_cp in ws_list:
+        mode = ws_cp.get("mode")
+        if mode == "git":
+            res = _rollback_git_workspace(run_dir, ws_cp, multi_ws=multi_ws)
+        else:
+            res = _rollback_fs_workspace(run_dir, ws_cp, multi_ws=multi_ws)
+        restored.extend(res["restored"])
+        removed.extend(res["removed"])
+        skipped.extend(res["skipped"])
+        warnings.extend(res["warnings"])
+        if res["partial"]:
+            any_partial = True
+        if res["backup"]["entries"]:
+            file_backups.append(res["backup"])
+
+    if any_partial or skipped:
+        status = "partial"
+    elif restored or removed:
+        status = "rolled_back"
+    else:
+        status = "no_changes"
+
+    return {
+        "status": status,
+        "restored": restored,
+        "removed": removed,
+        "skipped": skipped,
+        "warnings": warnings,
+    }, file_backups
+
+
+# ---------------------------------------------------------------------------
+# 进程活跃判断、停止等待与排队消息取消
+# ---------------------------------------------------------------------------
+
+
+def _assert_rewind_allowed(thread: dict[str, Any]) -> None:
+    if thread.get("subtaskOf"):
+        raise W.Problem("managed_child", "子任务会话只供审查，不能直接撤回", 403)
+    if thread.get("readonlyEvidence"):
+        raise W.Problem("readonly_evidence", "只读证据会话不支持撤回操作", 403)
+    if thread.get("scheduledPlanId") or thread.get("scheduledRun"):
+        raise W.Problem("scheduled_managed", "定时任务会话不支持撤回操作", 403)
+    if thread.get("archived"):
+        raise W.Problem("archived_conversation", "已归档会话不支持撤回操作，请先恢复会话", 403)
+
+
+def _is_run_active(run_dir: Path, sv: Any) -> bool:
+    if sv is not None and hasattr(sv, "_active_proc"):
+        try:
+            proc = sv._active_proc(run_dir)
+            if proc is not None and proc.poll() is None:
+                return True
+        except Exception:
+            pass
+    try:
+        return bool(W.RT.status(run_dir).get("active"))
+    except Exception:
+        return False
+
+
+def _current_generation(events_path: Path) -> str:
+    if not io_path(events_path).is_file():
+        return "empty"
+    _, _, meta = EI.page(events_path, limit=1, tail=True, background_verify=False)
+    return str(meta.get("generation") or "empty")
+
+
+def _resolve_attachment_meta(thread: dict[str, Any], attachment_ids: Any) -> list[dict[str, Any]]:
+    if not isinstance(attachment_ids, list) or not attachment_ids:
+        return []
+    att_map = thread.get("attachments") if isinstance(thread.get("attachments"), dict) else {}
+    out: list[dict[str, Any]] = []
+    for aid in attachment_ids:
+        if not isinstance(aid, str) or not aid:
+            continue
+        meta = att_map.get(aid)
+        if isinstance(meta, dict):
+            out.append({
+                k: meta[k]
+                for k in ("id", "name", "mime", "size", "kind", "file")
+                if k in meta
+            } or {"id": aid})
+        else:
+            out.append({"id": aid})
+    return out
+
+
+def _cancel_all_waiting_queued(run_dir: Path, *, code: str = "rewound", error: str = "会话已撤回，排队消息已取消") -> None:
+    """原子取消并清理所有待执行排队输入，防止正在停止的进程退出后立即触发 `_run_pending`。"""
+    with FileLock(run_dir / "pending.lock"):
+        for path in OPS.waiting_inputs(run_dir):
+            try:
+                rec = json.loads(read_text(path))
+            except Exception:
+                rec = {}
+            req = rec.get("request") if isinstance(rec, dict) else {}
+            if not isinstance(req, dict):
+                req = {}
+            req_id = req.get("_request_id")
+            if req_id:
+                try:
+                    OPS.finish(
+                        W.P.data_root(),
+                        req_id,
+                        409,
+                        OPS.followup_receipt(req, {"ok": False, "code": 409, "out": {"code": code, "error": error}}),
+                        "not_dispatched",
+                    )
+                except Exception:
+                    pass
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _cancel_single_queued(thread: dict[str, Any], run_dir: Path, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """`target == "queued"` 分支：锁定 `pending.lock`，安全取消等待中的排队输入而不影响运行中回合或磁盘。"""
+    req_filter = str(body.get("requestId") or "").strip()
+    with FileLock(run_dir / "pending.lock"):
+        waiting = OPS.waiting_inputs(run_dir)
+        candidates: list[tuple[Path, dict[str, Any]]] = []
+        for p in waiting:
+            try:
+                rec = json.loads(read_text(p))
+            except Exception:
+                continue
+            if not isinstance(rec, dict) or rec.get("cancelled") is True:
+                continue
+            if rec.get("kind") not in {"say", "interrupt"}:
+                continue
+            candidates.append((p, rec))
+
+        chosen: tuple[Path, dict[str, Any]] | None = None
+        if req_filter:
+            for item in candidates:
+                rid = str((item[1].get("request") or {}).get("_request_id") or "").strip()
+                if rid == req_filter:
+                    chosen = item
+                    break
+        elif candidates:
+            chosen = candidates[-1]
+
+        if chosen is None:
+            claimed = run_dir / "pending-after.claimed.json"
+            result_f = run_dir / "pending-after.result.json"
+            if io_path(claimed).is_file() and not io_path(result_f).is_file():
+                raise W.Problem("queued_already_claimed", "排队中的消息已被抢占开始执行，无法按排队态撤回", 409)
+            raise W.Problem("no_queued_message", "当前没有等待执行的排队消息", 409)
+
+        target_path, rec = chosen
+        req = rec.get("request") if isinstance(rec.get("request"), dict) else {}
+        restored_text = str(req.get("text") or "")
+        restored_attachments = _resolve_attachment_meta(thread, req.get("attachment_ids"))
+        req_id = req.get("_request_id")
+
+        # 确认目标文件尚未被抢占改名，直接安全移除；若移除的是队首且队尾仍有项，维持 FIFO 队首
+        try:
+            target_path.unlink()
+        except FileNotFoundError as exc:
+            raise W.Problem("queued_already_claimed", "排队中的消息已被抢占开始执行", 409) from exc
+
+        remaining = OPS.waiting_inputs(run_dir)
+        head_path = run_dir / OPS.PENDING_HEAD
+        if not head_path.is_file() and remaining:
+            try:
+                os.replace(remaining[0], head_path)
+            except OSError:
+                pass
+
+        if req_id:
+            try:
+                OPS.finish(
+                    W.P.data_root(),
+                    req_id,
+                    409,
+                    OPS.followup_receipt(
+                        req,
+                        {"ok": False, "code": 409, "out": {"code": "rewound_queued", "error": "用户已撤回排队中的消息"}},
+                    ),
+                    "not_dispatched",
+                )
+            except Exception:
+                pass
+
+    return 200, {
+        "ok": True,
+        "cancelledQueued": True,
+        "restoredText": restored_text,
+        "restoredAttachments": restored_attachments,
+    }
+
+
+def _stop_running_for_rewind(thread: dict[str, Any], run_dir: Path, sv: Any, *, timeout_sec: float = STOP_WAIT_TIMEOUT_SEC) -> None:
+    """停止正在运行的回合，取消活跃子任务/暖池，并在有限时间内等待进程退出。"""
+    from .workbench_parts.workspace_routes import _stop_thread_run
+
+    # 先清理排队消息，避免当前进程退出时立刻触发下一条排队输入
+    _cancel_all_waiting_queued(run_dir)
+
+    try:
+        _stop_thread_run(
+            thread,
+            run_dir,
+            sv,
+            why="用户撤回最后一条消息，停止当前运行",
+            after_turn=False,
+            interrupt_model=True,
+            cancel_reason="用户撤回最后一条消息",
+        )
+    except OSError as exc:
+        raise W.Problem("stop_write_failed", f"无法写入停止信号（{exc}）", 503) from exc
+
+    deadline = time.monotonic() + max(0.2, float(timeout_sec))
+    while _is_run_active(run_dir, sv):
+        if time.monotonic() >= deadline:
+            raise W.Problem("stop_timeout", "停止当前运行超时，请稍后重试撤回", 409)
+        time.sleep(STOP_POLL_INTERVAL_SEC)
+
+
+def _strip_cli_ext_sid_from_session(session_data: dict[str, Any], rewound_engine: str = "") -> bool:
+    """从恢复后的 `session.json` 中清除外部 CLI `externalSessionId` 并标记 `cliRewindNeedsContext`。"""
+    changed = False
+    for key in ("engineBinding", "cliEngineBinding"):
+        eb = session_data.get(key)
+        if isinstance(eb, dict) and eb.get("externalSessionId"):
+            eb.pop("externalSessionId", None)
+            changed = True
+    wm = session_data.get("engineWatermarks")
+    if isinstance(wm, dict) and rewound_engine:
+        wm.pop(f"cli:{rewound_engine}", None)
+    if changed or (isinstance(session_data.get("engineBinding"), dict) and session_data["engineBinding"].get("kind") == "cli"):
+        session_data["cliRewindNeedsContext"] = True
+    return changed
+
+
+def _refresh_thread_diff_summary(cid: str, workspaces: list[dict[str, Any]] | None) -> None:
+    """在文件回滚后以只读方式（`--no-optional-locks`）刷新 `thread.lastDiffSummary`，绝不修改 `.git/index`。"""
+    git_root = next(
+        (ws.get("root") for ws in (workspaces or ()) if isinstance(ws, dict) and ws.get("mode") == "git" and ws.get("root")),
+        None,
+    )
+    if not git_root:
+        return
+    root = Path(git_root)
+    if not io_path(root).is_dir() or not _is_git_repo_root(root):
+        return
+    try:
+        rc_b, br_b, _ = _git_run(root, "rev-parse", "--abbrev-ref", "HEAD")
+        branch = br_b.decode("utf-8", errors="replace").strip() if rc_b == 0 else "HEAD"
+        rc_s, st_b, _ = _git_run(root, "status", "--porcelain=v1", "-uall", "-z")
+        status_map = _parse_git_status_z(st_b) if rc_s == 0 else {}
+        files: list[dict[str, Any]] = []
+        for rel, xy in sorted(status_map.items()):
+            if _should_ignore_rel(root, rel, is_git=True):
+                continue
+            files.append({
+                "path": rel,
+                "status": "untracked" if xy == "??" else (xy.strip() or "M"),
+                "added": 0,
+                "deleted": 0,
+            })
+        rc_n, num_b, _ = _git_run(root, "diff-index", "--numstat", "HEAD")
+        if rc_n != 0:
+            num_b = b""
+        added_total = 0
+        deleted_total = 0
+        stats_by_path: dict[str, tuple[int, int]] = {}
+        for ln in num_b.decode("utf-8", errors="replace").splitlines():
+            parts = ln.split("\t")
+            if len(parts) >= 3:
+                a_n = int(parts[0]) if parts[0].isdigit() else 0
+                d_n = int(parts[1]) if parts[1].isdigit() else 0
+                p_k = parts[2].strip().replace("\\", "/")
+                if _should_ignore_rel(root, p_k, is_git=True):
+                    continue
+                stats_by_path[p_k] = (a_n, d_n)
+                added_total += a_n
+                deleted_total += d_n
+        for item in files:
+            if item["path"] in stats_by_path:
+                item["added"], item["deleted"] = stats_by_path[item["path"]]
+        summary = {
+            "available": True,
+            "filesChanged": len(files),
+            "added": added_total,
+            "removed": deleted_total,
+            "branch": branch,
+            "files": files[:20],
+        }
+        W.change_registry(
+            lambda data: data["threads"][cid].__setitem__("lastDiffSummary", summary)
+            if cid in data.get("threads", {})
+            else None
+        )
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# 2. POST /api/v2/conversations/threads/<id>/rewind
+# ---------------------------------------------------------------------------
+
+
+def rewind_route(thread: dict[str, Any], body: Any, sv: Any) -> tuple[int, dict[str, Any]]:
+    _assert_rewind_allowed(thread)
+    if body is None:
+        body = {}
+    if not isinstance(body, dict):
+        raise W.Problem("invalid_arguments", "撤回请求体必须是 JSON 对象")
+
+    target = body.get("target", "last_turn")
+    if target not in ("last_turn", "queued"):
+        raise W.Problem("invalid_arguments", "target 仅支持 last_turn 或 queued")
+
+    if "restoreFiles" in body and body["restoreFiles"] is not None and type(body["restoreFiles"]) is not bool:
+        raise W.Problem("invalid_arguments", "restoreFiles 必须是布尔值")
+    if "stopIfRunning" in body and body["stopIfRunning"] is not None and type(body["stopIfRunning"]) is not bool:
+        raise W.Problem("invalid_arguments", "stopIfRunning 必须是布尔值")
+
+    restore_files = True if body.get("restoreFiles") is None else bool(body["restoreFiles"])
+    stop_if_running = True if body.get("stopIfRunning") is None else bool(body["stopIfRunning"])
+    expected_generation = str(body.get("expectedGeneration") or "").strip()
+    expected_run_id = str(body.get("expectedRunId") or "").strip()
+
+    cid = thread["id"]
+    run_dir = sv._resolve_sid(cid) if sv is not None and hasattr(sv, "_resolve_sid") else None
+    if run_dir is None or not io_path(Path(run_dir)).is_dir():
+        raise W.Problem("not_found", "会话运行目录不存在", 404)
+    run_dir = Path(run_dir)
+
+    if target == "queued":
+        return _cancel_single_queued(thread, run_dir, body)
+
+    events_path = run_dir / "events.jsonl"
+
+    # 停止前先做轻量并发代际/轮次校验，防止旧页面误杀新轮次
+    if expected_generation:
+        cur_gen = _current_generation(events_path)
+        if cur_gen != expected_generation:
+            raise W.Problem("generation_conflict", "会话历史已发生变化，请刷新后重试撤回", 409)
+    if expected_run_id:
+        preview_turn = _locate_last_user_turn(events_path)
+        running_rid = str(W.RT.read(run_dir).get("run_id") or "").strip()
+        preview_rid = (preview_turn or {}).get("runId") or ""
+        if expected_run_id not in {preview_rid, running_rid}:
+            raise W.Problem("run_mismatch", "最后一条用户消息已变化，请刷新后重试撤回", 409)
+
+    stopped_running = False
+    if _is_run_active(run_dir, sv):
+        if not stop_if_running:
+            raise W.Problem("active_run", "当前会话正在运行，请先停止或启用 stopIfRunning", 409)
+        _stop_running_for_rewind(thread, run_dir, sv)
+        stopped_running = True
+
+    with W.launch_admission(run_dir, wait_for_launch=True) as admitted:
+        if not admitted:
+            raise W.Problem("launch_busy", "会话正在启动，请稍后重试撤回", 409)
+        if _is_run_active(run_dir, sv):
+            raise W.Problem("active_run", "会话仍有运行尚未退出，请稍后重试", 409)
+
+        with FileLock(run_dir / "rewind.lock"):
+            # 再次清理残留排队与插话/控制文件
+            _cancel_all_waiting_queued(run_dir)
+            for residual in ("interrupt.json", "think.txt", "thinking.txt", "stream.txt"):
+                try:
+                    io_path(run_dir / residual).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            try:
+                from . import control as CTRL
+
+                CTRL.clear(run_dir)
+            except Exception:
+                pass
+
+            if expected_generation and not stopped_running:
+                cur_gen = _current_generation(events_path)
+                if cur_gen != expected_generation:
+                    raise W.Problem("generation_conflict", "会话历史已发生变化，请刷新后重试撤回", 409)
+
+            turn_info = _locate_last_user_turn(events_path)
+            if turn_info is None:
+                raise W.Problem("nothing_to_rewind", "当前会话没有可撤回的用户消息", 409)
+
+            rewound_run_id = turn_info["runId"]
+            if expected_run_id and rewound_run_id and rewound_run_id != expected_run_id:
+                raise W.Problem("run_mismatch", "最后一条用户消息已变化，请刷新后重试撤回", 409)
+
+            checkpoint = load_turn_checkpoint(run_dir, rewound_run_id) if rewound_run_id else None
+            pre_generation = _current_generation(events_path)
+
+            # 3. 先写完整撤销备份（截断前 events.jsonl / session.json / runtime.json / task.md / thread 元数据）
+            rewind_id = uuid.uuid4().hex[:16]
+            backup_dir = _backups_dir(run_dir) / rewind_id
+            backup_dir.mkdir(parents=True, exist_ok=True)
+
+            had_events = io_path(events_path).is_file()
+            if had_events:
+                _atomic_write_bytes(backup_dir / "events.jsonl", io_path(events_path).read_bytes())
+
+            session_path = run_dir / "session.json"
+            had_session = io_path(session_path).is_file()
+            existing_session: dict[str, Any] = {}
+            if had_session:
+                raw_sess = io_path(session_path).read_bytes()
+                _atomic_write_bytes(backup_dir / "session.json", raw_sess)
+                try:
+                    parsed_sess = json.loads(raw_sess.decode("utf-8"))
+                    if isinstance(parsed_sess, dict):
+                        existing_session = parsed_sess
+                except Exception:
+                    existing_session = {}
+
+            runtime_path = run_dir / "runtime.json"
+            had_runtime = io_path(runtime_path).is_file()
+            if had_runtime:
+                _atomic_write_bytes(backup_dir / "runtime.json", io_path(runtime_path).read_bytes())
+
+            task_md_path = run_dir / "task.md"
+            had_task_md = io_path(task_md_path).is_file()
+            if had_task_md:
+                _atomic_write_bytes(backup_dir / "task.md", io_path(task_md_path).read_bytes())
+
+            cur_reg_thread = copy.deepcopy((W.registry().get("threads") or {}).get(cid) or {})
+            thread_meta_backup = {
+                k: copy.deepcopy(cur_reg_thread[k])
+                for k in (
+                    "engineBinding",
+                    "cliEngineBinding",
+                    "externalSessions",
+                    "engineWatermarks",
+                    "cliRewindNeedsContext",
+                    "lastDiffSummary",
+                )
+                if k in cur_reg_thread
+            }
+
+            # 4. 自动回滚该轮磁盘文件改动（每次覆盖/删除前均先将原字节写入 rewind-blobs）
+            file_rollback, file_backup_changes = _rollback_workspaces(
+                run_dir, checkpoint, restore_files=restore_files
+            )
+
+            # 5. 截断 events.jsonl 并触发 event_index 重建生成全新 generation
+            cut_offset = int(turn_info["cutOffset"])
+            if checkpoint is not None:
+                cp_off = int(checkpoint.get("eventsOffset", cut_offset))
+                if 0 <= cp_off < cut_offset:
+                    # 仅当检查点偏移与 cut_offset 之间不包含其它轮次事件时向检查点精确对齐
+                    raw_all = io_path(events_path).read_bytes() if had_events else b""
+                    middle = raw_all[cp_off:cut_offset]
+                    safe_align = True
+                    for raw_ln in middle.splitlines():
+                        if not raw_ln.strip():
+                            continue
+                        try:
+                            obj = json.loads(raw_ln)
+                        except Exception:
+                            safe_align = False
+                            break
+                        if not isinstance(obj, dict):
+                            safe_align = False
+                            break
+                        if rewound_run_id and str(obj.get("run_id") or "").strip() != rewound_run_id:
+                            safe_align = False
+                            break
+                        if obj.get("act") not in _PRELUDE_ACTS:
+                            safe_align = False
+                            break
+                    if safe_align:
+                        cut_offset = cp_off
+
+            with FileLock(run_dir / "events.lock"):
+                if had_events:
+                    orig_bytes = io_path(events_path).read_bytes()
+                    prefix_bytes = orig_bytes[:cut_offset]
+                    _atomic_write_bytes(events_path, prefix_bytes)
+                else:
+                    _atomic_write_bytes(events_path, b"")
+
+            _, post_total, new_meta = EI.page(events_path, limit=1, tail=True, background_verify=False)
+            EI.count_snapshot(events_path)
+            new_generation = str(new_meta.get("generation") or "empty")
+            post_events_size = int(io_path(events_path).stat().st_size) if io_path(events_path).is_file() else 0
+
+            # 6. 关闭旧外部 CLI 暖池，清空 externalSessionId 并标记 cliRewindNeedsContext
+            closed_pools: dict[str, bool] = {}
+            try:
+                from . import cli_warm_pool as _CWP
+
+                closed_pools = _CWP.close_conversation_everywhere(cid, graceful=False) or {}
+            except Exception:
+                closed_pools = {}
+
+            rewound_engine = str(turn_info.get("rewoundEngine") or "").strip().lower()
+            cli_session_reset = False
+
+            def _reset_cli_meta(data):
+                nonlocal cli_session_reset
+                th = (data.get("threads") or {}).get(cid)
+                if not isinstance(th, dict):
+                    return
+                eb = th.get("engineBinding")
+                ceb = th.get("cliEngineBinding")
+                ext_map = th.get("externalSessions")
+                wm_map = th.get("engineWatermarks")
+
+                had_ext_sid = False
+                engines_to_clear: set[str] = set()
+                if rewound_engine:
+                    engines_to_clear.add(rewound_engine)
+
+                if isinstance(eb, dict):
+                    eng_k = str(eb.get("engine") or "").strip().lower()
+                    if eb.get("kind") == "cli" and eng_k:
+                        engines_to_clear.add(eng_k)
+                    if eb.get("externalSessionId"):
+                        eb.pop("externalSessionId", None)
+                        had_ext_sid = True
+                        if eng_k:
+                            engines_to_clear.add(eng_k)
+
+                if isinstance(ceb, dict):
+                    c_eng = str(ceb.get("engine") or "").strip().lower()
+                    if ceb.get("externalSessionId"):
+                        ceb.pop("externalSessionId", None)
+                        had_ext_sid = True
+                        if c_eng:
+                            engines_to_clear.add(c_eng)
+
+                if isinstance(ext_map, dict):
+                    for ek in list(engines_to_clear):
+                        if ext_map.pop(ek, None):
+                            had_ext_sid = True
+                    if not ext_map:
+                        th.pop("externalSessions", None)
+
+                if isinstance(wm_map, dict):
+                    for ek in list(engines_to_clear):
+                        wm_map.pop(f"cli:{ek}", None)
+
+                is_cli_bound = bool(
+                    (isinstance(eb, dict) and eb.get("kind") == "cli")
+                    or (isinstance(ceb, dict) and (ceb.get("kind") == "cli" or ceb.get("engine")))
+                )
+                if had_ext_sid or any(closed_pools.values()):
+                    cli_session_reset = True
+                if had_ext_sid or is_cli_bound or any(closed_pools.values()):
+                    th["cliRewindNeedsContext"] = True
+
+            W.change_registry(_reset_cli_meta)
+
+            # 恢复 session.json（优先检查点完整快照，无快照则由剩余 events.jsonl 重建）
+            remaining_turns = int(turn_info["remainingTurns"])
+            with FileLock(run_dir / "runtime.lock"), FileLock(run_dir / "state.lock"):
+                restored_session: dict[str, Any] | None = None
+                if checkpoint is not None:
+                    if checkpoint.get("hasSessionSnapshot") and checkpoint.get("sessionBlob"):
+                        raw_snap = _load_blob(run_dir, str(checkpoint["sessionBlob"]))
+                        if raw_snap is not None:
+                            try:
+                                parsed_snap = json.loads(raw_snap.decode("utf-8"))
+                                if isinstance(parsed_snap, dict):
+                                    restored_session = parsed_snap
+                            except Exception:
+                                restored_session = None
+                    if restored_session is None and not checkpoint.get("hasSessionSnapshot"):
+                        # 第一轮之前尚无 session.json
+                        try:
+                            io_path(session_path).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        restored_session = None
+                    elif restored_session is None:
+                        restored_session = _rebuild_session_from_events(run_dir, existing_session, remaining_turns)
+                else:
+                    restored_session = _rebuild_session_from_events(run_dir, existing_session, remaining_turns)
+
+                if restored_session is not None:
+                    if _strip_cli_ext_sid_from_session(restored_session, rewound_engine):
+                        cli_session_reset = True
+                    if cli_session_reset or (
+                        isinstance(cur_reg_thread.get("engineBinding"), dict)
+                        and cur_reg_thread["engineBinding"].get("kind") == "cli"
+                    ):
+                        restored_session["cliRewindNeedsContext"] = True
+                    atomic_json(session_path, restored_session)
+                elif cli_session_reset:
+                    # 即使首轮撤回移除了 session.json，registry.json 上已留有 cliRewindNeedsContext=True
+                    pass
+
+                # 撤回至 0 轮时清空 task.md，避免下轮首次发送被 server._continue_unlocked 误判为采访回复
+                if remaining_turns <= 0 and had_task_md:
+                    try:
+                        _atomic_write_bytes(task_md_path, b"\n")
+                    except OSError:
+                        pass
+
+                # 清理 runtime.json 残留终态字段，避免前端误判为 failed/interrupted/waiting_approval
+                if had_runtime:
+                    try:
+                        atomic_json(runtime_path, {"state": "idle"})
+                    except OSError:
+                        pass
+
+            # 若回滚修改了 Git 工作区，同步刷新 thread.lastDiffSummary
+            if checkpoint is not None and restore_files:
+                _refresh_thread_diff_summary(cid, checkpoint.get("workspaces"))
+
+            # 持久化完整撤销清单并裁剪历史备份（最多保留 3 份）
+            manifest = {
+                "version": 1,
+                "rewindId": rewind_id,
+                "createdAt": time.time(),
+                "conversationId": cid,
+                "rewoundRunId": rewound_run_id,
+                "cutOffset": cut_offset,
+                "preRewindGeneration": pre_generation,
+                "postRewindGeneration": new_generation,
+                "postRewindSize": post_events_size,
+                "postRewindTotal": int(post_total),
+                "hadEvents": had_events,
+                "hadSession": had_session,
+                "hadRuntime": had_runtime,
+                "hadTaskMd": had_task_md,
+                "threadMeta": thread_meta_backup,
+                "fileChanges": file_backup_changes,
+                "undone": False,
+            }
+            atomic_json(backup_dir / "manifest.json", manifest)
+            _prune_backups(run_dir, keep=MAX_BACKUPS)
+
+            return 200, {
+                "ok": True,
+                "rewindId": rewind_id,
+                "restoredText": turn_info["restoredText"],
+                "restoredAttachments": turn_info["restoredAttachments"],
+                "generation": new_generation,
+                "remainingTurns": remaining_turns,
+                "stoppedRunning": stopped_running,
+                "cliSessionReset": cli_session_reset,
+                "fileRollback": file_rollback,
+            }
+
+
+# ---------------------------------------------------------------------------
+# 3. POST /api/v2/conversations/threads/<id>/rewind/undo
+# ---------------------------------------------------------------------------
+
+
+def undo_route(thread: dict[str, Any], body: Any, sv: Any) -> tuple[int, dict[str, Any]]:
+    _assert_rewind_allowed(thread)
+    if not isinstance(body, dict):
+        raise W.Problem("invalid_arguments", "撤销撤回请求体必须是 JSON 对象")
+    rewind_id = str(body.get("rewindId") or "").strip()
+    if not _HEX_ID_RE.fullmatch(rewind_id):
+        raise W.Problem("invalid_arguments", "请提供合法的 rewindId")
+
+    cid = thread["id"]
+    run_dir = sv._resolve_sid(cid) if sv is not None and hasattr(sv, "_resolve_sid") else None
+    if run_dir is None or not io_path(Path(run_dir)).is_dir():
+        raise W.Problem("not_found", "会话运行目录不存在", 404)
+    run_dir = Path(run_dir)
+
+    if _is_run_active(run_dir, sv):
+        raise W.Problem("rewind_undo_expired", "会话正在运行，无法撤销撤回", 409)
+
+    with W.launch_admission(run_dir, wait_for_launch=True) as admitted:
+        if not admitted:
+            raise W.Problem("launch_busy", "会话正在启动，请稍后重试", 409)
+        if _is_run_active(run_dir, sv):
+            raise W.Problem("rewind_undo_expired", "会话正在运行，无法撤销撤回", 409)
+
+        with FileLock(run_dir / "rewind.lock"):
+            backup_dir = _backups_dir(run_dir) / rewind_id
+            manifest_path = backup_dir / "manifest.json"
+            if not io_path(manifest_path).is_file():
+                raise W.Problem("rewind_backup_not_found", "未找到对应的撤回备份或已过期", 404)
+            try:
+                manifest = json.loads(read_text(manifest_path))
+            except Exception as exc:
+                raise W.Problem("rewind_backup_corrupt", f"撤回备份损坏：{exc}", 409) from exc
+
+            if not isinstance(manifest, dict) or manifest.get("undone") is True:
+                raise W.Problem("rewind_undo_expired", "此次撤回已被撤销或已过期", 409)
+
+            if OPS.waiting_inputs(run_dir):
+                raise W.Problem("rewind_undo_expired", "会话已产生新的排队消息，此次撤回无法撤销", 409)
+
+            events_path = run_dir / "events.jsonl"
+            if io_path(events_path).is_file():
+                _, cur_total, cur_meta = EI.page(events_path, limit=1, tail=True, background_verify=False)
+                cur_generation = str(cur_meta.get("generation") or "empty")
+                cur_size = int(io_path(events_path).stat().st_size)
+            else:
+                cur_generation = "empty"
+                cur_total = 0
+                cur_size = 0
+            expected_gen = str(manifest.get("postRewindGeneration") or "")
+            expected_size = manifest.get("postRewindSize")
+            expected_total = manifest.get("postRewindTotal")
+            if (
+                cur_generation != expected_gen
+                or (expected_size is not None and cur_size != int(expected_size))
+                or (expected_total is not None and int(cur_total) != int(expected_total))
+            ):
+                raise W.Problem(
+                    "rewind_undo_expired",
+                    "撤回后会话已有新的消息或变化，此次撤回已过期无法撤销",
+                    409,
+                )
+
+            try:
+                from . import cli_warm_pool as _CWP
+
+                _CWP.close_conversation_everywhere(cid, graceful=False)
+            except Exception:
+                pass
+
+            # 1. 从 after-blobs 恢复此前被回滚/删除的磁盘文件
+            restored_files: list[str] = []
+            warnings: list[str] = []
+            ws_changes = [x for x in (manifest.get("fileChanges") or []) if isinstance(x, dict)]
+            multi_ws = len(ws_changes) > 1
+
+            for ws_rec in ws_changes:
+                root = Path(str(ws_rec.get("root") or ""))
+                if not root or not io_path(root).is_dir():
+                    warnings.append(f"原工作区目录不存在，跳过文件恢复：{root}")
+                    continue
+                for entry in ws_rec.get("entries") or []:
+                    if not isinstance(entry, dict) or not entry.get("rel"):
+                        continue
+                    rel = str(entry["rel"])
+                    disp = _display_rel(root, rel, multi_ws)
+                    target = _safe_target_path(root, rel)
+                    if target is None:
+                        warnings.append(f"路径不安全，已跳过恢复：{disp}")
+                        continue
+                    io_t = io_path(target)
+                    if entry.get("existedBeforeRollback"):
+                        raw = _load_blob(run_dir, str(entry.get("afterBlob") or ""))
+                        if raw is None:
+                            warnings.append(f"缺少文件备份数据，无法恢复：{disp}")
+                            continue
+                        try:
+                            _atomic_write_bytes(target, raw)
+                            restored_files.append(disp)
+                        except OSError as exc:
+                            warnings.append(f"恢复文件失败 {disp}：{exc}")
+                    else:
+                        if io_t.is_file():
+                            try:
+                                io_t.unlink()
+                                _prune_empty_parents(target, root)
+                                restored_files.append(disp)
+                            except OSError as exc:
+                                warnings.append(f"还原删除状态失败 {disp}：{exc}")
+                try:
+                    W._invalidate_git_changes_cache({"path": str(root)})
+                except Exception:
+                    pass
+
+            # 2. 完整恢复 events.jsonl、session.json、runtime.json、task.md
+            with FileLock(run_dir / "events.lock"):
+                bk_events = backup_dir / "events.jsonl"
+                if manifest.get("hadEvents") and io_path(bk_events).is_file():
+                    _atomic_write_bytes(events_path, io_path(bk_events).read_bytes())
+                else:
+                    _atomic_write_bytes(events_path, b"")
+
+            _, _, restored_meta = EI.page(events_path, limit=1, tail=True, background_verify=False)
+            EI.count_snapshot(events_path)
+            restored_generation = str(restored_meta.get("generation") or "empty")
+
+            session_path = run_dir / "session.json"
+            runtime_path = run_dir / "runtime.json"
+            task_md_path = run_dir / "task.md"
+
+            with FileLock(run_dir / "runtime.lock"), FileLock(run_dir / "state.lock"):
+                bk_sess = backup_dir / "session.json"
+                if manifest.get("hadSession") and io_path(bk_sess).is_file():
+                    _atomic_write_bytes(session_path, io_path(bk_sess).read_bytes())
+                elif not manifest.get("hadSession"):
+                    try:
+                        io_path(session_path).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+                bk_rt = backup_dir / "runtime.json"
+                if manifest.get("hadRuntime") and io_path(bk_rt).is_file():
+                    _atomic_write_bytes(runtime_path, io_path(bk_rt).read_bytes())
+                elif not manifest.get("hadRuntime"):
+                    try:
+                        io_path(runtime_path).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+                bk_task = backup_dir / "task.md"
+                if manifest.get("hadTaskMd") and io_path(bk_task).is_file():
+                    _atomic_write_bytes(task_md_path, io_path(bk_task).read_bytes())
+
+            # 3. 完整恢复 thread CLI 绑定与元数据
+            thread_meta = manifest.get("threadMeta") if isinstance(manifest.get("threadMeta"), dict) else {}
+
+            def _restore_thread_meta(data):
+                th = (data.get("threads") or {}).get(cid)
+                if not isinstance(th, dict):
+                    return
+                for key in (
+                    "engineBinding",
+                    "cliEngineBinding",
+                    "externalSessions",
+                    "engineWatermarks",
+                    "cliRewindNeedsContext",
+                    "lastDiffSummary",
+                ):
+                    if key in thread_meta:
+                        th[key] = copy.deepcopy(thread_meta[key])
+                    else:
+                        th.pop(key, None)
+
+            W.change_registry(_restore_thread_meta)
+
+            # 标记该备份已消费并清理已无引用的孤立 blob
+            manifest["undone"] = True
+            manifest["undoneAt"] = time.time()
+            atomic_json(manifest_path, manifest)
+
+            return 200, {
+                "ok": True,
+                "rewindId": rewind_id,
+                "generation": restored_generation,
+                "restoredFiles": restored_files,
+                "warnings": warnings,
+            }
