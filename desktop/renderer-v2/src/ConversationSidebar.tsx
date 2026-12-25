@@ -5,7 +5,7 @@ import { createPortal } from "react-dom";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { UiIcon } from "./UiIcon";
 import { useToast } from "./ui";
-import { ArchiveDeleteDialog, deleteArchivedConversation } from "./ArchiveDeleteDialog";
+import { ArchiveDeleteDialog, deleteArchivedConversation, isScheduleActiveRunError } from "./ArchiveDeleteDialog";
 import type { Conversation, EngineBinding, Project } from "./generated";
 import { api, loadJSON, queryString, saveJSON } from "./client";
 import { copyLocationPath, revealLocation, type LocationTarget } from "./workFolders";
@@ -84,7 +84,23 @@ function initialExpansion() {
 
 function threadStatus(thread: Conversation, pendingApprovalFor?: string): { state: string; text: import('./uiMessages').UiMessage } | undefined {
   const runtime = thread.runtime;
-  if (thread.id === pendingApprovalFor || runtime?.state === "waiting_approval" || runtime?.state === "needs_human") return { state: "waiting", text: "待回应" };
+  const scheduledWaitingCleared = Boolean(
+    thread.scheduledPlanId &&
+    thread.scheduledWaiting === null &&
+    !runtime?.active &&
+    thread.id !== pendingApprovalFor,
+  );
+  if (
+    thread.id === pendingApprovalFor ||
+    Boolean(thread.scheduledWaiting) ||
+    (!scheduledWaitingCleared && (
+      runtime?.state === "waiting_approval" ||
+      runtime?.state === "needs_human" ||
+      runtime?.state === "waiting_human"
+    ))
+  ) {
+    return { state: "waiting", text: "待回应" };
+  }
   if (thread.supervisorPaused || runtime?.state === "paused") return { state: "paused", text: "已暂停" };
   if (runtime?.state === "unknown") return { state: "unknown", text: "状态待核对" };
   if (runtime?.active) return { state: "running", text: "运行中" };
@@ -273,6 +289,7 @@ export function ConversationSidebar({
   const [deleteTarget, setDeleteTarget] = useState<Conversation>();
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteError, setDeleteError] = useState("");
+  const [deleteForceStopAvailable, setDeleteForceStopAvailable] = useState(false);
   const [threadLocations, setThreadLocations] = useState<Record<string, ConversationLocationSummary>>({});
   const pendingForks=useRef(new Set<string>());
   const currentSelection=useRef(selected);
@@ -710,17 +727,18 @@ export function ConversationSidebar({
     }
   }
 
-  async function confirmDeleteArchived() {
+  async function confirmDeleteArchived(forceStop = false) {
     const target = deleteTarget;
     if (!target || deleteBusy) return;
     setDeleteBusy(true);
     setDeleteError("");
     setBusy(old => ({ ...old, [target.id]: true }));
     try {
-      await deleteArchivedConversation(target, queryClient, onConversationDeleted);
+      await deleteArchivedConversation(target, queryClient, onConversationDeleted, { forceStop });
       await onChanged();
       setErrors(old => ({ ...old, [target.id]: "" }));
       setDeleteTarget(undefined);
+      setDeleteForceStopAvailable(false);
       const threadTitle = target.title || t("未命名会话");
       toast({
         id: `delete-archive:${target.id}`,
@@ -729,6 +747,9 @@ export function ConversationSidebar({
         durationMs: 3000,
       });
     } catch (failure) {
+      if (isScheduleActiveRunError(failure)) {
+        setDeleteForceStopAvailable(true);
+      }
       setDeleteError(failure instanceof Error ? failure.message : String(failure));
       await onChanged().catch(() => {});
     } finally {
@@ -1091,10 +1112,12 @@ export function ConversationSidebar({
             <button
               type="button"
               className="sidebar-action-danger"
-              disabled={busy[thread.id] || !!thread.runtime?.active}
+              disabled={busy[thread.id] || (!thread.scheduledPlanId && !!thread.runtime?.active)}
               title={
                 thread.runtime?.active
-                  ? t("这条会话仍有运行或待处理任务，无法删除")
+                  ? thread.scheduledPlanId
+                    ? t("该定时任务仍在运行，可在弹窗中选择「停止并删除」")
+                    : t("这条会话仍有运行或待处理任务，无法删除")
                   : thread.scheduledPlanId
                     ? t("永久删除对应的定时计划与这条定时会话")
                     : t("永久删除这条已归档会话")
@@ -1102,6 +1125,7 @@ export function ConversationSidebar({
               onClick={event => {
                 closeMenu(event.currentTarget.closest("details"), false);
                 setDeleteError("");
+                setDeleteForceStopAvailable(false);
                 setDeleteTarget(thread);
               }}
             >
@@ -1698,11 +1722,13 @@ export function ConversationSidebar({
       onAttached={id => { void onChanged(); onSelect(id); }}
     />
     <ArchiveDeleteDialog
-      target={deleteTarget}
+      target={deleteTarget ? (threads.find(item => item.id === deleteTarget.id) ?? deleteTarget) : undefined}
       busy={deleteBusy}
       error={deleteError}
-      onCancel={() => { if (!deleteBusy) { setDeleteTarget(undefined); setDeleteError(""); } }}
-      onConfirm={() => void confirmDeleteArchived()}
+      forceStopAvailable={deleteForceStopAvailable}
+      onCancel={() => { if (!deleteBusy) { setDeleteTarget(undefined); setDeleteError(""); setDeleteForceStopAvailable(false); } }}
+      onConfirm={() => void confirmDeleteArchived(false)}
+      onForceStopConfirm={() => void confirmDeleteArchived(true)}
     />
   </nav>;
 }

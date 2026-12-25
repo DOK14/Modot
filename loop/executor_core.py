@@ -573,8 +573,9 @@ class ExecutorCore:
                         dict(type='object', properties=dict(
                             title=dict(type='string', maxLength=100, description='计划标题（1~100 字）'),
                             instructions=dict(type='string', description='到点自动发送给定时会话的完整任务说明'),
-                            frequency=dict(type='string', enum=['once', 'daily', 'weekly'], description='触发频率：once=单次，daily=每天，weekly=每周'),
-                            time=dict(type='string', description='触发时刻，格式 HH:MM 或 HH:MM:SS（24 小时制）'),
+                            frequency=dict(type='string', enum=['once', 'daily', 'weekly', 'event'], description='触发频率：once=单次，daily=每天，weekly=每周，event=外部事件触发'),
+                            time=dict(type='string', description='触发时刻，格式 HH:MM 或 HH:MM:SS（24 小时制；frequency="event" 时可省略）'),
+                            event_topic=dict(type='string', description='frequency="event" 时可选：订阅的事件主题名（1~120 位字母/数字/._:/-，省略则仅按 planId 触发）'),
                             date=dict(type='string', description='frequency="once" 时必填：触发日期 YYYY-MM-DD（须为未来时间）'),
                             weekday=dict(type='integer', minimum=0, maximum=6, description='frequency="weekly" 时必填：星期几（0=周日，1=周一 … 6=周六）'),
                             timezone=dict(type='string', description='可选：IANA 时区（如 Asia/Shanghai），省略则使用本机默认时区'),
@@ -586,7 +587,7 @@ class ExecutorCore:
                             write=dict(type='boolean', description='可选：是否允许该计划写入文件，默认 false（目标目录须有写授权）'),
                             execute=dict(type='boolean', description='可选：是否允许该计划运行命令，默认 false（目标目录须有命令授权）'),
                             model_profile_id=dict(type='string', description='可选：为该定时任务单独指定的模型档案 ID（来自 list_scheduled_tasks 的 availableModels[].id，也可传唯一档案名或模型名）；省略则跟随当前主模型')),
-                             required=['title', 'instructions', 'frequency', 'time'], additionalProperties=False),
+                             required=['title', 'instructions', 'frequency'], additionalProperties=False),
                         agent_gateway.adapter('schedule-create'), zone='offflow', kind='lifecycle'))
                     registry.add(Tool('run_scheduled_task_now',
                         '申请立即试跑一个已有的本机定时任务（无论当前权限档位如何都必须由用户亲自批准）。'

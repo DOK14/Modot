@@ -3,7 +3,7 @@
 import {useRef, useState} from "react";
 import {useQuery, useQueryClient} from "@tanstack/react-query";
 import {api, queryString} from "./client";
-import {ArchiveDeleteDialog, deleteArchivedConversation} from "./ArchiveDeleteDialog";
+import {ArchiveDeleteDialog, deleteArchivedConversation, isScheduleActiveRunError} from "./ArchiveDeleteDialog";
 import type {Conversation} from "./generated";
 import {UiIcon} from "./UiIcon";
 import {useUiLanguage} from "./UiLanguage";
@@ -40,6 +40,7 @@ export function LocalStorageSettings({onWorktrees, onConversationDeleted, worktr
   const [filter,setFilter]=useState("");
   const [action,setAction]=useState<{id:string;kind:"archive"|"delete"}>();
   const [deleteTarget,setDeleteTarget]=useState<Conversation>();
+  const [deleteForceStopAvailable,setDeleteForceStopAvailable]=useState(false);
   const [notice,setNotice]=useState("");
   const [error,setError]=useState("");
   const archiveHeading=useRef<HTMLHeadingElement>(null);
@@ -53,12 +54,12 @@ export function LocalStorageSettings({onWorktrees, onConversationDeleted, worktr
   const archived=conversations.data?.threads.filter(row=>row.archived&&!row.subtaskOf) ?? [];
   const needle=filter.trim().toLocaleLowerCase();
   const matching=archived.filter(row=>`${row.title} ${row.projectName||""}`.toLocaleLowerCase().includes(needle));
-  async function updateArchive(row:Conversation, kind:"archive"|"delete"){
+  async function updateArchive(row:Conversation, kind:"archive"|"delete", forceStop=false){
     if(action)return;
     setAction({id:row.id,kind});setError("");setNotice("");
     try{
       if(kind==="delete"){
-        await deleteArchivedConversation(row,client,onConversationDeleted);
+        await deleteArchivedConversation(row,client,onConversationDeleted,{forceStop});
       }else{
         await api("/api/v2/conversations/threads/"+queryString(row.id)+"/archive",{archived:false},true);
         client.setQueryData<{threads:Conversation[]}>(["conversations"],old=>old&&({
@@ -68,18 +69,22 @@ export function LocalStorageSettings({onWorktrees, onConversationDeleted, worktr
       const title=row.title||t("未命名会话");
       setNotice(kind==="delete"?t("已删除「{title}」。",{title}):t("已恢复「{title}」。",{title}));
       setDeleteTarget(undefined);
+      setDeleteForceStopAvailable(false);
       requestAnimationFrame(()=>archiveHeading.current?.focus({preventScroll:true}));
       // Let an existing scan finish before taking the post-restore snapshot.
       if(client.getQueryState(["local-storage"])?.fetchStatus==="fetching")
         await inventory.refetch({cancelRefetch:false});
       await inventory.refetch({cancelRefetch:false});
-    }catch(e){setError((e as Error).message);}
+    }catch(e){
+      if(kind==="delete"&&isScheduleActiveRunError(e))setDeleteForceStopAvailable(true);
+      setError((e as Error).message);
+    }
     finally{
       void client.invalidateQueries({queryKey:["conversations"]});
       setAction(undefined);
     }
   }
-  function closeDelete(){if(!action){setDeleteTarget(undefined);setError("");}}
+  function closeDelete(){if(!action){setDeleteTarget(undefined);setDeleteForceStopAvailable(false);setError("");}}
   const current=inventory.data?.categories.find(item=>item.id===selected);
   const trees=inventory.data?.worktrees??[];
   return <>
@@ -130,7 +135,7 @@ export function LocalStorageSettings({onWorktrees, onConversationDeleted, worktr
               {!row.deletionPending&&<button type="button" disabled={!!action||!!row.runtime?.active} onClick={()=>void updateArchive(row,"archive")}>
                 {action?.id===row.id&&action.kind==="archive"?t("恢复中…"):t("恢复")}
               </button>}
-              <button type="button" disabled={!!action||!!row.runtime?.active} onClick={()=>{setDeleteTarget(row);setError("");}}>
+              <button type="button" disabled={!!action||(!row.scheduledPlanId&&!!row.runtime?.active)} onClick={()=>{setDeleteTarget(row);setDeleteForceStopAvailable(false);setError("");}}>
                 {row.deletionPending?t("重试删除"):t("删除")}
               </button>
             </div>
@@ -138,11 +143,13 @@ export function LocalStorageSettings({onWorktrees, onConversationDeleted, worktr
         {error&&!deleteTarget&&<p role="alert">{error}</p>}{notice&&<p role="status">{notice}</p>}
       </section>
       <ArchiveDeleteDialog
-        target={deleteTarget}
+        target={deleteTarget?(conversations.data?.threads.find(item=>item.id===deleteTarget.id)??deleteTarget):undefined}
         busy={!!action}
         error={error}
+        forceStopAvailable={deleteForceStopAvailable}
         onCancel={closeDelete}
-        onConfirm={()=>{ if (deleteTarget) void updateArchive(deleteTarget,"delete"); }}
+        onConfirm={()=>{ if (deleteTarget) void updateArchive(deleteTarget,"delete",false); }}
+        onForceStopConfirm={()=>{ if (deleteTarget) void updateArchive(deleteTarget,"delete",true); }}
       />
     </>}
   </>;

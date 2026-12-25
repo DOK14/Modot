@@ -605,6 +605,25 @@ def listing(summary=False, session=None):
     return redact(rows)
 
 
+def has_expired_approval_for_run(run_id):
+    """检查指定运行是否存在已过期（expired）的权限审批请求。"""
+    if not run_id:
+        return False
+    try:
+        with database() as db:
+            rows = db.execute("SELECT data FROM requests WHERE run=?", (run_id,)).fetchall()
+            installed = cache(installed_plugins)
+            for (raw,) in rows:
+                row = json.loads(raw)
+                if expire(row, installed):
+                    _put(db, row)
+                if row.get("state") == "expired":
+                    return True
+    except (sqlite3.Error, W.Problem, ValueError, KeyError, OSError):
+        return False
+    return False
+
+
 def waiting_for_run(run_id, *, recovering=False):
     with database() as db:
         rows = db.execute("SELECT data FROM requests WHERE run=?", (run_id,)).fetchall()
@@ -1312,14 +1331,116 @@ def read_view(query, session=None):
     return 200, result
 
 
+def _validate_authority_override(raw):
+    if not isinstance(raw, dict):
+        raise W.Problem("invalid_approval", "authority 覆盖配置必须是对象", 400)
+    if set(raw) != {"mode", "write", "execute"}:
+        raise W.Problem("invalid_approval", "authority 覆盖仅允许包含 mode、write、execute 字段", 400)
+    mode = raw.get("mode")
+    if not isinstance(mode, str) or mode not in MODES:
+        raise W.Problem("invalid_approval", "authority.mode 必须是 ask、auto 或 full", 400)
+    if type(raw.get("write")) is not bool or type(raw.get("execute")) is not bool:
+        raise W.Problem("invalid_approval", "authority.write 与 authority.execute 必须是布尔值", 400)
+    return {"mode": mode, "write": raw["write"], "execute": raw["execute"]}
+
+
+def decide(request_id, body):
+    if not isinstance(body, dict):
+        raise W.Problem("invalid_approval", "审批请求体必须是对象", 400)
+    decision = body.get("decision")
+    if decision not in {"allow", "allow_session", "deny"}:
+        raise W.Problem("invalid_approval", "请选择批准一次、本会话允许或拒绝")
+    note = body.get("note")
+    if note is not None and (not isinstance(note, str) or len(note) > 400):
+        raise W.Problem("invalid_approval", "拒绝说明须为 400 字以内的文本")
+
+    raw_overrides = body.get("overrides")
+    if raw_overrides is not None:
+        if not isinstance(raw_overrides, dict):
+            raise W.Problem("invalid_approval", "overrides 必须是对象", 400)
+        if set(raw_overrides) - {"modelProfileId", "authority", "deleteConversation"}:
+            raise W.Problem("invalid_approval", "overrides 包含不支持的字段", 400)
+    overrides_src = raw_overrides if isinstance(raw_overrides, dict) else {}
+
+    has_model_override = ("modelProfileId" in overrides_src) or ("modelProfileId" in body)
+    raw_model_pid = overrides_src["modelProfileId"] if "modelProfileId" in overrides_src else body.get("modelProfileId")
+    validated_model_pid = None
+    if decision == "allow" and has_model_override:
+        from . import scheduled_execution
+        validated_model_pid, _ = scheduled_execution.confirm_model(raw_model_pid)
+
+    has_delete_conv_override = ("deleteConversation" in overrides_src) or ("deleteConversation" in body)
+    raw_delete_conv = overrides_src["deleteConversation"] if "deleteConversation" in overrides_src else body.get("deleteConversation")
+    validated_delete_conv = None
+    if decision == "allow" and has_delete_conv_override:
+        if type(raw_delete_conv) is not bool:
+            raise W.Problem("invalid_approval", "deleteConversation 必须是布尔值")
+        validated_delete_conv = raw_delete_conv
+
+    has_authority_override = ("authority" in overrides_src) or ("authority" in body)
+    raw_authority = overrides_src["authority"] if "authority" in overrides_src else body.get("authority")
+    validated_authority = None
+    if has_authority_override:
+        validated_authority = _validate_authority_override(raw_authority)
+
+    with database() as db:
+        found = db.execute("SELECT data FROM requests WHERE id=?", (request_id,)).fetchone()
+        row = json.loads(found[0]) if found else {}
+        if row and expire(row):
+            _put(db, row)
+        current_prof = profile(row["sessionId"]) if row.get("sessionId") else default_profile()
+        downgraded = row.get("mode") in RANK and RANK[current_prof["mode"]] < RANK[row["mode"]]
+        valid = (
+            row.get("state") == "pending"
+            and not downgraded
+            and row["fingerprint"] == body.get("fingerprint")
+        )
+        if valid:
+            action_kind = (row.get("action") or {}).get("kind")
+            if decision == "allow" and has_authority_override and action_kind != "scheduled-task-create":
+                raise W.Problem("invalid_approval", "仅创建定时任务审批支持修改权限上限", 400)
+            if decision == "deny":
+                reason = f"用户拒绝：{note.strip()}" if note and note.strip() else "用户拒绝"
+                row.update(state="denied", reviewer="human", reason=reason)
+            elif decision == "allow_session":
+                row.update(state="approved", reviewer="human", reason="用户允许本会话此类操作")
+                scope = row.get("sessionScope")
+                if isinstance(scope, dict):
+                    norm = _normalize_grant_target(scope.get("kind"), scope.get("target"))
+                    if norm:
+                        gid = hashlib.sha256(f"{row['sessionId']}\0{scope['kind']}\0{norm}".encode("utf-8")).hexdigest()[:32]
+                        db.execute(
+                            "INSERT OR REPLACE INTO session_grants(id, session, kind, target, created_at) VALUES(?,?,?,?,?)",
+                            (gid, row["sessionId"], scope["kind"], norm, time.time()),
+                        )
+            else:
+                row.update(state="approved", reviewer="human", reason="用户批准一次")
+                human_overrides = {}
+                if action_kind == "scheduled-task-create":
+                    if has_model_override:
+                        human_overrides["modelProfileId"] = validated_model_pid
+                    if has_authority_override:
+                        human_overrides["authority"] = validated_authority
+                elif action_kind == "scheduled-task-delete":
+                    if has_delete_conv_override:
+                        human_overrides["deleteConversation"] = validated_delete_conv
+                if human_overrides:
+                    row["humanOverrides"] = human_overrides
+            _put(db, row)
+    if not valid:
+        raise W.Problem("approval_expired", "请求已变化、过期或已处理", 409)
+    return 200, dict(ok=True)
+
+
 def route(method, parts, body, query=None):
     if not parts and method == "GET":
         return read_view(query or {})
-    if len(parts) == 1 and method == "GET":
+    if method == "GET" and (len(parts) == 1 or (len(parts) == 2 and parts[0] == "requests")):
+        req_id = parts[0] if len(parts) == 1 else parts[1]
         from . import approval_presenter
         from .evidence_redaction import redact
         with database() as db:
-            found = db.execute("SELECT data FROM requests WHERE id=?", (parts[0],)).fetchone()
+            found = db.execute("SELECT data FROM requests WHERE id=?", (req_id,)).fetchone()
             if not found:
                 raise W.Problem("not_found", "批准记录不存在", 404)
             row = json.loads(found[0])
@@ -1329,59 +1450,8 @@ def route(method, parts, body, query=None):
         return 200, redact(row)
     if not parts and method == "POST":
         return 200, change_preset(body)
-    if len(parts) == 1 and method == "POST":
-        decision = body.get("decision")
-        if decision not in {"allow", "allow_session", "deny"}:
-            raise W.Problem("invalid_approval", "请选择批准一次、本会话允许或拒绝")
-        note = body.get("note")
-        if note is not None and (not isinstance(note, str) or len(note) > 400):
-            raise W.Problem("invalid_approval", "拒绝说明须为 400 字以内的文本")
-        has_model_override = "modelProfileId" in body
-        validated_model_pid = None
-        if decision == "allow" and has_model_override:
-            from . import scheduled_execution
-            validated_model_pid, _ = scheduled_execution.confirm_model(body.get("modelProfileId"))
-        has_delete_conv_override = "deleteConversation" in body
-        validated_delete_conv = None
-        if decision == "allow" and has_delete_conv_override:
-            if type(body.get("deleteConversation")) is not bool:
-                raise W.Problem("invalid_approval", "deleteConversation 必须是布尔值")
-            validated_delete_conv = body.get("deleteConversation")
-        with database() as db:
-            found = db.execute("SELECT data FROM requests WHERE id=?", (parts[0],)).fetchone()
-            row = json.loads(found[0]) if found else {}
-            if row and expire(row):
-                _put(db, row)
-            current_prof = profile(row["sessionId"]) if row.get("sessionId") else default_profile()
-            downgraded = row.get("mode") in RANK and RANK[current_prof["mode"]] < RANK[row["mode"]]
-            valid = (
-                row.get("state") == "pending"
-                and not downgraded
-                and row["fingerprint"] == body.get("fingerprint")
-            )
-            if valid:
-                if decision == "deny":
-                    reason = f"用户拒绝：{note.strip()}" if note and note.strip() else "用户拒绝"
-                    row.update(state="denied", reviewer="human", reason=reason)
-                elif decision == "allow_session":
-                    row.update(state="approved", reviewer="human", reason="用户允许本会话此类操作")
-                    scope = row.get("sessionScope")
-                    if isinstance(scope, dict):
-                        norm = _normalize_grant_target(scope.get("kind"), scope.get("target"))
-                        if norm:
-                            gid = hashlib.sha256(f"{row['sessionId']}\0{scope['kind']}\0{norm}".encode("utf-8")).hexdigest()[:32]
-                            db.execute(
-                                "INSERT OR REPLACE INTO session_grants(id, session, kind, target, created_at) VALUES(?,?,?,?,?)",
-                                (gid, row["sessionId"], scope["kind"], norm, time.time()),
-                            )
-                else:
-                    row.update(state="approved", reviewer="human", reason="用户批准一次")
-                    if has_model_override and (row.get("action") or {}).get("kind") == "scheduled-task-create":
-                        row["humanOverrides"] = {"modelProfileId": validated_model_pid}
-                    elif has_delete_conv_override and (row.get("action") or {}).get("kind") == "scheduled-task-delete":
-                        row["humanOverrides"] = {"deleteConversation": validated_delete_conv}
-                _put(db, row)
-        if not valid:
-            raise W.Problem("approval_expired", "请求已变化、过期或已处理", 409)
-        return 200, dict(ok=True)
+    if method == "POST" and len(parts) == 1:
+        return decide(parts[0], body)
+    if method == "POST" and len(parts) == 3 and parts[0] == "requests" and parts[2] == "decide":
+        return decide(parts[1], body)
     raise W.Problem("not_found", "没有此权限入口", 404)

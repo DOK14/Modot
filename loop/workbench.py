@@ -2098,6 +2098,8 @@ def _dispatch_route(method, path, query, body, sv):
         or (method == "POST" and re.fullmatch(r"/api/v2/plugins/applications/code-workroom/languages/(?:cpp|rust|typescript|python)", path))
         or path.endswith(("/git", "/pull-request"))
         or (method == "POST" and re.fullmatch(r"/api/v2/conversations/threads/[^/]+/delete", path))
+        or (method == "POST" and re.fullmatch(r"/api/v2/scheduled-tasks/[^/]+/(?:delete|trigger|dismiss-waiting)", path))
+        or (method == "POST" and path == "/api/v2/events/trigger")
         or (method == "POST" and re.fullmatch(r"/api/v2/conversations/threads/[^/]+/rewind(?:/undo)?", path))
         or (method == "POST" and path == "/api/v2/workroom/locations/resolve")
         or (
@@ -2296,6 +2298,10 @@ def route(method, path, q, b, sv, _conversation=False, *, scheduled_start=False)
         from . import scheduled_tasks
 
         return scheduled_tasks.route(method, parts[1:], q, b, sv)
+    if action == "events":
+        from . import scheduled_tasks
+
+        return scheduled_tasks.events_route(method, parts[1:], q, b, sv)
     get = lambda key, default="": (q.get(key) or [default])[0]
     if action == "conversations":
         return conversation_route(method, parts, q, b, sv)

@@ -157,6 +157,27 @@
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
+.schedule-approval-authority {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.schedule-approval-auth-checks {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
+.schedule-approval-auth-checks .schedule-approval-checkbox {
+  gap: 5px;
+  font-size: var(--text-2xs);
+}
+.schedule-approval-auth-note {
+  display: block;
+  color: var(--fg-muted);
+  font-size: var(--text-2xs);
+  line-height: 1.4;
+}
 .schedule-approval-instructions {
   margin: 2px 0 0;
   padding: 7px 9px;
