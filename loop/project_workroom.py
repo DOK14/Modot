@@ -19,7 +19,7 @@ import uuid
 
 from .filelock import FileLock
 from . import baseline, media_stream, permissions, projects, workbench as W
-from .windows_paths import resolve_path
+from .windows_paths import io_path, resolve_path
 
 
 # 路由按用户入口传入一个 ID。会话入口使用当前选中的资料范围；项目入口列出项目资源。
@@ -425,15 +425,30 @@ def _conversation_candidate_dirs(conversation_id):
     return dirs
 
 
-def _find_conversation_external_path(conversation_id, target: Path):
+def _candidate_exists_or_is_link(path: Path) -> bool:
+    if media_stream._is_link_or_junction(path):
+        return True
+    try:
+        return io_path(path).exists()
+    except OSError:
+        return False
+
+
+def _find_conversation_external_path(conversation_id, target: Path, *, reject_links=False):
     """按本会话合法关联过的外部目录查找相对/裸文件名路径，严格防越界与底线拦截。"""
     if target.is_absolute() or not target.parts or '..' in target.parts:
         return None
     if any(part.lower() == '.git' for part in target.parts):
         return None
+    link_hit = False
     for base in _conversation_candidate_dirs(conversation_id):
         try:
-            cand = (base / target).resolve(strict=True)
+            raw_cand = base / target
+            if reject_links and media_stream.has_link_or_junction(raw_cand, stop_at=base):
+                if _candidate_exists_or_is_link(raw_cand):
+                    link_hit = True
+                continue
+            cand = raw_cand.resolve(strict=True)
             if not cand.is_relative_to(base):
                 continue
             if not (cand.is_file() or cand.is_dir()):
@@ -443,6 +458,8 @@ def _find_conversation_external_path(conversation_id, target: Path):
             return cand
         except (OSError, RuntimeError, ValueError):
             continue
+    if link_hit:
+        raise W.Problem('resource_denied', '符号链接或目录联接不支持流式视频播放', 403)
     return None
 
 
@@ -572,7 +589,15 @@ def authorize_linked_file(body):
     return linked_file(conversation_id, str(resolved), 'local', receipt)
 
 
-def _linked_path(conversation_id, path, resource_id=None, scope_revision=None, *, allow_authorize=False):
+def _linked_path(
+    conversation_id,
+    path,
+    resource_id=None,
+    scope_revision=None,
+    *,
+    allow_authorize=False,
+    reject_links=False,
+):
     """Resolve the original link or revalidate an already selected checkout (or authorized local file)."""
     if not conversation_id or not isinstance(path, str) or not path or len(path) > 4096 or any(ord(c) < 32 for c in path):
         raise W.Problem('invalid_file_link', '文件链接须包含会话和有效路径')
@@ -589,6 +614,7 @@ def _linked_path(conversation_id, path, resource_id=None, scope_revision=None, *
         raise W.Problem('workroom_changed', '会话检出目录已变化，请重新打开链接', 409)
     matches = []
     dir_matches = []
+    link_hits = []
     if view['status'] == 'ready':
         for root in view['roots']:
             if resource_id is not None and root['resourceId'] != resource_id:
@@ -599,6 +625,11 @@ def _linked_path(conversation_id, path, resource_id=None, scope_revision=None, *
             relative = (target.relative_to(base) if target.is_absolute() else target).as_posix()
             try:
                 if not base.is_absolute() or base.resolve() != base or not base.is_dir():
+                    continue
+                raw_candidate = base / Path(relative)
+                if reject_links and media_stream.has_link_or_junction(raw_candidate, stop_at=base):
+                    if _candidate_exists_or_is_link(raw_candidate):
+                        link_hits.append((root, relative, raw_candidate))
                     continue
                 file = W.file_path_from_root(base, relative)
                 if file.is_file():
@@ -617,6 +648,8 @@ def _linked_path(conversation_id, path, resource_id=None, scope_revision=None, *
             raise W.Problem('ambiguous_file_link', '多个检出目录中有同名目录，请使用完整路径', 409)
         # 路径不在当前绑定目录里时，如果是本机绝对路径且当前档位/授权允许，则作为本机文件或目录打开（受硬底线保护）。
         if resource_id is None and target.is_absolute():
+            if link_hits:
+                raise W.Problem('resource_denied', '符号链接或目录联接不支持流式视频播放', 403)
             return _resolve_local_file(conversation_id, path, allow_authorize=allow_authorize)
         # 若模型以裸文件名（如 image.png）引用当前会话自己上传的附件，允许在所属会话的 ready 附件中定位打开。
         if resource_id is None and not target.is_absolute() and len(target.parts) == 1:
@@ -625,9 +658,13 @@ def _linked_path(conversation_id, path, resource_id=None, scope_revision=None, *
                 return _resolve_local_file(conversation_id, str(owned_by_name), allow_authorize=allow_authorize)
         # 若模型以裸文件名或相对路径引用本会话关联过的外部目录中的文件或目录，按相同权限档位定位打开。
         if resource_id is None and not target.is_absolute():
-            found_external = _find_conversation_external_path(conversation_id, target)
+            found_external = _find_conversation_external_path(
+                conversation_id, target, reject_links=reject_links
+            )
             if found_external is not None:
                 return _resolve_local_file(conversation_id, str(found_external), allow_authorize=allow_authorize)
+        if link_hits:
+            raise W.Problem('resource_denied', '符号链接或目录联接不支持流式视频播放', 403)
         if view['status'] != 'ready':
             raise W.Problem('file_link_unavailable', view['notice'], 403)
         raise W.Problem('file_link_unavailable', '当前检出目录没有这个可读取文件', 404)
@@ -886,18 +923,15 @@ def linked_file_video_ticket(body):
 
     if raw_target.is_absolute():
         media_stream.check_no_link_or_junction(raw_target)
-    elif '..' not in raw_target.parts and not raw_target.anchor:
-        view = context(conversation_id)
-        if view['status'] == 'ready':
-            for root in view['roots']:
-                if resource_id is not None and root['resourceId'] != resource_id:
-                    continue
-                base = Path(root['path'])
-                media_stream.check_no_link_or_junction(base / raw_target, stop_at=base)
 
     try:
         resolved_scope_rev, root, relative, file = _linked_path(
-            conversation_id, lookup_path, resource_id, scope_revision, allow_authorize=False,
+            conversation_id,
+            lookup_path,
+            resource_id,
+            scope_revision,
+            allow_authorize=False,
+            reject_links=True,
         )
     except W.Problem as error:
         if error.code == 'local_file_approval_required':
@@ -920,7 +954,9 @@ def linked_file_video_ticket(body):
             for cand_dir in _conversation_candidate_dirs(conversation_id):
                 cand = cand_dir / raw_target
                 try:
-                    if cand.exists() or cand.is_symlink():
+                    if _candidate_exists_or_is_link(cand) and _same_resolved_path(
+                        resolve_path(cand, strict=False), file
+                    ):
                         media_stream.check_no_link_or_junction(cand, stop_at=cand_dir)
                 except OSError:
                     continue
@@ -941,11 +977,19 @@ def linked_file_video_ticket(body):
     _check_link_scope(conversation_id, resolved_scope_rev, root['path'], read_rel, file)
 
     stop_at = Path(root['path']) if root['resourceId'] != 'local' else None
+    ticket_project_id = ''
+    ticket_resource_id = ''
+    if root['resourceId'] != 'local':
+        thread = projects.conversation(conversation_id)
+        ticket_project_id = str(thread.get('projectId') or '')
+        ticket_resource_id = str(root.get('originResourceId') or root.get('resourceId') or '')
     return media_stream.issue_ticket(
         file,
         conversation_id=conversation_id,
         kind='linked-file',
         file_name=file.name,
+        resource_id=ticket_resource_id,
+        project_id=ticket_project_id,
         stop_at=stop_at,
     )
 

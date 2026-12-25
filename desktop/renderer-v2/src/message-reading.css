@@ -745,7 +745,7 @@
 .conversation-error-model {
   padding: var(--space-0_5) var(--space-1_5);
   border-radius: var(--radius-sm);
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--border-hairline);
   background: var(--bg-surface);
   color: var(--fg-secondary);
   font-family: var(--font-mono);
@@ -790,7 +790,7 @@
 
 .conversation-error-copy-btn {
   padding: 2px 8px;
-  border-color: var(--border-subtle);
+  border-color: var(--border-hairline);
   background: color-mix(in srgb, var(--bg-surface-raised) 92%, transparent);
   font-size: var(--text-2xs);
   backdrop-filter: blur(4px);
@@ -807,7 +807,7 @@
   min-height: 36px;
   box-sizing: border-box;
   border-radius: var(--radius-md);
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--border-hairline);
   background: color-mix(in srgb, var(--bg-canvas) 75%, transparent);
   color: var(--fg-muted);
   font-family: var(--font-mono);
@@ -835,7 +835,7 @@
 .project-work-filter {
   padding: var(--space-0_5) var(--space-2);
   border-radius: var(--radius-full);
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--border-hairline);
   background: transparent;
   color: var(--fg-muted);
   font-size: var(--text-2xs);
@@ -876,7 +876,7 @@
   max-height: 32vh;
   overflow: auto;
   border-radius: var(--radius-md);
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--border-hairline);
   background: var(--bg-canvas);
   font-family: var(--font-mono);
   font-size: var(--text-xs);

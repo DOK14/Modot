@@ -1792,20 +1792,52 @@ class H(BaseHTTPRequestHandler):
                 )
         return result
 
+    _EPHEMERAL_VIDEO_TICKET_RE = re.compile(
+        r"^/api/v2/(?:workroom/linked-file/video-ticket"
+        r"|conversations/threads/[^/]+/artifacts/[^/]+/versions/[^/]+/video-ticket)$"
+    )
+
+    @classmethod
+    def _is_ephemeral_video_ticket_route(cls, path: str) -> bool:
+        return bool(cls._EPHEMERAL_VIDEO_TICKET_RE.fullmatch(path or ""))
+
     def _maybe_revoke_media_stream(self, path: str, body) -> None:
-        m = re.fullmatch(r"/api/v2/conversations/threads/([^/]+)/(delete|archive)", path)
+        m = re.fullmatch(r"/api/v2/conversations/threads/([^/]+)/(delete|archive|scope|permissions)", path)
         if not m:
             m = re.fullmatch(r"/api/v2/workspaces/[^/]+/threads/([^/]+)/(archive)", path)
-        if not m:
+        if m:
+            cid, action = m.group(1), m.group(2)
+            if action == "archive" and isinstance(body, dict) and body.get("archived") is False:
+                return
+            try:
+                from loop import media_stream
+                media_stream.revoke_conversation(cid)
+            except Exception:
+                pass
             return
-        cid, action = m.group(1), m.group(2)
-        if action == "archive" and isinstance(body, dict) and body.get("archived") is False:
+        pm = re.fullmatch(r"/api/v2/projects/([^/]+)/resources/([^/]+)/permission", path)
+        if pm:
+            pid, rid = pm.group(1), pm.group(2)
+            if isinstance(body, dict) and (
+                body.get("permission") == "none"
+                or body.get("write") is False
+                or body.get("execute") is False
+            ):
+                try:
+                    from loop import media_stream
+                    media_stream.revoke_resource(pid, rid)
+                except Exception:
+                    pass
             return
-        try:
-            from loop import media_stream
-            media_stream.revoke_conversation(cid)
-        except Exception:
-            pass
+        proj_m = re.fullmatch(r"/api/v2/projects/([^/]+)/(delete|visibility)", path)
+        if proj_m:
+            pid, action = proj_m.group(1), proj_m.group(2)
+            if action == "delete" or (isinstance(body, dict) and body.get("removed") is True):
+                try:
+                    from loop import media_stream
+                    media_stream.revoke_project(pid)
+                except Exception:
+                    pass
 
     def do_HEAD(self):
         u = urllib.parse.urlparse(self.path)
@@ -2262,7 +2294,7 @@ class H(BaseHTTPRequestHandler):
                 agent_gateway.validate_call(authorized_ident, body, request_id or "")
             except workbench.Problem as error:
                 return self._json({"ok":False,"code":error.code,"error":error.message}, error.status)
-        if request_id:
+        if request_id and not self._is_ephemeral_video_ticket_route(path):
             claimed, response = self._claim_request_operation(path, body, request_id)
             if not claimed:
                 return response

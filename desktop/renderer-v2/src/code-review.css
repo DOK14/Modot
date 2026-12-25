@@ -131,11 +131,11 @@
 }
 .message-code-toolbar > span { flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }
 .message-code-toolbar button {
-  font-size:inherit;border:0;border-radius:var(--radius-sm);padding:2px 8px;
+  font-size:inherit;border:1px solid transparent;border-radius:var(--radius-sm);padding:2px 8px;
   background:transparent;color:var(--fg-muted);cursor:pointer;
-  transition:background-color var(--dur-fast) var(--ease-standard),color var(--dur-fast) var(--ease-standard);
+  transition:background-color var(--dur-fast) var(--ease-standard),border-color var(--dur-fast) var(--ease-standard),color var(--dur-fast) var(--ease-standard);
 }
-.message-code-toolbar button:hover { background:var(--bg-hover);color:var(--fg-default); }
+.message-code-toolbar button:hover:not([data-copied="true"]) { background:var(--bg-hover);color:var(--fg-default); }
 .message-code-toolbar button[aria-pressed="true"] { background:var(--bg-selected);color:var(--accent-text); }
 .message-code-scroll {
   max-height:clamp(10rem,56.25cqw,26rem);overflow:auto;

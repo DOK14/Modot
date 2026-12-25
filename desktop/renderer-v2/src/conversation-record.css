@@ -30,7 +30,7 @@
 .workroom-file-page footer {display:flex;align-items:center;gap:12px}
 .workroom-file-page footer span {font-size:var(--text-xs);color:var(--app-muted)}
 .workroom-file-page footer {flex-wrap:wrap}
-.workroom-image-preview {display:grid;place-items:center;flex:1;min-height:0;min-width:0;overflow:auto;padding:16px}
+.workroom-image-preview {display:grid;grid-template-columns:minmax(0,1fr);place-items:center;flex:1;min-height:0;min-width:0;overflow:auto;padding:16px}
 .workroom-image-preview img {display:block;max-width:100%;max-height:100%;min-height:0;object-fit:contain}
 .workroom-binary-bytes {white-space:pre;overflow-wrap:normal;font-variant-ligatures:none}
 
@@ -171,6 +171,7 @@
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--focus-ring);
 }
+.legacy-conversation.theme-dark .user-inline-editor textarea,
 .legacy-conversation .user-inline-editor textarea,
 .user-inline-editor textarea {
   box-sizing: border-box;
@@ -328,6 +329,7 @@
   align-items: baseline;
   gap: 2px 8px;
   line-height: 1.45;
+  overflow-wrap: anywhere;
 }
 .composer-rewind-undo-copy strong {
   font-weight: 600;

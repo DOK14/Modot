@@ -218,6 +218,18 @@ function UserMessageInlineEditor({
     el.setSelectionRange(el.value.length, el.value.length);
   }, [resize]);
 
+  const prevBusyRef = useRef(busy);
+  useEffect(() => {
+    if (prevBusyRef.current && !busy) {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus({ preventScroll: true });
+        el.setSelectionRange(el.value.length, el.value.length);
+      }
+    }
+    prevBusyRef.current = busy;
+  }, [busy]);
+
   const canSubmit = !busy && (!!draft.trim() || hasAttachments);
 
   function submitNow() {
@@ -239,12 +251,16 @@ function UserMessageInlineEditor({
           requestAnimationFrame(resize);
         }}
         onKeyDown={event => {
+          if (composingRef.current || event.nativeEvent.isComposing || event.keyCode === 229) {
+            return;
+          }
           if (event.key === "Escape" && !busy) {
             event.preventDefault();
+            event.stopPropagation();
             onCancel();
             return;
           }
-          if (!composingRef.current && (event.ctrlKey || event.metaKey) && event.key === "Enter") {
+          if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
             event.preventDefault();
             submitNow();
           }
@@ -1167,9 +1183,33 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
   const [openExplorations, setOpenExplorations] = useState(() => new Set<string>(sessionCache?.openExplorations));
   const [pinnedTopIds, setPinnedTopIds] = useState(() => new Set<string>());
   const [editingState, setEditingState] = useState<{ itemId: string; busy: boolean; error: string } | null>(null);
+  const restoreEditFocusRef = useRef<{ itemId: string; mode: "cancel" | "submit" } | null>(null);
   useEffect(() => {
+    restoreEditFocusRef.current = null;
     setEditingState(null);
   }, [conversationId]);
+  useEffect(() => {
+    if (editingState !== null || !restoreEditFocusRef.current) return;
+    const { itemId, mode } = restoreEditFocusRef.current;
+    restoreEditFocusRef.current = null;
+    requestAnimationFrame(() => {
+      if (mode === "cancel") {
+        const trigger = document.querySelector<HTMLButtonElement>(
+          `button[data-edit-resend-trigger="${CSS.escape(itemId)}"]`,
+        );
+        if (trigger && trigger.getClientRects().length) {
+          trigger.focus({ preventScroll: true });
+          return;
+        }
+      }
+      if (!document.activeElement || document.activeElement === document.body) {
+        const composer = document.querySelector<HTMLTextAreaElement>("#agent-composer");
+        if (composer && !composer.disabled && composer.getClientRects().length) {
+          composer.focus({ preventScroll: true });
+        }
+      }
+    });
+  }, [editingState]);
   const shown=useRef(new Set<string>());
   const folded=useRef(new Map<string,string>());
   const settledRendered=useRef(sessionCache?.settledRendered ?? new Map<string,string>());
@@ -1702,7 +1742,10 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
                 busy={!!editingState.busy || !!rewinding}
                 error={editingState.error}
                 hasAttachments={hasUserAttachments}
-                onCancel={() => setEditingState(null)}
+                onCancel={() => {
+                  restoreEditFocusRef.current = { itemId: item.id, mode: "cancel" };
+                  setEditingState(null);
+                }}
                 onSubmit={async nextText => {
                   setEditingState({ itemId: item.id, busy: true, error: "" });
                   try {
@@ -1711,6 +1754,7 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
                       fallbackText: item.text,
                     });
                     if (res?.ok) {
+                      restoreEditFocusRef.current = { itemId: item.id, mode: "submit" };
                       setEditingState(null);
                     } else {
                       setEditingState({
@@ -1782,6 +1826,7 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
                     <button
                       type="button"
                       className="user-msg-action-btn"
+                      data-edit-resend-trigger={item.id}
                       disabled={!!rewinding}
                       title={t("编辑这条消息并重新发送")}
                       aria-label={t("编辑重发")}

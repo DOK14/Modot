@@ -436,6 +436,12 @@ def set_scope(ident, body, sv):
         thread.update(projectId=pid or None, resourceIds=ids)
 
     W.change_registry(update)
+    try:
+        from . import media_stream
+
+        media_stream.revoke_conversation(t["id"])
+    except Exception:
+        pass
     return scope(t["id"])
 
 
@@ -1288,7 +1294,15 @@ def set_visibility(ident, body, sv):
         owner.update(removed=removed, visibilityRevision=revision + 1)
         return owner
 
-    return W.change_registry(update)
+    updated = W.change_registry(update)
+    if removed:
+        try:
+            from . import media_stream
+
+            media_stream.revoke_project(ident)
+        except Exception:
+            pass
+    return updated
 
 
 def delete_project(ident, body, sv):
@@ -1382,6 +1396,14 @@ def delete_project(ident, body, sv):
             reg.get("projects", {}).pop(ident, None)
 
         W.change_registry(finalize)
+    try:
+        from . import media_stream
+
+        media_stream.revoke_project(ident)
+        for tid in (*deleted_ids, *detached_ids):
+            media_stream.revoke_conversation(tid)
+    except Exception:
+        pass
     try:
         from . import session_folders
         slug = owner.get("sessionDirName") if isinstance(owner, dict) else None
@@ -1487,7 +1509,10 @@ def route(method, parts, body, sv=None, query=None):
         ):
             raise W.Problem("confirmation", "读取资料需要明确确认")
 
+        downgraded = False
+
         def update(data):
+            nonlocal downgraded
             owner = data["projects"][p["id"]]
             r = owner["resources"][parts[3]]
             primary = r["id"] == owner.get("folderResourceId")
@@ -1495,6 +1520,9 @@ def route(method, parts, body, sv=None, query=None):
             # Keep old API callers harmless; the chat preset owns these capabilities.
             if primary:
                 return dict(r, permission='read')
+            old_perm = r.get("permission")
+            old_write = bool(r.get("write"))
+            old_execute = bool(r.get("execute"))
             # Additional directories in a full-access chat also derive their capabilities
             # at use time; legacy records remain readable by older clients.
             for capability in ("write", "execute"):
@@ -1513,7 +1541,22 @@ def route(method, parts, body, sv=None, query=None):
             r.update(
                 permission=value, permissionAt=time.time(), permissionSource="user"
             )
+            if (
+                value == "none"
+                or (old_perm == "read" and value != "read")
+                or (old_write and not r.get("write"))
+                or (old_execute and not r.get("execute"))
+            ):
+                downgraded = True
             return r
 
-        return 200, W.change_registry(update)
+        updated = W.change_registry(update)
+        if value == "none" or downgraded:
+            try:
+                from . import media_stream
+
+                media_stream.revoke_resource(p["id"], parts[3])
+            except Exception:
+                pass
+        return 200, updated
     raise W.Problem("not_found", "没有这个项目接口", 404)

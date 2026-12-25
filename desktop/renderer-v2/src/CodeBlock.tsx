@@ -1,6 +1,6 @@
 // 呈现消息或证据中的代码块，统一处理吸顶复制、换行和语法着色。
 // 主要引用方包括 `Message.tsx`、`CodeActivity.tsx` 和 `ContextResultEvidence.tsx`。
-import {memo,useEffect,useRef,useState} from "react";
+import {memo,useCallback,useEffect,useRef,useState} from "react";
 import {colorSource, MAX_SYNTAX_CHARS} from "./useSourceSyntax";
 import {SyntaxText} from "./SyntaxText";
 import type {SyntaxLines} from "./syntaxEngine";
@@ -16,6 +16,7 @@ export const CodeBlock=memo(function CodeBlock({text,language="",label,streaming
   const follow=useRef(true);
   const latestText=useRef(text);
   latestText.current=text;
+  const getLatestText=useCallback(()=>latestText.current,[]);
   const canColor=!!language && text.length>0 && text.length<=MAX_SYNTAX_CHARS;
   const finalText=streaming?undefined:text;
   useEffect(()=>{
@@ -44,7 +45,7 @@ export const CodeBlock=memo(function CodeBlock({text,language="",label,streaming
       <div className="message-code-actions">
         <button type="button" className="message-code-wrap-btn" aria-pressed={wrap} onClick={()=>setWrap(value=>!value)}>{t("换行")}</button>
         <CopyActionButton
-          text={text}
+          text={getLatestText}
           label={t("复制代码")}
           toastTitle={t("已复制代码")}
           toastId="copy-code"

@@ -111,6 +111,9 @@ export function VideoPlayer({
   const lightboxVideoRef = useRef<HTMLVideoElement>(null);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const lightboxResumeRef = useRef<LightboxResume>({ time: 0, shouldPlay: false });
+  const lastTimeRef = useRef<number>(0);
+  const lastShouldPlayRef = useRef<boolean>(false);
+  const pendingSeekRef = useRef<{ time: number; shouldPlay: boolean } | null>(null);
 
   const [playbackRate, setPlaybackRate] = useState<number>(1);
   const [metadataReady, setMetadataReady] = useState(false);
@@ -119,6 +122,8 @@ export function VideoPlayer({
   const [mediaError, setMediaError] = useState("");
   const [inPip, setInPip] = useState(false);
   const [lightboxOpen, setLightboxOpen] = useState(false);
+  const lightboxOpenRef = useRef(lightboxOpen);
+  lightboxOpenRef.current = lightboxOpen;
   const [reloadSerial, setReloadSerial] = useState(0);
 
   const pipSupported = useMemo(() => isPictureInPictureSupported(), []);
@@ -130,6 +135,14 @@ export function VideoPlayer({
   }, [src, t]);
   const safeSrc = src && !srcValidationError ? src : undefined;
   const effectiveError = error || srcValidationError || mediaError;
+  const videoMounted = Boolean(safeSrc && !loading && !effectiveError);
+
+  // 切换到不同视频标题时清空跨重载进度缓存；仅票据重签变更 safeSrc 时保留进度以便续播
+  useEffect(() => {
+    lastTimeRef.current = 0;
+    lastShouldPlayRef.current = false;
+    pendingSeekRef.current = null;
+  }, [title]);
 
   // 地址变化时重置元数据与局部播放错误
   useEffect(() => {
@@ -144,7 +157,7 @@ export function VideoPlayer({
   useEffect(() => {
     if (videoRef.current) videoRef.current.playbackRate = playbackRate;
     if (lightboxVideoRef.current) lightboxVideoRef.current.playbackRate = playbackRate;
-  }, [playbackRate, lightboxOpen, safeSrc]);
+  }, [playbackRate, lightboxOpen, safeSrc, videoMounted, reloadSerial]);
 
   const pauseAll = useCallback(() => {
     try {
@@ -173,14 +186,51 @@ export function VideoPlayer({
     }
   }, []);
 
-  // 标签页切走、主视图切换或组件隐藏时立刻暂停、退出本组件画中画并关闭灯箱，避免后台继续出声或 PiP 冻结残留
+  const syncLightboxTimeToInline = useCallback(() => {
+    const boxEl = lightboxVideoRef.current;
+    const inlineEl = videoRef.current;
+    if (!boxEl) return;
+    const time = Number.isFinite(boxEl.currentTime) ? boxEl.currentTime : lastTimeRef.current;
+    const rate =
+      Number.isFinite(boxEl.playbackRate) && boxEl.playbackRate > 0
+        ? boxEl.playbackRate
+        : playbackRate;
+    if (Number.isFinite(time) && time > 0) {
+      lastTimeRef.current = time;
+    }
+    try {
+      boxEl.pause();
+    } catch {}
+    if (inlineEl && Number.isFinite(time)) {
+      inlineEl.playbackRate = rate;
+      if (inlineEl.readyState >= 1) {
+        try {
+          if (Math.abs(inlineEl.currentTime - time) > 0.25) {
+            inlineEl.currentTime = time;
+          }
+        } catch {
+          if (time > 0) pendingSeekRef.current = { time, shouldPlay: false };
+        }
+      } else if (time > 0) {
+        pendingSeekRef.current = { time, shouldPlay: false };
+      }
+    } else if (time > 0) {
+      pendingSeekRef.current = { time, shouldPlay: false };
+    }
+  }, [playbackRate]);
+
+  // 标签页切走、主视图切换或组件隐藏时先同步灯箱进度，再暂停、退出画中画并关闭灯箱，避免后台继续出声或进度丢失
   useEffect(() => {
     if (!effectiveVisible) {
+      if (lightboxOpenRef.current) {
+        syncLightboxTimeToInline();
+        lightboxOpenRef.current = false;
+        setLightboxOpen(false);
+      }
       pauseAll();
       exitOwnPip();
-      setLightboxOpen(false);
     }
-  }, [effectiveVisible, pauseAll, exitOwnPip]);
+  }, [effectiveVisible, syncLightboxTimeToInline, pauseAll, exitOwnPip]);
 
   // 应用窗口隐藏时暂停非画中画播放
   useEffect(() => {
@@ -221,7 +271,7 @@ export function VideoPlayer({
         // 忽略卸载清理异常
       }
     };
-  }, [safeSrc, reloadSerial]);
+  }, [safeSrc, reloadSerial, videoMounted]);
 
   // 灯箱播放器关闭或卸载时立即暂停、退出画中画并释放解码管线
   useEffect(() => {
@@ -242,7 +292,7 @@ export function VideoPlayer({
         // 忽略卸载清理异常
       }
     };
-  }, [lightboxOpen, safeSrc]);
+  }, [lightboxOpen, safeSrc, reloadSerial]);
 
   // 监听主播放器与灯箱播放器的 PiP 进出事件
   useEffect(() => {
@@ -265,7 +315,7 @@ export function VideoPlayer({
         el.removeEventListener("leavepictureinpicture", handleLeave);
       }
     };
-  }, [safeSrc, lightboxOpen, reloadSerial]);
+  }, [safeSrc, lightboxOpen, reloadSerial, videoMounted]);
 
   // 控制原生 `<dialog>` 灯箱开关并在卸载时关闭
   useEffect(() => {
@@ -302,13 +352,49 @@ export function VideoPlayer({
     }
   }, [playbackRate]);
 
+  const applyPendingSeek = useCallback(
+    (el: HTMLVideoElement) => {
+      const pending = pendingSeekRef.current;
+      if (!pending) return;
+      pendingSeekRef.current = null;
+      const targetTime =
+        Number.isFinite(el.duration) && el.duration > 0
+          ? Math.min(pending.time, Math.max(0, el.duration - 0.1))
+          : pending.time;
+      if (targetTime > 0) {
+        try {
+          el.currentTime = targetTime;
+          lastTimeRef.current = targetTime;
+        } catch {}
+      }
+      if (pending.shouldPlay && effectiveVisible) {
+        void el.play().catch(() => {});
+      }
+    },
+    [effectiveVisible],
+  );
+
   const handleVideoError = useCallback(
     (el: HTMLVideoElement | null) => {
+      if (el && Number.isFinite(el.currentTime) && el.currentTime > 0) {
+        lastTimeRef.current = el.currentTime;
+      }
       const code = el?.error?.code;
-      if (code === MediaError.MEDIA_ERR_DECODE || code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED) {
+      const rawMessage = (el?.error?.message || "").toUpperCase();
+      if (code === MediaError.MEDIA_ERR_DECODE) {
         setMediaError(
           t("浏览器不支持此视频编码格式（如 ProRes 或部分 HEVC），请使用本机默认应用打开观看。"),
         );
+      } else if (code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED) {
+        if (/(?:DECODER|DEMUXER|CODEC)/.test(rawMessage)) {
+          setMediaError(
+            t("浏览器不支持此视频编码格式（如 ProRes 或部分 HEVC），请使用本机默认应用打开观看。"),
+          );
+        } else {
+          setMediaError(
+            t("播放会话已失效、文件已变化，或浏览器不支持此视频编码，请先点击「重新加载」重试，或使用本机默认应用打开。"),
+          );
+        }
       } else if (code === MediaError.MEDIA_ERR_NETWORK) {
         setMediaError(t("视频流连接中断或播放票据已过期，请点击「重新加载」重试。"));
       } else if (code === MediaError.MEDIA_ERR_ABORTED) {
@@ -348,38 +434,37 @@ export function VideoPlayer({
   const openLightbox = useCallback(() => {
     if (!allowLightbox || !safeSrc) return;
     const inlineEl = videoRef.current;
+    const currentTime =
+      inlineEl && Number.isFinite(inlineEl.currentTime) && inlineEl.currentTime > 0
+        ? inlineEl.currentTime
+        : lastTimeRef.current;
     lightboxResumeRef.current = {
-      time: inlineEl && Number.isFinite(inlineEl.currentTime) ? inlineEl.currentTime : 0,
-      shouldPlay: inlineEl ? !inlineEl.paused : true,
+      time: currentTime,
+      shouldPlay: inlineEl ? !inlineEl.paused : lastShouldPlayRef.current,
     };
     try {
       inlineEl?.pause();
     } catch {}
+    lightboxOpenRef.current = true;
     setLightboxOpen(true);
   }, [allowLightbox, safeSrc]);
 
   const closeLightbox = useCallback(() => {
-    const boxEl = lightboxVideoRef.current;
-    const inlineEl = videoRef.current;
-    if (boxEl) {
-      const time = Number.isFinite(boxEl.currentTime) ? boxEl.currentTime : 0;
-      const rate = Number.isFinite(boxEl.playbackRate) && boxEl.playbackRate > 0 ? boxEl.playbackRate : playbackRate;
-      try {
-        boxEl.pause();
-      } catch {}
-      if (inlineEl && Number.isFinite(time)) {
-        try {
-          if (Math.abs(inlineEl.currentTime - time) > 0.25) {
-            inlineEl.currentTime = time;
-          }
-          inlineEl.playbackRate = rate;
-        } catch {}
-      }
-    }
+    lightboxOpenRef.current = false;
+    syncLightboxTimeToInline();
     setLightboxOpen(false);
-  }, [playbackRate]);
+  }, [syncLightboxTimeToInline]);
 
   const handleReload = useCallback(() => {
+    const activeEl = lightboxOpenRef.current ? lightboxVideoRef.current : videoRef.current;
+    const resumeTime =
+      activeEl && Number.isFinite(activeEl.currentTime) && activeEl.currentTime > 0
+        ? activeEl.currentTime
+        : lastTimeRef.current;
+    const shouldPlay = activeEl ? !activeEl.paused : lastShouldPlayRef.current;
+    if (resumeTime > 0) {
+      pendingSeekRef.current = { time: resumeTime, shouldPlay };
+    }
     setMediaError("");
     setMetadataReady(false);
     setReloadSerial(v => v + 1);
@@ -416,6 +501,9 @@ export function VideoPlayer({
               event.preventDefault();
               closeLightbox();
             }}
+            onClose={() => {
+              if (lightboxOpenRef.current) closeLightbox();
+            }}
             onClick={event => {
               if (event.target === dialogRef.current) closeLightbox();
             }}
@@ -423,6 +511,7 @@ export function VideoPlayer({
             {lightboxOpen && safeSrc && (
               <div className="vp-lightbox-body">
                 <video
+                  key={`${safeSrc}:${reloadSerial}`}
                   ref={lightboxVideoRef}
                   className="vp-lightbox-player"
                   aria-label={title}
@@ -433,23 +522,50 @@ export function VideoPlayer({
                   onLoadedMetadata={event => {
                     const el = event.currentTarget;
                     syncMetadata(el);
-                    const { time, shouldPlay } = lightboxResumeRef.current;
-                    if (time > 0 && Number.isFinite(el.duration) && time < el.duration) {
-                      try {
-                        el.currentTime = time;
-                      } catch {}
+                    const pending = pendingSeekRef.current;
+                    pendingSeekRef.current = null;
+                    const { time, shouldPlay } = pending ?? lightboxResumeRef.current;
+                    if (time > 0) {
+                      const targetTime =
+                        Number.isFinite(el.duration) && el.duration > 0
+                          ? Math.min(time, Math.max(0, el.duration - 0.1))
+                          : time;
+                      if (targetTime > 0) {
+                        try {
+                          el.currentTime = targetTime;
+                          lastTimeRef.current = targetTime;
+                        } catch {}
+                      }
                     }
-                    if (shouldPlay) {
+                    if (shouldPlay && effectiveVisible) {
                       void el.play().catch(() => {});
                     }
+                  }}
+                  onTimeUpdate={event => {
+                    const current = event.currentTarget.currentTime;
+                    if (Number.isFinite(current) && current > 0) lastTimeRef.current = current;
+                  }}
+                  onPlay={event => {
+                    event.currentTarget.playbackRate = playbackRate;
+                    lastShouldPlayRef.current = true;
+                  }}
+                  onPause={() => {
+                    lastShouldPlayRef.current = false;
+                  }}
+                  onEnded={() => {
+                    lastShouldPlayRef.current = false;
                   }}
                   onRateChange={event => {
                     const next = event.currentTarget.playbackRate;
                     if (Number.isFinite(next) && next > 0) setPlaybackRate(next);
                   }}
                   onError={event => {
+                    const el = event.currentTarget;
+                    if (Number.isFinite(el.currentTime) && el.currentTime > 0) {
+                      lastTimeRef.current = el.currentTime;
+                    }
                     closeLightbox();
-                    handleVideoError(event.currentTarget);
+                    handleVideoError(el);
                   }}
                 />
                 <div className="vp-lightbox-dock">
@@ -612,7 +728,15 @@ export function VideoPlayer({
             playsInline
             autoPlay={autoPlay && effectiveVisible}
             preload="metadata"
-            onLoadedMetadata={event => syncMetadata(event.currentTarget)}
+            onLoadedMetadata={event => {
+              const el = event.currentTarget;
+              syncMetadata(el);
+              applyPendingSeek(el);
+            }}
+            onTimeUpdate={event => {
+              const current = event.currentTarget.currentTime;
+              if (Number.isFinite(current) && current > 0) lastTimeRef.current = current;
+            }}
             onDurationChange={event => {
               const d = event.currentTarget.duration;
               if (Number.isFinite(d) && d >= 0) setDuration(d);
@@ -625,6 +749,13 @@ export function VideoPlayer({
             }}
             onPlay={event => {
               event.currentTarget.playbackRate = playbackRate;
+              lastShouldPlayRef.current = true;
+            }}
+            onPause={() => {
+              lastShouldPlayRef.current = false;
+            }}
+            onEnded={() => {
+              lastShouldPlayRef.current = false;
             }}
             onRateChange={event => {
               const next = event.currentTarget.playbackRate;

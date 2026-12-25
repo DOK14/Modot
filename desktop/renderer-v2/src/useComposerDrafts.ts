@@ -72,6 +72,17 @@ export function useComposerDrafts(inputOwner: string) {
     persistDrafts();
   }
 
+  function stashRecoverableDraft(owner: string, operationId: string, text: string) {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    const key = failedSendDraftPrefix(owner) + operationId;
+    setDrafts(old => {
+      if (old[key] === trimmed) return old;
+      return { ...old, [key]: trimmed };
+    });
+    persistDrafts();
+  }
+
   // Move one draft into the composer intact so an unconfirmed send can be retried with its original text.
   function openFailedSendDraft(owner: string, key: string) {
     setDrafts(old => {
@@ -143,7 +154,7 @@ export function useComposerDrafts(inputOwner: string) {
   return {
     drafts, draft: drafts[inputOwner] || "", setDrafts, readDraft, persistDrafts, appendSavedDraft,
     failedSendDrafts: Object.entries(drafts).filter(([key]) => key.startsWith(failedSendDraftPrefix(inputOwner))),
-    restoreFailedSendDraft, restoreDraftToComposer, openFailedSendDraft,
+    restoreFailedSendDraft, restoreDraftToComposer, stashRecoverableDraft, openFailedSendDraft,
     busy: !!busyOwners[inputOwner], isSubmitting, setBusy,
     pendingMessage: pendingMessages[inputOwner], presentMessage, settleMessage, movePendingMessage,
   };

@@ -1,6 +1,6 @@
 // 呈现会话消息正文、代码块及安全的 Markdown 链接。
 // 主要引用方包括 `Panels.tsx`。
-import { createContext, isValidElement, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentPropsWithoutRef, type ReactNode } from "react";
+import { createContext, isValidElement, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentPropsWithoutRef, type ReactNode } from "react";
 import { api, APIError } from "./client";
 import { CodeBlock } from "./CodeBlock";
 import { CopyActionButton } from "./CopyActionButton";
@@ -111,6 +111,10 @@ function isPlainTextNode(node: ReactNode): boolean {
 function MarkdownPre({children}:{children?:ReactNode}) {
   const streaming=useContext(CodeStreaming);
   const {t}=useUiLanguage();
+  const plainText=extractPreNodeText(children).replace(/\n$/,"");
+  const latestPlainText=useRef(plainText);
+  latestPlainText.current=plainText;
+  const getLatestPlainText=useCallback(()=>latestPlainText.current,[]);
   if(isValidElement<{className?:string;children?:ReactNode}>(children)&&children.type==="code") {
     const language=/^language-([^\s]+)/.exec(children.props.className||"")?.[1]||"";
     // remark appends one newline for the HTML pre element.
@@ -118,7 +122,6 @@ function MarkdownPre({children}:{children?:ReactNode}) {
     if (!streaming && language.toLowerCase()==="mermaid") return <MermaidDiagram source={text}/>;
     return <CodeBlock text={text} language={language} streaming={streaming}/>;
   }
-  const plainText=extractPreNodeText(children).replace(/\n$/,"");
   if (isPlainTextNode(children)) {
     return <CodeBlock text={plainText} language="" streaming={streaming}/>;
   }
@@ -127,7 +130,7 @@ function MarkdownPre({children}:{children?:ReactNode}) {
       <span className="message-code-lang">{t("纯文本")}</span>
       <div className="message-code-actions">
         <CopyActionButton
-          text={plainText}
+          text={getLatestPlainText}
           label={t("复制代码")}
           toastTitle={t("已复制代码")}
           toastId="copy-code"
@@ -192,7 +195,7 @@ function InlineLocalVideoCard({
 }: {
   link: LocalFileLink;
   owner: string;
-  onOpenInSidebar: () => void;
+  onOpenInSidebar: (resolvedTarget?: LinkedFileTarget) => void;
   onClose: () => void;
 }) {
   const { t } = useUiLanguage();
@@ -205,9 +208,20 @@ function InlineLocalVideoCard({
   const [approvalRequired, setApprovalRequired] = useState(false);
   const [approving, setApproving] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const mountedRef = useRef(true);
+  const seqRef = useRef(0);
+  const approvingRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
+    const seq = ++seqRef.current;
     setLoading(true);
     setError("");
     setApprovalRequired(false);
@@ -217,7 +231,7 @@ function InlineLocalVideoCard({
       const file = await api<LinkedWorkroomFile>(
         "/api/v2/workroom/linked-file?" + fileQuery(owner, link.path, link),
       );
-      if (!active) return;
+      if (!active || !mountedRef.current || seqRef.current !== seq) return;
       setResolvedFile(file);
       if (file.mode === "directory") {
         setError(t("该路径是目录，无法作为视频播放"));
@@ -231,11 +245,11 @@ function InlineLocalVideoCard({
         scopeRevision: file.scopeRevision,
         absolutePath: file.absolutePath,
       });
-      if (!active) return;
+      if (!active || !mountedRef.current || seqRef.current !== seq) return;
       setTicket(nextTicket);
       setLoading(false);
     })().catch((reason: unknown) => {
-      if (!active) return;
+      if (!active || !mountedRef.current || seqRef.current !== seq) return;
       if (reason instanceof APIError && reason.code === "local_file_approval_required") {
         setApprovalRequired(true);
         setLoading(false);
@@ -251,7 +265,9 @@ function InlineLocalVideoCard({
   }, [owner, link.path, link.resourceId, reloadNonce, t]);
 
   async function approveAndPlay(scopeChoice: "once" | "session") {
-    if (approving) return;
+    if (approvingRef.current || approving) return;
+    approvingRef.current = true;
+    const seq = ++seqRef.current;
     setApproving(true);
     setError("");
     try {
@@ -260,6 +276,7 @@ function InlineLocalVideoCard({
         path: link.path,
         scope: scopeChoice,
       });
+      if (!mountedRef.current || seqRef.current !== seq) return;
       setResolvedFile(file);
       setApprovalRequired(false);
       if (file.mode === "directory") {
@@ -274,13 +291,16 @@ function InlineLocalVideoCard({
         scopeRevision: file.scopeRevision,
         absolutePath: file.absolutePath,
       });
+      if (!mountedRef.current || seqRef.current !== seq) return;
       setTicket(nextTicket);
       setLoading(false);
     } catch (reason) {
+      if (!mountedRef.current || seqRef.current !== seq) return;
       setError(reason instanceof Error ? reason.message : String(reason));
       setLoading(false);
     } finally {
-      setApproving(false);
+      approvingRef.current = false;
+      if (mountedRef.current) setApproving(false);
     }
   }
 
@@ -336,7 +356,7 @@ function InlineLocalVideoCard({
           autoPlay
           allowLightbox
           onReload={() => setReloadNonce(n => n + 1)}
-          onOpenInSidebar={onOpenInSidebar}
+          onOpenInSidebar={() => onOpenInSidebar(resolvedTarget)}
           onOpenNative={
             resolvedTarget && resolvedFile
               ? event =>
@@ -423,8 +443,12 @@ function InlineLocalVideoLink({
         <InlineLocalVideoCard
           link={link}
           owner={owner}
-          onOpenInSidebar={() => {
+          onOpenInSidebar={resolvedTarget => {
             setExpanded(false);
+            if (resolvedTarget && actions?.openResolvedFile) {
+              actions.openResolvedFile(resolvedTarget);
+              return;
+            }
             linkRef.current?.click();
           }}
           onClose={() => setExpanded(false)}

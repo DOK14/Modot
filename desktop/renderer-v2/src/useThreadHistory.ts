@@ -65,6 +65,10 @@ export function useThreadHistory(
   const cacheVersions = useRef(new Map<string, number>());
   const resetVersions = useRef(new Map<string, number>());
   const versionSeq = useRef(0);
+  const currentThreadIdRef = useRef(threadId);
+  currentThreadIdRef.current = threadId;
+  const currentBaseRef = useRef(base);
+  currentBaseRef.current = base;
   const bumpCacheVersion = (key: string) => {
     const next = ++versionSeq.current;
     cacheVersions.current.set(key, next);
@@ -292,22 +296,23 @@ export function useThreadHistory(
     client.setQueryData(["history",base,threadId],next);
     return true;
   }
-  async function resetHistoryCache(targetId = threadId) {
-    if (!base || !targetId) return;
-    const key = `${base}\0${targetId}`;
+  async function resetHistoryCache(targetId = currentThreadIdRef.current) {
+    const activeBase = currentBaseRef.current;
+    if (!activeBase || !targetId) return;
+    const key = `${activeBase}\0${targetId}`;
     const nextVersion = bumpCacheVersion(key);
     resetVersions.current.set(key, nextVersion);
     historyCache.current.delete(key);
-    await client.cancelQueries({ queryKey: ["history", base, targetId] });
+    await client.cancelQueries({ queryKey: ["history", activeBase, targetId] });
     setPointers(previous => {
       if (!previous.has(targetId)) return previous;
       const next = new Map(previous);
       next.delete(targetId);
       return next;
     });
-    client.removeQueries({ queryKey: ["past", base, targetId] });
-    if (targetId !== threadId) {
-      client.removeQueries({ queryKey: ["history", base, targetId] });
+    client.removeQueries({ queryKey: ["past", activeBase, targetId] });
+    if (targetId !== currentThreadIdRef.current) {
+      client.removeQueries({ queryKey: ["history", activeBase, targetId] });
     }
   }
   return {

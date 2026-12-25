@@ -44,6 +44,7 @@ function FollowupRow({
 }) {
   const {t} = useUiLanguage();
   const [rewinding, setRewinding] = useState(false);
+  const rewindingRef = useRef(false);
   const query = useQuery({
     queryKey: ["followup-receipt", owner, id],
     queryFn: async () => {
@@ -99,6 +100,7 @@ function FollowupRow({
   }, [suppressedByPending, failedOrUnknown, rewound, id, onReleasePending]);
   if (shown || rewound || (suppressedByPending && !failedOrUnknown)) return null;
   const waiting = !op || op.state === "queued" || op.state === "processing";
+  const canRewindQueued = !!op && (op.state === "queued" || op.state === "processing") && !archived && !!onRewindQueued;
   const status = op?.state === "completed" ? t("已启动") :
     op?.state === "unknown" || query.isError ? t("派发结果待核对") :
     !op ? t("正在核对派发回执…") : waiting ? t("已接收，等待派发") : t("未启动");
@@ -121,7 +123,7 @@ function FollowupRow({
             className="followup-copy-btn"
           />
         )}
-        {waiting && !archived && onRewindQueued && (
+        {canRewindQueued && (
           <button
             type="button"
             className="followup-rewind-btn"
@@ -129,11 +131,13 @@ function FollowupRow({
             title={t("撤回这条排队中的消息")}
             aria-label={t(rewinding ? "正在撤回…" : "撤回")}
             onClick={async () => {
-              if (rewinding) return;
+              if (rewindingRef.current || rewinding) return;
+              rewindingRef.current = true;
               setRewinding(true);
               try {
-                await onRewindQueued(id, bodyText);
+                await onRewindQueued!(id, bodyText);
               } finally {
+                rewindingRef.current = false;
                 setRewinding(false);
               }
             }}

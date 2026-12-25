@@ -2098,7 +2098,15 @@ def _dispatch_route(method, path, query, body, sv):
         or (method == "POST" and re.fullmatch(r"/api/v2/plugins/applications/code-workroom/languages/(?:cpp|rust|typescript|python)", path))
         or path.endswith(("/git", "/pull-request"))
         or (method == "POST" and re.fullmatch(r"/api/v2/conversations/threads/[^/]+/delete", path))
+        or (method == "POST" and re.fullmatch(r"/api/v2/conversations/threads/[^/]+/rewind(?:/undo)?", path))
         or (method == "POST" and path == "/api/v2/workroom/locations/resolve")
+        or (
+            method == "POST"
+            and re.fullmatch(
+                r"/api/v2/conversations/threads/[^/]+/artifacts/[^/]+/versions/[^/]+/video-ticket",
+                path,
+            )
+        )
         or (
             method == "POST"
             and re.fullmatch(

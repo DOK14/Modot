@@ -85,6 +85,19 @@ export function useThreadReader(
   const anchor = useRef<Anchor | null>(null);
   const current = useRef(owner);
   current.current = owner;
+  const currentIdRef = useRef(id);
+  currentIdRef.current = id;
+  const currentBaseRef = useRef(base);
+  currentBaseRef.current = base;
+
+  function ownerBelongsTo(key: string, targetBase: string, targetId: string) {
+    try {
+      const parsed = JSON.parse(key);
+      return Array.isArray(parsed) && parsed[0] === targetBase && parsed[1] === targetId;
+    } catch {
+      return false;
+    }
+  }
 
   function setSlice(slice: Slice | undefined) {
     setWindows(previous => {
@@ -348,12 +361,29 @@ export function useThreadReader(
     setFailure(undefined);
     state.setHistoryBefore(value);
   }
-  async function resetHistory(targetId = id) {
-    active.current = null;
-    anchor.current = null;
-    readingDirection.current = undefined;
-    setWindows(new Map());
-    setFailure(undefined);
+  async function resetHistory(targetId = currentIdRef.current) {
+    const targetBase = currentBaseRef.current;
+    if (targetId === currentIdRef.current) {
+      active.current = null;
+      anchor.current = null;
+      readingDirection.current = undefined;
+    }
+    setWindows(previous => {
+      let changed = false;
+      const next = new Map(previous);
+      for (const key of previous.keys()) {
+        if (ownerBelongsTo(key, targetBase, targetId)) {
+          next.delete(key);
+          changed = true;
+        }
+      }
+      return changed ? next : previous;
+    });
+    setFailure(previous =>
+      previous && (targetId === currentIdRef.current || ownerBelongsTo(previous.owner, targetBase, targetId))
+        ? undefined
+        : previous,
+    );
     await state.resetHistoryCache(targetId);
   }
   return {

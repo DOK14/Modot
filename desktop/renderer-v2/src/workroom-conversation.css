@@ -83,10 +83,10 @@
 .workroom-chat-drawer>header>div {min-width:0;display:grid;gap:3px;margin-inline-end:auto}
 .workroom-chat-drawer>header strong {overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--text-md)}
 .workroom-chat-drawer>header small,.workroom-chat-unbound {color:var(--app-muted);font-size:var(--text-xs)}
-.workroom-chat-drawer button {cursor:pointer;color:var(--app-ink);font:inherit}
+.workroom-chat-drawer>header button,.workroom-chat-unbound button,.workroom-attach,.workroom-input-host .composer-toolbar button {cursor:pointer;color:var(--app-ink);font:inherit}
 .workroom-chat-drawer>header button,.workroom-attach,.workroom-input-host .composer-toolbar button {display:inline-flex;align-items:center;justify-content:center;gap:5px;padding:4px;border:0;border-radius:var(--radius-sm);background:transparent}
-.workroom-chat-drawer button:disabled {opacity:.5;cursor:default}
-.workroom-chat-drawer button:hover:not(:disabled) {background:var(--app-hover)}
+.workroom-chat-drawer>header button:disabled,.workroom-chat-unbound button:disabled,.workroom-attach:disabled,.workroom-input-host .composer-toolbar button:disabled {opacity:.5;cursor:default}
+.workroom-chat-drawer>header button:hover:not(:disabled),.workroom-chat-unbound button:hover:not(:disabled),.workroom-attach:hover:not(:disabled),.workroom-input-host .composer-toolbar button:hover:not(:disabled) {background:var(--app-hover)}
 .workroom-chat-unbound {overflow:auto;min-height:0;flex:1;overscroll-behavior:contain}
 .workroom-conversation-feed {
   overflow-anchor: none;

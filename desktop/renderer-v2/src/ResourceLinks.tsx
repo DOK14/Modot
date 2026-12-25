@@ -18,6 +18,7 @@ export const ResourceLinkOwner = createContext<string | undefined>(undefined);
 
 type LinkActions = {
   activate:(event:MouseEvent<HTMLAnchorElement>,link:ResourceLink,owner?:string,onOpened?:()=>void)=>void;
+  openResolvedFile:(target:LinkedFileTarget)=>void;
   nativeFile:(event:MouseEvent<HTMLElement>,target:LinkedFileTarget,action:NativeAction)=>void;
   showMenu:(event:MouseEvent<HTMLAnchorElement>,link:ResourceLink,owner?:string)=>void;
   showFileMenu:(event:MouseEvent<HTMLElement>,target:LinkedFileTarget)=>void;
@@ -243,6 +244,9 @@ export function ResourceLinks({owner,scope,onWeb,onFile,onReview,children}:{
   function nativeFile(event:MouseEvent<HTMLElement>,target:LinkedFileTarget,action:NativeAction) {
     void choose("file-"+action,{...menuAt(event,target),pending:false});
   }
+  function openResolvedFile(target:LinkedFileTarget) {
+    if (reviewable(target)) onReview(target);
+  }
   function activate(event:MouseEvent<HTMLAnchorElement>,link:ResourceLink,source?:string,onOpened?:()=>void) {
     event.preventDefault();
     const target=linkTarget(event,link,source);
@@ -322,10 +326,11 @@ export function ResourceLinks({owner,scope,onWeb,onFile,onReview,children}:{
 
   // 仅事件触发时读取最新的会话和打开方式。输入或滚动引起的父级刷新
   // 不再让历史消息中的所有文件链接重新解析、重画图标。
-  const latest=useRef<LinkActions>({activate,showMenu,showFileMenu:showTargetMenu,nativeFile});
-  useLayoutEffect(()=>{latest.current={activate,showMenu,showFileMenu:showTargetMenu,nativeFile};});
+  const latest=useRef<LinkActions>({activate,openResolvedFile,showMenu,showFileMenu:showTargetMenu,nativeFile});
+  useLayoutEffect(()=>{latest.current={activate,openResolvedFile,showMenu,showFileMenu:showTargetMenu,nativeFile};});
   const [actions]=useState<LinkActions>(()=>({
     activate:(...args)=>latest.current.activate(...args),
+    openResolvedFile:(...args)=>latest.current.openResolvedFile(...args),
     showMenu:(...args)=>latest.current.showMenu(...args),
     showFileMenu:(...args)=>latest.current.showFileMenu(...args),
     nativeFile:(...args)=>latest.current.nativeFile(...args),

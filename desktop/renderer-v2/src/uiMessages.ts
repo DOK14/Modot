@@ -2099,6 +2099,12 @@ export const english = {
   "视频已取消加载，可点击「重新加载」重试。": "Video loading was aborted. Click Reload to try again.",
   "该路径是目录，无法作为视频播放": "This path is a directory and cannot be played as a video.",
   "仅允许本次播放": "Allow playback once",
+  "复制已加载部分": "Copy loaded part",
+  "已复制已加载内容": "Loaded content copied",
+  "仅复制当前已加载部分；加载全部内容后可复制完整文件": "Copies only the loaded portion; load all content to copy the full file",
+  "仅复制当前已加载部分；加载全部内容后可复制完整内容": "Copies only the loaded portion; load all content to copy the full content",
+  "播放会话已失效、文件已变化，或浏览器不支持此视频编码，请先点击「重新加载」重试，或使用本机默认应用打开。": "Playback session expired, file changed, or this video codec is unsupported. Click Reload first, or open with your default app.",
+  "同时取消了 {n} 条排队追问，已保留到「可恢复的草稿」。": "Also cancelled {n} queued follow-up(s) and saved them to Recoverable drafts.",
 } as const;
 
 export type UiMessage = keyof typeof english;
