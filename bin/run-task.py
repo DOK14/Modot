@@ -1571,6 +1571,14 @@ def _execute_external_cli_engine(
     res: dict[str, Any] = {}
     try:
         while True:
+            _sess.emit(
+                "model_request_sent",
+                run_id=_runtime["run_id"],
+                role="executor",
+                snapshot_id=f"{_runtime['run_id']}-cli-attempt-{retry_count + 1}",
+                modelName=display_label,
+                attempt=retry_count + 1,
+            )
             res = CE.run_cli_turn(
                 engine_id=eid,
                 prompt=cur_prompt,
@@ -1660,6 +1668,18 @@ def _execute_external_cli_engine(
                     pass
             except Exception:
                 pass
+        # 外部 CLI 轮次结束或被打断退出前，取消并有界等待尚未结束的子任务收尾，
+        # 防止父进程先退出导致排队续跑撞上 409 children_pending 或残留受阻子任务。
+        try:
+            from loop import subtasks as _SUBTASKS
+            _SUBTASKS.join(
+                _sess,
+                should_stop=should_stop_fn,
+                cancel_pending=True,
+                timeout=10.0,
+            )
+        except Exception:
+            pass
 
     if think_buf:
         _sess.emit("think", role="executor", turn=1, text="".join(think_buf)[:4000])

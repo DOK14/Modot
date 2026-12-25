@@ -63,12 +63,18 @@ export function deriveWaitingState({
     const runEvents = events.filter(event => event.run_id === runId && parentEvent(event));
     let lastRequest: EventRow | undefined;
     let latestRecovery: EventRow | undefined;
+    let cliModelLabel: string | undefined;
     for (const event of runEvents) {
       if (event.act === "model_request_sent" || (event.act === "context_request" && event.purpose === "dialogue")) {
         lastRequest = event;
       }
       if (event.act === "provider_recovery" && (!event.role || event.role === "executor")) {
         latestRecovery = event;
+      }
+      if (event.act === "run_config" && event.crew === "cli") {
+        const eng = typeof event.engine === "string" ? event.engine.trim() : "";
+        const mod = typeof event.model === "string" ? event.model.trim() : "";
+        if (eng) cliModelLabel = mod ? `${eng}:${mod}` : eng;
       }
     }
     const sent = lastRequest?.act === "model_request_sent" ? lastRequest : undefined;
@@ -106,8 +112,9 @@ export function deriveWaitingState({
     const sentAtMs =
       sent && typeof sent.at === "number" && Number.isFinite(sent.at) ? Math.round(sent.at * 1000) : undefined;
     const modelLabel =
-      (typeof sent?.modelName === "string" && sent.modelName) ||
-      (typeof latestRecovery?.modelName === "string" && latestRecovery.modelName) ||
+      (typeof sent?.modelName === "string" && sent.modelName.trim()) ||
+      (typeof latestRecovery?.modelName === "string" && latestRecovery.modelName.trim()) ||
+      cliModelLabel ||
       undefined;
     const attempt =
       typeof sent?.attempt === "number" && sent.attempt > 0
@@ -141,7 +148,7 @@ export function deriveWaitingState({
       }
       const stepAtMs =
         typeof lastStep.at === "number" && Number.isFinite(lastStep.at) ? Math.round(lastStep.at * 1000) : undefined;
-      return { phase: "continuing", startedAt: stepAtMs ?? startedAt };
+      return { phase: "continuing", startedAt: stepAtMs ?? startedAt, modelLabel };
     }
     if (sent) {
       return { phase: "waiting_model", startedAt: sentAtMs ?? startedAt, modelLabel, attempt };
@@ -200,6 +207,17 @@ export function formatWaitingPrimaryCopy(
   }
 }
 
+export function isSlowWaitingPhase(phase: AgentWaitingPhase): boolean {
+  return phase === "waiting_model" || phase === "continuing" || phase === "preparing";
+}
+
+export function formatWaitingSlowHint(phase: AgentWaitingPhase, t: UiTranslator): string {
+  if (phase === "preparing") {
+    return t("正在启动引擎并装载历史上下文，冷启动或长上下文可能耗时较久，Modot 正在持续等待…");
+  }
+  return t("思考或长上下文模型首次响应可能需要几秒，Modot 正在持续等待…");
+}
+
 export function AgentWaitingPresence({
   phase,
   startedAt,
@@ -220,8 +238,7 @@ export function AgentWaitingPresence({
 
   const primaryCopy = formatWaitingPrimaryCopy({ phase, modelLabel, attempt }, t);
 
-  const showSlowHint =
-    (phase === "waiting_model" || phase === "continuing") && elapsedSec >= 6;
+  const showSlowHint = isSlowWaitingPhase(phase) && elapsedSec >= 6;
 
   return (
     <article
@@ -250,7 +267,7 @@ export function AgentWaitingPresence({
       </div>
       {showSlowHint && (
         <p className="agent-waiting-hint">
-          {t("思考或长上下文模型首次响应可能需要几秒，Modot 正在持续等待…")}
+          {formatWaitingSlowHint(phase, t)}
         </p>
       )}
     </article>

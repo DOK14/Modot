@@ -2,7 +2,12 @@
 // 在极简模式或减弱动效下完全静止、仅保留清晰的高熵标题与计时，避免动画负担。
 
 import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { formatWaitingPrimaryCopy, type AgentWaitingState } from "./AgentWaitingPresence";
+import {
+  formatWaitingPrimaryCopy,
+  formatWaitingSlowHint,
+  isSlowWaitingPhase,
+  type AgentWaitingState,
+} from "./AgentWaitingPresence";
 import type { ConversationItem } from "./conversationProjection";
 import { ModotThinkingEye, type EyeChoreographyPhase } from "./ModotThinkingEye";
 import { StepDisclosure } from "./StepDisclosure";
@@ -544,10 +549,7 @@ export function ModotLiveAnchor({
       : "conversation-item modot-live-anchor modot-live-core";
 
   const waitingCopy = isWaiting ? formatWaitingPrimaryCopy(mode.waiting, t) : "";
-  const showSlowHint =
-    isWaiting &&
-    (mode.waiting.phase === "waiting_model" || mode.waiting.phase === "continuing") &&
-    elapsedSec >= 6;
+  const showSlowHint = isWaiting && isSlowWaitingPhase(mode.waiting.phase) && elapsedSec >= 6;
   const headRef = useRef<HTMLDivElement>(null);
   const detailRef = useRef<HTMLDivElement>(null);
   const transitionKey = isThought
@@ -559,7 +561,7 @@ export function ModotLiveAnchor({
   const detailKey = isThought
     ? `thought:${mode.item.id}`
     : isWaiting
-      ? `waiting:${showSlowHint ? "slow" : mode.waiting.phase}`
+      ? `waiting:${showSlowHint ? `slow:${mode.waiting.phase}` : mode.waiting.phase}`
       : `activity:${mode.activity.ticker ?? ""}`;
   const prevDetailKey = useRef(detailKey);
 
@@ -709,7 +711,7 @@ export function ModotLiveAnchor({
                   ) : isWaiting ? (
                     <p className="modot-anchor-detail-text">
                       {showSlowHint
-                        ? t("思考或长上下文模型首次响应可能需要几秒，Modot 正在持续等待…")
+                        ? formatWaitingSlowHint(mode.waiting.phase, t)
                         : t("正在等待模型返回下一步…")}
                     </p>
                   ) : (

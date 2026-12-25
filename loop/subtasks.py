@@ -21,6 +21,13 @@ from . import workbench as W, projects, parallel_budget as B
 from .filelock import FileLock, atomic_json, read_text
 
 ACTIVE = {"queued", "preparing", "running", "stopping", "unknown"}
+_CANCELLED_PRE_START_CODES = frozenset({
+    "parent_owner_lost",
+    "cancelled",
+    "user_interrupt",
+    "user_stop",
+    "parent_stopped",
+})
 _workers = {}
 _launching = contextvars.ContextVar("child_launch", default=None)
 _slots = threading.BoundedSemaphore(4)
@@ -900,21 +907,59 @@ def _worker(parent, ident, sv):
     started = False
     row = {}
     try:
+        from . import control as _control
+
+        stopped_watch = None
         while True:
+            pre_cancelled = False
             with FileLock(directory(parent) / "queue.lock"):
                 row = load(parent, ident)
-                if row["state"] != "queued" or row.get("stopRequested"):
+                if row["state"] != "queued":
                     return
-                peers = sum(
-                    r["id"] != ident
-                    and r["state"] in {"preparing", "running", "stopping"}
-                    for r in listing(parent)
-                )
-                if peers < 2 and _slots.acquire(blocking=False):
-                    acquired = True
-                    row.update(state="preparing", reason="正在核对授权和隔离基线")
-                    save(row)
-                    break
+                if row.get("stopRequested"):
+                    pre_cancelled = True
+                else:
+                    peers = sum(
+                        r["id"] != ident
+                        and r["state"] in {"preparing", "running", "stopping"}
+                        for r in listing(parent)
+                    )
+                    if peers < 2 and _slots.acquire(blocking=False):
+                        acquired = True
+                        row.update(state="preparing", reason="正在核对授权和隔离基线")
+                        save(row)
+                        break
+            if pre_cancelled:
+                with W._lock, FileLock(directory(parent) / "queue.lock"):
+                    latest = load(parent, ident)
+                    if latest["state"] == "queued" and latest.get("stopRequested"):
+                        _finish_locked(latest, "cancelled", "启动前取消")
+                return
+            # 排队等待并发槽位期间同样感知父轮次停止/打断/退出，避免等到槽位释放后才报错进入受阻态。
+            if not task_scoped(row):
+                if stopped_watch is None and row.get("rootBudget"):
+                    parent_dir = Path(row["rootBudget"]).parent.parent
+                    stopped_watch = _control.StopWatch(
+                        _control.path(parent_dir),
+                        deadline=_control.benchmark_deadline(parent_dir, "executor"),
+                    )
+                cancel_reason = None
+                if stopped_watch is not None and stopped_watch():
+                    cancel_reason = "父任务已停止或打断，尚未开始的子任务已取消"
+                else:
+                    try:
+                        _source(parent, row)
+                    except W.Problem as src_err:
+                        if src_err.code in _CANCELLED_PRE_START_CODES:
+                            cancel_reason = src_err.message
+                        else:
+                            raise
+                if cancel_reason is not None:
+                    with W._lock, FileLock(directory(parent) / "queue.lock"):
+                        latest = load(parent, ident)
+                        if latest["state"] == "queued":
+                            _finish_locked(latest, "cancelled", cancel_reason)
+                    return
             time.sleep(0.1)
         if not row.get('worker') or not row.get('derivedProjectId'):
             try:
@@ -1063,10 +1108,16 @@ def _worker(parent, ident, sv):
         )
         finish_task(parent, ident, row["state"], row["reason"], row["result"])
     except Exception as error:
+        if started:
+            terminal_state = "unknown"
+        elif isinstance(error, W.Problem) and error.code in _CANCELLED_PRE_START_CODES:
+            terminal_state = "cancelled"
+        else:
+            terminal_state = "blocked"
         finish_task(
             parent,
             ident,
-            "unknown" if started else "blocked",
+            terminal_state,
             getattr(error, "message", str(error))[:2000],
         )
     finally:

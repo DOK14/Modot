@@ -72,10 +72,12 @@ _PRELOAD_GROUP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "history",
         re.compile(
-            r"((?:另开|新开|新建|创建|交接|转发|切到|打开).{0,8}(?:新会话|新对话|分支会话|另一个会话|跨项目会话|协同会话)"
+            r"((?:另开|新开|新建|创建|交接|转发|切到|打开|多开).{0,8}(?:新?会话|新?对话|分支会话|另一个会话|跨项目会话|协同会话)"
+            r"|开\s*[一二两三四五六七八九十几多\d]{1,3}\s*个?(?:新?会话|新?对话)"
+            r"|(?:多\s*(?:模型|引擎|家|个?\s*agent).{0,6}(?:讨论|会诊|辩论|头脑风暴|提意见|给意见|给建议|评审)|(?:内部|跨会话|跨引擎)\s*(?:讨论|会诊|辩论))"
             r"|(?:查看|看看|读取|追踪|了解|同步).{0,8}(?:其他会话|另一个会话|别的会话|跨项目会话|会话进度)"
             r"|(?:给|向).{0,12}(?:会话|对话).{0,6}(?:发消息|发一条|转发|交接|补充)"
-            r"|fork_conversation|send_to_conversation|list_project_conversations|read_shared_conversation)",
+            r"|fork_conversation|send_to_conversation|list_project_conversations|read_shared_conversation|wait_for_conversations)",
             re.I,
         ),
     ),
@@ -175,7 +177,7 @@ _HISTORY_PLAYBOOK = (
     '跨会话与跨项目协同：'
     '① 查会话列表用 list_project_conversations（默认查当前项目与直接派生会话；传 scope="all" 可只读查看全部活跃项目与普通会话及各自实时阶段，也可传 project_id 过滤指定项目）；'
     '② 读其他会话最新问答与实时进展用 read_shared_conversation（跨项目传 cross_project=true；对方正在运行时可传 wait_ms=1000..30000 由宿主原生等待其阶段推进或收尾，无需用 shell sleep 轮询）；'
-    '③ 需要 AI 自行开启干净独立的新会话承接专项任务或跨项目交接时，调 fork_conversation(title, task, mode="handoff", project_id=...)（默认 mode="handoff" 不拖带冗长旧历史，仅带精炼交接说明；同项目内确需冻结继承旧对话再传 mode="fork"）；'
+    '③ 需要 AI 自行开启干净独立的新会话承接专项任务、多模型内部讨论或跨项目交接时，调 fork_conversation(title, task, mode="handoff", project_id=...)（默认 mode="handoff" 不拖带冗长旧历史，仅带精炼交接说明；纯讨论或非 Git 项目传 worktree=false；同项目内确需冻结继承旧对话再传 mode="fork"）；'
     '④ 给已有会话发送协同跟进或反馈用 send_to_conversation(conversation_id, message, cross_project=...)（对方忙碌时默认安全排队）。'
     '安全边界：跨项目只读开放；同项目内新建/发送沿用当前权限档位；跨项目新建或发送无论当前权限档位如何都须用户亲自批准。'
 )
@@ -517,10 +519,10 @@ class ExecutorCore:
                          required=['conversation_id'], additionalProperties=False),
                     agent_gateway.adapter('conversation-diff'), zone='offflow', kind='read', readonly=True))
                 registry.add(Tool('wait_for_conversations',
-                    '宿主原生事件唤醒：零 Token 等待一个或多个子会话完成本轮或进入待审批/待人工状态，无需用 shell sleep 轮询。',
+                    '宿主原生事件唤醒：零 Token 等待一个或多个子会话完成本轮或进入待审批/待人工状态，无需用 shell sleep 轮询。单次最多等待 150 秒（默认 120 秒），超时仍有会话未完成时再次调用继续等待即可。',
                     dict(type='object', properties=dict(
                         conversation_ids=dict(type='array', items=dict(type='string'), minItems=1, maxItems=8, description='要等待的子会话 ID 列表'),
-                        timeout_ms=dict(type='integer', minimum=500, maximum=180000, description='最长等待毫秒数，默认 90000'),
+                        timeout_ms=dict(type='integer', minimum=500, maximum=150000, description='最长等待毫秒数，默认 120000，上限 150000'),
                         wait_all=dict(type='boolean', description='false=任一完成即返回（默认），true=全部完成再返回')),
                          required=['conversation_ids'], additionalProperties=False),
                     agent_gateway.adapter('conversation-wait'), zone='offflow', kind='read', readonly=True))

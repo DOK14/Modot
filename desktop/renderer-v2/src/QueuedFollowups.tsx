@@ -1,5 +1,5 @@
 // 用操作编号跟踪已接收的输入，直到对应运行出现在正文或原回执说明无法启动。
-import {useEffect, useState} from "react";
+import {useCallback, useEffect, useRef, useState} from "react";
 import {useQuery} from "@tanstack/react-query";
 import {api, followupIds, trackFollowup} from "./client";
 import {parentEvent, type ConversationItem} from "./conversationProjection";
@@ -12,20 +12,31 @@ type DispatchReceipt = {
   response?: {messageText?: string; error?: string; out?: {runId?: string; error?: string; code?: string}};
 };
 
+export type BlockedFollowupStatus = {
+  id: string;
+  restorable: boolean;
+};
+
 function FollowupRow({
   owner,
   id,
   items,
   suppressedByPending,
+  fallbackText,
   onRunId,
   onReleasePending,
+  onRestoreToDraft,
+  onFailedChange,
 }: {
   owner: string;
   id: string;
   items: readonly ConversationItem[];
   suppressedByPending?: boolean;
+  fallbackText?: string;
   onRunId?: (followupId: string, runId: string) => void;
   onReleasePending?: (followupId: string) => void;
+  onRestoreToDraft?: (followupId: string, text: string) => void;
+  onFailedChange?: (followupId: string, failed: boolean, restorable: boolean) => void;
 }) {
   const {t} = useUiLanguage();
   const query = useQuery({
@@ -50,6 +61,16 @@ function FollowupRow({
     query.isError ||
     (!!op && op.state !== "queued" && op.state !== "processing" && op.state !== "completed") ||
     (op?.state === "completed" && !run);
+  const archived = op?.response?.out?.code === "archived_conversation";
+  const bodyText = op?.response?.messageText || fallbackText || "";
+  const canRestore = op?.state === "failed" && !archived && !!bodyText.trim() && !!onRestoreToDraft;
+  const blocksResume = !shown && failedOrUnknown && !archived;
+  // 先上报失败态（含是否可一键恢复到输入框），再释放 pendingMessage，防止 composerPrimaryMode 在两帧之间闪回「继续原任务」。
+  const receiptSettled = !!op || query.isError;
+  useEffect(() => {
+    if (!receiptSettled) return;
+    onFailedChange?.(id, blocksResume, blocksResume && canRestore);
+  }, [id, receiptSettled, blocksResume, canRestore, onFailedChange]);
   useEffect(() => { if (shown) trackFollowup(owner, id, false); }, [owner, id, shown]);
   useEffect(() => {
     if (suppressedByPending && op?.state === "completed" && run) {
@@ -67,16 +88,26 @@ function FollowupRow({
     op?.state === "unknown" || query.isError ? t("派发结果待核对") :
     !op ? t("正在核对派发回执…") : waiting ? t("已接收，等待派发") : t("未启动");
   const error = op?.response?.out?.error || op?.response?.error;
-  const label = op?.response?.out?.code === "archived_conversation"
+  const label = archived
     ? t("会话已归档，这条排队消息未启动。")
     : error ? status + " · " + error : status;
   return <article className="conversation-item message" data-role="user" data-followup-receipt={id}
     data-delivery-state={op?.state || "checking"}>
     <div className="msg user">
-      {op?.response?.messageText && <div className="body">{op.response.messageText}</div>}
+      {bodyText && <div className="body">{bodyText}</div>}
       <div className="followup-delivery">
         <small role="status">{label}</small>
-        {!waiting && <button type="button" aria-label={t("收起回执")} title={t("收起回执")}
+        {canRestore && (
+          <button
+            type="button"
+            className="followup-restore-btn"
+            onClick={() => onRestoreToDraft!(id, bodyText)}
+          >
+            {t("恢复到输入框")}
+          </button>
+        )}
+        {!waiting && <button type="button" className="followup-dismiss-btn"
+          aria-label={t("收起回执")} title={t("收起回执")}
           onClick={() => trackFollowup(owner, id, false)}>×</button>}
       </div>
     </div>
@@ -87,18 +118,76 @@ export function QueuedFollowups({
   owner,
   items,
   ownedFollowupId,
+  ownedFollowupText,
   onFollowupRunId,
   onReleasePending,
+  onRestoreToDraft,
+  onFailedFollowupsChange,
 }: {
   owner: string;
   items: readonly ConversationItem[];
   ownedFollowupId?: string;
+  ownedFollowupText?: string;
   onFollowupRunId?: (followupId: string, runId: string) => void;
   onReleasePending?: (followupId: string) => void;
+  onRestoreToDraft?: (followupId: string, text: string) => void;
+  onFailedFollowupsChange?: (owner: string, failed: BlockedFollowupStatus[]) => void;
 }) {
   const [ids, setIds] = useState(() => followupIds(owner));
+  const knownTextRef = useRef(new Map<string, string>());
+  const failedMapRef = useRef(new Map<string, boolean>());
+  const lastReportedRef = useRef<string>("");
+  const reportFailedRef = useRef(onFailedFollowupsChange);
+  reportFailedRef.current = onFailedFollowupsChange;
+
+  if (ownedFollowupId && ownedFollowupText?.trim()) {
+    knownTextRef.current.set(ownedFollowupId, ownedFollowupText);
+  }
+
+  const publishFailed = useCallback((targetOwner: string) => {
+    const next: BlockedFollowupStatus[] = [...failedMapRef.current.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([id, restorable]) => ({ id, restorable }));
+    const sig = `${targetOwner}\0${next.map(item => `${item.id}:${item.restorable ? 1 : 0}`).join(",")}`;
+    if (sig === lastReportedRef.current) return;
+    lastReportedRef.current = sig;
+    reportFailedRef.current?.(targetOwner, next);
+  }, []);
+
+  const handleRowFailedChange = useCallback((followupId: string, failed: boolean, restorable: boolean) => {
+    const prev = failedMapRef.current.get(followupId);
+    if (!failed) {
+      if (prev === undefined) return;
+      failedMapRef.current.delete(followupId);
+    } else {
+      if (prev === restorable) return;
+      failedMapRef.current.set(followupId, restorable);
+    }
+    publishFailed(owner);
+  }, [owner, publishFailed]);
+
   useEffect(() => {
-    const update = () => setIds(followupIds(owner));
+    failedMapRef.current.clear();
+    lastReportedRef.current = "";
+  }, [owner]);
+
+  useEffect(() => {
+    const update = () => {
+      const nextIds = followupIds(owner);
+      setIds(nextIds);
+      const live = new Set(nextIds);
+      let pruned = false;
+      for (const stale of [...failedMapRef.current.keys()]) {
+        if (!live.has(stale)) {
+          failedMapRef.current.delete(stale);
+          pruned = true;
+        }
+      }
+      for (const stale of [...knownTextRef.current.keys()]) {
+        if (!live.has(stale)) knownTextRef.current.delete(stale);
+      }
+      if (pruned || nextIds.length === 0) publishFailed(owner);
+    };
     const receiptChanged = (event: Event) => { if ((event as CustomEvent).detail === owner) update(); };
     const storageChanged = (event: StorageEvent) => {
       if (event.key === "workbench-v2-followup-receipts:" + owner || event.key === null) update();
@@ -110,7 +199,8 @@ export function QueuedFollowups({
       window.removeEventListener("modot-followup-receipts", receiptChanged);
       window.removeEventListener("storage", storageChanged);
     };
-  }, [owner]);
+  }, [owner, publishFailed]);
+
   return <>
     {ids.map(id => (
       <FollowupRow
@@ -119,8 +209,11 @@ export function QueuedFollowups({
         id={id}
         items={items}
         suppressedByPending={!!ownedFollowupId && ownedFollowupId === id}
+        fallbackText={knownTextRef.current.get(id)}
         onRunId={onFollowupRunId}
         onReleasePending={onReleasePending}
+        onRestoreToDraft={onRestoreToDraft}
+        onFailedChange={handleRowFailedChange}
       />
     ))}
   </>;
