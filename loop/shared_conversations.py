@@ -998,15 +998,221 @@ def inspect_diff(reader_id, conversation_id, *, max_patch_chars=8000, include_un
     }
 
 
+def _has_queued_followup(directory):
+    """检查会话目录是否存在未消费排队消息或未确认的 pending-after.claimed.json。"""
+    if not directory:
+        return False
+    d = Path(directory)
+    if not d.is_dir():
+        return False
+    try:
+        from . import operations
+
+        for pending_path in operations.waiting_inputs(d):
+            try:
+                rec = W.read(pending_path)
+                if isinstance(rec, dict) and rec.get("cancelled"):
+                    continue
+            except Exception:
+                pass
+            return True
+    except Exception:
+        pass
+    try:
+        if (d / "pending-after.claimed.json").exists() and not (d / "pending-after.result.json").exists():
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _subtask_row(thread):
+    if not isinstance(thread, dict):
+        return None
+    info = thread.get("subtaskOf")
+    if not isinstance(info, dict):
+        return None
+    parent_id, task_id = info.get("parentId"), info.get("taskId")
+    if not parent_id or not task_id:
+        return None
+    try:
+        from . import subtasks
+
+        return subtasks.load(parent_id, task_id)
+    except Exception:
+        return None
+
+
+def _conversation_diagnostics(directory, status, thread=None, *, events=None):
+    """汇总目标会话的安全实时诊断视图：队列态、待审批摘要、耗时、最近动作、why/error/outcome 与子任务状态。"""
+    from . import permissions, subtasks
+
+    status = status if isinstance(status, dict) else {}
+    run = status.get("run_id")
+    raw_active = bool(status.get("active"))
+    awaiting = bool(run and raw_active and permissions.waiting_for_run(run))
+    pending_approvals = []
+    if awaiting and run:
+        try:
+            pending_approvals = permissions.pending_approvals_for_run(run) or []
+        except Exception:
+            pending_approvals = []
+
+    sub_row = _subtask_row(thread)
+    sub_active = bool(sub_row and sub_row.get("state") in subtasks.ACTIVE)
+    has_queued = _has_queued_followup(directory)
+    queued_pending = (not raw_active) and (sub_active or has_queued)
+    effective_active = raw_active or queued_pending
+    phase = "queued" if queued_pending else _safe_live_phase(status, awaiting)
+
+    saved = {}
+    if directory and Path(directory).is_dir():
+        try:
+            saved = W.read(Path(directory) / "session.json") or {}
+        except Exception:
+            saved = {}
+    saved_matches = bool(
+        isinstance(saved, dict)
+        and (not run or not saved.get("run_id") or saved.get("run_id") == run)
+    )
+    diag_run = run or (saved.get("run_id") if saved_matches else None)
+
+    scan_rows = events
+    if scan_rows is None and directory:
+        ev_path = Path(directory) / "events.jsonl"
+        if ev_path.is_file():
+            try:
+                rows, _, _ = event_index.page(ev_path, tail=True, limit=48, background_verify=False)
+                scan_rows = list(reversed(rows))
+            except Exception:
+                scan_rows = []
+    scan_rows = scan_rows or []
+
+    last_action = None
+    recent_actions = []
+    seen_action_keys = set()
+    end_why = None
+    end_status = None
+    last_error = None
+    hit_turn_boundary = False
+    for event in scan_rows:
+        if not isinstance(event, dict):
+            continue
+        act = event.get("act")
+        is_sub = bool(event.get("agent_id") or event.get("childId"))
+        if act in ("tool", "action") and event.get("tool") and _main_event(event, run):
+            state = event.get("state")
+            if not state and "ok" in event:
+                state = "completed" if event["ok"] else "failed"
+            action = dict(tool=event["tool"], state=state, at=event.get("at"))
+            if event.get("action_id"):
+                action.update(actionId=event["action_id"], runId=run)
+            if last_action is None:
+                last_action = dict(action)
+            dedupe_key = event.get("action_id") or (event["tool"], event.get("at"), state)
+            if dedupe_key not in seen_action_keys and len(recent_actions) < 6:
+                seen_action_keys.add(dedupe_key)
+                recent_actions.append(dict(
+                    tool=event["tool"],
+                    state=state,
+                    at=event.get("at"),
+                    **({"actionId": event["action_id"]} if event.get("action_id") else {}),
+                ))
+            continue
+        if is_sub:
+            continue
+        ev_run = event.get("run_id")
+        if diag_run and ev_run and ev_run != diag_run:
+            hit_turn_boundary = True
+            continue
+        if not hit_turn_boundary:
+            if act == "end" and end_status is None:
+                if isinstance(event.get("status"), str) and event["status"].strip():
+                    end_status = event["status"].strip()
+                if isinstance(event.get("why"), str) and event["why"].strip():
+                    end_why = event["why"].strip()
+            elif act == "error" and last_error is None:
+                raw_ev_err = event.get("error") or event.get("text")
+                if isinstance(raw_ev_err, str) and raw_ev_err.strip():
+                    last_error = raw_ev_err.strip()
+            elif act == "user":
+                hit_turn_boundary = True
+
+    outcome = status.get("outcome")
+    if not outcome and saved_matches and isinstance(saved.get("status"), str) and saved["status"].strip():
+        outcome = saved["status"].strip()
+    if not outcome and end_status:
+        outcome = end_status
+    if not outcome and sub_row:
+        sub_res_st = (sub_row.get("result") or {}).get("status") if isinstance(sub_row.get("result"), dict) else None
+        if isinstance(sub_res_st, str) and sub_res_st.strip():
+            outcome = sub_res_st.strip()
+        elif sub_row.get("state") not in subtasks.ACTIVE:
+            outcome = str(sub_row.get("state") or "")
+
+    raw_why = None
+    if saved_matches and isinstance(saved.get("why"), str) and saved["why"].strip():
+        raw_why = saved["why"].strip()
+    elif end_why:
+        raw_why = end_why
+    elif sub_row and isinstance(sub_row.get("reason"), str) and sub_row["reason"].strip():
+        raw_why = sub_row["reason"].strip()
+    why = redact(raw_why[:300]) if raw_why else None
+
+    raw_err = last_error
+    if not raw_err and not effective_active and why:
+        low_out = str(outcome or "").lower()
+        low_st = str(status.get("state") or "").lower()
+        if low_out in {"failed", "error", "interrupted", "stuck", "blocked"} or low_st in {"failed", "error", "interrupted", "stuck"}:
+            raw_err = raw_why
+    error = redact(raw_err[:300]) if raw_err else None
+
+    elapsed_sec = None
+    started = status.get("started")
+    if effective_active:
+        if isinstance(started, (int, float)) and started > 0:
+            elapsed_sec = round(max(0.0, time.time() - float(started)), 1)
+        elif sub_row and isinstance(sub_row.get("created"), (int, float)) and sub_row["created"] > 0:
+            elapsed_sec = round(max(0.0, time.time() - float(sub_row["created"])), 1)
+    else:
+        finished = status.get("finished_at") or status.get("updated")
+        if isinstance(started, (int, float)) and started > 0 and isinstance(finished, (int, float)) and finished >= started:
+            elapsed_sec = round(max(0.0, float(finished) - float(started)), 1)
+
+    subtask_info = None
+    if sub_row:
+        subtask_info = {
+            "id": sub_row.get("id"),
+            "state": sub_row.get("state"),
+            "reason": redact(str(sub_row.get("reason") or "")[:300]),
+        }
+
+    return {
+        "active": effective_active,
+        "phase": phase,
+        "awaitingApproval": awaiting,
+        "pendingApprovals": pending_approvals,
+        "queued": queued_pending,
+        "outcome": redact(str(outcome)[:120]) if outcome else None,
+        "why": why,
+        "error": error,
+        "elapsedSec": elapsed_sec,
+        "lastAction": last_action,
+        "recentActions": list(reversed(recent_actions)) if recent_actions else [],
+        "subtask": subtask_info,
+    }
+
+
 def wait_for_conversations(
     reader_id,
     conversation_ids,
     *,
     timeout_ms=WAIT_CONVERSATIONS_DEFAULT_TIMEOUT_MS,
     wait_all=False,
+    validate_live=None,
 ):
     """事件唤醒等待一组子会话完成或进入待审批/待人工状态（零 Token 消耗，不需模型轮询）。"""
-    from . import permissions
+    from .tools import current_stop
 
     if not isinstance(conversation_ids, list) or not (1 <= len(conversation_ids) <= 8):
         raise W.Problem("invalid_arguments", "conversation_ids 须为 1~8 个会话 ID 列表")
@@ -1027,6 +1233,17 @@ def wait_for_conversations(
     started = time.monotonic()
     deadline = started + (bound_ms / 1000.0)
 
+    def _check_parent_live():
+        stop = current_stop()
+        if stop and stop():
+            return "parent_stopped"
+        if validate_live is not None:
+            try:
+                validate_live()
+            except Exception as exc:
+                return getattr(exc, "code", None) or "parent_stopped"
+        return None
+
     def _snapshot():
         reg = W.registry()
         rows = []
@@ -1034,44 +1251,79 @@ def wait_for_conversations(
             th = (reg.get("threads") or {}).get(cid) or {}
             d = RuntimeView()._resolve_sid(cid)
             st = runtime.status(d) if d else {}
-            run = st.get("run_id")
-            awaiting = bool(run and st.get("active") and permissions.waiting_for_run(run))
-            phase = _safe_live_phase(st, awaiting)
-            done_or_blocked = (not st.get("active")) or phase in {"waiting_approval", "needs_human"}
-            rows.append({
+            diag = _conversation_diagnostics(d, st, th)
+            phase = diag["phase"]
+            done_or_blocked = (not diag["active"]) or phase in {"waiting_approval", "needs_human"}
+            row = {
                 "conversationId": cid,
                 "title": redact(th.get("title") or cid),
                 "engineBinding": th.get("engineBinding"),
                 "livePhase": phase,
-                "active": bool(st.get("active")),
+                "active": diag["active"],
                 "settled": done_or_blocked,
                 "reworkCount": int(th.get("reworkCount") or 0),
                 "supervisorPaused": bool(th.get("supervisorPaused")),
                 "lastDiffSummary": th.get("lastDiffSummary"),
                 "latestReplyPreview": _latest_public_preview(d),
-            })
+            }
+            if diag.get("outcome"):
+                row["outcome"] = diag["outcome"]
+            if diag.get("why"):
+                row["why"] = diag["why"]
+            if diag.get("error"):
+                row["error"] = diag["error"]
+            if diag.get("elapsedSec") is not None:
+                row["elapsedSec"] = diag["elapsedSec"]
+            if diag.get("lastAction"):
+                row["lastAction"] = diag["lastAction"]
+            if diag.get("pendingApprovals"):
+                row["pendingApproval"] = diag["pendingApprovals"][0]
+                row["pendingApprovals"] = diag["pendingApprovals"]
+                if diag["pendingApprovals"][0].get("expiresAt") is not None:
+                    row["expiresAt"] = diag["pendingApprovals"][0]["expiresAt"]
+            if diag.get("subtask"):
+                row["subtask"] = diag["subtask"]
+            rows.append(row)
         return rows
 
     statuses = _snapshot()
     timed_out = False
+    parent_stopped_reason = None
     while True:
-        ready = all(s["settled"] for s in statuses) if wait_all else any(s["settled"] for s in statuses)
+        needs_attention = any(s["livePhase"] in {"waiting_approval", "needs_human"} for s in statuses)
+        ready = (all(s["settled"] for s in statuses) or needs_attention) if wait_all else any(s["settled"] for s in statuses)
         if ready:
+            break
+        parent_stopped_reason = _check_parent_live()
+        if parent_stopped_reason:
             break
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             timed_out = True
             break
         time.sleep(min(0.35, remaining))
+        parent_stopped_reason = _check_parent_live()
+        if parent_stopped_reason:
+            statuses = _snapshot()
+            break
         statuses = _snapshot()
 
-    return {
+    out = {
         "ok": True,
         "timedOut": timed_out,
         "waitAll": bool(wait_all),
         "elapsedMs": int((time.monotonic() - started) * 1000),
         "statuses": statuses,
     }
+    if parent_stopped_reason:
+        out["stopped"] = True
+        out["reason"] = parent_stopped_reason
+    else:
+        attention_phases = [s["livePhase"] for s in statuses if s["livePhase"] in {"waiting_approval", "needs_human"}]
+        if attention_phases:
+            out["needsHumanAttention"] = True
+            out["wakeReason"] = "waiting_approval" if "waiting_approval" in attention_phases else attention_phases[0]
+    return out
 
 
 def _latest_public_preview(directory):
@@ -1283,53 +1535,45 @@ def _run_task(directory, status, events):
     return dict(id=event["id"], title=redact(event["title"]), kind=event["kind"])
 
 
-def _live_progress(reader_id, source_id, directory, events):
-    from . import permissions
-
+def _live_progress(reader_id, source_id, directory, events, *, thread=None):
     # 仅公开本次运行的任务标题与脱敏工具状态，绝不转发参数、命令、输出或思考正文。
     status = runtime.status(directory)
     run = status.get("run_id")
-    awaiting = bool(run and status.get("active") and permissions.waiting_for_run(run))
+    if thread is None:
+        thread = (W.registry().get("threads") or {}).get(source_id)
+    diag = _conversation_diagnostics(directory, status, thread, events=events)
     snapshot = dict(
         state=status.get("state"),
-        active=status["active"],
-        phase=_safe_live_phase(status, awaiting),
-        awaitingApproval=awaiting,
+        active=diag["active"],
+        phase=diag["phase"],
+        awaitingApproval=diag["awaitingApproval"],
     )
     if run:
         snapshot["runId"] = run
-    started = status.get("started")
-    if status.get("active") and isinstance(started, (int, float)) and started > 0:
-        snapshot["elapsedSec"] = round(max(0.0, time.time() - float(started)), 1)
-    events = [row for row in events if _main_event(row, run)]
-    recent_actions = []
-    seen_action_keys = set()
-    for event in events:
-        if event.get("act") not in ("tool", "action") or not event.get("tool"):
-            continue
-        state = event.get("state")
-        if not state and "ok" in event:
-            state = "completed" if event["ok"] else "failed"
-        action = dict(tool=event["tool"], state=state, at=event.get("at"))
-        if event.get("action_id"):
-            action.update(actionId=event["action_id"], runId=run)
-        if "lastAction" not in snapshot:
-            snapshot["lastAction"] = dict(action)
-        dedupe_key = event.get("action_id") or (event["tool"], event.get("at"), state)
-        if dedupe_key not in seen_action_keys and len(recent_actions) < 6:
-            seen_action_keys.add(dedupe_key)
-            recent_actions.append(dict(
-                tool=event["tool"],
-                state=state,
-                at=event.get("at"),
-                **({"actionId": event["action_id"]} if event.get("action_id") else {}),
-            ))
-    if recent_actions:
-        snapshot["recentActions"] = list(reversed(recent_actions))
+    if diag.get("elapsedSec") is not None:
+        snapshot["elapsedSec"] = diag["elapsedSec"]
+    if diag.get("outcome"):
+        snapshot["outcome"] = diag["outcome"]
+    if diag.get("why"):
+        snapshot["why"] = diag["why"]
+    if diag.get("error"):
+        snapshot["error"] = diag["error"]
+    if diag.get("pendingApprovals"):
+        snapshot["pendingApproval"] = diag["pendingApprovals"][0]
+        snapshot["pendingApprovals"] = diag["pendingApprovals"]
+        if diag["pendingApprovals"][0].get("expiresAt") is not None:
+            snapshot["expiresAt"] = diag["pendingApprovals"][0]["expiresAt"]
+    if diag.get("subtask"):
+        snapshot["subtask"] = diag["subtask"]
+    if diag.get("lastAction"):
+        snapshot["lastAction"] = diag["lastAction"]
+    if diag.get("recentActions"):
+        snapshot["recentActions"] = diag["recentActions"]
+    main_events = [row for row in events if _main_event(row, run)]
     checkouts = _checkout_progress(reader_id, source_id, run)
     if checkouts:
         snapshot.update(checkouts)
-        if task := _run_task(directory, status, events):
+        if task := _run_task(directory, status, main_events):
             snapshot["runTask"] = task
     return dict(snapshot, checkedAt=_checked_at())
 
@@ -1357,24 +1601,41 @@ def _latest_reply_offset(path):
     return -1
 
 
-def _wait_for_progress(path, wait_ms):
+def _wait_for_progress(path, wait_ms, *, thread=None, validate_live=None):
     """原生宿主等待：等待目标会话完成当前轮、需要人工介入或产出新公开答复，避免模型用 shell sleep 轮询。"""
-    from . import permissions
+    from . import permissions, subtasks
     from .tools import current_stop
+
+    def _is_queued(dir_path):
+        sub_row = _subtask_row(thread)
+        if sub_row and sub_row.get("state") in subtasks.ACTIVE:
+            return True
+        return _has_queued_followup(dir_path)
+
+    def _parent_stopped():
+        stop = current_stop()
+        if stop and stop():
+            return True
+        if validate_live is not None:
+            try:
+                validate_live()
+            except Exception:
+                return True
+        return False
 
     started = time.monotonic()
     directory = path.parent
     status = runtime.status(directory)
     run = status.get("run_id")
     awaiting = bool(run and status.get("active") and permissions.waiting_for_run(run))
-    if not status.get("active") or awaiting or status.get("state") in {"needs_human", "waiting_approval"}:
-        return dict(waitedMs=0, reason="settled", stillActive=bool(status.get("active")))
+    eff_active = bool(status.get("active")) or _is_queued(directory)
+    if not eff_active or awaiting or status.get("state") in {"needs_human", "waiting_approval"}:
+        return dict(waitedMs=0, reason="settled", stillActive=eff_active)
     initial_reply_offset = _latest_reply_offset(path)
     deadline = started + (wait_ms / 1000.0)
     reason = "timeout"
     while True:
-        stop = current_stop()
-        if stop and stop():
+        if _parent_stopped():
             reason = "stopped"
             break
         remaining = deadline - time.monotonic()
@@ -1382,12 +1643,16 @@ def _wait_for_progress(path, wait_ms):
             reason = "timeout"
             break
         time.sleep(min(0.25, remaining))
+        if _parent_stopped():
+            reason = "stopped"
+            break
         status = runtime.status(directory)
         run = status.get("run_id")
-        if not status.get("active"):
+        eff_active = bool(status.get("active")) or _is_queued(directory)
+        if not eff_active:
             reason = "completed"
             break
-        awaiting = bool(run and permissions.waiting_for_run(run))
+        awaiting = bool(run and status.get("active") and permissions.waiting_for_run(run))
         if awaiting or status.get("state") in {"needs_human", "waiting_approval"}:
             reason = "waiting_human"
             break
@@ -1395,15 +1660,16 @@ def _wait_for_progress(path, wait_ms):
             reason = "new_reply"
             break
     status = runtime.status(directory)
+    eff_active = bool(status.get("active")) or _is_queued(directory)
     return dict(
         waitedMs=int(round((time.monotonic() - started) * 1000)),
         reason=reason,
-        stillActive=bool(status.get("active")),
+        stillActive=eff_active,
     )
 
 
 def read(reader_id, conversation_id=None, *, before=None, generation=None, position=None, offset=0,
-         inherited=False, cross_project=False, wait_ms=0):
+         inherited=False, cross_project=False, wait_ms=0, validate_live=None):
     if type(cross_project) is not bool:
         raise W.Problem("invalid_arguments", "cross_project 必须是布尔值")
     if type(wait_ms) is not int or wait_ms < 0 or wait_ms > MAX_WAIT_MS:
@@ -1414,11 +1680,7 @@ def read(reader_id, conversation_id=None, *, before=None, generation=None, posit
         conversation_id = (projects.conversation(reader_id).get("forkOf") or {}).get("conversationId")
     if not isinstance(conversation_id, str):
         _denied()
-    is_self = (not inherited) and (conversation_id == reader_id)
-    if is_self:
-        source, origin = _reader(W.registry(), reader_id), None
-    else:
-        source, origin = _pair(reader_id, conversation_id, inherited=inherited, cross_project=cross_project)
+    source, origin = _pair(reader_id, conversation_id, inherited=inherited, cross_project=cross_project)
     if (before is not None and (type(before) is not int or before < 0 or position is not None)
             or position is not None and (type(position) is not int or position < 0)
             or type(offset) is not int or offset < 0 or (offset and position is None)
@@ -1432,12 +1694,12 @@ def read(reader_id, conversation_id=None, *, before=None, generation=None, posit
     path = _directory(conversation_id) / "events.jsonl"
     wait_info = None
     if wait_ms > 0 and not inherited and before is None and position is None:
-        wait_info = _wait_for_progress(path, wait_ms)
+        wait_info = _wait_for_progress(path, wait_ms, thread=source, validate_live=validate_live)
     latest = (
         not inherited
         and before is None
         and position is None
-        and (is_self or bool(source.get("projectId")) or cross_project or wait_ms > 0 or bool(source.get("handoffFrom")) or bool(source.get("subtaskOf")))
+        and (bool(source.get("projectId")) or cross_project or wait_ms > 0 or bool(source.get("handoffFrom")) or bool(source.get("subtaskOf")))
     )
     events = []
     turns = []
@@ -1453,7 +1715,7 @@ def read(reader_id, conversation_id=None, *, before=None, generation=None, posit
             raise W.Problem("history_changed", "源记录已变化，请重新定位", 409)
         generation = meta["generation"]
         if latest:
-            events.extend(row for row in reversed(rows) if row.get("act") in ("tool", "action", "task_input"))
+            events.extend(row for row in reversed(rows) if row.get("act") in ("tool", "action", "task_input", "end", "error", "user"))
         for row in reversed(timeline_events(path, rows, meta)):
             pos = row["sourceOffset"]
             if position is not None and pos != position:
@@ -1479,11 +1741,8 @@ def read(reader_id, conversation_id=None, *, before=None, generation=None, posit
         before = next_before
     if position is not None and not turns:
         raise W.Problem("history_missing", "该位置没有公开正文", 410)
-    progress = _live_progress(reader_id, conversation_id, path.parent, events) if latest else None
-    if is_self:
-        source, relation = _reader(W.registry(), reader_id), None
-    else:
-        source, relation = _pair(reader_id, conversation_id, inherited=inherited, cross_project=cross_project)
+    progress = _live_progress(reader_id, conversation_id, path.parent, events, thread=source) if latest else None
+    source, relation = _pair(reader_id, conversation_id, inherited=inherited, cross_project=cross_project)
     if relation != origin:
         _denied()
     earlier = (source.get("forkOf") or {}).get("conversationId") if origin else None

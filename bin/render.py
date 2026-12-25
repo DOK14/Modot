@@ -25,9 +25,16 @@ import html
 import io
 import json
 import re
+import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+APP = Path(__file__).resolve().parent.parent
+if str(APP) not in sys.path:
+    sys.path.insert(0, str(APP))
+
+from loop import paths as _PATHS  # noqa: E402
+
+ROOT = _PATHS.data_root()
 
 # 工具名 → 人话（查不到就用原名，别硬编）
 TOOL_ZH = {
@@ -388,10 +395,11 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;
 
 
 def main() -> int:
+    data_root = _PATHS.data_root()
     ap = argparse.ArgumentParser()
-    ap.add_argument("--trace", default=str(ROOT / "runs" / "loop-real.jsonl"))
+    ap.add_argument("--trace", default=str(data_root / "runs" / "loop-real.jsonl"))
     ap.add_argument("--benni", default="")
-    ap.add_argument("--out", default=str(ROOT / "runs" / "report.html"))
+    ap.add_argument("--out", default=str(data_root / "runs" / "report.html"))
     ap.add_argument("--all", action="store_true", help="渲染全部运行，不只最后一次")
     a = ap.parse_args()
 

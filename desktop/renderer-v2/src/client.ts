@@ -133,11 +133,32 @@ export class APIError extends Error {
   }
 }
 const storageKey = "workbench-v2-pending";
+const SETTLED_RECEIPT_TTL_MS = 10 * 60_000;
+const STALE_MISSING_RECEIPT_MS = 60_000;
 // 本地保留的操作索引。
 // `id` 用于服务端查原回执，`sendKey` 关联发送草稿，`createdAt` 是本地记录创建的 Unix 毫秒。
-type Receipt = { id: string; state: string; path?: string; createdAt?: number; sendKey?: string };
+type Receipt = { id: string; state: string; path?: string; createdAt?: number; updatedAt?: number; sendKey?: string };
+export type ReconciledReceipt = {
+  id: string;
+  path?: string;
+  conversationId?: string;
+  state: "failed" | "completed" | "unknown";
+};
 type Reply = Awaited<ReturnType<Window["workbench"]["request"]>>;
 const inFlight = new Set<string>();
+
+export function extractConversationIdFromPath(path?: string): string | undefined {
+  if (!path) return undefined;
+  const clean = path.split("?", 1)[0];
+  const match = clean.match(/^\/api\/v2\/conversations\/threads\/([^/]+)(?:\/|$)/);
+  if (!match) return undefined;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return match[1];
+  }
+}
+
 // 从本地保留数据恢复待确认或可核对的操作，只接纳结构有效的记录。
 function receipts(): Record<string, Receipt> {
   try {
@@ -159,7 +180,8 @@ function receipts(): Record<string, Receipt> {
           id: value.id,
           state: "state" in value ? String(value.state) : "unknown",
           path: "path" in value ? String(value.path).slice(0, 2048) : undefined,
-          createdAt: "createdAt" in value ? Number(value.createdAt) : undefined,
+          createdAt: "createdAt" in value && Number.isFinite(Number(value.createdAt)) ? Number(value.createdAt) : undefined,
+          updatedAt: "updatedAt" in value && Number.isFinite(Number(value.updatedAt)) ? Number(value.updatedAt) : undefined,
           sendKey: "sendKey" in value && typeof value.sendKey === "string" ? value.sendKey : undefined,
         };
       else throw Error("invalid receipt row");
@@ -337,12 +359,34 @@ export async function api<T = any>(
   if (queuedSend && requestId) trackFollowup(decodeURIComponent(queuedSend[1]), requestId, true);
   return result.body as T;
 }
+export function clearPendingReceipt(operationId: string) {
+  if (!operationId || inFlight.has(operationId)) return;
+  let saved: Record<string, Receipt>;
+  try {
+    saved = receipts();
+  } catch {
+    return;
+  }
+  let changed = false;
+  for (const [key, row] of Object.entries(saved)) {
+    if (row.id === operationId) {
+      delete saved[key];
+      changed = true;
+    }
+  }
+  if (changed) {
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(saved));
+    } catch {}
+  }
+}
 // The renderer keeps receipt IDs only. Text, dispatch and cancellation come from the original operation.
 export function followupIds(owner: string): string[] {
   const ids = loadJSON<unknown>("followup-receipts:" + owner, []);
   return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string") : [];
 }
 export function trackFollowup(owner: string, id: string, retain: boolean) {
+  if (!retain) clearPendingReceipt(id);
   const ids = followupIds(owner);
   if (ids.includes(id) === retain) return;
   saveJSON("followup-receipts:" + owner, retain ? [...ids, id] : ids.filter(x => x !== id));
@@ -361,8 +405,8 @@ function isLegacyAtlasReceipt(row: Receipt) {
   return /^\/api\/v2\/conversations\/threads\/[^/]+\/atlas-preview\/(sidecar|baseline|publish)$/.test(path);
 }
 
-// 批量核对已登记且已离开当前发送栈的请求，根据后端事实更新本地回执。
-async function reconcileStoredReceipts(sealMissing: boolean): Promise<string[]> {
+// 批量核对已登记且已离开当前发送栈的请求，根据后端事实更新本地回执，并按 TTL 清理已终态/孤立项防止堆积。
+async function reconcileStoredReceipts(sealMissing: boolean): Promise<ReconciledReceipt[]> {
   const stored = receipts();
   const pending = Object.entries(stored)
     .filter(([, row]) => outstanding(row) && !inFlight.has(row.id))
@@ -371,12 +415,23 @@ async function reconcileStoredReceipts(sealMissing: boolean): Promise<string[]> 
     ? await operationStates(pending.map(([, row]) => row.id), sealMissing)
     : {};
   const saved = pending.length ? receipts() : stored;
-  const notes: string[] = [];
+  const records: ReconciledReceipt[] = [];
+  const staleMissing: Array<[string, Receipt]> = [];
+  const now = Date.now();
   let changed = false;
   for (const [key, row] of Object.entries(saved)) {
-    if (row.state === "confirmed" && isLegacyAtlasReceipt(row) && !inFlight.has(row.id)) {
+    if (inFlight.has(row.id)) continue;
+    if (row.state === "confirmed" && isLegacyAtlasReceipt(row)) {
       delete saved[key];
       changed = true;
+      continue;
+    }
+    if ((row.state === "confirmed" || row.state === "notified")) {
+      const settledAt = row.updatedAt ?? row.createdAt ?? 0;
+      if (now - settledAt >= SETTLED_RECEIPT_TTL_MS) {
+        delete saved[key];
+        changed = true;
+      }
     }
   }
   for (const [key, original] of pending) {
@@ -384,27 +439,77 @@ async function reconcileStoredReceipts(sealMissing: boolean): Promise<string[]> 
     // 核对期间可能有新发送或回执替换，只能更新仍对应原请求且不在传输中的那一项。
     if (row?.id !== original.id || !outstanding(row) || inFlight.has(row.id)) continue;
     const state = states[row.id];
+    const conversationId = extractConversationIdFromPath(row.path);
     if (state === "failed" || state === "not_dispatched") {
-      if (state === "failed") notes.push("原请求失败，请查看对应会话：" + (row.path || row.id));
+      if (state === "failed") records.push({ id: row.id, path: row.path, conversationId, state: "failed" });
       delete saved[key];
     } else if (state === "completed") {
       if (row.state === "queued" || isLegacyAtlasReceipt(row)) delete saved[key];
       else {
         row.state = "confirmed";
-        notes.push("原请求已确认收讫，请查看对应会话的实际进度：" + (row.path || row.id));
+        row.updatedAt = now;
+        records.push({ id: row.id, path: row.path, conversationId, state: "completed" });
       }
     } else if (state === "unknown" && !sealMissing) {
       row.state = "notified";
-      notes.push("请求结果未知，系统不会自动重放：" + (row.path || row.id) + "（回执 " + row.id + "）");
+      row.updatedAt = now;
+      records.push({ id: row.id, path: row.path, conversationId, state: "unknown" });
+    } else if (state === undefined) {
+      if (sealMissing) {
+        delete saved[key];
+      } else if (now - (row.createdAt ?? 0) >= STALE_MISSING_RECEIPT_MS) {
+        staleMissing.push([key, row]);
+        continue;
+      } else {
+        continue;
+      }
     } else continue;
     changed = true;
   }
   if (changed) localStorage.setItem(storageKey, JSON.stringify(saved));
-  return notes;
+  // 超过 60s 仍不存在于后端的孤立回执自动封口清理，防止长期堆积触达 256 上限锁死写操作。
+  if (staleMissing.length) {
+    let sealedStates: Record<string, string> = {};
+    let sealedOk = false;
+    try {
+      sealedStates = await operationStates(staleMissing.map(([, row]) => row.id), true);
+      sealedOk = true;
+    } catch {
+      // 后端不可达时不误删，留待下次重试
+    }
+    if (sealedOk) {
+      const latest = receipts();
+      const sealedAt = Date.now();
+      let sealedChanged = false;
+      for (const [key, original] of staleMissing) {
+        const row = latest[key];
+        if (row?.id !== original.id || !outstanding(row) || inFlight.has(row.id)) continue;
+        const sealed = sealedStates[row.id];
+        const conversationId = extractConversationIdFromPath(row.path);
+        if (!sealed || sealed === "not_dispatched" || sealed === "failed") {
+          if (sealed === "failed") {
+            records.push({ id: row.id, path: row.path, conversationId, state: "failed" });
+          }
+          delete latest[key];
+          sealedChanged = true;
+        } else if (sealed === "completed") {
+          if (row.state === "queued" || isLegacyAtlasReceipt(row)) delete latest[key];
+          else {
+            row.state = "confirmed";
+            row.updatedAt = sealedAt;
+            records.push({ id: row.id, path: row.path, conversationId, state: "completed" });
+          }
+          sealedChanged = true;
+        }
+      }
+      if (sealedChanged) localStorage.setItem(storageKey, JSON.stringify(latest));
+    }
+  }
+  return records;
 }
 
 // 应用重载后只核对原请求是否确已处理，拒绝并发重复核对。
-export async function reconcileReceipts(): Promise<string[]> {
+export async function reconcileReceipts(): Promise<ReconciledReceipt[]> {
   if (reconciling) return [];
   reconciling = true;
   try {

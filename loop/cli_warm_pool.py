@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -42,11 +43,27 @@ _MODEL_EFFORT_RE = re.compile(
 
 
 def process_ram_mb(pid: int | None) -> float:
-    """轻量读取单个进程常驻内存（MB，不派生子进程，<0.1ms）；无法读取时返回 0.0。"""
+    """轻量读取单个进程常驻内存（MB）；无法读取时返回 0.0。"""
     if not pid or int(pid) <= 0:
         return 0.0
     pid_i = int(pid)
-    if os.name == "nt":
+    if sys.platform == "darwin":
+        try:
+            r = subprocess.run(
+                ["ps", "-o", "rss=", "-p", str(pid_i)],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+            )
+            if r.returncode == 0 and (r.stdout or "").strip():
+                first = r.stdout.strip().splitlines()[0].strip()
+                rss_kb = int(first)
+                if rss_kb > 0:
+                    return round(rss_kb / 1024.0, 1)
+        except Exception:
+            return 0.0
+        return 0.0
+    if sys.platform == "win32" or os.name == "nt":
         try:
             import ctypes
             from ctypes import wintypes
@@ -90,6 +107,334 @@ def process_ram_mb(pid: int | None) -> float:
     except Exception:
         pass
     return 0.0
+
+
+class _WarmAbortedError(RuntimeError):
+    """暖会话在冷启/握手阶段被用户停止或外部中止。"""
+
+
+class _WinProcessJob:
+    """Windows 作业对象（Job Object）：确保暖进程优雅退出或强杀后，所有残留孙进程均被原子清理。"""
+
+    def __init__(self, handle: int) -> None:
+        self._handle: int | None = handle
+        self._lock = threading.Lock()
+
+    def terminate_and_close(self) -> None:
+        with self._lock:
+            h = self._handle
+            self._handle = None
+        if not h:
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            k32 = ctypes.windll.kernel32
+            k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+            k32.TerminateJobObject.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+            try:
+                k32.TerminateJobObject(h, 1)
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            pass
+
+
+def _attach_win_job(proc: subprocess.Popen | None) -> _WinProcessJob | None:
+    """Windows 下为暖进程绑定独立 Job Object（支持嵌套 Job）；不可用或 mock 进程时安全返回 None。"""
+    if not CE.IS_WINDOWS or proc is None:
+        return None
+    proc_handle = getattr(proc, "_handle", None)
+    proc_pid = getattr(proc, "pid", None)
+    if not isinstance(proc_pid, int) or proc_pid <= 0:
+        return None
+    if not isinstance(proc_handle, int) or proc_handle <= 0:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", _IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        JOB_OBJECT_EXTENDED_LIMIT_INFO = 9
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+
+        k32 = ctypes.windll.kernel32
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k32.SetInformationJobObject.restype = wintypes.BOOL
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k32.AssignProcessToJobObject.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+
+        job_h = k32.CreateJobObjectW(None, None)
+        if not job_h:
+            return None
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok_set = k32.SetInformationJobObject(
+            job_h,
+            JOB_OBJECT_EXTENDED_LIMIT_INFO,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        )
+        ok_assign = bool(ok_set) and bool(k32.AssignProcessToJobObject(job_h, wintypes.HANDLE(proc_handle)))
+        if not ok_assign:
+            k32.CloseHandle(job_h)
+            return None
+        return _WinProcessJob(int(job_h))
+    except Exception:
+        return None
+
+
+def _snapshot_win_descendants(root_pid: int | None) -> list[int]:
+    """Windows 下零子进程采样指定 PID 的全部后代进程 PID，供优雅退出后的兜底回收。"""
+    if not CE.IS_WINDOWS or not isinstance(root_pid, int) or root_pid <= 0:
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        TH32CS_SNAPPROCESS = 0x00000002
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+        class _PE32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        k32 = ctypes.windll.kernel32
+        snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if snap == INVALID_HANDLE_VALUE or not snap:
+            return []
+        children_map: dict[int, list[int]] = {}
+        try:
+            pe = _PE32W()
+            pe.dwSize = ctypes.sizeof(pe)
+            if k32.Process32FirstW(snap, ctypes.byref(pe)):
+                while True:
+                    children_map.setdefault(int(pe.th32ParentProcessID), []).append(int(pe.th32ProcessID))
+                    if not k32.Process32NextW(snap, ctypes.byref(pe)):
+                        break
+        finally:
+            k32.CloseHandle(snap)
+        out: list[int] = []
+        queue_p = list(children_map.get(root_pid, ()))
+        seen: set[int] = {root_pid, os.getpid()}
+        while queue_p and len(out) < 128:
+            cur = queue_p.pop(0)
+            if cur in seen or cur <= 0:
+                continue
+            seen.add(cur)
+            out.append(cur)
+            for ch in children_map.get(cur, ()):
+                if ch not in seen:
+                    queue_p.append(ch)
+        return out
+    except Exception:
+        return []
+
+
+def _reap_process_tree(
+    proc: subprocess.Popen | None,
+    *,
+    win_job: _WinProcessJob | None = None,
+    pre_exit_descendants: list[int] | None = None,
+) -> None:
+    """即使父进程在 `graceful=True` 下先行退出，也彻底清理残留孙进程（POSIX 进程组 / Windows Job Object + 后代兜底）。"""
+    pid = getattr(proc, "pid", None) if proc is not None else None
+    pid_i = pid if isinstance(pid, int) and pid > 0 else 0
+
+    if proc is not None:
+        try:
+            if proc.poll() is None:
+                CE._kill_process_tree(proc)
+        except Exception:
+            pass
+
+    if CE.IS_WINDOWS:
+        if win_job is not None:
+            win_job.terminate_and_close()
+        elif pre_exit_descendants:
+            for dpid in pre_exit_descendants:
+                if not isinstance(dpid, int) or dpid <= 0 or dpid == os.getpid():
+                    continue
+                try:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(dpid)],
+                        capture_output=True,
+                        timeout=2.0,
+                        creationflags=CE._CREATE_NO_WINDOW,
+                    )
+                except Exception:
+                    pass
+    elif pid_i and pid_i != os.getpid() and hasattr(os, "killpg"):
+        # POSIX 下暖进程均以 `start_new_session=True` 启动（pgid == proc.pid），
+        # 父进程已退时按进程组清理所有残留孙进程（如 modot_mcp_server 或后台守护）。
+        try:
+            os.killpg(pid_i, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+
+class _WarmSlotReservation:
+    """冷启动与握手期间的占位槽位：在持 `self._lock` 时先插入，防止 max_sessions / exclusive_cwd TOCTOU 及停止盲区。"""
+
+    def __init__(
+        self,
+        *,
+        engine_id: str,
+        conversation_id: str,
+        cwd: str,
+        norm_cwd: str,
+        model: str,
+        external_session_id: str = "",
+    ) -> None:
+        self.engine_id = engine_id
+        self.conversation_id = conversation_id
+        self.fingerprint: tuple[Any, ...] = ()
+        self.cwd = cwd
+        self.norm_cwd = norm_cwd
+        self.model = model
+        self.external_session_id = str(external_session_id or "")
+        self.warm_mcp_token = ""
+        self.active_turn_id = ""
+        self.cleanup_hooks: list[Callable[[], None]] = []
+        self.temp_files: list[Path] = []
+        self.proc: subprocess.Popen | None = None
+        self._win_job: _WinProcessJob | None = None
+        self.session: Any = None
+        now = time.monotonic()
+        self.created_at = now
+        self.last_active_at = now
+        self.turns_served = 0
+        self.busy = True
+        self.closed = False
+        self._close_lock = threading.Lock()
+        self.abort_event = threading.Event()
+
+    def is_alive(self) -> bool:
+        if self.closed:
+            return False
+        if self.session is not None:
+            return bool(self.session.is_alive())
+        if self.proc is not None:
+            return self.proc.poll() is None
+        return True
+
+    def attach_proc(
+        self,
+        proc: subprocess.Popen,
+        *,
+        win_job: _WinProcessJob | None = None,
+    ) -> bool:
+        """Popen 返回后立即绑定进程句柄；若期间已被中止则立刻强杀并返回 False。"""
+        with self._close_lock:
+            if self.closed or self.abort_event.is_set():
+                aborted = True
+            else:
+                self.proc = proc
+                self._win_job = win_job
+                aborted = False
+        if aborted:
+            _reap_process_tree(proc, win_job=win_job, pre_exit_descendants=_snapshot_win_descendants(getattr(proc, "pid", None)))
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+            return False
+        return True
+
+    def attach_session(self, sess: Any) -> bool:
+        """真实会话对象构建后立即挂接，确保握手阶段 `abort_session` 可直接唤醒并终止。"""
+        with self._close_lock:
+            if self.closed or self.abort_event.is_set():
+                aborted = True
+            else:
+                self.session = sess
+                self.proc = sess.proc
+                aborted = False
+        if aborted:
+            try:
+                sess.close(graceful=False)
+            except Exception:
+                pass
+            return False
+        return True
+
+    def close(self, *, graceful: bool = False) -> None:
+        with self._close_lock:
+            if self.closed:
+                return
+            self.closed = True
+            self.abort_event.set()
+            sess = self.session
+            proc = self.proc
+            win_job = self._win_job
+            self._win_job = None
+        if sess is not None:
+            try:
+                sess.close(graceful=False)
+            except Exception:
+                pass
+        elif proc is not None:
+            pre_desc = _snapshot_win_descendants(getattr(proc, "pid", None))
+            _reap_process_tree(proc, win_job=win_job, pre_exit_descendants=pre_desc)
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+        elif win_job is not None:
+            win_job.terminate_and_close()
 
 
 def build_agy_warm_command(
@@ -422,6 +767,8 @@ class StreamJsonWarmSession:
         temp_files: list[Path],
         format_turn_payload: Callable[[str], str],
         external_session_id: str = "",
+        abort_event: threading.Event | None = None,
+        win_job: _WinProcessJob | None = None,
     ) -> None:
         self.engine_id = engine_id
         self.conversation_id = conversation_id
@@ -430,6 +777,7 @@ class StreamJsonWarmSession:
         self.model = model
         self.norm_cwd = CE._norm_dir(cwd) if cwd else ""
         self.proc = proc
+        self._win_job = win_job if win_job is not None else _attach_win_job(proc)
         self.warm_mcp_token = warm_mcp_token
         self.cleanup_hooks = list(cleanup_hooks)
         self.temp_files = list(temp_files)
@@ -442,7 +790,7 @@ class StreamJsonWarmSession:
         self.busy = False
         self.closed = False
         self._close_lock = threading.Lock()
-        self.abort_event = threading.Event()
+        self.abort_event = abort_event if abort_event is not None else threading.Event()
         self.stdout_queue: queue.Queue[str | None] = queue.Queue(maxsize=_STDOUT_QUEUE_MAXSIZE)
         self.stderr_tail: list[str] = []
         self._t_out = threading.Thread(
@@ -521,6 +869,7 @@ class StreamJsonWarmSession:
                 return
             self.closed = True
             self.abort_event.set()
+            pre_desc = _snapshot_win_descendants(getattr(self.proc, "pid", None)) if self._win_job is None else []
             try:
                 if graceful and self.proc.poll() is None and self.proc.stdin is not None:
                     try:
@@ -531,8 +880,9 @@ class StreamJsonWarmSession:
                         self.proc.wait(timeout=1.5)
                     except subprocess.TimeoutExpired:
                         pass
-                if self.proc.poll() is None:
-                    CE._kill_process_tree(self.proc)
+                # 即使 graceful=True 且父 CLI 已先退出，也要按进程组 / Windows Job 清理残留孙进程
+                _reap_process_tree(self.proc, win_job=self._win_job, pre_exit_descendants=pre_desc)
+                self._win_job = None
             finally:
                 if self.proc.stdin is not None:
                     try:
@@ -594,7 +944,7 @@ class StreamJsonWarmPool:
         self._max_override = max_sessions
         self._reap_interval = float(reap_interval_sec if reap_interval_sec is not None else _DEFAULT_REAP_INTERVAL_SEC)
         self._lock = threading.Lock()
-        self._sessions: dict[str, StreamJsonWarmSession] = {}
+        self._sessions: dict[str, StreamJsonWarmSession | _WarmSlotReservation] = {}
         self._conv_locks: dict[str, threading.Lock] = {}
         self._reaper_stop = threading.Event()
         self._reaper_thread: threading.Thread | None = None
@@ -673,7 +1023,10 @@ class StreamJsonWarmPool:
         mcp_endpoint: str,
         mcp_groups: list[str],
         extra_read_dirs: list[str],
+        reservation: _WarmSlotReservation | None = None,
     ) -> StreamJsonWarmSession:
+        if reservation is not None and (reservation.abort_event.is_set() or reservation.closed):
+            raise _WarmAbortedError(f"{self.engine_id} warm spawn aborted before Popen")
         warm_token = ""
         mcp_cmd: list[str] | None = None
         mcp_env: dict[str, str] | None = None
@@ -697,6 +1050,7 @@ class StreamJsonWarmPool:
 
         temp_files: list[Path] = []
         cleanup_hooks: list[Callable[[], None]] = []
+        win_job: _WinProcessJob | None = None
         try:
             argv = self.spec.build_command(
                 exe,
@@ -711,6 +1065,11 @@ class StreamJsonWarmPool:
                 cleanup_hooks=cleanup_hooks,
                 extra_read_dirs=extra_read_dirs,
             )
+            if reservation is not None:
+                reservation.cleanup_hooks = list(cleanup_hooks)
+                reservation.temp_files = list(temp_files)
+                if reservation.abort_event.is_set() or reservation.closed:
+                    raise _WarmAbortedError(f"{self.engine_id} warm spawn aborted before Popen")
             extra = dict(self.spec.extra_env)
             extra["MODOT_CONVERSATION_ID"] = conversation_id
             env = CE.ensure_subprocess_env(exe, extra_env=extra)
@@ -725,9 +1084,16 @@ class StreamJsonWarmPool:
                 errors="replace",
                 bufsize=1,
                 env=env,
+                start_new_session=(not CE.IS_WINDOWS),
                 creationflags=CE._CREATE_NO_WINDOW,
             )
+            win_job = _attach_win_job(proc)
+            if reservation is not None and not reservation.attach_proc(proc, win_job=win_job):
+                win_job = None
+                raise _WarmAbortedError(f"{self.engine_id} warm spawn aborted after Popen")
         except Exception:
+            if win_job is not None:
+                win_job.terminate_and_close()
             if warm_token:
                 CE.revoke_mcp_session_token(warm_token)
             for hook in reversed(cleanup_hooks):
@@ -742,7 +1108,7 @@ class StreamJsonWarmPool:
                     pass
             raise
 
-        return StreamJsonWarmSession(
+        sess = StreamJsonWarmSession(
             engine_id=self.engine_id,
             conversation_id=conversation_id,
             fingerprint=fingerprint,
@@ -754,7 +1120,12 @@ class StreamJsonWarmPool:
             temp_files=temp_files,
             format_turn_payload=self.spec.format_turn_payload,
             external_session_id=resume_session_id,
+            abort_event=(reservation.abort_event if reservation is not None else None),
+            win_job=win_job,
         )
+        if reservation is not None and not reservation.attach_session(sess):
+            raise _WarmAbortedError(f"{self.engine_id} warm spawn aborted")
+        return sess
 
     def _acquire_or_prepare(
         self,
@@ -762,20 +1133,25 @@ class StreamJsonWarmPool:
         conversation_id: str,
         run_id: str,
         fingerprint: tuple[Any, ...],
+        cwd: str,
         norm_cwd: str,
+        model: str,
         resume_session_id: str,
         permission_mode: str,
         mcp_groups: list[str],
-    ) -> tuple[StreamJsonWarmSession | None, list[StreamJsonWarmSession], str]:
-        to_close: list[StreamJsonWarmSession] = []
+    ) -> tuple[StreamJsonWarmSession | None, _WarmSlotReservation | None, list[StreamJsonWarmSession | _WarmSlotReservation], str]:
+        to_close: list[StreamJsonWarmSession | _WarmSlotReservation] = []
         with self._lock:
             existing = self._sessions.get(conversation_id)
             if existing is not None:
                 sid_ok = (
-                    (bool(resume_session_id) and existing.external_session_id == resume_session_id)
-                    or ((not resume_session_id) and existing.turns_served == 0)
+                    isinstance(existing, StreamJsonWarmSession)
+                    and (
+                        (bool(resume_session_id) and existing.external_session_id == resume_session_id)
+                        or ((not resume_session_id) and existing.turns_served == 0)
+                    )
                 )
-                if existing.is_alive() and existing.fingerprint == fingerprint and sid_ok:
+                if isinstance(existing, StreamJsonWarmSession) and existing.is_alive() and existing.fingerprint == fingerprint and sid_ok:
                     existing.busy = True
                     existing.abort_event.clear()
                     existing.last_active_at = time.monotonic()
@@ -787,7 +1163,7 @@ class StreamJsonWarmPool:
                             permission_mode=permission_mode,
                             groups=mcp_groups,
                         )
-                    return existing, [], ""
+                    return existing, None, [], ""
                 self._sessions.pop(conversation_id, None)
                 to_close.append(existing)
 
@@ -795,7 +1171,7 @@ class StreamJsonWarmPool:
                 for other_cid, other in list(self._sessions.items()):
                     if other_cid != conversation_id and other.norm_cwd == norm_cwd:
                         if other.busy:
-                            return None, to_close, "cwd_busy"
+                            return None, None, to_close, "cwd_busy"
                         self._sessions.pop(other_cid, None)
                         to_close.append(other)
 
@@ -803,12 +1179,24 @@ class StreamJsonWarmPool:
             while len(self._sessions) >= limit:
                 idle_cands = [s for s in self._sessions.values() if not s.busy]
                 if not idle_cands:
-                    return None, to_close, "pool_full"
+                    return None, None, to_close, "pool_full"
                 victim = min(idle_cands, key=lambda s: s.last_active_at)
                 self._sessions.pop(victim.conversation_id, None)
                 to_close.append(victim)
 
-        return None, to_close, ""
+            # 持锁原子占位，防止并发冷启绕过 max_sessions / exclusive_cwd 并消除启动期 abort 盲区
+            reservation = _WarmSlotReservation(
+                engine_id=self.engine_id,
+                conversation_id=conversation_id,
+                cwd=cwd,
+                norm_cwd=norm_cwd,
+                model=model,
+                external_session_id=resume_session_id,
+            )
+            self._sessions[conversation_id] = reservation
+            self._ensure_reaper()
+
+        return None, reservation, to_close, ""
 
     def run_turn_stream(
         self,
@@ -843,13 +1231,16 @@ class StreamJsonWarmPool:
         conv_lock = self._conv_lock(cid)
         conv_lock.acquire()
         sess: StreamJsonWarmSession | None = None
+        reservation: _WarmSlotReservation | None = None
         completed_cleanly = False
         try:
-            sess, to_close, fallback_reason = self._acquire_or_prepare(
+            sess, reservation, to_close, fallback_reason = self._acquire_or_prepare(
                 conversation_id=cid,
                 run_id=run_id,
                 fingerprint=fingerprint,
+                cwd=cwd_str,
                 norm_cwd=norm_cwd,
+                model=eff_model,
                 resume_session_id=resume_session_id,
                 permission_mode=pm,
                 mcp_groups=groups,
@@ -866,24 +1257,36 @@ class StreamJsonWarmPool:
 
             warm_hit = sess is not None
             if sess is None:
-                sess = self._spawn_session(
-                    conversation_id=cid,
-                    run_id=run_id,
-                    fingerprint=fingerprint,
-                    exe=exe,
-                    cwd=cwd_str,
-                    model=eff_model,
-                    effort=eff_effort,
-                    permission_mode=pm,
-                    resume_session_id=resume_session_id,
-                    mcp_endpoint=mcp_endpoint,
-                    mcp_groups=groups,
-                    extra_read_dirs=extras,
-                )
+                try:
+                    sess = self._spawn_session(
+                        conversation_id=cid,
+                        run_id=run_id,
+                        fingerprint=fingerprint,
+                        exe=exe,
+                        cwd=cwd_str,
+                        model=eff_model,
+                        effort=eff_effort,
+                        permission_mode=pm,
+                        resume_session_id=resume_session_id,
+                        mcp_endpoint=mcp_endpoint,
+                        mcp_groups=groups,
+                        extra_read_dirs=extras,
+                        reservation=reservation,
+                    )
+                except _WarmAbortedError:
+                    yield json.dumps({"_modot_warm_end": True, "aborted": True}, ensure_ascii=False)
+                    return
                 sess.busy = True
                 with self._lock:
-                    self._sessions[cid] = sess
-                    self._ensure_reaper()
+                    if reservation is not None and (self._sessions.get(cid) is not reservation or reservation.abort_event.is_set()):
+                        aborted_mid = True
+                    else:
+                        self._sessions[cid] = sess
+                        self._ensure_reaper()
+                        aborted_mid = False
+                if aborted_mid:
+                    yield json.dumps({"_modot_warm_end": True, "aborted": True}, ensure_ascii=False)
+                    return
 
             try:
                 sess.write_turn(prompt)
@@ -891,29 +1294,58 @@ class StreamJsonWarmPool:
                 if not warm_hit:
                     raise
                 broken = sess
-                with self._lock:
-                    if self._sessions.get(cid) is broken:
-                        self._sessions.pop(cid, None)
-                broken.close(graceful=False)
-                warm_hit = False
-                sess = self._spawn_session(
+                respawn_resv = _WarmSlotReservation(
+                    engine_id=self.engine_id,
                     conversation_id=cid,
-                    run_id=run_id,
-                    fingerprint=fingerprint,
-                    exe=exe,
                     cwd=cwd_str,
+                    norm_cwd=norm_cwd,
                     model=eff_model,
-                    effort=eff_effort,
-                    permission_mode=pm,
-                    resume_session_id=resume_session_id or broken.external_session_id,
-                    mcp_endpoint=mcp_endpoint,
-                    mcp_groups=groups,
-                    extra_read_dirs=extras,
+                    external_session_id=resume_session_id or broken.external_session_id,
                 )
+                with self._lock:
+                    if broken.abort_event.is_set():
+                        self._sessions.pop(cid, None)
+                        respawn_aborted = True
+                    else:
+                        self._sessions[cid] = respawn_resv
+                        respawn_aborted = False
+                broken.close(graceful=False)
+                sess = None
+                reservation = respawn_resv
+                if respawn_aborted:
+                    yield json.dumps({"_modot_warm_end": True, "aborted": True}, ensure_ascii=False)
+                    return
+                warm_hit = False
+                try:
+                    sess = self._spawn_session(
+                        conversation_id=cid,
+                        run_id=run_id,
+                        fingerprint=fingerprint,
+                        exe=exe,
+                        cwd=cwd_str,
+                        model=eff_model,
+                        effort=eff_effort,
+                        permission_mode=pm,
+                        resume_session_id=resume_session_id or broken.external_session_id,
+                        mcp_endpoint=mcp_endpoint,
+                        mcp_groups=groups,
+                        extra_read_dirs=extras,
+                        reservation=respawn_resv,
+                    )
+                except _WarmAbortedError:
+                    yield json.dumps({"_modot_warm_end": True, "aborted": True}, ensure_ascii=False)
+                    return
                 sess.busy = True
                 with self._lock:
-                    self._sessions[cid] = sess
-                    self._ensure_reaper()
+                    if self._sessions.get(cid) is not respawn_resv or respawn_resv.abort_event.is_set():
+                        aborted_respawn = True
+                    else:
+                        self._sessions[cid] = sess
+                        self._ensure_reaper()
+                        aborted_respawn = False
+                if aborted_respawn:
+                    yield json.dumps({"_modot_warm_end": True, "aborted": True}, ensure_ascii=False)
+                    return
                 sess.write_turn(prompt)
 
             yield json.dumps(
@@ -1011,12 +1443,20 @@ class StreamJsonWarmPool:
                         sess.last_active_at = time.monotonic()
                 else:
                     with self._lock:
-                        if self._sessions.get(cid) is sess:
+                        if self._sessions.get(cid) in (sess, reservation):
                             self._sessions.pop(cid, None)
                     try:
                         sess.close(graceful=False)
                     except Exception:
                         pass
+            elif reservation is not None:
+                with self._lock:
+                    if self._sessions.get(cid) is reservation:
+                        self._sessions.pop(cid, None)
+                try:
+                    reservation.close(graceful=False)
+                except Exception:
+                    pass
             conv_lock.release()
 
     def abort_session(self, conversation_id: str) -> bool:
@@ -1102,14 +1542,15 @@ class StreamJsonWarmPool:
         total_ram = 0.0
         for s in items:
             alive = s.is_alive()
-            ram = process_ram_mb(s.proc.pid) if alive else 0.0
+            pid_v = s.proc.pid if getattr(s, "proc", None) is not None else 0
+            ram = process_ram_mb(pid_v) if (alive and pid_v) else 0.0
             total_ram += ram
             rows.append(
                 {
                     "engineId": self.engine_id,
                     "protocol": "stream-json",
                     "conversationId": s.conversation_id,
-                    "pid": s.proc.pid,
+                    "pid": pid_v,
                     "alive": alive,
                     "busy": s.busy,
                     "turnsServed": s.turns_served,

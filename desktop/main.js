@@ -103,10 +103,26 @@ const { findPython } = require(path.join(__dirname, 'find-python.cjs'))
 
 let pyProc = null        // 仅记录本窗口所在应用启动的进程控制器；复用外部服务时仍为空。
 let pyExit = null        // 控制器的退出码或信号；有控制器时，null 表示尚未收到退出事件。
+let pyStderrLines = []   // 记录最近 stderr 尾行，用于后端异常退出时的启动诊断。
 let win = null
 let quitting = false
 let pyInfo = null
 let bootError = ''      // 空 = 正常；否则是**给用户看的一句话**（会显示在页面上）
+let lastRendererCrashAt = 0
+
+function pushPyStderr(raw) {
+  for (const line of String(raw || '').split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    pyStderrLines.push(trimmed)
+    if (pyStderrLines.length > 24) pyStderrLines.shift()
+  }
+}
+
+function pyStderrTail(maxLines = 4, maxChars = 360) {
+  const joined = pyStderrLines.slice(-maxLines).join(' | ').trim()
+  return joined.length > maxChars ? joined.slice(-maxChars) : joined
+}
 // pid 由 native-language-client.cjs 启动工作间语言服务后传入。控制器通过 stdin 收到登记
 // 请求，核对进程的父级并纳入退出时回收的进程树。true 表示请求已写入控制管道。
 function attachOwnedChild(pid) {
@@ -212,26 +228,40 @@ function startPython() {
   const args = [...entry, '--server', '--port', String(PORT)]
   if (Number.isInteger(process.pid) && process.pid > 0) args.push('--owner-pid', String(process.pid))
   pyExit = null
+  pyStderrLines = []
   if (process.env.HARNESS_POLICY) args.push('--policy', process.env.HARNESS_POLICY)
   // pyInfo.args 不能漏：Windows 的 `py` 要靠 `-3` 才知道用哪个版本
   pyProc = spawn(compiledCore || pyInfo.cmd, compiledCore ? args : [...pythonArgs, ...args],
                  { cwd: appDir(), windowsHide: true, env: childEnv() })
   pyProc.on('error', error => {
     pyExit = 1
+    pushPyStderr(error.message)
     log('无法启动本地后端：', error.message)
   })
   pyProc.stdout.on('data', d => log(String(d).trim()))
-  pyProc.stderr.on('data', d => log('[err]', String(d).trim()))
+  pyProc.stderr.on('data', d => {
+    const text = String(d).trim()
+    if (text) {
+      pushPyStderr(text)
+      log('[err]', text)
+    }
+  })
   pyProc.on('exit', (code, signal) => {
     // A signal-terminated process also has a null exit code; null alone is
     // reserved for a controller that has not exited yet.
     pyExit = code === null ? (signal || 'terminated') : code
-    log('python 退出，code =', code)
-    // 服务是界面的地基。它没了，界面就是空壳 —— 说清楚，别让人对着一个
-    // 转圈的页面猜。
+    log('python 退出，code =', code, signal ? `signal = ${signal}` : '')
+    // 通过安全 IPC 事件通知渲染进程，避免注入不存在的 window.__serverDown。
     if (!quitting && win && !win.isDestroyed()) {
-      win.webContents.executeJavaScript(
-        `window.__serverDown && window.__serverDown(${code})`).catch(() => {})
+      try {
+        win.webContents.send('workbench:server-down', {
+          code,
+          signal: signal || null,
+          exit: pyExit,
+          port: PORT,
+          stderrTail: pyStderrTail(),
+        })
+      } catch {}
     }
   })
 }
@@ -246,15 +276,23 @@ function reconnectBackend() {
       if (!pyProc) return reject(Error('外部服务不可用，请在其原启动入口恢复；本窗口不会接管或重放任务。'))
       if (pyExit === null) return reject(Error('自有服务控制器仍运行，请先核对其状态；未重复启动。'))
       startPython()
-      waitReady(ready => ready ? resolve({connected:true,restarted:true}) : reject(Error('服务恢复失败，历史与未知操作保留，未重放。')))
+      waitReady(ready => {
+        if (ready) return resolve({connected:true,restarted:true})
+        if (pyExit === 2) return reject(Error(`端口 ${PORT} 已被占用，无法重启本地服务。`))
+        const tail = pyStderrTail()
+        reject(Error('服务恢复失败，历史与未知操作保留，未重放。' + (tail ? `（${tail}）` : '')))
+      })
     })
   }).finally(() => { reconnecting = null })
   return reconnecting
 }
 // 窗口启动和重连共用同一个探测。tries 是首次检查后还可重试的次数，每次间隔 250 ms。
+// 若自有后端控制器已提前退出，立刻中止等待，不再白等 20s。
 function waitReady(done, tries = 80) {
+  if (pyProc && pyExit !== null) return done(false)
   probeExisting(ok => {
     if (ok) return done(true)
+    if (pyProc && pyExit !== null) return done(false)
     if (tries <= 0) return done(false)
     setTimeout(() => waitReady(done, tries - 1), 250)
   })
@@ -383,6 +421,21 @@ function createWindow() {
   win.webContents.on('console-message', (_e, level, message, line, source) => {
     if (level >= 2) log('[page]', message, `(${source}:${line})`)
   })
+  win.webContents.on('render-process-gone', (_event, details) => {
+    log('[page] render-process-gone:', details?.reason || 'unknown', 'exitCode =', details?.exitCode)
+    if (quitting || !win || win.isDestroyed()) return
+    if (details?.reason === 'clean-exit') return
+    const now = Date.now()
+    if (now - lastRendererCrashAt < 10_000) {
+      log('[page] renderer crashed repeatedly within 10s; skipping auto-reload')
+      return
+    }
+    lastRendererCrashAt = now
+    const reloadQuery = { port: String(PORT) }
+    if (bootError) reloadQuery.bootError = bootError
+    win.loadFile(path.join(__dirname, 'renderer-v2/dist', 'index.html'), { query: reloadQuery })
+      .catch(err => log('[page] reload after crash failed:', String(err && err.message || err)))
+  })
 
   // 外链走系统浏览器，不在应用里开新窗口 —— 否则用户会看到一个没有地址栏的
   // 窗口，不知道自己被带到哪去了。
@@ -435,11 +488,17 @@ app.whenReady().then(() => {
     log(compiledCore ? '编译后端：' : 'Python：', compiledCore || pyInfo.exe)
     startPython()
     waitReady(ok => {
-      if (pyExit !== null && pyExit !== 0) {
+      if (pyExit === 2) {
         bootError = '端口 ' + PORT + ' 上已有 Modot 服务运行。'
           + '关掉那个窗口再开，或者设环境变量 HARNESS_PORT 换个端口。'
+      } else if (pyExit !== null && pyExit !== 0) {
+        const tail = pyStderrTail()
+        bootError = '本地后端启动失败并已退出（退出码 ' + String(pyExit) + '）。'
+          + (tail ? '最近错误：' + tail : '请查看主进程日志排查原因。')
       } else if (!ok) {
-        bootError = '本地服务没起来。看窗口里「执行流」下方的输出，或主进程日志。'
+        const tail = pyStderrTail()
+        bootError = '本地服务未能在限定时间内就绪。'
+          + (tail ? '最近输出：' + tail : '看窗口里「执行流」下方的输出，或主进程日志。')
       }
       createWindow()
     })

@@ -671,6 +671,10 @@
   list-style: none;
   border-inline-start: 1px solid color-mix(in srgb, var(--border-control) 52%, transparent);
 }
+.sidebar-supervision-children .sidebar-supervision-children {
+  margin-inline-start: 10px;
+  padding-inline-start: 6px;
+}
 .sidebar-supervision-children > .conversation-row[data-child="true"] {
   position: relative;
 }

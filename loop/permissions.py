@@ -274,8 +274,10 @@ def change_preset(body, session=None):
 @contextmanager
 def database():
     with FileLock(directory() / "database.lock"):
-        db = sqlite3.connect(io_path(directory() / "approvals.sqlite3"), timeout=5)
+        db = sqlite3.connect(io_path(directory() / "approvals.sqlite3"), timeout=10)
         try:
+            db.execute("PRAGMA busy_timeout=10000")
+            db.execute("PRAGMA journal_mode=WAL")
             db.execute("CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, session TEXT, data TEXT)")
             db.execute("CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, run TEXT, data TEXT)")
             db.execute(
@@ -617,6 +619,39 @@ def waiting_for_run(run_id, *, recovering=False):
             if row["state"] in {"pending", "reviewing", "approved"}:
                 return True
     return False
+
+
+def pending_approvals_for_run(run_id):
+    """返回指定运行当前待审批/审查中的精简脱敏摘要列表（含 expiresAt），供多会话等待编排透出。"""
+    if not run_id:
+        return []
+    from . import approval_presenter
+    from .evidence_redaction import redact
+
+    pending = []
+    with database() as db:
+        rows = db.execute("SELECT data FROM requests WHERE run=?", (run_id,)).fetchall()
+        installed = cache(installed_plugins)
+        for (raw,) in rows:
+            row = json.loads(raw)
+            if expire(row, installed):
+                _put(db, row)
+            if row["state"] in {"pending", "reviewing", "approved"}:
+                action = row.get("action") if isinstance(row.get("action"), dict) else {}
+                summary = approval_presenter.summarize_action(action, row=row)
+                item = {
+                    "id": row.get("id"),
+                    "state": row.get("state"),
+                    "kind": action.get("kind"),
+                    "tool": action.get("tool"),
+                    "headline": summary.get("headline"),
+                    "riskLevel": summary.get("riskLevel"),
+                    "reason": row.get("reason"),
+                    "createdAt": row.get("createdAt"),
+                    "expiresAt": row.get("expiresAt"),
+                }
+                pending.append(redact(item))
+    return pending
 
 
 def _shell_command_text(argv):

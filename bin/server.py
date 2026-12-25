@@ -51,6 +51,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -754,7 +755,7 @@ def _start_unlocked(task: str, min_reads=None, min_chars=None, max_turns=None,
     #   点了没反应是最难查的一种失败 —— 用户不知道是没配好、还是卡住了、还是坏了。
     log_path = d / "run.log"
     from loop.process_log import spawn
-    _env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    _env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
     with _DESKTOP_EFFICIENCY.starting_run():
         p = spawn(args, cwd=str(APP), log=log_path, env=_env)
         PROCS[sid] = p
@@ -989,33 +990,55 @@ def _wait_subtasks_settled(d: Path, *, cancel_ordinary: bool = False, timeout: f
         pass
 
 
+_PENDING_SUBTASK_DEFERS: dict[str, int] = {}
+_PENDING_SUBTASK_MAX_DEFERS = 6
+_PENDING_SUBTASK_DEFER_DELAY = 2.0
+
+
 def _run_pending(d: Path) -> None:
     from loop import workbench
     waiting_before = OPS.waiting_inputs(d)
     if not waiting_before:
+        with _QUEUE_LOCK:
+            _PENDING_SUBTASK_DEFERS.pop(d.name, None)
         return
+    waited_before = False
     if _active_proc(d) is None:
         head_before = _read_json(waiting_before[0], {}) or {}
         head_kind = str(head_before.get("kind") or "")
         if head_kind in ("interrupt", "say"):
             _wait_subtasks_settled(d, cancel_ordinary=(head_kind == "interrupt"), timeout=10.0)
+            waited_before = True
     for attempt in range(2):
         need_wait_kind = ""
+        defer_subtasks = False
         with workbench.launch_admission(d, wait_for_launch=True) as admitted:
             if not admitted:
                 _recover_one(d)
                 return
             waiting_now = OPS.waiting_inputs(d)
             if not waiting_now:
+                with _QUEUE_LOCK:
+                    _PENDING_SUBTASK_DEFERS.pop(d.name, None)
                 return
             proc = _active_proc(d)
             if proc is None:
-                if attempt == 0:
-                    head_now = _read_json(waiting_now[0], {}) or {}
-                    head_kind_now = str(head_now.get("kind") or "")
-                    if head_kind_now in ("interrupt", "say") and _blocking_subtasks(d):
+                head_now = _read_json(waiting_now[0], {}) or {}
+                head_kind_now = str(head_now.get("kind") or "")
+                if head_kind_now in ("interrupt", "say") and _blocking_subtasks(d):
+                    if attempt == 0 and not waited_before:
                         need_wait_kind = head_kind_now
-                if not need_wait_kind:
+                    else:
+                        with _QUEUE_LOCK:
+                            defer_count = _PENDING_SUBTASK_DEFERS.get(d.name, 0)
+                            if defer_count < _PENDING_SUBTASK_MAX_DEFERS:
+                                _PENDING_SUBTASK_DEFERS[d.name] = defer_count + 1
+                                defer_subtasks = True
+                            else:
+                                _PENDING_SUBTASK_DEFERS.pop(d.name, None)
+                if not need_wait_kind and not defer_subtasks:
+                    with _QUEUE_LOCK:
+                        _PENDING_SUBTASK_DEFERS.pop(d.name, None)
                     rec = _claim_pending(d)
                     if rec is None:
                         return
@@ -1023,7 +1046,7 @@ def _run_pending(d: Path) -> None:
                     if not OPS.waiting_inputs(d):
                         return
                     proc = _active_proc(d)
-            if not need_wait_kind:
+            if not need_wait_kind and not defer_subtasks:
                 # B14：若队首待办是新的插话（kind == "interrupt"），按原请求保存的 after_turn/interrupt_model
                 # 补发停止信号，并绑定当前新进程 PID 与 run_id，避免误切立即急停或被子进程迟到初始化擦掉。
                 waiting_next = OPS.waiting_inputs(d)
@@ -1064,8 +1087,12 @@ def _run_pending(d: Path) -> None:
                                 pass
                 _queue_after(d, proc, lambda: _run_pending(d), limit=None)
                 return
+        if defer_subtasks:
+            _recover_one(d, delay=_PENDING_SUBTASK_DEFER_DELAY)
+            return
         if need_wait_kind:
             _wait_subtasks_settled(d, cancel_ordinary=(need_wait_kind == "interrupt"), timeout=10.0)
+            waited_before = True
 
 
 def _dispatch_pending(d, rec):
@@ -1166,8 +1193,8 @@ def _queue_pending(d: Path, proc, kind: str, request: dict) -> bool:
     return True
 
 
-def _recover_one(d: Path) -> bool:
-    """服务重启后恢复一个 waiting：按租约等旧进程，而不是拿内存 Popen。"""
+def _recover_one(d: Path, *, delay: float = 0.0) -> bool:
+    """服务重启或子任务延后重排后恢复一个 waiting：按租约等旧进程，而不是拿内存 Popen。"""
     global _QUEUED
     with _QUEUE_LOCK:
         if d.name in _QUEUED:
@@ -1177,6 +1204,8 @@ def _recover_one(d: Path) -> bool:
     def _go():
         from loop.lease import Lease
         try:
+            if delay > 0:
+                time.sleep(float(delay))
             while _active_proc(d) is not None:
                 time.sleep(0.5)
         except Exception:
@@ -1200,18 +1229,30 @@ def _recover_pending() -> None:
     for d in RUNS.iterdir() if RUNS.is_dir() else []:
         claimed = d / PENDING_CLAIMED
         if d.is_dir() and claimed.exists():
-            rec = _read_json(claimed, {}) or {}
-            ident = (rec.get("request") or {}).get("_request_id")
-            result = _read_json(d / PENDING_RESULT, {}) or {}
-            if not result and rec.get("cancelled"):
-                # Archive cancelled this input before it was claimed. A restart in
-                # the middle of draining it cannot turn that fact into an unknown launch.
-                result = {"ok": False, "code": 409, "out": OPS.ARCHIVED_INPUT}
-                atomic_json(d / PENDING_RESULT, result)
-            if result:
-                _publish_pending(rec, result)
-            else:
-                OPS.finish(ROOT, ident, 202, {"error": "服务中断时请求已认领，结果未确认；请核对后处理"}, "unknown")
+            try:
+                with FileLock(d / "pending.lock"):
+                    if not claimed.exists():
+                        continue
+                    result_path = d / PENDING_RESULT
+                    rec = _read_json(claimed, {}) or {}
+                    ident = (rec.get("request") or {}).get("_request_id")
+                    result = _read_json(result_path, {}) or {}
+                    if not result and rec.get("cancelled"):
+                        # Archive cancelled this input before it was claimed. A restart in
+                        # the middle of draining it cannot turn that fact into an unknown launch.
+                        result = {"ok": False, "code": 409, "out": OPS.ARCHIVED_INPUT}
+                        atomic_json(result_path, result)
+                    existing_op = OPS.get(ROOT, ident) if ident else None
+                    if result:
+                        if not existing_op or existing_op.get("state") in ("processing", "queued"):
+                            _publish_pending(rec, result)
+                        claimed.unlink(missing_ok=True)
+                        result_path.unlink(missing_ok=True)
+                    else:
+                        if not existing_op or existing_op.get("state") in ("processing", "queued"):
+                            OPS.finish(ROOT, ident, 202, {"error": "服务中断时请求已认领，结果未确认；请核对后处理"}, "unknown")
+            except OSError:
+                pass
 
     for d in dirs:
         _recover_one(d)
@@ -1284,7 +1325,7 @@ def _spawn_conversation(d, args, policy, launch_intent, *, stdin=None):
     # 启动新子进程前由宿主先行清掉旧轮次遗留的 control.json，避免子进程迟到初始化时误删发给自己的停止信号。
     CTRL.clear(d)
     grant = agent_gateway.environment(d.name)
-    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
     env.pop("HARNESS_MAIN_PROFILE_ID", None)
     env.pop("HARNESS_CLI_ENGINE_BINDING", None)
     env.pop("MODOT_MCP_TOKEN", None)
@@ -1348,6 +1389,8 @@ def _continue(d: Path, text: str, min_reads=None, min_chars=None,
             return 409, {"error": "会话已有排队消息，请等待按序派发。", "code": "input_queued"}
         if _active_proc(d):
             return 409, {"error": "当前运行尚未结束或状态待核对"}
+        if not from_pending and (d / PENDING_CLAIMED).exists() and not (d / PENDING_RESULT).exists():
+            return 409, {"error": "存在上次中断未确认的待办请求，请先核对日志与产出并归档待办后再发送", "code": "pending_unknown"}
         if worker_wake is not None:
             from loop.worker_plugins import claim_wake
             try:
@@ -1467,7 +1510,8 @@ def _continue(d: Path, text: str, min_reads=None, min_chars=None,
                             and "HARNESS_MAIN_PROFILE_ID" not in launch_intent):
                         launch_intent["HARNESS_MAIN_PROFILE_ID"] = str(cur_eb["profileId"]).strip()
                 kind = None
-                if steering and not (fresh_native or changing_purpose):
+                is_external_cli = bool(launch_intent.get("HARNESS_CLI_ENGINE_BINDING"))
+                if steering and not is_external_cli and not (fresh_native or changing_purpose):
                     _write_interrupt(d, text, checkpoint.get("run_id"))
                 if display is None and user_input:
                     from loop.task_input import classify
@@ -3039,6 +3083,50 @@ def _port_busy(port: int) -> bool:
             pass
 
 
+def _install_shutdown_signals(srv):
+    """注册 SIGTERM（及 Windows SIGBREAK）信号处理器，触发优雅 srv.shutdown()，避免跳过 finally 清理。"""
+    triggered = threading.Event()
+
+    def _handle_shutdown(signum, frame):
+        if triggered.is_set():
+            return
+        triggered.set()
+        # 不能在 serve_forever() 所在主线程的信号回调中直接调用 srv.shutdown()（会死锁），
+        # 通过轻量 daemon 线程触发 shutdown() 让主循环干净退出并走 finally。
+        threading.Thread(target=srv.shutdown, daemon=True, name="server-signal-shutdown").start()
+
+    installed = []
+    for sig_name in ("SIGTERM", "SIGBREAK"):
+        sig = getattr(signal, sig_name, None)
+        if sig is None:
+            continue
+        try:
+            signal.signal(sig, _handle_shutdown)
+            installed.append(sig)
+        except (OSError, ValueError, RuntimeError):
+            pass
+    return installed, _handle_shutdown
+
+
+def _start_cli_quota_prewarm(*, delay: float = 1.5, stop_event: threading.Event | None = None) -> threading.Thread:
+    """服务监听就绪后延迟预热 CLI 引擎与额度缓存，异常静默记日志不阻断启动。"""
+    def _warm():
+        try:
+            if stop_event is not None:
+                if stop_event.wait(max(0.0, float(delay))):
+                    return
+            elif delay > 0:
+                time.sleep(float(delay))
+            from loop import cli_engines as _ce_warm
+            _ce_warm.list_all_engines_summary(include_quota=True)
+        except Exception as exc:
+            logging.getLogger(__name__).debug("CLI 额度后台预热异常（已忽略）：%s", exc)
+
+    t = threading.Thread(target=_warm, daemon=True, name="cli-quota-prewarm")
+    t.start()
+    return t
+
+
 # 启动本机 HTTP 服务并恢复未结束的持久操作，程序退出时回收实际拥有的进程。
 def main(argv=None) -> int:
     global POLICY, SCHEDULED_TASKS
@@ -3118,11 +3206,16 @@ def main(argv=None) -> int:
     print("接口钥匙：%s（`python bin/server.py --token` 查看）" % _src)
     print("门禁：%s（%s）" % (POLICY, "工作目录内自由，出界拒绝"
                               if POLICY == "workspace" else POLICY))
+    _prewarm_stop = threading.Event()
+    if os.environ.get("MODOT_DISABLE_CLI_PREWARM") != "1":
+        _start_cli_quota_prewarm(delay=1.5, stop_event=_prewarm_stop)
+    _install_shutdown_signals(srv)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         print("\n停了。")
     finally:
+        _prewarm_stop.set()
         try:
             from loop import cli_warm_pool as _cwp_exit
             _cwp_exit.shutdown_all()

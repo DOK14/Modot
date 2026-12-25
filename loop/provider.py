@@ -145,14 +145,33 @@ class _ObserveModelSend:
     def do_open(self, http_class, req, **kwargs):
         observation = getattr(req, '_response_observation', None)
         progress = getattr(req, '_stream_progress', None)
-        if observation is None and progress is None:
+        connect_timeout = getattr(req, '_connect_timeout', None)
+        if observation is None and progress is None and connect_timeout is None:
             return super().do_open(http_class, req, **kwargs)
 
         class ObservedConnection(http_class):
             def connect(self):
                 if progress is not None:
                     progress.bind_connection(self)
-                super().connect()
+                prev_timeout = getattr(self, "timeout", None)
+                use_conn_timeout = (
+                    isinstance(connect_timeout, (int, float))
+                    and connect_timeout > 0
+                    and (not isinstance(prev_timeout, (int, float)) or connect_timeout < prev_timeout)
+                )
+                if use_conn_timeout:
+                    self.timeout = float(connect_timeout)
+                try:
+                    super().connect()
+                finally:
+                    if use_conn_timeout:
+                        self.timeout = prev_timeout
+                if (use_conn_timeout and getattr(self, "sock", None) is not None
+                        and isinstance(prev_timeout, (int, float))):
+                    try:
+                        self.sock.settimeout(prev_timeout)
+                    except OSError:
+                        pass
                 if progress is not None:
                     progress.bind_connection(self)
 
@@ -1379,6 +1398,12 @@ class OpenAICompatProvider(Provider):
                                or cred.get(pre + "TIMEOUT") or 300)
         except ValueError:
             self.timeout = 300
+        # 独立建连超时：避免死黑洞端点在 TCP/TLS 建连阶段整整挂满 300s。
+        try:
+            conn_raw = os.environ.get(pre + "CONNECT_TIMEOUT") or os.environ.get("HARNESS_CONNECT_TIMEOUT")
+            self.connect_timeout = max(0.0, float(conn_raw)) if conn_raw not in (None, "") else min(20.0, float(self.timeout))
+        except ValueError:
+            self.connect_timeout = min(20.0, float(self.timeout))
         # 流式段间静默超时：一旦开始收流却连续无有效进展，避免半死 socket 或空保活干卡 3~5 分钟。
         try:
             idle_raw = os.environ.get(pre + "STREAM_IDLE_TIMEOUT") or os.environ.get("HARNESS_STREAM_IDLE_TIMEOUT")
@@ -1404,12 +1429,24 @@ class OpenAICompatProvider(Provider):
         except ValueError:
             self.retries = 2
         recovery_setting = os.environ.get(pre + 'RECOVERY_SECONDS')
+        net_recovery_setting = (
+            os.environ.get(pre + 'NETWORK_RECOVERY_SECONDS')
+            or os.environ.get('HARNESS_NETWORK_RECOVERY_SECONDS')
+        )
         self.wait_for_network = True
         try:
             self.recovery_seconds = max(1, int(recovery_setting or 60))
         except ValueError:
             self.recovery_seconds = 60
-        self.network_recovery_seconds = self.recovery_seconds if recovery_setting else None
+        try:
+            if net_recovery_setting not in (None, ""):
+                self.network_recovery_seconds = max(1, int(net_recovery_setting))
+            elif recovery_setting:
+                self.network_recovery_seconds = self.recovery_seconds
+            else:
+                self.network_recovery_seconds = 90
+        except ValueError:
+            self.network_recovery_seconds = 90
         # ★★★ 网络出口**自己定**，不再继承系统/环境里的代理（2026-10-27 用户「还是不对」）。
         #   根因不是模型，也不是抖动：界面里的后端是 Electron 起的子进程，
         #   它继承的是**主进程启动那一刻**的环境变量；而本机的代理软件
@@ -1770,6 +1807,13 @@ class OpenAICompatProvider(Provider):
         req._provider_tag = tag
         return req
 
+    def _connect_timeout(self) -> float:
+        raw = getattr(self, "connect_timeout", None)
+        timeout = float(getattr(self, "timeout", 300) or 300)
+        if raw is None:
+            return min(20.0, timeout)
+        return min(timeout, max(0.0, float(raw)))
+
     def _first_progress_timeout(self) -> float:
         explicit = getattr(self, "first_chunk_timeout", None)
         if explicit is not None:
@@ -1803,6 +1847,9 @@ class OpenAICompatProvider(Provider):
         cancelled = threading.Event()
         response = []
         progress = getattr(req, "_stream_progress", None)
+        connect_limit = self._connect_timeout()
+        if connect_limit > 0:
+            req._connect_timeout = connect_limit
 
         def work():
             try:
@@ -1845,6 +1892,19 @@ class OpenAICompatProvider(Provider):
                         )
                         err.stage = "awaiting_first_chunk"
                         err.request_sent = True
+                        raise err
+                elif (progress is not None and progress.sent_at is None
+                      and progress.headers_at is None and connect_limit > 0):
+                    if (time.monotonic() - progress.started_at) >= connect_limit:
+                        sec_txt = f"{int(connect_limit)}" if connect_limit >= 1 else f"{connect_limit:.1f}"
+                        err = ProviderError(
+                            f"模型连接阶段连续 {sec_txt} 秒未建立连接，已主动断开",
+                            kind="network",
+                            can_fallback=True,
+                        )
+                        err.stage = "connecting"
+                        err.request_sent = False
+                        err.transport_cause = "TimeoutError"
                         raise err
                 th.join(0.1)
         finally:
@@ -2040,6 +2100,9 @@ class OpenAICompatProvider(Provider):
         if progress is None:
             progress = StreamProgress()
             req._stream_progress = progress
+        connect_limit = self._connect_timeout()
+        if connect_limit > 0:
+            req._connect_timeout = connect_limit
 
         def work():
             try:
@@ -2115,6 +2178,18 @@ class OpenAICompatProvider(Provider):
                     )
                     err.stage = "awaiting_first_chunk"
                     err.request_sent = True
+                    raise err
+            elif progress.headers_at is None and progress.sent_at is None and connect_limit > 0:
+                if (now - progress.started_at) >= connect_limit:
+                    sec_txt = f"{int(connect_limit)}" if connect_limit >= 1 else f"{connect_limit:.1f}"
+                    err = ProviderError(
+                        f"模型连接阶段连续 {sec_txt} 秒未建立连接，已主动断开",
+                        kind="network",
+                        can_fallback=True,
+                    )
+                    err.stage = "connecting"
+                    err.request_sent = False
+                    err.transport_cause = "TimeoutError"
                     raise err
             return None
 

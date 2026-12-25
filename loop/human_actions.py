@@ -50,8 +50,10 @@ def professional(path):
 
 @contextmanager
 def database():
-    db = sqlite3.connect(io_path(W.home() / "human-actions.sqlite3"), timeout=5)
+    db = sqlite3.connect(io_path(W.home() / "human-actions.sqlite3"), timeout=10)
     try:
+        db.execute("PRAGMA busy_timeout=10000")
+        db.execute("PRAGMA journal_mode=WAL")
         db.execute(
             "CREATE TABLE IF NOT EXISTS actions(seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, data TEXT NOT NULL)"
         )
@@ -218,7 +220,11 @@ def perform(path, body, sv, call):
         # stable identity. A fresh audit-attempt id must not change an
         # idempotent response when the same business command is retried.
         return code, dict(result, humanActionId=ident) if professional(path) else result
-    except W.Problem:
+    except W.Problem as err:
+        try:
+            finish(ident, err.status, {"code": err.code, "error": err.message})
+        except Exception:
+            pass
         raise
     except Exception:
         # Dispatch or its acknowledgement may have happened. Preserve the same

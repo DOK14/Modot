@@ -21,6 +21,8 @@ from __future__ import annotations
 import http.client
 from functools import lru_cache
 import json
+import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -28,6 +30,14 @@ from . import netpath, paths
 from .filelock import FileLock, atomic_json, read_text
 from .model_capabilities import binding, find_model
 from .model_catalog import request_headers
+
+# 探测失败（网络异常/超时/空目录/未列出模型）的默认短 TTL 负缓存时长（15 分钟）。
+NEGATIVE_CACHE_TTL_SEC = 900.0
+_STOPPED = object()
+
+
+class _ProbeStopped(Exception):
+    pass
 
 # 各家给窗口用的字段名（都见过，不收白不收）
 _TOTAL_FIELDS = ("context_window", "context_length", "max_context_length",
@@ -102,17 +112,63 @@ def catalogue_items(body):
     return body if isinstance(body, list) else None
 
 
-def _fetch(base_url, api_key, model, timeout):
+def _fetch(base_url, api_key, model, timeout, *, should_stop=None):
     """一次目录请求读出两项上限。未查到模型与已查到但未公布限额分开处理。"""
-    try:
-        headers = dict(request_headers(base_url, api_key or ""), Accept="application/json")
-        req = urllib.request.Request(base_url.rstrip("/") + "/models", headers=headers)
-        with _open_catalogue(req, timeout=timeout) as response:
-            body = json.loads(response.read())
-    except urllib.error.HTTPError as error:
-        error.close()
-        return None
-    except (OSError, ValueError, http.client.HTTPException):
+    if should_stop is not None and should_stop():
+        return _STOPPED
+    headers = dict(request_headers(base_url, api_key or ""), Accept="application/json")
+    req = urllib.request.Request(base_url.rstrip("/") + "/models", headers=headers)
+
+    def _run_request():
+        try:
+            with _open_catalogue(req, timeout=timeout) as response:
+                return json.loads(response.read())
+        except urllib.error.HTTPError as error:
+            error.close()
+            return None
+        except (OSError, ValueError, http.client.HTTPException):
+            return None
+
+    if should_stop is None:
+        body = _run_request()
+    else:
+        box: dict = {}
+        done = threading.Event()
+        opened: list = []
+
+        def _worker():
+            try:
+                with _open_catalogue(req, timeout=timeout) as response:
+                    opened.append(response)
+                    if should_stop():
+                        box["stopped"] = True
+                        return
+                    box["body"] = json.loads(response.read())
+            except urllib.error.HTTPError as error:
+                error.close()
+                box["body"] = None
+            except (OSError, ValueError, http.client.HTTPException):
+                box["body"] = None
+            finally:
+                done.set()
+
+        th = threading.Thread(target=_worker, daemon=True)
+        th.start()
+        while not done.is_set():
+            if should_stop():
+                if opened:
+                    try:
+                        from .provider_recovery import close_response
+                        close_response(opened[0])
+                    except Exception:
+                        pass
+                return _STOPPED
+            done.wait(0.05)
+        if box.get("stopped") or should_stop():
+            return _STOPPED
+        body = box.get("body")
+
+    if body is None:
         return None
     items = catalogue_items(body)
     if not items:
@@ -153,14 +209,21 @@ def remember_selection(route):
         remember_limits(route, row)
 
 
-def _read(path):
+def _read(path, *, allow_negative: bool = False):
     try:
         row = json.loads(read_text(path))
     except (OSError, ValueError):
         return None
-    if isinstance(row, dict) and row.keys() == {"total", "withHint", "output"}:
+    if not isinstance(row, dict):
+        return None
+    if row.keys() == {"total", "withHint", "output"}:
         if all(v is None or (type(v) is int and v > 0) for v in row.values()):
             return row
+    if allow_negative and row.get("negative") is True:
+        expires_at = row.get("expiresAt")
+        if isinstance(expires_at, (int, float)) and not isinstance(expires_at, bool):
+            if time.time() < float(expires_at):
+                return {"total": None, "withHint": None, "output": None, "negative": True, "expiresAt": float(expires_at)}
     return None
 
 
@@ -212,46 +275,83 @@ def remember_smaller_window(provider, previous, window):
         pass
 
 
-def _catalogue(base_url, api_key, model, timeout, *, rejected_output=None):
+def _catalogue(base_url, api_key, model, timeout, *, rejected_output=None,
+               negative_ttl: float = 0.0, should_stop=None):
+    allow_negative = bool(negative_ttl and negative_ttl > 0 and not rejected_output)
+
     def usable(row):
         # 并发会话可能已经更新了上限。锁内再核对，只让第一个收到拒绝的请求回源。
-        return row is not None and (not rejected_output or
-                                    (row["output"] is not None and row["output"] < rejected_output))
+        if row is None:
+            return False
+        if row.get("negative"):
+            return allow_negative
+        return (not rejected_output or
+                (row["output"] is not None and row["output"] < rejected_output))
 
     path = _cache_path(dict(base_url=base_url, model=model, api_key=api_key))
-    row = _read(path)
+    row = _read(path, allow_negative=allow_negative)
     if usable(row):
         return row
-    # 每轮是不同的进程。只串行化同一连接的首次请求，等锁的进程复用先到的结果。
-    lock = FileLock(path.with_suffix(".lock"), timeout=timeout)
+    if should_stop is not None and should_stop():
+        return None
+    # 每轮是不同的进程。只串行化同一连接的首次请求，等锁的进程复用先到的结果（含负缓存）。
+    def _check_stop():
+        if should_stop is not None and should_stop():
+            raise _ProbeStopped()
+
+    lock = FileLock(path.with_suffix(".lock"), timeout=timeout, check=_check_stop if should_stop is not None else None)
     try:
         acquired = lock.acquire()
+    except _ProbeStopped:
+        return None
     except OSError:
-        return _fetch(base_url, api_key, model, timeout)
+        res = _fetch(base_url, api_key, model, timeout, should_stop=should_stop)
+        return None if res is _STOPPED else res
     if not acquired:
-        return _read(path)
+        return _read(path, allow_negative=allow_negative)
     try:
-        row = _read(path)
+        row = _read(path, allow_negative=allow_negative)
         if not usable(row):
-            row = _fetch(base_url, api_key, model, timeout)
+            if should_stop is not None and should_stop():
+                return None
+            fetched = _fetch(base_url, api_key, model, timeout, should_stop=should_stop)
+            if fetched is _STOPPED:
+                return None
+            row = fetched
             if row is not None:
                 _store(path, row)
+            elif allow_negative:
+                _store(path, {
+                    "total": None,
+                    "withHint": None,
+                    "output": None,
+                    "negative": True,
+                    "expiresAt": time.time() + float(negative_ttl),
+                })
         return row
     finally:
         lock.release()
 
 
 def probe_limits(base_url: str, api_key: str, model: str, timeout: float = 20.0, *,
-                 allow_input_hint: bool = True, rejected_output: int | None = None) -> tuple[int | None, int | None]:
+                 allow_input_hint: bool = True, rejected_output: int | None = None,
+                 negative_ttl: float = 0.0, should_stop=None) -> tuple[int | None, int | None]:
     """只复用端点数据，不保存用户选定的窗口、输出预留或压缩门槛。"""
     if not (base_url and model) or not timeout:
         return None, None
-    row = _catalogue(base_url, api_key, model, timeout, rejected_output=rejected_output)
+    row = _catalogue(
+        base_url, api_key, model, timeout,
+        rejected_output=rejected_output, negative_ttl=negative_ttl, should_stop=should_stop,
+    )
     if row is None:
         return None, None
     return row["withHint" if allow_input_hint else "total"], row["output"]
 
 
 def probe_window(base_url: str, api_key: str, model: str,
-                 timeout: float = 20.0, *, allow_input_hint: bool = True) -> int | None:
-    return probe_limits(base_url, api_key, model, timeout, allow_input_hint=allow_input_hint)[0]
+                 timeout: float = 20.0, *, allow_input_hint: bool = True,
+                 negative_ttl: float = 0.0, should_stop=None) -> int | None:
+    return probe_limits(
+        base_url, api_key, model, timeout,
+        allow_input_hint=allow_input_hint, negative_ttl=negative_ttl, should_stop=should_stop,
+    )[0]

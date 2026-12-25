@@ -28,6 +28,7 @@ type SharedSettings = {
   workflowSettings:HTMLDivElement;
   workflowVisible:boolean;
   catalogRequest:number;
+  conversationJumpRequest: { id: string; serial: number } | null;
   settingsPage: ReactNode;
   newExecution:ExecutionConfig;
   setNewExecution:(value:ExecutionConfig)=>void;
@@ -42,8 +43,8 @@ function oldDisplay(){try{const value=JSON.parse(localStorage.getItem('harness.d
 
 
 // 为 `App.tsx` 提供设置弹窗，设置页面的离开条件与打开位置由同一控制器持有。
-export function ApplicationSettings({ children,conversationId,onConversationDeleted }: {
-  children: ReactNode;conversationId:string;onConversationDeleted:(id:string)=>void;
+export function ApplicationSettings({ children,conversationId,onSelectConversation,onConversationDeleted }: {
+  children: ReactNode;conversationId:string;onSelectConversation?:(id:string)=>void;onConversationDeleted:(id:string)=>void;
 }) {
   const [newExecution,setNewExecution]=useState<ExecutionConfig>(() => {
     const previous = loadJSON('new-conversation-execution', defaultExecution);
@@ -84,6 +85,7 @@ export function ApplicationSettings({ children,conversationId,onConversationDele
   useEffect(()=>saveJSON("legacy-display",display),[display]);
   const [open, setOpen] = useState(false);
   const [catalogRequest,setCatalogRequest] = useState(0);
+  const [conversationJumpRequest, setConversationJumpRequest] = useState<{ id: string; serial: number } | null>(null);
   const opener = useRef<HTMLElement | null>(null);
   const canLeave = useRef<(() => boolean) | null>(null);
   const restoreFocus = useRef(false);
@@ -120,13 +122,18 @@ export function ApplicationSettings({ children,conversationId,onConversationDele
   }
   const settingsPage = open && <div className={"settings-page legacy-conversation theme-" + theme} data-theme={theme} style={{ fontSize: preferences.fontSize }}>
       <Settings key={settingsVisit} initialTab={initialTab} conversationId={conversationId} workflowSettings={workflowSettings} onWorkflowVisible={setWorkflowVisible} defaults={newExecution} onDefaults={setNewExecution} display={display} onDisplay={setDisplay} preferences={preferences} zoom={zoom} onChange={setPreferences} onClose={()=>close()} canLeave={canLeave}
+        onSelectConversation={id => {
+          if (!close(false)) return;
+          onSelectConversation?.(id);
+          setConversationJumpRequest(prev => ({ id, serial: (prev?.serial ?? 0) + 1 }));
+        }}
         onConversationDeleted={onConversationDeleted}
         onOpenPlugins={()=>{if(close(false))setCatalogRequest(n=>n+1);}}
         onError={e => setError(e instanceof Error ? e.message : String(e))}
         onPolicy={setDefaultPolicy} />
       {error && <div className="shared-settings-error" role="alert">{error}<button onClick={() => setError("")}>关闭提示</button></div>}
     </div>;
-  return <Context.Provider value={{ display,reducedMotion,setDisplay,preferences,updatePreferences: patch => setPreferences(old => ({ ...old, ...patch })),zoom,theme,newExecution,setNewExecution, openSettings: () => openAt('models'),openConversationSettings:()=>openAt('conversation'),openSettingsAt:openAt,closeSettings:close,settingsVisible:open,workflowSettings,workflowVisible,settingsPage,catalogRequest, defaultPolicy, setDefaultPolicy }}>
+  return <Context.Provider value={{ display,reducedMotion,setDisplay,preferences,updatePreferences: patch => setPreferences(old => ({ ...old, ...patch })),zoom,theme,newExecution,setNewExecution, openSettings: () => openAt('models'),openConversationSettings:()=>openAt('conversation'),openSettingsAt:openAt,closeSettings:close,settingsVisible:open,workflowSettings,workflowVisible,settingsPage,catalogRequest,conversationJumpRequest, defaultPolicy, setDefaultPolicy }}>
     {children}
   </Context.Provider>;
 }

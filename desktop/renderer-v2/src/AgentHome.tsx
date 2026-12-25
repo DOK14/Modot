@@ -25,7 +25,7 @@ import { ConversationWorkflowSettings, type ConversationWorkflowPane } from "./C
 import { AgentOverviewPane, RelatedChatPane, SideStartPage, SideTabs, SideToolbar, SourcesPane, WorkspaceSidePane, sideLabels, useSubtaskOverview, type SearchSource, type SideTab, type WebSource } from "./ConversationSideTabs";
 import { ConversationWorkspace } from "./ConversationWorkspace";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, APIError, followupIds, loadJSON, queryString, saveJSON, reconcileReceipts, trackFollowup } from "./client";
+import { api, APIError, followupIds, loadJSON, queryString, saveJSON, reconcileReceipts, trackFollowup, type ReconciledReceipt } from "./client";
 import { useToast } from "./ui";
 import { useThreadReader } from "./useThreadReader";
 import { ConversationTimeline } from "./ConversationTimeline";
@@ -85,6 +85,18 @@ import { EvidenceInspector } from "./EvidenceInspector";
 import { DiscussionDraftDialog } from "./DiscussionContext";
 import { readAtlasActivity, type AtlasActivity } from "./workroomAtlasData";
 const base = "/api/v2/conversations";
+const PENDING_TERMINAL_STATES = new Set([
+  "failed",
+  "interrupted",
+  "cancelled",
+  "stopped",
+  "error",
+  "stuck",
+  "paused",
+  "unknown",
+  "completed",
+  "success",
+]);
 
 // 草稿、待确认操作和侧栏按所有者保存，异步回执归属于发起时的会话。
 const LinkedFileReview=lazy(()=>import("./LinkedFileReview"));
@@ -281,6 +293,8 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     refetchIntervalInBackground: true,
     refetchInterval: 1500,
   });
+  const threadsRef = useRef<Conversation[]>([]);
+  threadsRef.current = conversations.data?.threads ?? [];
   const sidebarThreads = useMemo(() => conversations.data?.threads.filter(row => !row.subtaskOf) ?? [], [conversations.data?.threads]);
   const [deleteProjectChats, setDeleteProjectChats] = useState(false);
   const projectDeletionChats = useMemo(() => {
@@ -573,6 +587,8 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     event.act === "end" && event.run_id === runIdForOverview && parentEvent(event) && (!event.role || event.role === "executor")).at(-1) : undefined;
   // 插话跨「旧轮暂停 → 新轮派发 → runtime 同步」期间保持状态栏、工具栏与侧栏运行点沉稳衔接，不闪回暂停态。
   const lastInterjectionAt = useRef<{ owner: string; at: number } | null>(null);
+  const [interjectionWindowTick, setInterjectionWindowTick] = useState(0);
+  void interjectionWindowTick;
   if (
     selected &&
     pendingMessage &&
@@ -600,17 +616,103 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         (!ev.role || ev.role === "executor"),
     ),
   );
+  const interjectionAnchorAt =
+    lastInterjectionAt.current?.owner === selected ? lastInterjectionAt.current.at : undefined;
   const recentInterjectionSync = Boolean(
     newestRunPendingRuntimeSync &&
-    lastInterjectionAt.current?.owner === selected &&
-    Date.now() - lastInterjectionAt.current.at < 45_000,
+    interjectionAnchorAt !== undefined &&
+    Date.now() - interjectionAnchorAt < 45_000,
   );
+  useEffect(() => {
+    if (!newestRunPendingRuntimeSync || interjectionAnchorAt === undefined) return;
+    const remaining = 45_000 - (Date.now() - interjectionAnchorAt);
+    if (remaining <= 0) return;
+    const timer = window.setTimeout(() => setInterjectionWindowTick(n => n + 1), remaining + 50);
+    return () => window.clearTimeout(timer);
+  }, [newestRunPendingRuntimeSync, interjectionAnchorAt, selected]);
   const interjectionHandoff = Boolean(
     (pendingMessage &&
       (pendingMessage.mode === "interrupt_now" || pendingMessage.mode === "steer") &&
       (pendingMessage.followupId || pendingMessage.runId)) ||
     recentInterjectionSync,
   );
+  // 统一在 AgentHome 收拢 pendingMessage 终态清理，即使处于历史切片（historyBefore !== 0）或切页也能正常结算，避免永久锁死输入框。
+  useEffect(() => {
+    if (!selected || !pendingMessage) return;
+    const rows = history.data?.events ?? [];
+    const runtimeState = thread?.runtime?.state ?? "";
+    const runtimeActive = !!thread?.runtime?.active;
+    const publishedInHistory = rows.some(ev => {
+      if (ev.act !== "user" || !parentEvent(ev)) return false;
+      if (pendingMessage.runId) return ev.run_id === pendingMessage.runId;
+      return (
+        typeof ev.at === "number" &&
+        ev.at * 1000 >= pendingMessage.submittedAt &&
+        (ev.text ?? "").trim() === pendingMessage.text
+      );
+    });
+    const runEndedInHistory = Boolean(
+      pendingMessage.runId &&
+      rows.some(
+        ev =>
+          ev.act === "end" &&
+          ev.run_id === pendingMessage.runId &&
+          parentEvent(ev) &&
+          (!ev.role || ev.role === "executor"),
+      ),
+    );
+    const runtimeTerminated = Boolean(
+      pendingMessage.runId &&
+      pendingMessage.runId === thread?.runtime?.run_id &&
+      !runtimeActive &&
+      PENDING_TERMINAL_STATES.has(runtimeState),
+    );
+    const followupClearedWhileTerminal = Boolean(
+      !pendingMessage.runId &&
+      pendingMessage.followupId &&
+      !runtimeActive &&
+      PENDING_TERMINAL_STATES.has(runtimeState) &&
+      !followupIds(selected).includes(pendingMessage.followupId),
+    );
+    if (
+      ((pendingMessage.runId || pendingMessage.followupId) && publishedInHistory) ||
+      runEndedInHistory ||
+      runtimeTerminated ||
+      followupClearedWhileTerminal
+    ) {
+      if (pendingMessage.followupId && (publishedInHistory || runEndedInHistory || runtimeTerminated)) {
+        trackFollowup(selected, pendingMessage.followupId, false);
+      }
+      settleMessage(selected, pendingMessage.id);
+      return;
+    }
+    // 兜底：仅有 followupId 且当前不在尾部（QueuedFollowups 未挂载）而旧轮已进入终态时，45s 后自动释放避免永久锁死。
+    if (
+      !pendingMessage.runId &&
+      pendingMessage.followupId &&
+      !runtimeActive &&
+      PENDING_TERMINAL_STATES.has(runtimeState) &&
+      (!conversationVisible || historyBefore !== 0)
+    ) {
+      const remaining = 45_000 - (Date.now() - pendingMessage.submittedAt);
+      if (remaining <= 0) {
+        settleMessage(selected, pendingMessage.id);
+        return;
+      }
+      const timer = window.setTimeout(() => settleMessage(selected, pendingMessage.id), remaining + 50);
+      return () => window.clearTimeout(timer);
+    }
+  }, [
+    selected,
+    pendingMessage,
+    history.data?.events,
+    thread?.runtime?.run_id,
+    thread?.runtime?.active,
+    thread?.runtime?.state,
+    conversationVisible,
+    historyBefore,
+    settleMessage,
+  ]);
   useEffect(() => {
     if (nativeEnd?.run_id && thread?.runtime?.active) void conversations.refetch();
     if (nativeEnd?.run_id && selected) {
@@ -660,11 +762,43 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     const warn = () =>
       setGlobalError("草稿存储空间不足，请复制保存输入内容后再关闭。");
     window.addEventListener("workbench-storage-error", warn);
-    // 轮询 `client.ts` 保留的写入回执，把仍需确认的事实反馈到会话界面。
+    const formatReceiptNote = (rec: ReconciledReceipt, isCurrentThread: boolean) => {
+      const targetTitle = rec.conversationId
+        ? threadsRef.current.find(item => item.id === rec.conversationId)?.title?.trim()
+        : undefined;
+      const label = !isCurrentThread && targetTitle ? `「${targetTitle}」` : "";
+      if (rec.state === "failed") {
+        if (isCurrentThread) return "上一条请求未能完成，请查看当前会话并按需重试。";
+        return label ? `会话${label}的原请求未能完成，请切换查看。` : "有一条后台请求未能完成，请查看对应会话。";
+      }
+      if (rec.state === "completed") {
+        if (isCurrentThread) return "原请求已确认收讫，请查看当前会话的最新进度。";
+        return label ? `会话${label}的原请求已确认收讫，请查看进度。` : "原请求已确认收讫，请查看对应会话的进度。";
+      }
+      if (isCurrentThread) return "原请求结果暂未确认，系统不会自动重放，请先核对当前会话进度。";
+      return label
+        ? `会话${label}的请求结果暂未确认，系统不会自动重放。`
+        : "有一条请求结果暂未确认，系统不会自动重放，请查看对应会话。";
+    };
+    // 轮询 `client.ts` 保留的写入回执，把仍需确认的事实按会话归属反馈到界面，绝不透出裸 API URL。
     const check = () =>
       reconcileReceipts()
-        .then((notes) => {
-          if (notes.length) setGlobalError(notes.join("\n"));
+        .then((records) => {
+          if (!records.length) return;
+          const activeId = selectionRef.current;
+          const globalNotes: string[] = [];
+          for (const rec of records) {
+            // QueuedFollowups 已接管的排队插话回执走会话内卡片，不再重复弹全局红条。
+            if (rec.conversationId && followupIds(rec.conversationId).includes(rec.id)) continue;
+            if (rec.conversationId) {
+              const isCurrent = rec.conversationId === activeId;
+              setError(formatReceiptNote(rec, isCurrent), rec.conversationId);
+              if (!isCurrent) globalNotes.push(formatReceiptNote(rec, false));
+            } else {
+              globalNotes.push(formatReceiptNote(rec, false));
+            }
+          }
+          if (globalNotes.length) setGlobalError(globalNotes.join("\n"));
         })
         .catch((e) =>
           setGlobalError(e instanceof Error ? e.message : String(e)),
@@ -1676,7 +1810,9 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       </>} onJump={round => historyNavigation.jumpToRound(selected, round.id, round)} onLatest={() => historyNavigation.toLatest(true)}/>}
     slots={{bar:selected ? bar : null,sidebar,caption,composer:selected ? composer : null,
     feed:!selected ? <><input ref={newChatFilePick} type="file" multiple hidden onChange={e=>{const files=Array.from(e.target.files||[]);e.target.value='';addNewChatFiles(files);}}/><NewConversationHome key={inputOwner} draft={setup} text={draft} projects={projects.data?.projects ?? []} heading={readerHeading}
-            blockedReason={setupDestinationError || newChatBlockedReason} busy={busy && creatingChat.current} error={error} pendingMessage={pendingMessage}
+            blockedReason={setupDestinationError || newChatBlockedReason} busy={busy && creatingChat.current} error={error}
+            onDismissError={error ? () => { setError("", inputOwner); setGlobalError(""); } : undefined}
+            pendingMessage={pendingMessage}
             onNewProject={openProjectCreation} sendBlocked={firstSendBlocked}
             hasAttachments={(newChatFiles[inputOwner]?.length ?? 0) > 0}
             attachments={<LocalFileChips files={(newChatFiles[inputOwner] ?? []).filter(entry =>

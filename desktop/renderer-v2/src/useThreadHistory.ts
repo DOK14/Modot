@@ -62,6 +62,13 @@ export function useThreadHistory(
 ) {
   const [pointers, setPointers] = useState(new Map<string, { before: number; generation?: string }>());
   const historyCache = useRef(new Map<string, HistoryWindow>());
+  const cacheVersions = useRef(new Map<string, number>());
+  const versionSeq = useRef(0);
+  const bumpCacheVersion = (key: string) => {
+    const next = ++versionSeq.current;
+    cacheVersions.current.set(key, next);
+    return next;
+  };
   const cacheKey = threadId ? `${base}\0${threadId}` : "";
   const cachedHistory = cacheKey ? historyCache.current.get(cacheKey) : undefined;
   const client = useQueryClient();
@@ -77,6 +84,7 @@ export function useThreadHistory(
     queryFn: async () => {
       const endpoint = base + "/threads/" + queryString(threadId) + "/events";
       const key = `${base}\0${threadId}`;
+      const startVersion = cacheVersions.current.get(key) ?? 0;
       let old = historyCache.current.get(key);
       let page = await api<HistoryPage>(endpoint + (old && old.next_offset >= 0
         ? "?after_offset=" + old.next_offset + "&limit=500"
@@ -87,8 +95,11 @@ export function useThreadHistory(
       const changed = !!old && old.generation !== page.generation;
       if (changed) page = await api<HistoryPage>(endpoint + "?tail=1&limit=500");
       if (old && !changed && !page.events.length && old.catchingUp===page.catchingUp &&
-          old.total===page.total && old.gap===page.gap && old.historyNotice===page.historyNotice && !old.sourceChanged && !old.backlog)
+          old.total===page.total && old.gap===page.gap && old.historyNotice===page.historyNotice && !old.sourceChanged && !old.backlog) {
+        const latest = historyCache.current.get(key);
+        if (latest && latest.generation === old.generation && latest.next_offset >= old.next_offset) return latest;
         return old;
+      }
       let events = old && !changed ? [...old.events, ...page.events] : page.events;
       let hasOlder = old && !changed ? (old.hasOlder ?? ((old.events[0]?.sourceOffset ?? 0) > 0)) : page.has_more;
       // 首次进入或日志源重建时，至少向前回补最近几轮完整对话，避免只截出半轮思考而反复翻页。
@@ -131,6 +142,42 @@ export function useThreadHistory(
             (page.historyNotice || "")
           : page.historyNotice,
       };
+      // 并发请求竞态保护：若在 await 期间已有较新版本推进了 generation 或 next_offset，绝不回退游标或丢弃刚追加的前缀。
+      const latest = historyCache.current.get(key);
+      const latestVersion = cacheVersions.current.get(key) ?? 0;
+      if (latest && latestVersion !== startVersion) {
+        if (!changed && latest.generation !== value.generation) {
+          return latest;
+        }
+        if (latest.generation === value.generation) {
+          if (latest.next_offset > value.next_offset) {
+            return latest;
+          }
+          const latestFirst = latest.events[0]?.sourceOffset;
+          const valueFirst = value.events[0]?.sourceOffset;
+          if (
+            typeof latestFirst === "number" &&
+            typeof valueFirst === "number" &&
+            latestFirst < valueFirst
+          ) {
+            const prefix = latest.events.filter(
+              row => typeof row.sourceOffset === "number" && row.sourceOffset < valueFirst,
+            );
+            if (prefix.length) {
+              const merged = boundEvents([...prefix, ...value.events]);
+              value.events = merged.events;
+              value.cacheBytes = merged.cacheBytes;
+              const nextHasOlder = Boolean(latest.hasOlder || value.hasOlder || merged.trimmed);
+              value.has_more = nextHasOlder;
+              value.hasOlder = nextHasOlder;
+            }
+          }
+          if (latest.next_offset === value.next_offset && value.events.length <= latest.events.length) {
+            return latest;
+          }
+        }
+      }
+      bumpCacheVersion(key);
       historyCache.current.delete(key);
       historyCache.current.set(key, value);
       while (
@@ -209,6 +256,7 @@ export function useThreadHistory(
     if (!prefix.length) {
       if (olderHasMore === false && live.hasOlder) {
         const updated: HistoryWindow = { ...live, has_more: false, hasOlder: false };
+        bumpCacheVersion(cacheKey);
         historyCache.current.set(cacheKey, updated);
         client.setQueryData(["history", base, threadId], updated);
       }
@@ -226,6 +274,7 @@ export function useThreadHistory(
       has_more: hasOlder,
       hasOlder,
     };
+    bumpCacheVersion(cacheKey);
     historyCache.current.set(cacheKey, next);
     client.setQueryData(["history",base,threadId],next);
     return true;

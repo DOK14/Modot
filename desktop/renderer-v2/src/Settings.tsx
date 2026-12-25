@@ -226,6 +226,7 @@ export function Settings({
   onDisplay,
   onChange,
   onClose,
+  onSelectConversation,
   onConversationDeleted,
   canLeave,
   onError,
@@ -244,6 +245,7 @@ export function Settings({
   onDisplay: (v: DisplayPreferences) => void;
   onChange: (p: Preferences) => void;
   onClose: () => void;
+  onSelectConversation?: (id: string) => void;
   onConversationDeleted: (id: string) => void;
   canLeave: RefObject<(() => boolean) | null>;
   onError: (e: unknown) => void;
@@ -1198,7 +1200,14 @@ export function Settings({
 
         <section id="settings-engines" role="tabpanel" aria-labelledby="tab-engines" hidden={tab !== "engines"}>
           <div data-setting-item="cli-engines" data-highlight={highlight("cli-engines")}>
-            {tab === "engines" && <CliEnginesSettings onSelectConversation={() => onClose()} />}
+            {tab === "engines" && (
+              <CliEnginesSettings
+                onSelectConversation={id => {
+                  if (onSelectConversation) onSelectConversation(id);
+                  else onClose();
+                }}
+              />
+            )}
           </div>
         </section>
 

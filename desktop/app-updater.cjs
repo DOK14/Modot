@@ -365,6 +365,16 @@ function fetchBuffer(rawUrl, { allowedHosts, headers = {}, maxBytes = MAX_MANIFE
   });
 }
 
+function hashFileSha256(filePath) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash("sha256");
+    const stream = fs.createReadStream(filePath);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("error", reject);
+    stream.on("end", () => resolve(hash.digest("hex").toLowerCase()));
+  });
+}
+
 function downloadFileToPath(rawUrl, destPath, { allowedHosts, expectedSha256 = "", onProgress, signal, timeoutMs = DOWNLOAD_TIMEOUT_MS } = {}, redirects = 0) {
   return new Promise((resolve, reject) => {
     let url;
@@ -374,19 +384,64 @@ function downloadFileToPath(rawUrl, destPath, { allowedHosts, expectedSha256 = "
       return reject(err);
     }
     const reqHeaders = { "User-Agent": "Modot-Desktop-Updater/1.0" };
+    let activeRes = null;
+    let out = null;
+    let partPath = "";
+    let finished = false;
+    const cleanupPart = () => {
+      if (!partPath) return;
+      const target = partPath;
+      partPath = "";
+      try { fs.rmSync(target, { force: true }); } catch {}
+    };
+    const fail = (err) => {
+      if (finished) return;
+      finished = true;
+      const stream = out;
+      out = null;
+      const res = activeRes;
+      activeRes = null;
+      try { res?.destroy(); } catch {}
+      if (stream) {
+        let settled = false;
+        const finishReject = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(fallbackTimer);
+          cleanupPart();
+          reject(err);
+        };
+        const fallbackTimer = setTimeout(finishReject, 500);
+        if (typeof fallbackTimer.unref === "function") fallbackTimer.unref();
+        if (stream.closed) {
+          finishReject();
+        } else {
+          stream.once("close", finishReject);
+          stream.once("error", () => {});
+          try { stream.destroy(); } catch { finishReject(); }
+        }
+        return;
+      }
+      cleanupPart();
+      reject(err);
+    };
     openRequestStream(
       url,
       { headers: reqHeaders, timeoutMs, signal },
       (res) => {
+        if (finished) {
+          res.resume();
+          return;
+        }
         const status = res.statusCode || 0;
         if (status >= 300 && status < 400 && res.headers.location) {
           res.resume();
-          if (redirects >= MAX_REDIRECTS) return reject(Error("下载重定向次数过多"));
+          if (redirects >= MAX_REDIRECTS) return fail(Error("下载重定向次数过多"));
           let next;
           try {
             next = new URL(res.headers.location, url).href;
           } catch {
-            return reject(Error("无效的下载重定向地址"));
+            return fail(Error("无效的下载重定向地址"));
           }
           downloadFileToPath(
             next,
@@ -398,28 +453,25 @@ function downloadFileToPath(rawUrl, destPath, { allowedHosts, expectedSha256 = "
         }
         if (status !== 200) {
           res.resume();
-          return reject(Error(`下载失败（HTTP ${status}）`));
+          return fail(Error(`下载失败（HTTP ${status}）`));
         }
         const total = Number(res.headers["content-length"] || 0);
         if (total > MAX_INSTALLER_BYTES) {
           res.resume();
-          return reject(Error("安装包体积超出允许上限"));
+          return fail(Error("安装包体积超出允许上限"));
         }
-        fs.mkdirSync(path.dirname(destPath), { recursive: true });
-        const partPath = `${destPath}.partial-${process.pid}-${Date.now()}`;
-        const out = fs.createWriteStream(partPath);
+        activeRes = res;
+        try {
+          fs.mkdirSync(path.dirname(destPath), { recursive: true });
+          partPath = `${destPath}.partial-${process.pid}-${Date.now()}`;
+          out = fs.createWriteStream(partPath);
+        } catch (err) {
+          return fail(err);
+        }
         const hash = crypto.createHash("sha256");
         let received = 0;
-        let finished = false;
-        const fail = (err) => {
-          if (finished) return;
-          finished = true;
-          try { out.destroy(); } catch {}
-          try { res.destroy(); } catch {}
-          try { fs.rmSync(partPath, { force: true }); } catch {}
-          reject(err);
-        };
         res.on("data", (chunk) => {
+          if (finished || !out) return;
           received += chunk.length;
           if (received > MAX_INSTALLER_BYTES) {
             fail(Error("安装包体积超出允许上限"));
@@ -428,14 +480,28 @@ function downloadFileToPath(rawUrl, destPath, { allowedHosts, expectedSha256 = "
           hash.update(chunk);
           if (!out.write(chunk)) {
             res.pause();
-            out.once("drain", () => res.resume());
+            out.once("drain", () => {
+              if (!finished) res.resume();
+            });
           }
           if (onProgress) onProgress({ received, total });
         });
         res.on("error", fail);
+        res.on("aborted", () => fail(Error("下载连接被中断")));
+        res.on("close", () => {
+          if (!finished && !res.complete) {
+            fail(Error("下载提前中断，已丢弃不完整文件"));
+          }
+        });
         out.on("error", fail);
         res.on("end", () => {
-          out.end(() => {
+          if (finished || !out) return;
+          if (!res.complete || (total > 0 && received !== total)) {
+            fail(Error("安装包下载不完整，已自动丢弃截断文件"));
+            return;
+          }
+          const stream = out;
+          stream.once("close", () => {
             if (finished) return;
             const actualSha = hash.digest("hex").toLowerCase();
             if (expectedSha256 && actualSha !== expectedSha256.toLowerCase()) {
@@ -445,16 +511,20 @@ function downloadFileToPath(rawUrl, destPath, { allowedHosts, expectedSha256 = "
             try {
               fs.rmSync(destPath, { force: true });
               fs.renameSync(partPath, destPath);
+              partPath = "";
             } catch (err) {
               fail(err);
               return;
             }
             finished = true;
+            out = null;
+            activeRes = null;
             resolve({ path: destPath, size: received, sha256: actualSha });
           });
+          stream.end();
         });
       },
-      reject,
+      fail,
     );
   });
 }
@@ -717,6 +787,7 @@ function createUpdater({
   }
 
   async function check({ manual = true } = {}) {
+    if (downloadController) return snapshot();
     if (checkPromise) return checkPromise;
     if (!manual && !prefs.autoCheck) return snapshot();
     if (!manual && prefs.lastCheckedAt && Date.now() - prefs.lastCheckedAt < AUTO_CHECK_INTERVAL_MS) {
@@ -726,11 +797,13 @@ function createUpdater({
     checkPromise = (async () => {
       try {
         const { manifest, source } = await fetchManifest();
+        if (downloadController) return snapshot();
         prefs.lastCheckedAt = Date.now();
         savePrefs();
         const newer = compareSemver(manifest.version, identity.version) > 0;
         const asset = manifest.platforms[currentPlatform] || null;
         if (!newer) {
+          if (downloadController) return snapshot();
           return updateState({
             status: "up-to-date",
             latest: {
@@ -754,7 +827,7 @@ function createUpdater({
             if (!asset.sha256) {
               downloadedPath = candidate;
             } else {
-              const digest = crypto.createHash("sha256").update(fs.readFileSync(candidate)).digest("hex").toLowerCase();
+              const digest = await hashFileSha256(candidate);
               if (digest === asset.sha256) {
                 downloadedPath = candidate;
                 downloadedSha256 = digest;
@@ -762,6 +835,7 @@ function createUpdater({
             }
           }
         }
+        if (downloadController) return snapshot();
         return updateState({
           status: downloadedPath ? "downloaded" : "available",
           latest: {
@@ -779,6 +853,7 @@ function createUpdater({
           error: "",
         });
       } catch (err) {
+        if (downloadController) return snapshot();
         return updateState({
           status: "error",
           error: manual ? `检查更新失败：${err.message}` : "",
@@ -873,7 +948,7 @@ function createUpdater({
       if (!realDest.startsWith(realRoot + path.sep)) throw Error("更新文件路径异常");
     }
     if (state.asset?.sha256) {
-      const digest = crypto.createHash("sha256").update(fs.readFileSync(state.downloadedPath)).digest("hex").toLowerCase();
+      const digest = await hashFileSha256(state.downloadedPath);
       if (digest !== state.asset.sha256) {
         try { fs.rmSync(state.downloadedPath, { force: true }); } catch {}
         updateState({ status: "available", downloadedPath: "", downloadedSha256: "" });

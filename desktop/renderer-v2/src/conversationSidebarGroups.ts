@@ -87,16 +87,32 @@ export function groupSidebarByEngine(threads: readonly Conversation[]): EngineGr
   });
 }
 
+export function parentConversationId(row: Conversation): string {
+  return row.handoffFrom?.conversationId || row.forkOf?.conversationId || "";
+}
+
 export function buildSupervisionTree(rows: readonly Conversation[]): {
   roots: Conversation[];
   childrenByParent: Map<string, Conversation[]>;
 } {
   const idSet = new Set(rows.map(r => r.id));
   const childrenByParent = new Map<string, Conversation[]>();
+  const parentOf = new Map<string, string>();
   const attached = new Set<string>();
+  const wouldCycle = (childId: string, parentId: string): boolean => {
+    let cur: string | undefined = parentId;
+    const seen = new Set<string>([childId]);
+    while (cur) {
+      if (seen.has(cur)) return true;
+      seen.add(cur);
+      cur = parentOf.get(cur);
+    }
+    return false;
+  };
   for (const row of rows) {
-    const parentId = row.handoffFrom?.conversationId || row.forkOf?.conversationId || "";
-    if (parentId && parentId !== row.id && idSet.has(parentId)) {
+    const parentId = parentConversationId(row);
+    if (parentId && parentId !== row.id && idSet.has(parentId) && !wouldCycle(row.id, parentId)) {
+      parentOf.set(row.id, parentId);
       let list = childrenByParent.get(parentId);
       if (!list) {
         list = [];
@@ -108,6 +124,96 @@ export function buildSupervisionTree(rows: readonly Conversation[]): {
   }
   const roots = rows.filter(r => !attached.has(r.id));
   return { roots, childrenByParent };
+}
+
+export function collectSubtreeRows(
+  root: Conversation,
+  childrenByParent: ReadonlyMap<string, Conversation[]>,
+  visited: ReadonlySet<string> = new Set(),
+): Conversation[] {
+  const result: Conversation[] = [];
+  const seen = new Set(visited);
+  const visit = (node: Conversation) => {
+    if (seen.has(node.id)) return;
+    seen.add(node.id);
+    result.push(node);
+    for (const child of childrenByParent.get(node.id) ?? []) {
+      visit(child);
+    }
+  };
+  visit(root);
+  return result;
+}
+
+export function countSubtreeDescendants(
+  parentId: string,
+  childrenByParent: ReadonlyMap<string, Conversation[]>,
+  visited: ReadonlySet<string> = new Set(),
+): number {
+  let count = 0;
+  const seen = new Set(visited);
+  seen.add(parentId);
+  const walk = (id: string) => {
+    for (const child of childrenByParent.get(id) ?? []) {
+      if (seen.has(child.id)) continue;
+      seen.add(child.id);
+      count += 1;
+      walk(child.id);
+    }
+  };
+  walk(parentId);
+  return count;
+}
+
+export function filterSupervisionTree(
+  roots: readonly Conversation[],
+  childrenByParent: ReadonlyMap<string, Conversation[]>,
+  options: {
+    queryActive: boolean;
+    onlyActive: boolean;
+    matchesQuery: (row: Conversation) => boolean;
+    matchesActive: (row: Conversation) => boolean;
+  },
+): {
+  roots: Conversation[];
+  childrenByParent: Map<string, Conversation[]>;
+} {
+  if (!options.queryActive && !options.onlyActive) {
+    return {
+      roots: [...roots],
+      childrenByParent: new Map(childrenByParent),
+    };
+  }
+  const filteredChildren = new Map<string, Conversation[]>();
+  const visit = (
+    node: Conversation,
+    ancestorMatchedQuery: boolean,
+    pathSeen: ReadonlySet<string>,
+  ): Conversation | null => {
+    if (pathSeen.has(node.id)) return null;
+    const nextSeen = new Set(pathSeen);
+    nextSeen.add(node.id);
+    const selfQuery = !options.queryActive || options.matchesQuery(node);
+    const selfActive = !options.onlyActive || options.matchesActive(node);
+    const selfDirect = selfQuery && selfActive;
+    const rawChildren = childrenByParent.get(node.id) ?? [];
+    const keptChildren: Conversation[] = [];
+    for (const child of rawChildren) {
+      const kept = visit(child, ancestorMatchedQuery || (options.queryActive && selfQuery), nextSeen);
+      if (kept) keptChildren.push(kept);
+    }
+    if (selfDirect || keptChildren.length > 0 || (!options.onlyActive && ancestorMatchedQuery)) {
+      if (keptChildren.length > 0) filteredChildren.set(node.id, keptChildren);
+      return node;
+    }
+    return null;
+  };
+  const filteredRoots: Conversation[] = [];
+  for (const root of roots) {
+    const kept = visit(root, false, new Set());
+    if (kept) filteredRoots.push(kept);
+  }
+  return { roots: filteredRoots, childrenByParent: filteredChildren };
 }
 
 export function sidebarConversationsInScope(threads: readonly Conversation[], archived: boolean, query: string, projectName = "") {

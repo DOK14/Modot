@@ -2,7 +2,7 @@
 import { useUiLanguage } from "./UiLanguage";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { UiIcon } from "./UiIcon";
 import { useToast } from "./ui";
 import { ArchiveDeleteDialog, deleteArchivedConversation } from "./ArchiveDeleteDialog";
@@ -11,20 +11,28 @@ import { api, loadJSON, queryString, saveJSON } from "./client";
 import { copyLocationPath, revealLocation, type LocationTarget } from "./workFolders";
 import {
   buildSupervisionTree,
+  collectSubtreeRows,
+  countSubtreeDescendants,
+  filterSupervisionTree,
   formatSidebarThreadTitle,
   groupSidebarByEngine,
   groupSidebarConversations,
-  sidebarConversationsInScope,
+  parentConversationId,
 } from "./conversationSidebarGroups";
 import {
+  cliEngineQuotaQueryKey,
   engineBadgeMeta,
+  engineSupportsQuota,
+  fetchCliEngineQuota,
   launchCliOfficialAuth,
   releaseWarmPool,
   resolveCliModelEffortMeta,
+  scheduleCliAuthRefreshOnFocus,
   sortCliEnginesForDisplay,
-  useCliEngineQuotas,
   useCliEngines,
   useWarmPoolStatus,
+  type CliEngineQuotaResponse,
+  type CliQuotaInfo,
 } from "./cliEnginesApi";
 import { formatCompactQuotaPill, LocalSessionsAttachDialog } from "./CliEnginesSettings";
 import { TeamCockpitDialog } from "./TeamCockpitDialog";
@@ -148,12 +156,7 @@ export function ConversationSidebar({
   const [coolingWarm, setCoolingWarm] = useState(false);
   const [attachModal, setAttachModal] = useState<{ id: string; name: string } | null>(null);
   const cliEngines = useCliEngines(true);
-  const cliQuotas = useCliEngineQuotas(engineBarOpen);
   const warmPool = useWarmPoolStatus(true);
-  const quotaByEngine = useMemo(
-    () => new Map((cliQuotas.data?.engines ?? []).map(e => [e.id, e.quota])),
-    [cliQuotas.data?.engines],
-  );
   const sortedCliEngines = useMemo(
     () => sortCliEnginesForDisplay(cliEngines.data?.engines ?? []),
     [cliEngines.data?.engines],
@@ -166,6 +169,30 @@ export function ConversationSidebar({
     () => sortedCliEngines.filter(e => e.enabled && e.installed),
     [sortedCliEngines],
   );
+  const quotaTargetCliEngines = useMemo(
+    () => installedCliEngines.filter(engineSupportsQuota),
+    [installedCliEngines],
+  );
+  const cliQuotaQueries = useQueries({
+    queries: quotaTargetCliEngines.map(eng => ({
+      queryKey: cliEngineQuotaQueryKey(eng.id),
+      queryFn: () => fetchCliEngineQuota(eng.id, false),
+      enabled: engineBarOpen,
+      staleTime: 120_000,
+      gcTime: 10 * 60_000,
+      refetchOnWindowFocus: false,
+      refetchInterval: (q: { state: { data?: CliEngineQuotaResponse } }) =>
+        engineBarOpen && q.state.data?.refreshing ? 2500 : false,
+    })),
+  });
+  const quotaByEngine = useMemo(() => {
+    const map = new Map<string, CliQuotaInfo | undefined>();
+    quotaTargetCliEngines.forEach((eng, idx) => {
+      const quota = cliQuotaQueries[idx]?.data?.quota;
+      if (quota) map.set(eng.id, quota);
+    });
+    return map;
+  }, [quotaTargetCliEngines, cliQuotaQueries]);
 
   const updateEnginePopoverPosition = useCallback(() => {
     const btn = engineToggleRef.current;
@@ -267,37 +294,83 @@ export function ConversationSidebar({
   const current = threads.find(thread => thread.id === selected);
   const query = search.trim().toLocaleLowerCase();
   const activeScope = searchProject === null ? scope : "project";
-  const groups = useMemo(() => groupSidebarConversations(threads, [...projects, ...removedProjects]), [threads, projects, removedProjects]);
-  const scoped = useMemo(() => {
+  const allProjects = useMemo(() => [...projects, ...removedProjects], [projects, removedProjects]);
+  const projectNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of allProjects) map.set(p.id, p.name);
+    return map;
+  }, [allProjects]);
+  const groups = useMemo(() => groupSidebarConversations(threads, allProjects), [threads, allProjects]);
+  const totalProjectRowsById = useMemo(
+    () => new Map(groups.projects.map(project => [project.id, project.rows.length])),
+    [groups.projects],
+  );
+  const globalTree = useMemo(() => {
+    const inArchive = threads.filter(row => !!row.archived === archived);
+    const ordered = [
+      ...inArchive.filter(row => row.pinned),
+      ...inArchive.filter(row => !row.pinned),
+    ];
+    return buildSupervisionTree(ordered);
+  }, [threads, archived]);
+  const filteredTree = useMemo(() => {
     const isLiveThread = (thread: Conversation) => {
-      const state = threadStatus(thread)?.state;
+      const state = threadStatus(thread, pendingApprovalFor)?.state;
       return state === "running" || state === "waiting";
     };
-    const filterActive = (rows: Conversation[]) => (onlyActive && !archived ? rows.filter(isLiveThread) : rows);
-    const ordinary = activeScope === "project" ? [] : filterActive(sidebarConversationsInScope(groups.ordinary, archived, query));
-    const projectSections = activeScope === "ordinary" ? [] : groups.projects
+    const matchesQuery = (thread: Conversation) => {
+      if (!query) return true;
+      const engineMeta = engineBadgeMeta(thread.engineBinding);
+      const resolvedProjectName = thread.projectId ? (projectNameById.get(thread.projectId) ?? "") : "";
+      const names = [resolvedProjectName, thread.projectName ?? "", engineMeta.groupLabel, engineMeta.detailLabel];
+      return names.some(name => `${thread.title} ${name}`.toLocaleLowerCase().includes(query));
+    };
+    return filterSupervisionTree(globalTree.roots, globalTree.childrenByParent, {
+      queryActive: !!query,
+      onlyActive: onlyActive && !archived,
+      matchesQuery,
+      matchesActive: isLiveThread,
+    });
+  }, [globalTree, query, onlyActive, archived, projectNameById, pendingApprovalFor]);
+  const scoped = useMemo(() => {
+    const rootGroups = groupSidebarConversations(filteredTree.roots, allProjects);
+    const ordinaryRoots = activeScope === "project" ? [] : rootGroups.ordinary;
+    const projectSections = activeScope === "ordinary" ? [] : rootGroups.projects
       .filter(project => searchProject === null || project.id === searchProject)
-      .map(project => ({ ...project, matches: filterActive(sidebarConversationsInScope(project.rows, archived, query, project.name)) }))
+      .map(project => {
+        const matches = project.rows.flatMap(root => collectSubtreeRows(root, filteredTree.childrenByParent));
+        return { ...project, roots: project.rows, matches };
+      })
       .filter(project => {
         if (project.id === searchProject) return true;
-        if (project.matches.length > 0) return true;
+        if (project.roots.length > 0) return true;
         // 仅在日常非归档视图下保留“刚建好、尚无会话”的活跃项目；如果名下会话已全部归档，不再出现在活跃项目栏。
-        if (!archived && !onlyActive && !query && project.known && !project.removed && project.rows.length === 0) return true;
+        const totalRows = totalProjectRowsById.get(project.id) ?? 0;
+        if (!archived && !onlyActive && !query && project.known && !project.removed && totalRows === 0) return true;
         // 已移除项目仅在归档视图或显式搜索时出现，避免日常项目栏出现已移除/归档项目。
         if (project.removed && (archived || !!query) && project.known) return true;
         return false;
       });
-    return { ordinary, projectSections };
-  }, [activeScope, archived, onlyActive, groups, query, searchProject]);
+    return { ordinaryRoots, projectSections };
+  }, [activeScope, archived, onlyActive, filteredTree, allProjects, query, searchProject, totalProjectRowsById]);
   const limitOrdinary = scope === "all" && !archived && !onlyActive && !query && !ordinaryExpanded;
-  const visibleOrdinary = limitOrdinary ? scoped.ordinary.filter((thread, index) => index < 6 || thread.id === selected) : scoped.ordinary;
+  const visibleOrdinaryRoots = useMemo(() => {
+    if (!limitOrdinary) return scoped.ordinaryRoots;
+    return scoped.ordinaryRoots.filter((root, index) =>
+      index < 6 || (!!selected && collectSubtreeRows(root, filteredTree.childrenByParent).some(row => row.id === selected)),
+    );
+  }, [limitOrdinary, scoped.ordinaryRoots, selected, filteredTree.childrenByParent]);
   const listedProjects = scoped.projectSections.filter(project => !project.removed);
   const removedSections = (archived || !!query || searchProject !== null)
     ? scoped.projectSections.filter(project => project.removed)
     : [];
   const matchingRemoved = !!query || removedSections.some(project => project.id === searchProject);
   const showRemoved = removedOpen || matchingRemoved || archived;
-  const matchCount = scoped.ordinary.length + scoped.projectSections.reduce(
+  const ordinaryMatchCount = scoped.ordinaryRoots.reduce(
+    (sum, root) => sum + collectSubtreeRows(root, filteredTree.childrenByParent).length,
+    0,
+  );
+  const matchCount = ordinaryMatchCount + scoped.projectSections.reduce(
     (count, project) => count + (!project.removed || showRemoved ? project.matches.length : 0), 0);
   const searchedProject = groups.projects.find(project => project.id === searchProject);
 
@@ -397,14 +470,14 @@ export function ConversationSidebar({
   }, []);
   const engineGroups = useMemo(() => {
     if (groupMode !== "engine") return [];
-    const isLiveThread = (thread: Conversation) => {
-      const state = threadStatus(thread)?.state;
-      return state === "running" || state === "waiting";
-    };
-    const filtered = sidebarConversationsInScope(threads, archived, query)
-      .filter(row => (!onlyActive || archived || isLiveThread(row)));
-    return groupSidebarByEngine(filtered);
-  }, [groupMode, threads, archived, query, onlyActive]);
+    return groupSidebarByEngine(filteredTree.roots).map(bucket => ({
+      ...bucket,
+      totalCount: bucket.rows.reduce(
+        (sum, root) => sum + collectSubtreeRows(root, filteredTree.childrenByParent).length,
+        0,
+      ),
+    }));
+  }, [groupMode, filteredTree]);
   useEffect(() => {
     if (revealedChat?.id !== selected) return;
     const projectId = revealedChat.projectId;
@@ -531,10 +604,33 @@ export function ConversationSidebar({
     closeMenu(listMenu.current, false);
     closeSearch(false);
     setScope("all");
+    setOnlyActive(false);
     setArchived(!!current.archived);
-    if (current.projectId) {
-      rememberExpansion(current.projectId, true);
-      if (removedProjects.some(project => project.id === current.projectId)) setRemovedOpen(true);
+    // 沿父链展开全部祖先节点，并展开最顶层根会话所在的项目组（兼容跨项目与深度 >= 2 子会话）。
+    const byId = new Map(threads.map(item => [item.id, item]));
+    const ancestors: string[] = [];
+    let rootThread = current;
+    const seenIds = new Set<string>([current.id]);
+    while (true) {
+      const pid = parentConversationId(rootThread);
+      if (!pid || seenIds.has(pid)) break;
+      const parent = byId.get(pid);
+      if (!parent || !!parent.archived !== !!current.archived) break;
+      seenIds.add(pid);
+      ancestors.push(pid);
+      rootThread = parent;
+    }
+    if (ancestors.length) {
+      setParentExpansion(prev => {
+        const next = new Map(prev);
+        for (const aid of ancestors) next.set(aid, true);
+        return next;
+      });
+    }
+    const targetProjectId = rootThread.projectId || current.projectId;
+    if (targetProjectId) {
+      rememberExpansion(targetProjectId, true);
+      if (removedProjects.some(project => project.id === targetProjectId)) setRemovedOpen(true);
     }
     focusAfterRender(() => visibleElement(rowSelector(current.id) + " > button") ?? searchButton.current);
   }
@@ -727,12 +823,27 @@ export function ConversationSidebar({
     setParentExpansion(prev => new Map(prev).set(parentId, !currentlyExpanded));
   }
 
-  function renderThreadTree(rows: readonly Conversation[]) {
-    const { roots, childrenByParent } = buildSupervisionTree(rows);
-    return roots.map(root => renderRow(root, childrenByParent.get(root.id) ?? [], false));
+  function renderThreadTree(
+    roots: readonly Conversation[],
+    childrenByParent: ReadonlyMap<string, Conversation[]>,
+  ) {
+    return roots.map(root => renderRow(root, childrenByParent, 0));
   }
 
-  function renderRow(thread: Conversation, supervisedChildren: Conversation[] = [], isChild = false) {
+  function renderRow(
+    thread: Conversation,
+    childrenByParent: ReadonlyMap<string, Conversation[]>,
+    depth = 0,
+    visited: ReadonlySet<string> = new Set(),
+  ): ReactNode {
+    const isChild = depth > 0;
+    const nextVisited = new Set(visited);
+    nextVisited.add(thread.id);
+    const supervisedChildren = (childrenByParent.get(thread.id) ?? []).filter(
+      child => !nextVisited.has(child.id),
+    );
+    const totalDescendants = countSubtreeDescendants(thread.id, childrenByParent, nextVisited);
+    const allDescendants = collectSubtreeRows(thread, childrenByParent, visited).slice(1);
     const runtime = threadStatus(thread, pendingApprovalFor);
     const lastSeen = seen[thread.id] || 0;
     const cursor = thread.eventCursor ?? 0;
@@ -756,7 +867,7 @@ export function ConversationSidebar({
       showEngineBadge || hasDiff || reworkCount > 0 || isPaused || supervisedChildren.length > 0 || (groupMode === "engine" && !!thread.projectName)
     );
     const hasChildren = supervisedChildren.length > 0;
-    const childNeedsAttention = supervisedChildren.some(child => {
+    const childNeedsAttention = allDescendants.some(child => {
       const childState = threadStatus(child, pendingApprovalFor)?.state;
       return childState === "running" || childState === "waiting" || childState === "failed" || child.id === selected;
     });
@@ -788,14 +899,14 @@ export function ConversationSidebar({
     );
     const hasSubLeft = showEngineBadge || (groupMode === "engine" && !!thread.projectName);
     const parentSummaryLabel =
-      isPaused ? `${t("人工接管")} · ${supervisedChildren.length}`
-      : runtime?.state === "paused" ? `${t("已暂停")} · ${supervisedChildren.length}`
-      : runtime?.state === "waiting" ? `${t("待审批")} · ${supervisedChildren.length}`
-      : runtime?.state === "running" ? `${t("运行中")} · ${supervisedChildren.length}`
-      : runtime?.state === "failed" ? `${t("运行失败")} · ${supervisedChildren.length}`
-      : `总控 · ${supervisedChildren.length}`;
+      isPaused ? `${t("人工接管")} · ${totalDescendants}`
+      : runtime?.state === "paused" ? `${t("已暂停")} · ${totalDescendants}`
+      : runtime?.state === "waiting" ? `${t("待审批")} · ${totalDescendants}`
+      : runtime?.state === "running" ? `${t("运行中")} · ${totalDescendants}`
+      : runtime?.state === "failed" ? `${t("运行失败")} · ${totalDescendants}`
+      : `总控 · ${totalDescendants}`;
     return <li key={thread.id} className="conversation-row" data-conversation-id={thread.id} data-pinned={thread.pinned || undefined}
-      data-density={hasDualMeta ? "dual" : "compact"} data-child={isChild || undefined} data-has-children={hasChildren || undefined}
+      data-density={hasDualMeta ? "dual" : "compact"} data-child={isChild || undefined} data-depth={depth || undefined} data-has-children={hasChildren || undefined}
       onContextMenu={event => {
         if (thread.subtaskOf) return;
         event.preventDefault();
@@ -888,7 +999,7 @@ export function ConversationSidebar({
                       : runtime?.state === "failed" ? "danger"
                       : "muted"
                     }
-                    title={hasDiff ? `总控 · ${supervisedChildren.length} 个子任务 · +${diff!.added} -${diff!.removed}` : `总控 · ${supervisedChildren.length} 个子任务`}
+                    title={hasDiff ? `总控 · ${totalDescendants} 个子任务 · +${diff!.added} -${diff!.removed}` : `总控 · ${totalDescendants} 个子任务`}
                   >
                     {parentSummaryLabel}
                   </span>
@@ -1026,8 +1137,12 @@ export function ConversationSidebar({
       </form>}
       {errors[thread.id] && <p role="alert">{errors[thread.id]}</p>}
       {supervisedChildren.length > 0 && !parentCollapsed && (
-        <ul className="sidebar-supervision-children" aria-label="监督子会话">
-          {supervisedChildren.map(child => renderRow(child, [], true))}
+        <ul
+          className="sidebar-supervision-children"
+          data-depth={depth + 1}
+          aria-label={depth === 0 ? "监督子会话" : "嵌套子会话"}
+        >
+          {supervisedChildren.map(child => renderRow(child, childrenByParent, depth + 1, nextVisited))}
         </ul>
       )}
     </li>;
@@ -1124,8 +1239,8 @@ export function ConversationSidebar({
       </div>
       {indicators && <span id={indicators} hidden>{[hasCurrent && "含当前会话", hasWaiting && "有会话待回应"].filter(Boolean).join("，")}</span>}
       <div className="sidebar-project-content" id={listId} hidden={!expanded}>
-        {expanded && (project.matches.length ? <ul className="sidebar-conversation-rows">
-          {renderThreadTree(project.matches)}
+        {expanded && (project.roots.length ? <ul className="sidebar-conversation-rows">
+          {renderThreadTree(project.roots, filteredTree.childrenByParent)}
         </ul> : <p className="sidebar-section-empty">{query ? t("没有匹配的会话") : t("暂无会话")}</p>)}
       </div>
     </section>;
@@ -1267,11 +1382,11 @@ export function ConversationSidebar({
             <div className="sidebar-section-heading">
               <h2>
                 <span className="sidebar-engine-badge" data-tone={bucket.tone}>{bucket.label}</span>
-                <span className="sidebar-engine-count">{bucket.rows.length}</span>
+                <span className="sidebar-engine-count">{bucket.totalCount}</span>
               </h2>
             </div>
             <ul className="sidebar-conversation-rows">
-              {renderThreadTree(bucket.rows)}
+              {renderThreadTree(bucket.rows, filteredTree.childrenByParent)}
             </ul>
           </section>
         )) : (
@@ -1296,10 +1411,10 @@ export function ConversationSidebar({
         </section>}
         {activeScope !== "project" && <section className="conversation-group" data-conversation-section="ordinary" aria-labelledby="sidebar-ordinary-heading">
           <h2 id="sidebar-ordinary-heading" tabIndex={-1}>{t("普通会话")}</h2>
-          {visibleOrdinary.length ? <ul className="sidebar-conversation-rows" id="sidebar-ordinary-rows">
-            {renderThreadTree(visibleOrdinary)}
+          {visibleOrdinaryRoots.length ? <ul className="sidebar-conversation-rows" id="sidebar-ordinary-rows">
+            {renderThreadTree(visibleOrdinaryRoots, filteredTree.childrenByParent)}
           </ul> : <p className="sidebar-section-empty">{onlyActive && !archived ? t("没有运行中或待回应的会话") : t("暂无普通会话")}</p>}
-          {scope === "all" && !archived && !query && scoped.ordinary.length > 6 &&
+          {scope === "all" && !archived && !query && scoped.ordinaryRoots.length > 6 &&
             <button type="button" className="sidebar-show-ordinary" aria-expanded={ordinaryExpanded} aria-controls="sidebar-ordinary-rows"
               onClick={() => setOrdinaryExpanded(!ordinaryExpanded)}>{ordinaryExpanded ? t("收起普通会话") : t("查看全部普通会话")}</button>}
         </section>}
@@ -1526,9 +1641,14 @@ export function ConversationSidebar({
                                   : `打开 ${eng.name} 官方终端登录或切换账号`
                             }
                             onClick={() => {
-                              void launchCliOfficialAuth(eng.id, "login").then(r => {
-                                toast({ title: r.notice || "已打开官方登录终端", tone: r.ok ? "info" : "danger", durationMs: 3600 });
-                              });
+                              void launchCliOfficialAuth(eng.id, "login")
+                                .then(r => {
+                                  if (r.ok) scheduleCliAuthRefreshOnFocus(eng.id, queryClient);
+                                  toast({ title: r.notice || "已打开官方登录终端", tone: r.ok ? "info" : "danger", durationMs: 3600 });
+                                })
+                                .catch(err => {
+                                  toast({ title: err instanceof Error ? err.message : "拉起官方认证失败", tone: "danger", durationMs: 3600 });
+                                });
                             }}
                           >
                             {authState === "authed" ? "切号" : "登录"}

@@ -11,8 +11,9 @@ from typing import Any, Callable
 from .agy import prepare_workspace_json_overlay
 from .common import (
     CliEngineAdapter, _DEFAULT_MODELS, _ce_attr, _classify_tool_kind,
-    _human_tool_title, _run_quick_cmd, _wrap_windows_argv, ir_attention,
-    ir_message, ir_session, ir_step, ir_thought, ir_usage,
+    _human_tool_title, _run_quick_cmd, _unwrap_nested_tool_call,
+    _wrap_windows_argv, ir_attention, ir_message, ir_session, ir_step,
+    ir_thought, ir_usage,
 )
 
 
@@ -120,19 +121,34 @@ class CursorAdapter(CliEngineAdapter):
                         ))
                 if events:
                     return events
+        if etype == "user" and isinstance(obj.get("message"), dict):
+            content = obj["message"].get("content")
+            if isinstance(content, list):
+                for blk in content:
+                    if isinstance(blk, dict) and str(blk.get("type") or "").lower() == "tool_result":
+                        out_c = blk.get("content")
+                        out_txt = json.dumps(out_c, ensure_ascii=False)[:4000] if isinstance(out_c, (dict, list)) else str(out_c or "")[:4000]
+                        events.append(ir_step(
+                            "Cursor · 工具回执",
+                            kind="tool",
+                            state="completed",
+                            detail=out_txt,
+                            step_id=str(blk.get("tool_use_id") or ""),
+                            ok=not bool(blk.get("is_error")),
+                            tool="tool_result",
+                        ))
+            return events
         if etype in {"tool_call", "tool_use", "tool_result"}:
-            tc = obj.get("tool_call") if isinstance(obj.get("tool_call"), dict) else obj
-            tname = str(tc.get("name") or obj.get("name") or etype)
-            inp = tc.get("arguments") or tc.get("input")
-            inp_dict = inp if isinstance(inp, dict) else None
-            done = (etype == "tool_result") or (subtype == "completed")
+            parsed_tc = _unwrap_nested_tool_call(obj, etype=etype, subtype=subtype, max_detail_chars=2000)
+            tname = parsed_tc["tool"]
+            inp_dict = parsed_tc["args"]
             events.append(ir_step(
                 _human_tool_title(tname, inp_dict, prefix="Cursor · "),
                 kind=_classify_tool_kind(tname),
-                state="completed" if done else "running",
-                detail=json.dumps(tc.get("result") or inp or "", ensure_ascii=False)[:2000],
-                step_id=str(obj.get("call_id") or obj.get("id") or ""),
-                ok=not bool(obj.get("is_error") or obj.get("error")),
+                state=parsed_tc["state"],
+                detail=parsed_tc["detail"],
+                step_id=parsed_tc["step_id"],
+                ok=parsed_tc["ok"],
                 tool=tname,
                 args=inp_dict,
             ))

@@ -17,12 +17,429 @@ from .. import modot_mcp_server as MODOT_MCP
 from .. import workbench as W
 from ..core_runtime import tool_python
 from .common import (
-    ENGINE_IDS, _all_roster_presets, enabled_mcp_groups, load_config,
+    ENGINE_IDS, _MCP_SESSION_TOKENS, _MCP_TOKENS_LOCK,
+    _all_roster_presets, enabled_mcp_groups, load_config,
 )
+
 
 def _ce():
     from .. import cli_engines
     return cli_engines
+
+
+def _project_auth_status(raw_auth: Any) -> dict[str, Any] | None:
+    if not isinstance(raw_auth, dict):
+        return None
+    logged_in = raw_auth.get("loggedIn")
+    if logged_in is None:
+        logged_in = raw_auth.get("authenticated")
+    out: dict[str, Any] = {"loggedIn": bool(logged_in) if logged_in is not None else None}
+    reason = str(raw_auth.get("reason") or raw_auth.get("detail") or "").strip()
+    if reason:
+        from ..evidence_redaction import redact
+
+        out["reason"] = redact(reason[:120])
+    return out
+
+
+def _compact_engine_models(
+    raw_models: Any,
+    *,
+    engine_efforts: list[str],
+    limit: int = 24,
+) -> list[dict[str, Any]]:
+    if not isinstance(raw_models, list):
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for m in raw_models:
+        if len(out) >= limit:
+            break
+        if isinstance(m, str):
+            mid = m.strip()
+            if not mid or mid in seen:
+                continue
+            seen.add(mid)
+            out.append({"id": mid})
+            continue
+        if not isinstance(m, dict):
+            continue
+        mid = str(m.get("id") or "").strip()
+        if not mid or mid in seen:
+            continue
+        seen.add(mid)
+        item: dict[str, Any] = {"id": mid}
+        if not m.get("effortEmbedded"):
+            m_efforts = (
+                [str(x) for x in m["efforts"] if isinstance(x, str) and x]
+                if isinstance(m.get("efforts"), list)
+                else []
+            )
+            if m_efforts and m_efforts != engine_efforts:
+                item["efforts"] = m_efforts
+        out.append(item)
+    return out
+
+
+def lean_engines_summary(full: dict[str, Any]) -> dict[str, Any]:
+    """返回面向模型的安全精简引擎投影：剥离 externalMcp/rosterPresets/mcpGroups，透出 authStatus，压减模型冗余字段。"""
+    lean_engines: list[dict[str, Any]] = []
+    for e in full.get("engines") or []:
+        if not isinstance(e, dict):
+            continue
+        installed = bool(e.get("installed"))
+        entry: dict[str, Any] = {
+            "id": e.get("id"),
+            "name": e.get("name"),
+            "installed": installed,
+        }
+        role_note = str(e.get("roleNote") or "").strip()
+        cost_tier = str(e.get("costTier") or "").strip()
+        if role_note:
+            entry["roleNote"] = role_note
+        if cost_tier:
+            entry["costTier"] = cost_tier
+        if not installed:
+            lean_engines.append(entry)
+            continue
+
+        version = str(e.get("version") or "").strip()
+        if version:
+            entry["version"] = version
+        auth_proj = _project_auth_status(e.get("authStatus"))
+        if auth_proj is not None:
+            entry["authStatus"] = auth_proj
+        default_model = str(e.get("defaultModel") or "").strip()
+        default_effort = str(e.get("defaultEffort") or "").strip()
+        if default_model:
+            entry["defaultModel"] = default_model
+        if default_effort:
+            entry["defaultEffort"] = default_effort
+        if e.get("supportsEffort"):
+            entry["supportsEffort"] = True
+
+        raw_models = e.get("models") if isinstance(e.get("models"), list) else []
+        engine_efforts = (
+            [str(x) for x in e["efforts"] if isinstance(x, str) and x]
+            if isinstance(e.get("efforts"), list)
+            else []
+        )
+        eff_counts: dict[tuple[str, ...], int] = {}
+        for m in raw_models:
+            if isinstance(m, dict) and isinstance(m.get("efforts"), list) and m.get("efforts"):
+                key = tuple(str(x) for x in m["efforts"] if isinstance(x, str) and x)
+                if key:
+                    eff_counts[key] = eff_counts.get(key, 0) + 1
+        if eff_counts:
+            top_eff, top_cnt = max(eff_counts.items(), key=lambda kv: kv[1])
+            if not engine_efforts or top_cnt >= 2:
+                engine_efforts = list(top_eff)
+        if engine_efforts:
+            entry["efforts"] = engine_efforts
+
+        models = _compact_engine_models(
+            raw_models,
+            engine_efforts=engine_efforts,
+            limit=24,
+        )
+        if models:
+            entry["models"] = models
+
+        q_raw = e.get("quota") if isinstance(e.get("quota"), dict) else None
+        if q_raw:
+            entry["quota"] = {k: v for k, v in q_raw.items() if k != "raw"}
+        lean_engines.append(entry)
+
+    lean_profiles: list[dict[str, Any]] = []
+    for p in full.get("apiProfiles") or []:
+        if not isinstance(p, dict):
+            continue
+        item: dict[str, Any] = {
+            "id": p.get("id"),
+            "name": p.get("name"),
+            "model": p.get("model"),
+        }
+        if p.get("isMain"):
+            item["isMain"] = True
+        if p.get("roleNote"):
+            item["roleNote"] = str(p["roleNote"])
+        if p.get("costTier"):
+            item["costTier"] = str(p["costTier"])
+        lean_profiles.append(item)
+
+    return {
+        "ok": True,
+        "engines": lean_engines,
+        "apiProfiles": lean_profiles,
+        "dispatchPolicy": full.get("dispatchPolicy") or {},
+    }
+
+
+def _make_validate_live(auth_ctx: dict[str, Any], conv_id: str, initial_run_id: str, sv: Any):
+    """构建真实运行存活校验（对齐 bin/server.py:2431），杜绝停止后僵尸审批卡与线程滞留。"""
+    from .. import control as CTRL
+    from ..code_service import RuntimeView
+
+    is_external = bool(auth_ctx.get("external"))
+    raw_token = str(auth_ctx.get("token") or "").strip()
+    created_at = auth_ctx.get("createdAt")
+    directory = None
+    if sv is not None and hasattr(sv, "_resolve_sid"):
+        try:
+            directory = sv._resolve_sid(conv_id)
+        except Exception:
+            directory = None
+    if directory is None:
+        try:
+            directory = RuntimeView()._resolve_sid(conv_id)
+        except Exception:
+            directory = None
+    watch = CTRL.StopWatch(CTRL.path(directory)) if directory else None
+
+    def validate_live() -> None:
+        if raw_token:
+            verified = _ce().authorize_mcp_token(raw_token)
+            if verified is None or (not is_external and str(verified.get("conversationId") or "") != conv_id):
+                raise W.Problem("expired_run", "MCP 令牌已吊销或已轮换，未继续执行", 403)
+            if (
+                not is_external
+                and initial_run_id
+                and verified.get("runId")
+                and str(verified["runId"]) != initial_run_id
+            ):
+                raise W.Problem("expired_run", "所属运行已轮换，未继续执行", 403)
+        elif not is_external and created_at is not None:
+            with _MCP_TOKENS_LOCK:
+                alive_tok = any(
+                    meta.get("conversationId") == conv_id
+                    and meta.get("createdAt") == created_at
+                    and (not initial_run_id or not meta.get("runId") or meta.get("runId") == initial_run_id)
+                    for meta in _MCP_SESSION_TOKENS.values()
+                )
+            if not alive_tok:
+                raise W.Problem("expired_run", "MCP 会话令牌已吊销或已轮换，未继续执行", 403)
+        elif is_external:
+            ext = load_config().get("externalMcp")
+            if not isinstance(ext, dict) or not ext.get("enabled") or not ext.get("token"):
+                raise W.Problem("expired_run", "外部 MCP 接入已关闭或令牌已失效，未继续执行", 403)
+
+        if watch is not None and watch.immediate():
+            raise W.Problem("expired_run", "所属运行已收到停止信号，未继续执行", 403)
+
+        if not is_external:
+            if directory is None:
+                raise W.Problem("expired_run", "所属会话运行目录不可用，未继续执行", 403)
+            st = W.RT.status(directory)
+            if not st.get("active"):
+                raise W.Problem("expired_run", "所属运行已结束，未继续执行", 403)
+            if initial_run_id and st.get("run_id") and st.get("run_id") != initial_run_id:
+                raise W.Problem("expired_run", "所属运行已轮换，未继续执行", 403)
+            proc = getattr(sv, "PROCS", {}).get(conv_id) if sv is not None else None
+            if proc is not None and hasattr(proc, "poll") and proc.poll() is not None:
+                raise W.Problem("expired_run", "所属运行进程已退出，未继续执行", 403)
+
+    return validate_live
+
+
+def _parse_nonneg_int(raw: Any, name: str) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise W.Problem("invalid_cursor", f"{name} 必须是非负整数")
+    try:
+        if isinstance(raw, float) and not raw.is_integer():
+            raise ValueError("non-integer")
+        val = int(raw)
+    except (TypeError, ValueError):
+        raise W.Problem("invalid_cursor", f"{name} 必须是非负整数")
+    if val < 0:
+        raise W.Problem("invalid_cursor", f"{name} 必须是非负整数")
+    return val
+
+
+def _read_self_dialogue(conv_id: str, args: dict[str, Any], sv: Any) -> dict[str, Any]:
+    """将 modot_read_conversation('self') 严格走 context_archive 鉴权与撤权校验，同时兼容外部 CLI 无 context-requests 快照与 1000 字预览契约。"""
+    from .. import context_archive, event_index, projects, shared_conversations
+    from ..conversation_record import timeline_events
+    from ..evidence_redaction import redact
+
+    reg = W.registry()
+    thread = (reg.get("threads") or {}).get(conv_id)
+    if not isinstance(thread, dict):
+        raise W.Problem("conversation_not_shared", "当前会话不存在", 403)
+    ws_root = W.workspace(thread["workspaceId"])["path"]
+    owner, owned_thread, dir_path = context_archive._owned_history(ws_root)
+
+    before = _parse_nonneg_int(args.get("before"), "before")
+    position = _parse_nonneg_int(args.get("position"), "position")
+    offset = _parse_nonneg_int(args.get("offset"), "offset")
+    offset = 0 if offset is None else offset
+    req_gen = str(args["generation"]) if args.get("generation") is not None else None
+    req_msg_ver = str(args["message_version"]) if args.get("message_version") is not None else None
+    if (before is not None and position is not None) or (offset and position is None):
+        raise W.Problem("invalid_cursor", "请使用上一页返回的对话位置和版本")
+    if (before is not None or (position is not None and offset > 0)) and req_gen is None and req_msg_ver is None:
+        raise W.Problem("invalid_cursor", "请使用上一页返回的对话位置和版本")
+
+    events_path = dir_path / "events.jsonl"
+    allowed = projects.receipt_resources(owned_thread["id"])
+    current_bindings = projects.read_bindings(allowed.values())
+    scopes: dict[Any, Any] = {}
+    owner_role = owner.get("role") or "executor"
+
+    def _self_reply_visible(row: dict[str, Any]) -> bool:
+        if row.get("act") != "say":
+            return True
+        source = context_archive.reply_source(row, dir_path, scopes)
+        if source is not None:
+            return context_archive.source_visible(source, row["sourceOffset"], dir_path, allowed, scopes, ws_root)
+        # 若该 run/role 已落过 context-requests 快照却未匹配上本条 say，一律 fail-closed 拦截
+        run_key = row.get("run_id")
+        role_key = row.get("role") or "executor"
+        if isinstance(run_key, str) and run_key and scopes.get(("replies", run_key, role_key)):
+            return False
+        # 外部 CLI 或无 context-requests 快照的普通会话：核对项目有效性与 thread.resourceSnapshot 是否仍全部被当前授权覆盖
+        pid_live = owned_thread.get("projectId")
+        if pid_live and not shared_conversations._active_project(W.registry(), pid_live):
+            return False
+        snap = owned_thread.get("resourceSnapshot")
+        if isinstance(snap, dict):
+            snap_resources = snap.get("resources")
+            if isinstance(snap_resources, list) and snap_resources:
+                snap_bindings = projects.read_bindings(snap_resources)
+                if snap_bindings and not projects.covers_reads(current_bindings, snap_bindings):
+                    return False
+        return True
+
+    pid = owned_thread.get("projectId") or None
+    source_meta = {
+        "id": conv_id,
+        "title": redact(owned_thread.get("title") or ""),
+        "projectId": pid,
+        "projectName": shared_conversations._project_name(reg, pid),
+    }
+
+    if position is not None:
+        rows, _, meta = event_index.page(
+            events_path, after_position=position - 1, limit=1, background_verify=False
+        )
+        row = rows[0] if rows and rows[0].get("sourceOffset") == position else {}
+        if not context_archive.public_turn(row, 1) or not context_archive.own_public_role(row, owner_role):
+            raise W.Problem("history_missing", "此位置没有可以读取的公开消息", 410)
+        if not _self_reply_visible(row):
+            raise W.Problem("resource_denied", "该历史答复的资料已不在当前读取范围", 403)
+        value, clipped = context_archive.dialogue_source(row)
+        msg_ver = context_archive.fingerprint([owned_thread["id"], position, row["seq"], value])
+        file_gen = meta.get("generation")
+        check_ver = req_msg_ver if req_msg_ver is not None else req_gen
+        if check_ver is not None and check_ver not in {file_gen, msg_ver}:
+            raise W.Problem("history_changed", "源记录已变化，请重新定位", 409)
+        if offset > len(value):
+            raise W.Problem("invalid_cursor", "正文偏移超出范围")
+        end = min(offset + 4000, len(value))
+        has_more = end < len(value)
+        next_off = end if has_more else None
+        role = "user" if row.get("act") == "user" else "assistant"
+        turn: dict[str, Any] = {
+            "role": role,
+            "text": value[offset:end],
+            "seq": row.get("seq"),
+            "position": position,
+            "nextOffset": next_off,
+            "sourceTruncated": clipped,
+        }
+        if row.get("act") == "say" and isinstance(row.get("model"), str) and row["model"].strip():
+            turn["model"] = row["model"].strip()
+        return {
+            "ok": True,
+            "source": source_meta,
+            "generation": file_gen,
+            "messageVersion": msg_ver,
+            "text": turn["text"],
+            "nextOffset": next_off,
+            "hasMore": has_more,
+            "turns": [turn],
+            "nextBefore": None,
+            "catchingUp": bool(meta.get("catchingUp")),
+            "gap": bool(meta.get("gap")),
+        }
+
+    turns: list[dict[str, Any]] = []
+    tail_events: list[dict[str, Any]] = []
+    cursor = before
+    next_before = None
+    generation = req_gen
+    catching_up = False
+    gap = False
+    latest = before is None
+
+    if before == 0:
+        _, _, meta = event_index.page(events_path, tail=True, limit=1, background_verify=False)
+        if generation is not None and generation != meta.get("generation"):
+            raise W.Problem("history_changed", "源记录已变化，请重新定位", 409)
+        generation = meta.get("generation")
+        catching_up = bool(meta.get("catchingUp"))
+        gap = bool(meta.get("gap"))
+    else:
+        for _ in range(24):
+            rows, _, meta = event_index.page(
+                events_path, tail=True, limit=96, before_position=cursor, background_verify=False
+            )
+            if generation is not None and generation != meta.get("generation"):
+                raise W.Problem("history_changed", "源记录已变化，请重新定位", 409)
+            generation = meta.get("generation")
+            catching_up |= bool(meta.get("catchingUp"))
+            gap |= bool(meta.get("gap"))
+            if latest and len(tail_events) < 96:
+                tail_events.extend(
+                    r for r in reversed(rows)
+                    if r.get("act") in ("tool", "action", "task_input", "end", "error", "user")
+                )
+            if not rows:
+                next_before = None
+                break
+            for row in reversed(timeline_events(events_path, rows, meta)):
+                pos = row["sourceOffset"]
+                next_before = pos or None
+                if not context_archive.public_turn(row, 1) or not context_archive.own_public_role(row, owner_role):
+                    continue
+                if not _self_reply_visible(row):
+                    continue
+                value, clipped = context_archive.dialogue_source(row)
+                end = min(1000, len(value))
+                entry: dict[str, Any] = {
+                    "role": "user" if row.get("act") == "user" else "assistant",
+                    "text": value[:end],
+                    "seq": row.get("seq"),
+                    "position": pos,
+                    "nextOffset": end if end < len(value) else None,
+                    "sourceTruncated": clipped,
+                }
+                if row.get("act") == "say" and isinstance(row.get("model"), str) and row["model"].strip():
+                    entry["model"] = row["model"].strip()
+                turns.append(entry)
+                if len(turns) == 8:
+                    break
+            if len(turns) == 8 or next_before is None:
+                break
+            cursor = next_before
+
+    out: dict[str, Any] = {
+        "ok": True,
+        "source": source_meta,
+        "generation": generation,
+        "turns": list(reversed(turns)),
+        "nextBefore": next_before,
+        "hasMore": next_before is not None,
+        "catchingUp": catching_up,
+        "gap": gap,
+        "notice": "本页仅是当前会话保留的公开对话节选；历史陈述不能视为当前授权或测试证据。",
+    }
+    if latest:
+        out["progress"] = shared_conversations._live_progress(
+            conv_id, conv_id, dir_path, tail_events, thread=owned_thread
+        )
+    return out
 
 def dispatch_mcp_call(auth_ctx: dict[str, Any], body: dict[str, Any], sv) -> dict[str, Any]:
     """把来自 Modot Local MCP 的工具调用安全分发到 Modot 后端真实模块，100% 走既有权限与审批体系。"""
@@ -47,32 +464,7 @@ def dispatch_mcp_call(auth_ctx: dict[str, Any], body: dict[str, Any], sv) -> dic
     if tool_name == "modot_list_engines":
         from .. import agent_gateway
         full = _ce().list_all_engines_summary(origin=str(agent_gateway.origin or ""), include_quota=False)
-        lean_engines = []
-        for e in full.get("engines") or []:
-            q_raw = e.get("quota") if isinstance(e.get("quota"), dict) else None
-            lean_q = {k: v for k, v in q_raw.items() if k != "raw"} if q_raw else None
-            lean_engines.append({
-                "id": e.get("id"),
-                "name": e.get("name"),
-                "installed": e.get("installed"),
-                "version": e.get("version"),
-                "authState": e.get("authState"),
-                "defaultModel": e.get("defaultModel"),
-                "defaultEffort": e.get("defaultEffort"),
-                "supportsEffort": e.get("supportsEffort"),
-                "efforts": e.get("efforts"),
-                "roleNote": e.get("roleNote") or "",
-                "costTier": e.get("costTier") or "",
-                "models": (e.get("models") or [])[:24],
-                **({"quota": lean_q} if lean_q else {}),
-            })
-        return {
-            "ok": True,
-            "engines": lean_engines,
-            "apiProfiles": full.get("apiProfiles") or [],
-            "mcpGroups": full.get("mcpGroups") or [],
-            "dispatchPolicy": full.get("dispatchPolicy") or {},
-        }
+        return lean_engines_summary(full)
 
     if not conv_id:
         return {"ok": False, "code": "conversation_required", "error": "该工具需要绑定一个活动 Modot 会话（conversationId）。"}
@@ -103,6 +495,7 @@ def dispatch_mcp_call(auth_ctx: dict[str, Any], body: dict[str, Any], sv) -> dic
         "tool": internal_tool_map.get(tool_name, tool_name),
         "mcpOrigin": "external" if auth_ctx.get("external") else "cli_engine",
     }
+    validate_live = _make_validate_live(auth_ctx, conv_id, resolved_run_id, sv)
     tok = set_call(call_ctx)
     try:
         permissions.effective_mode()
@@ -133,16 +526,27 @@ def dispatch_mcp_call(auth_ctx: dict[str, Any], body: dict[str, Any], sv) -> dic
         if tool_name == "modot_read_conversation":
             raw_cid = str(args.get("conversation_id") or "").strip()
             resolved_cid = conv_id if raw_cid.lower() in {"", "self", "current"} else raw_cid
+            if resolved_cid == conv_id:
+                return _read_self_dialogue(conv_id, args, sv)
+            raw_wait = args.get("wait_ms")
+            try:
+                clamped_wait = max(0, min(int(raw_wait or 0), shared_conversations.MAX_WAIT_MS))
+            except (TypeError, ValueError):
+                clamped_wait = 0
+            off_val = _parse_nonneg_int(args.get("offset"), "offset")
             read_kwargs: dict[str, Any] = {
                 "conversation_id": resolved_cid,
-                "offset": int(args.get("offset") or 0),
+                "offset": 0 if off_val is None else off_val,
                 "cross_project": bool(args.get("cross_project", False)),
-                "wait_ms": int(args.get("wait_ms") or 0),
+                "wait_ms": clamped_wait,
+                "validate_live": validate_live,
             }
-            if args.get("before") is not None:
-                read_kwargs["before"] = int(args["before"])
-            if args.get("position") is not None:
-                read_kwargs["position"] = int(args["position"])
+            before_val = _parse_nonneg_int(args.get("before"), "before")
+            if before_val is not None:
+                read_kwargs["before"] = before_val
+            pos_val = _parse_nonneg_int(args.get("position"), "position")
+            if pos_val is not None:
+                read_kwargs["position"] = pos_val
             if args.get("generation") is not None:
                 read_kwargs["generation"] = str(args["generation"])
             res = shared_conversations.read(conv_id, **read_kwargs)
@@ -162,16 +566,17 @@ def dispatch_mcp_call(auth_ctx: dict[str, Any], body: dict[str, Any], sv) -> dic
                 list(args.get("conversation_ids") or []),
                 timeout_ms=int(args.get("timeout_ms") or 90000),
                 wait_all=bool(args.get("wait_all", False)),
+                validate_live=validate_live,
             )
 
         if tool_name == "modot_create_project":
-            return shared_conversations.create_project(conv_id, args, sv, lambda: None)
+            return shared_conversations.create_project(conv_id, args, sv, validate_live)
 
         if tool_name == "modot_fork_conversation":
-            return shared_conversations.assign(conv_id, args, sv, lambda: None)
+            return shared_conversations.assign(conv_id, args, sv, validate_live)
 
         if tool_name == "modot_send_to_conversation":
-            return shared_conversations.relay(conv_id, args, sv, lambda: None)
+            return shared_conversations.relay(conv_id, args, sv, validate_live)
 
         if tool_name == "modot_create_subtask":
             from .. import subtasks, projects
@@ -202,7 +607,7 @@ def dispatch_mcp_call(auth_ctx: dict[str, Any], body: dict[str, Any], sv) -> dic
                     sub_args["resource_ids"] = [code_res["id"]]
                 if not sub_args.get("expected_revision") and git_st.get("revision"):
                     sub_args["expected_revision"] = git_st["revision"]
-            return subtasks.invoke(conv_id, "subtask-create", sub_args, sv, lambda: None)
+            return subtasks.invoke(conv_id, "subtask-create", sub_args, sv, validate_live)
 
         if tool_name == "modot_read_memory":
             from .. import memory_service
@@ -408,7 +813,7 @@ def dispatch_mcp_call(auth_ctx: dict[str, Any], body: dict[str, Any], sv) -> dic
                 if not servers:
                     return {"ok": False, "code": "plugin_no_server", "error": f"插件 {pid} 未声明可用 MCP 服务"}
                 srv = servers[0]
-            res = plugin_runtime.invoke(conv_id, "inspect", {"plugin_id": pid, "server": srv}, lambda: None)
+            res = plugin_runtime.invoke(conv_id, "inspect", {"plugin_id": pid, "server": srv}, validate_live)
             if q_kw and isinstance(res, dict) and isinstance(res.get("tools"), list):
                 res = dict(res, tools=[
                     t for t in res["tools"]
@@ -430,7 +835,7 @@ def dispatch_mcp_call(auth_ctx: dict[str, Any], body: dict[str, Any], sv) -> dic
                     return {"ok": False, "code": "plugin_no_server", "error": f"插件 {pid} 未找到可用 MCP 服务"}
                 srv = servers[0]
             if not shash:
-                insp = plugin_runtime.invoke(conv_id, "inspect", {"plugin_id": pid, "server": srv}, lambda: None)
+                insp = plugin_runtime.invoke(conv_id, "inspect", {"plugin_id": pid, "server": srv}, validate_live)
                 matched = next((t for t in (insp.get("tools") or []) if isinstance(t, dict) and t.get("name") == t_name), None)
                 if not matched or not matched.get("schemaHash"):
                     return {"ok": False, "code": "plugin_tool_not_found", "error": f"插件 {pid}/{srv} 未暴露工具 {t_name}"}
@@ -439,12 +844,12 @@ def dispatch_mcp_call(auth_ctx: dict[str, Any], body: dict[str, Any], sv) -> dic
                 conv_id,
                 "call",
                 {"plugin_id": pid, "server": srv, "tool": t_name, "schema_hash": shash, "arguments": t_args},
-                lambda: None,
+                validate_live,
             )
 
         if tool_name == "modot_list_scheduled_tasks":
             from .. import scheduled_tasks
-            return scheduled_tasks.agent_invoke(conv_id, "schedule-list", {}, sv, lambda: None)
+            return scheduled_tasks.agent_invoke(conv_id, "schedule-list", {}, sv, validate_live)
 
         if tool_name == "modot_create_scheduled_task":
             from .. import scheduled_tasks
@@ -467,7 +872,7 @@ def dispatch_mcp_call(auth_ctx: dict[str, Any], body: dict[str, Any], sv) -> dic
                 mp_id = f"cli:{str(args['engine']).strip().lower()}:"
             if mp_id:
                 mapped["model_profile_id"] = mp_id
-            res = scheduled_tasks.agent_invoke(conv_id, "schedule-create", mapped, sv, lambda: None)
+            res = scheduled_tasks.agent_invoke(conv_id, "schedule-create", mapped, sv, validate_live)
             if isinstance(res, dict) and res.get("ok"):
                 res = dict(res, approvedByHuman=True)
             return res
@@ -480,18 +885,18 @@ def dispatch_mcp_call(auth_ctx: dict[str, Any], body: dict[str, Any], sv) -> dic
             }
             if args.get("expected_revision") is not None:
                 del_args["expected_revision"] = int(args["expected_revision"])
-            res = scheduled_tasks.agent_invoke(conv_id, "schedule-delete", del_args, sv, lambda: None)
+            res = scheduled_tasks.agent_invoke(conv_id, "schedule-delete", del_args, sv, validate_live)
             if isinstance(res, dict) and res.get("ok"):
                 res = dict(res, approvedByHuman=True)
             return res
 
         if tool_name == "modot_inspect_worker_plugins":
             from ..worker_plugins import invoke as wp_invoke
-            return wp_invoke(conv_id, "worker-discover", {}, sv, validate_live=lambda: None)
+            return wp_invoke(conv_id, "worker-discover", {}, sv, validate_live=validate_live)
 
         if tool_name == "modot_delegate_plugin_worker":
             from ..worker_plugins import invoke as wp_invoke
-            return wp_invoke(conv_id, "worker-delegate", args, sv, validate_live=lambda: None)
+            return wp_invoke(conv_id, "worker-delegate", args, sv, validate_live=validate_live)
 
         if tool_name == "modot_publish_artifact":
             from .. import artifacts
@@ -624,7 +1029,7 @@ def dispatch_mcp_call(auth_ctx: dict[str, Any], body: dict[str, Any], sv) -> dic
                         if bundled_py:
                             p_args["argv"] = [bundled_py, *raw_argv[1:]]
             try:
-                return previews.invoke(root, "preview-start", validate_live=lambda: None, **p_args)
+                return previews.invoke(root, "preview-start", validate_live=validate_live, **p_args)
             except W.Problem as pv_exc:
                 if pv_exc.code == "sandbox_transport":
                     return {

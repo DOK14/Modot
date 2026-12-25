@@ -337,6 +337,8 @@ _QUOTA_CACHE_LOCK = threading.Lock()
 _QUOTA_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _PROBE_TTL_SEC = 180.0
 _QUOTA_TTL_SEC = 120.0
+_PROBE_STALE_MAX_SEC = 3600.0
+_QUOTA_STALE_MAX_SEC = 3600.0
 
 
 def _modot_pythonpath() -> str:
@@ -1215,6 +1217,263 @@ def _classify_tool_kind(name: str) -> str:
     if any(k in n for k in ("subagent", "subtask", "fork", "delegate", "agent", "worker")):
         return "subagent"
     return "tool"
+
+
+_WAIT_CAPABLE_TOOLS = frozenset({
+    # Modot Local MCP 长等待/协作工具
+    "modot_wait_for_conversations",
+    "modot_fork_conversation",
+    "modot_send_to_conversation",
+    "modot_create_project",
+    "modot_create_subtask",
+    "modot_create_scheduled_task",
+    "modot_delete_scheduled_task",
+    "modot_delegate_plugin_worker",
+    # 外部官方 CLI 原生长耗时命令 / 子代理 / 工作流 / 调度工具
+    "run_command",
+    "run_in_terminal",
+    "bash",
+    "shell",
+    "exec",
+    "exec_command",
+    "execute_command",
+    "terminal",
+    "powershell",
+    "cmd",
+    "command_status",
+    "run_workflow",
+    "invoke_subagent",
+    "swarm",
+    "schedule",
+    "task",
+    "agent",
+    "call_subagent",
+    "dispatch_agent",
+})
+
+# 调用本身可能瞬间返回 completed，但随后主 CLI 会在后台静默等待子代理/后台任务/定时器回执的工具集合
+_ASYNC_BACKGROUND_TOOLS = frozenset({
+    "invoke_subagent",
+    "run_workflow",
+    "swarm",
+    "schedule",
+    "task",
+    "agent",
+    "call_subagent",
+    "dispatch_agent",
+    "modot_fork_conversation",
+    "modot_send_to_conversation",
+    "modot_create_subtask",
+    "modot_delegate_plugin_worker",
+})
+
+
+def _normalize_tool_name(tool_name: str) -> str:
+    raw = str(tool_name or "").strip().lower()
+    if not raw:
+        return ""
+    for prefix in ("mcp__modot__", "modot.", "modot:", "modot/", "default_api:", "functions."):
+        if raw.startswith(prefix):
+            raw = raw[len(prefix):]
+    return raw
+
+
+def _is_wait_capable_tool(tool_name: str) -> bool:
+    return _normalize_tool_name(tool_name) in _WAIT_CAPABLE_TOOLS
+
+
+def _is_async_background_tool(tool_name: str, args: dict[str, Any] | None = None, detail: str = "") -> bool:
+    norm = _normalize_tool_name(tool_name)
+    if norm in _ASYNC_BACKGROUND_TOOLS:
+        return True
+    if norm in {"run_command", "run_in_terminal", "bash", "shell", "exec", "exec_command"}:
+        if isinstance(args, dict) and (args.get("run_in_background") or args.get("IsDaemon")):
+            return True
+        low_d = (detail or "").lower()
+        if "running as a background task" in low_d or "background task" in low_d:
+            return True
+    return False
+
+
+_NESTED_TOOL_CALL_MAP: dict[str, str] = {
+    "readToolCall": "read_file",
+    "shellToolCall": "run_command",
+    "editToolCall": "edit_file",
+    "writeToolCall": "write_file",
+    "deleteToolCall": "delete_file",
+    "grepToolCall": "grep_search",
+    "globToolCall": "glob",
+    "listToolCall": "list_dir",
+    "lsToolCall": "list_dir",
+    "mcpToolCall": "mcp_tool",
+}
+
+
+def _extract_nested_tool_result(res: Any) -> tuple[bool, Any]:
+    """从 Grok / Cursor 嵌套 `tool_call.*.result` 中解析 `(ok, detail_payload)`。"""
+    if not isinstance(res, dict):
+        return True, res
+    if "spawnError" in res and res["spawnError"] is not None:
+        se = res["spawnError"]
+        if isinstance(se, dict):
+            msg = se.get("error") or se.get("message") or se.get("errorMessage")
+            return False, (str(msg) if msg else se)
+        return False, se
+    if "failure" in res and res["failure"] is not None:
+        fl = res["failure"]
+        if isinstance(fl, dict):
+            for key in ("stdout", "error", "errorMessage", "message"):
+                val = fl.get(key)
+                if isinstance(val, str) and val.strip():
+                    return False, val
+            return False, fl
+        return False, fl
+    if "error" in res and res["error"] is not None:
+        er = res["error"]
+        if isinstance(er, dict):
+            for key in ("errorMessage", "message", "error", "stdout"):
+                val = er.get(key)
+                if isinstance(val, str) and val.strip():
+                    return False, val
+            return False, er
+        return False, er
+    if "success" in res and res["success"] is not None:
+        sc = res["success"]
+        if isinstance(sc, dict):
+            for key in ("stdout", "content", "text", "output"):
+                val = sc.get(key)
+                if isinstance(val, str) and val != "":
+                    return True, val
+            return True, sc
+        return True, sc
+    return True, res
+
+
+def _unwrap_nested_tool_call(
+    obj: dict[str, Any],
+    *,
+    etype: str = "",
+    subtype: str = "",
+    max_detail_chars: int = 3000,
+) -> dict[str, Any]:
+    """统一解包 Grok / Cursor CLI 的嵌套与扁平 `tool_call` 事件，返回标准化字段。"""
+    et = (etype or str(obj.get("type") or obj.get("event") or "")).strip().lower()
+    sub = (subtype or str(obj.get("subtype") or "")).strip().lower()
+    tc = obj.get("tool_call") if isinstance(obj.get("tool_call"), dict) else None
+    status_low = str(obj.get("status") or (tc.get("status") if tc else "") or "").strip().lower()
+
+    tname = ""
+    raw_args: Any = None
+    res_obj: Any = None
+    has_res = False
+
+    if tc is not None:
+        matched_key = ""
+        for k, mapped in _NESTED_TOOL_CALL_MAP.items():
+            if isinstance(tc.get(k), dict):
+                matched_key = k
+                body = tc[k]
+                tname = mapped
+                raw_args = body.get("args") if "args" in body else (body.get("arguments") or body.get("input"))
+                if k == "mcpToolCall":
+                    cand_name = (
+                        body.get("toolName")
+                        or body.get("name")
+                        or (raw_args.get("toolName") if isinstance(raw_args, dict) else None)
+                        or (raw_args.get("name") if isinstance(raw_args, dict) else None)
+                    )
+                    if cand_name:
+                        tname = str(cand_name)
+                if "result" in body:
+                    res_obj = body.get("result")
+                    has_res = True
+                break
+        if not matched_key and isinstance(tc.get("function"), dict):
+            fn = tc["function"]
+            tname = str(fn.get("name") or obj.get("name") or et or "tool")
+            raw_args = fn.get("arguments") if "arguments" in fn else fn.get("args")
+            if "result" in fn:
+                res_obj = fn.get("result")
+                has_res = True
+            elif "result" in tc:
+                res_obj = tc.get("result")
+                has_res = True
+        elif not matched_key:
+            tname = str(tc.get("name") or tc.get("tool") or obj.get("name") or obj.get("tool") or et or "tool")
+            raw_args = tc.get("arguments") if "arguments" in tc else (
+                tc.get("input") if "input" in tc else (obj.get("arguments") or obj.get("input"))
+            )
+            if "result" in tc:
+                res_obj = tc.get("result")
+                has_res = True
+            elif "output" in tc:
+                res_obj = tc.get("output")
+                has_res = True
+    else:
+        tname = str(obj.get("name") or obj.get("tool") or et or "tool")
+        raw_args = obj.get("arguments") if "arguments" in obj else obj.get("input")
+
+    if not has_res:
+        for rk in ("output", "result"):
+            if rk in obj and obj.get(rk) is not None:
+                res_obj = obj.get(rk)
+                has_res = True
+                break
+
+    parsed_args = raw_args
+    if isinstance(raw_args, str):
+        s_arg = raw_args.strip()
+        if s_arg:
+            try:
+                parsed_args = json.loads(s_arg)
+            except ValueError:
+                parsed_args = raw_args
+        else:
+            parsed_args = {}
+    args_dict = parsed_args if isinstance(parsed_args, dict) else None
+
+    done = (
+        et == "tool_result"
+        or sub in {"completed", "failed", "done", "error"}
+        or status_low in {"completed", "failed", "done", "error"}
+    )
+    res_ok = True
+    res_detail: Any = ""
+    is_bg = False
+    if has_res:
+        if isinstance(res_obj, dict) and res_obj.get("isBackground"):
+            is_bg = True
+        res_ok, res_detail = _extract_nested_tool_result(res_obj)
+
+    top_err = bool(
+        obj.get("error")
+        or obj.get("is_error")
+        or sub in {"failed", "error"}
+        or status_low in {"failed", "error"}
+    )
+    ok = (not top_err) and res_ok
+
+    if done:
+        detail_src = res_detail if (has_res and res_detail not in ("", None)) else (obj.get("error") or parsed_args or "")
+    else:
+        detail_src = parsed_args if parsed_args not in ("", None) else (res_detail or "")
+    if isinstance(detail_src, (dict, list)):
+        detail_txt = json.dumps(detail_src, ensure_ascii=False)[:max_detail_chars]
+    else:
+        detail_txt = str(detail_src or "")[:max_detail_chars]
+    if is_bg and "background task" not in detail_txt.lower():
+        detail_txt = (detail_txt + "\n[running as a background task]").strip()[:max_detail_chars]
+
+    step_id = str(obj.get("call_id") or obj.get("id") or obj.get("tool_call_id") or obj.get("tool_use_id") or "")
+    return {
+        "tool": tname or et or "tool",
+        "args": args_dict,
+        "done": done,
+        "state": ("completed" if ok else "failed") if done else "running",
+        "ok": ok,
+        "detail": detail_txt,
+        "step_id": step_id,
+    }
 
 
 def _toml_str(val: str) -> str:

@@ -30,9 +30,13 @@ from typing import Any, Callable
 from .agy import _prepare_agy_workspace_mcp
 from .approval_bridge import is_modot_mcp_tool_name, request_cli_tool_approval
 from .common import (
+    IS_WINDOWS,
     _CREATE_NO_WINDOW,
     _classify_tool_kind,
     _human_tool_title,
+    _is_async_background_tool,
+    _is_wait_capable_tool,
+    _normalize_tool_name,
     _wrap_windows_argv,
     ensure_subprocess_env,
     ir_attention,
@@ -245,9 +249,34 @@ def _emit_ir_to_state(state: Any, ev: dict[str, Any]) -> None:
         state.usage_total["outputTokens"] += ev_out
         state.usage_total["reasoningTokens"] += ev_reason
     elif etype == "step":
-        st_state = str(ev.get("state") or "running")
+        st_state = str(ev.get("state") or "running").strip().lower()
+        tname_ev = str(ev.get("tool") or "").strip()
+        sid_ev = str(ev.get("stepId") or "").strip()
+        ev_args = ev.get("args") if isinstance(ev.get("args"), dict) else None
+        ev_detail = str(ev.get("detail") or "")
         if st_state in {"completed", "failed"}:
             state.step_count += 1
+        with state.lock:
+            if st_state == "running" and _is_wait_capable_tool(tname_ev):
+                wkey = sid_ev or _normalize_tool_name(tname_ev) or f"acp_wait_{state.step_count + 1}"
+                if wkey not in state.active_wait_steps:
+                    state.active_wait_steps.add(wkey)
+                    state.wait_step_count += 1
+            elif st_state in {"completed", "failed"}:
+                norm_tn = _normalize_tool_name(tname_ev)
+                if sid_ev and sid_ev in state.active_wait_steps:
+                    state.active_wait_steps.discard(sid_ev)
+                elif norm_tn and norm_tn in state.active_wait_steps:
+                    state.active_wait_steps.discard(norm_tn)
+                elif _is_wait_capable_tool(tname_ev) and not sid_ev:
+                    state.active_wait_steps = {
+                        k for k in state.active_wait_steps if str(k).startswith("acp_appr:")
+                    }
+            if _is_async_background_tool(tname_ev, ev_args, ev_detail):
+                if not state.has_async_background:
+                    state.has_async_background = True
+                    if state.wait_step_count == 0:
+                        state.wait_step_count += 1
     elif etype == "attention":
         err_t = str(ev.get("text") or "").strip()
         if err_t and ev.get("level", "error") == "error" and err_t not in state.seen_errors:
@@ -387,6 +416,8 @@ def run_acp_approval_turn(
     cleanup_hooks: list[Callable[[], None]] = []
     proc: subprocess.Popen | None = None
     stderr_lines: list[str] = []
+    t_out: threading.Thread | None = None
+    t_err: threading.Thread | None = None
 
     try:
         argv, mcp_servers_param = _build_acp_argv(
@@ -411,6 +442,7 @@ def run_acp_approval_turn(
             errors="replace",
             bufsize=1,
             env=env,
+            start_new_session=(not IS_WINDOWS),
             creationflags=_CREATE_NO_WINDOW,
         )
 
@@ -461,8 +493,10 @@ def run_acp_approval_turn(
             except Exception:
                 pass
 
-        threading.Thread(target=_read_out, daemon=True).start()
-        threading.Thread(target=_read_err, daemon=True).start()
+        t_out = threading.Thread(target=_read_out, daemon=True)
+        t_err = threading.Thread(target=_read_err, daemon=True)
+        t_out.start()
+        t_err.start()
 
         def _wait_rpc(req_id: int, timeout: float) -> dict[str, Any] | None:
             dl = time.monotonic() + timeout
@@ -664,6 +698,9 @@ def run_acp_approval_turn(
                 state.got_terminal_result = True
                 state.terminal_result_at = time.monotonic()
                 state.terminal_result_error = rc != 0
+                with state.lock:
+                    state.active_wait_steps.clear()
+                    state.has_async_background = False
                 break
 
             # Notifications (session/update)
@@ -688,12 +725,25 @@ def run_acp_approval_turn(
                 _kill_process_tree(proc)
             except Exception:
                 pass
-            for pipe in (proc.stdin, proc.stdout, proc.stderr):
-                if pipe is not None:
-                    try:
-                        pipe.close()
-                    except OSError:
-                        pass
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            if t_out is not None:
+                t_out.join(timeout=0.4)
+            if t_err is not None:
+                t_err.join(timeout=0.3)
+            if proc.stdout is not None and (t_out is None or not t_out.is_alive()):
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            if proc.stderr is not None and (t_err is None or not t_err.is_alive()):
+                try:
+                    proc.stderr.close()
+                except OSError:
+                    pass
         for hk in cleanup_hooks:
             try:
                 hk()

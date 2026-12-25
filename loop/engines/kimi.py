@@ -173,7 +173,33 @@ class KimiAdapter(CliEngineAdapter):
                 tool="tool_result",
             ))
             return events
+        if etype == "user":
+            msg_obj = obj.get("message") if isinstance(obj.get("message"), dict) else None
+            content = msg_obj.get("content") if msg_obj is not None else obj.get("content")
+            if isinstance(content, list):
+                for blk in content:
+                    if isinstance(blk, dict) and str(blk.get("type") or "").lower() == "tool_result":
+                        out_c = blk.get("content")
+                        out_txt = json.dumps(out_c, ensure_ascii=False)[:4000] if isinstance(out_c, (dict, list)) else str(out_c or "")[:4000]
+                        events.append(ir_step(
+                            "Kimi · 工具回执",
+                            kind="tool",
+                            state="completed",
+                            detail=out_txt,
+                            step_id=str(blk.get("tool_use_id") or ""),
+                            ok=not bool(blk.get("is_error")),
+                            tool="tool_result",
+                        ))
+            return events
         if etype in {"text", "message"}:
+            if etype == "message":
+                role_val = str(
+                    obj.get("role")
+                    or (obj["message"].get("role") if isinstance(obj.get("message"), dict) else "")
+                    or ""
+                ).strip().lower()
+                if role_val == "user":
+                    return events
             txt = obj.get("delta") or obj.get("text") or obj.get("content") or ""
             if txt:
                 is_delta = ("delta" in obj) or (etype == "text")

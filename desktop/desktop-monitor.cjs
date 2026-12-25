@@ -78,6 +78,42 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
   let hasPicture = false;
   let lastLive = false;
   let revision = 0;
+  let attachedHost = null;
+
+  function onHostNavigation(event, _url, inPlace, mainFrame) {
+    const isSameDoc = typeof inPlace === 'boolean' ? inPlace : Boolean(event?.isSameDocument);
+    const isMain = typeof mainFrame === 'boolean' ? mainFrame : (event?.isMainFrame !== false);
+    if (isMain && !isSameDoc) stop();
+  }
+
+  function onHostGone() {
+    stop();
+  }
+
+  function detachHost() {
+    if (attachedHost && !attachedHost.isDestroyed()) {
+      try {
+        attachedHost.webContents?.removeListener('did-start-navigation', onHostNavigation);
+        attachedHost.webContents?.removeListener('render-process-gone', onHostGone);
+        attachedHost.removeListener('closed', onHostGone);
+      } catch {}
+    }
+    attachedHost = null;
+  }
+
+  function attachHost() {
+    const host = getWindow?.();
+    if (!host || host.isDestroyed()) {
+      detachHost();
+      return;
+    }
+    if (attachedHost === host) return;
+    detachHost();
+    attachedHost = host;
+    host.webContents?.on('did-start-navigation', onHostNavigation);
+    host.webContents?.on('render-process-gone', onHostGone);
+    host.on('closed', onHostGone);
+  }
 
   let current = {
     conversationId: '',
@@ -215,6 +251,7 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
   }
 
   function create() {
+    attachHost();
     const win = new BrowserWindow({
       width,
       height,
@@ -332,6 +369,7 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
   }
 
   function stop() {
+    detachHost();
     pause();
     pinned = false;
     current = {
@@ -487,6 +525,7 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
     const active = Boolean(body?.active && focus?.active && focus?.stage !== 'cleared' && isExternalWin);
 
     if (op === 'toggle') {
+      attachHost();
       if (showing && popup && !popup.isDestroyed()) {
         pinned = false;
         dismissedKey = `${conversationId}:${runId || targetId}`;
@@ -514,6 +553,7 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
         if (current.active || showing) stop();
         return status();
       }
+      attachHost();
       const switchedTarget = current.targetId && current.targetId !== targetId;
       current = {
         conversationId,

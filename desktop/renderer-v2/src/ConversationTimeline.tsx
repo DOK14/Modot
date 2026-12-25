@@ -1010,6 +1010,8 @@ type TimelineSessionCache = {
   foldedRuns: Set<string>;
   workingEndAt: Map<string, number>;
   runWaitAnchors: Map<string, number>;
+  interjectionFoldedIds: Set<string>;
+  startedChoreographies: Set<string>;
   details: { defaultLook: string; values: Map<string, boolean> };
   openBatches: Set<string>;
   openExplorations: Set<string>;
@@ -1030,6 +1032,8 @@ function getTimelineSessionCache(conversationId: string | undefined, defaultLook
     foldedRuns: new Set(),
     workingEndAt: new Map(),
     runWaitAnchors: new Map(),
+    interjectionFoldedIds: new Set(),
+    startedChoreographies: new Set(),
     details: { defaultLook, values: new Map() },
     openBatches: new Set(),
     openExplorations: new Set(),
@@ -1242,13 +1246,13 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
   // 记录已在正式总结正文冒头时完成原地折叠的 runId 与工作截止时间，避免 end 落盘时二次重折或时长跳变。
   const foldedRuns = useRef(sessionCache?.foldedRuns ?? new Set<string>());
   const workingEndAt = useRef(sessionCache?.workingEndAt ?? new Map<string, number>());
-  // 记录用户运行中插话时已完成收拢的前序片段首项 ID 与已触发过丝滑下移的插话标记，避免 pending -> published 二次重播。
-  const interjectionFoldedIds = useRef(new Set<string>());
+  // 记录用户运行中插话时已完成收拢的前序片段首项 ID 与已触发过丝滑下移的插话标记，存进 sessionCache 避免切会话丢失或二次重播。
+  const interjectionFoldedIds = useRef(sessionCache?.interjectionFoldedIds ?? new Set<string>());
   const seenInterjectionTokens = useRef(new Set<string>());
   const interjectionSeqRef = useRef(0);
   // 活体插话三拍编排状态：吞入（ingesting）→ 消化（digesting）→ 排出旧段与插话气泡（expelling）。
   const [choreography, setChoreography] = useState<ActiveInterjectionChoreography | null>(null);
-  const startedChoreographies = useRef(new Set<string>());
+  const startedChoreographies = useRef(sessionCache?.startedChoreographies ?? new Set<string>());
   const choreographyTimers = useRef<number[]>([]);
   const expelledStepAnchors = useRef(new Map<string, number>());
   const expelledBubbleAnchors = useRef(new Map<string, { text: string; submittedAt: number; expelledAt: number }>());
@@ -1309,7 +1313,7 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
     }
   }
   const settled = pendingMessage?.runId && pendingMessage.runId===runId && !active &&
-    ["failed","interrupted","cancelled","stopped"].includes(runStatus??"");
+    ["failed","interrupted","cancelled","stopped","error","stuck","paused","unknown","completed","success"].includes(runStatus??"");
   const hasPendingBubble = !!pendingMessage && !published && !settled;
   // 只有「立即打断重审 / 步边界调整」属于运行中插话；「排队下一轮 (queued)」留在当前轮次末尾静候，不打断原光学眼。
   const isPendingInterjection =
@@ -2208,7 +2212,6 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
     }
     return rows;
   }
-  const foldedPreInterjectionIds: string[] = [];
   function renderSegment(segment: typeof segments[number]) {
     const first = segment.groups[0].items[0];
     if (!segment.role) return renderGroup(segment.groups[0]);
@@ -2270,9 +2273,6 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
         ),
       );
       const isPreInterjectionSlice = preInterjectionSegmentKeys.has(segment.key);
-      if (isPreInterjectionSlice && inStage.length > 0) {
-        foldedPreInterjectionIds.push(first.id);
-      }
       rows = [
         ...renderGroupList(before),
         ...(inStage.length > 0
@@ -2347,15 +2347,25 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
 
   // 当 history 轮询比 conversations.runtime.active 先一步收到新轮次的 user 事件时，
   // 用已落盘但尚未 end 的新 runId 桥接活跃态，杜绝光学眼在「暂态气泡交接 -> 新轮 active 同步」的 500ms 缝隙里提前溶出。
+  const [bridgeExpiryTick, setBridgeExpiryTick] = useState(0);
+  void bridgeExpiryTick;
   const recentPublishedRunId = recentSubmission.current?.runId;
+  const recentSubmittedAt = recentSubmission.current?.submittedAt;
   const bridgedStartingRunId =
     !(!!active && !!runId && !outcomes.has(runId)) &&
     !!recentPublishedRunId &&
     !outcomes.has(recentPublishedRunId) &&
-    Date.now() - (recentSubmission.current?.submittedAt ?? 0) < 45_000 &&
+    Date.now() - (recentSubmittedAt ?? 0) < 45_000 &&
     visible.some(item => item.event.run_id === recentPublishedRunId && parentEvent(item.event))
       ? recentPublishedRunId
       : undefined;
+  useEffect(() => {
+    if (!bridgedStartingRunId || recentSubmittedAt === undefined) return;
+    const remaining = 45_000 - (Date.now() - recentSubmittedAt);
+    if (remaining <= 0) return;
+    const timer = window.setTimeout(() => setBridgeExpiryTick(n => n + 1), remaining + 50);
+    return () => window.clearTimeout(timer);
+  }, [bridgedStartingRunId, recentSubmittedAt]);
   const effectiveActive = !!active || !!bridgedStartingRunId;
   const effectiveRunId = (!!active && !!runId && !outcomes.has(runId)) ? runId : (bridgedStartingRunId ?? runId);
   const isActiveRun = effectiveActive && !!effectiveRunId && !outcomes.has(effectiveRunId);
@@ -2541,7 +2551,6 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
     const mode = pendingMessage.mode === "steer" ? "steer" : "interrupt_now";
     // 仅在尚未吐出正式正文时把前置步骤收拢并从光学眼排出；已流出的正文留在上方可读，插话气泡在正文下方被光学眼吞入消化并浮出。
     const preFirstItemId = !hasFormalTailReply ? activeExecutorSegment?.groups[0]?.items[0]?.id : undefined;
-    if (preFirstItemId) interjectionFoldedIds.current.add(preFirstItemId);
     clearChoreographyTimers();
     setChoreography({
       token,
@@ -2644,14 +2653,26 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
     !awaitingApproval &&
     !awaitingQuestion &&
     stageGroups.length > 0;
-  if ((pendingInterjectsStage || isHoldingInEye || isExpelling) && activeExecutorSegment) {
-    foldedPreInterjectionIds.push(activeExecutorSegment.groups[0].items[0].id);
-  }
-  useLayoutEffect(() => {
-    for (const id of foldedPreInterjectionIds) {
-      interjectionFoldedIds.current.add(id);
+  const foldedPreInterjectionKey = (() => {
+    const ids: string[] = [];
+    for (const seg of segments) {
+      if (!preInterjectionSegmentKeys.has(seg.key)) continue;
+      const first = seg.groups[0]?.items[0];
+      if (!first || seg.role !== "executor" || !parentEvent(first.event) || first.event.run_id !== activeRunId) continue;
+      if (seg.groups.some(isStageWorkingGroup)) ids.push(first.id);
     }
-  });
+    if ((foldStageForInterjection || isExpelling) && activeExecutorSegment) {
+      const firstId = activeExecutorSegment.groups[0]?.items[0]?.id;
+      if (firstId) ids.push(firstId);
+    }
+    return ids.join("\0");
+  })();
+  useLayoutEffect(() => {
+    if (!foldedPreInterjectionKey) return;
+    for (const id of foldedPreInterjectionKey.split("\0")) {
+      if (id) interjectionFoldedIds.current.add(id);
+    }
+  }, [foldedPreInterjectionKey]);
 
   const digestSnippet = choreography
     ? (

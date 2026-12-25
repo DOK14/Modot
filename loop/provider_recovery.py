@@ -144,7 +144,17 @@ class Recovery:
             self._exhausted_emitted = True
             fields = dict(extra or {})
             self.emit('exhausted', errorKind=error_kind, httpStatus=http_status, partial=partial, **fields)
-        err = ProviderError(message, kind='recovery_exhausted', status=http_status, can_fallback=False)
+        can_fb = bool(
+            not partial
+            and (
+                (cause is not None and getattr(cause, 'can_fallback', False))
+                or error_kind in {
+                    'network', 'server', 'rate_limit', 'no_first_chunk',
+                    'heartbeat_timeout', 'empty_response', 'recovery_deadline',
+                }
+            )
+        )
+        err = ProviderError(message, kind='recovery_exhausted', status=http_status, can_fallback=can_fb)
         err.request_id = self.id
         err.attempt = self.attempt + 1
         err.model_name = self.model_name
@@ -216,13 +226,26 @@ class Recovery:
         if network and self.network_since is None:
             self.network_since = now
 
-        # A peer can drop every POST before sending headers. Keep network backoff, but
-        # only wait indefinitely while no body was sent and no recovery window opened.
-        pure_offline_wait = (network and self.wait_for_network and self.deadline is None
-                             and not extra.get('requestSent'))
+        # A peer can drop every POST before sending headers. Keep network backoff,
+        # cap offline waits with a finite network_recovery_seconds, and never enter
+        # pure_offline_wait on connecting TimeoutError so retries/FallbackProvider trigger promptly.
+        connect_timeout_err = (
+            network
+            and extra.get('stage') == 'connecting'
+            and extra.get('transportCause') in {'TimeoutError', 'timeout'}
+        )
+        pure_offline_wait = (
+            network
+            and self.wait_for_network
+            and self.deadline is None
+            and not extra.get('requestSent')
+            and not connect_timeout_err
+        )
         if pure_offline_wait:
             seconds = getattr(self.provider, 'network_recovery_seconds', None)
-            if seconds is not None:
+            if seconds is None:
+                seconds = 90
+            if seconds > 0:
                 self.deadline = self.network_since + seconds
         else:
             if self.deadline is None:
@@ -233,10 +256,10 @@ class Recovery:
                 self._exhaust('上游暂不可用，恢复时限已到；进度已保留' + suffix,
                               error_kind=error.kind, http_status=error.status,
                               partial=partial, cause=error, extra=extra)
-            # 非纯断网的连续上游错误同时受 retries 次数约束；
+            # 非纯断网的连续上游错误（含 connecting TimeoutError）同时受 retries 次数约束；
             # 若此前流中断后转入网络断开，则由保留下来的 self.deadline 统一封顶。
-            bounded_network = network and self.wait_for_network
-            if not bounded_network and self.transient_retries >= max(0, self.provider.retries) + int(network):
+            bounded_network = network and self.wait_for_network and not connect_timeout_err
+            if not bounded_network and self.transient_retries >= max(0, self.provider.retries) + int(network and not connect_timeout_err):
                 detail = extra.get('detail', '')
                 suffix = f"（{error.kind}：{detail}）" if detail else f"（{error.kind}）"
                 self._exhaust('上游暂不可用，自动重连未成功；进度已保留' + suffix,
@@ -244,7 +267,7 @@ class Recovery:
                               partial=partial, cause=error, extra=extra)
 
         # Use a bounded exponent even for a long offline wait.
-        use_network_backoff = network and self.wait_for_network
+        use_network_backoff = network and self.wait_for_network and not connect_timeout_err
         attempt_idx = self.network_retries if use_network_backoff else self.transient_retries
         delay = max(backoff(min(attempt_idx, 5), cap=30.0 if use_network_backoff else 8.0),
                     getattr(error, 'retry_after', 0))

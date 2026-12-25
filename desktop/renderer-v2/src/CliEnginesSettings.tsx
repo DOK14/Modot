@@ -1,26 +1,30 @@
 // 外部官方 CLI 引擎（AGY / Codex / WorkBuddy / 自定义）管理与 Modot Local MCP 能力桥配置页。
-import { useEffect, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useEffect, useMemo, useState } from "react";
+import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { UiIcon } from "./UiIcon";
 import { Badge, Button, InlineAlert, UiDialog, useToast } from "./ui";
 import {
   applyRosterPreset,
   attachCliLocalSession,
+  cliEngineQuotaQueryKey,
   configureCliUserPath,
   deleteRosterPreset,
+  engineSupportsQuota,
+  fetchCliEngineQuota,
   launchCliOfficialAuth,
   listCliLocalSessions,
   previewCliLocalSession,
-  probeCliEngineStatus,
   refreshCliEngines,
   resolveCliModelEffortMeta,
   saveCliEnginesConfig,
   saveRosterPreset,
+  scheduleCliAuthRefreshOnFocus,
   sortCliEnginesForDisplay,
-  useCliEngineQuotas,
   useCliEngines,
   useWarmPoolStatus,
   type CliEngineInfo,
+  type CliEngineQuotaResponse,
+  type CliEnginesSummary,
   type CliLocalSession,
   type CliLocalSessionPreview,
   type CliQuotaBucket,
@@ -360,16 +364,60 @@ export function CliEnginesSettings({
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const query = useCliEngines(true);
-  const quotaQuery = useCliEngineQuotas(true);
   const data = query.data;
-  const quotaMap = new Map((quotaQuery.data?.engines ?? []).map(e => [e.id, e.quota]));
+  const quotaTargetEngines = useMemo(
+    () => (data?.engines ?? []).filter(engineSupportsQuota),
+    [data?.engines],
+  );
+  const quotaQueries = useQueries({
+    queries: quotaTargetEngines.map(eng => ({
+      queryKey: cliEngineQuotaQueryKey(eng.id),
+      queryFn: () => fetchCliEngineQuota(eng.id, false),
+      staleTime: 120_000,
+      gcTime: 10 * 60_000,
+      refetchOnWindowFocus: false,
+      refetchInterval: (q: { state: { data?: CliEngineQuotaResponse } }) =>
+        q.state.data?.refreshing ? 2500 : false,
+    })),
+  });
+  const quotaStateByEngine = useMemo(() => {
+    const map = new Map<string, { quota?: CliQuotaInfo | null; loading: boolean }>();
+    quotaTargetEngines.forEach((eng, idx) => {
+      const q = quotaQueries[idx];
+      map.set(eng.id, {
+        quota: q?.data?.quota,
+        loading: Boolean(q?.isPending),
+      });
+    });
+    return map;
+  }, [quotaTargetEngines, quotaQueries]);
 
   const [pathDrafts, setPathDrafts] = useState<Record<string, string>>({});
   const [cliRoleDrafts, setCliRoleDrafts] = useState<Record<string, RoleDraft>>({});
   const [apiRoleDrafts, setApiRoleDrafts] = useState<Record<string, RoleDraft>>({});
   const [rolesDirty, setRolesDirty] = useState(false);
-  const [quotaByEngine, setQuotaByEngine] = useState<Record<string, CliEngineInfo>>({});
-  const [busyKey, setBusyKey] = useState("");
+  const [busyKeys, setBusyKeys] = useState<Set<string>>(() => new Set());
+  const isBusy = (key: string) => busyKeys.has(key);
+  const isBusyPrefix = (prefix: string) => {
+    for (const k of busyKeys) {
+      if (k.startsWith(prefix)) return true;
+    }
+    return false;
+  };
+  const addBusy = (key: string) =>
+    setBusyKeys(prev => {
+      if (prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.add(key);
+      return next;
+    });
+  const removeBusy = (key: string) =>
+    setBusyKeys(prev => {
+      if (!prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.delete(key);
+      return next;
+    });
   const [attachTarget, setAttachTarget] = useState<{ id: string; name: string } | null>(null);
   const [customOpen, setCustomOpen] = useState(false);
   const [customDraft, setCustomDraft] = useState({ id: "", name: "", executablePath: "", promptFlag: "-p", modelFlag: "--model" });
@@ -413,18 +461,44 @@ export function CliEnginesSettings({
   }, [data?.apiProfiles, rolesDirty]);
 
   async function refreshAll() {
-    setBusyKey("refresh");
+    addBusy("refresh");
     try {
-      const fresh = await refreshCliEngines(true);
+      const fresh = await refreshCliEngines(false);
       queryClient.setQueryData(["cli-engines"], fresh);
-      queryClient.setQueryData(["cli-engines", "quotas"], fresh);
+      const targets = (fresh.engines ?? []).filter(engineSupportsQuota);
+      for (const eng of targets) {
+        void fetchCliEngineQuota(eng.id, true)
+          .then(res => {
+            queryClient.setQueryData(cliEngineQuotaQueryKey(eng.id), res);
+            if (res.quota) {
+              queryClient.setQueryData<CliEnginesSummary>(["cli-engines", "quotas"], old => {
+                if (!old?.engines) return old;
+                return {
+                  ...old,
+                  engines: old.engines.map(item =>
+                    item.id === eng.id ? { ...item, quota: res.quota ?? undefined } : item,
+                  ),
+                };
+              });
+            }
+          })
+          .catch(() => {});
+      }
+      toast({ title: "已重新自检外部 CLI 引擎状态", tone: "success", durationMs: 2200 });
+    } catch (err) {
+      toast({
+        title: err instanceof Error ? err.message : "重新自检外部 CLI 状态失败",
+        tone: "danger",
+        durationMs: 3600,
+      });
     } finally {
-      setBusyKey("");
+      removeBusy("refresh");
     }
   }
 
   async function updateEnginePatch(engineId: string, patch: Record<string, unknown>, successMsg: string) {
-    setBusyKey(`save:${engineId}`);
+    const key = `save:${engineId}`;
+    addBusy(key);
     try {
       const updated = await saveCliEnginesConfig({ engines: { [engineId]: patch } });
       queryClient.setQueryData(["cli-engines"], updated);
@@ -432,13 +506,14 @@ export function CliEnginesSettings({
     } catch (err) {
       toast({ title: err instanceof Error ? err.message : "保存失败", tone: "danger", durationMs: 3200 });
     } finally {
-      setBusyKey("");
+      removeBusy(key);
     }
   }
 
   async function handleTogglePath(engine: CliEngineInfo) {
     const action = engine.inUserPath ? "remove" : "add";
-    setBusyKey(`path:${engine.id}`);
+    const key = `path:${engine.id}`;
+    addBusy(key);
     try {
       const res = await configureCliUserPath(engine.id, action, engine.executableDir);
       await query.refetch();
@@ -450,14 +525,16 @@ export function CliEnginesSettings({
     } catch (err) {
       toast({ title: err instanceof Error ? err.message : "配置 PATH 失败", tone: "danger", durationMs: 3600 });
     } finally {
-      setBusyKey("");
+      removeBusy(key);
     }
   }
 
   async function handleAuth(engine: CliEngineInfo, action: "login" | "logout") {
-    setBusyKey(`auth:${engine.id}:${action}`);
+    const key = `auth:${engine.id}:${action}`;
+    addBusy(key);
     try {
       const res = await launchCliOfficialAuth(engine.id, action);
+      if (res.ok) scheduleCliAuthRefreshOnFocus(engine.id, queryClient);
       toast({
         title: res.notice || (action === "login" ? "已打开官方登录终端" : "已打开官方退出终端"),
         tone: res.ok ? "info" : "danger",
@@ -466,42 +543,49 @@ export function CliEnginesSettings({
     } catch (err) {
       toast({ title: err instanceof Error ? err.message : "拉起官方认证失败", tone: "danger", durationMs: 3600 });
     } finally {
-      setBusyKey("");
+      removeBusy(key);
     }
   }
 
   async function handleProbeQuota(engine: CliEngineInfo) {
-    setBusyKey(`quota:${engine.id}`);
+    const key = `quota:${engine.id}`;
+    addBusy(key);
     try {
-      const res = await probeCliEngineStatus(engine.id);
-      if (res.engine) {
-        setQuotaByEngine(prev => ({ ...prev, [engine.id]: res.engine }));
-        queryClient.setQueryData(["cli-engines", "quotas"], (old: typeof data) => {
+      const res = await fetchCliEngineQuota(engine.id, true);
+      queryClient.setQueryData(cliEngineQuotaQueryKey(engine.id), res);
+      if (res.quota) {
+        queryClient.setQueryData<CliEnginesSummary>(["cli-engines", "quotas"], old => {
           if (!old?.engines) return old;
-          return { ...old, engines: old.engines.map(item => (item.id === engine.id ? res.engine : item)) };
+          return {
+            ...old,
+            engines: old.engines.map(item =>
+              item.id === engine.id ? { ...item, quota: res.quota ?? undefined } : item,
+            ),
+          };
         });
       }
     } catch (err) {
       toast({ title: err instanceof Error ? err.message : "查询额度失败", tone: "danger", durationMs: 3200 });
     } finally {
-      setBusyKey("");
+      removeBusy(key);
     }
   }
 
   async function handleToggleMcpGroup(groupId: string, enabled: boolean) {
-    setBusyKey(`mcp:${groupId}`);
+    const key = `mcp:${groupId}`;
+    addBusy(key);
     try {
       const updated = await saveCliEnginesConfig({ mcpGroups: { [groupId]: enabled } });
       queryClient.setQueryData(["cli-engines"], updated);
     } catch (err) {
       toast({ title: err instanceof Error ? err.message : "更新 MCP 能力组失败", tone: "danger", durationMs: 3200 });
     } finally {
-      setBusyKey("");
+      removeBusy(key);
     }
   }
 
   async function handleExternalMcpPatch(patch: Record<string, unknown>, message: string) {
-    setBusyKey("extmcp");
+    addBusy("extmcp");
     try {
       const updated = await saveCliEnginesConfig({ externalMcp: patch });
       queryClient.setQueryData(["cli-engines"], updated);
@@ -509,16 +593,16 @@ export function CliEnginesSettings({
     } catch (err) {
       toast({ title: err instanceof Error ? err.message : "更新外部接入失败", tone: "danger", durationMs: 3200 });
     } finally {
-      setBusyKey("");
+      removeBusy("extmcp");
     }
   }
 
   async function handleAddCustomEngine() {
     if (!customDraft.id.trim() || !customDraft.executablePath.trim()) return;
-    setBusyKey("custom");
+    addBusy("custom");
     try {
       const existing = (data?.engines || [])
-        .filter(e => !["agy", "codex", "workbuddy"].includes(e.id))
+        .filter(e => e.builtin === false)
         .map(e => ({
           id: e.id,
           name: e.name,
@@ -542,12 +626,12 @@ export function CliEnginesSettings({
     } catch (err) {
       toast({ title: err instanceof Error ? err.message : "添加失败", tone: "danger", durationMs: 3200 });
     } finally {
-      setBusyKey("");
+      removeBusy("custom");
     }
   }
 
   async function handleSaveRoleRouting() {
-    setBusyKey("save:roles");
+    addBusy("save:roles");
     try {
       const enginesPatch: Record<string, RoleDraft> = {};
       for (const eng of data?.engines || []) {
@@ -566,7 +650,7 @@ export function CliEnginesSettings({
     } catch (err) {
       toast({ title: err instanceof Error ? err.message : "保存分工配置失败", tone: "danger", durationMs: 3200 });
     } finally {
-      setBusyKey("");
+      removeBusy("save:roles");
     }
   }
 
@@ -577,7 +661,8 @@ export function CliEnginesSettings({
   }
 
   async function handleApplyPreset(preset: TeamRosterPreset) {
-    setBusyKey(`preset:apply:${preset.id}`);
+    const key = `preset:apply:${preset.id}`;
+    addBusy(key);
     try {
       const next = await applyRosterPreset(preset.id);
       queryClient.setQueryData(["cli-engines"], next);
@@ -591,14 +676,14 @@ export function CliEnginesSettings({
     } catch (err) {
       toast({ title: err instanceof Error ? err.message : "套用编组预设失败", tone: "danger", durationMs: 3200 });
     } finally {
-      setBusyKey("");
+      removeBusy(key);
     }
   }
 
   async function handleSaveNewPreset() {
     const name = presetNameDraft.trim();
     if (!name) return;
-    setBusyKey("preset:save");
+    addBusy("preset:save");
     try {
       const enginesPayload: Record<string, RoleDraft> = {};
       for (const eng of data?.engines || []) {
@@ -611,12 +696,13 @@ export function CliEnginesSettings({
     } catch (err) {
       toast({ title: err instanceof Error ? err.message : "保存编组预设失败", tone: "danger", durationMs: 3200 });
     } finally {
-      setBusyKey("");
+      removeBusy("preset:save");
     }
   }
 
   async function handleDeletePreset(preset: TeamRosterPreset) {
-    setBusyKey(`preset:del:${preset.id}`);
+    const key = `preset:del:${preset.id}`;
+    addBusy(key);
     try {
       await deleteRosterPreset(preset.id);
       await queryClient.invalidateQueries({ queryKey: ["cli-engines"] });
@@ -624,7 +710,7 @@ export function CliEnginesSettings({
     } catch (err) {
       toast({ title: err instanceof Error ? err.message : "删除编组预设失败", tone: "danger", durationMs: 3000 });
     } finally {
-      setBusyKey("");
+      removeBusy(key);
     }
   }
 
@@ -652,7 +738,7 @@ export function CliEnginesSettings({
             <Button variant="secondary" size="sm" onClick={() => setCustomOpen(v => !v)}>
               {customOpen ? "收起自定义表单" : "接入自定义 CLI"}
             </Button>
-            <Button variant="ghost" size="sm" icon="reload" disabled={busyKey === "refresh"} onClick={() => void refreshAll()}>
+            <Button variant="ghost" size="sm" icon="reload" disabled={isBusy("refresh")} onClick={() => void refreshAll()}>
               重新自检
             </Button>
           </div>
@@ -688,7 +774,7 @@ export function CliEnginesSettings({
               </label>
             </div>
             <div className="cli-custom-actions">
-              <Button variant="primary" size="sm" disabled={busyKey === "custom"} onClick={() => void handleAddCustomEngine()}>
+              <Button variant="primary" size="sm" disabled={isBusy("custom")} onClick={() => void handleAddCustomEngine()}>
                 保存自定义 CLI
               </Button>
             </div>
@@ -763,12 +849,13 @@ export function CliEnginesSettings({
                     {q ? "没有匹配的外部 CLI 引擎。" : effectiveFilter === "installed" ? "当前尚未检测到已安装的外部 CLI，可切换到「未安装」查看安装方式或指定路径。" : "当前分类下暂无 CLI 引擎。"}
                   </p>
                 ) : filteredEngines.map(rawEng => {
-                  const mergedQuota = quotaByEngine[rawEng.id]?.quota ?? quotaMap.get(rawEng.id) ?? rawEng.quota;
+                  const qState = quotaStateByEngine.get(rawEng.id);
+                  const mergedQuota = qState?.quota ?? rawEng.quota;
                   const eng = mergedQuota ? { ...rawEng, quota: mergedQuota } : rawEng;
                   const pathDraft = pathDrafts[eng.id] ?? eng.configuredPath ?? "";
                   const isBuiltIn = eng.builtin !== false;
                   const effortMeta = resolveCliModelEffortMeta(eng, eng.defaultModel);
-                  const showQuotaLoading = eng.installed && (eng.supportsQuotaJson || eng.id === "agy" || eng.id === "codex" || eng.id === "grok") && quotaQuery.isPending && !eng.quota;
+                  const showQuotaLoading = engineSupportsQuota(eng) && Boolean(qState?.loading) && !eng.quota;
                   const pathMissing = eng.installed && !eng.inProcessPath && !eng.inUserPath;
                   const advancedOpen = !!expandedAdvanced[eng.id] || (eng.installed && pathMissing);
                   return (
@@ -895,7 +982,7 @@ export function CliEnginesSettings({
                             <Button
                               variant="secondary"
                               size="sm"
-                              disabled={busyKey.startsWith(`auth:${eng.id}`)}
+                              disabled={isBusyPrefix(`auth:${eng.id}`)}
                               onClick={() => void handleAuth(eng, "login")}
                             >
                               {eng.authStatus?.authenticated === true
@@ -904,14 +991,14 @@ export function CliEnginesSettings({
                                   ? "官方登录"
                                   : "登录 / 切号"}
                             </Button>
-                            {(eng.supportsQuotaJson || eng.id === "agy" || eng.id === "codex" || eng.id === "grok") && (
+                            {engineSupportsQuota(eng) && (
                               <Button
                                 variant="ghost"
                                 size="sm"
-                                disabled={busyKey === `quota:${eng.id}`}
+                                disabled={isBusy(`quota:${eng.id}`)}
                                 onClick={() => void handleProbeQuota(eng)}
                               >
-                                {busyKey === `quota:${eng.id}` ? "刷新中…" : "刷新余量"}
+                                {isBusy(`quota:${eng.id}`) ? "刷新中…" : "刷新余量"}
                               </Button>
                             )}
                             {eng.supportsLocalSessions && (
@@ -941,7 +1028,7 @@ export function CliEnginesSettings({
                             <Button
                               variant="secondary"
                               size="sm"
-                              disabled={busyKey === `save:${eng.id}`}
+                              disabled={isBusy(`save:${eng.id}`)}
                               onClick={() => void updateEnginePatch(eng.id, { executablePath: pathDraft.trim() }, `已更新 ${eng.name} 路径`)}
                             >
                               保存路径
@@ -950,7 +1037,7 @@ export function CliEnginesSettings({
                               <Button
                                 variant={eng.inUserPath ? "ghost" : "secondary"}
                                 size="sm"
-                                disabled={busyKey === `path:${eng.id}`}
+                                disabled={isBusy(`path:${eng.id}`)}
                                 onClick={() => void handleTogglePath(eng)}
                               >
                                 {eng.inUserPath ? "移出用户 PATH" : "写入用户 PATH"}
@@ -960,7 +1047,7 @@ export function CliEnginesSettings({
                               <Button
                                 variant="ghost"
                                 size="sm"
-                                disabled={busyKey.startsWith(`auth:${eng.id}`)}
+                                disabled={isBusyPrefix(`auth:${eng.id}`)}
                                 onClick={() => void handleAuth(eng, "logout")}
                               >
                                 官方退出
@@ -1005,10 +1092,10 @@ export function CliEnginesSettings({
             <Button
               variant="primary"
               size="sm"
-              disabled={busyKey === "save:roles" || !rolesDirty}
+              disabled={isBusy("save:roles") || !rolesDirty}
               onClick={() => void handleSaveRoleRouting()}
             >
-              {busyKey === "save:roles" ? "保存中…" : "保存分工配置"}
+              {isBusy("save:roles") ? "保存中…" : "保存分工配置"}
             </Button>
           </div>
         </div>
@@ -1025,7 +1112,7 @@ export function CliEnginesSettings({
                     <button
                       type="button"
                       className="cli-preset-apply"
-                      disabled={busyKey === `preset:apply:${preset.id}`}
+                      disabled={isBusy(`preset:apply:${preset.id}`)}
                       onClick={() => void handleApplyPreset(preset)}
                     >
                       <span>{preset.name}</span>
@@ -1036,7 +1123,7 @@ export function CliEnginesSettings({
                         type="button"
                         className="cli-preset-del"
                         aria-label={`删除预设 ${preset.name}`}
-                        disabled={busyKey === `preset:del:${preset.id}`}
+                        disabled={isBusy(`preset:del:${preset.id}`)}
                         onClick={() => void handleDeletePreset(preset)}
                       >
                         ×
@@ -1057,7 +1144,7 @@ export function CliEnginesSettings({
               <Button
                 variant="secondary"
                 size="sm"
-                disabled={!presetNameDraft.trim() || busyKey === "preset:save"}
+                disabled={!presetNameDraft.trim() || isBusy("preset:save")}
                 onClick={() => void handleSaveNewPreset()}
               >
                 存为预设
@@ -1223,7 +1310,7 @@ export function CliEnginesSettings({
               <input
                 type="checkbox"
                 checked={group.enabled}
-                disabled={busyKey === `mcp:${group.id}`}
+                disabled={isBusy(`mcp:${group.id}`)}
                 onChange={e => void handleToggleMcpGroup(group.id, e.currentTarget.checked)}
               />
               <span>
@@ -1248,7 +1335,7 @@ export function CliEnginesSettings({
               <Button
                 variant="ghost"
                 size="sm"
-                disabled={busyKey === "extmcp"}
+                disabled={isBusy("extmcp")}
                 onClick={() => void handleExternalMcpPatch({ rotateToken: true }, "已轮换外部终端 MCP 令牌")}
               >
                 轮换令牌
@@ -1257,7 +1344,7 @@ export function CliEnginesSettings({
             <Button
               variant={data?.externalMcp?.enabled ? "secondary" : "primary"}
               size="sm"
-              disabled={busyKey === "extmcp"}
+              disabled={isBusy("extmcp")}
               onClick={() => void handleExternalMcpPatch(
                 { enabled: !data?.externalMcp?.enabled },
                 data?.externalMcp?.enabled ? "已关闭外部终端 MCP 接入" : "已开启外部终端 MCP 接入",

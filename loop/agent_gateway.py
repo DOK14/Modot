@@ -268,12 +268,15 @@ def dispatch(ident, body, validate_live=lambda: None, server=None):
                 list(args.get("conversation_ids") or []),
                 timeout_ms=int(args.get("timeout_ms") or 90000),
                 wait_all=bool(args.get("wait_all", False)),
+                validate_live=validate_live,
             )
         if operation == "engines-list":
             from . import cli_engines
+            from .engines.mcp_bridge import lean_engines_summary
 
             validate_live()
-            return cli_engines.list_all_engines_summary(origin=str(origin or ""), include_quota=False)
+            full = cli_engines.list_all_engines_summary(origin=str(origin or ""), include_quota=False)
+            return lean_engines_summary(full)
         if operation.startswith("schedule-"):
             from . import scheduled_tasks
 

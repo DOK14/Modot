@@ -7,6 +7,15 @@ const os = require("node:os");
 const path = require("node:path");
 const fs = require("node:fs");
 const http = require("node:http");
+const { fileURLToPath } = require("node:url");
+
+function sameLocalPath(a, b) {
+  const left = path.resolve(a);
+  const right = path.resolve(b);
+  return process.platform === "win32"
+    ? left.toLowerCase() === right.toLowerCase()
+    : left === right;
+}
 
 // route 来自渲染器的 API 调用或本模块的原生功能，可能含查询串。返回只用于分类的路径，
 // 真正转发时继续用原 route，保留查询参数以及名称里的编码。
@@ -71,14 +80,14 @@ module.exports = function install({
     )
       throw Error("Invalid sender");
     const url = new URL(event.senderFrame.url);
-    if (
-      url.protocol !== "file:" ||
-      path.resolve(
-        decodeURIComponent(url.pathname)
-          .replace(/^\//, "")
-          .replaceAll("/", path.sep),
-      ) !== path.join(__dirname, "renderer-v2", "dist", "index.html")
-    )
+    if (url.protocol !== "file:" || url.host) throw Error("Invalid renderer origin");
+    let rendererFile;
+    try {
+      rendererFile = fileURLToPath(url);
+    } catch {
+      throw Error("Invalid renderer origin");
+    }
+    if (!sameLocalPath(rendererFile, path.join(__dirname, "renderer-v2", "dist", "index.html")))
       throw Error("Invalid renderer origin");
   }
   let driverInstall;
@@ -196,6 +205,7 @@ module.exports = function install({
     const skillImport = method === "POST" && route === "/api/v2/skills/install";
     const skillProbe = method === "GET" && /^\/api\/v2\/external-tools\/[^/]+\/probe$/.test(route);
     const atlasRead = method === "GET" && /^\/api\/v2\/conversations\/threads\/[^/]+\/atlas-preview$/.test(pathname);
+    const cliEngineRoute = pathname === "/api/v2/cli-engines" || pathname.startsWith("/api/v2/cli-engines/");
     if (Buffer.byteLength(data) > (skillImport ? 40 * 1024 * 1024 + 4096 : 3 * 1024 * 1024)) {
       if (skillImport) return {status:413, body:{ok:false, error:"技能压缩包超过 30 MiB"}};
       throw Error("Request too large");
@@ -211,7 +221,7 @@ module.exports = function install({
           method,
           timeout: method==='POST' && /\/project-work\/(drafts|rollbacks|outputs)\/[0-9a-f]{32}$/.test(route) ? 0
             : method==='POST' && body?.action==='install' && /^\/api\/v2\/plugins\/applications\/code-workroom\/languages\/(cpp|rust|python)$/.test(route)
-            ? 15*60*1000 : skillImport || skillProbe || atlasRead ? 60000 : /\/api\/v2\/plugins\/[^/]+\/(tools|connections\/[^/]+\/(oauth|github-account))$/.test(pathname) ? 45000 : 20000,
+            ? 15*60*1000 : skillImport || skillProbe || atlasRead ? 60000 : (cliEngineRoute || /\/api\/v2\/plugins\/[^/]+\/(tools|connections\/[^/]+\/(oauth|github-account))$/.test(pathname)) ? 45000 : 20000,
           headers: {
             "X-Harness-Token": readToken(),
             "X-Harness-Client-Version": "2",
@@ -334,11 +344,21 @@ module.exports = function install({
   const cdpBridgeToken=require('node:crypto').randomBytes(32).toString('hex');
   const cdpServer=require('node:http').createServer(async(req,res)=>{
     if(req.method!=='POST'||req.headers['x-modot-browser-token']!==cdpBridgeToken){
-      res.writeHead(403,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:false,error:'forbidden'}));return;
+      if(!res.headersSent&&!res.writableEnded){
+        res.writeHead(403,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:false,error:'forbidden'}));
+      }
+      return;
     }
-    const chunks=[];let total=0;
-    for await(const chunk of req){total+=chunk.length;if(total>4*1024*1024){res.writeHead(413);res.end();return;}chunks.push(chunk);}
     try{
+      const chunks=[];let total=0;
+      for await(const chunk of req){
+        total+=chunk.length;
+        if(total>4*1024*1024){
+          if(!res.headersSent&&!res.writableEnded){res.writeHead(413);res.end();}
+          return;
+        }
+        chunks.push(chunk);
+      }
       const body=chunks.length?JSON.parse(Buffer.concat(chunks).toString('utf8')):{};
       let out;
       if(req.url==='/cdp/list')out=browser.cdpList(body.query||'');
@@ -346,13 +366,25 @@ module.exports = function install({
       else if(req.url==='/cdp/observe')out=await browser.cdpObserve(body.id,body);
       else if(req.url==='/cdp/act')out=await browser.cdpAct(body.id,body);
       else if(req.url==='/cdp/focus'&&typeof browser.cdpFocus==='function')out=await browser.cdpFocus(body.id,body);
-      else{res.writeHead(404,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:false,error:'not_found'}));return;}
-      res.writeHead(200,{'Content-Type':'application/json; charset=utf-8'});
-      res.end(JSON.stringify(out));
+      else{
+        if(!res.headersSent&&!res.writableEnded){
+          res.writeHead(404,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:false,error:'not_found'}));
+        }
+        return;
+      }
+      if(!res.headersSent&&!res.writableEnded){
+        res.writeHead(200,{'Content-Type':'application/json; charset=utf-8'});
+        res.end(JSON.stringify(out));
+      }
     }catch(err){
-      res.writeHead(500,{'Content-Type':'application/json; charset=utf-8'});
-      res.end(JSON.stringify({ok:false,error:err?.message||String(err)}));
+      if(!res.headersSent&&!res.writableEnded){
+        res.writeHead(500,{'Content-Type':'application/json; charset=utf-8'});
+        res.end(JSON.stringify({ok:false,error:err?.message||String(err)}));
+      }
     }
+  });
+  cdpServer.on('error',err=>{
+    try{console.error('[harness] cdp bridge error:',err?.message||String(err));}catch{}
   });
   cdpServer.listen(0,'127.0.0.1',()=>{
     try{

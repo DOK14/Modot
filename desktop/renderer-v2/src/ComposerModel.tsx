@@ -11,9 +11,10 @@ import { ModelBrandIcon, detectModelBrand, modelBrandLabel, shortModelLabel } fr
 import type { EngineBinding } from "./generated";
 import {
   engineBadgeMeta,
+  engineSupportsQuota,
   resolveCliModelEffortMeta,
   sortCliEnginesForDisplay,
-  useCliEngineQuotas,
+  useCliEngineQuota,
   useCliEngines,
   type CliEngineInfo,
 } from "./cliEnginesApi";
@@ -170,7 +171,16 @@ export function ComposerModel({
   const [cliSaving, setCliSaving] = useState(false);
   const [open, setOpen] = useState(false);
   const [switcherTab, setSwitcherTab] = useState<"api" | "cli">(() => (engineBinding?.kind === "cli" ? "cli" : "api"));
-  const cliQuotas = useCliEngineQuotas(open && switcherTab === "cli");
+  const isCliMode = engineBinding?.kind === "cli";
+  const cliMeta = isCliMode ? engineBadgeMeta(engineBinding) : null;
+  const activeCliInfo = isCliMode
+    ? (cliEngines.data?.engines ?? []).find(e => e.id === engineBinding?.engine)
+    : undefined;
+  const activeCliSupportsQuota = engineSupportsQuota(activeCliInfo);
+  const activeCliQuotaQuery = useCliEngineQuota(
+    activeCliSupportsQuota ? activeCliInfo?.id : undefined,
+    open && switcherTab === "cli" && activeCliSupportsQuota,
+  );
   const [popoverStyle, setPopoverStyle] = useState<CSSProperties>({});
   const [filter, setFilter] = useState("");
   const [cliFilter, setCliFilter] = useState("");
@@ -284,16 +294,24 @@ export function ComposerModel({
   }, [open]);
 
   async function selectModel(id: string, button: HTMLButtonElement) {
+    if (cliSaving) return;
     const openedPanel = button.closest(".composer-model-popover");
+    if (id !== data?.main && !(await choose(id))) return;
     if (engineBinding?.kind === "cli" && onEngineBindingChange) {
       setCliSaving(true);
       try {
         await onEngineBindingChange(null);
+      } catch (err) {
+        toast({
+          title: err instanceof Error ? err.message : "切换回内置 API 模型失败",
+          tone: "danger",
+          durationMs: 3200,
+        });
+        return;
       } finally {
         setCliSaving(false);
       }
     }
-    if (id !== data?.main && !(await choose(id))) return;
     if (openedPanel?.isConnected) {
       setOpen(false);
       trigger.current?.focus({ preventScroll: true });
@@ -322,11 +340,6 @@ export function ComposerModel({
     openPage();
   }
 
-  const isCliMode = engineBinding?.kind === "cli";
-  const cliMeta = isCliMode ? engineBadgeMeta(engineBinding) : null;
-  const activeCliInfo = isCliMode
-    ? (cliEngines.data?.engines ?? []).find(e => e.id === engineBinding?.engine)
-    : undefined;
   const triggerLabel = isCliMode
     ? (cliMeta?.detailLabel || engineBinding?.engine || "CLI")
     : (shortModelLabel(currentModel) || t("选择模型"));
@@ -364,9 +377,7 @@ export function ComposerModel({
 
   const canUseCli = !!onEngineBindingChange && (cliEngines.data?.engines?.length ?? 0) > 0;
   const activeTab: "api" | "cli" = canUseCli ? switcherTab : "api";
-  const activeCliQuota = activeCliInfo
-    ? ((cliQuotas.data?.engines ?? []).find(e => e.id === activeCliInfo.id)?.quota ?? activeCliInfo.quota)
-    : undefined;
+  const activeCliQuota = activeCliQuotaQuery.data?.quota ?? activeCliInfo?.quota;
 
   const popoverNode = open && (
     <section
@@ -443,6 +454,7 @@ export function ComposerModel({
                   disabled={cliSaving}
                   title={`${eng.name} · ${eng.authStatus?.detail || eng.version || eng.executablePath}`}
                   onClick={() => {
+                    if (selectedCli) return;
                     const meta = resolveCliModelEffortMeta(eng, eng.defaultModel);
                     const initEffort = meta.supported && !meta.embedded && eng.defaultEffort && meta.efforts.includes(eng.defaultEffort)
                       ? eng.defaultEffort
@@ -557,8 +569,8 @@ export function ComposerModel({
                 {!effortMeta.supported && effortMeta.hint && (
                   <p className="composer-cli-hint">{effortMeta.hint}</p>
                 )}
-                {(activeCliQuota || (cliQuotas.isPending && (activeCliInfo.supportsQuotaJson || activeCliInfo.id === "agy" || activeCliInfo.id === "codex" || activeCliInfo.id === "grok"))) && (
-                  <CliQuotaCard quota={activeCliQuota} compact loading={cliQuotas.isPending} />
+                {(activeCliQuota || (activeCliQuotaQuery.isPending && activeCliSupportsQuota)) && (
+                  <CliQuotaCard quota={activeCliQuota} compact loading={activeCliQuotaQuery.isPending} />
                 )}
               </>
             );

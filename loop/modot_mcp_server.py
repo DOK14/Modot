@@ -29,6 +29,7 @@ SERVER_VERSION = "1.1.6"
 
 WAIT_CONVERSATIONS_DEFAULT_TIMEOUT_MS = 120_000
 WAIT_CONVERSATIONS_MAX_TIMEOUT_MS = 150_000
+READ_CONVERSATION_MAX_WAIT_MS = 30_000
 
 # 所有可按需勾选暴露给外部 CLI 的 Modot 能力组（不与 CLI 原生文件读写/终端抢活）
 CAPABILITY_GROUPS: dict[str, dict[str, Any]] = {
@@ -179,7 +180,7 @@ TOOL_CATALOG: list[dict[str, Any]] = [
             "position": {"type": "integer", "minimum": 0, "description": "续读单条截断长回复时传入该条消息的 position（需配 generation 与 offset）"},
             "offset": {"type": "integer", "minimum": 0, "description": "续读单条截断长回复的字符偏移量（传上次返回的 nextOffset，需配 position + generation）"},
             "cross_project": {"type": "boolean", "description": "目标会话是否属于其他项目"},
-            "wait_ms": {"type": "integer", "minimum": 0, "maximum": 120000, "description": "可选：若对方正在运行则最多等待的毫秒数"},
+            "wait_ms": {"type": "integer", "minimum": 0, "maximum": READ_CONVERSATION_MAX_WAIT_MS, "description": "可选：若对方正在运行则最多等待的毫秒数（0~30000）"},
         },
     ),
     _tool_spec(
@@ -751,6 +752,12 @@ class ModotMcpServer:
                 if t_ms <= 0:
                     t_ms = WAIT_CONVERSATIONS_DEFAULT_TIMEOUT_MS
                 clean_args["timeout_ms"] = max(1000, min(t_ms, WAIT_CONVERSATIONS_MAX_TIMEOUT_MS))
+        if tool_name == "modot_read_conversation" and clean_args.get("wait_ms") is not None:
+            try:
+                w_ms = int(clean_args["wait_ms"])
+            except (TypeError, ValueError):
+                w_ms = 0
+            clean_args["wait_ms"] = max(0, min(w_ms, READ_CONVERSATION_MAX_WAIT_MS))
         if self._call_handler is not None:
             return self._call_handler(tool_name, clean_args)
         return self._invoke_remote(tool_name, clean_args)

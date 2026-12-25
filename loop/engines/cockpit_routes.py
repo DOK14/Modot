@@ -170,9 +170,12 @@ def _build_team_cockpit_payload(sv) -> dict[str, Any]:
         meta = _ENGINE_META.get(eid) or {}
         ecfg = (cfg.get("engines") or {}).get(eid) or {}
         # 优先复用探测缓存，避免驾驶舱每 5 秒轮询触发重复子进程探测
+        cache_key = f"{eid}:{ecfg.get('executablePath', '')}"
         cached_row: dict[str, Any] | None = None
         with _PROBE_CACHE_LOCK:
-            hit = _PROBE_CACHE.get(eid)
+            hit = _PROBE_CACHE.get(cache_key)
+            if hit is None:
+                hit = _PROBE_CACHE.get(eid)
             if hit:
                 cached_row = hit[1]
         if cached_row is None:
@@ -236,7 +239,9 @@ def route(method: str, parts: list[str], q: dict, b: dict, sv) -> tuple[int, dic
     # GET /api/v2/cli-engines
     if not parts and method == "GET":
         inc_q = ((q.get("quota") or ["0"])[0] if isinstance(q.get("quota"), list) else q.get("quota")) in {"1", "true"}
-        force_q = ((q.get("refresh") or ["0"])[0] if isinstance(q.get("refresh"), list) else q.get("refresh")) in {"1", "true"}
+        refresh_v = (q.get("refresh") or ["0"])[0] if isinstance(q.get("refresh"), list) else q.get("refresh")
+        force_v = (q.get("force") or ["0"])[0] if isinstance(q.get("force"), list) else q.get("force")
+        force_q = str(refresh_v or "").lower() in {"1", "true"} or str(force_v or "").lower() in {"1", "true"}
         return 200, _ce().list_all_engines_summary(origin=origin, include_quota=inc_q, force=force_q)
 
     # GET /api/v2/cli-engines/warm-pool
@@ -434,9 +439,15 @@ def route(method: str, parts: list[str], q: dict, b: dict, sv) -> tuple[int, dic
             cfg["customEngines"] = clean
         save_config(cfg)
         if needs_reprobe:
-            with _PROBE_CACHE_LOCK:
-                _PROBE_CACHE.clear()
+            _ce().invalidate_engine_probe_cache()
         return 200, _ce().list_all_engines_summary(origin=origin, include_quota=False)
+
+    # GET /api/v2/cli-engines/<engine>/quota
+    if len(parts) == 2 and parts[1] == "quota" and method == "GET":
+        refresh_v = (q.get("refresh") or ["0"])[0] if isinstance(q.get("refresh"), list) else q.get("refresh")
+        force_v = (q.get("force") or ["0"])[0] if isinstance(q.get("force"), list) else q.get("force")
+        force_q = str(refresh_v or "").lower() in {"1", "true"} or str(force_v or "").lower() in {"1", "true"}
+        return 200, _ce().get_engine_quota(parts[0], force=force_q)
 
     # GET /api/v2/cli-engines/<engine>/status
     if len(parts) == 2 and parts[1] == "status" and method == "GET":
@@ -449,8 +460,7 @@ def route(method: str, parts: list[str], q: dict, b: dict, sv) -> tuple[int, dic
         info = _ce().probe_engine(eid, force=True)
         directory = str(body.get("directory") or info.get("executableDir") or "").strip()
         res = configure_user_path(directory, action=action)
-        with _PROBE_CACHE_LOCK:
-            _PROBE_CACHE.clear()
+        _ce().invalidate_engine_probe_cache()
         return (200 if res.get("ok") else 400), dict(res, engine=_ce().probe_engine(eid, force=True))
 
     # POST /api/v2/cli-engines/<engine>/auth
