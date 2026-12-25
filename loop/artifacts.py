@@ -232,6 +232,49 @@ def publish(
         return {"id": aid, "title": title, "version": version}
 
 
+# 只读定位已鉴权的视频成果磁盘路径，供流式票据签发复用，不修改既有读取/下载接口。
+def resolve_video_version(ident, aid, vid):
+    from . import media_stream
+
+    item = artifact(ident, aid)
+    version = next((v for v in item["versions"] if v["id"] == vid), None)
+    if not version:
+        raise W.Problem("not_found", "成果版本不存在", 404)
+    projected = project_version(ident, aid, version)
+    if projected["state"] != "ready":
+        raise W.Problem(
+            "artifact_unavailable",
+            "成果状态为 " + projected["state"] + "，不能作为完整交付读取",
+            409,
+        )
+    file = path_for(ident, aid, version)
+    media_stream.check_no_link_or_junction(file, stop_at=W.home() / "artifacts")
+    mime = media_stream.video_mime_for_path(file, explicit_mime=version.get("mime"))
+    if not mime:
+        raise W.Problem("unsupported_media_type", "该成果不是支持流式播放的视频文件", 415)
+    try:
+        size_on_disk = file.stat().st_size
+    except OSError as exc:
+        raise W.Problem("artifact_unavailable", "成果文件不存在或不可读取", 404) from exc
+    if size_on_disk != version["bytes"]:
+        raise W.Problem("artifact_changed", "成果文件已变化", 409)
+    with io_path(file).open("rb") as handle:
+        if _video_digest(handle, version["bytes"]) != (version["bytes"], version["hash"]):
+            raise W.Problem("artifact_changed", "成果内容与已登记版本不一致", 409)
+    artifact(ident, aid)
+    title = version.get("title", item["title"])
+    return {
+        "id": aid,
+        "versionId": version["id"],
+        "title": title,
+        "fileName": title + version["extension"],
+        "mime": mime,
+        "path": file,
+        "bytes": version["bytes"],
+        "version": projected,
+    }
+
+
 # 按成果和版本读取已保留内容，每次检查读取授权和内容哈希。
 def read_version(ident, aid, vid, download=False, *, media_offset=None):
     item = artifact(ident, aid)

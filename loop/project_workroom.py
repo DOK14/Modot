@@ -18,7 +18,8 @@ import urllib.parse
 import uuid
 
 from .filelock import FileLock
-from . import baseline, permissions, projects, workbench as W
+from . import baseline, media_stream, permissions, projects, workbench as W
+from .windows_paths import resolve_path
 
 
 # 路由按用户入口传入一个 ID。会话入口使用当前选中的资料范围；项目入口列出项目资源。
@@ -692,7 +693,11 @@ def linked_file(conversation_id, path, resource_id=None, scope_revision=None, *,
         if error.code not in {'binary', 'encoding'}:
             raise
         mode = 'binary'
-        mime_type = mimetypes.guess_type(read_rel)[0] or 'application/octet-stream'
+        mime_type = (
+            media_stream.video_mime_for_path(read_rel)
+            or mimetypes.guess_type(read_rel)[0]
+            or 'application/octet-stream'
+        )
     except OSError as error:
         raise W.Problem('file_link_unavailable', '无法读取当前检出目录中的文件', 403) from error
     _check_link_scope(conversation_id, scope_revision, root['path'], read_rel, file)
@@ -833,9 +838,123 @@ def file_open_response(body):
         W.atomic_json(state_path, dict(record, state=outcome))
     return target if outcome == "claimed" else dict(ok=True)
 
+def linked_file_video_ticket(body):
+    """复用 linked_file / linked_file_content 同一套权限与路径边界，为受控本地/工作区视频签发单文件流票据。"""
+    allowed = {'conversationId', 'path', 'resourceId', 'scopeRevision', 'absolutePath', '_request_id'}
+    if not isinstance(body, dict) or (set(body) - allowed):
+        raise W.Problem('workroom_arguments', '视频流票据请求包含未知字段')
+    conversation_id = body.get('conversationId')
+    path = body.get('path')
+    if not isinstance(conversation_id, str) or not conversation_id or not isinstance(path, str) or not path:
+        raise W.Problem('workroom_arguments', '视频流票据请求需要有效的会话与文件路径')
+
+    def _opt_str(key):
+        val = body.get(key)
+        if val is None or val == '':
+            return None
+        if not isinstance(val, str):
+            raise W.Problem('workroom_arguments', f'参数 {key} 须为字符串')
+        return val
+
+    resource_id = _opt_str('resourceId')
+    scope_revision = _opt_str('scopeRevision')
+    absolute_path = _opt_str('absolutePath')
+
+    if absolute_path is not None:
+        if len(absolute_path) > 4096 or any(ord(c) < 32 for c in absolute_path):
+            raise W.Problem('invalid_file_link', '文件链接须包含有效绝对路径', 403)
+        abs_target = Path(absolute_path).expanduser()
+        if not abs_target.is_absolute() or '..' in abs_target.parts:
+            raise W.Problem('invalid_file_link', '文件链接须包含有效绝对路径', 403)
+        media_stream.check_no_link_or_junction(abs_target)
+
+    lookup_path = absolute_path if resource_id == 'local' and absolute_path else path
+    if len(lookup_path) > 4096 or any(ord(c) < 32 for c in lookup_path):
+        raise W.Problem('invalid_file_link', '文件链接须包含会话和有效路径', 403)
+    raw_target = Path(lookup_path).expanduser()
+    if any(part.lower() == '.git' for part in raw_target.parts):
+        raise W.Problem('invalid_path', '工作区文件接口不提供 Git 元数据', 403)
+    if os.name == 'nt' and any(':' in piece for piece in raw_target.parts if piece != raw_target.anchor):
+        raise W.Problem('invalid_file_link', '文件链接须指向普通有效文件', 403)
+
+    if resource_id is not None and resource_id != 'local':
+        view = context(conversation_id)
+        if scope_revision is not None and scope_revision != view['scopeRevision']:
+            raise W.Problem('workroom_changed', '会话检出目录已变化，请重新打开链接', 409)
+        if view['status'] != 'ready' or not any(r['resourceId'] == resource_id for r in view['roots']):
+            raise W.Problem('resource_denied', '此代码目录不属于当前工作间范围', 403)
+
+    if raw_target.is_absolute():
+        media_stream.check_no_link_or_junction(raw_target)
+    elif '..' not in raw_target.parts and not raw_target.anchor:
+        view = context(conversation_id)
+        if view['status'] == 'ready':
+            for root in view['roots']:
+                if resource_id is not None and root['resourceId'] != resource_id:
+                    continue
+                base = Path(root['path'])
+                media_stream.check_no_link_or_junction(base / raw_target, stop_at=base)
+
+    try:
+        resolved_scope_rev, root, relative, file = _linked_path(
+            conversation_id, lookup_path, resource_id, scope_revision, allow_authorize=False,
+        )
+    except W.Problem as error:
+        if error.code == 'local_file_approval_required':
+            raise W.Problem(error.code, error.message, 403) from None
+        if (
+            (resource_id == 'local' or (scope_revision and scope_revision.startswith('local:')))
+            and error.code == 'file_link_unavailable'
+            and '本次批准不适用于这个文件' in error.message
+        ):
+            raise W.Problem('resource_denied', error.message, 403) from None
+        raise
+
+    if root['resourceId'] != 'local':
+        base = Path(root['path'])
+        media_stream.check_no_link_or_junction(base / Path(relative), stop_at=base)
+    else:
+        if raw_target.is_absolute():
+            media_stream.check_no_link_or_junction(raw_target)
+        else:
+            for cand_dir in _conversation_candidate_dirs(conversation_id):
+                cand = cand_dir / raw_target
+                try:
+                    if cand.exists() or cand.is_symlink():
+                        media_stream.check_no_link_or_junction(cand, stop_at=cand_dir)
+                except OSError:
+                    continue
+    media_stream.check_no_link_or_junction(file)
+
+    if absolute_path is not None:
+        try:
+            abs_resolved = resolve_path(Path(absolute_path).expanduser(), strict=True)
+        except OSError:
+            raise W.Problem('workroom_changed', '文件位置已变化，请重新打开链接', 409) from None
+        if not _same_resolved_path(abs_resolved, file):
+            raise W.Problem('workroom_changed', '文件位置已变化，请重新打开链接', 409)
+
+    if file.is_dir():
+        raise W.Problem('unsupported_media_type', '目录不支持视频流播放', 400)
+
+    read_rel = file.name if root['resourceId'] == 'local' else relative
+    _check_link_scope(conversation_id, resolved_scope_rev, root['path'], read_rel, file)
+
+    stop_at = Path(root['path']) if root['resourceId'] != 'local' else None
+    return media_stream.issue_ticket(
+        file,
+        conversation_id=conversation_id,
+        kind='linked-file',
+        file_name=file.name,
+        stop_at=stop_at,
+    )
+
+
 def route(method, parts, query, body):
     if parts == ['file-open-response'] and method == 'POST':
         return 200, file_open_response(body)
+    if parts == ['linked-file', 'video-ticket'] and method == 'POST':
+        return 200, linked_file_video_ticket(body)
     if parts == ['folders']:
         from . import work_folders
         if method == 'GET': return 200, work_folders.settings()

@@ -4,10 +4,12 @@ import {imageArtifact, useArtifactImage} from "./artifactImages";
 import {api, queryString} from "./client";
 import {FileTypeIcon} from "./FileTypeIcon";
 import type {Artifact} from "./generated";
+import {isArtifactVideo, resolveArtifactVideoSource, type ResolvedArtifactVideo} from "./mediaStream";
 import type {RetainedOutputReference} from "./resourceOpeners";
 import {useUiLanguage} from "./UiLanguage";
 import {UiIcon} from "./UiIcon";
 import {useToast} from "./ui";
+import {VideoPlayer} from "./VideoPlayer";
 
 type Owner = {
   conversationId:string;
@@ -61,6 +63,7 @@ function InlineArtifactVideo({
   mime,
   title,
   fileName,
+  sizeBytes,
   onDetails,
 }: {
   conversationId: string;
@@ -69,50 +72,51 @@ function InlineArtifactVideo({
   mime: string;
   title: string;
   fileName: string;
+  sizeBytes?: number;
   onDetails?: () => void;
 }) {
   const {t} = useUiLanguage();
   const {toast} = useToast();
-  const [url, setUrl] = useState<string>();
+  const [source, setSource] = useState<ResolvedArtifactVideo>();
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [lightboxOpen, setLightboxOpen] = useState(false);
+  const [reloadNonce, setReloadNonce] = useState(0);
   const [exporting, setExporting] = useState(false);
-  const dialogRef = useRef<HTMLDialogElement>(null);
+  const wrapRef = useRef<HTMLSpanElement>(null);
 
   useEffect(() => {
     let active = true;
-    let objectUrl: string | undefined;
-    setUrl(undefined);
+    let revokeUrl: (() => void) | undefined;
+    setLoading(true);
     setError("");
-    const loader = window.workbench?.artifactVideo;
-    if (!loader) {
-      setError(t("视频无法播放，可导出此版本查看。"));
-      return;
-    }
-    loader({conversationId, artifactId, versionId})
-      .then(bytes => {
-        if (!active) return;
-        objectUrl = URL.createObjectURL(new Blob([bytes], {type: mime || "video/mp4"}));
-        setUrl(objectUrl);
+    resolveArtifactVideoSource({
+      conversationId,
+      artifactId,
+      versionId,
+      mime,
+      fileName,
+      sizeBytes,
+    })
+      .then(result => {
+        if (!active) {
+          result.revoke?.();
+          return;
+        }
+        revokeUrl = result.revoke;
+        setSource(result);
+        setLoading(false);
       })
       .catch((reason: unknown) => {
-        if (active) setError(reason instanceof Error ? reason.message : String(reason));
+        if (!active) return;
+        setSource(undefined);
+        setError(reason instanceof Error ? reason.message : String(reason));
+        setLoading(false);
       });
     return () => {
       active = false;
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      revokeUrl?.();
     };
-  }, [conversationId, artifactId, versionId, mime, t]);
-
-  useEffect(() => {
-    const dlg = dialogRef.current;
-    if (!dlg) return;
-    if (lightboxOpen) {
-      if (!dlg.open) dlg.showModal();
-    } else if (dlg.open) {
-      dlg.close();
-    }
-  }, [lightboxOpen]);
+  }, [conversationId, artifactId, versionId, mime, fileName, sizeBytes, reloadNonce]);
 
   async function handleExport() {
     const exporter = window.workbench?.exportOutput;
@@ -138,100 +142,52 @@ function InlineArtifactVideo({
   }
 
   return (
-    <span className="message-artifact-video-wrap" data-inline-video="true">
-      {error ? (
-        <span className="message-artifact-video-status" role="alert">{error}</span>
-      ) : !url ? (
-        <span className="message-artifact-video-status" role="status">{t("正在加载视频…")}</span>
-      ) : (
-        <video
-          className="message-artifact-video"
-          aria-label={title}
-          src={url}
-          controls
-          playsInline
-          preload="metadata"
-          onError={() => setError(t("视频无法播放，可导出此版本查看。"))}
-        />
-      )}
+    <span ref={wrapRef} className="message-artifact-video-wrap" data-inline-video="true">
+      <VideoPlayer
+        src={source?.src}
+        title={title}
+        fileName={source?.fileName || fileName}
+        mime={source?.mime || mime}
+        sizeBytes={source?.sizeBytes ?? sizeBytes}
+        loading={loading}
+        error={error}
+        compact
+        allowLightbox
+        onReload={() => setReloadNonce(n => n + 1)}
+        onExport={typeof window.workbench?.exportOutput === "function" ? () => void handleExport() : undefined}
+        exporting={exporting}
+      />
       <span className="message-artifact-video-bar">
         <span className="message-artifact-video-title" title={fileName}>
           <FileTypeIcon path={fileName} filled />
           <span>{title}</span>
         </span>
         <span className="message-artifact-video-actions">
-          {url && (
+          {typeof window.workbench?.exportOutput === "function" && (
             <button
               type="button"
               className="message-artifact-video-btn"
-              onClick={() => setLightboxOpen(true)}
+              disabled={exporting}
+              onClick={() => void handleExport()}
             >
-              <UiIcon name="open" size="sm" />
-              <span>{t("放大查看")}</span>
+              <UiIcon name="save" size="sm" />
+              <span>{t("下载")}</span>
             </button>
           )}
-          <button
-            type="button"
-            className="message-artifact-video-btn"
-            disabled={exporting}
-            onClick={() => void handleExport()}
-          >
-            <UiIcon name="save" size="sm" />
-            <span>{t("下载")}</span>
-          </button>
           {onDetails && (
             <button
               type="button"
               className="message-artifact-video-btn"
-              onClick={onDetails}
+              onClick={() => {
+                wrapRef.current?.querySelector("video")?.pause();
+                onDetails();
+              }}
             >
               <span>{t("成果详情")}</span>
             </button>
           )}
         </span>
       </span>
-      <dialog
-        ref={dialogRef}
-        className="artifact-video-lightbox"
-        aria-label={title}
-        onCancel={() => setLightboxOpen(false)}
-        onClick={event => {
-          if (event.target === dialogRef.current) setLightboxOpen(false);
-        }}
-      >
-        {lightboxOpen && url && (
-          <div className="artifact-video-lightbox-body">
-            <video
-              className="artifact-video-lightbox-player"
-              aria-label={title}
-              src={url}
-              controls
-              playsInline
-              autoPlay
-            />
-            <div className="artifact-video-lightbox-dock">
-              <span className="artifact-video-lightbox-name">{title}</span>
-              <button
-                type="button"
-                className="artifact-video-lightbox-btn"
-                disabled={exporting}
-                onClick={() => void handleExport()}
-              >
-                <UiIcon name="save" size="sm" />
-                <span>{t("下载")}</span>
-              </button>
-              <button
-                type="button"
-                className="artifact-video-lightbox-btn"
-                aria-label={t("关闭视频预览")}
-                onClick={() => setLightboxOpen(false)}
-              >
-                <UiIcon name="close" size="sm" />
-              </button>
-            </div>
-          </div>
-        )}
-      </dialog>
     </span>
   );
 }
@@ -261,7 +217,7 @@ function RetainedOutput({owner, reference, label, alt, interactive=true}:Props &
     : item?.versions[0];
   const version = item?.permission === "read" && candidate?.state === "ready" ? candidate : undefined;
   const image = imageArtifact(version);
-  const isVideo = typeof version?.mime === "string" && version.mime.startsWith("video/");
+  const isVideo = isArtifactVideo(version?.mime, version?.extension);
   const wantImage = alt !== undefined && image;
   const preview = useArtifactImage(conversationId, reference.id, wantImage ? version : undefined);
   const src = preview.src !== brokenImage ? preview.src : undefined;
@@ -287,6 +243,7 @@ function RetainedOutput({owner, reference, label, alt, interactive=true}:Props &
           mime={version.mime}
           title={name}
           fileName={fileName}
+          sizeBytes={version.bytes}
           onDetails={open && interactive ? () => open(reference.id, version.id, undefined, name) : undefined}
         />
       </span>

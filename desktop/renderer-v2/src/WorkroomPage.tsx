@@ -94,7 +94,9 @@ export default function WorkroomPage({
                 <button type="button" onClick={onClearFileRequest}>{t("关闭只读查看")}</button>
               </header>
               <WorkroomFileReader key={fileRequest.serial} workspace={binding.workspaceId}
-                path={fileRequest.path} visible={visible} />
+                path={fileRequest.path} visible={visible}
+                conversationId={context.conversationId || undefined}
+                resourceId={binding.resourceId} scopeRevision={binding.scopeRevision} />
             </div>;
           }
           if (primary === undefined) return null;
@@ -609,7 +611,10 @@ function WorkbenchApp({
             {ui.navigation === "changes" ? (
               <WorkroomVersionReview workspace={initialWorkspaceId} review={versionReview} onHandoff={setHandoffPreview} />
             ) : active?.readOnly && active.workspaceId === ui.workspaceId ? (
-              <WorkroomFileReader key={active.instance} workspace={active.workspaceId} path={active.path} visible={visible}/>
+              <WorkroomFileReader key={active.instance} workspace={active.workspaceId} path={active.path} visible={visible}
+                conversationId={active.workspaceId === binding.workspaceId ? (context.conversationId || undefined) : undefined}
+                resourceId={active.workspaceId === binding.workspaceId ? binding.resourceId : undefined}
+                scopeRevision={active.workspaceId === binding.workspaceId ? binding.scopeRevision : undefined}/>
             ) : active && !active.readOnly && active.workspaceId === ui.workspaceId ? (
               <EditorView
                 key={active.workspaceId+":"+active.path}

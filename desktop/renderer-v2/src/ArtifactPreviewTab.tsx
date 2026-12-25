@@ -18,10 +18,12 @@ import { CopyActionButton } from "./CopyActionButton";
 import { EditorView } from "./EditorView";
 import type { ArtifactRead } from "./generated";
 import { ImageViewport } from "./ImageViewport";
+import { isArtifactVideo, resolveArtifactVideoSource, type ResolvedArtifactVideo } from "./mediaStream";
 import { Message } from "./Panels";
 import type { ArtifactSidePage } from "./ResourceLinks";
 import { useUiLanguage } from "./UiLanguage";
 import { useToast } from "./ui";
+import { VideoPlayer } from "./VideoPlayer";
 import "./linked-file-review.css";
 
 const AUTO_LOAD_LIMIT_BYTES = 64 * 1024;
@@ -98,54 +100,92 @@ function ArtifactTabVideo({
   versionId,
   mime,
   title,
+  fileName,
+  sizeBytes,
+  visible,
+  exporting,
+  onExport,
+  onReveal,
 }: {
   conversationId: string;
   artifactId: string;
   versionId: string;
   mime: string;
   title: string;
+  fileName: string;
+  sizeBytes?: number;
+  visible: boolean;
+  exporting?: boolean;
+  onExport?: () => void;
+  onReveal?: () => void;
 }) {
-  const { t } = useUiLanguage();
-  const [url, setUrl] = useState<string>();
+  const [activated, setActivated] = useState(visible);
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const [source, setSource] = useState<ResolvedArtifactVideo>();
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
-    let active = true;
-    let objectUrl: string | undefined;
-    setUrl(undefined);
+    if (visible) setActivated(true);
+  }, [visible]);
+
+  useEffect(() => {
+    setActivated(visible);
+    setSource(undefined);
     setError("");
-    const loader = window.workbench?.artifactVideo;
-    if (!loader) {
-      setError(t("视频无法播放，可导出此版本查看。"));
-      return;
-    }
-    loader({ conversationId, artifactId, versionId })
-      .then(bytes => {
-        if (!active) return;
-        objectUrl = URL.createObjectURL(new Blob([bytes], { type: mime || "video/mp4" }));
-        setUrl(objectUrl);
+  }, [conversationId, artifactId, versionId]);
+
+  useEffect(() => {
+    if (!activated) return;
+    let active = true;
+    let revokeUrl: (() => void) | undefined;
+    setLoading(true);
+    setError("");
+    resolveArtifactVideoSource({
+      conversationId,
+      artifactId,
+      versionId,
+      mime,
+      fileName,
+      sizeBytes,
+    })
+      .then(result => {
+        if (!active) {
+          result.revoke?.();
+          return;
+        }
+        revokeUrl = result.revoke;
+        setSource(result);
+        setLoading(false);
       })
       .catch((reason: unknown) => {
-        if (active) setError(reason instanceof Error ? reason.message : String(reason));
+        if (!active) return;
+        setSource(undefined);
+        setError(reason instanceof Error ? reason.message : String(reason));
+        setLoading(false);
       });
     return () => {
       active = false;
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      revokeUrl?.();
     };
-  }, [conversationId, artifactId, versionId, mime, t]);
+  }, [activated, reloadNonce, conversationId, artifactId, versionId, mime, fileName, sizeBytes]);
 
-  if (error) return <p role="alert">{error}</p>;
-  if (!url) return <p role="status">{t("正在加载视频…")}</p>;
   return (
-    <div className="linked-image-preview">
-      <video
-        aria-label={title}
-        src={url}
-        controls
-        playsInline
-        preload="metadata"
-        className="artifact-tab-video"
-        onError={() => setError(t("视频无法播放，可导出此版本查看。"))}
+    <div className="linked-video-stage">
+      <VideoPlayer
+        src={source?.src}
+        title={title}
+        fileName={source?.fileName || fileName}
+        mime={source?.mime || mime}
+        sizeBytes={source?.sizeBytes ?? sizeBytes}
+        loading={loading}
+        error={error}
+        visible={visible}
+        allowLightbox
+        onReload={() => setReloadNonce(n => n + 1)}
+        onExport={onExport}
+        exporting={exporting}
+        onReveal={onReveal ? () => onReveal() : undefined}
       />
     </div>
   );
@@ -183,7 +223,7 @@ export default function ArtifactPreviewTab({
   const readable = !!item && item.permission === "read" && activeVersion?.state === "ready";
   const mime = activeVersion?.mime || "";
   const isImage = imageArtifact(activeVersion);
-  const isVideo = mime.startsWith("video/");
+  const isVideo = isArtifactVideo(mime, activeVersion?.extension);
   const isMarkdown = mime === "text/markdown" || /\.(md|markdown)$/i.test(activeVersion?.extension || "");
   const isSvg = mime === "image/svg+xml";
   const isHtml = mime === "text/html";
@@ -403,6 +443,12 @@ export default function ArtifactPreviewTab({
           versionId={activeVersion.id}
           mime={mime}
           title={displayTitle}
+          fileName={virtualPath}
+          sizeBytes={activeVersion.bytes}
+          visible={visible}
+          exporting={exporting}
+          onExport={typeof window.workbench?.exportOutput === "function" ? () => void handleExport() : undefined}
+          onReveal={typeof window.workbench?.revealLocation === "function" ? () => void handleReveal() : undefined}
         />
       ) : content.isPending ? (
         <p role="status">{t("正在读取…")}</p>

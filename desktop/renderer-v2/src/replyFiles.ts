@@ -34,7 +34,7 @@ export function resolveReplyLink(link:ResourceLink | undefined, files?:ReplyFile
 const ABSOLUTE_WIN_PATH = /^[a-z]:\/[^\r\n<>|?*":]+$/i;
 const ABSOLUTE_POSIX_DIR = /^\/(?:Users|home|Volumes|mnt|tmp|var|opt|private|srv|data|media|workspace)\/[^\r\n<>|?*":]+$/;
 const FILE_EXT_RE = /\.(?=[a-z\d_]*[a-z])[a-z\d][a-z\d_]*$/i;
-const COMMON_BARE_EXT_RE = /\.(?:html?|md|markdown|txt|log|csv|tsv|json|xml|ya?ml|toml|ini|cfg|conf|pdf|rtf|docx?|xlsx?|pptx?|odt|ods|odp|epub|png|jpe?g|gif|svg|webp|bmp|ico|tiff?|avif|mp[34]|wav|flac|ogg|m4a|aac|webm|mov|mkv|avi|m4v|zip|rar|7z|tar|gz|tgz|bz2|xz|sha256|sha1|md5|exe|msi|dmg|pkg|iso|srt|ass|vtt)$/i;
+const COMMON_BARE_EXT_RE = /\.(?:html?|md|markdown|txt|log|csv|tsv|json|xml|ya?ml|toml|ini|cfg|conf|pdf|rtf|docx?|xlsx?|pptx?|odt|ods|odp|epub|png|jpe?g|gif|svg|webp|bmp|ico|tiff?|avif|mp[34]|wav|flac|ogg|ogv|m4a|aac|webm|mov|mkv|avi|m4v|zip|rar|7z|tar|gz|tgz|bz2|xz|sha256|sha1|md5|exe|msi|dmg|pkg|iso|srt|ass|vtt)$/i;
 const SHELL_ARG_RE = /\s(?:-[a-z]|--|\|\||&&|[|;>])/i;
 
 /** An explicit Markdown destination never passes through this basename lookup. */
