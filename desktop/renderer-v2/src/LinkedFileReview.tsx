@@ -146,8 +146,9 @@ export default function LinkedFileReview({target,visible,onReview}:{
         {!binary && content.data && !content.error && displayText.length > 0 && (
           <CopyActionButton
             text={displayText}
-            label={t("复制全文")}
-            toastTitle={t("已复制全文")}
+            label={t(hasMore ? "复制已加载部分" : "复制全文")}
+            title={t(hasMore ? "仅复制当前已加载部分；加载全部内容后可复制完整文件" : "复制全文")}
+            toastTitle={t(hasMore ? "已复制已加载内容" : "已复制全文")}
             toastId={`copy-file:${file.absolutePath}`}
             className="linked-file-copy-btn"
           />

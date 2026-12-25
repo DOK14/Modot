@@ -233,7 +233,7 @@ function RetainedOutput({owner, reference, label, alt, interactive=true}:Props &
     else if (!artifacts) status = t("正在读取…");
     else if (wantImage && !src) status = preview.pending ? t("正在读取图片…") : t("图片预览不可用");
   }
-  if (version && isVideo) {
+  if (version && isVideo && interactive) {
     return (
       <span ref={host} className="message-artifact" data-video="true">
         <InlineArtifactVideo

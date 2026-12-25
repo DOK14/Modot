@@ -9,12 +9,16 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
+from datetime import timezone
+from email.utils import formatdate, parsedate_to_datetime
+import errno
 import json
 import os
 from pathlib import Path
 import re
 import secrets
 import stat
+import sys
 import threading
 import time
 from typing import Any
@@ -29,6 +33,7 @@ TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
 
 MAX_TICKETS = 128
 TICKET_TTL_SEC = 1800
+MAX_TICKET_LIFETIME_SEC = 4 * 3600
 CHUNK_SIZE = 256 * 1024
 
 VIDEO_MIME_BY_EXT: dict[str, str] = {
@@ -43,6 +48,12 @@ _SUPPORTED_VIDEO_MIMES = frozenset(VIDEO_MIME_BY_EXT.values())
 _VALID_KINDS = frozenset({"linked-file", "artifact"})
 
 _SOCKET_ABORT_WINERRORS = frozenset({10053, 10054, 10058, 232})
+_SOCKET_ABORT_ERRNOS = frozenset(
+    code
+    for name in ("EPIPE", "ECONNRESET", "ECONNABORTED", "ESHUTDOWN")
+    if (code := getattr(errno, name, None)) is not None
+)
+_DARWIN_SYSTEM_SYMLINKS = frozenset({"/var", "/tmp", "/etc"})
 
 
 @dataclass
@@ -58,6 +69,12 @@ class StreamTicket:
     created_at: float
     expires_at: float
     artifact_id: str | None = None
+    st_dev: int = 0
+    st_ino: int = 0
+    etag: str = ""
+    max_expires_at: float = 0.0
+    resource_id: str = ""
+    project_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -106,14 +123,74 @@ def _is_link_or_junction(path: Path | str) -> bool:
     return False
 
 
+def _make_etag(info: os.stat_result) -> str:
+    return (
+        f'"{int(info.st_dev):x}-{int(info.st_ino):x}'
+        f'-{int(info.st_size):x}-{int(info.st_mtime_ns):x}"'
+    )
+
+
+def _format_last_modified(mtime_ns: int) -> str:
+    return formatdate(int(mtime_ns // 1_000_000_000), usegmt=True)
+
+
+def _if_range_matches(
+    if_range: str | None,
+    *,
+    etag: str,
+    mtime_ns: int,
+    last_modified: str,
+) -> bool:
+    """Evaluate RFC 7233 §3.2 If-Range validator against strong ETag or Last-Modified."""
+    if not if_range or not isinstance(if_range, str):
+        return True
+    val = if_range.strip()
+    if not val:
+        return True
+    if val.startswith('"') or val.startswith(("W/", "w/")):
+        # RFC 7233 §3.2 requires strong comparison for entity-tags (weak tags never match).
+        return not val.startswith(("W/", "w/")) and val == etag
+    if val == last_modified:
+        return True
+    try:
+        parsed = parsedate_to_datetime(val)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return False
+    if parsed is None:
+        return False
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return int(parsed.timestamp()) == int(mtime_ns // 1_000_000_000)
+
+
+def _is_darwin_system_symlink(path: Path) -> bool:
+    """Allow macOS immutable SIP root compat symlinks (/var, /tmp, /etc -> /private/*) as ancestors."""
+    if sys.platform != "darwin":
+        return False
+    raw = path.as_posix().casefold()
+    if raw not in _DARWIN_SYSTEM_SYMLINKS:
+        return False
+    try:
+        return os.path.realpath(path).casefold() == f"/private{raw}"
+    except OSError:
+        return False
+
+
+def _norm_stop_key(path: Path) -> str:
+    if sys.platform == "darwin":
+        return path.as_posix().rstrip("/").casefold() or "/"
+    return os.path.normcase(str(path))
+
+
 def has_link_or_junction(path: Path | str, *, stop_at: Path | None = None) -> bool:
     """Return True if path or any ancestor (up to stop_at if provided) is a link or junction."""
-    cur = Path(path)
-    stop_norm = os.path.normcase(str(stop_at)) if stop_at is not None else None
+    target = Path(path)
+    cur = target
+    stop_norm = _norm_stop_key(stop_at) if stop_at is not None else None
     while True:
-        if _is_link_or_junction(cur):
+        if _is_link_or_junction(cur) and not (cur != target and _is_darwin_system_symlink(cur)):
             return True
-        if stop_norm is not None and os.path.normcase(str(cur)) == stop_norm:
+        if stop_norm is not None and _norm_stop_key(cur) == stop_norm:
             return False
         parent = cur.parent
         if parent == cur:
@@ -272,20 +349,40 @@ def parse_byte_range(range_header: str | None, total_size: int) -> ByteRangeResu
 
 
 class TicketStore:
-    """Thread-safe in-memory LRU ticket table with sliding TTL."""
+    """Thread-safe in-memory LRU ticket table with sliding TTL and bounded maximum lifetime."""
 
-    def __init__(self, *, max_tickets: int = MAX_TICKETS, ttl_sec: int = TICKET_TTL_SEC):
+    def __init__(
+        self,
+        *,
+        max_tickets: int = MAX_TICKETS,
+        ttl_sec: int = TICKET_TTL_SEC,
+        max_lifetime_sec: int | None = None,
+    ):
         self._lock = threading.RLock()
         self._tickets: OrderedDict[str, StreamTicket] = OrderedDict()
         self._max_tickets = max(1, int(max_tickets))
         self._ttl_sec = max(1, int(ttl_sec))
+        default_max = max(self._ttl_sec, MAX_TICKET_LIFETIME_SEC)
+        self._max_lifetime_sec = (
+            max(1, int(max_lifetime_sec)) if max_lifetime_sec is not None else default_max
+        )
 
     @property
     def ttl_sec(self) -> int:
         return self._ttl_sec
 
+    @property
+    def max_lifetime_sec(self) -> int:
+        return self._max_lifetime_sec
+
+    def _hard_cap(self, item: StreamTicket) -> float:
+        return item.max_expires_at if item.max_expires_at > 0 else (item.created_at + self._max_lifetime_sec)
+
+    def _is_expired(self, item: StreamTicket, now: float) -> bool:
+        return item.expires_at <= now or self._hard_cap(item) <= now
+
     def _purge_expired_locked(self, now: float) -> None:
-        expired = [tok for tok, item in self._tickets.items() if item.expires_at <= now]
+        expired = [tok for tok, item in self._tickets.items() if self._is_expired(item, now)]
         for tok in expired:
             self._tickets.pop(tok, None)
 
@@ -298,6 +395,8 @@ class TicketStore:
         file_name: str | None = None,
         mime: str | None = None,
         artifact_id: str | None = None,
+        resource_id: str = "",
+        project_id: str = "",
         stop_at: Path | None = None,
     ) -> dict[str, Any]:
         if kind not in _VALID_KINDS:
@@ -310,6 +409,8 @@ class TicketStore:
         )
         display_name = (file_name or canonical.name).strip() or canonical.name
         now = time.time()
+        max_expires_at = now + self._max_lifetime_sec
+        expires_at = min(now + self._ttl_sec, max_expires_at)
 
         with self._lock:
             self._purge_expired_locked(now)
@@ -328,8 +429,14 @@ class TicketStore:
                 size_bytes=int(info.st_size),
                 mtime_ns=int(info.st_mtime_ns),
                 created_at=now,
-                expires_at=now + self._ttl_sec,
+                expires_at=expires_at,
                 artifact_id=artifact_id,
+                st_dev=int(info.st_dev),
+                st_ino=int(info.st_ino),
+                etag=_make_etag(info),
+                max_expires_at=max_expires_at,
+                resource_id=str(resource_id or ""),
+                project_id=str(project_id or ""),
             )
             self._tickets[token] = record
 
@@ -340,7 +447,7 @@ class TicketStore:
             "mime": resolved_mime,
             "sizeBytes": int(info.st_size),
             "fileName": display_name,
-            "expiresInSec": self._ttl_sec,
+            "expiresInSec": min(self._ttl_sec, self._max_lifetime_sec),
         }
 
     def get(self, token: str, *, touch: bool = True) -> StreamTicket | None:
@@ -351,11 +458,12 @@ class TicketStore:
             item = self._tickets.get(token)
             if item is None:
                 return None
-            if item.expires_at <= now:
+            hard_cap = self._hard_cap(item)
+            if item.expires_at <= now or hard_cap <= now:
                 self._tickets.pop(token, None)
                 return None
             if touch:
-                item.expires_at = now + self._ttl_sec
+                item.expires_at = min(now + self._ttl_sec, hard_cap)
                 self._tickets.move_to_end(token)
             return item
 
@@ -389,6 +497,32 @@ class TicketStore:
                 self._tickets.pop(tok, None)
             return len(targets)
 
+    def revoke_resource(self, project_id: str, resource_id: str) -> int:
+        if not isinstance(project_id, str) or not project_id or not isinstance(resource_id, str) or not resource_id:
+            return 0
+        with self._lock:
+            targets = [
+                tok
+                for tok, item in self._tickets.items()
+                if item.project_id == project_id and item.resource_id == resource_id
+            ]
+            for tok in targets:
+                self._tickets.pop(tok, None)
+            return len(targets)
+
+    def revoke_project(self, project_id: str) -> int:
+        if not isinstance(project_id, str) or not project_id:
+            return 0
+        with self._lock:
+            targets = [
+                tok
+                for tok, item in self._tickets.items()
+                if item.project_id == project_id
+            ]
+            for tok in targets:
+                self._tickets.pop(tok, None)
+            return len(targets)
+
     def clear(self) -> None:
         with self._lock:
             self._tickets.clear()
@@ -410,6 +544,8 @@ def issue_ticket(
     file_name: str | None = None,
     mime: str | None = None,
     artifact_id: str | None = None,
+    resource_id: str = "",
+    project_id: str = "",
     stop_at: Path | None = None,
 ) -> dict[str, Any]:
     return _STORE.issue(
@@ -419,6 +555,8 @@ def issue_ticket(
         file_name=file_name,
         mime=mime,
         artifact_id=artifact_id,
+        resource_id=resource_id,
+        project_id=project_id,
         stop_at=stop_at,
     )
 
@@ -439,6 +577,14 @@ def revoke_artifact(conversation_id: str, artifact_id: str) -> int:
     return _STORE.revoke_artifact(conversation_id, artifact_id)
 
 
+def revoke_resource(project_id: str, resource_id: str) -> int:
+    return _STORE.revoke_resource(project_id, resource_id)
+
+
+def revoke_project(project_id: str) -> int:
+    return _STORE.revoke_project(project_id)
+
+
 def clear_all() -> None:
     _STORE.clear()
 
@@ -450,6 +596,7 @@ def _send_error(handler: Any, status: int, message: str, *, head_only: bool) -> 
     handler.send_header("Content-Length", str(len(payload)))
     handler.send_header("Cache-Control", "no-store, private")
     handler.send_header("X-Content-Type-Options", "nosniff")
+    handler.send_header("Cross-Origin-Resource-Policy", "cross-origin")
     if hasattr(handler, "_cors"):
         handler._cors()
     handler.end_headers()
@@ -460,7 +607,7 @@ def _send_error(handler: Any, status: int, message: str, *, head_only: bool) -> 
     except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
         handler.close_connection = True
     except OSError as exc:
-        if getattr(exc, "winerror", None) in _SOCKET_ABORT_WINERRORS:
+        if _is_client_disconnect(exc):
             handler.close_connection = True
         else:
             handler.close_connection = True
@@ -469,8 +616,11 @@ def _send_error(handler: Any, status: int, message: str, *, head_only: bool) -> 
 def _is_client_disconnect(exc: BaseException) -> bool:
     if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
         return True
-    if isinstance(exc, OSError) and getattr(exc, "winerror", None) in _SOCKET_ABORT_WINERRORS:
-        return True
+    if isinstance(exc, OSError):
+        if getattr(exc, "winerror", None) in _SOCKET_ABORT_WINERRORS:
+            return True
+        if getattr(exc, "errno", None) in _SOCKET_ABORT_ERRNOS:
+            return True
     return False
 
 
@@ -528,15 +678,34 @@ def serve_stream(
             _send_error(handler, 403, "视频文件身份发生变化，拒绝流式读取", head_only=head_only)
             return
 
-        if ticket.kind == "artifact" and (
-            fst.st_size != ticket.size_bytes or fst.st_mtime_ns != ticket.mtime_ns
+        if (
+            fst.st_dev != ticket.st_dev
+            or fst.st_ino != ticket.st_ino
+            or fst.st_size != ticket.size_bytes
+            or fst.st_mtime_ns != ticket.mtime_ns
         ):
             active_store.revoke_ticket(token)
-            _send_error(handler, 409, "视频成果内容已变化，请重新加载", head_only=head_only)
+            msg = (
+                "视频成果内容已变化，请重新加载"
+                if ticket.kind == "artifact"
+                else "视频文件内容已变化，请重新加载"
+            )
+            _send_error(handler, 409, msg, head_only=head_only)
             return
 
         total_size = int(fst.st_size)
-        range_header = handler.headers.get("Range") if getattr(handler, "headers", None) else None
+        current_etag = ticket.etag or _make_etag(fst)
+        last_modified = _format_last_modified(int(fst.st_mtime_ns))
+        req_headers = getattr(handler, "headers", None)
+        range_header = req_headers.get("Range") if req_headers else None
+        if_range_header = req_headers.get("If-Range") if req_headers else None
+        if range_header and if_range_header and not _if_range_matches(
+            if_range_header,
+            etag=current_etag,
+            mtime_ns=int(fst.st_mtime_ns),
+            last_modified=last_modified,
+        ):
+            range_header = None
         byte_range = parse_byte_range(range_header, total_size)
 
         if byte_range.status == 416:
@@ -545,9 +714,15 @@ def serve_stream(
             handler.send_header("Accept-Ranges", "bytes")
             handler.send_header("Content-Range", byte_range.content_range or f"bytes */{total_size}")
             handler.send_header("Content-Length", "0")
+            handler.send_header("ETag", current_etag)
+            handler.send_header("Last-Modified", last_modified)
             handler.send_header("Cache-Control", "no-store, private")
             handler.send_header("X-Content-Type-Options", "nosniff")
-            handler.send_header("Access-Control-Expose-Headers", "Content-Range, Accept-Ranges, Content-Length")
+            handler.send_header("Cross-Origin-Resource-Policy", "cross-origin")
+            handler.send_header(
+                "Access-Control-Expose-Headers",
+                "Content-Range, Accept-Ranges, Content-Length, ETag, Last-Modified",
+            )
             if hasattr(handler, "_cors"):
                 handler._cors()
             handler.end_headers()
@@ -559,9 +734,15 @@ def serve_stream(
         handler.send_header("Content-Length", str(byte_range.length))
         if byte_range.content_range:
             handler.send_header("Content-Range", byte_range.content_range)
+        handler.send_header("ETag", current_etag)
+        handler.send_header("Last-Modified", last_modified)
         handler.send_header("Cache-Control", "no-store, private")
         handler.send_header("X-Content-Type-Options", "nosniff")
-        handler.send_header("Access-Control-Expose-Headers", "Content-Range, Accept-Ranges, Content-Length")
+        handler.send_header("Cross-Origin-Resource-Policy", "cross-origin")
+        handler.send_header(
+            "Access-Control-Expose-Headers",
+            "Content-Range, Accept-Ranges, Content-Length, ETag, Last-Modified",
+        )
         if hasattr(handler, "_cors"):
             handler._cors()
         handler.end_headers()

@@ -389,8 +389,9 @@ export default function ArtifactPreviewTab({
           {readable && !isVideo && !isImage && !content.data?.first.dataUrl && content.data && !content.error && fullText.length > 0 && (
             <CopyActionButton
               text={fullText}
-              label={t("复制全文")}
-              toastTitle={t("已复制全文")}
+              label={t(nextOffset != null ? "复制已加载部分" : "复制全文")}
+              title={t(nextOffset != null ? "仅复制当前已加载部分；加载全部内容后可复制完整内容" : "复制全文")}
+              toastTitle={t(nextOffset != null ? "已复制已加载内容" : "已复制全文")}
               toastId={`copy-artifact:${page.artifactId}:${activeVersion?.id ?? ""}`}
               className="linked-file-copy-btn"
             />

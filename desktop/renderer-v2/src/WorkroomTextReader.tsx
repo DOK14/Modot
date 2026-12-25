@@ -51,17 +51,22 @@ export function WorkroomFileReader({
   const videoMode = canStreamVideo && !forceBytes;
   const [cursor, setCursor] = useState({ positions: [first], revision: "", fromImage: false });
   const { offset, view } = cursor.positions.at(-1)!;
+  const scopeRevisionRef = useRef(scopeRevision);
+  scopeRevisionRef.current = scopeRevision;
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
 
   useEffect(() => {
     if (visible) setVideoActivated(true);
   }, [visible]);
 
+  // 仅在目标文件或所属会话/资源变化时重置视频，不因后台 scopeRevision 变化强拆正在播放的视频。
   useEffect(() => {
     setForceBytes(false);
-    setVideoActivated(visible);
+    setVideoActivated(visibleRef.current);
     setVideoTicket(undefined);
     setVideoError("");
-  }, [workspace, path, conversationId, resourceId, scopeRevision]);
+  }, [workspace, path, conversationId, resourceId]);
 
   useEffect(() => {
     if (!videoMode || !videoActivated || !conversationId) return;
@@ -72,7 +77,7 @@ export function WorkroomFileReader({
       conversationId,
       path,
       resourceId,
-      scopeRevision,
+      scopeRevision: scopeRevisionRef.current,
     })
       .then(result => {
         if (!active) return;
@@ -88,7 +93,7 @@ export function WorkroomFileReader({
     return () => {
       active = false;
     };
-  }, [videoMode, videoActivated, conversationId, path, resourceId, scopeRevision, videoReloadNonce]);
+  }, [videoMode, videoActivated, conversationId, path, resourceId, videoReloadNonce]);
 
   const page = useQuery({
     queryKey: ["workroom-file-page", workspace, path, view, cursor.revision, offset],
@@ -118,6 +123,7 @@ export function WorkroomFileReader({
       <section className="workroom-record workroom-file-page" aria-label={t("视频预览")}>
         <div className="workroom-image-preview">
           <VideoPlayer
+            key={`${workspace}:${resourceId ?? ""}:${path}`}
             src={videoTicket?.streamUrl}
             title={displayName}
             fileName={videoTicket?.fileName || displayName}

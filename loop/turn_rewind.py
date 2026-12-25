@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+from contextlib import contextmanager
 import copy
 import hashlib
 import json
@@ -12,7 +14,9 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 from typing import Any
 import uuid
@@ -87,7 +91,33 @@ _PRELUDE_ACTS = frozenset({
 })
 
 _IS_WINDOWS = os.name == "nt"
+_CASE_INSENSITIVE_PATHS = _IS_WINDOWS or sys.platform == "darwin"
 _CREATE_NO_WINDOW = 0x08000000 if _IS_WINDOWS else 0
+_UMASK_LOCK = threading.Lock()
+
+
+def _path_dedup_key(path: Path | str) -> str:
+    raw = str(path)
+    return raw.casefold() if _CASE_INSENSITIVE_PATHS else raw
+
+
+def _default_posix_mode() -> int:
+    with _UMASK_LOCK:
+        u = os.umask(0o022)
+        os.umask(u)
+    return 0o666 & ~u
+
+
+def _posix_mode_matches(target: Path, expected_mode: int | None, *, git_exec_only: bool = False) -> bool:
+    if _IS_WINDOWS or expected_mode is None:
+        return True
+    try:
+        cur_mode = io_path(target).stat().st_mode & 0o777
+    except OSError:
+        return False
+    if git_exec_only:
+        return bool(cur_mode & 0o111) == bool(expected_mode & 0o111)
+    return cur_mode == (int(expected_mode) & 0o777)
 
 
 # ---------------------------------------------------------------------------
@@ -111,7 +141,7 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _atomic_write_bytes(path: Path, data: bytes) -> None:
+def _atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> None:
     target = io_path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".rw-", suffix=".tmp", dir=target.parent)
@@ -121,6 +151,12 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
             stream.flush()
             try:
                 os.fsync(stream.fileno())
+            except OSError:
+                pass
+        if not _IS_WINDOWS:
+            effective_mode = (int(mode) & 0o777) if mode is not None else _default_posix_mode()
+            try:
+                os.chmod(tmp_name, effective_mode)
             except OSError:
                 pass
         deadline = time.monotonic() + 1.0
@@ -142,6 +178,42 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
                 os.unlink(tmp_name)
             except OSError:
                 pass
+
+
+def _write_events_bytes_safe(events_path: Path, data: bytes, *, is_truncate: bool = False) -> None:
+    """写入/截断 `events.jsonl`；Windows 下若被普通读句柄阻挡 `os.replace`，在核对前缀后降级就地写/截断。"""
+    try:
+        _atomic_write_bytes(events_path, data)
+        return
+    except PermissionError as err:
+        transient_win = (
+            _IS_WINDOWS
+            and (getattr(err, "winerror", None) in (5, 32, 33) or err.errno == 13)
+        )
+        if not transient_win or not io_path(events_path).is_file():
+            raise
+    target = io_path(events_path)
+    with target.open("r+b") as stream:
+        if is_truncate:
+            prefix = stream.read(len(data))
+            if prefix != data:
+                raise OSError("events.jsonl 前缀校验不一致，无法安全就地截断")
+            stream.seek(len(data))
+            stream.truncate(len(data))
+        else:
+            existing = stream.read()
+            if data.startswith(existing):
+                stream.seek(len(existing))
+                stream.write(data[len(existing):])
+            else:
+                stream.seek(0)
+                stream.write(data)
+                stream.truncate(len(data))
+        stream.flush()
+        try:
+            os.fsync(stream.fileno())
+        except OSError:
+            pass
 
 
 def _store_blob(run_dir: Path, data: bytes) -> tuple[str, int]:
@@ -228,6 +300,8 @@ def _is_link_or_junction(path: Path) -> bool:
     try:
         if p.is_symlink():
             return True
+    except NotADirectoryError:
+        return False
     except OSError:
         return True
     is_junction = getattr(os.path, "isjunction", None)
@@ -235,6 +309,8 @@ def _is_link_or_junction(path: Path) -> bool:
         try:
             if is_junction(p):
                 return True
+        except NotADirectoryError:
+            return False
         except OSError:
             return True
     return False
@@ -252,14 +328,28 @@ def _safe_target_path(root: Path, rel: str) -> Path | None:
         return None
     root_resolved = resolve_path(root)
     candidate = root_resolved / rel_path
-    # 逐级检查已存在的父目录和目标，拒绝任意符号链接与 NTFS 目录联接
+    # 逐级检查已存在的父目录和目标，拒绝任意符号链接与 NTFS 目录联接；
+    # 若父路径段被普通文件占位（目录→文件同名替换），停止向下 lstat，由两阶段回滚先删占位文件。
     cur = root_resolved
-    for part in rel_path.parts:
+    blocked_by_file = False
+    parts = rel_path.parts
+    for idx, part in enumerate(parts):
         cur = cur / part
         if _is_link_or_junction(cur):
             return None
+        if idx < len(parts) - 1:
+            try:
+                if io_path(cur).is_file():
+                    blocked_by_file = True
+                    break
+            except OSError:
+                pass
     try:
         resolved = resolve_path(candidate)
+    except NotADirectoryError:
+        if not blocked_by_file:
+            return None
+        resolved = candidate
     except OSError:
         return None
     if not resolved.is_relative_to(root_resolved):
@@ -305,6 +395,50 @@ def _is_git_repo_root(root: Path) -> bool:
         return False
     rc, out, _ = _git_run(root, "rev-parse", "--is-inside-work-tree")
     return rc == 0 and out.decode("utf-8", errors="replace").strip().lower() == "true"
+
+
+def _git_current_branch(root: Path) -> str:
+    """返回当前分支短名；分离头状态返回 `"HEAD"`。"""
+    rc, out, _ = _git_run(root, "symbolic-ref", "--quiet", "--short", "HEAD")
+    if rc == 0:
+        name = out.decode("utf-8", errors="replace").strip()
+        if name:
+            return name
+    return "HEAD"
+
+
+def _git_ls_tree_entry(root: Path, rev: str, rel: str) -> tuple[str, str] | None:
+    """用 `git ls-tree -z <rev> -- <rel>` 精确核对条目 mode 与对象类型（blob/tree/commit）。"""
+    if not rev:
+        return None
+    norm_rel = _normalize_rel(rel).rstrip("/")
+    if not norm_rel:
+        return None
+    rc, out, _ = _git_run(root, "ls-tree", "-z", rev, "--", norm_rel)
+    if rc != 0 or not out:
+        return None
+    for rec in out.split(b"\0"):
+        if not rec or b"\t" not in rec:
+            continue
+        header_b, path_b = rec.split(b"\t", 1)
+        entry_path = _normalize_rel(path_b.decode("utf-8", errors="replace")).rstrip("/")
+        if entry_path != norm_rel:
+            continue
+        parts = header_b.decode("ascii", errors="replace").split()
+        if len(parts) >= 2:
+            return parts[0], parts[1]
+    return None
+
+
+def _git_read_blob_worktree_bytes(root: Path, rev: str, rel: str) -> bytes | None:
+    """以工作树过滤器（保留 Windows core.autocrlf CRLF）只读导出 blob，失败时回退 `git show`。"""
+    rc, out, _ = _git_run(root, "cat-file", "--filters", f"{rev}:{rel}")
+    if rc == 0:
+        return out
+    rc2, out2, _ = _git_run(root, "show", f"{rev}:{rel}")
+    if rc2 == 0:
+        return out2
+    return None
 
 
 def _parse_git_status_z(raw: bytes) -> dict[str, str]:
@@ -407,7 +541,7 @@ def resolve_turn_workspaces(
             continue
         if run_resolved is not None and res == run_resolved:
             continue
-        key = str(res).lower() if _IS_WINDOWS else str(res)
+        key = _path_dedup_key(res)
         if key not in seen:
             seen.add(key)
             result.append(str(res))
@@ -422,6 +556,7 @@ def resolve_turn_workspaces(
 def _capture_git_workspace(run_dir: Path, root: Path) -> dict[str, Any]:
     rc_h, head_b, _ = _git_run(root, "rev-parse", "--verify", "HEAD")
     before_head = head_b.decode("utf-8", errors="replace").strip() if rc_h == 0 else ""
+    before_branch = _git_current_branch(root)
 
     rc_s, st_b, _ = _git_run(root, "status", "--porcelain=v1", "-uall", "-z")
     dirty_map = _parse_git_status_z(st_b) if rc_s == 0 else {}
@@ -448,11 +583,13 @@ def _capture_git_workspace(run_dir: Path, root: Path) -> dict[str, Any]:
         except OSError:
             continue
         size = int(st.st_size)
+        file_mode = int(st.st_mode) & 0o777
         if size > GIT_MAX_FILE_BYTES:
             before_dirty[rel] = {
                 "exists": True,
                 "status": xy,
                 "size": size,
+                "mode": file_mode,
                 "skipped": True,
                 "reason": "file_too_large",
             }
@@ -465,6 +602,7 @@ def _capture_git_workspace(run_dir: Path, root: Path) -> dict[str, Any]:
                 "exists": True,
                 "status": xy,
                 "size": size,
+                "mode": file_mode,
                 "skipped": True,
                 "reason": "read_error",
             }
@@ -479,6 +617,7 @@ def _capture_git_workspace(run_dir: Path, root: Path) -> dict[str, Any]:
                 "exists": True,
                 "status": xy,
                 "size": len(raw),
+                "mode": file_mode,
                 "sha256": digest,
                 "skipped": True,
                 "reason": "total_budget_exceeded",
@@ -491,6 +630,7 @@ def _capture_git_workspace(run_dir: Path, root: Path) -> dict[str, Any]:
             "exists": True,
             "status": xy,
             "size": len(raw),
+            "mode": file_mode,
             "sha256": digest,
             "blob": blob_id,
         }
@@ -499,6 +639,7 @@ def _capture_git_workspace(run_dir: Path, root: Path) -> dict[str, Any]:
         "root": str(resolve_path(root)),
         "mode": "git",
         "beforeHead": before_head,
+        "beforeBranch": before_branch,
         "beforeDirty": before_dirty,
         "skipped": skipped,
     }
@@ -577,10 +718,12 @@ def _capture_fs_workspace(run_dir: Path, root: Path) -> dict[str, Any]:
             continue
         size = int(st.st_size)
         mtime_ns = int(st.st_mtime_ns)
+        file_mode = int(st.st_mode) & 0o777
         if size > FS_MAX_FILE_BYTES:
             files[rel] = {
                 "size": size,
                 "mtimeNs": mtime_ns,
+                "mode": file_mode,
                 "skipped": True,
                 "reason": "file_too_large",
             }
@@ -592,6 +735,7 @@ def _capture_fs_workspace(run_dir: Path, root: Path) -> dict[str, Any]:
             files[rel] = {
                 "size": size,
                 "mtimeNs": mtime_ns,
+                "mode": file_mode,
                 "skipped": True,
                 "reason": "read_error",
             }
@@ -605,6 +749,7 @@ def _capture_fs_workspace(run_dir: Path, root: Path) -> dict[str, Any]:
             files[rel] = {
                 "size": len(raw),
                 "mtimeNs": mtime_ns,
+                "mode": file_mode,
                 "sha256": digest,
                 "skipped": True,
                 "reason": "total_budget_exceeded",
@@ -616,6 +761,7 @@ def _capture_fs_workspace(run_dir: Path, root: Path) -> dict[str, Any]:
         files[rel] = {
             "size": len(raw),
             "mtimeNs": mtime_ns,
+            "mode": file_mode,
             "sha256": digest,
             "blob": blob_id,
         }
@@ -787,7 +933,7 @@ def capture_turn_checkpoint(
                 continue
             if not io_path(ws_root).is_dir():
                 continue
-            key = str(ws_root).lower() if _IS_WINDOWS else str(ws_root)
+            key = _path_dedup_key(ws_root)
             if key in seen_roots:
                 continue
             seen_roots.add(key)
@@ -948,10 +1094,24 @@ def _locate_last_user_turn(events_path: Path) -> dict[str, Any] | None:
     }
 
 
+def _normalize_excluded_run_ids(exclude_run_id: str | Iterable[str] | None) -> set[str]:
+    if not exclude_run_id:
+        return set()
+    if isinstance(exclude_run_id, str):
+        val = exclude_run_id.strip()
+        return {val} if val else set()
+    out: set[str] = set()
+    for item in exclude_run_id:
+        val = str(item or "").strip()
+        if val:
+            out.add(val)
+    return out
+
+
 def extract_clean_turns_from_events(
     events_path: Path | str,
     *,
-    exclude_run_id: str = "",
+    exclude_run_id: str | Iterable[str] = "",
 ) -> list[dict[str, Any]]:
     """从 `events.jsonl` 提取干净的顶层对话轮次列表 `[{role, text, runId, engine}]`。"""
     p = Path(events_path)
@@ -959,7 +1119,7 @@ def extract_clean_turns_from_events(
     if not lines:
         return []
 
-    ex_rid = str(exclude_run_id or "").strip()
+    ex_rids = _normalize_excluded_run_ids(exclude_run_id)
     run_engines: dict[str, str] = {}
     items: list[dict[str, Any]] = []
 
@@ -969,7 +1129,7 @@ def extract_clean_turns_from_events(
         if row.get("agent_id") or row.get("childId"):
             continue
         rid = str(row.get("run_id") or "").strip()
-        if ex_rid and rid == ex_rid:
+        if ex_rids and rid in ex_rids:
             continue
         act = str(row.get("act") or "")
         if act == "run_config" and rid and row.get("crew") == "cli" and row.get("engine"):
@@ -1024,7 +1184,7 @@ def build_clean_cli_continuation_context(
     run_dir: Path | str,
     prior_msgs: list[dict[str, Any]] | None = None,
     *,
-    exclude_run_id: str = "",
+    exclude_run_id: str | Iterable[str] = "",
     after_rewind: bool = False,
     max_chars: int = 6000,
 ) -> str:
@@ -1209,11 +1369,12 @@ def _display_rel(ws_root: Path, rel: str, multi_ws: bool) -> str:
 
 
 def _backup_disk_before_mutate(run_dir: Path, target: Path, rel: str, action: str) -> dict[str, Any]:
-    """在修改或删除工作区文件前，把其当前字节存入 `rewind-blobs` 以便 `/rewind/undo` 完整还原。"""
+    """在修改或删除工作区文件前，把其当前字节与权限位存入 `rewind-blobs` 以便 `/rewind/undo` 完整还原。"""
     io_t = io_path(target)
     if io_t.is_file():
         st = io_t.stat()
         size = int(st.st_size)
+        file_mode = int(st.st_mode) & 0o777
         if size > GIT_MAX_FILE_BYTES:
             return {
                 "rel": rel,
@@ -1221,6 +1382,7 @@ def _backup_disk_before_mutate(run_dir: Path, target: Path, rel: str, action: st
                 "existedBeforeRollback": True,
                 "afterBlob": None,
                 "afterSize": size,
+                "afterMode": file_mode,
                 "afterSkipped": True,
             }
         raw = io_t.read_bytes()
@@ -1231,6 +1393,7 @@ def _backup_disk_before_mutate(run_dir: Path, target: Path, rel: str, action: st
             "existedBeforeRollback": True,
             "afterBlob": blob_id,
             "afterSize": len(raw),
+            "afterMode": file_mode,
         }
     return {
         "rel": rel,
@@ -1238,36 +1401,94 @@ def _backup_disk_before_mutate(run_dir: Path, target: Path, rel: str, action: st
         "existedBeforeRollback": False,
         "afterBlob": None,
         "afterSize": 0,
+        "afterMode": None,
     }
 
 
-def _rollback_git_workspace(
+def _ensure_blocking_parent_deletions(
+    run_dir: Path,
+    root: Path,
+    writes: list[dict[str, Any]],
+    deletions: list[dict[str, Any]],
+    skipped: list[str],
+    warnings: list[str],
+    *,
+    multi_ws: bool,
+) -> bool:
+    """若待还原文件的某个父路径段当前被普通文件占位，将其纳入阶段一删除并先预备份。"""
+    del_rels = {item["rel"] for item in deletions}
+    write_rels = {item["rel"] for item in writes}
+    partial = False
+    for item in writes:
+        parts = Path(item["rel"]).parts
+        for depth in range(1, len(parts)):
+            anc_rel = "/".join(parts[:depth])
+            if anc_rel in del_rels or anc_rel in write_rels:
+                continue
+            anc_target = _safe_target_path(root, anc_rel)
+            if anc_target is None:
+                continue
+            if io_path(anc_target).is_file():
+                disp = _display_rel(root, anc_rel, multi_ws)
+                try:
+                    bk = _backup_disk_before_mutate(run_dir, anc_target, anc_rel, "removed")
+                except OSError as exc:
+                    skipped.append(disp)
+                    warnings.append(f"备份占位文件失败 {disp}：{exc}")
+                    partial = True
+                    continue
+                deletions.append({"rel": anc_rel, "disp": disp, "backup": bk})
+                del_rels.add(anc_rel)
+    return partial
+
+
+def _plan_git_workspace_rollback(
     run_dir: Path,
     ws_cp: dict[str, Any],
     *,
     multi_ws: bool,
 ) -> dict[str, Any]:
+    """只读分析 Git 工作区变更，核对分支与 `git ls-tree` 条目类型，并预备份全部待改/待删文件。"""
     root = Path(ws_cp["root"])
-    restored: list[str] = []
-    removed: list[str] = []
+    deletions: list[dict[str, Any]] = []
+    writes: list[dict[str, Any]] = []
     skipped: list[str] = []
     warnings: list[str] = []
-    backup_entries: list[dict[str, Any]] = []
     partial = False
 
     if not io_path(root).is_dir() or not _is_git_repo_root(root):
         warnings.append(f"工作区 {root.name} 已不存在或不再是 Git 仓库，跳过文件回滚。")
         return {
-            "restored": restored,
-            "removed": removed,
+            "root": str(root),
+            "mode": "git",
+            "deletions": deletions,
+            "writes": writes,
             "skipped": skipped,
             "warnings": warnings,
             "partial": True,
-            "backup": {"root": str(root), "entries": backup_entries},
+            "plannedBackup": {"root": str(root), "entries": []},
         }
 
     before_head = str(ws_cp.get("beforeHead") or "")
+    before_branch = str(ws_cp.get("beforeBranch") or "")
     before_dirty: dict[str, dict[str, Any]] = dict(ws_cp.get("beforeDirty") or {})
+
+    after_branch = _git_current_branch(root)
+    if before_branch and after_branch != before_branch:
+        warnings.append(
+            f"仓库 {root.name} 已从分支 {before_branch} 切换至 {after_branch}，"
+            "为避免破坏目标分支工作区已跳过该仓库自动回滚。"
+        )
+        return {
+            "root": str(root),
+            "mode": "git",
+            "deletions": deletions,
+            "writes": writes,
+            "skipped": skipped,
+            "warnings": warnings,
+            "partial": True,
+            "plannedBackup": {"root": str(root), "entries": []},
+        }
 
     rc_h, after_head_b, _ = _git_run(root, "rev-parse", "--verify", "HEAD")
     after_head = after_head_b.decode("utf-8", errors="replace").strip() if rc_h == 0 else ""
@@ -1287,12 +1508,14 @@ def _rollback_git_workspace(
                 f"仓库 {root.name} 的 HEAD 已发生分支切换/重置或处于分离头状态，为避免破坏无关提交已跳过该仓库自动回滚。"
             )
             return {
-                "restored": restored,
-                "removed": removed,
+                "root": str(root),
+                "mode": "git",
+                "deletions": deletions,
+                "writes": writes,
                 "skipped": skipped,
                 "warnings": warnings,
                 "partial": True,
-                "backup": {"root": str(root), "entries": backup_entries},
+                "plannedBackup": {"root": str(root), "entries": []},
             }
         # 本轮内产生了前向本地提交：不破坏 HEAD/.git/index，仅还原受影响工作区文件并明确提示 partial
         partial = True
@@ -1343,110 +1566,160 @@ def _rollback_git_workspace(
                 partial = True
                 continue
             if not b_info.get("exists"):
-                # 本轮前该文件处于缺失状态：若当前存在则删除
+                # 本轮前该文件处于缺失状态：若当前存在则纳入阶段一删除
                 if cur_exists:
                     try:
                         bk = _backup_disk_before_mutate(run_dir, target, rel, "removed")
-                        io_t.unlink()
-                        _prune_empty_parents(target, root)
-                        backup_entries.append(bk)
-                        removed.append(disp)
                     except OSError as exc:
                         skipped.append(disp)
-                        warnings.append(f"删除文件失败 {disp}：{exc}")
+                        warnings.append(f"备份待删文件失败 {disp}：{exc}")
                         partial = True
+                        continue
+                    deletions.append({"rel": rel, "disp": disp, "backup": bk})
                 continue
             blob_id = str(b_info.get("blob") or "")
-            desired = _load_blob(run_dir, blob_id)
-            if desired is None:
+            if _load_blob(run_dir, blob_id) is None:
                 skipped.append(disp)
                 warnings.append(f"缺少回滚前快照数据，已跳过：{disp}")
                 partial = True
                 continue
-            if cur_exists and cur_bytes is not None and _sha256_bytes(cur_bytes) == b_info.get("sha256"):
+            b_mode = b_info.get("mode")
+            if (
+                cur_exists
+                and cur_bytes is not None
+                and _sha256_bytes(cur_bytes) == b_info.get("sha256")
+                and _posix_mode_matches(target, b_mode)
+            ):
                 continue
             try:
                 bk = _backup_disk_before_mutate(run_dir, target, rel, "restored")
-                _atomic_write_bytes(target, desired)
-                backup_entries.append(bk)
-                restored.append(disp)
             except OSError as exc:
                 skipped.append(disp)
-                warnings.append(f"还原文件失败 {disp}：{exc}")
+                warnings.append(f"备份当前文件失败 {disp}：{exc}")
                 partial = True
+                continue
+            writes.append({
+                "rel": rel,
+                "disp": disp,
+                "blob": blob_id,
+                "mode": b_mode,
+                "backup": bk,
+            })
         else:
-            # 本轮前该文件要么干净地存在于 before_head，要么本轮新建
-            in_head = False
-            head_bytes: bytes | None = None
-            if before_head:
-                rc_show, out_show, _ = _git_run(root, "show", f"{before_head}:{rel}")
-                if rc_show == 0:
-                    in_head = True
-                    head_bytes = out_show
-            if in_head and head_bytes is not None:
-                if cur_exists and cur_bytes is not None and cur_bytes == head_bytes:
-                    continue
-                try:
-                    bk = _backup_disk_before_mutate(run_dir, target, rel, "restored")
-                    _atomic_write_bytes(target, head_bytes)
-                    backup_entries.append(bk)
-                    restored.append(disp)
-                except OSError as exc:
+            # 本轮前该路径要么干净地存在于 before_head，要么为本轮新建；
+            # 必须先经 git ls-tree 精确区分 blob(100644/100755)、120000 符号链接、tree 目录与 commit 子模块。
+            ls_entry = _git_ls_tree_entry(root, before_head, rel) if before_head else None
+            if ls_entry is not None:
+                git_mode, obj_type = ls_entry
+                if obj_type == "blob" and git_mode in ("100644", "100755"):
+                    target_mode = 0o755 if git_mode == "100755" else 0o644
+                    head_bytes = _git_read_blob_worktree_bytes(root, before_head, rel)
+                    if head_bytes is None:
+                        skipped.append(disp)
+                        warnings.append(f"读取 Git 历史文件失败，已跳过：{disp}")
+                        partial = True
+                        continue
+                    if (
+                        cur_exists
+                        and cur_bytes is not None
+                        and cur_bytes == head_bytes
+                        and _posix_mode_matches(target, target_mode, git_exec_only=True)
+                    ):
+                        continue
+                    try:
+                        bk = _backup_disk_before_mutate(run_dir, target, rel, "restored")
+                    except OSError as exc:
+                        skipped.append(disp)
+                        warnings.append(f"备份当前文件失败 {disp}：{exc}")
+                        partial = True
+                        continue
+                    write_item: dict[str, Any] = {
+                        "rel": rel,
+                        "disp": disp,
+                        "mode": target_mode,
+                        "backup": bk,
+                    }
+                    if len(head_bytes) <= 2 * 1024 * 1024:
+                        write_item["desiredBytes"] = head_bytes
+                    else:
+                        write_item["fromGitHead"] = before_head
+                    writes.append(write_item)
+                elif obj_type == "blob" and git_mode == "120000":
                     skipped.append(disp)
-                    warnings.append(f"还原已跟踪文件失败 {disp}：{exc}")
+                    warnings.append(f"Git 符号链接（120000）不支持自动回滚，已跳过：{disp}")
+                    partial = True
+                elif obj_type == "commit":
+                    skipped.append(disp)
+                    warnings.append(f"Git 子模块（commit）不支持自动回滚，已跳过：{disp}")
+                    partial = True
+                elif obj_type == "tree":
+                    # 本轮前该路径是目录：若当前磁盘被替换为同名普通文件，纳入阶段一删除，以便阶段二恢复其子文件
+                    if cur_exists:
+                        try:
+                            bk = _backup_disk_before_mutate(run_dir, target, rel, "removed")
+                        except OSError as exc:
+                            skipped.append(disp)
+                            warnings.append(f"备份同名占位文件失败 {disp}：{exc}")
+                            partial = True
+                            continue
+                        deletions.append({"rel": rel, "disp": disp, "backup": bk})
+                else:
+                    skipped.append(disp)
+                    warnings.append(f"不支持自动回滚的 Git 条目类型（{git_mode} {obj_type}），已跳过：{disp}")
                     partial = True
             else:
-                # 本轮新建的未跟踪/新增文件：备份后删除
+                # 本轮新建的未跟踪/新增文件：预备份后纳入阶段一删除
                 if cur_exists:
                     try:
                         bk = _backup_disk_before_mutate(run_dir, target, rel, "removed")
-                        io_t.unlink()
-                        _prune_empty_parents(target, root)
-                        backup_entries.append(bk)
-                        removed.append(disp)
                     except OSError as exc:
                         skipped.append(disp)
-                        warnings.append(f"删除本轮新建文件失败 {disp}：{exc}")
+                        warnings.append(f"备份本轮新建文件失败 {disp}：{exc}")
                         partial = True
+                        continue
+                    deletions.append({"rel": rel, "disp": disp, "backup": bk})
 
-    try:
-        W._invalidate_git_changes_cache({"path": str(root)})
-    except Exception:
-        pass
+    if _ensure_blocking_parent_deletions(run_dir, root, writes, deletions, skipped, warnings, multi_ws=multi_ws):
+        partial = True
 
+    planned_entries = [item["backup"] for item in deletions] + [item["backup"] for item in writes]
     return {
-        "restored": restored,
-        "removed": removed,
+        "root": str(root),
+        "mode": "git",
+        "deletions": deletions,
+        "writes": writes,
         "skipped": skipped,
         "warnings": warnings,
         "partial": partial,
-        "backup": {"root": str(root), "entries": backup_entries},
+        "plannedBackup": {"root": str(root), "entries": planned_entries},
     }
 
 
-def _rollback_fs_workspace(
+def _plan_fs_workspace_rollback(
     run_dir: Path,
     ws_cp: dict[str, Any],
     *,
     multi_ws: bool,
 ) -> dict[str, Any]:
+    """只读分析非 Git 工作区变更并预备份全部待改/待删文件。"""
     root = Path(ws_cp["root"])
-    restored: list[str] = []
-    removed: list[str] = []
+    deletions: list[dict[str, Any]] = []
+    writes: list[dict[str, Any]] = []
     skipped: list[str] = []
     warnings: list[str] = []
-    backup_entries: list[dict[str, Any]] = []
     partial = False
 
     if not io_path(root).is_dir():
         warnings.append(f"工作目录 {root.name} 已不存在，跳过文件回滚。")
         return {
-            "restored": restored,
-            "removed": removed,
+            "root": str(root),
+            "mode": "fs",
+            "deletions": deletions,
+            "writes": writes,
             "skipped": skipped,
             "warnings": warnings,
             "partial": True,
-            "backup": {"root": str(root), "entries": backup_entries},
+            "plannedBackup": {"root": str(root), "entries": []},
         }
 
     before_files: dict[str, dict[str, Any]] = dict(ws_cp.get("files") or {})
@@ -1493,23 +1766,23 @@ def _rollback_fs_workspace(
                 continue
             if _is_ephemeral_mcp_file(root, rel, raw=cur_bytes):
                 continue
-            if _sha256_bytes(cur_bytes) == b.get("sha256"):
+            b_mode = b.get("mode")
+            if _sha256_bytes(cur_bytes) == b.get("sha256") and _posix_mode_matches(target, b_mode):
                 continue
-            desired = _load_blob(run_dir, str(b.get("blob") or ""))
-            if desired is None:
+            blob_id = str(b.get("blob") or "")
+            if _load_blob(run_dir, blob_id) is None:
                 skipped.append(disp)
                 warnings.append(f"缺少回滚前快照数据，已跳过：{disp}")
                 partial = True
                 continue
             try:
                 bk = _backup_disk_before_mutate(run_dir, target, rel, "restored")
-                _atomic_write_bytes(target, desired)
-                backup_entries.append(bk)
-                restored.append(disp)
             except OSError as exc:
                 skipped.append(disp)
-                warnings.append(f"还原文件失败 {disp}：{exc}")
+                warnings.append(f"备份当前文件失败 {disp}：{exc}")
                 partial = True
+                continue
+            writes.append({"rel": rel, "disp": disp, "blob": blob_id, "mode": b_mode, "backup": bk})
         elif in_before and not in_now:
             b = before_files[rel]
             if b.get("skipped") or not b.get("blob"):
@@ -1517,21 +1790,20 @@ def _rollback_fs_workspace(
                 warnings.append(f"缺失文件原超出快照限制，无法恢复：{disp}")
                 partial = True
                 continue
-            desired = _load_blob(run_dir, str(b.get("blob") or ""))
-            if desired is None:
+            blob_id = str(b.get("blob") or "")
+            if _load_blob(run_dir, blob_id) is None:
                 skipped.append(disp)
                 warnings.append(f"缺少回滚前快照数据，无法恢复：{disp}")
                 partial = True
                 continue
             try:
                 bk = _backup_disk_before_mutate(run_dir, target, rel, "restored")
-                _atomic_write_bytes(target, desired)
-                backup_entries.append(bk)
-                restored.append(disp)
             except OSError as exc:
                 skipped.append(disp)
-                warnings.append(f"恢复被删文件失败 {disp}：{exc}")
+                warnings.append(f"备份恢复位置失败 {disp}：{exc}")
                 partial = True
+                continue
+            writes.append({"rel": rel, "disp": disp, "blob": blob_id, "mode": b.get("mode"), "backup": bk})
         elif not in_before and in_now:
             try:
                 cur_bytes = io_t.read_bytes() if io_t.stat().st_size <= 64 * 1024 else None
@@ -1541,14 +1813,113 @@ def _rollback_fs_workspace(
                 continue
             try:
                 bk = _backup_disk_before_mutate(run_dir, target, rel, "removed")
-                io_t.unlink()
-                _prune_empty_parents(target, root)
-                backup_entries.append(bk)
-                removed.append(disp)
             except OSError as exc:
                 skipped.append(disp)
-                warnings.append(f"删除本轮新建文件失败 {disp}：{exc}")
+                warnings.append(f"备份本轮新建文件失败 {disp}：{exc}")
                 partial = True
+                continue
+            deletions.append({"rel": rel, "disp": disp, "backup": bk})
+
+    if _ensure_blocking_parent_deletions(run_dir, root, writes, deletions, skipped, warnings, multi_ws=multi_ws):
+        partial = True
+
+    planned_entries = [item["backup"] for item in deletions] + [item["backup"] for item in writes]
+    return {
+        "root": str(root),
+        "mode": "fs",
+        "deletions": deletions,
+        "writes": writes,
+        "skipped": skipped,
+        "warnings": warnings,
+        "partial": partial,
+        "plannedBackup": {"root": str(root), "entries": planned_entries},
+    }
+
+
+def _execute_workspace_plan(run_dir: Path, plan: dict[str, Any]) -> dict[str, Any]:
+    """两阶段执行工作区回滚：阶段一深路径优先删除并清退空目录，阶段二浅路径优先写入并恢复权限位。"""
+    root = Path(plan["root"])
+    restored: list[str] = []
+    removed: list[str] = []
+    skipped: list[str] = list(plan.get("skipped") or [])
+    warnings: list[str] = list(plan.get("warnings") or [])
+    partial = bool(plan.get("partial"))
+    executed_backups: list[dict[str, Any]] = []
+
+    # 阶段一：全部删除（深路径优先），清退空目录与同名占位文件
+    sorted_deletions = sorted(
+        plan.get("deletions") or (),
+        key=lambda item: (-len(Path(item["rel"]).parts), -len(item["rel"]), item["rel"]),
+    )
+    for item in sorted_deletions:
+        rel = item["rel"]
+        disp = item["disp"]
+        target = _safe_target_path(root, rel)
+        if target is None:
+            skipped.append(disp)
+            warnings.append(f"路径不安全或包含符号链接，已跳过删除：{disp}")
+            partial = True
+            continue
+        io_t = io_path(target)
+        if not io_t.is_file():
+            continue
+        try:
+            io_t.unlink()
+            _prune_empty_parents(target, root)
+            executed_backups.append(item["backup"])
+            removed.append(disp)
+        except OSError as exc:
+            skipped.append(disp)
+            warnings.append(f"删除文件失败 {disp}：{exc}")
+            partial = True
+
+    # 阶段二：全部写入（浅路径优先，必要时清理已空同名目录并创建父目录）
+    sorted_writes = sorted(
+        plan.get("writes") or (),
+        key=lambda item: (len(Path(item["rel"]).parts), item["rel"]),
+    )
+    for item in sorted_writes:
+        rel = item["rel"]
+        disp = item["disp"]
+        target = _safe_target_path(root, rel)
+        if target is None:
+            skipped.append(disp)
+            warnings.append(f"路径不安全或包含符号链接，已跳过还原：{disp}")
+            partial = True
+            continue
+        io_t = io_path(target)
+        if io_t.is_dir() and not _is_link_or_junction(target):
+            try:
+                io_t.rmdir()
+            except OSError as exc:
+                skipped.append(disp)
+                warnings.append(f"同名目录非空，无法还原为文件 {disp}：{exc}")
+                partial = True
+                continue
+        desired: bytes | None = item.get("desiredBytes")
+        if desired is None and item.get("blob"):
+            desired = _load_blob(run_dir, str(item["blob"]))
+        elif desired is None and item.get("fromGitHead"):
+            desired = _git_read_blob_worktree_bytes(root, str(item["fromGitHead"]), rel)
+        if desired is None:
+            skipped.append(disp)
+            warnings.append(f"缺少回滚前快照数据，已跳过：{disp}")
+            partial = True
+            continue
+        try:
+            _atomic_write_bytes(target, desired, mode=item.get("mode"))
+            executed_backups.append(item["backup"])
+            restored.append(disp)
+        except OSError as exc:
+            skipped.append(disp)
+            warnings.append(f"还原文件失败 {disp}：{exc}")
+            partial = True
+
+    if plan.get("mode") == "git":
+        try:
+            W._invalidate_git_changes_cache({"path": str(root)})
+        except Exception:
+            pass
 
     return {
         "restored": restored,
@@ -1556,13 +1927,18 @@ def _rollback_fs_workspace(
         "skipped": skipped,
         "warnings": warnings,
         "partial": partial,
-        "backup": {"root": str(root), "entries": backup_entries},
+        "backup": {"root": str(root), "entries": executed_backups},
     }
 
 
-def _rollback_workspaces(run_dir: Path, checkpoint: dict[str, Any] | None, *, restore_files: bool) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def _plan_workspaces_rollback(
+    run_dir: Path,
+    checkpoint: dict[str, Any] | None,
+    *,
+    restore_files: bool,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None, list[dict[str, Any]]]:
     if not restore_files:
-        return {
+        return [], {
             "status": "no_changes",
             "restored": [],
             "removed": [],
@@ -1570,7 +1946,7 @@ def _rollback_workspaces(run_dir: Path, checkpoint: dict[str, Any] | None, *, re
             "warnings": [],
         }, []
     if checkpoint is None:
-        return {
+        return [], {
             "status": "no_checkpoint",
             "restored": [],
             "removed": [],
@@ -1580,6 +1956,26 @@ def _rollback_workspaces(run_dir: Path, checkpoint: dict[str, Any] | None, *, re
 
     ws_list = [ws for ws in (checkpoint.get("workspaces") or []) if isinstance(ws, dict) and ws.get("root")]
     multi_ws = len(ws_list) > 1
+    plans: list[dict[str, Any]] = []
+    planned_backups: list[dict[str, Any]] = []
+    for ws_cp in ws_list:
+        if ws_cp.get("mode") == "git":
+            plan = _plan_git_workspace_rollback(run_dir, ws_cp, multi_ws=multi_ws)
+        else:
+            plan = _plan_fs_workspace_rollback(run_dir, ws_cp, multi_ws=multi_ws)
+        plans.append(plan)
+        if plan["plannedBackup"]["entries"]:
+            planned_backups.append(plan["plannedBackup"])
+    return plans, None, planned_backups
+
+
+def _execute_workspaces_rollback(
+    run_dir: Path,
+    plans: list[dict[str, Any]],
+    early_summary: dict[str, Any] | None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    if early_summary is not None:
+        return early_summary, []
     restored: list[str] = []
     removed: list[str] = []
     skipped: list[str] = []
@@ -1587,12 +1983,8 @@ def _rollback_workspaces(run_dir: Path, checkpoint: dict[str, Any] | None, *, re
     file_backups: list[dict[str, Any]] = []
     any_partial = False
 
-    for ws_cp in ws_list:
-        mode = ws_cp.get("mode")
-        if mode == "git":
-            res = _rollback_git_workspace(run_dir, ws_cp, multi_ws=multi_ws)
-        else:
-            res = _rollback_fs_workspace(run_dir, ws_cp, multi_ws=multi_ws)
+    for plan in plans:
+        res = _execute_workspace_plan(run_dir, plan)
         restored.extend(res["restored"])
         removed.extend(res["removed"])
         skipped.extend(res["skipped"])
@@ -1618,9 +2010,104 @@ def _rollback_workspaces(run_dir: Path, checkpoint: dict[str, Any] | None, *, re
     }, file_backups
 
 
+def _rollback_workspaces(run_dir: Path, checkpoint: dict[str, Any] | None, *, restore_files: bool) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    plans, early_summary, _ = _plan_workspaces_rollback(run_dir, checkpoint, restore_files=restore_files)
+    return _execute_workspaces_rollback(run_dir, plans, early_summary)
+
+
 # ---------------------------------------------------------------------------
-# 进程活跃判断、停止等待与排队消息取消
+# 进程活跃判断、停止等待、单会话锁与下游分叉保护
 # ---------------------------------------------------------------------------
+
+
+@contextmanager
+def _session_launch_lock(run_dir: Path, *, timeout: float | None = None):
+    """仅占用单会话 `launch.lock`（绝不持有全局 `workbench._lock`），避免阻塞无关会话写操作或回调互锁。"""
+    wait_sec = float(getattr(W, "_LAUNCH_LOCK_TIMEOUT", 10.0) if timeout is None else timeout)
+    gate = FileLock(run_dir / "launch.lock", timeout=wait_sec)
+    if not gate.acquire():
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        gate.release()
+
+
+def _assert_forks_allow_cut(
+    cid: str,
+    cut_offset: int,
+    scanned_lines: list[tuple[int, int, dict[str, Any] | None]],
+) -> None:
+    """若存在引用被截断前缀的下游 `forkOf` 子分支，撤回前直接返回清晰 409 拒绝破坏下游分支。"""
+    threads = (W.registry().get("threads") or {})
+    for tid, th in threads.items():
+        if tid == cid or not isinstance(th, dict) or th.get("deletionPending"):
+            continue
+        fk = th.get("forkOf")
+        if not isinstance(fk, dict) or fk.get("conversationId") != cid:
+            continue
+        fk_before = fk.get("before")
+        if not isinstance(fk_before, int) or fk_before <= 0:
+            continue
+        if cut_offset < fk_before:
+            raise W.Problem(
+                "fork_prefix_protected",
+                "该轮次已被下游分支会话引用，无法撤回分叉点及之前的历史",
+                409,
+            )
+        for pos, length, _ in scanned_lines:
+            if pos < fk_before and pos + length > cut_offset:
+                raise W.Problem(
+                    "fork_prefix_protected",
+                    "该轮次已被下游分支会话引用，无法撤回分叉点及之前的历史",
+                    409,
+                )
+
+
+def _sync_downstream_fork_generations(
+    cid: str,
+    *,
+    max_preserved_offset: int,
+    old_generations: set[str],
+    new_generation: str,
+) -> list[dict[str, Any]]:
+    """截断或恢复 `events.jsonl` 后，原子同步所有前缀完整保留的下游 `forkOf` 子分支代际号。"""
+    updates: list[dict[str, Any]] = []
+
+    def _update(data):
+        threads = data.get("threads") or {}
+        for tid, th in threads.items():
+            if tid == cid or not isinstance(th, dict) or th.get("deletionPending"):
+                continue
+            fk = th.get("forkOf")
+            if not isinstance(fk, dict) or fk.get("conversationId") != cid:
+                continue
+            fk_before = fk.get("before")
+            if not isinstance(fk_before, int) or fk_before < 0 or fk_before > max_preserved_offset:
+                continue
+            cur_gen = str(fk.get("generation") or "")
+            if fk_before == 0 or not old_generations or cur_gen in old_generations:
+                if cur_gen != new_generation:
+                    fk["generation"] = new_generation
+                    updates.append({
+                        "childId": tid,
+                        "before": fk_before,
+                        "previousGeneration": cur_gen,
+                        "newGeneration": new_generation,
+                    })
+
+    W.change_registry(_update)
+    return updates
+
+
+def _sync_conversation_record_safe(run_dir: Path) -> None:
+    try:
+        from . import conversation_record as _CR
+
+        _CR.sync_after_history_rewrite(run_dir)
+    except Exception:
+        pass
 
 
 def _assert_rewind_allowed(thread: dict[str, Any]) -> None:
@@ -1782,7 +2269,7 @@ def _cancel_single_queued(thread: dict[str, Any], run_dir: Path, body: dict[str,
 
 
 def _stop_running_for_rewind(thread: dict[str, Any], run_dir: Path, sv: Any, *, timeout_sec: float = STOP_WAIT_TIMEOUT_SEC) -> None:
-    """停止正在运行的回合，取消活跃子任务/暖池，并在有限时间内等待进程退出。"""
+    """停止正在运行的回合，取消活跃子任务/暖池，并在有限时间内等待进程退出（全程无外层全局锁）。"""
     from .workbench_parts.workspace_routes import _stop_thread_run
 
     # 先清理排队消息，避免当前进程退出时立刻触发下一条排队输入
@@ -1809,32 +2296,52 @@ def _stop_running_for_rewind(thread: dict[str, Any], run_dir: Path, sv: Any, *, 
 
 
 def _strip_cli_ext_sid_from_session(session_data: dict[str, Any], rewound_engine: str = "") -> bool:
-    """从恢复后的 `session.json` 中清除外部 CLI `externalSessionId` 并标记 `cliRewindNeedsContext`。"""
+    """从恢复后的 `session.json` 中清除全部外部 CLI 历史会话 ID 并标记 `cliRewindNeedsContext`。"""
     changed = False
+    is_cli_bound = False
     for key in ("engineBinding", "cliEngineBinding"):
         eb = session_data.get(key)
-        if isinstance(eb, dict) and eb.get("externalSessionId"):
-            eb.pop("externalSessionId", None)
+        if isinstance(eb, dict):
+            if eb.get("kind") == "cli" or (key == "cliEngineBinding" and eb.get("engine")):
+                is_cli_bound = True
+            if eb.pop("externalSessionId", None):
+                changed = True
+            nested_ext = eb.get("externalSessions")
+            if isinstance(nested_ext, dict):
+                if any(v for v in nested_ext.values()):
+                    changed = True
+                eb.pop("externalSessions", None)
+    top_ext = session_data.get("externalSessions")
+    if isinstance(top_ext, dict):
+        if any(v for v in top_ext.values()):
             changed = True
+        session_data.pop("externalSessions", None)
     wm = session_data.get("engineWatermarks")
-    if isinstance(wm, dict) and rewound_engine:
-        wm.pop(f"cli:{rewound_engine}", None)
-    if changed or (isinstance(session_data.get("engineBinding"), dict) and session_data["engineBinding"].get("kind") == "cli"):
+    if isinstance(wm, dict):
+        for k in [k for k in list(wm.keys()) if str(k).startswith("cli:") or (rewound_engine and k == f"cli:{rewound_engine}")]:
+            wm.pop(k, None)
+    if changed or is_cli_bound:
         session_data["cliRewindNeedsContext"] = True
     return changed
 
 
 def _refresh_thread_diff_summary(cid: str, workspaces: list[dict[str, Any]] | None) -> None:
-    """在文件回滚后以只读方式（`--no-optional-locks`）刷新 `thread.lastDiffSummary`，绝不修改 `.git/index`。"""
+    """在文件回滚后刷新 `thread.lastDiffSummary`：Git 工作区只读重算，非 Git 工作区清空残留摘要。"""
     git_root = next(
         (ws.get("root") for ws in (workspaces or ()) if isinstance(ws, dict) and ws.get("mode") == "git" and ws.get("root")),
         None,
     )
-    if not git_root:
+    if not git_root or not io_path(Path(git_root)).is_dir() or not _is_git_repo_root(Path(git_root)):
+        try:
+            W.change_registry(
+                lambda data: data["threads"][cid].pop("lastDiffSummary", None)
+                if cid in data.get("threads", {})
+                else None
+            )
+        except Exception:
+            pass
         return
     root = Path(git_root)
-    if not io_path(root).is_dir() or not _is_git_repo_root(root):
-        return
     try:
         rc_b, br_b, _ = _git_run(root, "rev-parse", "--abbrev-ref", "HEAD")
         branch = br_b.decode("utf-8", errors="replace").strip() if rc_b == 0 else "HEAD"
@@ -1936,6 +2443,7 @@ def rewind_route(thread: dict[str, Any], body: Any, sv: Any) -> tuple[int, dict[
         if expected_run_id not in {preview_rid, running_rid}:
             raise W.Problem("run_mismatch", "最后一条用户消息已变化，请刷新后重试撤回", 409)
 
+    # 阶段 0：全程无外层全局锁停止运行中的子进程与暖池，避免阻塞无关会话或引发回调互锁
     stopped_running = False
     if _is_run_active(run_dir, sv):
         if not stop_if_running:
@@ -1943,13 +2451,21 @@ def rewind_route(thread: dict[str, Any], body: Any, sv: Any) -> tuple[int, dict[
         _stop_running_for_rewind(thread, run_dir, sv)
         stopped_running = True
 
-    with W.launch_admission(run_dir, wait_for_launch=True) as admitted:
+    # 阶段 1：仅获取单会话 launch.lock + rewind.lock 串行化本会话写操作
+    with _session_launch_lock(run_dir) as admitted:
         if not admitted:
             raise W.Problem("launch_busy", "会话正在启动，请稍后重试撤回", 409)
         if _is_run_active(run_dir, sv):
             raise W.Problem("active_run", "会话仍有运行尚未退出，请稍后重试", 409)
 
         with FileLock(run_dir / "rewind.lock"):
+            fresh_thread = (W.registry().get("threads") or {}).get(cid)
+            if not isinstance(fresh_thread, dict):
+                raise W.Problem("not_found", "对话不存在", 404)
+            if fresh_thread.get("deletionPending"):
+                raise W.Problem("archive_cleanup_pending", "会话正在删除，无法撤回", 409)
+            _assert_rewind_allowed(fresh_thread)
+
             # 再次清理残留排队与插话/控制文件
             _cancel_all_waiting_queued(run_dir)
             for residual in ("interrupt.json", "think.txt", "thinking.txt", "stream.txt"):
@@ -1964,11 +2480,12 @@ def rewind_route(thread: dict[str, Any], body: Any, sv: Any) -> tuple[int, dict[
             except Exception:
                 pass
 
-            if expected_generation and not stopped_running:
+            if expected_generation:
                 cur_gen = _current_generation(events_path)
                 if cur_gen != expected_generation:
                     raise W.Problem("generation_conflict", "会话历史已发生变化，请刷新后重试撤回", 409)
 
+            scanned_lines = _scan_event_lines(events_path)
             turn_info = _locate_last_user_turn(events_path)
             if turn_info is None:
                 raise W.Problem("nothing_to_rewind", "当前会话没有可撤回的用户消息", 409)
@@ -1979,15 +2496,47 @@ def rewind_route(thread: dict[str, Any], body: Any, sv: Any) -> tuple[int, dict[
 
             checkpoint = load_turn_checkpoint(run_dir, rewound_run_id) if rewound_run_id else None
             pre_generation = _current_generation(events_path)
+            had_events = io_path(events_path).is_file()
 
-            # 3. 先写完整撤销备份（截断前 events.jsonl / session.json / runtime.json / task.md / thread 元数据）
+            # 计算精确截断偏移（必要时安全对齐到检查点偏移）
+            cut_offset = int(turn_info["cutOffset"])
+            if checkpoint is not None:
+                cp_off = int(checkpoint.get("eventsOffset", cut_offset))
+                if 0 <= cp_off < cut_offset:
+                    raw_all = io_path(events_path).read_bytes() if had_events else b""
+                    middle = raw_all[cp_off:cut_offset]
+                    safe_align = True
+                    for raw_ln in middle.splitlines():
+                        if not raw_ln.strip():
+                            continue
+                        try:
+                            obj = json.loads(raw_ln)
+                        except Exception:
+                            safe_align = False
+                            break
+                        if not isinstance(obj, dict):
+                            safe_align = False
+                            break
+                        if rewound_run_id and str(obj.get("run_id") or "").strip() != rewound_run_id:
+                            safe_align = False
+                            break
+                        if obj.get("act") not in _PRELUDE_ACTS:
+                            safe_align = False
+                            break
+                    if safe_align:
+                        cut_offset = cp_off
+
+            # 阶段 2：下游 forkOf 分叉前置校验（若会截断已被子分支引用的前缀，直接 409 拒绝且零修改）
+            _assert_forks_allow_cut(cid, cut_offset, scanned_lines)
+
+            # 阶段 3：构建完整备份目录 + 预备份全部工作区 after-blobs，并落盘初始 manifest.json
             rewind_id = uuid.uuid4().hex[:16]
             backup_dir = _backups_dir(run_dir) / rewind_id
             backup_dir.mkdir(parents=True, exist_ok=True)
 
-            had_events = io_path(events_path).is_file()
+            orig_events_bytes = io_path(events_path).read_bytes() if had_events else b""
             if had_events:
-                _atomic_write_bytes(backup_dir / "events.jsonl", io_path(events_path).read_bytes())
+                _atomic_write_bytes(backup_dir / "events.jsonl", orig_events_bytes)
 
             session_path = run_dir / "session.json"
             had_session = io_path(session_path).is_file()
@@ -2026,54 +2575,76 @@ def rewind_route(thread: dict[str, Any], body: Any, sv: Any) -> tuple[int, dict[
                 if k in cur_reg_thread
             }
 
-            # 4. 自动回滚该轮磁盘文件改动（每次覆盖/删除前均先将原字节写入 rewind-blobs）
-            file_rollback, file_backup_changes = _rollback_workspaces(
+            # 仅只读规划并预备份 workspace after-blobs，此时绝不改写任何工作区文件
+            ws_plans, early_file_summary, planned_file_changes = _plan_workspaces_rollback(
                 run_dir, checkpoint, restore_files=restore_files
             )
 
-            # 5. 截断 events.jsonl 并触发 event_index 重建生成全新 generation
-            cut_offset = int(turn_info["cutOffset"])
-            if checkpoint is not None:
-                cp_off = int(checkpoint.get("eventsOffset", cut_offset))
-                if 0 <= cp_off < cut_offset:
-                    # 仅当检查点偏移与 cut_offset 之间不包含其它轮次事件时向检查点精确对齐
-                    raw_all = io_path(events_path).read_bytes() if had_events else b""
-                    middle = raw_all[cp_off:cut_offset]
-                    safe_align = True
-                    for raw_ln in middle.splitlines():
-                        if not raw_ln.strip():
-                            continue
-                        try:
-                            obj = json.loads(raw_ln)
-                        except Exception:
-                            safe_align = False
-                            break
-                        if not isinstance(obj, dict):
-                            safe_align = False
-                            break
-                        if rewound_run_id and str(obj.get("run_id") or "").strip() != rewound_run_id:
-                            safe_align = False
-                            break
-                        if obj.get("act") not in _PRELUDE_ACTS:
-                            safe_align = False
-                            break
-                    if safe_align:
-                        cut_offset = cp_off
+            manifest_path = backup_dir / "manifest.json"
+            manifest: dict[str, Any] = {
+                "version": 1,
+                "rewindId": rewind_id,
+                "createdAt": time.time(),
+                "conversationId": cid,
+                "rewoundRunId": rewound_run_id,
+                "cutOffset": cut_offset,
+                "preRewindGeneration": pre_generation,
+                "postRewindGeneration": "",
+                "postRewindSize": cut_offset if had_events else 0,
+                "postRewindTotal": 0,
+                "hadEvents": had_events,
+                "hadSession": had_session,
+                "hadRuntime": had_runtime,
+                "hadTaskMd": had_task_md,
+                "threadMeta": thread_meta_backup,
+                "fileChanges": planned_file_changes,
+                "forkUpdates": [],
+                "status": "preparing",
+                "undone": False,
+            }
+            atomic_json(manifest_path, manifest)
 
-            with FileLock(run_dir / "events.lock"):
-                if had_events:
-                    orig_bytes = io_path(events_path).read_bytes()
-                    prefix_bytes = orig_bytes[:cut_offset]
-                    _atomic_write_bytes(events_path, prefix_bytes)
-                else:
-                    _atomic_write_bytes(events_path, b"")
+            # 阶段 4：先截断 events.jsonl（Windows 读句柄占锁时自动降级就地校验截断），失败时零工作区改动
+            try:
+                with FileLock(run_dir / "events.lock"):
+                    if had_events:
+                        prefix_bytes = orig_events_bytes[:cut_offset]
+                        _write_events_bytes_safe(events_path, prefix_bytes, is_truncate=True)
+                    else:
+                        _write_events_bytes_safe(events_path, b"", is_truncate=False)
+            except OSError as exc:
+                shutil.rmtree(backup_dir, ignore_errors=True)
+                _gc_orphan_blobs(run_dir)
+                raise W.Problem(
+                    "events_locked",
+                    f"会话日志正被其他进程独占锁定，未修改任何磁盘文件，请稍后重试（{exc}）",
+                    409,
+                ) from exc
 
             _, post_total, new_meta = EI.page(events_path, limit=1, tail=True, background_verify=False)
             EI.count_snapshot(events_path)
             new_generation = str(new_meta.get("generation") or "empty")
             post_events_size = int(io_path(events_path).stat().st_size) if io_path(events_path).is_file() else 0
 
-            # 6. 关闭旧外部 CLI 暖池，清空 externalSessionId 并标记 cliRewindNeedsContext
+            # 同步更新所有未受影响下游 forkOf 子分支的 generation，确保其持续 200 OK
+            fork_updates = _sync_downstream_fork_generations(
+                cid,
+                max_preserved_offset=cut_offset,
+                old_generations={pre_generation} if pre_generation else set(),
+                new_generation=new_generation,
+            )
+
+            # 立即更新并落盘 manifest.json（含完整预备份 fileChanges），即使后续磁盘回滚遇异常也能一键 /rewind/undo
+            manifest.update({
+                "postRewindGeneration": new_generation,
+                "postRewindSize": post_events_size,
+                "postRewindTotal": int(post_total),
+                "forkUpdates": fork_updates,
+                "status": "events_committed",
+            })
+            atomic_json(manifest_path, manifest)
+
+            # 阶段 5：关闭旧外部 CLI 暖池，清空所有历史引擎 externalSessionId/externalSessions 并标记 cliRewindNeedsContext
             closed_pools: dict[str, bool] = {}
             try:
                 from . import cli_warm_pool as _CWP
@@ -2096,38 +2667,35 @@ def rewind_route(thread: dict[str, Any], body: Any, sv: Any) -> tuple[int, dict[
                 wm_map = th.get("engineWatermarks")
 
                 had_ext_sid = False
-                engines_to_clear: set[str] = set()
-                if rewound_engine:
-                    engines_to_clear.add(rewound_engine)
 
                 if isinstance(eb, dict):
-                    eng_k = str(eb.get("engine") or "").strip().lower()
-                    if eb.get("kind") == "cli" and eng_k:
-                        engines_to_clear.add(eng_k)
-                    if eb.get("externalSessionId"):
-                        eb.pop("externalSessionId", None)
+                    if eb.pop("externalSessionId", None):
                         had_ext_sid = True
-                        if eng_k:
-                            engines_to_clear.add(eng_k)
+                    eb_ext = eb.get("externalSessions")
+                    if isinstance(eb_ext, dict):
+                        if any(v for v in eb_ext.values()):
+                            had_ext_sid = True
+                        eb.pop("externalSessions", None)
 
                 if isinstance(ceb, dict):
-                    c_eng = str(ceb.get("engine") or "").strip().lower()
-                    if ceb.get("externalSessionId"):
-                        ceb.pop("externalSessionId", None)
+                    if ceb.pop("externalSessionId", None):
                         had_ext_sid = True
-                        if c_eng:
-                            engines_to_clear.add(c_eng)
+                    ceb_ext = ceb.get("externalSessions")
+                    if isinstance(ceb_ext, dict):
+                        if any(v for v in ceb_ext.values()):
+                            had_ext_sid = True
+                        ceb.pop("externalSessions", None)
 
                 if isinstance(ext_map, dict):
-                    for ek in list(engines_to_clear):
-                        if ext_map.pop(ek, None):
-                            had_ext_sid = True
-                    if not ext_map:
-                        th.pop("externalSessions", None)
+                    if any(v for v in ext_map.values()):
+                        had_ext_sid = True
+                    th.pop("externalSessions", None)
 
                 if isinstance(wm_map, dict):
-                    for ek in list(engines_to_clear):
-                        wm_map.pop(f"cli:{ek}", None)
+                    for k in [k for k in list(wm_map.keys()) if str(k).startswith("cli:") or (rewound_engine and k == f"cli:{rewound_engine}")]:
+                        wm_map.pop(k, None)
+                    if not wm_map:
+                        th.pop("engineWatermarks", None)
 
                 is_cli_bound = bool(
                     (isinstance(eb, dict) and eb.get("kind") == "cli")
@@ -2175,9 +2743,6 @@ def rewind_route(thread: dict[str, Any], body: Any, sv: Any) -> tuple[int, dict[
                     ):
                         restored_session["cliRewindNeedsContext"] = True
                     atomic_json(session_path, restored_session)
-                elif cli_session_reset:
-                    # 即使首轮撤回移除了 session.json，registry.json 上已留有 cliRewindNeedsContext=True
-                    pass
 
                 # 撤回至 0 轮时清空 task.md，避免下轮首次发送被 server._continue_unlocked 误判为采访回复
                 if remaining_turns <= 0 and had_task_md:
@@ -2193,31 +2758,24 @@ def rewind_route(thread: dict[str, Any], body: Any, sv: Any) -> tuple[int, dict[
                     except OSError:
                         pass
 
-            # 若回滚修改了 Git 工作区，同步刷新 thread.lastDiffSummary
+            # 阶段 6：events.jsonl 已成功截断并落盘 manifest，现在执行两阶段磁盘文件回滚
+            file_rollback, file_backup_changes = _execute_workspaces_rollback(
+                run_dir, ws_plans, early_file_summary
+            )
+
+            # 阶段 7：刷新 thread.lastDiffSummary（Git 重算 / 非 Git 清空）并同步刷新/重置 会话记录.md
             if checkpoint is not None and restore_files:
                 _refresh_thread_diff_summary(cid, checkpoint.get("workspaces"))
+            elif remaining_turns <= 0:
+                _refresh_thread_diff_summary(cid, None)
+            _sync_conversation_record_safe(run_dir)
 
-            # 持久化完整撤销清单并裁剪历史备份（最多保留 3 份）
-            manifest = {
-                "version": 1,
-                "rewindId": rewind_id,
-                "createdAt": time.time(),
-                "conversationId": cid,
-                "rewoundRunId": rewound_run_id,
-                "cutOffset": cut_offset,
-                "preRewindGeneration": pre_generation,
-                "postRewindGeneration": new_generation,
-                "postRewindSize": post_events_size,
-                "postRewindTotal": int(post_total),
-                "hadEvents": had_events,
-                "hadSession": had_session,
-                "hadRuntime": had_runtime,
-                "hadTaskMd": had_task_md,
-                "threadMeta": thread_meta_backup,
+            # 落盘最终撤销清单并裁剪历史备份（最多保留 3 份）
+            manifest.update({
                 "fileChanges": file_backup_changes,
-                "undone": False,
-            }
-            atomic_json(backup_dir / "manifest.json", manifest)
+                "status": "committed",
+            })
+            atomic_json(manifest_path, manifest)
             _prune_backups(run_dir, keep=MAX_BACKUPS)
 
             return 200, {
@@ -2255,13 +2813,20 @@ def undo_route(thread: dict[str, Any], body: Any, sv: Any) -> tuple[int, dict[st
     if _is_run_active(run_dir, sv):
         raise W.Problem("rewind_undo_expired", "会话正在运行，无法撤销撤回", 409)
 
-    with W.launch_admission(run_dir, wait_for_launch=True) as admitted:
+    with _session_launch_lock(run_dir) as admitted:
         if not admitted:
             raise W.Problem("launch_busy", "会话正在启动，请稍后重试", 409)
         if _is_run_active(run_dir, sv):
             raise W.Problem("rewind_undo_expired", "会话正在运行，无法撤销撤回", 409)
 
         with FileLock(run_dir / "rewind.lock"):
+            fresh_thread = (W.registry().get("threads") or {}).get(cid)
+            if not isinstance(fresh_thread, dict):
+                raise W.Problem("not_found", "对话不存在", 404)
+            if fresh_thread.get("deletionPending"):
+                raise W.Problem("archive_cleanup_pending", "会话正在删除，无法撤销撤回", 409)
+            _assert_rewind_allowed(fresh_thread)
+
             backup_dir = _backups_dir(run_dir) / rewind_id
             manifest_path = backup_dir / "manifest.json"
             if not io_path(manifest_path).is_file():
@@ -2307,62 +2872,50 @@ def undo_route(thread: dict[str, Any], body: Any, sv: Any) -> tuple[int, dict[st
             except Exception:
                 pass
 
-            # 1. 从 after-blobs 恢复此前被回滚/删除的磁盘文件
-            restored_files: list[str] = []
-            warnings: list[str] = []
-            ws_changes = [x for x in (manifest.get("fileChanges") or []) if isinstance(x, dict)]
-            multi_ws = len(ws_changes) > 1
-
-            for ws_rec in ws_changes:
-                root = Path(str(ws_rec.get("root") or ""))
-                if not root or not io_path(root).is_dir():
-                    warnings.append(f"原工作区目录不存在，跳过文件恢复：{root}")
-                    continue
-                for entry in ws_rec.get("entries") or []:
-                    if not isinstance(entry, dict) or not entry.get("rel"):
-                        continue
-                    rel = str(entry["rel"])
-                    disp = _display_rel(root, rel, multi_ws)
-                    target = _safe_target_path(root, rel)
-                    if target is None:
-                        warnings.append(f"路径不安全，已跳过恢复：{disp}")
-                        continue
-                    io_t = io_path(target)
-                    if entry.get("existedBeforeRollback"):
-                        raw = _load_blob(run_dir, str(entry.get("afterBlob") or ""))
-                        if raw is None:
-                            warnings.append(f"缺少文件备份数据，无法恢复：{disp}")
-                            continue
-                        try:
-                            _atomic_write_bytes(target, raw)
-                            restored_files.append(disp)
-                        except OSError as exc:
-                            warnings.append(f"恢复文件失败 {disp}：{exc}")
-                    else:
-                        if io_t.is_file():
-                            try:
-                                io_t.unlink()
-                                _prune_empty_parents(target, root)
-                                restored_files.append(disp)
-                            except OSError as exc:
-                                warnings.append(f"还原删除状态失败 {disp}：{exc}")
-                try:
-                    W._invalidate_git_changes_cache({"path": str(root)})
-                except Exception:
-                    pass
-
-            # 2. 完整恢复 events.jsonl、session.json、runtime.json、task.md
-            with FileLock(run_dir / "events.lock"):
-                bk_events = backup_dir / "events.jsonl"
-                if manifest.get("hadEvents") and io_path(bk_events).is_file():
-                    _atomic_write_bytes(events_path, io_path(bk_events).read_bytes())
-                else:
-                    _atomic_write_bytes(events_path, b"")
+            # 1. 先恢复 events.jsonl（Windows 读句柄占锁时自动降级就地恢复），失败则不改动磁盘
+            bk_events = backup_dir / "events.jsonl"
+            restore_events_bytes = (
+                io_path(bk_events).read_bytes()
+                if manifest.get("hadEvents") and io_path(bk_events).is_file()
+                else b""
+            )
+            try:
+                with FileLock(run_dir / "events.lock"):
+                    _write_events_bytes_safe(events_path, restore_events_bytes, is_truncate=False)
+            except OSError as exc:
+                raise W.Problem(
+                    "events_locked",
+                    f"会话日志正被其他进程独占锁定，未修改任何磁盘文件，请稍后重试（{exc}）",
+                    409,
+                ) from exc
 
             _, _, restored_meta = EI.page(events_path, limit=1, tail=True, background_verify=False)
             EI.count_snapshot(events_path)
             restored_generation = str(restored_meta.get("generation") or "empty")
+            restored_events_size = int(io_path(events_path).stat().st_size) if io_path(events_path).is_file() else 0
 
+            # 同步更新下游 forkOf 子分支代际号，确保撤销撤回后所有下游子分支持续 200 OK
+            old_fork_gens = {
+                g
+                for g in (
+                    expected_gen,
+                    str(manifest.get("preRewindGeneration") or ""),
+                    *(
+                        str(fu.get("newGeneration") or "")
+                        for fu in (manifest.get("forkUpdates") or ())
+                        if isinstance(fu, dict)
+                    ),
+                )
+                if g
+            }
+            _sync_downstream_fork_generations(
+                cid,
+                max_preserved_offset=restored_events_size,
+                old_generations=old_fork_gens,
+                new_generation=restored_generation,
+            )
+
+            # 2. 恢复 session.json、runtime.json、task.md 与 thread 元数据
             session_path = run_dir / "session.json"
             runtime_path = run_dir / "runtime.json"
             task_md_path = run_dir / "task.md"
@@ -2390,7 +2943,6 @@ def undo_route(thread: dict[str, Any], body: Any, sv: Any) -> tuple[int, dict[st
                 if manifest.get("hadTaskMd") and io_path(bk_task).is_file():
                     _atomic_write_bytes(task_md_path, io_path(bk_task).read_bytes())
 
-            # 3. 完整恢复 thread CLI 绑定与元数据
             thread_meta = manifest.get("threadMeta") if isinstance(manifest.get("threadMeta"), dict) else {}
 
             def _restore_thread_meta(data):
@@ -2411,6 +2963,72 @@ def undo_route(thread: dict[str, Any], body: Any, sv: Any) -> tuple[int, dict[st
                         th.pop(key, None)
 
             W.change_registry(_restore_thread_meta)
+
+            # 3. 两阶段从 after-blobs 恢复此前被回滚/删除的磁盘文件（阶段一深路径优先删，阶段二写并恢复权限位）
+            restored_files: list[str] = []
+            warnings: list[str] = []
+            ws_changes = [x for x in (manifest.get("fileChanges") or []) if isinstance(x, dict)]
+            multi_ws = len(ws_changes) > 1
+
+            for ws_rec in ws_changes:
+                root = Path(str(ws_rec.get("root") or ""))
+                if not root or not io_path(root).is_dir():
+                    warnings.append(f"原工作区目录不存在，跳过文件恢复：{root}")
+                    continue
+                entries = [e for e in (ws_rec.get("entries") or []) if isinstance(e, dict) and e.get("rel")]
+                to_delete = sorted(
+                    (e for e in entries if not e.get("existedBeforeRollback")),
+                    key=lambda e: (-len(Path(str(e["rel"])).parts), -len(str(e["rel"])), str(e["rel"])),
+                )
+                to_write = sorted(
+                    (e for e in entries if e.get("existedBeforeRollback")),
+                    key=lambda e: (len(Path(str(e["rel"])).parts), str(e["rel"])),
+                )
+                for entry in to_delete:
+                    rel = str(entry["rel"])
+                    disp = _display_rel(root, rel, multi_ws)
+                    target = _safe_target_path(root, rel)
+                    if target is None:
+                        warnings.append(f"路径不安全，已跳过恢复：{disp}")
+                        continue
+                    io_t = io_path(target)
+                    if io_t.is_file():
+                        try:
+                            io_t.unlink()
+                            _prune_empty_parents(target, root)
+                            restored_files.append(disp)
+                        except OSError as exc:
+                            warnings.append(f"还原删除状态失败 {disp}：{exc}")
+                for entry in to_write:
+                    rel = str(entry["rel"])
+                    disp = _display_rel(root, rel, multi_ws)
+                    target = _safe_target_path(root, rel)
+                    if target is None:
+                        warnings.append(f"路径不安全，已跳过恢复：{disp}")
+                        continue
+                    io_t = io_path(target)
+                    if io_t.is_dir() and not _is_link_or_junction(target):
+                        try:
+                            io_t.rmdir()
+                        except OSError as exc:
+                            warnings.append(f"同名目录非空，无法恢复文件 {disp}：{exc}")
+                            continue
+                    raw = _load_blob(run_dir, str(entry.get("afterBlob") or ""))
+                    if raw is None:
+                        warnings.append(f"缺少文件备份数据，无法恢复：{disp}")
+                        continue
+                    try:
+                        _atomic_write_bytes(target, raw, mode=entry.get("afterMode"))
+                        restored_files.append(disp)
+                    except OSError as exc:
+                        warnings.append(f"恢复文件失败 {disp}：{exc}")
+                try:
+                    W._invalidate_git_changes_cache({"path": str(root)})
+                except Exception:
+                    pass
+
+            # 4. 同步刷新 会话记录.md
+            _sync_conversation_record_safe(run_dir)
 
             # 标记该备份已消费并清理已无引用的孤立 blob
             manifest["undone"] = True

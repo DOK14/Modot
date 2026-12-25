@@ -117,8 +117,8 @@ def check_workspace(workspace, thread, resource_id):
 
 
 @contextmanager
-def _publication(directory):
-    lock = FileLock(directory / PUBLICATION_LOCK, timeout=.25, create_parent=False)
+def _publication(directory, *, timeout=.25):
+    lock = FileLock(directory / PUBLICATION_LOCK, timeout=timeout, create_parent=False)
     if not lock.acquire():
         # A large source copy can still be holding its shared view. The existing
         # record worker reschedules SourceChanged without marking a failed save.
@@ -611,6 +611,80 @@ def _sync(directory):
         except OSError:
             state['errorCode'] = 'record_write_failed'
         atomic_json(directory / STATE, state)
+
+
+def sync_after_history_rewrite(directory):
+    """Synchronously refresh or reset the published conversation record after rewind/undo."""
+    directory = Path(directory)
+    if not directory.is_dir() or not binding(W.registry()['threads'].get(directory.name, {})):
+        return None
+    for attempt in range(3):
+        try:
+            with FileLock(directory / 'conversation-record.lock', timeout=4, create_parent=False):
+                bound = binding(projects.conversation(directory.name))
+                if bound is None:
+                    return None
+                state = _state(directory, bound)
+                try:
+                    source = _source_stamp(directory)
+                    root, identity = _root(bound, state.get('rootIdentity'))
+                    state['rootIdentity'] = identity
+                    if state.get('pendingWrite'):
+                        with _publication(directory, timeout=2.0):
+                            _recover(directory, root, state)
+                    if state.get('relativePath'):
+                        previous = _path(root, state['relativePath'])
+                        if _file_stamp(previous) != state.get('fileStamp'):
+                            digest, observed = _file_digest(previous)
+                            if digest is None or digest != state.get('syncedRevision'):
+                                raise W.Problem('record_conflict', '已保存记录在磁盘上发生变化', 409)
+                            state['fileStamp'] = observed
+                            atomic_json(directory / STATE, state)
+                    owner = state.setdefault('owner', uuid.uuid4().hex)
+                    raw, history = _snapshot(directory, owner, source)
+                    if raw:
+                        state.update(history, errorCode=None)
+                        with _publication(directory, timeout=2.0):
+                            _publish(directory, bound, root, state, raw)
+                            atomic_json(directory / STATE, state)
+                    else:
+                        prev_name = state.get('relativePath')
+                        prev_rev = state.get('syncedRevision')
+                        if prev_name and prev_rev:
+                            target = _path(root, prev_name)
+                            with _publication(directory, timeout=2.0):
+                                with FileLock(W.file_write_lock_path({'path': str(root)}, prev_name), timeout=2):
+                                    digest, _ = _file_digest(target)
+                                    if digest is not None:
+                                        if digest != prev_rev:
+                                            raise W.Problem('record_conflict', '已保存记录在磁盘上发生变化', 409)
+                                        target.unlink()
+                        state.update(
+                            source=source,
+                            generation=history.get('generation'),
+                            sourceOffset=history.get('sourceOffset'),
+                            historyRevision=None,
+                            hasHistoricalTruncation=False,
+                            errorCode=None,
+                        )
+                        for key in ('relativePath', 'syncedRevision', 'fileStamp', 'sizeBytes', 'pendingWrite'):
+                            state.pop(key, None)
+                        atomic_json(directory / STATE, state)
+                except W.Problem as error:
+                    state['errorCode'] = error.code
+                    atomic_json(directory / STATE, state)
+                except OSError:
+                    state['errorCode'] = 'record_write_failed'
+                    atomic_json(directory / STATE, state)
+                with _queue:
+                    _jobs.pop(directory, None)
+                return state
+        except SourceChanged:
+            if attempt == 2:
+                schedule(directory, immediate=True)
+                return None
+            time.sleep(0.05)
+    return None
 
 
 _jobs = {}

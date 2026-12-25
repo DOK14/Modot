@@ -104,15 +104,18 @@ def conversation_route(
             from .. import artifacts, media_stream
 
             meta = artifacts.resolve_video_version(parts[2], parts[4], parts[6])
-            return 200, media_stream.issue_ticket(
-                meta["path"],
-                conversation_id=parts[2],
-                kind="artifact",
-                file_name=meta["fileName"],
-                mime=meta["mime"],
-                artifact_id=parts[4],
-                stop_at=_wb().home() / "artifacts",
-            )
+            with _wb()._lock:
+                artifacts.artifact(parts[2], parts[4])
+                ticket = media_stream.issue_ticket(
+                    meta["path"],
+                    conversation_id=parts[2],
+                    kind="artifact",
+                    file_name=meta["fileName"],
+                    mime=meta["mime"],
+                    artifact_id=parts[4],
+                    stop_at=_wb().home() / "artifacts",
+                )
+            return 200, ticket
         if method == "GET" and parts[3:] == ["atlas-preview"]:
             from .. import native_atlas_preview
 
@@ -198,7 +201,14 @@ def conversation_route(
             if method == "POST":
                 if any(question.get(key) for key in ("archived", "readonlyEvidence", "scheduledPlanId", "scheduledRun")):
                     raise _wb().Problem("permission_managed", "该会话的权限由其来源管理", 403)
-                return 200, permissions.change_preset(b, parts[2])
+                updated = permissions.change_preset(b, parts[2])
+                try:
+                    from .. import media_stream
+
+                    media_stream.revoke_conversation(parts[2])
+                except Exception:
+                    pass
+                return 200, updated
         if len(parts)==4 and parts[3]=='organization' and method=='POST':
             from .. import conversation_organization
             return 200,conversation_organization.configure(parts[2],b)
@@ -595,7 +605,15 @@ def conversation_route(
     if parts[-1] == "attachments":
         from .. import attachments
 
-        return attachments.route(thread["id"], method, b, query=q)
+        code, result = attachments.route(thread["id"], method, b, query=q)
+        if code == 200 and method == "POST" and isinstance(b, dict) and b.get("remove"):
+            try:
+                from .. import media_stream
+
+                media_stream.revoke_conversation(thread["id"])
+            except Exception:
+                pass
+        return code, result
     if parts[-1] == "scope":
         from .. import projects
 
@@ -605,7 +623,14 @@ def conversation_route(
 
                 audit_child(thread["id"])
             return 200, projects.scope(thread["id"])
-        return 200, projects.set_scope(thread["id"], b, sv)
+        updated_scope = projects.set_scope(thread["id"], b, sv)
+        try:
+            from .. import media_stream
+
+            media_stream.revoke_conversation(thread["id"])
+        except Exception:
+            pass
+        return 200, updated_scope
     if parts[-1] == "resume" and method == "POST":
         if thread.get("archived"):
             raise _wb().Problem("archived_conversation", "此对话已归档，请恢复后继续；历史和草稿保留", 409)

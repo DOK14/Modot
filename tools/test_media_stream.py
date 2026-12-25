@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+from email.utils import formatdate
+import errno
 import hashlib
 import http.client
 import importlib.util
@@ -11,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -185,6 +189,112 @@ class TicketStoreTests(unittest.TestCase):
             self.assertIsNone(store.get(t1))
             self.assertIsNotNone(store.get(t4, touch=False))
 
+    def test_sliding_ttl_is_capped_by_max_expires_at_and_revoke_resource(self):
+        video = self.base / "bounded.mp4"
+        video.write_bytes(b"\x00\x00\x00\x18ftypmp42bounded")
+        clock = [1000.0]
+
+        with patch.object(media_stream.time, "time", side_effect=lambda: clock[0]):
+            store = media_stream.TicketStore(max_tickets=16, ttl_sec=1800, max_lifetime_sec=4 * 3600)
+            issued = store.issue(
+                video,
+                conversation_id="c1",
+                kind="linked-file",
+                project_id="proj-1",
+                resource_id="res-1",
+            )
+            tok = issued["ticket"]
+            rec = store.get(tok, touch=False)
+            self.assertIsNotNone(rec)
+            self.assertEqual(rec.max_expires_at, 1000.0 + 4 * 3600)
+            self.assertEqual(rec.project_id, "proj-1")
+            self.assertEqual(rec.resource_id, "res-1")
+            self.assertTrue(rec.etag.startswith('"') and rec.etag.endswith('"'))
+
+            # Repeated touches slide TTL forward but can never exceed max_expires_at.
+            for step in range(1, 14):
+                clock[0] = 1000.0 + step * 1000.0
+                active = store.get(tok, touch=True)
+                self.assertIsNotNone(active)
+                self.assertLessEqual(active.expires_at, rec.max_expires_at)
+
+            # Just before the hard cap: still valid, clamped exactly to max_expires_at.
+            clock[0] = 1000.0 + 4 * 3600 - 10.0
+            active = store.get(tok, touch=True)
+            self.assertIsNotNone(active)
+            self.assertEqual(active.expires_at, rec.max_expires_at)
+
+            # At/after the hard cap: strictly expired even though recently touched.
+            clock[0] = 1000.0 + 4 * 3600
+            self.assertIsNone(store.get(tok, touch=True))
+
+            # revoke_resource only revokes tickets matching both project_id and resource_id.
+            t_a = store.issue(video, conversation_id="c1", kind="linked-file", project_id="p1", resource_id="r1")["ticket"]
+            t_b = store.issue(video, conversation_id="c2", kind="linked-file", project_id="p1", resource_id="r1")["ticket"]
+            t_c = store.issue(video, conversation_id="c1", kind="linked-file", project_id="p1", resource_id="r2")["ticket"]
+            t_d = store.issue(video, conversation_id="c1", kind="linked-file", project_id="p2", resource_id="r1")["ticket"]
+            self.assertEqual(store.revoke_resource("p1", "r1"), 2)
+            self.assertIsNone(store.get(t_a, touch=False))
+            self.assertIsNone(store.get(t_b, touch=False))
+            self.assertIsNotNone(store.get(t_c, touch=False))
+            self.assertIsNotNone(store.get(t_d, touch=False))
+
+    def test_darwin_system_symlink_casefold_and_posix_disconnect_errnos(self):
+        # Verify macOS APFS case-insensitive ancestor paths (/Var, /TMP, /ETC) are allowed
+        # without opening any bypass for leaf symlinks, intermediate symlinks, or hijacked targets.
+        def fake_is_link(p):
+            posix = Path(p).as_posix()
+            low = posix.casefold()
+            if low in {"/var", "/tmp", "/etc"}:
+                return True
+            if low.endswith("evil_link.mp4") or low.endswith("/evil_dir"):
+                return True
+            return False
+
+        def fake_realpath(p):
+            posix = Path(p).as_posix()
+            low = posix.casefold()
+            if low in {"/var", "/tmp", "/etc"}:
+                return f"/private{low}"
+            return posix
+
+        with (
+            patch.object(media_stream.sys, "platform", "darwin"),
+            patch.object(media_stream, "_is_link_or_junction", side_effect=fake_is_link),
+            patch.object(media_stream.os.path, "realpath", side_effect=fake_realpath),
+        ):
+            self.assertFalse(media_stream.has_link_or_junction(Path("/var/folders/ab/clip.mp4")))
+            self.assertFalse(media_stream.has_link_or_junction(Path("/Var/folders/ab/clip.mp4")))
+            self.assertFalse(media_stream.has_link_or_junction(Path("/TMP/nested/clip.mp4")))
+            self.assertFalse(media_stream.has_link_or_junction(Path("/ETC/nested/clip.mp4")))
+
+            # The compat symlink itself as target MUST still be rejected.
+            self.assertTrue(media_stream.has_link_or_junction(Path("/var")))
+            self.assertTrue(media_stream.has_link_or_junction(Path("/Var")))
+            # Any symlink inside /Var or /TMP MUST still be rejected.
+            self.assertTrue(media_stream.has_link_or_junction(Path("/Var/folders/ab/evil_link.mp4")))
+            self.assertTrue(media_stream.has_link_or_junction(Path("/TMP/evil_dir/clip.mp4")))
+
+            # Case-folded stop_at matching on darwin.
+            self.assertEqual(
+                media_stream._norm_stop_key(Path("/Var/Folders/WS/")),
+                media_stream._norm_stop_key(Path("/var/folders/ws")),
+            )
+
+        # If realpath does not point to /private/<raw>, reject (zero security bypass).
+        with (
+            patch.object(media_stream.sys, "platform", "darwin"),
+            patch.object(media_stream, "_is_link_or_junction", side_effect=fake_is_link),
+            patch.object(media_stream.os.path, "realpath", return_value="/hijacked/var"),
+        ):
+            self.assertTrue(media_stream.has_link_or_junction(Path("/Var/folders/ab/clip.mp4")))
+
+        # POSIX disconnect errnos are recognized silently.
+        for name in ("EPIPE", "ECONNRESET", "ECONNABORTED"):
+            code = getattr(errno, name, None)
+            if code is not None:
+                self.assertTrue(media_stream._is_client_disconnect(OSError(code, name)))
+
     def test_concurrent_ticket_store_operations_respect_lru_cap(self):
         video = self.base / "concurrent.mp4"
         video.write_bytes(b"\x00\x00\x00\x18ftypmp42conc")
@@ -258,8 +368,8 @@ class LoopbackMediaStreamTests(ConversationFixture, unittest.TestCase):
         finally:
             conn.close()
 
-    def _http_json(self, method: str, path: str, *, body=None, auth: bool = True):
-        status, headers, data = self._http(method, path, body=body, auth=auth)
+    def _http_json(self, method: str, path: str, *, body=None, headers: dict[str, str] | None = None, auth: bool = True):
+        status, resp_headers, data = self._http(method, path, body=body, headers=headers, auth=auth)
         return status, json.loads(data.decode("utf-8")) if data else {}
 
     def _create_thread_with_project(self):
@@ -846,6 +956,465 @@ class LoopbackMediaStreamTests(ConversationFixture, unittest.TestCase):
             "GET", t_res["streamPath"], headers={"Range": "bytes=0-15"}, auth=False
         )
         self.assertEqual((st2, slice_bytes), (206, block[:16]))
+
+    def test_active_linked_file_tickets_revoked_on_resource_scope_and_permission_changes(self):
+        code, owner, resource, thread = self._create_thread_with_project()
+        video = code / "scoped.mp4"
+        raw = b"\x00\x00\x00\x18ftypmp42scoped-video-bytes"
+        video.write_bytes(raw)
+
+        # 1. Resource permission set to "none" immediately revokes existing active ticket (not just new ones).
+        st, t_res = self._http_json(
+            "POST",
+            "/api/v2/workroom/linked-file/video-ticket",
+            body={"conversationId": thread["id"], "path": "scoped.mp4"},
+        )
+        self.assertEqual(st, 200, t_res)
+        self.assertEqual(self._http("GET", t_res["streamPath"], auth=False)[0], 200)
+
+        st, _ = self._http_json(
+            "POST",
+            f"/api/v2/projects/{owner['id']}/resources/{resource['id']}/permission",
+            body={"permission": "none"},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(self._http("GET", t_res["streamPath"], auth=False)[0], 404)
+
+        # Restore read permission, re-issue ticket, then remove resource from conversation scope.
+        st, _ = self._http_json(
+            "POST",
+            f"/api/v2/projects/{owner['id']}/resources/{resource['id']}/permission",
+            body={"permission": "read", "confirm": True},
+        )
+        self.assertEqual(st, 200)
+        st, t_scope = self._http_json(
+            "POST",
+            "/api/v2/workroom/linked-file/video-ticket",
+            body={"conversationId": thread["id"], "path": "scoped.mp4"},
+        )
+        self.assertEqual(st, 200, t_scope)
+        self.assertEqual(self._http("GET", t_scope["streamPath"], auth=False)[0], 200)
+
+        # 2. Changing conversation scope immediately revokes existing ticket.
+        st, _ = self._http_json(
+            "POST",
+            f"/api/v2/conversations/threads/{thread['id']}/scope",
+            body={"projectId": owner["id"], "resourceIds": []},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(self._http("GET", t_scope["streamPath"], auth=False)[0], 404)
+
+        # 3. Tightening conversation permissions (auto -> ask) immediately revokes existing local-file ticket.
+        outside_dir = self.root / "outside-perm-revoke"
+        outside_dir.mkdir()
+        outside_vid = outside_dir / "local.mp4"
+        outside_vid.write_bytes(b"\x00\x00\x00\x18ftypmp42local-perm-test")
+
+        prof = permissions.profile(thread["id"])
+        st, auto_prof = self._http_json(
+            "POST",
+            f"/api/v2/conversations/threads/{thread['id']}/permissions",
+            body={"mode": "auto", "expectedRevision": prof["revision"]},
+        )
+        self.assertEqual(st, 200, auto_prof)
+
+        st, t_local = self._http_json(
+            "POST",
+            "/api/v2/workroom/linked-file/video-ticket",
+            body={"conversationId": thread["id"], "path": str(outside_vid)},
+        )
+        self.assertEqual(st, 200, t_local)
+        self.assertEqual(self._http("GET", t_local["streamPath"], auth=False)[0], 200)
+
+        st, ask_prof = self._http_json(
+            "POST",
+            f"/api/v2/conversations/threads/{thread['id']}/permissions",
+            body={"mode": "ask", "expectedRevision": auto_prof["revision"]},
+        )
+        self.assertEqual(st, 200, ask_prof)
+        self.assertEqual(self._http("GET", t_local["streamPath"], auth=False)[0], 404)
+
+    def test_linked_file_external_modification_returns_409_and_etag_if_range_corp_headers(self):
+        code, _, _, thread = self._create_thread_with_project()
+        video = code / "mutable.mp4"
+        raw = b"\x00\x00\x00\x18ftypmp42" + bytes(range(256)) * 200
+        video.write_bytes(raw)
+
+        st, t_res = self._http_json(
+            "POST",
+            "/api/v2/workroom/linked-file/video-ticket",
+            body={"conversationId": thread["id"], "path": "mutable.mp4"},
+        )
+        self.assertEqual(st, 200, t_res)
+
+        # Verify ETag, Last-Modified, and Cross-Origin-Resource-Policy headers on 200/206/416.
+        st, hdrs, body = self._http("GET", t_res["streamPath"], auth=False)
+        self.assertEqual((st, body), (200, raw))
+        lh = {k.lower(): v for k, v in hdrs.items()}
+        etag = lh["etag"]
+        last_mod = lh["last-modified"]
+        self.assertTrue(etag.startswith('"') and etag.endswith('"'))
+        self.assertTrue(last_mod.endswith("GMT"))
+        self.assertEqual(lh["cross-origin-resource-policy"], "cross-origin")
+        self.assertIn("ETag", lh["access-control-expose-headers"])
+        self.assertIn("Last-Modified", lh["access-control-expose-headers"])
+
+        # Matching strong ETag in If-Range honors Range -> 206.
+        st, hdrs206, part = self._http(
+            "GET",
+            t_res["streamPath"],
+            headers={"Range": "bytes=0-63", "If-Range": etag},
+            auth=False,
+        )
+        self.assertEqual((st, part), (206, raw[:64]))
+        self.assertEqual({k.lower(): v for k, v in hdrs206.items()}["cross-origin-resource-policy"], "cross-origin")
+
+        # Matching Last-Modified in If-Range honors Range -> 206.
+        st, _, part = self._http(
+            "GET",
+            t_res["streamPath"],
+            headers={"Range": "bytes=64-127", "If-Range": last_mod},
+            auth=False,
+        )
+        self.assertEqual((st, part), (206, raw[64:128]))
+
+        # Mismatched ETag, weak ETag, mismatched date, or invalid date in If-Range downgrades to 200 OK full stream.
+        for bad_if_range in (
+            '"stale-etag-000"',
+            f"W/{etag}",
+            formatdate(0, usegmt=True),
+            "not-a-valid-http-date",
+        ):
+            with self.subTest(if_range=bad_if_range):
+                st, rh, full_body = self._http(
+                    "GET",
+                    t_res["streamPath"],
+                    headers={"Range": "bytes=0-63", "If-Range": bad_if_range},
+                    auth=False,
+                )
+                self.assertEqual((st, full_body), (200, raw))
+                self.assertNotIn("content-range", {k.lower(): v for k, v in rh.items()})
+
+        # Out-of-bounds Range (416) also carries CORP, ETag, Last-Modified.
+        st, hdrs416, _ = self._http(
+            "GET", t_res["streamPath"], headers={"Range": f"bytes={len(raw)}-"}, auth=False
+        )
+        self.assertEqual(st, 416)
+        lh416 = {k.lower(): v for k, v in hdrs416.items()}
+        self.assertEqual(lh416["etag"], etag)
+        self.assertEqual(lh416["last-modified"], last_mod)
+        self.assertEqual(lh416["cross-origin-resource-policy"], "cross-origin")
+
+        # Case 1: External truncation + out-of-bounds Range MUST return 409 Conflict (never hang on 416!) and revoke ticket.
+        video.write_bytes(b"\x00\x00\x00\x18ftypmp42short")
+        st, hdrs409, err_body = self._http(
+            "GET",
+            t_res["streamPath"],
+            headers={"Range": "bytes=40000-45000"},
+            auth=False,
+        )
+        self.assertEqual(st, 409)
+        self.assertEqual({k.lower(): v for k, v in hdrs409.items()}["cross-origin-resource-policy"], "cross-origin")
+        err_json = json.loads(err_body.decode("utf-8"))
+        self.assertFalse(err_json["ok"])
+        self.assertIn("变化", err_json["error"])
+        # Ticket must be revoked immediately after 409.
+        self.assertEqual(self._http("GET", t_res["streamPath"], auth=False)[0], 404)
+
+        # Case 2: Same-length atomic os.replace with IDENTICAL mtime_ns (detected via st_ino change -> 409!).
+        video.write_bytes(raw)
+        orig_stat = os.lstat(video)
+        st, t_res2 = self._http_json(
+            "POST",
+            "/api/v2/workroom/linked-file/video-ticket",
+            body={"conversationId": thread["id"], "path": "mutable.mp4"},
+        )
+        self.assertEqual(st, 200, t_res2)
+
+        replacement = code / "mutable.tmp.mp4"
+        replacement.write_bytes(raw[:-4] + b"DIFF")
+        os.utime(replacement, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+        os.replace(replacement, video)
+        st, _, _ = self._http("GET", t_res2["streamPath"], headers={"Range": "bytes=0-31"}, auth=False)
+        self.assertEqual(st, 409)
+        self.assertEqual(self._http("GET", t_res2["streamPath"], auth=False)[0], 404)
+
+        # Case 3: Same-length in-place overwrite with updated mtime_ns -> 409!
+        st, t_res3 = self._http_json(
+            "POST",
+            "/api/v2/workroom/linked-file/video-ticket",
+            body={"conversationId": thread["id"], "path": "mutable.mp4"},
+        )
+        self.assertEqual(st, 200, t_res3)
+        cur_stat = os.lstat(video)
+        with video.open("r+b") as fh:
+            fh.seek(0)
+            fh.write(b"\x00\x00\x00\x18ftypisom")
+        os.utime(video, ns=(cur_stat.st_atime_ns, cur_stat.st_mtime_ns + 2_000_000_000))
+        st, _, _ = self._http("GET", t_res3["streamPath"], headers={"Range": "bytes=0-31"}, auth=False)
+        self.assertEqual(st, 409)
+        self.assertEqual(self._http("GET", t_res3["streamPath"], auth=False)[0], 404)
+
+    def test_multi_root_workspace_unrelated_junction_does_not_block_other_root_video(self):
+        proj_a = self.root / "multi-root-a"
+        proj_b = self.root / "multi-root-b"
+        junc_target = self.root / "multi-root-junc-target"
+        proj_a.mkdir()
+        proj_b.mkdir()
+        junc_target.mkdir()
+
+        st, owner = self._http_json("POST", "/api/v2/projects", body={"name": "multi-root-proj"})
+        self.assertEqual(st, 200, owner)
+        res_ids = []
+        for root_dir in (proj_a, proj_b):
+            st, res = self._http_json(
+                "POST",
+                f"/api/v2/projects/{owner['id']}/resources",
+                body={"path": str(root_dir), "kind": "code"},
+            )
+            self.assertEqual(st, 200, res)
+            st, perm = self._http_json(
+                "POST",
+                f"/api/v2/projects/{owner['id']}/resources/{res['id']}/permission",
+                body={"permission": "read", "confirm": True},
+            )
+            self.assertEqual(st, 200, perm)
+            res_ids.append(res["id"])
+
+        st, thread = self._http_json("POST", "/api/v2/conversations/threads", body={"title": "multi-root-video"})
+        self.assertEqual(st, 200, thread)
+        st, scope = self._http_json(
+            "POST",
+            f"/api/v2/conversations/threads/{thread['id']}/scope",
+            body={"projectId": owner["id"], "resourceIds": res_ids},
+        )
+        self.assertEqual(st, 200, scope)
+
+        # Create a regular video in proj_b/media_junc/legit.mp4.
+        (proj_b / "media_junc").mkdir()
+        legit_bytes = b"\x00\x00\x00\x18ftypmp42proj-b-legit-video"
+        (proj_b / "media_junc" / "legit.mp4").write_bytes(legit_bytes)
+
+        # Create a junction (Windows) or symlink (POSIX) at proj_a/media_junc pointing to junc_target.
+        junc_a = proj_a / "media_junc"
+        if os.name == "nt":
+            self.addCleanup(_remove_windows_junction, junc_a)
+            self.assertTrue(_make_windows_junction(junc_a, junc_target))
+        else:
+            os.symlink(junc_target, junc_a)
+
+        # Without resourceId, proj_a's unrelated junction MUST NOT falsely 403 proj_b's legitimate MP4.
+        st, t_res = self._http_json(
+            "POST",
+            "/api/v2/workroom/linked-file/video-ticket",
+            body={"conversationId": thread["id"], "path": "media_junc/legit.mp4"},
+        )
+        self.assertEqual(st, 200, t_res)
+        self.assertEqual(self._http("GET", t_res["streamPath"], auth=False)[2], legit_bytes)
+
+        # Even if junc_target also contains a same-named file, proj_a's junction is skipped and proj_b wins.
+        (junc_target / "legit.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42evil-junc-payload")
+        st, t_res2 = self._http_json(
+            "POST",
+            "/api/v2/workroom/linked-file/video-ticket",
+            body={"conversationId": thread["id"], "path": "media_junc/legit.mp4"},
+        )
+        self.assertEqual(st, 200, t_res2)
+        self.assertEqual(self._http("GET", t_res2["streamPath"], auth=False)[2], legit_bytes)
+
+        # A file that ONLY exists behind proj_a's junction MUST still be rejected with 403.
+        (junc_target / "only-behind-junc.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42junc-only")
+        st, jerr = self._http_json(
+            "POST",
+            "/api/v2/workroom/linked-file/video-ticket",
+            body={"conversationId": thread["id"], "path": "media_junc/only-behind-junc.mp4"},
+        )
+        self.assertEqual(st, 403, jerr)
+
+        # Non-video GET /linked-file (reject_links=False) keeps same-root junction behavior intact (200),
+        # while video-ticket (reject_links=True) still rejects the same-root junction with 403.
+        real_docs = proj_a / "real_docs"
+        real_docs.mkdir()
+        (real_docs / "readme.md").write_text("# same-root junction doc\n", encoding="utf-8")
+        (real_docs / "clip.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42same-root-junc")
+        docs_junc = proj_a / "docs_junction"
+        if os.name == "nt":
+            self.addCleanup(_remove_windows_junction, docs_junc)
+            self.assertTrue(_make_windows_junction(docs_junc, real_docs))
+        else:
+            os.symlink(real_docs, docs_junc)
+
+        st, doc_meta = self._http_json(
+            "GET",
+            f"/api/v2/workroom/linked-file?conversationId={thread['id']}&path=docs_junction/readme.md",
+        )
+        self.assertEqual(st, 200, doc_meta)
+        self.assertEqual(doc_meta["path"], "docs_junction/readme.md")
+
+        st, vid_junc_err = self._http_json(
+            "POST",
+            "/api/v2/workroom/linked-file/video-ticket",
+            body={"conversationId": thread["id"], "path": "docs_junction/clip.mp4"},
+        )
+        self.assertEqual(st, 403, vid_junc_err)
+
+    def test_video_ticket_routes_are_exempt_from_operations_sqlite_persistence(self):
+        code, _, _, thread = self._create_thread_with_project()
+        video = code / "secret-ticket.mp4"
+        video.write_bytes(b"\x00\x00\x00\x18ftypmp42ephemeral")
+
+        source = ROOT / "tools" / "fixtures" / "video-attachments" / "blue-red.mp4"
+        published = artifacts.publish(
+            thread["id"],
+            {"title": "不落库视频"},
+            {"actor": "agent", "operationId": "op-ephemeral-1"},
+            prepared_video=source,
+        )
+        aid = published["id"]
+        vid = published["version"]["id"]
+
+        req_linked = "req-linked-video-ticket-0001"
+        req_artifact = "req-artifact-video-ticket-0002"
+        req_normal = "req-normal-thread-create-0003"
+
+        st, linked_res = self._http_json(
+            "POST",
+            "/api/v2/workroom/linked-file/video-ticket",
+            body={"conversationId": thread["id"], "path": "secret-ticket.mp4"},
+            headers={"X-Request-ID": req_linked},
+        )
+        self.assertEqual(st, 200, linked_res)
+        self.assertNotIn("request_id", linked_res)
+
+        st, art_res = self._http_json(
+            "POST",
+            f"/api/v2/conversations/threads/{thread['id']}/artifacts/{aid}/versions/{vid}/video-ticket",
+            body={},
+            headers={"X-Request-ID": req_artifact},
+        )
+        self.assertEqual(st, 200, art_res)
+        self.assertNotIn("request_id", art_res)
+
+        # Neither video-ticket request may appear in /api/operations or runs/operations.sqlite3.
+        self.assertEqual(self._http("GET", f"/api/operations/{req_linked}")[0], 404)
+        self.assertEqual(self._http("GET", f"/api/operations/{req_artifact}")[0], 404)
+
+        # Normal POST with X-Request-ID still records normally in operations.sqlite3.
+        st, created = self._http_json(
+            "POST",
+            "/api/v2/conversations/threads",
+            body={"title": "normal-op-check"},
+            headers={"X-Request-ID": req_normal},
+        )
+        self.assertEqual(st, 200, created)
+        self.assertEqual(self._http("GET", f"/api/operations/{req_normal}")[0], 200)
+
+        ops_db = self.root / "runs" / "operations.sqlite3"
+        self.assertTrue(ops_db.is_file())
+        conn = sqlite3.connect(ops_db)
+        try:
+            rows = conn.execute("SELECT id, path, response FROM operations").fetchall()
+        finally:
+            conn.close()
+        ids = {r[0] for r in rows}
+        self.assertIn(req_normal, ids)
+        self.assertNotIn(req_linked, ids)
+        self.assertNotIn(req_artifact, ids)
+        joined = "\n".join(f"{r[1]} {r[2] or ''}" for r in rows)
+        self.assertNotIn(linked_res["ticket"], joined)
+        self.assertNotIn(art_res["ticket"], joined)
+        self.assertNotIn("/video-ticket", joined)
+
+    def test_unlocked_whitelist_allows_concurrent_requests_during_artifact_ticket_and_rewind(self):
+        _, _, _, thread = self._create_thread_with_project()
+        source = ROOT / "tools" / "fixtures" / "video-attachments" / "blue-red.mp4"
+        published = artifacts.publish(
+            thread["id"],
+            {"title": "并发测试视频"},
+            {"actor": "agent", "operationId": "op-unlock-1"},
+            prepared_video=source,
+        )
+        aid = published["id"]
+        vid = published["version"]["id"]
+        ticket_route = f"/api/v2/conversations/threads/{thread['id']}/artifacts/{aid}/versions/{vid}/video-ticket"
+
+        # 1. Artifact video-ticket SHA-256 phase runs WITHOUT holding global workbench._lock.
+        entered_hash = threading.Event()
+        release_hash = threading.Event()
+        orig_digest = artifacts._video_digest
+
+        def slow_digest(*args, **kwargs):
+            entered_hash.set()
+            release_hash.wait(timeout=5)
+            return orig_digest(*args, **kwargs)
+
+        ticket_outcome: list[tuple[int, dict]] = []
+
+        def run_ticket():
+            ticket_outcome.append(self._http_json("POST", ticket_route, body={}))
+
+        with patch.object(artifacts, "_video_digest", side_effect=slow_digest):
+            t_worker = threading.Thread(target=run_ticket)
+            t_worker.start()
+            self.assertTrue(entered_hash.wait(timeout=5), "artifact video-ticket did not enter hash phase")
+            try:
+                t0 = time.monotonic()
+                st_other, other_thread = self._http_json(
+                    "POST", "/api/v2/conversations/threads", body={"title": "concurrent-unrelated-1"}
+                )
+                elapsed = time.monotonic() - t0
+                self.assertEqual(st_other, 200, other_thread)
+                self.assertLess(elapsed, 2.0, f"unrelated POST blocked by artifact video-ticket: {elapsed:.2f}s")
+            finally:
+                release_hash.set()
+                t_worker.join(timeout=5)
+
+        self.assertEqual(len(ticket_outcome), 1)
+        self.assertEqual(ticket_outcome[0][0], 200, ticket_outcome[0][1])
+
+        # 2. Both /rewind and /rewind/undo run WITHOUT holding global workbench._lock.
+        from loop import turn_rewind
+
+        for suffix, fn_name in (("rewind", "rewind_route"), ("rewind/undo", "undo_route")):
+            with self.subTest(route=suffix):
+                entered = threading.Event()
+                release = threading.Event()
+                outcome: list[tuple[int, dict]] = []
+
+                def fake_handler(th, body, sv):
+                    entered.set()
+                    release.wait(timeout=5)
+                    return 200, {"ok": True, "route": suffix}
+
+                def run_req():
+                    outcome.append(
+                        self._http_json(
+                            "POST",
+                            f"/api/v2/conversations/threads/{thread['id']}/{suffix}",
+                            body={},
+                        )
+                    )
+
+                with patch.object(turn_rewind, fn_name, side_effect=fake_handler):
+                    worker = threading.Thread(target=run_req)
+                    worker.start()
+                    self.assertTrue(entered.wait(timeout=5), f"{suffix} did not enter route handler")
+                    try:
+                        t0 = time.monotonic()
+                        st_other, other_thread = self._http_json(
+                            "POST",
+                            "/api/v2/conversations/threads",
+                            body={"title": f"concurrent-unrelated-{suffix}"},
+                        )
+                        elapsed = time.monotonic() - t0
+                        self.assertEqual(st_other, 200, other_thread)
+                        self.assertLess(elapsed, 2.0, f"unrelated POST blocked by {suffix}: {elapsed:.2f}s")
+                    finally:
+                        release.set()
+                        worker.join(timeout=5)
+
+                self.assertEqual(len(outcome), 1)
+                self.assertEqual(outcome[0][0], 200, outcome[0][1])
 
 
 if __name__ == "__main__":

@@ -336,7 +336,7 @@
   max-width: min(92vw, 1080px);
   padding: var(--space-1_5) var(--space-3);
   border: 1px solid var(--border-control);
-  border-radius: var(--radius-full);
+  border-radius: var(--radius-xl);
   background: color-mix(in srgb, var(--bg-surface-raised) 94%, transparent);
   box-shadow: var(--shadow-lg);
 }
