@@ -445,8 +445,11 @@
 }
 .conversation-item[data-followup-receipt] .msg.user { flex-direction:column;align-items:flex-end;gap:.25em; }
 .conversation-item[data-followup-receipt] .msg.user .body { white-space:pre-wrap;overflow-wrap:anywhere; }
-.followup-delivery { display:flex;align-items:center;gap:.4em;color:var(--dim); }
-.followup-delivery button { padding:0 .3em;background:transparent;border:0;color:inherit; }
+.followup-delivery { display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:.4em;color:var(--dim); }
+.followup-delivery button { padding:0 .3em;background:transparent;border:0;color:inherit;cursor:pointer; }
+.followup-delivery button.followup-restore-btn { padding:2px 8px;border:1px solid var(--border-control);border-radius:var(--radius-sm);background:var(--bg-surface);color:var(--accent-text);font-size:var(--text-2xs);font-weight:500;line-height:1.4; }
+.followup-delivery button.followup-restore-btn:hover { background:var(--accent-soft);border-color:var(--accent); }
+.followup-delivery button.followup-dismiss-btn:hover { color:var(--fg-default); }
 .restored-legacy .conversation-reading .md table { border-color:var(--border-hairline); }
 .restored-legacy .conversation-reading .md :is(th,td) { border-color:var(--border-hairline);color:var(--fg-default); }
 .restored-legacy .conversation-reading .md th { background:var(--bg-sidebar); }

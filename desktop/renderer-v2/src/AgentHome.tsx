@@ -25,10 +25,11 @@ import { ConversationWorkflowSettings, type ConversationWorkflowPane } from "./C
 import { AgentOverviewPane, RelatedChatPane, SideStartPage, SideTabs, SideToolbar, SourcesPane, WorkspaceSidePane, sideLabels, useSubtaskOverview, type SearchSource, type SideTab, type WebSource } from "./ConversationSideTabs";
 import { ConversationWorkspace } from "./ConversationWorkspace";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, APIError, loadJSON, queryString, saveJSON, reconcileReceipts } from "./client";
+import { api, APIError, followupIds, loadJSON, queryString, saveJSON, reconcileReceipts, trackFollowup } from "./client";
 import { useToast } from "./ui";
 import { useThreadReader } from "./useThreadReader";
 import { ConversationTimeline } from "./ConversationTimeline";
+import type { BlockedFollowupStatus } from "./QueuedFollowups";
 import { useConversationScroll } from "./useConversationScroll";
 import {ForkOrigin} from "./ForkOrigin";
 import { HistoryControls } from "./HistoryControls";
@@ -128,7 +129,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   const { route: setupRoute, routeRef: setupRouteRef, inputOwner, setup } = destination;
   const composerDrafts = useComposerDrafts(inputOwner);
   const { drafts, draft, setDrafts, appendSavedDraft, busy, isSubmitting, setBusy,
-    pendingMessage, presentMessage, settleMessage, failedSendDrafts, restoreFailedSendDraft, openFailedSendDraft } = composerDrafts;
+    pendingMessage, presentMessage, settleMessage, failedSendDrafts, restoreFailedSendDraft, restoreDraftToComposer, openFailedSendDraft } = composerDrafts;
   const { sendComposerMessage, sendExistingReply } = useComposerRequests();
   const [runningSendMode, setRunningSendMode] = useState<RunningSendMode>(() => {
     const saved = loadJSON<string>("composer-running-send-mode", "steer");
@@ -1287,11 +1288,94 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
                 ? t("运行设置读取失败，请打开高级运行设置核对。")
                 : "";
   const [resumingRun, setResumingRun] = useState(false);
+  // 记录各会话尚未收起的失败/未知插话回执（区分是否可一键恢复到输入框），防止插话异步失败后主按钮误切为「▶ 继续原任务」而重跑旧目标。
+  const [failedFollowupsByOwner, setFailedFollowupsByOwner] = useState<Record<string, BlockedFollowupStatus[]>>({});
+  const handleFailedFollowupsChange = useCallback((owner: string, failed: BlockedFollowupStatus[]) => {
+    setFailedFollowupsByOwner(old => {
+      const prev = old[owner] ?? [];
+      if (
+        prev.length === failed.length &&
+        prev.every((item, idx) => item.id === failed[idx].id && item.restorable === failed[idx].restorable)
+      ) {
+        return old;
+      }
+      const next = { ...old };
+      if (failed.length) next[owner] = failed;
+      else delete next[owner];
+      return next;
+    });
+  }, []);
+  useEffect(() => {
+    const pruneOwner = (owner: string) => {
+      if (!owner) return;
+      const live = new Set(followupIds(owner));
+      setFailedFollowupsByOwner(old => {
+        const prev = old[owner];
+        if (!prev?.length) return old;
+        const kept = prev.filter(item => live.has(item.id));
+        if (kept.length === prev.length) return old;
+        const next = { ...old };
+        if (kept.length) next[owner] = kept;
+        else delete next[owner];
+        return next;
+      });
+    };
+    const onReceiptChanged = (event: Event) => {
+      const owner = (event as CustomEvent).detail;
+      if (typeof owner === "string") pruneOwner(owner);
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null) {
+        setFailedFollowupsByOwner(old => {
+          const next: Record<string, BlockedFollowupStatus[]> = {};
+          for (const [owner, list] of Object.entries(old)) {
+            const live = new Set(followupIds(owner));
+            const kept = list.filter(item => live.has(item.id));
+            if (kept.length) next[owner] = kept;
+          }
+          return next;
+        });
+        return;
+      }
+      const prefix = "workbench-v2-followup-receipts:";
+      if (event.key.startsWith(prefix)) pruneOwner(event.key.slice(prefix.length));
+    };
+    window.addEventListener("modot-followup-receipts", onReceiptChanged);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener("modot-followup-receipts", onReceiptChanged);
+      window.removeEventListener("storage", onStorage);
+    };
+  }, []);
+  const blockedFollowups = selected ? (failedFollowupsByOwner[selected] ?? []) : [];
+  const hasFailedFollowup = blockedFollowups.length > 0;
+  const hasRestorableFollowup = blockedFollowups.some(item => item.restorable);
+  function restoreFollowupToComposer(followupId: string, text: string) {
+    if (!selected || thread?.archived || thread?.subtaskOf || !text.trim()) return;
+    const owner = selected;
+    restoreDraftToComposer(owner, followupId, text);
+    setError("", owner);
+    const encodedSendPath = `/threads/${encodeURIComponent(owner)}/send`;
+    const rawSendPath = `/threads/${owner}/send`;
+    setGlobalError(prev => (prev.includes(encodedSendPath) || prev.includes(rawSendPath) ? "" : prev));
+    setFailedFollowupsByOwner(old => {
+      const prev = old[owner];
+      if (!prev?.some(item => item.id === followupId)) return old;
+      const kept = prev.filter(item => item.id !== followupId);
+      const next = { ...old };
+      if (kept.length) next[owner] = kept;
+      else delete next[owner];
+      return next;
+    });
+    trackFollowup(owner, followupId, false);
+    requestAnimationFrame(() => composerInput.current?.focus());
+  }
   const resumableRun = Boolean(
     selected &&
     thread &&
     !runtime?.active &&
     !interjectionHandoff &&
+    !hasFailedFollowup &&
     !busy &&
     !thread.archived &&
     !thread.subtaskOf &&
@@ -1548,7 +1632,12 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
           !(runtime?.active && history.data.catchingUp && !history.data.gap)
             ? history.data.historyNotice
             : undefined) ||
-          (thread?.archived ? t("此对话已归档，历史与草稿保留。") : undefined)
+          (thread?.archived ? t("此对话已归档，历史与草稿保留。") : undefined) ||
+          (hasFailedFollowup && !runtime?.active && !draft.trim()
+            ? hasRestorableFollowup
+              ? t("上一条消息未启动，可点击上方「恢复到输入框」重新发送。")
+              : t("上一条消息未启动或结果待核对，请先核对或收起上方回执。")
+            : undefined)
         }
       />
       {chosenWorktree && worktreePending && <div className="conversation-worktree-choice">
@@ -1700,6 +1789,8 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
               localPreviews={localPreviews}
               showFollowups={conversationVisible && !historyBefore}
               onMessageSettled={settleMessage}
+              onRestoreFollowup={!thread?.archived && !thread?.subtaskOf ? restoreFollowupToComposer : undefined}
+              onFailedFollowupsChange={handleFailedFollowupsChange}
               onSummary={historyBefore?undefined:onHandoffPresentation}
               conversationId={selected} onReview={openCodeReview}
               subtasks={agents.error ? undefined : agents.data?.tasks}

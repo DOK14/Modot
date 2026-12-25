@@ -603,6 +603,21 @@ def _workspace_thread_send(w, thread, d, workspace_threads, b, sv, *, conversati
                 target_pid=proc.pid,
                 target_run_id=_wb().RT.read(d).get("run_id"),
             )
+            if interrupt_now:
+                try:
+                    from .. import cli_warm_pool as _cwp_int
+                    _cwp_int.abort_conversation_everywhere(thread["id"])
+                except Exception:
+                    pass
+                if thread.get("projectless"):
+                    from ..subtasks import cancel_all
+
+                    cancel_all(
+                        thread["id"],
+                        sv,
+                        code="user_interrupt",
+                        reason="用户立即打断重审",
+                    )
         return 200, operations.followup_receipt(request, {
             "queued": True,
             "note": "已持久保存；正在立即打断当前思考并重新审视任务"

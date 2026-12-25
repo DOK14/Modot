@@ -10,6 +10,8 @@ from .conversation_record import timeline_events
 from .evidence_redaction import redact
 
 MAX_WAIT_MS = 30000
+WAIT_CONVERSATIONS_DEFAULT_TIMEOUT_MS = 120000
+WAIT_CONVERSATIONS_MAX_TIMEOUT_MS = 150000
 
 
 def _ordinary(thread):
@@ -33,6 +35,23 @@ def _active_project(data, project_id):
 def _project_name(data, project_id):
     project = _active_project(data, project_id)
     return redact(project["name"]) if project and project.get("name") else None
+
+
+def _project_has_git(data, project_id) -> bool:
+    """检查目标活跃项目的主代码目录是否为真实 Git 仓库，用于非 Git 项目静默跳过 Worktree。"""
+    project = _active_project(data, project_id)
+    if not project:
+        return False
+    for res in (project.get("resources") or {}).values():
+        if not isinstance(res, dict):
+            continue
+        if res.get("kind") == "code" and res.get("path") and not res.get("worktreeOf"):
+            try:
+                if (Path(res["path"]) / ".git").exists():
+                    return True
+            except OSError:
+                continue
+    return False
 
 
 def _resolve_target_project(data, source_project_id, raw_project_id):
@@ -405,6 +424,13 @@ def assign(source_id, args, sv, validate_live):
             mode=mode,
             at=now,
         )
+        has_git = _project_has_git(latest, target_project_id) if target_project_id else False
+        should_create_worktree = bool(
+            mode != "fork"
+            and target_project_id
+            and has_git
+            and (want_worktree is True or (want_worktree is None and engine_binding is not None))
+        )
         if mode == "fork":
             code, child = create(source_id, sv, title=title)
             if code == 200 and engine_binding:
@@ -418,8 +444,11 @@ def assign(source_id, args, sv, validate_live):
                 workFolder=not target_project_id,
                 **({"engineBinding": engine_binding} if engine_binding else {}),
             )
-            if target_project_id and (want_worktree is True or (want_worktree is None and engine_binding is not None)):
-                create_body["worktreeMode"] = "auto"
+            if target_project_id:
+                if want_worktree is False or not has_git:
+                    create_body["worktreeMode"] = "local"
+                elif should_create_worktree:
+                    create_body["worktreeMode"] = "auto"
             code, child = W.conversation_route(
                 "POST",
                 ["conversations", "threads"],
@@ -459,14 +488,11 @@ def assign(source_id, args, sv, validate_live):
             pass
 
         # 若目标项目为 Git 仓库且请求了独立工作树（或外部 CLI 派单未显式关掉 worktree），
-        # 在首轮发消息前立即预建并绑定独立 Git Worktree 分支，避免外部 CLI/原生 API 落回 main 主分支。
+        # 在首轮发消息前立即预建并绑定独立 Git Worktree 分支，避免外部 CLI/原生 API 落回 main 主分支；
+        # 非 Git 项目或显式 worktree=False 时静默跳过，不产生告警或错误。
         worktree_info = None
         worktree_notice = None
-        if (
-            mode != "fork"
-            and target_project_id
-            and (want_worktree is True or (want_worktree is None and engine_binding is not None))
-        ):
+        if should_create_worktree:
             try:
                 from . import managed_checkouts
                 child_scope = projects.scope(ident)
@@ -733,6 +759,11 @@ def relay(source_id, args, sv, validate_live):
     if source_thread.get("archived") or not project_download.accepts_thread(source_thread):
         raise W.Problem("conversation_relay_denied", "当前会话不能发起跨会话发送", 403)
     target_thread = data["threads"].get(target_id)
+    if isinstance(target_thread, dict) and target_thread.get("subtaskOf"):
+        _denied(
+            "目标会话属于一次性隔离子任务（subtask），仅支持单轮执行且不支持发送后续消息或多轮讨论；"
+            "如需多轮对话、多模型内部讨论或持续跟进返工，请改用 modot_fork_conversation（或 fork_conversation）新建左栏可见的协同会话"
+        )
     if not _ordinary(target_thread):
         _denied("目标会话不存在或不是普通可对话会话")
     if target_thread.get("archived"):
@@ -967,7 +998,13 @@ def inspect_diff(reader_id, conversation_id, *, max_patch_chars=8000, include_un
     }
 
 
-def wait_for_conversations(reader_id, conversation_ids, *, timeout_ms=90000, wait_all=False):
+def wait_for_conversations(
+    reader_id,
+    conversation_ids,
+    *,
+    timeout_ms=WAIT_CONVERSATIONS_DEFAULT_TIMEOUT_MS,
+    wait_all=False,
+):
     """事件唤醒等待一组子会话完成或进入待审批/待人工状态（零 Token 消耗，不需模型轮询）。"""
     from . import permissions
 
@@ -981,7 +1018,12 @@ def wait_for_conversations(reader_id, conversation_ids, *, timeout_ms=90000, wai
         if c not in ids:
             _pair(reader_id, c, inherited=False, cross_project=True)
             ids.append(c)
-    bound_ms = max(500, min(int(timeout_ms or 90000), 180000))
+    raw_timeout = (
+        WAIT_CONVERSATIONS_DEFAULT_TIMEOUT_MS
+        if timeout_ms is None
+        else int(timeout_ms or WAIT_CONVERSATIONS_DEFAULT_TIMEOUT_MS)
+    )
+    bound_ms = max(500, min(raw_timeout, WAIT_CONVERSATIONS_MAX_TIMEOUT_MS))
     started = time.monotonic()
     deadline = started + (bound_ms / 1000.0)
 

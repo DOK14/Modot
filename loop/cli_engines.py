@@ -536,6 +536,65 @@ def launch_official_auth(engine_id: str, action: str = "login") -> dict[str, Any
     }
 
 
+_RESUMED_COLLAB_INTENT_RE = re.compile(
+    r"(?:"
+    r"(?:另开|新开|新建|创建|多开).{0,8}(?:新?会话|新?对话|线程|窗口)"
+    r"|开\s*[一二两三四五六七八九十几多\d]{1,3}\s*个?(?:新?会话|新?对话)"
+    r"|多\s*(?:模型|引擎|家|个?\s*agent).{0,8}(?:讨论|会诊|辩论|头脑风暴|提意见|给意见|给建议|评审|协作)"
+    r"|(?:内部|一起|互相|彼此|跨引擎|跨会话)\s*(?:讨论|会诊|辩论|沟通|交流)"
+    r"|(?:几个|几家|其他|别的|不同).{0,10}(?:agent|模型|引擎|api).{0,12}(?:意见|建议|讨论|一起|会诊|看[看下]|评[审价])"
+    r"|(?:open|spawn|create|start)\s+(?:\w+\s+){0,3}(?:conversations?|sessions?|threads?)"
+    r")",
+    re.I,
+)
+_RESUMED_COLLAB_NEGATED_RE = re.compile(
+    r"(?:不要|不用|别|勿|无需|禁止|不打算|不需要)[^，。；！？\n]{0,20}",
+    re.I,
+)
+
+
+def _build_resumed_collab_reminder(prompt: str, *, is_supervised_child: bool = False) -> str:
+    """在复用长会话（resume_session_id 非空）且用户表达开新会话/多模型讨论意图时，注入精简路由提醒。"""
+    if is_supervised_child or not isinstance(prompt, str) or not prompt.strip():
+        return ""
+    sanitized = _RESUMED_COLLAB_NEGATED_RE.sub(" ", prompt)
+    if not _RESUMED_COLLAB_INTENT_RE.search(sanitized):
+        return ""
+    return (
+        "[Modot 多会话协同提醒]\n"
+        "- 用户要求新建可见会话或开展多引擎/多模型讨论：请按流程调用 "
+        "`modot_list_engines` → 多次 `modot_fork_conversation`（左栏可见、最多 8 路并发、支持多轮追问；"
+        "纯讨论/头脑风暴/非 Git 项目请传 `worktree=false`）→ `modot_wait_for_conversations`（单次 `timeout_ms<=150000`，"
+        "若 `timedOut=true` 再次调用续等）→ `modot_read_conversation` 读回各方意见 → 必要时用 `modot_send_to_conversation` "
+        "交叉转发观点展开多轮讨论，最后综合汇报。\n"
+        "- 切勿用 `modot_create_subtask` 代替开新会话（它不占左栏、并发硬上限 2、无法用 `modot_send_to_conversation` 多轮讨论，"
+        "且随父轮次结束而终止）。\n\n"
+    )
+
+
+def _resolve_cli_text_output(
+    final_message: str,
+    message_chunks: list[str] | tuple[str, ...],
+    chunks_after_final: list[str] | tuple[str, ...] | None = None,
+    *,
+    stopped: bool = False,
+) -> str:
+    """汇总本轮 CLI 正文：防止中断或后续流式长回复被更早的短非增量 final_message（如首步开场白）覆盖丢失。"""
+    final_txt = str(final_message or "").strip()
+    after_txt = "".join(chunks_after_final or ()).strip()
+    streamed_txt = "".join(message_chunks or ()).strip()
+    if after_txt:
+        if not final_txt or len(after_txt) >= len(final_txt):
+            return after_txt
+        if stopped:
+            return streamed_txt if len(streamed_txt) > len(final_txt) else final_txt
+    if stopped:
+        if len(streamed_txt) > len(final_txt):
+            return streamed_txt
+        return final_txt or streamed_txt
+    return final_txt or streamed_txt
+
+
 def build_runtime_context_preamble(
     engine_id: str,
     conversation_id: str,
@@ -565,7 +624,11 @@ def build_runtime_context_preamble(
     if is_supervised_child:
         lines.append("- 当前会话属于受监督子会话（max_depth=1，不可继续向外派发二级子 Agent）；专注高质量完成本项任务并在结尾给出清晰改动与验证摘要。")
     else:
-        lines.append("- 需要协调多引擎/模型团队协作时，可先调用 `modot_list_engines` 查看各 CLI 与模型 API 的用户分工定位（roleNote）与成本档位（costTier），按性价比分配给合适引擎；支持 `modot_create_project` 新建项目、`modot_create_subtask`（一次性隔离任务）或 `modot_fork_conversation`（左栏可见多轮监督），派活后用 `modot_wait_for_conversations` 休眠等待、`modot_inspect_conversation_diff` 只读验货。")
+        lines.append(
+            "- 【多引擎/多会话协同路由】协调多引擎或 API 模型团队协作时，先调用 `modot_list_engines` 查看各 CLI 与模型 API 的分工定位（roleNote）与成本档位（costTier）：\n"
+            "  1) **首选 `modot_fork_conversation`（新建左栏可见协同会话，单父最多 8 路并发）**：凡用户要求「开几个会话 / 新建会话 / 多模型讨论 / 内部会诊 / 让其他几家 Agent 或 API 提意见」，或需多轮追问/持续返工时，**必须**使用 `modot_fork_conversation`（纯讨论/方案评审/非 Git 项目请传 `worktree=false`；Git 并行改码传 `worktree=true`）。完整闭环：`modot_list_engines` → 多次 `modot_fork_conversation` → `modot_wait_for_conversations`（单次 `timeout_ms<=150000`，若 `timedOut=true` 再次调用续等）→ `modot_read_conversation` 读取各方正文 → 可选 `modot_send_to_conversation` 互相转述观点开展多轮交叉讨论或返工（改码场景用 `modot_inspect_conversation_diff` 只读验货）→ 综合汇总；支持 `modot_create_project` 新建项目。\n"
+            "  2) **`modot_create_subtask` 仅限 1~2 个轻量一次性后台辅助任务**：不占左栏、并发硬上限 2、无法通过 `modot_send_to_conversation` 多轮追问且随父轮次结束终止；切勿用于开新会话讨论或 >2 路并行顾问。"
+        )
         # 若用户设定了引擎/API 岗位分工或成本档位，直接注入精简分工表，避免用主力高价模型跑低级杂活
         try:
             cfg = load_config()
@@ -1144,6 +1207,7 @@ class _CliTurnState:
         self.terminal_result_error: bool = False
         self.external_session_id: str = resume_session_id
         self.message_chunks: list[str] = []
+        self.chunks_after_final: list[str] = []
         self.final_message: str = ""
         self.errors: list[str] = []
         self.seen_errors: set[str] = set()
@@ -1222,9 +1286,12 @@ class _CliTurnState:
                 self.external_session_id = str(ev["sessionId"])
             elif etype == "message":
                 if ev.get("delta"):
-                    self.message_chunks.append(ev.get("text") or "")
+                    chunk = ev.get("text") or ""
+                    self.message_chunks.append(chunk)
+                    self.chunks_after_final.append(chunk)
                 else:
                     self.final_message = str(ev.get("text") or "")
+                    self.chunks_after_final.clear()
             elif etype == "usage":
                 ev_prompt = int(ev.get("promptTokens") or ev.get("inputTokens") or 0)
                 ev_in = int(ev.get("inputTokens") or 0)
@@ -1605,9 +1672,13 @@ def run_cli_turn(
             "MODOT_MCP_GROUPS": ",".join(groups),
         }
 
-    full_prompt = prompt if resume_session_id else (
-        build_runtime_context_preamble(eid, conversation_id, is_supervised_child=is_supervised_child, cwd=cwd_str) + prompt
-    )
+    if resume_session_id:
+        resumed_reminder = _build_resumed_collab_reminder(prompt, is_supervised_child=is_supervised_child)
+        full_prompt = (resumed_reminder + prompt) if resumed_reminder else prompt
+    else:
+        full_prompt = (
+            build_runtime_context_preamble(eid, conversation_id, is_supervised_child=is_supervised_child, cwd=cwd_str) + prompt
+        )
     before_snap = snapshot_workspace_files(cwd_str)
     extra_read_dirs: list[str] = []
     if conversation_id:
@@ -1896,7 +1967,12 @@ def run_cli_turn(
             usage_total["contextWindow"] = cw
             usage_total["contextWindowSource"] = cw_src
 
-    text_out = state.final_message or "".join(state.message_chunks).strip()
+    text_out = _resolve_cli_text_output(
+        state.final_message,
+        state.message_chunks,
+        state.chunks_after_final,
+        stopped=stopped,
+    )
     after_snap = snapshot_workspace_files(cwd_str)
     turn_diff = diff_workspace_snapshots(before_snap, after_snap, cwd_str)
     git_diff = collect_worktree_diff(cwd_str)

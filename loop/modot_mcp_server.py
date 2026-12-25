@@ -27,6 +27,9 @@ PROTOCOL_VERSION = "2025-06-18"
 SERVER_NAME = "modot-local-mcp"
 SERVER_VERSION = "1.1.6"
 
+WAIT_CONVERSATIONS_DEFAULT_TIMEOUT_MS = 120_000
+WAIT_CONVERSATIONS_MAX_TIMEOUT_MS = 150_000
+
 # 所有可按需勾选暴露给外部 CLI 的 Modot 能力组（不与 CLI 原生文件读写/终端抢活）
 CAPABILITY_GROUPS: dict[str, dict[str, Any]] = {
     "supervision": {
@@ -111,35 +114,35 @@ TOOL_CATALOG: list[dict[str, Any]] = [
         required=["name"],
     ),
     _tool_spec(
+        "modot_fork_conversation",
+        "supervision",
+        "【首选多会话协同入口】在左栏当前项目/父会话下新建一条可见的独立协同会话，支持并发多开（单父最多 8 路）、独立生命周期与多轮追问讨论，可指定由其他引擎或 API 模型（如 Codex、Grok、WorkBuddy、DeepSeek、Claude、Gemini 等）执行。既适用于平行开发代码（Git 项目设 worktree=true 自动隔离 Worktree），也适用于纯讨论、方案会诊、创意头脑风暴与多模型意见征集（纯讨论或非 Git 项目请传 worktree=false，非 Git 目录会自动静默跳过 Worktree）。凡用户要求「开几个会话 / 新建会话 / 另开会话 / 多模型讨论 / 内部会诊 / 让其他几家 Agent 或 API 给意见一起讨论」，必须使用本工具新建左栏可见会话，并配合 modot_wait_for_conversations、modot_read_conversation 与 modot_send_to_conversation 完成多轮内部讨论与汇总，切勿改用 modot_create_subtask。",
+        {
+            "title": {"type": "string", "minLength": 1, "maxLength": 100, "description": "新会话简明标题（将直接显示在左侧栏）"},
+            "task": {"type": "string", "minLength": 1, "description": "交给新会话执行的完整任务要求、讨论议题、角色视角或验收口径"},
+            "engine": {"type": "string", "description": "可选：执行引擎（api / agy / codex / workbuddy / grok / claude / cursor / gemini / copilot / kimi / qwen / opencode / qoder）"},
+            "model": {"type": "string", "description": "可选：模型名或 API 档案名称/ID（例如 deepseek-flash、grok-4.7、claude-fable-5-2）"},
+            "effort": {"type": "string", "description": "可选：思考强度（按目标引擎与模型规则，如 off / none / minimal / low / medium / high / xhigh / max / ultra / persistent；留空跟随 CLI 默认）"},
+            "project_id": {"type": "string", "description": "可选：跨项目派单时指定目标项目 ID 或名称（省略默认当前项目；跨项目受 dispatchPolicy.allowAutonomousCrossProject 控制）"},
+            "mode": {"type": "string", "enum": ["handoff", "fork"], "description": "默认 handoff（干净交接，推荐）；fork=同项目冻结分支"},
+            "worktree": {"type": "boolean", "description": "可选：Git 项目并行改码时传 true（默认）自动隔离独立 Git Worktree；纯讨论、方案评审、调研或非 Git 项目请传 false（非 Git 目录会自动静默跳过 Worktree）"},
+            "start": {"type": "boolean", "description": "创建后是否立即启动，默认 true"},
+        },
+        required=["title", "task"],
+    ),
+    _tool_spec(
         "modot_create_subtask",
         "supervision",
-        "派发一次性隔离子 Agent 任务（不占左栏，适合调研、单点补丁或代码复核）。支持指定 engine（api/agy/codex/workbuddy/grok/claude/cursor/gemini/copilot/kimi/qwen/opencode/qoder）、model、effort 与 kind（report/code）。",
+        "【仅限 1~2 个轻量一次性后台辅助任务】派发不占左栏的隐藏隔离子 Agent（适合极少数单次只读排查或独立单点补丁）。重要限制：① 不显示在左侧项目会话栏；② 仅限一次性执行，无法通过 modot_send_to_conversation 追问或多轮讨论；③ 单父并发硬上限仅 2 项（超出自动排队阻塞）；④ 与父轮次生命周期强绑定，父轮次结束或中断会立即终止/取消。凡用户要求「开几个会话 / 新建会话 / 多模型讨论 / 内部会诊 / 让其他引擎提意见」或需要 >2 路并行顾问时，请务必改用 modot_fork_conversation，切勿使用本工具。",
         {
-            "goal": {"type": "string", "minLength": 1, "description": "子任务清晰目标与完成标准"},
-            "kind": {"type": "string", "enum": ["report", "code"], "description": "report=轻量调研/审阅，code=隔离改码"},
+            "goal": {"type": "string", "minLength": 1, "description": "一次性子任务清晰目标与完成标准"},
+            "kind": {"type": "string", "enum": ["report", "code"], "description": "report=轻量只读排查，code=Git 快照隔离改码"},
             "engine": {"type": "string", "description": "可选：目标引擎（api / agy / codex / workbuddy / grok / claude / cursor / gemini / copilot / kimi / qwen / opencode / qoder），默认继承当前主引擎"},
             "model": {"type": "string", "description": "可选：模型名或 API 档案 ID/名称（如 deepseek、grok-4.7、gemini-4-neon）"},
             "effort": {"type": "string", "description": "可选：思考强度（按目标引擎与模型规则，如 off / none / minimal / low / medium / high / xhigh / max / ultra / persistent；留空跟随 CLI 默认）"},
             "resource_ids": {"type": "array", "items": {"type": "string"}, "description": "可选：允许访问的资源 ID 列表"},
         },
         required=["goal"],
-    ),
-    _tool_spec(
-        "modot_fork_conversation",
-        "supervision",
-        "在左栏当前父会话下新建一条可见的协同/监督子会话（自动隔离 Git Worktree），可指定由另一引擎/模型（如 DeepSeek、Codex、AGY）执行并持续监督返工。",
-        {
-            "title": {"type": "string", "minLength": 1, "maxLength": 100, "description": "子会话简明标题"},
-            "task": {"type": "string", "minLength": 1, "description": "交给子会话执行的完整任务要求与验收口径"},
-            "engine": {"type": "string", "description": "可选：执行引擎（api / agy / codex / workbuddy / grok / claude / cursor / gemini / copilot / kimi / qwen / opencode / qoder）"},
-            "model": {"type": "string", "description": "可选：模型名或 API 档案名称/ID（例如 deepseek）"},
-            "effort": {"type": "string", "description": "可选：思考强度（按目标引擎与模型规则，如 off / none / minimal / low / medium / high / xhigh / max / ultra / persistent；留空跟随 CLI 默认）"},
-            "project_id": {"type": "string", "description": "可选：跨项目派单时指定目标项目 ID（跨项目强制人工审批）"},
-            "mode": {"type": "string", "enum": ["handoff", "fork"], "description": "默认 handoff（干净交接）；fork=同项目冻结分支"},
-            "worktree": {"type": "boolean", "description": "是否强制分配独立 Git Worktree 防止互踩代码，默认 true"},
-            "start": {"type": "boolean", "description": "创建后是否立即启动，默认 true"},
-        },
-        required=["title", "task"],
     ),
     _tool_spec(
         "modot_send_to_conversation",
@@ -193,10 +196,15 @@ TOOL_CATALOG: list[dict[str, Any]] = [
     _tool_spec(
         "modot_wait_for_conversations",
         "supervision",
-        "事件驱动挂起等待一个或多个子会话完成一轮运行、失败或进入待审批态（0 Token 空转，避免手动轮询）。",
+        "事件驱动挂起等待一个或多个子会话完成一轮运行、失败或进入待审批态（0 Token 空转，避免手动轮询）。单次等待上限 150 秒（默认 120 秒），以避开外部 CLI MCP 客户端的 3 分钟硬超时；若返回 timedOut=true 且仍有会话在运行，直接再次调用本工具继续等待即可。",
         {
-            "conversation_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 16},
-            "timeout_ms": {"type": "integer", "minimum": 1000, "maximum": 300000, "description": "最长等待毫秒数，默认 90000"},
+            "conversation_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 8},
+            "timeout_ms": {
+                "type": "integer",
+                "minimum": 1000,
+                "maximum": WAIT_CONVERSATIONS_MAX_TIMEOUT_MS,
+                "description": "最长等待毫秒数，默认 120000，硬上限 150000（若仍未全部完成，再次调用本工具续等即可）",
+            },
             "wait_all": {"type": "boolean", "description": "false=任意一个进入终态/待审批即唤醒（默认）；true=全部完成后返回"},
         },
         required=["conversation_ids"],
@@ -730,9 +738,22 @@ class ModotMcpServer:
                 "code": "tool_not_enabled",
                 "error": f"工具「{tool_name}」未在当前 Modot Local MCP 能力组中启用（已启用组：{', '.join(self.groups)}）。",
             }
+        clean_args = dict(arguments) if isinstance(arguments, dict) else {}
+        if tool_name == "modot_wait_for_conversations":
+            raw_timeout = clean_args.get("timeout_ms")
+            if raw_timeout is None:
+                clean_args["timeout_ms"] = WAIT_CONVERSATIONS_DEFAULT_TIMEOUT_MS
+            else:
+                try:
+                    t_ms = int(raw_timeout)
+                except (TypeError, ValueError):
+                    t_ms = WAIT_CONVERSATIONS_DEFAULT_TIMEOUT_MS
+                if t_ms <= 0:
+                    t_ms = WAIT_CONVERSATIONS_DEFAULT_TIMEOUT_MS
+                clean_args["timeout_ms"] = max(1000, min(t_ms, WAIT_CONVERSATIONS_MAX_TIMEOUT_MS))
         if self._call_handler is not None:
-            return self._call_handler(tool_name, arguments if isinstance(arguments, dict) else {})
-        return self._invoke_remote(tool_name, arguments)
+            return self._call_handler(tool_name, clean_args)
+        return self._invoke_remote(tool_name, clean_args)
 
     def handle_message(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         """处理单条 JSON-RPC 2.0 消息；通知类消息返回 None。"""

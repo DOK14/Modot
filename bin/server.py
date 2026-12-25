@@ -901,7 +901,10 @@ def _claim_pending(d: Path) -> dict | None:
                 previous, outcome = _read_json(claimed, {}), _read_json(result, {})
                 if not previous or not outcome:
                     return None
-                _publish_pending(previous, outcome)
+                prev_id = (previous.get("request") or {}).get("_request_id")
+                existing_op = OPS.get(ROOT, prev_id) if prev_id else None
+                if not existing_op or existing_op.get("state") in ("processing", "queued"):
+                    _publish_pending(previous, outcome)
                 claimed.unlink()
             result.unlink(missing_ok=True)
             rec["claimed_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -928,47 +931,141 @@ def _publish_pending(rec, result):
     OPS.finish(ROOT, request.get("_request_id"), result.get("code", 409 if state == "unknown" else 500), response, state)
 
 
+def _blocking_subtasks(d: Path) -> list[dict]:
+    from loop import subtasks as _subtasks, workbench as _wb
+
+    if not (_wb.home() / "subtasks" / d.name).is_dir():
+        return []
+    try:
+        rows = _subtasks.listing(d.name)
+    except Exception:
+        return []
+    return [
+        r for r in rows
+        if r.get("state") in _subtasks.ACTIVE and not _subtasks.task_scoped(r)
+    ]
+
+
+def _wait_subtasks_settled(d: Path, *, cancel_ordinary: bool = False, timeout: float = 10.0) -> None:
+    """在获取 workbench._lock / launch_admission 之前等待本会话非跨轮活动子任务收尾，避免与 _worker 互锁。"""
+    from loop import subtasks as _subtasks, workbench as _wb
+
+    if not (_wb.home() / "subtasks" / d.name).is_dir():
+        return
+    sv = sys.modules[__name__]
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        blocking = _blocking_subtasks(d)
+        if not blocking:
+            return
+        if cancel_ordinary:
+            for r in blocking:
+                if r.get("state") in {"queued", "preparing", "running", "unknown"} and not r.get("stopRequested"):
+                    try:
+                        _subtasks.cancel(
+                            d.name,
+                            r["id"],
+                            sv,
+                            code="user_interrupt",
+                            reason="用户插话打断父任务，停止上轮子任务",
+                        )
+                    except Exception:
+                        pass
+        if any(r.get("id") not in _subtasks._workers for r in blocking):
+            try:
+                _subtasks.settle_interrupted_children(d.name, sv)
+            except Exception:
+                pass
+            blocking = _blocking_subtasks(d)
+            if not blocking:
+                return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.1, remaining))
+    try:
+        _subtasks.settle_interrupted_children(d.name, sv)
+    except Exception:
+        pass
+
+
 def _run_pending(d: Path) -> None:
     from loop import workbench
-    if not OPS.waiting_inputs(d):
+    waiting_before = OPS.waiting_inputs(d)
+    if not waiting_before:
         return
-    with workbench.launch_admission(d, wait_for_launch=True) as admitted:
-        if not admitted:
-            _recover_one(d)
-            return
-        if not OPS.waiting_inputs(d):
-            return
-        proc = _active_proc(d)
-        if proc is None:
-            rec = _claim_pending(d)
-            if rec is None:
+    if _active_proc(d) is None:
+        head_before = _read_json(waiting_before[0], {}) or {}
+        head_kind = str(head_before.get("kind") or "")
+        if head_kind in ("interrupt", "say"):
+            _wait_subtasks_settled(d, cancel_ordinary=(head_kind == "interrupt"), timeout=10.0)
+    for attempt in range(2):
+        need_wait_kind = ""
+        with workbench.launch_admission(d, wait_for_launch=True) as admitted:
+            if not admitted:
+                _recover_one(d)
                 return
-            _dispatch_pending(d, rec)
-            if not OPS.waiting_inputs(d):
+            waiting_now = OPS.waiting_inputs(d)
+            if not waiting_now:
                 return
             proc = _active_proc(d)
-        # B14：若队首待办是新的插话（kind == "interrupt"），按原请求保存的 after_turn/interrupt_model
-        # 补发停止信号，并绑定当前新进程 PID 与 run_id，避免误切立即急停或被子进程迟到初始化擦掉。
-        waiting_next = OPS.waiting_inputs(d)
-        if proc is not None and waiting_next:
-            head_rec = _read_json(waiting_next[0], {}) or {}
-            if head_rec.get("kind") == "interrupt":
-                head_req = head_rec.get("request") or {}
-                after_turn = bool(head_req.get("after_turn", True))
-                interrupt_model = bool(head_req.get("interrupt_model", False))
-                try:
-                    from loop.control import request_stop
-                    request_stop(
-                        d,
-                        why="工作台用户立即插话重审" if interrupt_model else "用户追加了新的插话",
-                        after_turn=after_turn,
-                        interrupt_model=interrupt_model,
-                        target_pid=proc.pid,
-                        target_run_id=RT.read(d).get("run_id"),
-                    )
-                except Exception:
-                    pass
-        _queue_after(d, proc, lambda: _run_pending(d), limit=None)
+            if proc is None:
+                if attempt == 0:
+                    head_now = _read_json(waiting_now[0], {}) or {}
+                    head_kind_now = str(head_now.get("kind") or "")
+                    if head_kind_now in ("interrupt", "say") and _blocking_subtasks(d):
+                        need_wait_kind = head_kind_now
+                if not need_wait_kind:
+                    rec = _claim_pending(d)
+                    if rec is None:
+                        return
+                    _dispatch_pending(d, rec)
+                    if not OPS.waiting_inputs(d):
+                        return
+                    proc = _active_proc(d)
+            if not need_wait_kind:
+                # B14：若队首待办是新的插话（kind == "interrupt"），按原请求保存的 after_turn/interrupt_model
+                # 补发停止信号，并绑定当前新进程 PID 与 run_id，避免误切立即急停或被子进程迟到初始化擦掉。
+                waiting_next = OPS.waiting_inputs(d)
+                if proc is not None and waiting_next:
+                    head_rec = _read_json(waiting_next[0], {}) or {}
+                    if head_rec.get("kind") == "interrupt":
+                        head_req = head_rec.get("request") or {}
+                        after_turn = bool(head_req.get("after_turn", True))
+                        interrupt_model = bool(head_req.get("interrupt_model", False))
+                        try:
+                            from loop.control import request_stop
+                            request_stop(
+                                d,
+                                why="工作台用户立即插话重审" if interrupt_model else "用户追加了新的插话",
+                                after_turn=after_turn,
+                                interrupt_model=interrupt_model,
+                                target_pid=proc.pid,
+                                target_run_id=RT.read(d).get("run_id"),
+                            )
+                        except Exception:
+                            pass
+                        if interrupt_model:
+                            try:
+                                from loop import cli_warm_pool as _cwp_next
+                                _cwp_next.abort_conversation_everywhere(d.name)
+                            except Exception:
+                                pass
+                            try:
+                                from loop import subtasks as _sub_next
+                                if (workbench.home() / "subtasks" / d.name).is_dir():
+                                    _sub_next.cancel_all(
+                                        d.name,
+                                        sys.modules[__name__],
+                                        code="user_interrupt",
+                                        reason="用户立即打断重审",
+                                    )
+                            except Exception:
+                                pass
+                _queue_after(d, proc, lambda: _run_pending(d), limit=None)
+                return
+        if need_wait_kind:
+            _wait_subtasks_settled(d, cancel_ordinary=(need_wait_kind == "interrupt"), timeout=10.0)
 
 
 def _dispatch_pending(d, rec):

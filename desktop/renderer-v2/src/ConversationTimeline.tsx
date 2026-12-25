@@ -45,10 +45,10 @@ import { MessageArtifacts, RunPublishedArtifacts, type OpenArtifact, type RunPub
 import {StepDisclosure} from "./StepDisclosure";
 import {LocalFileChips, MessageAttachments} from "./ComposerInputs";
 import {ModotThinkingEye} from "./ModotThinkingEye";
-import {QueuedFollowups} from "./QueuedFollowups";
+import {QueuedFollowups, type BlockedFollowupStatus} from "./QueuedFollowups";
 import {InputBudgetDetails} from "./InputBudgetDetails";
 import {ConversationSubtasks} from "./ConversationSideTabs";
-import {deriveWaitingState, formatWaitingPrimaryCopy} from "./AgentWaitingPresence";
+import {deriveWaitingState, formatWaitingPrimaryCopy, formatWaitingSlowHint, isSlowWaitingPhase} from "./AgentWaitingPresence";
 import {DesktopReceiptCard, hasInteractiveDesktopCard, isPureDesktopBatch} from "./DesktopActivityCards";
 import "./cross-conversation.css";
 
@@ -989,6 +989,8 @@ type TimelineProps = {
   localPreviews?: Readonly<Record<string, string>>;
   showFollowups?: boolean;
   onMessageSettled?: (owner: string, messageId: string, runId?: string, followupId?: string) => void;
+  onRestoreFollowup?: (followupId: string, text: string) => void;
+  onFailedFollowupsChange?: (owner: string, failed: BlockedFollowupStatus[]) => void;
   subtasks?: readonly SubtaskOverviewItem[];
   onSubtask?: (task: SubtaskOverviewItem) => void;
   conversations?: readonly Conversation[];
@@ -1011,7 +1013,9 @@ export function ConversationTimeline(props: TimelineProps) {
     onSendReply={useAction(props.onSendReply)} onForkAt={useAction(props.onForkAt)}
     onReview={useAction(props.onReview)} onSources={useAction(props.onSources)}
     onArtifact={useAction(props.onArtifact)} onSubtask={useAction(props.onSubtask)}
-    onOpenConversation={useAction(props.onOpenConversation)} />;
+    onOpenConversation={useAction(props.onOpenConversation)}
+    onRestoreFollowup={useAction(props.onRestoreFollowup)}
+    onFailedFollowupsChange={useAction(props.onFailedFollowupsChange)} />;
 }
 
 // 切换会话后再切回时，保留最近 16 条会话的已呈现记录、折叠状态与运行计时锚点，
@@ -1054,7 +1058,7 @@ function getTimelineSessionCache(conversationId: string | undefined, defaultLook
   return fresh;
 }
 
-const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importRecovery, onEvidence, onDiscuss, onSendReply, onForkAt, forkBusy, active,runId,activeRunId,runStatus,historyLoading,awaitingApproval,awaitingQuestion,submitting,conversationId,onReview,onSummary,onSources,onArtifact,pendingMessage,localPreviews,onMessageSettled,showFollowups,subtasks,onSubtask,conversations,onOpenConversation }: TimelineProps) {
+const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importRecovery, onEvidence, onDiscuss, onSendReply, onForkAt, forkBusy, active,runId,activeRunId,runStatus,historyLoading,awaitingApproval,awaitingQuestion,submitting,conversationId,onReview,onSummary,onSources,onArtifact,pendingMessage,localPreviews,onMessageSettled,onRestoreFollowup,onFailedFollowupsChange,showFollowups,subtasks,onSubtask,conversations,onOpenConversation }: TimelineProps) {
   const { t } = useUiLanguage();
   const scope=usePanelQuery<ConversationScope>({queryKey:["scope",conversationId],enabled:!!conversationId,
     queryFn:()=>api(`/api/v2/conversations/threads/${queryString(conversationId!)}/scope`),
@@ -2847,7 +2851,11 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
           ? {
               eyeMode: (rawLiveAnchor.waiting.phase === "stopping" ? "recovery" : "waiting") as SmoothStageExitSnapshot["eyeMode"],
               title: formatWaitingPrimaryCopy(rawLiveAnchor.waiting, t),
-              ticker: t("正在等待模型返回下一步…"),
+              ticker:
+                isSlowWaitingPhase(rawLiveAnchor.waiting.phase) &&
+                Math.max(0, Math.floor((Date.now() - rawLiveAnchor.waiting.startedAt) / 1000)) >= 6
+                  ? formatWaitingSlowHint(rawLiveAnchor.waiting.phase, t)
+                  : t("正在等待模型返回下一步…"),
               startedAt: rawLiveAnchor.waiting.startedAt,
             }
           : {
@@ -3212,7 +3220,11 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
         ? {
             eyeMode: liveAnchor.waiting.phase === "stopping" ? "recovery" : "waiting",
             title: formatWaitingPrimaryCopy(liveAnchor.waiting, t),
-            detail: t("正在等待模型返回下一步…"),
+            detail:
+              isSlowWaitingPhase(liveAnchor.waiting.phase) &&
+              Math.max(0, Math.floor((Date.now() - liveAnchor.waiting.startedAt) / 1000)) >= 6
+                ? formatWaitingSlowHint(liveAnchor.waiting.phase, t)
+                : t("正在等待模型返回下一步…"),
             showDetail: true,
           }
         : {
@@ -3365,8 +3377,11 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
         owner={conversationId}
         items={visible}
         ownedFollowupId={hasPendingBubble ? pendingMessage?.followupId : undefined}
+        ownedFollowupText={hasPendingBubble ? pendingMessage?.text : undefined}
         onFollowupRunId={handleFollowupRunId}
         onReleasePending={handleReleasePendingFollowup}
+        onRestoreToDraft={onRestoreFollowup}
+        onFailedFollowupsChange={onFailedFollowupsChange}
       />
     )}
   </div></MessageArtifacts></AnswerCitations>;
