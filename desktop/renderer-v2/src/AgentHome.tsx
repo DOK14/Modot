@@ -625,7 +625,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     void conversationDock.navigateGitHubPage(githubRequest.id).catch(()=>{});
   },[conversationDock,conversationVisible,githubRequest]);
   const awaitingQuestion = pendingQuestion(history.data?.events ?? [], currentRunId);
-  const answerRunId = awaitingQuestion ? currentRunId : undefined;
+  const answerRunId = awaitingQuestion && !thread?.scheduledPlanId ? currentRunId : undefined;
   const executionRun = execution.error ? undefined : execution.data?.current;
   const currentConfig = executionRun?.runId === currentRunId ? executionRun?.config : undefined;
   const refetchExecution = execution.refetch;
@@ -906,7 +906,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     if(selected&&(!currentScope.data||currentScope.error))return currentScope.error?t('会话状态读取失败，请稍后重试。'):t('正在同步会话状态…');
     if(worktreePending)return t("所选工作树待确认，首条消息保存在草稿。");
     if(selected&&(!execution.data||execution.error))return execution.error?t('运行设置读取失败，请打开高级运行设置核对。'):t('正在核对运行设置…');
-    if(awaitingQuestion&&!currentConfig&&executionRun?.state!=='retired')return t('正在核对待答轮次…');
+    if(awaitingQuestion&&!thread?.scheduledPlanId&&!currentConfig&&executionRun?.state!=='retired')return t('正在核对待答轮次…');
     return hasInput ? "" : emptyDraftFeedback;
   }
   function setOwnerRewinding(owner: string, value: boolean) {
@@ -2154,6 +2154,88 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       setResumingRun(false);
     }
   }
+  const [dismissingWaitingOwners, setDismissingWaitingOwners] = useState<Record<string, boolean>>({});
+  const dismissingWaitingRef = useRef(new Set<string>());
+  const [dismissedWaitingRuns, setDismissedWaitingRuns] = useState<
+    Record<string, { convRunId: string; schedRunId: string }>
+  >({});
+  const scheduledWaitingPlanId = thread?.scheduledWaiting?.planId || thread?.scheduledPlanId || "";
+  const dismissedEntry = selected ? dismissedWaitingRuns[selected] : undefined;
+  const locallyDismissedWaiting = Boolean(
+    dismissedEntry &&
+    dismissedEntry.convRunId === (currentRunId || "") &&
+    (!thread?.scheduledWaiting?.runId || dismissedEntry.schedRunId === thread.scheduledWaiting.runId),
+  );
+  const hasWaitingPhase = Boolean(
+    runtime?.state === "needs_human" ||
+    runtime?.state === "waiting_human" ||
+    (!runtime?.active && !pendingApproval && runtime?.state === "waiting_approval") ||
+    nativeEnd?.status === "needs_human" ||
+    nativeEnd?.status === "waiting_human",
+  );
+  const isScheduledWaiting = Boolean(
+    selected &&
+    thread &&
+    scheduledWaitingPlanId &&
+    !thread.archived &&
+    !thread.readonlyEvidence &&
+    !runtime?.active &&
+    !pendingApproval &&
+    (
+      Boolean(thread.scheduledWaiting) ||
+      (thread.scheduledWaiting === undefined && !locallyDismissedWaiting && hasWaitingPhase)
+    ),
+  );
+  const suppressStaleScheduledWaiting = Boolean(
+    selected &&
+    thread?.scheduledPlanId &&
+    !runtime?.active &&
+    !pendingApproval &&
+    hasWaitingPhase &&
+    (locallyDismissedWaiting || (thread.scheduledWaiting === null && !question)),
+  );
+  const dismissingWaiting = Boolean(selected && dismissingWaitingOwners[selected]);
+  async function dismissScheduledWaiting() {
+    const owner = selected;
+    const planIdToDismiss = scheduledWaitingPlanId;
+    const dismissedSnapshot = {
+      convRunId: currentRunId || "",
+      schedRunId: thread?.scheduledWaiting?.runId || "",
+    };
+    if (!owner || !planIdToDismiss || dismissingWaitingRef.current.has(owner)) return;
+    dismissingWaitingRef.current.add(owner);
+    setDismissingWaitingOwners(old => ({ ...old, [owner]: true }));
+    setError("", owner);
+    try {
+      await api<{ ok: boolean; dismissed: number }>(
+        "/api/v2/scheduled-tasks/" + queryString(planIdToDismiss) + "/dismiss-waiting",
+        {},
+        true,
+      );
+      setDismissedWaitingRuns(old => ({ ...old, [owner]: dismissedSnapshot }));
+      await Promise.all([
+        conversations.refetch(),
+        queryClient.invalidateQueries({ queryKey: ["scheduled-tasks"] }),
+      ]);
+      toast({
+        id: `dismiss-waiting:${owner}`,
+        title: toastTitleForOwner(owner, t("已结束本次等待")),
+        tone: "success",
+        durationMs: 2800,
+      });
+    } catch (failure) {
+      toast({
+        id: `dismiss-waiting-err:${owner}`,
+        title: toastTitleForOwner(owner, t("结束等待失败")),
+        description: failure instanceof Error ? failure.message : String(failure),
+        tone: "danger",
+        durationMs: 4000,
+      });
+    } finally {
+      dismissingWaitingRef.current.delete(owner);
+      setDismissingWaitingOwners(old => ({ ...old, [owner]: false }));
+    }
+  }
   const hasDraftInput = Boolean(draft.trim() || hasDraftAttachments);
   const canStopActiveRun = Boolean(runtime?.active && !nativeEnd);
   const composerPrimaryMode: "stop" | "resume" | "send" =
@@ -2189,7 +2271,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     : scroll.awayFromBottom || scroll.hasNew
       ? () => scroll.toLatest(true)
       : undefined;
-  const showScrollBottom = Boolean(scrollToLatest && !pendingApproval && !(!pendingApproval && question && !busy));
+  const showScrollBottom = Boolean(scrollToLatest && !pendingApproval && !(!pendingApproval && question && !busy && !locallyDismissedWaiting));
   const composer=<>
     {showScrollBottom && (
       <button
@@ -2230,7 +2312,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
           )}
     {runtime?.active&&approvals.isError&&<div role="alert">{t("批准记录暂不可读取")} <button type="button" onClick={()=>void approvals.refetch()}>{t("重试")}</button></div>}
     {pendingApproval&&<ComposerApproval key={pendingApproval.id} row={pendingApproval} refetch={approvals.refetch}/>}
-    {!pendingApproval&&question&&!busy&&<section className="composer-question" role="group" aria-label={t("需要你的选择")} aria-live="polite">
+    {!pendingApproval&&question&&!busy&&!locallyDismissedWaiting&&<section className="composer-question" role="group" aria-label={t("需要你的选择")} aria-live="polite">
       <strong>{delegationReply ? t("委托需要你答复") : t("Agent 需要你选择")}</strong><p>{question.question}</p>
       {(question.options.length>0||delegationReply)&&<div className="composer-question-options">
         {question.options.map((option,index)=><button key={index} type="button" disabled={scopeBusy||!!thread?.runtime?.active} onClick={()=>void send(option)}>{option}</button>)}
@@ -2401,6 +2483,8 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       <ComposerFeedback runtime={runtime} end={nativeEnd} events={history.error && !nativeEnd && runtime?.active ? undefined : history.data?.events}
         runtimeReadFailed={!!conversations.error} awaitingApproval={!!pendingApproval}
         interjectionHandoff={interjectionHandoff}
+        forceWaitingStatus={isScheduledWaiting}
+        suppressWaitingStatus={suppressStaleScheduledWaiting}
         sendFeedback={persistentSendFeedback} idleHint={!persistentSendFeedback}
         error={error || history.error?.message}
         onDismissError={error ? () => { setError("", inputOwner); setGlobalError(""); } : undefined}
@@ -2412,13 +2496,27 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
             ? history.data.historyNotice
             : undefined) ||
           (thread?.archived ? t("此对话已归档，历史与草稿保留。") : undefined) ||
+          (isScheduledWaiting
+            ? (thread?.scheduledWaiting?.reason?.trim() || t("可直接输入回复继续，或结束本次等待"))
+            : undefined) ||
           (hasFailedFollowup && !runtime?.active && !draft.trim()
             ? hasRestorableFollowup
               ? t("上一条消息未启动，可点击上方「恢复到输入框」重新发送。")
               : t("上一条消息未启动或结果待核对，请先核对或收起上方回执。")
             : undefined)
         }
-      />
+      >
+        {isScheduledWaiting && (
+          <button
+            type="button"
+            className="composer-dismiss-waiting-btn"
+            disabled={dismissingWaiting}
+            onClick={() => void dismissScheduledWaiting()}
+          >
+            {t(dismissingWaiting ? "正在结束等待…" : "结束本次等待")}
+          </button>
+        )}
+      </ComposerFeedback>
       {chosenWorktree && worktreePending && <div className="conversation-worktree-choice">
         {chosenWorktree.reason && <span role="status">{chosenWorktree.reason}</span>}
         {codeResources.some(resource => (resource.worktreeOf || resource.id) === chosenWorktree.resourceId)

@@ -2,7 +2,7 @@
 // 主要引用方包括 `AgentHome.tsx`、`Settings.tsx` 和 `WorkroomConversation.tsx`。
 import type { UiMessage } from "./uiMessages";
 import { useUiLanguage } from "./UiLanguage";
-import {useState} from 'react';
+import {useEffect, useState} from 'react';
 import {createPortal} from 'react-dom';
 import {useConversationDock} from './ConversationDock';
 import {permissionOptions} from './ComposerPermissions';
@@ -236,6 +236,15 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
  const [denyNote, setDenyNote] = useState("");
  const [chosenModelId, setChosenModelId] = useState<string | undefined>(undefined);
  const [chosenDeleteConv, setChosenDeleteConv] = useState<boolean | undefined>(undefined);
+ const [chosenAuthority, setChosenAuthority] = useState<
+   Partial<{ mode: "ask" | "auto" | "full"; write: boolean; execute: boolean }> | undefined
+ >(undefined);
+ useEffect(() => {
+   setDenyNote("");
+   setChosenModelId(undefined);
+   setChosenDeleteConv(undefined);
+   setChosenAuthority(undefined);
+ }, [row.id, row.fingerprint]);
  const detail=useQuery<Request>({queryKey:['permission-request',row.id,row.state,row.fingerprint],queryFn:()=>api(`/api/v2/permissions/${row.id}`),enabled});
  // 详情查询独立于列表轮询，三项身份都匹配后才开放批准，以免列表已经更新而用户确认了旧动作。
  const checked=detail.data?.fingerprint===row.fingerprint && detail.data?.sessionId===row.sessionId && detail.data?.runId===row.runId;
@@ -321,9 +330,18 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
        enabled?: boolean;
        deleteConversation?: boolean;
        conversationId?: string | null;
+       timing?: {
+         frequency?: string;
+         eventTopic?: string;
+         timezone?: string;
+         time?: string;
+         date?: string;
+         weekday?: number;
+       };
        timingSummary?: string;
        targetLabel?: string;
        targetPath?: string | null;
+       hasProject?: boolean;
        modelProfileId?: string | null;
        modelLabel?: string;
        authority?: { mode?: string; write?: boolean; execute?: boolean };
@@ -331,6 +349,33 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
      }
    : undefined;
  const canPickScheduleModel = kind === "scheduled-task-create" && row.state === "pending";
+ const scheduledHasProject = typeof scheduledAction?.hasProject === "boolean"
+   ? scheduledAction.hasProject
+   : Boolean(
+       scheduledAction?.targetPath &&
+       (!scheduledAction.targetLabel || !scheduledAction.targetLabel.startsWith("普通会话")),
+     );
+ const defaultScheduleAuthMode: "ask" | "auto" | "full" =
+   scheduledAction?.authority?.mode === "auto" || scheduledAction?.authority?.mode === "full"
+     ? scheduledAction.authority.mode
+     : "ask";
+ const selectedScheduleAuthMode: "ask" | "auto" | "full" = chosenAuthority?.mode ?? defaultScheduleAuthMode;
+ const selectedScheduleAuthWrite = scheduledHasProject
+   ? (chosenAuthority?.write ?? Boolean(scheduledAction?.authority?.write))
+   : false;
+ const selectedScheduleAuthExecute = scheduledHasProject
+   ? (chosenAuthority?.execute ?? Boolean(scheduledAction?.authority?.execute))
+   : false;
+ const effectiveScheduleAuthority = {
+   mode: selectedScheduleAuthMode,
+   write: scheduledHasProject ? selectedScheduleAuthWrite : false,
+   execute: scheduledHasProject ? selectedScheduleAuthExecute : false,
+ };
+ const scheduleTimingDisplay = scheduledAction?.timing?.frequency === "event"
+   ? (scheduledAction.timing.eventTopic?.trim()
+       ? t("事件触发 · {topic}", { topic: scheduledAction.timing.eventTopic.trim() })
+       : t("外部事件 / 手动触发"))
+   : (scheduledAction?.timingSummary?.trim() || "");
  const canToggleDeleteConv = kind === "scheduled-task-delete" && row.state === "pending" && !!scheduledAction?.conversationId;
  const effectiveDeleteConv = chosenDeleteConv !== undefined ? chosenDeleteConv : (scheduledAction?.deleteConversation ?? true);
  const modelsQuery = useQuery<{
@@ -616,10 +661,10 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
         <dd><strong>{scheduledAction.title}</strong></dd>
       </div>
     )}
-    {scheduledAction.timingSummary && (
+    {scheduleTimingDisplay && (
       <div className="schedule-approval-item">
         <dt>{t("触发时间")}</dt>
-        <dd>{scheduledAction.timingSummary}</dd>
+        <dd>{scheduleTimingDisplay}</dd>
       </div>
     )}
     <div className="schedule-approval-item">
@@ -653,19 +698,70 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
         )}
       </dd>
     </div>
-    {scheduledAction.authority && (
+    {(canPickScheduleModel || scheduledAction.authority) && (
       <div className="schedule-approval-item">
         <dt>{t("权限上限")}</dt>
         <dd>
-          {(() => {
-            const modeEntry = permissionOptions.find(([id]) => id === scheduledAction.authority?.mode);
-            const modeText = modeEntry ? t(modeEntry[1]) : (scheduledAction.authority?.mode || "");
-            return [
-              modeText,
-              t(scheduledAction.authority?.write ? "允许写入" : "只读"),
-              t(scheduledAction.authority?.execute ? "允许命令" : "禁止命令"),
-            ].filter(Boolean).join(" · ");
-          })()}
+          {canPickScheduleModel ? (
+            <div className="schedule-approval-authority">
+              <select
+                className="schedule-approval-model-select"
+                aria-label={t("权限上限")}
+                disabled={busy}
+                value={selectedScheduleAuthMode}
+                onChange={e =>
+                  setChosenAuthority(old => ({
+                    ...old,
+                    mode: e.target.value as "ask" | "auto" | "full",
+                  }))
+                }
+              >
+                {permissionOptions.map(([id, label]) => (
+                  <option key={id} value={id}>{t(label)}</option>
+                ))}
+              </select>
+              {scheduledHasProject ? (
+                <div className="schedule-approval-auth-checks">
+                  <label className="schedule-approval-checkbox">
+                    <input
+                      type="checkbox"
+                      checked={selectedScheduleAuthWrite}
+                      disabled={busy}
+                      onChange={e =>
+                        setChosenAuthority(old => ({ ...old, write: e.target.checked }))
+                      }
+                    />
+                    <span>{t("允许写文件")}</span>
+                  </label>
+                  <label className="schedule-approval-checkbox">
+                    <input
+                      type="checkbox"
+                      checked={selectedScheduleAuthExecute}
+                      disabled={busy}
+                      onChange={e =>
+                        setChosenAuthority(old => ({ ...old, execute: e.target.checked }))
+                      }
+                    />
+                    <span>{t("允许运行命令")}</span>
+                  </label>
+                </div>
+              ) : (
+                <small className="schedule-approval-auth-note">
+                  {t("独立会话无项目写盘范围；档位控制 MCP/插件与工具审批")}
+                </small>
+              )}
+            </div>
+          ) : (
+            (() => {
+              const modeEntry = permissionOptions.find(([id]) => id === scheduledAction.authority?.mode);
+              const modeText = modeEntry ? t(modeEntry[1]) : (scheduledAction.authority?.mode || "");
+              return [
+                modeText,
+                t(scheduledAction.authority?.write ? "允许写入" : "只读"),
+                t(scheduledAction.authority?.execute ? "允许命令" : "禁止命令"),
+              ].filter(Boolean).join(" · ");
+            })()
+          )}
         </dd>
       </div>
     )}
@@ -731,7 +827,12 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
             'allow',
             undefined,
             canPickScheduleModel
-              ? { modelProfileId: selectedScheduleModelId || null }
+              ? {
+                  overrides: {
+                    modelProfileId: selectedScheduleModelId || null,
+                    authority: effectiveScheduleAuthority,
+                  },
+                }
               : canToggleDeleteConv
                 ? { deleteConversation: effectiveDeleteConv }
                 : undefined,
@@ -809,7 +910,7 @@ function RequestDetails({row,busy,onDecide}:{row:Request;busy:boolean;onDecide:(
       <small className="permission-review-meta">{t(reviewerLabel(row.reviewer))}</small>
     </summary>
     <div className="permission-review-body">
-      <RequestAction row={row} enabled={open} busy={busy} onDecide={onDecide}/>
+      <RequestAction key={`${row.id}:${row.fingerprint}`} row={row} enabled={open} busy={busy} onDecide={onDecide}/>
     </div>
   </details>;
 }
@@ -832,7 +933,7 @@ export function ComposerApproval({row,refetch}:{row:Request;refetch:()=>Promise<
    || actionKind === "plugin-enable"
  );
  const content=<section className={"composer-question composer-approval" + (isCompactApproval ? " composer-approval-schedule" : "")} role="group" aria-label={t("安全批准请求")} aria-live="polite">
-  <RequestAction row={row} enabled busy={!!busy} onDecide={decide} composer/>
+  <RequestAction key={`${row.id}:${row.fingerprint}`} row={row} enabled busy={!!busy} onDecide={decide} composer/>
   {error&&<p role="alert">{error}</p>}
  </section>;
  return dock?.owner===row.sessionId ? createPortal(content,dock.approval) : content;

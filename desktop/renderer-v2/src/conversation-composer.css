@@ -25,6 +25,18 @@
   background:transparent;color:var(--conversation-failed);opacity:.75;cursor:pointer;
 }
 .restored-legacy .composer-error-dismiss:hover{opacity:1;background:var(--danger-subtle)}
+.restored-legacy .composer-dismiss-waiting-btn{
+  display:inline-flex;align-items:center;justify-content:center;flex:none;
+  height:22px;padding:0 9px;border:1px solid var(--warning-border);border-radius:var(--radius-full);
+  background:var(--warning-subtle);color:var(--warning-text);
+  font-size:var(--text-2xs);font-weight:600;line-height:1;white-space:nowrap;cursor:pointer;
+  transition:background-color var(--dur-fast) var(--ease-standard),border-color var(--dur-fast) var(--ease-standard),opacity var(--dur-fast) var(--ease-standard);
+}
+.restored-legacy .composer-dismiss-waiting-btn:hover:enabled{
+  background:var(--bg-hover);border-color:var(--border-strong);color:var(--fg-default);
+}
+.restored-legacy .composer-dismiss-waiting-btn:disabled{opacity:.6;cursor:default}
+.restored-legacy .composer-dismiss-waiting-btn:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
 .composer-scroll-bottom{
   position:absolute;top:-17px;left:50%;transform:translateX(-50%);z-index:var(--z-sticky);
   display:grid;place-items:center;width:34px;height:34px;padding:0;

@@ -290,7 +290,11 @@ def prepare(record, ident, sv):
     if not any(resource["id"] == actual["id"] and resource["permission"] == "read" for resource in scope["resources"]):
         raise W.Problem("schedule_access_revoked", "会话执行范围无法核对，未发送", 403)
     route = f"/api/v2/conversations/threads/{ident}/send"
-    body = dict(text=plan["instructions"], crew="l0", expectedScopeRevision=scope["revision"])
+    text = plan["instructions"]
+    event_block = record.get("eventBlock")
+    if isinstance(event_block, str) and event_block.strip():
+        text = f"{event_block.strip()}\n\n{text}"
+    body = dict(text=text, crew="l0", expectedScopeRevision=scope["revision"])
     execution = dict(authority=authority, projectId=project_id, path=actual["path"], resourceId=actual["id"],
                      checkoutConversationId=current.get("checkoutConversationId"),
                      **({"model": model_summary} if model_summary else {}))

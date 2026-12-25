@@ -698,12 +698,20 @@ export interface WorktreeDiffSummary {
   branch?: string;
   files?: ({ status: string; path: string; })[];
 }
+export interface ScheduledWaiting {
+  planId: string;
+  runId?: string | null;
+  activeRunId?: string | null;
+  reasonCode?: string | null;
+  reason?: string | null;
+}
 export interface Conversation {
   id: string;
   title: string;
   workspaceId: null;
   projectId: string | null;
   scheduledPlanId?: string;
+  scheduledWaiting?: ScheduledWaiting | null;
   archived?: boolean;
   deletionPending?: boolean;
   pinned?: boolean;

@@ -43,6 +43,7 @@ def conversation_route(
                     "handoffFrom",
                     "subtaskOf",
                     "scheduledPlanId",
+                    "scheduledWaiting",
                     "eventCursor",
                     "engineBinding",
                     "reworkCount",
@@ -368,6 +369,14 @@ def conversation_route(
     if len(parts) == 2 and method == "GET":
         rows = []
         data=_wb().registry()
+        has_scheduled = any(
+            item.get("projectless") and item.get("scheduledPlanId")
+            for item in data["threads"].values()
+        )
+        waiting_by_plan = {}
+        if has_scheduled:
+            from .. import scheduled_tasks
+            waiting_by_plan = scheduled_tasks.waiting_map(sv)
         for item in data["threads"].values():
             if not item.get("projectless"):
                 continue
@@ -375,12 +384,14 @@ def conversation_route(
             from ..discussions import event_cursor
 
             counted = event_cursor(d) if d else None
+            plan_id = item.get("scheduledPlanId")
             rows.append(
                 public(
                     dict(
                         item,
                         projectName=data.get('projects',{}).get(item.get('projectId'),{}).get('name'),
                         eventCursor=counted,
+                        scheduledWaiting=waiting_by_plan.get(plan_id) if plan_id else None,
                         runtime=_wb().RT.status(d)
                         if d
                         else {"state": "unknown", "active": False},
@@ -390,6 +401,29 @@ def conversation_route(
         return 200, {
             "threads": sorted(rows, key=lambda row: row.get("created", 0), reverse=True)
         }
+    if len(parts) == 3 and method == "GET":
+        data = _wb().registry()
+        item = data["threads"].get(parts[2])
+        if not item or not item.get("projectless"):
+            raise _wb().Problem("not_found", "对话不存在", 404)
+        d = None if item.get("deletionPending") else sv._resolve_sid(item["id"])
+        from ..discussions import event_cursor
+
+        counted = event_cursor(d) if d else None
+        plan_id = item.get("scheduledPlanId")
+        waiting_info = None
+        if plan_id:
+            from .. import scheduled_tasks
+            waiting_info = scheduled_tasks.waiting_for_plan(plan_id, sv)
+        return 200, public(
+            dict(
+                item,
+                projectName=data.get("projects", {}).get(item.get("projectId"), {}).get("name"),
+                eventCursor=counted,
+                scheduledWaiting=waiting_info,
+                runtime=_wb().RT.status(d) if d else {"state": "unknown", "active": False},
+            )
+        )
     if len(parts) == 2 and method == "POST":
         from .. import permissions
         initial_permissions = None if managed_child else permissions.new_chat_profile(b)

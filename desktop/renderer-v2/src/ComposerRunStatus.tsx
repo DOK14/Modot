@@ -239,7 +239,7 @@ export function presentRunStatus({ runtime, end, events, runtimeReadFailed, awai
       : { kind: "failed", label: "本轮运行失败", detail: endWhy };
   }
   if (phase === "interrupted") return { kind: "waiting", label: "本轮已中断", detail: endWhy };
-  if (phase === "needs_human") return { kind: "waiting", label: "等待回应" };
+  if (phase === "needs_human" || phase === "waiting_human") return { kind: "waiting", label: "等待回应" };
   if (phase === "stuck") return { kind: "failed", label: "本轮执行受阻", detail: endWhy };
   if (phase === "budget") return { kind: "waiting", label: "本轮达到运行上限", detail: endWhy };
   if (end) return unconfirmed;
@@ -274,7 +274,9 @@ export function formatStatusSummary(status: Status, elapsedSec: number | undefin
   return parts.join(" · ");
 }
 
-export function ComposerFeedback({ runtime, end, events, runtimeReadFailed, awaitingApproval, interjectionHandoff, sendFeedback, idleHint, error, onDismissError, notice, canResumeRun, resumingRun, children }: RunFacts & {
+export function ComposerFeedback({ runtime, end, events, runtimeReadFailed, awaitingApproval, interjectionHandoff, forceWaitingStatus, suppressWaitingStatus, sendFeedback, idleHint, error, onDismissError, notice, canResumeRun, resumingRun, children }: RunFacts & {
+  forceWaitingStatus?: boolean;
+  suppressWaitingStatus?: boolean;
   sendFeedback: string;
   idleHint: boolean;
   error?: string;
@@ -293,7 +295,22 @@ export function ComposerFeedback({ runtime, end, events, runtimeReadFailed, awai
   const transientWaiting = status?.kind === "waiting" && (
     status.label === unconfirmed.label || status.label === "正在停止" || status.label === "等待后台结果"
   );
-  const visibleStatus = status && status.kind !== "running" && !transientWaiting ? status : undefined;
+  const baseVisibleStatus = status && status.kind !== "running" && !transientWaiting ? status : undefined;
+  const staleWaitingApproval = Boolean(
+    !runtime?.active &&
+    !awaitingApproval &&
+    baseVisibleStatus?.kind === "waiting" &&
+    baseVisibleStatus.label === "等待批准",
+  );
+  const isSuppressibleWaiting = Boolean(
+    baseVisibleStatus?.kind === "waiting" &&
+    (baseVisibleStatus.label === "等待回应" || staleWaitingApproval),
+  );
+  const visibleStatus = suppressWaitingStatus && isSuppressibleWaiting
+    ? undefined
+    : forceWaitingStatus && (!baseVisibleStatus || staleWaitingApproval)
+      ? { kind: "waiting" as const, label: "等待回应" as const }
+      : baseVisibleStatus;
   const liveStartedAtMs = runtime?.active && !end ? visibleStatus?.startedAtMs : undefined;
   const [elapsedSec, setElapsedSec] = useState<number | undefined>(() =>
     liveStartedAtMs !== undefined ? Math.max(0, Math.floor((Date.now() - liveStartedAtMs) / 1000)) : undefined,

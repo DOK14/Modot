@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent, type RefObject } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, APIError, loadJSON, queryString, saveJSON } from "./client";
+import { isScheduleActiveRunError } from "./ArchiveDeleteDialog";
 import { useCliEngines } from "./cliEnginesApi";
 import { permissionOptions } from "./ComposerPermissions";
 import type { Conversation, ConversationScope, Project } from "./generated";
@@ -13,7 +14,7 @@ import "./scheduled-tasks-preview.css";
 
 const base = "/api/v2/scheduled-tasks";
 const schedulesKey = ["scheduled-tasks"] as const;
-const frequencies = { once: "单次", daily: "每天", weekly: "每周" } as const;
+const frequencies = { once: "单次", daily: "每天", weekly: "每周", event: "外部事件触发" } as const;
 const weekdays = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"] as const;
 const states = {
   queued: "待分派", dispatching: "正在分派", running: "运行中", waiting: "待回应",
@@ -24,7 +25,8 @@ const dispatchStates = {
   queued: "已领取，等待分派", sending: "正在分派", accepted: "已分派", rejected: "分派失败",
   not_dispatched: "未分派", unknown: "分派待核对",
 } as const;
-const sources = { scheduled: "按计划", manual: "立即运行", catch_up: "补跑" } as const;
+const sources = { scheduled: "按计划", manual: "立即运行", catch_up: "补跑", event: "事件触发" } as const;
+const EVENT_TOPIC_RE = /^[A-Za-z0-9._:/-]+$/;
 const localZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
 const timeZones = [...new Set([localZone, "UTC", "Asia/Hong_Kong", ...Intl.supportedValuesOf("timeZone")])];
 
@@ -34,7 +36,14 @@ type Limits = { mode: PermissionMode; write: boolean; execute: boolean };
 type PlanModelSummary = { profileId?: string; name?: string; model?: string; providerName?: string };
 type ModelOption = { id: string; name: string; model: string; provider_name?: string; has_key?: boolean };
 type ModelsSnapshot = { main?: string; profiles?: ModelOption[]; effective?: { main?: { model?: string; name?: string } }; error?: string };
-type Timing = { frequency: keyof typeof frequencies; timezone: string; time: string; date?: string; weekday?: number };
+type Timing = {
+  frequency: keyof typeof frequencies;
+  timezone?: string;
+  time?: string;
+  date?: string;
+  weekday?: number;
+  eventTopic?: string;
+};
 type Target = { projectId: string | null; resourceId?: string; checkoutConversationId?: string | null };
 type PlanFields = { title: string; instructions: string; timing: Timing };
 type Plan = PlanFields & {
@@ -74,22 +83,33 @@ const runKey = (planId: string, runId: string) => [...schedulesKey, planId, "run
 const manualKey = (planId: string) => "scheduled-manual:" + planId;
 const message = (error: Error | null) => error?.message ?? "";
 
-function dateTime(at: number, timezone: string, locale: Locale) {
+function dateTime(at: number, timezone: string | undefined, locale: Locale) {
+  const zone = timezone?.trim() || localZone;
   const options = {
     year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
     hourCycle: "h23", timeZoneName: "shortOffset",
   } as const;
   try {
-    return new Intl.DateTimeFormat(locale, { ...options, timeZone: timezone }).format(at * 1000);
+    return new Intl.DateTimeFormat(locale, { ...options, timeZone: zone }).format(at * 1000);
   } catch {
     return new Intl.DateTimeFormat(locale, { ...options, timeZone: "UTC" }).format(at * 1000);
   }
+}
+
+export function eventTimingLabel(timing: Pick<Timing, "eventTopic">, t: UiTranslator) {
+  const topic = (timing.eventTopic ?? "").trim();
+  return topic ? t("事件触发 · {topic}", { topic }) : t("外部事件 / 手动触发");
+}
+
+function sourceLabel(source: string, t: UiTranslator) {
+  return Object.hasOwn(sources, source) ? t(sources[source as keyof typeof sources]) : source;
 }
 
 export function nextRunLabel(plan: Plan, locale: Locale = "zh-CN") {
   const t = translator(locale);
   if (plan.bindingPending) return t("会话待恢复");
   if (!plan.enabled) return t("已暂停");
+  if (plan.timing.frequency === "event") return eventTimingLabel(plan.timing, t);
   return plan.nextRunAt === null ? t("无后续触发") : dateTime(plan.nextRunAt, plan.timing.timezone, locale);
 }
 
@@ -125,7 +145,7 @@ function initialTiming(): Timing {
   tomorrow.setDate(tomorrow.getDate() + 1);
   const date = [tomorrow.getFullYear(), tomorrow.getMonth() + 1, tomorrow.getDate()]
     .map(value => String(value).padStart(2, "0")).join("-");
-  return { frequency: "daily", date, time: "09:00", timezone: localZone, weekday: 1 };
+  return { frequency: "daily", date, time: "09:00", timezone: localZone, weekday: 1, eventTopic: "" };
 }
 
 function LimitsSummary({ limits }: { limits: Limits }) {
@@ -142,10 +162,19 @@ function PlanForm({
   onSave: (body: SavePlan) => void; onReload: () => void; onCancel: () => void;
 }) {
   const { t } = useUiLanguage();
-  const [fields, setFields] = useState<PlanFields>(() => ({
-    title: plan?.title ?? "", instructions: plan?.instructions ?? "",
-    timing: { ...initialTiming(), ...plan?.timing },
-  }));
+  const [fields, setFields] = useState<PlanFields>(() => {
+    const baseTiming = initialTiming();
+    return {
+      title: plan?.title ?? "", instructions: plan?.instructions ?? "",
+      timing: {
+        ...baseTiming,
+        ...plan?.timing,
+        time: plan?.timing.time ?? baseTiming.time,
+        timezone: plan?.timing.timezone || baseTiming.timezone,
+        eventTopic: plan?.timing.eventTopic ?? "",
+      },
+    };
+  });
   const [destination, setDestination] = useState(() => ({
     projectId: plan?.target.projectId ?? "", resourceId: plan?.target.resourceId ?? "",
     worktree: !!plan?.target.checkoutConversationId, owner: plan?.target.checkoutConversationId ?? "",
@@ -207,11 +236,22 @@ function PlanForm({
   const canSetMode = permissionOptions.findIndex(([id]) => id === limits.mode) <= maxMode;
   const canWrite = !destination.projectId || root?.write === true;
   const canExecute = !destination.projectId || root?.execute === true;
+  const isEventTiming = fields.timing.frequency === "event";
+  const trimmedEventTopic = (fields.timing.eventTopic ?? "").trim();
+  const eventTopicInvalid = isEventTiming && trimmedEventTopic.length > 0 &&
+    (trimmedEventTopic.length > 120 || !EVENT_TOPIC_RE.test(trimmedEventTopic));
+  const timingReady = isEventTiming
+    ? !eventTopicInvalid
+    : Boolean(
+        fields.timing.time &&
+        (fields.timing.timezone ?? "").trim() &&
+        (fields.timing.frequency !== "once" || fields.timing.date),
+      );
   const confirmKey = JSON.stringify([profile?.revision, root?.path, checkout?.id, checkout?.path, modelProfileId]);
   const checked = confirmation === confirmKey;
   const ready = !!(profile && !stale && !locationIssue && !modelMissing && canSetMode &&
     (!limits.write || canWrite) && (!limits.execute || canExecute) && fields.title.trim() &&
-    fields.instructions.trim() && fields.timing.time && fields.timing.timezone.trim());
+    fields.instructions.trim() && timingReady);
   const safeUpdate = (update: () => void) => { setConfirmation(""); update(); };
   const setTiming = (patch: Partial<Timing>) => safeUpdate(() => setFields(old => ({ ...old, timing: { ...old.timing, ...patch } })));
   const setLocation = (next: typeof destination) => safeUpdate(() => {
@@ -223,11 +263,24 @@ function PlanForm({
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!ready || !checked || !profile || busy) return;
-    const { frequency, time, timezone, date, weekday } = fields.timing;
+    const { frequency, time, timezone, date, weekday, eventTopic } = fields.timing;
+    const cleanZone = (timezone || localZone).trim() || localZone;
+    const cleanTopic = (eventTopic ?? "").trim();
+    const timingPayload: Timing = frequency === "event"
+      ? {
+          frequency: "event",
+          timezone: cleanZone,
+          ...(cleanTopic ? { eventTopic: cleanTopic } : {}),
+        }
+      : {
+          frequency,
+          time: time || "09:00",
+          timezone: cleanZone,
+          ...(frequency === "once" ? { date } : frequency === "weekly" ? { weekday } : {}),
+        };
     onSave({
       title: fields.title.trim(), instructions: fields.instructions.trim(),
-      timing: { frequency, time, timezone: timezone.trim(),
-        ...(frequency === "once" ? { date } : frequency === "weekly" ? { weekday } : {}) },
+      timing: timingPayload,
       target: destination.projectId ? {
         projectId: destination.projectId, resourceId: destination.resourceId,
         ...(destination.worktree ? { checkoutConversationId: destination.owner } : {}),
@@ -253,20 +306,33 @@ function PlanForm({
           onChange={event => setTiming({ frequency: event.target.value as Timing["frequency"] })}>
           {Object.entries(frequencies).map(([value, label]) => <option value={value} key={value}>{t(label)}</option>)}
         </select></label>
-        {fields.timing.frequency === "weekly" && <label>{t("星期")}<select value={fields.timing.weekday}
-          onChange={event => setTiming({ weekday: Number(event.target.value) })}>
-          {weekdays.map((day, index) => <option key={day} value={index}>{t(day)}</option>)}
-        </select></label>}
-        {fields.timing.frequency === "once" && <label>{t("日期")}<input type="date" required value={fields.timing.date}
-          onChange={event => setTiming({ date: event.target.value })}/></label>}
-        <label>{t("时间")}<input type="time" step={1} required value={fields.timing.time}
-          onChange={event => setTiming({ time: event.target.value })}/></label>
-        <label>{t("时区")}<input list="schedule-timezones" required value={fields.timing.timezone}
-          onChange={event => setTiming({ timezone: event.target.value })}/></label>
-        <datalist id="schedule-timezones">
-          {timeZones.map(zone => <option key={zone} value={zone}/>)}
-        </datalist>
+        {isEventTiming ? (
+          <label>{t("事件主题（可选）")}<input maxLength={120} placeholder="task.completed"
+            value={fields.timing.eventTopic ?? ""}
+            onChange={event => setTiming({ eventTopic: event.target.value })}/></label>
+        ) : (
+          <>
+            {fields.timing.frequency === "weekly" && <label>{t("星期")}<select value={fields.timing.weekday ?? 1}
+              onChange={event => setTiming({ weekday: Number(event.target.value) })}>
+              {weekdays.map((day, index) => <option key={day} value={index}>{t(day)}</option>)}
+            </select></label>}
+            {fields.timing.frequency === "once" && <label>{t("日期")}<input type="date" required value={fields.timing.date ?? ""}
+              onChange={event => setTiming({ date: event.target.value })}/></label>}
+            <label>{t("时间")}<input type="time" step={1} required value={fields.timing.time ?? "09:00"}
+              onChange={event => setTiming({ time: event.target.value })}/></label>
+            <label>{t("时区")}<input list="schedule-timezones" required value={fields.timing.timezone ?? localZone}
+              onChange={event => setTiming({ timezone: event.target.value })}/></label>
+            <datalist id="schedule-timezones">
+              {timeZones.map(zone => <option key={zone} value={zone}/>)}
+            </datalist>
+          </>
+        )}
       </div>
+      {isEventTiming && (
+        eventTopicInvalid
+          ? <p role="alert">{t("事件主题仅支持字母、数字及 . _ : / -，长度不超过 120 个字符。")}</p>
+          : <p className="schedule-preview-meta">{t("可通过本机 POST /api/v2/events/trigger 主动唤醒执行，留空则支持按计划 ID 触发。")}</p>
+      )}
       <div className="schedule-preview-fields">
         <label>{t("归属")}<select value={destination.projectId} disabled={!!plan} onChange={event => {
           const selected = projects.find(item => item.id === event.target.value);
@@ -334,7 +400,7 @@ function PlanForm({
         <p role="alert">{t("权限上限超出当前授权，请调整后确认。")}</p>}
       <p className="schedule-preview-meta">{t("每次分派都会重新核对当前权限。")} {limits.mode === "full" && t("完全访问会跳过常规审批。")}</p>
       <label className="schedule-preview-confirm"><input type="checkbox" checked={checked} disabled={!ready}
-        onChange={event => setConfirmation(event.target.checked ? confirmKey : "")}/>{t("确认执行时间、工作目录和权限上限")}</label>
+        onChange={event => setConfirmation(event.target.checked ? confirmKey : "")}/>{t(isEventTiming ? "确认触发条件、工作目录和权限上限" : "确认执行时间、工作目录和权限上限")}</label>
     </fieldset>
     <div className="schedule-preview-actions">
       <button type="submit" className="schedule-preview-primary" disabled={busy || !ready || !checked}>
@@ -372,6 +438,7 @@ export function ScheduledTasks({ active, planRequest, returnLabel, onReturn, onO
   const [deleteTarget, setDeleteTarget] = useState<Plan | undefined>();
   const [deleteConversation, setDeleteConversation] = useState(true);
   const [deleteError, setDeleteError] = useState("");
+  const [deleteForceStopAvailable, setDeleteForceStopAvailable] = useState(false);
   const performing = useRef(false);
   const activeRef = useRef(active);
   activeRef.current = active;
@@ -463,7 +530,15 @@ export function ScheduledTasks({ active, planRequest, returnLabel, onReturn, onO
     });
   }
 
-  function confirmDeletePlan() {
+  function dismissWaiting(current: Plan) {
+    void perform(async () => {
+      await api<{ ok: boolean; dismissed: number }>(planPath(current.id) + "/dismiss-waiting", {}, true);
+      setNotice("已结束本次等待");
+      void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+    });
+  }
+
+  function confirmDeletePlan(forceStop = false) {
     const current = deleteTarget;
     if (!current || performing.current) return;
     performing.current = true;
@@ -471,11 +546,23 @@ export function ScheduledTasks({ active, planRequest, returnLabel, onReturn, onO
     setDeleteError("");
     setError(undefined);
     setNotice("");
+    const latestRevision = plans.data?.plans.find(item => item.id === current.id)?.revision ?? current.revision;
     void (async () => {
       try {
+        const payload: {
+          confirm: true;
+          expectedRevision: number;
+          deleteConversation: boolean;
+          forceStop?: boolean;
+        } = {
+          confirm: true,
+          expectedRevision: latestRevision,
+          deleteConversation,
+        };
+        if (forceStop) payload.forceStop = true;
         const res = await api<{ ok: boolean; deleted: string; conversationDeleted?: boolean; conversationCleanupError?: string | null }>(
           planPath(current.id) + "/delete",
-          { confirm: true, expectedRevision: current.revision, deleteConversation },
+          payload,
           true,
         );
         const remaining = (plans.data?.plans ?? []).filter(item => item.id !== current.id);
@@ -483,6 +570,7 @@ export function ScheduledTasks({ active, planRequest, returnLabel, onReturn, onO
           old ? { ...old, plans: old.plans.filter(item => item.id !== current.id) } : old,
         );
         setDeleteTarget(undefined);
+        setDeleteForceStopAvailable(false);
         goTo({ page: "plan", planId: remaining[0]?.id ?? "" });
         setNotice(res.conversationDeleted ? "计划与关联定时会话已删除" : "计划已删除");
         if (res.conversationCleanupError) {
@@ -492,6 +580,9 @@ export function ScheduledTasks({ active, planRequest, returnLabel, onReturn, onO
         void queryClient.invalidateQueries({ queryKey: ["conversations"] });
         void queryClient.invalidateQueries({ queryKey: ["local-storage"] });
       } catch (cause) {
+        if (isScheduleActiveRunError(cause)) {
+          setDeleteForceStopAvailable(true);
+        }
         setDeleteError(cause instanceof Error ? cause.message : String(cause));
         void queryClient.invalidateQueries({ queryKey: schedulesKey });
       } finally {
@@ -532,6 +623,31 @@ export function ScheduledTasks({ active, planRequest, returnLabel, onReturn, onO
     });
   }
 
+  const deleteTargetThread = deleteTarget?.conversationId
+    ? destinations.conversations.find(item => item.id === deleteTarget.conversationId)
+    : undefined;
+  const deleteTargetRunning = Boolean(
+    deleteTarget && (
+      deleteTargetThread?.runtime?.active ||
+      (deleteTarget.id === planId &&
+        (history.data?.runs ?? []).some(
+          item => item.state === "running" || item.state === "dispatching" || item.state === "queued",
+        ))
+    ),
+  );
+  const showForceStopDelete = Boolean(
+    deleteTarget && (deleteForceStopAvailable || deleteTargetRunning || isScheduleActiveRunError(deleteError)),
+  );
+  const selectedPlanThread = plan?.conversationId
+    ? destinations.conversations.find(item => item.id === plan.conversationId)
+    : undefined;
+  const planHasWaitingRun = Boolean(
+    plan &&
+    !selectedPlanThread?.runtime?.active &&
+    (Boolean(selectedPlanThread?.scheduledWaiting) ||
+      (history.data?.runs ?? []).some(item => item.state === "waiting")),
+  );
+
   return <section className="scheduled-tasks-preview" aria-labelledby="schedule-heading">
     <header className="schedule-preview-header">
       <h1 id="schedule-heading">{t("定时任务")}</h1>
@@ -567,7 +683,7 @@ export function ScheduledTasks({ active, planRequest, returnLabel, onReturn, onO
             {runView.error && <p role="alert">{message(runView.error)} <button type="button" onClick={() => void runView.refetch()}>{t("重试")}</button></p>}
             {!run && !runView.error && <p role="status">{t("正在读取运行详情…")}</p>}
             {run && <>
-              <p className="schedule-preview-meta">{t(sources[run.source])} · {dateTime(run.scheduledAt ?? run.triggeredAt, run.plan.timing.timezone, locale)} · {t("计划版本 {revision}", { revision: run.planRevision })}</p>
+              <p className="schedule-preview-meta">{sourceLabel(run.source, t)} · {dateTime(run.scheduledAt ?? run.triggeredAt, run.plan.timing.timezone, locale)} · {t("计划版本 {revision}", { revision: run.planRevision })}</p>
               <article className="schedule-preview-message">
                 <h3 data-outcome={run.state}>{t(states[run.state] ?? states.unknown)}</h3>
                 <p>{t(dispatchStates[run.dispatchState] ?? dispatchStates.unknown)}</p>
@@ -580,12 +696,19 @@ export function ScheduledTasks({ active, planRequest, returnLabel, onReturn, onO
                 <p className="schedule-preview-meta">{t("任务模型")}：{modelSummaryLabel(run.execution?.model ?? run.plan.model, t)}</p>
                 <p className="schedule-preview-meta"><LimitsSummary limits={run.execution?.authority ?? run.plan.authority}/></p>
               </article>
-              {run.conversationId && <button type="button" className="schedule-preview-primary"
-                onClick={() => {
-                  const destination = run.state === "waiting" || run.state === "running"
-                    ? run.activeRunId ?? run.runId : run.runId;
-                  if (run.conversationId) onOpenConversation(run.conversationId, destination ?? undefined);
-                }}>{t("打开关联会话")}<UiIcon name="forward"/></button>}
+              <div className="schedule-preview-actions">
+                {run.conversationId && <button type="button" className="schedule-preview-primary"
+                  onClick={() => {
+                    const destination = run.state === "waiting" || run.state === "running"
+                      ? run.activeRunId ?? run.runId : run.runId;
+                    if (run.conversationId) onOpenConversation(run.conversationId, destination ?? undefined);
+                  }}>{t("打开关联会话")}<UiIcon name="forward"/></button>}
+                {(run.state === "waiting" || run.state === "unknown") && plan && (
+                  <button type="button" disabled={busy || plans.isError} onClick={() => dismissWaiting(plan)}>
+                    {t("结束本次等待")}
+                  </button>
+                )}
+              </div>
               {run.state === "missed" && plan && <>
                 <p className="schedule-preview-meta">{t("可按当前计划手动补跑最近一次错过的任务。")}</p>
                 <button type="button" disabled={busy || plans.isError} onClick={() => trigger(plan, run.id)}>{t("补跑此记录")}</button>
@@ -600,11 +723,34 @@ export function ScheduledTasks({ active, planRequest, returnLabel, onReturn, onO
             <dl className="schedule-preview-facts">
               <div><dt>{t("执行位置")}</dt><dd>{projectLabel(plan, destinations.projects, t)} · {t(plan.target.checkoutConversationId ? "工作树" : plan.target.projectId ? "项目原目录" : "独立会话目录")}</dd>
                 {plan.target.path && <small>{plan.target.path}</small>}</div>
-              <div><dt>{t("频率")}</dt><dd>{t(frequencies[plan.timing.frequency])} {plan.timing.frequency === "weekly" && t(weekdays[plan.timing.weekday ?? 0])} {plan.timing.time}</dd>
-                {plan.timing.date && <small><time dateTime={plan.timing.date}>
-                  {new Date(plan.timing.date + "T00:00:00Z").toLocaleDateString(locale, { dateStyle: "medium", timeZone: "UTC" })}
-                </time></small>}</div>
-              <div><dt>{t("下次运行")}</dt><dd>{nextRunLabel(plan, locale)}</dd><small>{plan.timing.timezone}</small></div>
+              <div>
+                <dt>{t(plan.timing.frequency === "event" ? "触发方式" : "频率")}</dt>
+                <dd>
+                  {plan.timing.frequency === "event"
+                    ? eventTimingLabel(plan.timing, t)
+                    : [
+                        t(frequencies[plan.timing.frequency] ?? frequencies.daily),
+                        plan.timing.frequency === "weekly" ? t(weekdays[plan.timing.weekday ?? 0]) : "",
+                        plan.timing.time ?? "",
+                      ].filter(Boolean).join(" ")}
+                </dd>
+                {plan.timing.frequency === "event" ? (
+                  <small>{t("按事件主题或计划 ID 唤醒")}</small>
+                ) : plan.timing.date ? (
+                  <small><time dateTime={plan.timing.date}>
+                    {new Date(plan.timing.date + "T00:00:00Z").toLocaleDateString(locale, { dateStyle: "medium", timeZone: "UTC" })}
+                  </time></small>
+                ) : null}
+              </div>
+              <div>
+                <dt>{t(plan.timing.frequency === "event" ? "唤醒状态" : "下次运行")}</dt>
+                <dd>{plan.timing.frequency === "event"
+                  ? t(plan.bindingPending ? "会话待恢复" : plan.enabled ? "等待事件唤醒" : "已暂停")
+                  : nextRunLabel(plan, locale)}</dd>
+                {plan.timing.frequency === "event"
+                  ? <small>{t("计划 ID")}：{plan.id}</small>
+                  : <small>{plan.timing.timezone || localZone}</small>}
+              </div>
               <div><dt>{t("任务模型")}</dt><dd>{modelSummaryLabel(plan.model, t)}</dd></div>
               <div><dt>{t("权限上限")}</dt><dd><LimitsSummary limits={plan.authority}/></dd></div>
             </dl>
@@ -615,8 +761,10 @@ export function ScheduledTasks({ active, planRequest, returnLabel, onReturn, onO
               <button type="button" disabled={busy || plans.isError || plan.bindingPending} onClick={() => goTo({ page: "form", plan })}>{t("编辑计划")}</button>
               {plan.conversationId && <button type="button" disabled={busy}
                 onClick={() => { if (plan.conversationId) onOpenConversation(plan.conversationId); }}>{t("打开定时会话")}<UiIcon name="forward"/></button>}
+              {planHasWaitingRun && <button type="button" disabled={busy || plans.isError}
+                onClick={() => dismissWaiting(plan)}>{t("结束本次等待")}</button>}
               <button type="button" className="schedule-preview-danger" disabled={busy || plans.isError}
-                onClick={() => { setDeleteConversation(true); setDeleteError(""); setDeleteTarget(plan); }}>{t("删除计划")}</button>
+                onClick={() => { setDeleteConversation(true); setDeleteError(""); setDeleteForceStopAvailable(false); setDeleteTarget(plan); }}>{t("删除计划")}</button>
             </div>
             <section className="schedule-preview-history" aria-labelledby="schedule-history-heading">
               <h3 id="schedule-history-heading">{t("运行历史")}</h3>
@@ -625,7 +773,7 @@ export function ScheduledTasks({ active, planRequest, returnLabel, onReturn, onO
               {history.data && (history.data.runs.length ? <ul>{history.data.runs.map(item => <li key={item.id}>
                 <button type="button" className="schedule-preview-history-row" disabled={busy} data-schedule-run-id={item.id}
                   onClick={() => goTo({ page: "run", planId, runId: item.id }, true)}>
-                  <span><strong>{dateTime(item.scheduledAt ?? item.triggeredAt, item.plan.timing.timezone, locale)}</strong> <small>{t(sources[item.source])}</small></span>
+                  <span><strong>{dateTime(item.scheduledAt ?? item.triggeredAt, item.plan.timing.timezone, locale)}</strong> <small>{sourceLabel(item.source, t)}</small></span>
                   <span data-outcome={item.state}>{t(states[item.state] ?? states.unknown)}</span>
                   <UiIcon name="forward"/>
                 </button>
@@ -644,15 +792,21 @@ export function ScheduledTasks({ active, planRequest, returnLabel, onReturn, onO
         title={t("删除定时任务")}
         ariaLabel={t("删除定时任务")}
         closeDisabled={busy}
-        onClose={() => { if (!busy) { setDeleteTarget(undefined); setDeleteError(""); } }}
+        onClose={() => { if (!busy) { setDeleteTarget(undefined); setDeleteError(""); setDeleteForceStopAvailable(false); } }}
         footer={
           <>
-            <Button variant="secondary" disabled={busy} onClick={() => { setDeleteTarget(undefined); setDeleteError(""); }}>
+            <Button variant="secondary" disabled={busy} onClick={() => { setDeleteTarget(undefined); setDeleteError(""); setDeleteForceStopAvailable(false); }}>
               {t("取消")}
             </Button>
-            <Button variant="danger" disabled={busy} loading={busy} onClick={confirmDeletePlan}>
-              {busy ? t("删除中…") : t("确认删除")}
-            </Button>
+            {showForceStopDelete ? (
+              <Button variant="danger" disabled={busy} loading={busy} onClick={() => confirmDeletePlan(true)}>
+                {busy ? t("正在停止并删除…") : t("停止并删除")}
+              </Button>
+            ) : (
+              <Button variant="danger" disabled={busy} loading={busy} onClick={() => confirmDeletePlan(false)}>
+                {busy ? t("删除中…") : t("确认删除")}
+              </Button>
+            )}
           </>
         }
       >
@@ -669,6 +823,12 @@ export function ScheduledTasks({ active, planRequest, returnLabel, onReturn, onO
           </label>
         )}
         <p>{t("不会删除你的项目源码文件夹或托管工作树；删除后无法恢复。")}</p>
+        {showForceStopDelete && !deleteError && (
+          <InlineAlert
+            tone="warning"
+            title={t("检测到该定时任务当前正在运行，点击「停止并删除」将先停止运行再彻底删除。")}
+          />
+        )}
         {deleteError && <InlineAlert tone="danger" title={deleteError} />}
       </UiDialog>
     )}

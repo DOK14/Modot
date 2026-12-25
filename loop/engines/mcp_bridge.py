@@ -861,8 +861,14 @@ def dispatch_mcp_call(auth_ctx: dict[str, Any], body: dict[str, Any], sv) -> dic
                 "title": str(args.get("title") or "").strip(),
                 "instructions": instructions,
                 "frequency": freq,
-                "time": t_str,
             }
+            if t_str or freq != "event":
+                mapped["time"] = t_str
+            event_topic = args.get("event_topic")
+            if event_topic is None:
+                event_topic = sched_obj.get("event_topic") if "event_topic" in sched_obj else sched_obj.get("eventTopic")
+            if event_topic is not None and str(event_topic).strip():
+                mapped["event_topic"] = str(event_topic).strip()
             for k in ("date", "weekday", "timezone", "enabled", "target_scope", "project_id", "use_current_worktree", "mode", "write", "execute"):
                 val = args.get(k) if k in args else sched_obj.get(k)
                 if val is not None:
