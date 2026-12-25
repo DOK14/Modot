@@ -3,6 +3,8 @@ import { useQuery } from "@tanstack/react-query";
 import { useUiLanguage } from "./UiLanguage";
 import { api, queryString, wsPath } from "./client";
 import type { WorkspaceBytePage, WorkspaceImagePreview, WorkspaceTextPage } from "./generated";
+import { isStreamableVideoPath, requestLinkedVideoTicket, type VideoStreamTicket } from "./mediaStream";
+import { VideoPlayer } from "./VideoPlayer";
 import "./conversation-record.css";
 
 type FilePage = WorkspaceTextPage | WorkspaceBytePage | WorkspaceImagePreview;
@@ -23,18 +25,77 @@ function hexRows(page: WorkspaceBytePage) {
   return rows.join("\n");
 }
 
-export function WorkroomFileReader({ workspace, path, visible }: {
-  workspace: string; path: string; visible: boolean;
+export function WorkroomFileReader({
+  workspace,
+  path,
+  visible,
+  conversationId,
+  resourceId,
+  scopeRevision,
+}: {
+  workspace: string;
+  path: string;
+  visible: boolean;
+  conversationId?: string;
+  resourceId?: string;
+  scopeRevision?: string;
 }) {
   const { t, locale } = useUiLanguage();
+  const canStreamVideo = !!conversationId && isStreamableVideoPath(path);
+  const [forceBytes, setForceBytes] = useState(false);
+  const [videoActivated, setVideoActivated] = useState(visible);
+  const [videoReloadNonce, setVideoReloadNonce] = useState(0);
+  const [videoTicket, setVideoTicket] = useState<VideoStreamTicket>();
+  const [videoLoading, setVideoLoading] = useState(false);
+  const [videoError, setVideoError] = useState("");
+  const videoMode = canStreamVideo && !forceBytes;
   const [cursor, setCursor] = useState({ positions: [first], revision: "", fromImage: false });
   const { offset, view } = cursor.positions.at(-1)!;
+
+  useEffect(() => {
+    if (visible) setVideoActivated(true);
+  }, [visible]);
+
+  useEffect(() => {
+    setForceBytes(false);
+    setVideoActivated(visible);
+    setVideoTicket(undefined);
+    setVideoError("");
+  }, [workspace, path, conversationId, resourceId, scopeRevision]);
+
+  useEffect(() => {
+    if (!videoMode || !videoActivated || !conversationId) return;
+    let active = true;
+    setVideoLoading(true);
+    setVideoError("");
+    requestLinkedVideoTicket({
+      conversationId,
+      path,
+      resourceId,
+      scopeRevision,
+    })
+      .then(result => {
+        if (!active) return;
+        setVideoTicket(result);
+        setVideoLoading(false);
+      })
+      .catch((reason: unknown) => {
+        if (!active) return;
+        setVideoTicket(undefined);
+        setVideoError(reason instanceof Error ? reason.message : String(reason));
+        setVideoLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [videoMode, videoActivated, conversationId, path, resourceId, scopeRevision, videoReloadNonce]);
+
   const page = useQuery({
     queryKey: ["workroom-file-page", workspace, path, view, cursor.revision, offset],
     queryFn: () => api<FilePage>(wsPath(workspace, "file") +
       "?view=" + view + "&path=" + queryString(path) + "&after=" + offset +
       (cursor.revision ? "&revision=" + queryString(cursor.revision) : "")),
-    enabled: visible,
+    enabled: visible && !videoMode,
     retry: false,
     gcTime: 0,
     refetchOnWindowFocus: false,
@@ -46,10 +107,37 @@ export function WorkroomFileReader({ workspace, path, visible }: {
   const image = data && "kind" in data && data.kind === "image" ? data : undefined;
   const bytes = data && "kind" in data && data.kind === "bytes" ? data : undefined;
   const paged = data && "nextOffset" in data ? data : undefined;
+  const displayName = path.split(/[\\/]/).at(-1) || path;
   function restart() {
     if (cursor.revision || offset || view !== "preview") {
       setCursor({ positions: [first], revision: "", fromImage: false });
     } else void page.refetch();
+  }
+  if (videoMode) {
+    return (
+      <section className="workroom-record workroom-file-page" aria-label={t("视频预览")}>
+        <div className="workroom-image-preview">
+          <VideoPlayer
+            src={videoTicket?.streamUrl}
+            title={displayName}
+            fileName={videoTicket?.fileName || displayName}
+            mime={videoTicket?.mime}
+            sizeBytes={videoTicket?.sizeBytes}
+            loading={videoLoading}
+            error={videoError}
+            visible={visible}
+            allowLightbox
+            onReload={() => setVideoReloadNonce(n => n + 1)}
+          />
+        </div>
+        <footer>
+          <span>{path}</span>
+          <button type="button" onClick={() => setForceBytes(true)}>
+            {t("查看字节")}
+          </button>
+        </footer>
+      </section>
+    );
   }
   return <section className="workroom-record workroom-file-page" aria-label={t("文件分页阅读")}>
     {page.isPending && <p role="status">{t("正在读取文件…")}</p>}
@@ -78,6 +166,7 @@ export function WorkroomFileReader({ workspace, path, visible }: {
       <button type="button" data-file-next disabled={!paged.hasMore || page.isFetching}
         onClick={() => setCursor({ ...cursor, positions:[...cursor.positions, {offset:paged.nextOffset, view:bytes ? "bytes" : "preview"}], revision:paged.revision })}>{t("下一页")}</button>
       {cursor.fromImage && <button type="button" onClick={() => setCursor({ positions:[first], revision:paged.revision, fromImage:false })}>{t("返回图片")}</button>}
+      {canStreamVideo && forceBytes && <button type="button" onClick={() => setForceBytes(false)}>{t("返回视频")}</button>}
     </footer>}
   </section>;
 }

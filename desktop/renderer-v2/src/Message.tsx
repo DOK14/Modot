@@ -1,16 +1,25 @@
 // 呈现会话消息正文、代码块及安全的 Markdown 链接。
 // 主要引用方包括 `Panels.tsx`。
-import { createContext, isValidElement, memo, useContext, useLayoutEffect, useMemo, useRef, useState, type ComponentPropsWithoutRef, type ReactNode } from "react";
+import { createContext, isValidElement, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentPropsWithoutRef, type ReactNode } from "react";
+import { api, APIError } from "./client";
 import { CodeBlock } from "./CodeBlock";
 import { CopyActionButton } from "./CopyActionButton";
 import { AnswerCitationLink } from "./AnswerCitation";
 import { useUiLanguage } from "./UiLanguage";
 import { FileTypeIcon } from "./FileTypeIcon";
+import type { LinkedWorkroomFile } from "./generated";
+import {
+  isStreamableVideoPath,
+  requestLinkedVideoTicket,
+  type VideoStreamTicket,
+} from "./mediaStream";
 import { MessageArtifact } from "./MessageArtifact";
 import { MermaidDiagram } from "./MermaidDiagram";
-import { ResourceLinkOwner, useResourceLinks } from "./ResourceLinks";
-import { parseResourceLink, parseRetainedOutput } from "./resourceOpeners";
+import { fileQuery, ResourceLinkOwner, useResourceLinks, type LinkedFileTarget } from "./ResourceLinks";
+import { parseResourceLink, parseRetainedOutput, type ResourceLink } from "./resourceOpeners";
 import { indexReplyFiles, replyFileHref, resolveReplyLink, type ReplyFile, type ReplyFileIndex } from "./replyFiles";
+import { UiIcon } from "./UiIcon";
+import { VideoPlayer } from "./VideoPlayer";
 import Markdown, { type Components, type ExtraProps, type Options } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { Plugin } from "unified";
@@ -173,11 +182,265 @@ const fileReferences:Plugin<[ReplyFileIndex],Parent> = files => tree => {
   walk(tree);
 };
 
+type LocalFileLink = Extract<ResourceLink, { kind: "file" }>;
+
+function InlineLocalVideoCard({
+  link,
+  owner,
+  onOpenInSidebar,
+  onClose,
+}: {
+  link: LocalFileLink;
+  owner: string;
+  onOpenInSidebar: () => void;
+  onClose: () => void;
+}) {
+  const { t } = useUiLanguage();
+  const actions = useResourceLinks();
+  const displayName = link.path.split(/[\\/]/).at(-1) || link.path;
+  const [resolvedFile, setResolvedFile] = useState<LinkedWorkroomFile>();
+  const [ticket, setTicket] = useState<VideoStreamTicket>();
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [approvalRequired, setApprovalRequired] = useState(false);
+  const [approving, setApproving] = useState(false);
+  const [reloadNonce, setReloadNonce] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    setError("");
+    setApprovalRequired(false);
+    setTicket(undefined);
+
+    (async () => {
+      const file = await api<LinkedWorkroomFile>(
+        "/api/v2/workroom/linked-file?" + fileQuery(owner, link.path, link),
+      );
+      if (!active) return;
+      setResolvedFile(file);
+      if (file.mode === "directory") {
+        setError(t("该路径是目录，无法作为视频播放"));
+        setLoading(false);
+        return;
+      }
+      const nextTicket = await requestLinkedVideoTicket({
+        conversationId: file.conversationId,
+        path: file.path,
+        resourceId: file.resourceId,
+        scopeRevision: file.scopeRevision,
+        absolutePath: file.absolutePath,
+      });
+      if (!active) return;
+      setTicket(nextTicket);
+      setLoading(false);
+    })().catch((reason: unknown) => {
+      if (!active) return;
+      if (reason instanceof APIError && reason.code === "local_file_approval_required") {
+        setApprovalRequired(true);
+        setLoading(false);
+        return;
+      }
+      setError(reason instanceof Error ? reason.message : String(reason));
+      setLoading(false);
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [owner, link.path, link.resourceId, reloadNonce, t]);
+
+  async function approveAndPlay(scopeChoice: "once" | "session") {
+    if (approving) return;
+    setApproving(true);
+    setError("");
+    try {
+      const file = await api<LinkedWorkroomFile>("/api/v2/workroom/linked-file/authorize", {
+        conversationId: owner,
+        path: link.path,
+        scope: scopeChoice,
+      });
+      setResolvedFile(file);
+      setApprovalRequired(false);
+      if (file.mode === "directory") {
+        setError(t("该路径是目录，无法作为视频播放"));
+        return;
+      }
+      setLoading(true);
+      const nextTicket = await requestLinkedVideoTicket({
+        conversationId: file.conversationId,
+        path: file.path,
+        resourceId: file.resourceId,
+        scopeRevision: file.scopeRevision,
+        absolutePath: file.absolutePath,
+      });
+      setTicket(nextTicket);
+      setLoading(false);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+      setLoading(false);
+    } finally {
+      setApproving(false);
+    }
+  }
+
+  const resolvedTarget: LinkedFileTarget | undefined = resolvedFile
+    ? { ...link, conversationId: owner, label: displayName, file: resolvedFile }
+    : undefined;
+
+  return (
+    <span className="message-inline-video-card" data-inline-local-video="true">
+      {approvalRequired ? (
+        <span className="message-inline-video-approval" role="region" aria-label={displayName}>
+          <span className="message-inline-video-approval-text">
+            {t("该本机路径不在当前项目目录内，确认后可访问或定位")}
+          </span>
+          <code className="message-inline-video-approval-path">{link.path}</code>
+          <span className="message-inline-video-approval-actions">
+            <button
+              type="button"
+              className="vp-btn vp-btn-primary"
+              disabled={approving}
+              onClick={() => void approveAndPlay("once")}
+            >
+              {t("仅允许本次播放")}
+            </button>
+            <button
+              type="button"
+              className="vp-btn"
+              disabled={approving}
+              onClick={() => void approveAndPlay("session")}
+            >
+              {t("本会话允许该目录")}
+            </button>
+            <button type="button" className="vp-btn" disabled={approving} onClick={onClose}>
+              {t("取消")}
+            </button>
+          </span>
+          {error && (
+            <span className="message-inline-video-approval-err" role="alert">
+              {error}
+            </span>
+          )}
+        </span>
+      ) : (
+        <VideoPlayer
+          src={ticket?.streamUrl}
+          title={displayName}
+          fileName={ticket?.fileName || displayName}
+          mime={ticket?.mime || resolvedFile?.mimeType}
+          sizeBytes={ticket?.sizeBytes}
+          loading={loading}
+          error={error}
+          compact
+          autoPlay
+          allowLightbox
+          onReload={() => setReloadNonce(n => n + 1)}
+          onOpenInSidebar={onOpenInSidebar}
+          onOpenNative={
+            resolvedTarget && resolvedFile
+              ? event =>
+                  actions?.nativeFile(
+                    event,
+                    resolvedTarget,
+                    resolvedFile.defaultOpen ? "open" : "choose",
+                  )
+              : undefined
+          }
+          openNativeLabel={
+            resolvedFile
+              ? t(resolvedFile.defaultOpen ? "使用默认应用打开" : "选择应用打开…")
+              : undefined
+          }
+          onReveal={
+            resolvedTarget
+              ? event => actions?.nativeFile(event, resolvedTarget, "reveal")
+              : undefined
+          }
+          extraActions={
+            <button
+              type="button"
+              className="vp-btn"
+              title={t("收起内联播放器")}
+              onClick={onClose}
+            >
+              <UiIcon name="close" size="sm" />
+              <span>{t("收起")}</span>
+            </button>
+          }
+        />
+      )}
+    </span>
+  );
+}
+
+function InlineLocalVideoLink({
+  link,
+  owner,
+  label,
+  streaming,
+}: {
+  link: LocalFileLink;
+  owner: string;
+  label: ReactNode;
+  streaming: boolean;
+}) {
+  const { t } = useUiLanguage();
+  const actions = useResourceLinks();
+  const linkRef = useRef<HTMLAnchorElement>(null);
+  const [expanded, setExpanded] = useState(false);
+
+  return (
+    <span className="message-local-video-entry">
+      <a
+        ref={linkRef}
+        className="message-resource-link"
+        data-link-kind="file"
+        href="#"
+        onClick={event => {
+          if (expanded) setExpanded(false);
+          actions?.activate(event, link, owner);
+        }}
+        onContextMenu={actions ? event => actions.showMenu(event, link, owner) : undefined}
+      >
+        <FileTypeIcon path={link.path} filled />
+        {label}
+      </a>
+      {!streaming && (
+        <button
+          type="button"
+          className="message-inline-video-toggle"
+          data-expanded={expanded || undefined}
+          aria-expanded={expanded}
+          title={t(expanded ? "收起内联播放器" : "在对话中播放视频")}
+          onClick={() => setExpanded(v => !v)}
+        >
+          <UiIcon name={expanded ? "chevron-up" : "play"} size="sm" />
+          <span>{t(expanded ? "收起" : "播放")}</span>
+        </button>
+      )}
+      {expanded && (
+        <InlineLocalVideoCard
+          link={link}
+          owner={owner}
+          onOpenInSidebar={() => {
+            setExpanded(false);
+            linkRef.current?.click();
+          }}
+          onClose={() => setExpanded(false)}
+        />
+      )}
+    </span>
+  );
+}
+
 function MarkdownLink({ href, children }: { href?: string; children?: ReactNode }) {
   const onEvidence=useContext(EvidenceAction);
   const files=useContext(ReplyIndex);
   const owner=useContext(ResourceLinkOwner);
   const actions=useResourceLinks();
+  const streaming=useContext(CodeStreaming);
+  const insideLink=useContext(InsideLink);
   if (!href) return <span>{children}</span>;
   if(href.startsWith("harness-action:"))return <AnswerCitationLink id={href.slice(15)} fallback={onEvidence}/>;
   const label = <InsideLink.Provider value={true}>{children}</InsideLink.Provider>;
@@ -185,6 +448,9 @@ function MarkdownLink({ href, children }: { href?: string; children?: ReactNode 
   if(reference)return <MessageArtifact reference={reference} label={label}/>;
   const link=resolveReplyLink(parseResourceLink(href),files);
   if(!link||link.kind==="file"&&!actions)return <span>{children}</span>;
+  if(link.kind==="file"&&actions&&owner&&!insideLink&&isStreamableVideoPath(link.path)){
+    return <InlineLocalVideoLink link={link} owner={owner} label={label} streaming={streaming}/>;
+  }
   return <a className="message-resource-link" data-link-kind={link.kind} href={link.kind==="file"?"#":link.href} onClick={event=>{
     if(actions)actions.activate(event,link,owner);
     else {event.preventDefault();window.open(link.href,"_blank");}

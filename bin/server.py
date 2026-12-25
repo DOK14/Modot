@@ -1683,8 +1683,8 @@ class H(BaseHTTPRequestHandler):
         #   这里保留 `*` 只是为了让 file:// 的界面读得到响应体。
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Headers",
-                         "Content-Type, X-Harness-Token, Authorization, X-Request-ID, X-Harness-Client-Version")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                         "Content-Type, X-Harness-Token, Authorization, X-Request-ID, X-Harness-Client-Version, Range")
+        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
 
     def _key(self) -> str:
         """请求里带的钥匙。支持两种写法（curl 用前者更省事）。"""
@@ -1773,10 +1773,65 @@ class H(BaseHTTPRequestHandler):
         self._cors()
         self.end_headers()
 
+    def _inject_media_stream_url(self, code: int, result):
+        if (
+            code == 200
+            and isinstance(result, dict)
+            and isinstance(result.get("streamPath"), str)
+            and result["streamPath"].startswith("/api/v2/media/stream/")
+            and not result.get("streamUrl")
+        ):
+            srv = getattr(self, "server", None)
+            port = getattr(srv, "server_port", None)
+            if not port and srv is not None and getattr(srv, "server_address", None):
+                port = srv.server_address[1]
+            if port:
+                result = dict(
+                    result,
+                    streamUrl="http://127.0.0.1:%d%s" % (int(port), result["streamPath"]),
+                )
+        return result
+
+    def _maybe_revoke_media_stream(self, path: str, body) -> None:
+        m = re.fullmatch(r"/api/v2/conversations/threads/([^/]+)/(delete|archive)", path)
+        if not m:
+            m = re.fullmatch(r"/api/v2/workspaces/[^/]+/threads/([^/]+)/(archive)", path)
+        if not m:
+            return
+        cid, action = m.group(1), m.group(2)
+        if action == "archive" and isinstance(body, dict) and body.get("archived") is False:
+            return
+        try:
+            from loop import media_stream
+            media_stream.revoke_conversation(cid)
+        except Exception:
+            pass
+
+    def do_HEAD(self):
+        u = urllib.parse.urlparse(self.path)
+        from loop import media_stream
+        ticket = media_stream.match_stream_ticket(u.path)
+        if ticket is not None:
+            return media_stream.serve_stream(self, ticket, head_only=True)
+        if not self._authed():
+            self.send_response(401)
+            self.send_header("Content-Length", "0")
+            self._cors()
+            self.end_headers()
+            return
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self._cors()
+        self.end_headers()
+
     # 读取会话和工作间事实；API 路径确定应交给的状态或历史模块。
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(u.query)
+        from loop import media_stream
+        stream_ticket = media_stream.match_stream_ticket(u.path)
+        if stream_ticket is not None:
+            return media_stream.serve_stream(self, stream_ticket, head_only=False)
         path = u.path.rstrip("/")
 
         # ★ 白名单只有**一个**：`GET /api/health`（不带 full）—— 外壳靠它判断"服务起没起"，
@@ -2337,6 +2392,9 @@ class H(BaseHTTPRequestHandler):
         if path.startswith("/api/v2/") and path not in (SKILL_INSTALL_ROUTE, SKILL_REMOVE_ROUTE):
             from loop import workbench
             code, result = workbench.handle("POST", path, {}, body, sys.modules[__name__])
+            result = self._inject_media_stream_url(code, result)
+            if code == 200:
+                self._maybe_revoke_media_stream(path, body)
             return self._json(result, code)
 
         pending_match = re.fullmatch(r"/api/sessions/([A-Za-z0-9._-]+)/pending/resolve", path)

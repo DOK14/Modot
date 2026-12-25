@@ -1,0 +1,391 @@
+/* Modot 统一内置流式视频播放器样式（严格遵循 tokens.css 语义变量，适配亮/暗/高对比主题） */
+
+.vp-root {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  width: 100%;
+  min-width: 0;
+  color: var(--fg-default);
+}
+
+.vp-root[data-compact="true"] {
+  gap: var(--space-1_5);
+}
+
+.vp-stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-width: 0;
+  min-height: 160px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--bg-canvas);
+  overflow: hidden;
+}
+
+.vp-root[data-compact="true"] .vp-stage {
+  min-height: 120px;
+}
+
+.vp-video {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 62vh;
+  background: var(--bg-canvas);
+  outline: none;
+}
+
+.vp-root[data-compact="true"] .vp-video {
+  max-height: 320px;
+}
+
+.vp-loading-stage,
+.vp-error-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  width: 100%;
+  padding: var(--space-5) var(--space-4);
+  box-sizing: border-box;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  text-align: center;
+}
+
+.vp-root[data-compact="true"] .vp-loading-stage,
+.vp-root[data-compact="true"] .vp-error-stage {
+  padding: var(--space-3) var(--space-3);
+}
+
+.vp-loading-text {
+  font-size: var(--text-xs);
+  color: var(--fg-muted);
+}
+
+.vp-error-stage {
+  border-color: var(--danger-border);
+  background: color-mix(in srgb, var(--danger-subtle) 55%, var(--bg-surface));
+}
+
+.vp-error-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--danger-text);
+}
+
+.vp-error-title {
+  max-width: 460px;
+  font-size: var(--text-xs);
+  font-weight: 500;
+  line-height: 1.5;
+  color: var(--fg-default);
+}
+
+.vp-error-detail {
+  max-width: 460px;
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--fg-muted);
+  overflow-wrap: anywhere;
+}
+
+.vp-error-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: var(--space-1_5);
+  margin-top: var(--space-1);
+}
+
+/* 非遮挡紧凑控制与元数据增强栏（位于视频画面下方） */
+.vp-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-1_5) var(--space-2);
+  padding: var(--space-1_5) var(--space-2);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  min-width: 0;
+}
+
+.vp-meta {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-1_5);
+  min-width: 0;
+  font-size: var(--text-2xs);
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.vp-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-0_5) var(--space-1_5);
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-sm);
+  background: var(--accent-subtle);
+  color: var(--accent-text);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: 0.02em;
+}
+
+.vp-meta-sep {
+  color: var(--fg-subtle);
+  user-select: none;
+}
+
+.vp-meta-item {
+  white-space: nowrap;
+}
+
+.vp-controls {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  margin-inline-start: auto;
+}
+
+.vp-rate-wrap {
+  display: inline-flex;
+  align-items: center;
+}
+
+.vp-rate-select,
+.vp-root .vp-bar .vp-rate-select,
+.vp-lightbox .vp-lightbox-dock .vp-rate-select {
+  height: 26px;
+  padding: 0 var(--space-1_5);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface-raised);
+  color: var(--fg-default);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.vp-rate-select:hover:not(:disabled),
+.vp-root .vp-bar .vp-rate-select:hover:not(:disabled),
+.vp-lightbox .vp-lightbox-dock .vp-rate-select:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.vp-rate-select:focus-visible,
+.vp-root .vp-bar .vp-rate-select:focus-visible,
+.vp-lightbox .vp-lightbox-dock .vp-rate-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.vp-rate-select:disabled,
+.vp-root .vp-bar .vp-rate-select:disabled,
+.vp-lightbox .vp-lightbox-dock .vp-rate-select:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.vp-btn,
+.vp-root .vp-bar .vp-controls button.vp-btn,
+.vp-root .vp-error-stage .vp-error-actions button.vp-btn,
+.vp-lightbox .vp-lightbox-dock .vp-lightbox-actions button.vp-btn,
+.message-inline-video-approval .message-inline-video-approval-actions button.vp-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+  height: 26px;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface-raised);
+  color: var(--fg-default);
+  font-family: inherit;
+  font-size: var(--text-2xs);
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-fast) var(--ease-standard),
+    border-color var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard);
+}
+
+.vp-btn:hover:not(:disabled),
+.vp-root .vp-bar .vp-controls button.vp-btn:hover:not(:disabled),
+.vp-root .vp-error-stage .vp-error-actions button.vp-btn:hover:not(:disabled),
+.vp-lightbox .vp-lightbox-dock .vp-lightbox-actions button.vp-btn:hover:not(:disabled),
+.message-inline-video-approval .message-inline-video-approval-actions button.vp-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.vp-btn:focus-visible,
+.vp-root .vp-bar .vp-controls button.vp-btn:focus-visible,
+.vp-root .vp-error-stage .vp-error-actions button.vp-btn:focus-visible,
+.vp-lightbox .vp-lightbox-dock .vp-lightbox-actions button.vp-btn:focus-visible,
+.message-inline-video-approval .message-inline-video-approval-actions button.vp-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.vp-btn:disabled,
+.vp-root .vp-bar .vp-controls button.vp-btn:disabled,
+.vp-root .vp-error-stage .vp-error-actions button.vp-btn:disabled,
+.vp-lightbox .vp-lightbox-dock .vp-lightbox-actions button.vp-btn:disabled,
+.message-inline-video-approval .message-inline-video-approval-actions button.vp-btn:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+
+.vp-btn[data-active="true"],
+.vp-root .vp-bar .vp-controls button.vp-btn[data-active="true"],
+.vp-lightbox .vp-lightbox-dock .vp-lightbox-actions button.vp-btn[data-active="true"] {
+  border-color: var(--accent-border);
+  background: var(--accent-subtle);
+  color: var(--accent-text);
+}
+
+.vp-btn-primary,
+.vp-root .vp-bar .vp-controls button.vp-btn.vp-btn-primary,
+.vp-root .vp-error-stage .vp-error-actions button.vp-btn.vp-btn-primary,
+.vp-lightbox .vp-lightbox-dock .vp-lightbox-actions button.vp-btn.vp-btn-primary,
+.message-inline-video-approval .message-inline-video-approval-actions button.vp-btn.vp-btn-primary {
+  border-color: var(--accent-solid);
+  background: var(--accent-solid);
+  color: var(--fg-on-accent);
+  font-weight: 600;
+}
+
+.vp-btn-primary:hover:not(:disabled),
+.vp-root .vp-bar .vp-controls button.vp-btn.vp-btn-primary:hover:not(:disabled),
+.vp-root .vp-error-stage .vp-error-actions button.vp-btn.vp-btn-primary:hover:not(:disabled),
+.vp-lightbox .vp-lightbox-dock .vp-lightbox-actions button.vp-btn.vp-btn-primary:hover:not(:disabled),
+.message-inline-video-approval .message-inline-video-approval-actions button.vp-btn.vp-btn-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+/* 全屏/灯箱观看弹层（通过 portal 挂于 document.body） */
+.vp-lightbox {
+  max-width: none;
+  max-height: none;
+  width: 100vw;
+  height: 100vh;
+  margin: 0;
+  padding: var(--space-5);
+  box-sizing: border-box;
+  border: 0;
+  background: transparent;
+  color: var(--fg-default);
+  overflow: hidden;
+}
+
+.vp-lightbox::backdrop {
+  background: color-mix(in srgb, var(--bg-canvas) 86%, transparent);
+  backdrop-filter: blur(8px);
+}
+
+.vp-lightbox-body {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-3);
+  width: 100%;
+  height: 100%;
+}
+
+.vp-lightbox-player {
+  max-width: min(92vw, 1280px);
+  max-height: 80vh;
+  width: auto;
+  height: auto;
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-lg);
+  background: var(--bg-canvas);
+  box-shadow: var(--shadow-lg);
+  outline: none;
+}
+
+.vp-lightbox-dock {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--space-2);
+  max-width: min(92vw, 1080px);
+  padding: var(--space-1_5) var(--space-3);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-full);
+  background: color-mix(in srgb, var(--bg-surface-raised) 94%, transparent);
+  box-shadow: var(--shadow-lg);
+}
+
+.vp-lightbox-name {
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-xs);
+  font-weight: 500;
+  color: var(--fg-default);
+}
+
+.vp-lightbox-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1_5);
+  font-size: var(--text-2xs);
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.vp-lightbox-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.vp-lightbox-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-full);
+  background: transparent;
+  color: var(--fg-default);
+  cursor: pointer;
+}
+
+.vp-lightbox-close:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-hairline);
+}
+
+.vp-lightbox-close:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}

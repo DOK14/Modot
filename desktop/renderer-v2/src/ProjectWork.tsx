@@ -5,8 +5,10 @@ import { ConversationFileLink } from "./ResourceLinks";
 import { useUiLanguage } from "./UiLanguage";
 import { api } from "./client";
 import type { Artifact, ArtifactRead } from "./generated";
+import { isArtifactVideo, resolveArtifactVideoSource, type ResolvedArtifactVideo } from "./mediaStream";
 import { RetainedDialog } from "./RetainedDialog";
 import { Badge, Button, InlineAlert, UiIcon } from "./ui";
+import { VideoPlayer } from "./VideoPlayer";
 
 type VideoJobRow = {
   operationId: string;
@@ -56,37 +58,90 @@ function formatVideoParams(params?: VideoJobRow["params"]) {
   return parts.join(" · ");
 }
 
-function InlineWorkVideo({ conversationId, artifactId, versionId, title }: {
+function InlineWorkVideo({
+  conversationId,
+  artifactId,
+  versionId,
+  title,
+  fileName,
+  mime,
+  sizeBytes,
+  visible,
+  exporting,
+  onExport,
+  onReveal,
+}: {
   conversationId: string;
   artifactId: string;
   versionId: string;
   title: string;
+  fileName?: string;
+  mime?: string;
+  sizeBytes?: number;
+  visible?: boolean;
+  exporting?: boolean;
+  onExport?: () => void;
+  onReveal?: () => void;
 }) {
-  const { t } = useUiLanguage();
-  const [url, setUrl] = useState("");
+  const [source, setSource] = useState<ResolvedArtifactVideo>();
+  const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
+  const [reloadNonce, setReloadNonce] = useState(0);
 
   useEffect(() => {
     let active = true;
-    let objUrl = "";
-    setUrl("");
+    let revokeUrl: (() => void) | undefined;
+    setLoading(true);
     setErr("");
-    window.workbench.artifactVideo({ conversationId, artifactId, versionId }).then(bytes => {
-      if (!active) return;
-      objUrl = URL.createObjectURL(new Blob([bytes], { type: "video/mp4" }));
-      setUrl(objUrl);
-    }).catch((reason: unknown) => {
-      if (active) setErr(reason instanceof Error ? reason.message : String(reason));
-    });
+    resolveArtifactVideoSource({
+      conversationId,
+      artifactId,
+      versionId,
+      mime,
+      fileName,
+      sizeBytes,
+    })
+      .then(result => {
+        if (!active) {
+          result.revoke?.();
+          return;
+        }
+        revokeUrl = result.revoke;
+        setSource(result);
+        setLoading(false);
+      })
+      .catch((reason: unknown) => {
+        if (!active) return;
+        setSource(undefined);
+        setErr(reason instanceof Error ? reason.message : String(reason));
+        setLoading(false);
+      });
     return () => {
       active = false;
-      if (objUrl) URL.revokeObjectURL(objUrl);
+      revokeUrl?.();
     };
-  }, [conversationId, artifactId, versionId]);
+  }, [conversationId, artifactId, versionId, mime, fileName, sizeBytes, reloadNonce]);
 
-  if (err) return <p className="project-panel-muted" role="alert">{err}</p>;
-  if (!url) return <p className="project-panel-muted" role="status">{t("正在加载视频…")}</p>;
-  return <video className="project-work-video" aria-label={title} src={url} controls playsInline preload="metadata" />;
+  return (
+    <div className="project-work-video">
+      <VideoPlayer
+        src={source?.src}
+        title={title}
+        fileName={source?.fileName || fileName}
+        mime={source?.mime || mime}
+        sizeBytes={source?.sizeBytes ?? sizeBytes}
+        loading={loading}
+        error={err}
+        visible={visible}
+        compact
+        allowLightbox
+        onReload={() => setReloadNonce(n => n + 1)}
+        onExport={onExport}
+        exporting={exporting}
+        onReveal={onReveal ? () => onReveal() : undefined}
+      />
+    </div>
+  );
 }
 
 function InlineWorkPreview({ conversationId, artifactId, versionId, title }: {
@@ -146,8 +201,9 @@ export function SessionArtifactsSection({ conversationId, open, onNotice, onFail
   }
 
   const classifyArtifact = (a: Artifact): Exclude<MediaFilter, "all"> => {
-    const mime = a.versions.at(-1)?.mime || "";
-    if (mime.startsWith("video/")) return "video";
+    const latest = a.versions.at(-1);
+    const mime = latest?.mime || "";
+    if (isArtifactVideo(mime, latest?.extension)) return "video";
     if (mime.startsWith("image/")) return "image";
     return "other";
   };
@@ -305,6 +361,13 @@ export function SessionArtifactsSection({ conversationId, open, onNotice, onFail
                       artifactId={item.id}
                       versionId={latest.id}
                       title={item.title}
+                      fileName={latest.extension && !item.title.endsWith(latest.extension) ? item.title + latest.extension : item.title}
+                      mime={latest.mime}
+                      sizeBytes={latest.bytes}
+                      visible={open}
+                      exporting={exporting === exportKey}
+                      onExport={() => void downloadVersion(item.id, latest.id)}
+                      onReveal={typeof window.workbench?.revealLocation === "function" ? () => void revealArtifact(item.id) : undefined}
                     />
                   ) : (
                     <InlineWorkPreview

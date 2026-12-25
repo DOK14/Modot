@@ -65,12 +65,54 @@ def conversation_route(
                 _cwp_del.close_conversation_everywhere(parts[2], graceful=False)
             except Exception:
                 pass
+            child_ids = []
+            try:
+                child_ids = [
+                    tid
+                    for tid, t in (_wb().registry().get("threads") or {}).items()
+                    if isinstance(t, dict)
+                    and isinstance(t.get("subtaskOf"), dict)
+                    and t["subtaskOf"].get("parentId") == parts[2]
+                ]
+            except Exception:
+                child_ids = []
             from .. import archived_conversations
 
-            return archived_conversations.delete(parts[2], b)
+            code, deleted_res = archived_conversations.delete(parts[2], b)
+            if code == 200:
+                try:
+                    from .. import media_stream
+
+                    media_stream.revoke_conversation(parts[2])
+                    for child_id in child_ids:
+                        media_stream.revoke_conversation(child_id)
+                except Exception:
+                    pass
+            return code, deleted_res
         from .. import projects
 
         question = projects.conversation(parts[2])
+        if (
+            method == "POST"
+            and len(parts) == 8
+            and parts[3] == "artifacts"
+            and parts[5] == "versions"
+            and parts[7] == "video-ticket"
+        ):
+            if not isinstance(b, dict) or (set(b) - {"_request_id"}):
+                raise _wb().Problem("invalid_arguments", "视频流票据请求包含未知字段")
+            from .. import artifacts, media_stream
+
+            meta = artifacts.resolve_video_version(parts[2], parts[4], parts[6])
+            return 200, media_stream.issue_ticket(
+                meta["path"],
+                conversation_id=parts[2],
+                kind="artifact",
+                file_name=meta["fileName"],
+                mime=meta["mime"],
+                artifact_id=parts[4],
+                stop_at=_wb().home() / "artifacts",
+            )
         if method == "GET" and parts[3:] == ["atlas-preview"]:
             from .. import native_atlas_preview
 
@@ -246,7 +288,22 @@ def conversation_route(
         from .. import artifacts, projects
 
         projects.conversation(parts[2])
-        return artifacts.route(parts[2], parts[4:], method, q, b, sv)
+        code, result = artifacts.route(parts[2], parts[4:], method, q, b, sv)
+        if (
+            code == 200
+            and method == "POST"
+            and len(parts) == 6
+            and parts[5] == "permission"
+            and isinstance(b, dict)
+            and b.get("permission") == "none"
+        ):
+            try:
+                from .. import media_stream
+
+                media_stream.revoke_artifact(parts[2], parts[4])
+            except Exception:
+                pass
+        return code, result
     if len(parts) >= 4 and parts[3] == "progress":
         from .. import progress
 
@@ -609,7 +666,7 @@ def conversation_route(
         (_wb().home() / "conversations").resolve()
     ):
         raise _wb().Problem("invalid_path", "内部对话目录无效", 403)
-    return _wb().route(
+    code, result = _wb().route(
         method,
         "/api/v2/workspaces/" + w["id"] + "/threads/" + parts[2] + "/" + parts[3],
         q,
@@ -618,3 +675,16 @@ def conversation_route(
         True,
         scheduled_start=scheduled_start,
     )
+    if (
+        code == 200
+        and method == "POST"
+        and parts[-1] == "archive"
+        and (not isinstance(b, dict) or bool(b.get("archived", True)))
+    ):
+        try:
+            from .. import media_stream
+
+            media_stream.revoke_conversation(parts[2])
+        except Exception:
+            pass
+    return code, result

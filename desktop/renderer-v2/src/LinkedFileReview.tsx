@@ -14,6 +14,7 @@ import {api,APIError} from "./client";
 import {CopyActionButton} from "./CopyActionButton";
 import {EditorView} from "./EditorView";
 import {LinkedMedia} from "./LinkedMedia";
+import {isStreamableVideoFile} from "./mediaStream";
 import type {ReviewLocation} from "./InlineCodeChanges";
 import {Message} from "./Panels";
 import {readLinkedFile,useResourceLinks,type LinkedFileTarget} from "./ResourceLinks";
@@ -57,6 +58,7 @@ export default function LinkedFileReview({target,visible,onReview}:{
   const [line,setLine]=useState(target.line??1);
   const file=target.file;
   const binary=file.mode==="binary";
+  const isVideo=binary && isStreamableVideoFile(file.path, file.mimeType);
   const isMarkdown=/\.(md|markdown)$/i.test(file.path);
   const isSvg=/\.svg$/i.test(file.path);
   const canRender=!binary && (isMarkdown || isSvg || /\.html?$/i.test(file.path));
@@ -135,7 +137,7 @@ export default function LinkedFileReview({target,visible,onReview}:{
       <div>
         <h2 title={file.absolutePath}>{displayName}</h2>
         <small title={file.absolutePath}>
-          {binary || (isMarkdown && !sourceView) ? file.absolutePath : sourceView
+          {isVideo ? `${t("视频预览")} · ${file.absolutePath}` : binary || (isMarkdown && !sourceView) ? file.absolutePath : sourceView
             ? `${t("只读审查")} · ${t("第 {line} 行", {line})}`
             : `${t("静态预览")} · ${file.absolutePath}`}
         </small>
