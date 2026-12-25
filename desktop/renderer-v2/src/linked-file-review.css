@@ -17,6 +17,27 @@
 .linked-file-review > header > div:first-child {min-width:0;flex:1 1 140px;}
 .linked-file-review .linked-file-header-actions {display:flex;align-items:center;gap:6px;flex-wrap:wrap;max-width:100%;}
 .linked-file-review .linked-file-header-actions button {white-space:nowrap;}
+.linked-file-review .linked-file-header-actions .linked-file-copy-btn {
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  padding:4px 9px;
+  border:1px solid var(--border-control);
+  border-radius:var(--radius-md);
+  background:var(--bg-surface);
+  color:var(--fg-default);
+  font-size:var(--text-xs);
+  font-weight:500;
+  line-height:1.4;
+}
+.linked-file-review .linked-file-header-actions .linked-file-copy-btn:hover:not(:disabled) {
+  background:var(--bg-hover);
+}
+.linked-file-review .linked-file-header-actions .linked-file-copy-btn[data-copied="true"] {
+  background:var(--success-subtle);
+  border-color:var(--success-border);
+  color:var(--success-text);
+}
 .linked-file-review header h2 {overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 .linked-file-review header small {display:block;color:var(--app-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 .linked-file-review > p {padding-inline:12px;}

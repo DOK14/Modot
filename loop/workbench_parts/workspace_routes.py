@@ -488,44 +488,60 @@ def _stop_supervised_children(parent_id: str, sv, *, reason: str, code: str) -> 
     return stopped_ids
 
 
+def _stop_thread_run(
+    thread,
+    d,
+    sv,
+    *,
+    why: str = "用户停止当前会话运行",
+    after_turn: bool | None = None,
+    interrupt_model: bool = False,
+    cancel_reason: str = "用户停止了父任务",
+) -> None:
+    """触发会话运行停止：取消私有导入、写 control.json、中止外部 CLI 暖池并取消调试与活跃子任务。"""
+    from .. import control
+
+    if thread.get("projectless"):
+        from ..repository_import import cancel_private_import
+
+        cancel_private_import(d, _wb().RT.read(d).get("run_id"))
+    proc = sv._active_proc(d) if sv and hasattr(sv, "_active_proc") else None
+    rt = _wb().RT.read(d)
+    control.request_stop(
+        d,
+        why=why,
+        after_turn=(not thread.get("projectless") if after_turn is None else bool(after_turn)),
+        interrupt_model=bool(interrupt_model),
+        target_pid=proc.pid if proc is not None else rt.get("pid"),
+        target_run_id=rt.get("run_id"),
+    )
+    try:
+        from .. import cli_warm_pool as _cwp_stop
+
+        _cwp_stop.abort_conversation_everywhere(thread["id"])
+    except Exception:
+        pass
+    if thread.get("projectless"):
+        from .. import debugging
+
+        debugging.stop_conversation(thread["id"])
+        from ..subtasks import cancel_all
+
+        cancel_all(thread["id"], sv, code="user_stop", reason=cancel_reason)
+
+
 # 处理已核对归属的会话控制、验收和人工决定。
 def _workspace_thread_control_route(w, thread, d, action, b, sv):
     if action == "stop":
-        from .. import control
-
         stop_children = _parse_stop_children(b)
-        if thread.get("projectless"):
-            from ..repository_import import cancel_private_import
-
-            cancel_private_import(d, _wb().RT.read(d).get("run_id"))
         try:
-            proc = sv._active_proc(d) if sv and hasattr(sv, "_active_proc") else None
-            rt = _wb().RT.read(d)
-            control.request_stop(
-                d,
-                why="用户停止当前会话运行",
-                after_turn=not thread.get("projectless"),
-                target_pid=proc.pid if proc is not None else rt.get("pid"),
-                target_run_id=rt.get("run_id"),
-            )
+            _stop_thread_run(thread, d, sv)
         except OSError as error:
             return 503, {
                 "ok": False,
                 "code": "stop_write_failed",
                 "error": f"停止指令未送达，无法写入会话控制文件（{error}）",
             }
-        try:
-            from .. import cli_warm_pool as _cwp_stop
-            _cwp_stop.abort_conversation_everywhere(thread["id"])
-        except Exception:
-            pass
-        if thread.get("projectless"):
-            from .. import debugging
-
-            debugging.stop_conversation(thread["id"])
-            from ..subtasks import cancel_all
-
-            cancel_all(thread["id"], sv,code='user_stop',reason='用户停止了父任务')
 
         res = {"ok": True, "state": "stopping"}
         if stop_children:

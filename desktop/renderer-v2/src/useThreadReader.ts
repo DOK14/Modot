@@ -348,10 +348,19 @@ export function useThreadReader(
     setFailure(undefined);
     state.setHistoryBefore(value);
   }
+  async function resetHistory(targetId = id) {
+    active.current = null;
+    anchor.current = null;
+    readingDirection.current = undefined;
+    setWindows(new Map());
+    setFailure(undefined);
+    await state.resetHistoryCache(targetId);
+  }
   return {
     ...state, liveWindow, visibleHistory,
     historyBefore: state.historyBefore || (read ? -1 : 0),
     setHistoryBefore,
+    resetHistory,
     readFailure: failure?.owner === owner ? failure : undefined,
     retryRead: () => { if (failure) void load(failure.direction); },
   };

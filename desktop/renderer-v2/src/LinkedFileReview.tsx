@@ -11,6 +11,7 @@ import {useQuery} from "@tanstack/react-query";
 import type {ReactCodeMirrorRef} from "@uiw/react-codemirror";
 import {useApplicationSettings} from "./ApplicationSettings";
 import {api,APIError} from "./client";
+import {CopyActionButton} from "./CopyActionButton";
 import {EditorView} from "./EditorView";
 import {LinkedMedia} from "./LinkedMedia";
 import type {ReviewLocation} from "./InlineCodeChanges";
@@ -140,6 +141,15 @@ export default function LinkedFileReview({target,visible,onReview}:{
         </small>
       </div>
       <div className="linked-file-header-actions">
+        {!binary && content.data && !content.error && displayText.length > 0 && (
+          <CopyActionButton
+            text={displayText}
+            label={t("复制全文")}
+            toastTitle={t("已复制全文")}
+            toastId={`copy-file:${file.absolutePath}`}
+            className="linked-file-copy-btn"
+          />
+        )}
         {canRender && <button type="button" onClick={()=>setSourceView(v=>!v)}>
           {t(sourceView ? (isMarkdown ? "渲染阅读" : "预览") : "查看源码")}
         </button>}

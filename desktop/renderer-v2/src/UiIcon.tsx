@@ -2,6 +2,7 @@
 import {
   Activity,
   AlertTriangle,
+  AlignLeft,
   ArrowDown,
   ArrowDownToLine,
   ArrowLeft,
@@ -45,6 +46,7 @@ import {
   PanelLeft,
   PanelRight,
   Paperclip,
+  Pencil,
   Play,
   Plus,
   RotateCw,
@@ -58,6 +60,7 @@ import {
   SquarePen,
   Sun,
   Terminal,
+  Undo2,
   Workflow,
   Wrench,
   X,
@@ -129,6 +132,9 @@ const iconMap = {
   contrast: Contrast,
   command: Command,
   copy: Copy,
+  undo: Undo2,
+  edit: Pencil,
+  "plain-text": AlignLeft,
 } as const satisfies Record<string, LucideIcon>;
 
 export type UiIconName = keyof typeof iconMap;

@@ -52,6 +52,95 @@
 .message-reading .message-table-scroll>table { display:table;width:max-content;min-width:100%;max-width:none;margin:0; }
 .message-code-toolbar .message-copy-feedback { flex:0 0 auto;white-space:normal;max-width:8em;overflow-wrap:anywhere; }
 
+/* Unified quick-copy button & sticky code-block toolbar */
+.copy-action-btn {
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:5px;
+  padding:3px 8px;
+  border:1px solid transparent;
+  border-radius:var(--radius-sm);
+  background:transparent;
+  color:var(--fg-muted);
+  font-family:inherit;
+  font-size:var(--text-xs);
+  font-weight:500;
+  line-height:1.35;
+  white-space:nowrap;
+  cursor:pointer;
+  transition:
+    background-color var(--dur-fast) var(--ease-standard),
+    border-color var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard),
+    transform var(--dur-instant) var(--ease-standard);
+}
+.copy-action-btn:hover:not(:disabled) {
+  background:var(--bg-hover);
+  color:var(--fg-default);
+}
+.copy-action-btn:active:not(:disabled) {
+  transform:scale(0.96);
+}
+.copy-action-btn:focus-visible {
+  outline:2px solid var(--accent);
+  outline-offset:1px;
+}
+.copy-action-btn:disabled {
+  opacity:.48;
+  cursor:default;
+}
+.copy-action-btn[data-copied="true"],
+.copy-action-btn[data-copied="true"]:hover:not(:disabled) {
+  background:var(--success-subtle);
+  border-color:var(--success-border);
+  color:var(--success-text);
+}
+.copy-action-btn svg {
+  flex:none;
+  width:13px;
+  height:13px;
+}
+.copy-action-btn .copy-action-btn-label {
+  flex:none;
+  overflow:visible;
+  text-overflow:clip;
+}
+
+.message-code-block {
+  overflow:clip;
+}
+.message-code-toolbar {
+  position:sticky;
+  top:0;
+  z-index:var(--z-sticky);
+  justify-content:space-between;
+  background:color-mix(in srgb, var(--bg-sidebar) 94%, transparent);
+  backdrop-filter:blur(8px);
+}
+.message-code-toolbar .message-code-lang {
+  flex:1 1 auto;
+  min-width:0;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+.message-code-toolbar .message-code-actions {
+  display:inline-flex;
+  align-items:center;
+  gap:4px;
+  flex:none;
+}
+.message-code-toolbar button span {
+  flex:none;
+  overflow:visible;
+  text-overflow:clip;
+}
+.message-code-toolbar .message-code-copy-btn {
+  padding:2px 8px;
+  font-size:inherit;
+}
+
 /* Tactile inline file & resource pills */
 .message-reading a.message-resource-link:any-link {
   display:inline-flex;
@@ -597,9 +686,34 @@
   color: var(--fg-secondary);
 }
 
+.conversation-error-detail-wrap {
+  position: relative;
+}
+
+.conversation-error-detail-actions {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+}
+
+.conversation-error-copy-btn {
+  padding: 2px 8px;
+  border-color: var(--border-subtle);
+  background: color-mix(in srgb, var(--bg-surface-raised) 92%, transparent);
+  font-size: var(--text-2xs);
+  backdrop-filter: blur(4px);
+}
+
+.conversation-error-copy-btn:hover:not(:disabled) {
+  border-color: var(--border-control);
+  background: var(--bg-surface-raised);
+}
+
 .conversation-error-detail {
   margin: 0;
-  padding: var(--space-2) var(--space-3);
+  padding: var(--space-2) 96px var(--space-2) var(--space-3);
+  min-height: 36px;
+  box-sizing: border-box;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-subtle);
   background: color-mix(in srgb, var(--bg-canvas) 75%, transparent);

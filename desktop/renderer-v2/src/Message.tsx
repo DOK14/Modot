@@ -2,7 +2,9 @@
 // 主要引用方包括 `Panels.tsx`。
 import { createContext, isValidElement, memo, useContext, useLayoutEffect, useMemo, useRef, useState, type ComponentPropsWithoutRef, type ReactNode } from "react";
 import { CodeBlock } from "./CodeBlock";
+import { CopyActionButton } from "./CopyActionButton";
 import { AnswerCitationLink } from "./AnswerCitation";
+import { useUiLanguage } from "./UiLanguage";
 import { FileTypeIcon } from "./FileTypeIcon";
 import { MessageArtifact } from "./MessageArtifact";
 import { MermaidDiagram } from "./MermaidDiagram";
@@ -84,15 +86,50 @@ function MarkdownTable({children}:{children?:ReactNode}) {
     <table>{children}</table>
   </div>;
 }
+function extractPreNodeText(node: ReactNode): string {
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(extractPreNodeText).join("");
+  if (isValidElement<{ children?: ReactNode }>(node)) return extractPreNodeText(node.props.children);
+  return "";
+}
+
+function isPlainTextNode(node: ReactNode): boolean {
+  if (node == null || typeof node === "boolean" || typeof node === "string" || typeof node === "number") return true;
+  if (Array.isArray(node)) return node.every(isPlainTextNode);
+  return false;
+}
+
 function MarkdownPre({children}:{children?:ReactNode}) {
   const streaming=useContext(CodeStreaming);
-  if(!isValidElement<{className?:string;children?:ReactNode}>(children)||children.type!=="code")
-    return <pre>{children}</pre>;
-  const language=/^language-([^\s]+)/.exec(children.props.className||"")?.[1]||"";
-  // remark appends one newline for the HTML pre element.
-  const text=typeof children.props.children==="string"?children.props.children.replace(/\n$/,""):"";
-  if (!streaming && language.toLowerCase()==="mermaid") return <MermaidDiagram source={text}/>;
-  return <CodeBlock text={text} language={language} streaming={streaming}/>;
+  const {t}=useUiLanguage();
+  if(isValidElement<{className?:string;children?:ReactNode}>(children)&&children.type==="code") {
+    const language=/^language-([^\s]+)/.exec(children.props.className||"")?.[1]||"";
+    // remark appends one newline for the HTML pre element.
+    const text=extractPreNodeText(children.props.children).replace(/\n$/,"");
+    if (!streaming && language.toLowerCase()==="mermaid") return <MermaidDiagram source={text}/>;
+    return <CodeBlock text={text} language={language} streaming={streaming}/>;
+  }
+  const plainText=extractPreNodeText(children).replace(/\n$/,"");
+  if (isPlainTextNode(children)) {
+    return <CodeBlock text={plainText} language="" streaming={streaming}/>;
+  }
+  return <div className="message-code-block" data-code-language="">
+    <div className="message-code-toolbar">
+      <span className="message-code-lang">{t("纯文本")}</span>
+      <div className="message-code-actions">
+        <CopyActionButton
+          text={plainText}
+          label={t("复制代码")}
+          toastTitle={t("已复制代码")}
+          toastId="copy-code"
+          className="message-code-copy-btn"
+        />
+      </div>
+    </div>
+    <div className="message-code-scroll" role="region" aria-label={t("代码内容")} tabIndex={0}>
+      <pre>{children}</pre>
+    </div>
+  </div>;
 }
 
 const InsideLink = createContext(false);

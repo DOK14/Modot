@@ -927,6 +927,23 @@ def _retire_interrupt_file(run_dir: Path) -> None:
             pass
 
 
+def _capture_turn_rewind_checkpoint(run_dir: Path, run_id: str, work_root: Path, bound_thread: dict | None) -> None:
+    """每轮执行前捕获 session/events/工作区基线检查点，供原地撤回与磁盘自动回滚使用。"""
+    try:
+        from loop import turn_rewind as _TR
+
+        workspaces = _TR.resolve_turn_workspaces(run_dir, work_root, bound_thread)
+        _TR.capture_turn_checkpoint(
+            run_dir,
+            run_id,
+            workspaces,
+            session_path=run_dir / "session.json",
+            conversation_id=(bound_thread or {}).get("id") or run_dir.name,
+        )
+    except Exception as exc:
+        print("回合检查点捕获跳过（%s），不影响本轮执行" % exc, file=sys.stderr)
+
+
 _HANDOFF_HOST_TAIL_MARKERS = (
     "\n用日常语言直接回答所问。",
     "\n这是独立的只读证据追问。",
@@ -1067,6 +1084,8 @@ def _execute_external_cli_engine(
     )
     if _runtime is None:
         return 7
+    if not _restart_run:
+        _capture_turn_rewind_checkpoint(_run_dir, _runtime["run_id"], work_root, bound_thread)
     _retire_interrupt_file(_run_dir)
 
     _sess = Session(_run_dir, on_event=lambda row: print(fmt_event(row)))
@@ -1092,6 +1111,15 @@ def _execute_external_cli_engine(
     model_name = str(binding.get("model") or "").strip()
     effort_name = str(binding.get("effort") or "").strip()
     ext_sid = str(binding.get("externalSessionId") or "").strip()
+    _reg_thread_live = (W.registry().get("threads") or {}).get((bound_thread or {}).get("id") or _run_dir.name) or {}
+    _cli_rewind_needs_ctx = bool(
+        (bound_thread or {}).get("cliRewindNeedsContext")
+        or _reg_thread_live.get("cliRewindNeedsContext")
+        or _prior_state.get("cliRewindNeedsContext")
+    )
+    if _cli_rewind_needs_ctx:
+        ext_sid = ""
+        binding = {k: v for k, v in binding.items() if k != "externalSessionId"}
     # 防御性隔离：若 ext_sid 曾因旧版本串用而与其他引擎的 externalSessions 撞车，立即剥离并避免拿 A 引擎 UUID 去 resume B 引擎
     if ext_sid and isinstance(bound_thread, dict):
         _ext_map_chk = bound_thread.get("externalSessions") if isinstance(bound_thread.get("externalSessions"), dict) else {}
@@ -1327,18 +1355,34 @@ def _execute_external_cli_engine(
             return _format_cross_engine_handoff_digest(msg_slice, max_chars=max_chars)
 
         handoff_lines: list[str] = []
-        if not ext_sid and (prior_msgs or has_rec_file):
-            selected_turns = _format_handoff_digest(prior_msgs)
-            if selected_turns:
-                handoff_lines.append("[跨引擎上下文衔接 — 本会话最近历史摘要]\n" + "\n".join(selected_turns))
-            if has_rec_file:
-                handoff_lines.append(
-                    f"[跨引擎上下文衔接提示] 本会话完整历史记录保存在 `{rec_file_path}`，若需查阅更早细节可直接读取。"
-                )
-            elif conv_id:
-                handoff_lines.append(
-                    f"[跨引擎上下文衔接提示] 当前会话 ID 为 `{conv_id}`，如需查阅更早完整历史可直接调用 `modot_read_conversation(conversation_id=\"self\")`。"
-                )
+        if not ext_sid:
+            if _cli_rewind_needs_ctx or not prior_msgs:
+                try:
+                    from loop import turn_rewind as _TR_CTX
+
+                    _clean_ctx = _TR_CTX.build_clean_cli_continuation_context(
+                        _run_dir,
+                        prior_msgs,
+                        exclude_run_id=_runtime["run_id"],
+                        after_rewind=_cli_rewind_needs_ctx,
+                    )
+                    if _clean_ctx:
+                        handoff_lines.append(_clean_ctx)
+                except Exception:
+                    pass
+            elif prior_msgs or has_rec_file:
+                selected_turns = _format_handoff_digest(prior_msgs)
+                if selected_turns:
+                    handoff_lines.append("[跨引擎上下文衔接 — 本会话最近历史摘要]\n" + "\n".join(selected_turns))
+            if handoff_lines or has_rec_file:
+                if has_rec_file:
+                    handoff_lines.append(
+                        f"[跨引擎上下文衔接提示] 本会话完整历史记录保存在 `{rec_file_path}`，若需查阅更早细节可直接读取。"
+                    )
+                elif conv_id and (handoff_lines or prior_msgs):
+                    handoff_lines.append(
+                        f"[跨引擎上下文衔接提示] 当前会话 ID 为 `{conv_id}`，如需查阅更早完整历史可直接调用 `modot_read_conversation(conversation_id=\"self\")`。"
+                    )
         elif ext_sid and last_synced_idx < len(prior_msgs):
             delta_slice = prior_msgs[last_synced_idx:]
             has_other_engine_turn = any(
@@ -1395,7 +1439,8 @@ def _execute_external_cli_engine(
             prompt_text = prompt_text + "\n\n" + "\n\n".join(handoff_lines)
 
     # 若之前已有归档历史消息，保留并追加本轮消息（续跑时不重复追加 user 消息）
-    clean_task_label = (_display.strip() if isinstance(_display, str) and _display.strip() else prompt_text)[:2000]
+    raw_user_label = (a.say or "").strip() or (task or "").strip()
+    clean_task_label = (_display.strip() if isinstance(_display, str) and _display.strip() else (raw_user_label or prompt_text))[:2000]
     if not _restart_run and clean_task_label:
         u_dump = Msg("user", clean_task_label).dump()
         u_dump["engine"] = engine_tag
@@ -1603,6 +1648,13 @@ def _execute_external_cli_engine(
 
     cur_prompt = prompt_text
     cur_resume_sid = ext_sid
+    if _cli_rewind_needs_ctx:
+        try:
+            from loop import turn_rewind as _TR_CLR
+
+            _TR_CLR.clear_cli_rewind_context_flag(_run_dir, conv_id)
+        except Exception:
+            pass
     retry_count = 0
     res: dict[str, Any] = {}
     try:
@@ -1993,6 +2045,7 @@ def _execute_external_cli_engine(
                     wm_reg = dict(th.get("engineWatermarks") or {})
                     wm_reg[engine_tag] = len(prior_msgs)
                     th["engineWatermarks"] = wm_reg
+                th.pop("cliRewindNeedsContext", None)
                 if diff_info and diff_info.get("available"):
                     th["lastDiffSummary"] = {
                         "available": True,
@@ -2007,7 +2060,7 @@ def _execute_external_cli_engine(
             pass
 
     saved_binding = dict(binding)
-    if stale_sid_err:
+    if stale_sid_err or (_cli_rewind_needs_ctx and not new_ext_sid):
         saved_binding.pop("externalSessionId", None)
     elif new_ext_sid:
         saved_binding["externalSessionId"] = new_ext_sid
@@ -2022,6 +2075,7 @@ def _execute_external_cli_engine(
         usage=usage_res,
         engineBinding=saved_binding,
         engineWatermarks=next_watermarks,
+        cliRewindNeedsContext=False,
     )
     _sess.emit("end", run_id=_runtime["run_id"], status=st, turns=1, why=why)
 
@@ -2148,6 +2202,8 @@ def main(argv=None) -> int:
     )
     if _runtime is None:
         return 7
+    if not _restart_run:
+        _capture_turn_rewind_checkpoint(_run_dir, _runtime["run_id"], work_root, _bound_thread)
 
     _resume_msgs = None
     _followup_msg = None

@@ -63,6 +63,7 @@ export function useThreadHistory(
   const [pointers, setPointers] = useState(new Map<string, { before: number; generation?: string }>());
   const historyCache = useRef(new Map<string, HistoryWindow>());
   const cacheVersions = useRef(new Map<string, number>());
+  const resetVersions = useRef(new Map<string, number>());
   const versionSeq = useRef(0);
   const bumpCacheVersion = (key: string) => {
     const next = ++versionSeq.current;
@@ -91,8 +92,16 @@ export function useThreadHistory(
         : "?tail=1&limit=500"));
       const retained=historyCache.current.get(key);
       if (retained && retained.generation===old?.generation && retained.next_offset===old.next_offset) old=retained;
-      // generation 改变说明日志源已重建，先丢弃旧窗口并重新取尾页，不能拼接两个来源的字节游标。
-      const changed = !!old && old.generation !== page.generation;
+      // 若在途请求期间发生了显式缓存重置（例如撤回/撤销撤回），放弃旧偏移并立即以干净尾部重新加载。
+      const resetVersionNow = resetVersions.current.get(key) ?? 0;
+      const wasExplicitlyReset = resetVersionNow > startVersion;
+      if (wasExplicitlyReset) {
+        old = undefined;
+        page = await api<HistoryPage>(endpoint + "?tail=1&limit=500");
+      }
+      // generation 改变或日志字节长度收缩说明日志源已重建，先丢弃旧窗口并重新取尾页，不能拼接两个来源的字节游标。
+      const shrunk = !!old && typeof page.next_offset === "number" && page.next_offset < old.next_offset;
+      const changed = !wasExplicitlyReset && !!old && (old.generation !== page.generation || shrunk);
       if (changed) page = await api<HistoryPage>(endpoint + "?tail=1&limit=500");
       if (old && !changed && !page.events.length && old.catchingUp===page.catchingUp &&
           old.total===page.total && old.gap===page.gap && old.historyNotice===page.historyNotice && !old.sourceChanged && !old.backlog) {
@@ -142,9 +151,13 @@ export function useThreadHistory(
             (page.historyNotice || "")
           : page.historyNotice,
       };
-      // 并发请求竞态保护：若在 await 期间已有较新版本推进了 generation 或 next_offset，绝不回退游标或丢弃刚追加的前缀。
+      // 并发请求竞态保护：若在 await 期间已有较新版本推进了 generation 或 next_offset，或发生显式重置，绝不回写旧游标。
       const latest = historyCache.current.get(key);
       const latestVersion = cacheVersions.current.get(key) ?? 0;
+      const latestResetVersion = resetVersions.current.get(key) ?? 0;
+      if (latestResetVersion > resetVersionNow) {
+        return latest ?? value;
+      }
       if (latest && latestVersion !== startVersion) {
         if (!changed && latest.generation !== value.generation) {
           return latest;
@@ -279,12 +292,31 @@ export function useThreadHistory(
     client.setQueryData(["history",base,threadId],next);
     return true;
   }
+  async function resetHistoryCache(targetId = threadId) {
+    if (!base || !targetId) return;
+    const key = `${base}\0${targetId}`;
+    const nextVersion = bumpCacheVersion(key);
+    resetVersions.current.set(key, nextVersion);
+    historyCache.current.delete(key);
+    await client.cancelQueries({ queryKey: ["history", base, targetId] });
+    setPointers(previous => {
+      if (!previous.has(targetId)) return previous;
+      const next = new Map(previous);
+      next.delete(targetId);
+      return next;
+    });
+    client.removeQueries({ queryKey: ["past", base, targetId] });
+    if (targetId !== threadId) {
+      client.removeQueries({ queryKey: ["history", base, targetId] });
+    }
+  }
   return {
     history,
     past,
     historyBefore,
     setHistoryBefore,
     retainTailPrefix,
+    resetHistoryCache,
     visibleHistory,
   };
 }
