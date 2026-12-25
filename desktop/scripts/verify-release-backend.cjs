@@ -22,6 +22,7 @@ function verifyReleaseBackend(resourceRoot, interpreter, { extraLoopModules = []
     "approval_presenter",
     "archived_conversations", "context_manager", "context_view", "history_groups", "input_budget",
     "atlas_annotations", "atlas_observations", "atlas_shared", "atlas_sidecar", "native_atlas", "native_atlas_preview",
+    "media_stream", "turn_rewind",
     "wire_protocols",
     ...extraLoopModules.filter((m) => typeof m === "string" && /^[A-Za-z0-9_]+$/.test(m)),
   ];

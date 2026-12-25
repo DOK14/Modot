@@ -36,6 +36,8 @@ BASE_INCLUDE_MODULES = (
     "loop.approval_presenter",
     "loop.legacy_migration",
     "loop.cost",
+    "loop.media_stream",
+    "loop.turn_rewind",
     "loop.wire_protocols",
 )
 
