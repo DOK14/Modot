@@ -455,16 +455,159 @@ class EventTriggerAndScheduleFixTests(ConversationFixture, TestCase):
             self.assertEqual(res_both["authority"], {"mode": "auto", "write": False, "execute": False})
             self.assertTrue(res_both["authorityOverridden"])
 
-        # 6. 全局档位为 ask 时，审批覆盖尝试提权到 full 仍受 confirm_plan 403 schedule_authority_exceeded 保护
+        # 6. 全局档位为 ask 且发起会话也为 ask 时：
+        #    (a) 模型主动提案 mode="full" 仍在弹窗前被 403 schedule_authority_exceeded 拦截；
+        #    (b) 用户本人在强制 human_only 审批卡上显式把权限上调到 full，应允许独立生效（independent=True）。
         prof_now = permissions.default_profile()
         permissions.change_preset({"mode": "ask", "expectedRevision": prof_now["revision"]})
-        with self.assertRaises(workbench.Problem) as ceil_err:
-            self._run_agent_create_with_decision(
-                cid,
-                dict(title="超全局上限覆盖", instructions="测试天花板", frequency="daily", time="12:00", timezone="UTC", mode="ask"),
-                {"overrides": {"authority": {"mode": "full", "write": False, "execute": False}}},
+        _, ask_chat = self.call("POST", body={"title": "低权发起会话"})
+        cid_ask = ask_chat["id"]
+        self.assertEqual(permissions.profile(cid_ask)["mode"], "ask")
+        with self.assertRaises(workbench.Problem) as agent_over_err:
+            agent_gateway.dispatch(
+                cid_ask,
+                dict(
+                    operation="schedule-create",
+                    context=dict(
+                        sessionId=cid_ask,
+                        runId="run-agent-over",
+                        actionId="act-agent-over",
+                        tool="create_scheduled_task",
+                        nativeExecutor=True,
+                        role="executor",
+                    ),
+                    args=dict(
+                        title="模型越权提案",
+                        instructions="未获授权尝试提权",
+                        frequency="daily",
+                        time="12:00",
+                        timezone="UTC",
+                        mode="full",
+                    ),
+                ),
+                lambda: None,
+                self.sv,
             )
-        self.assertEqual((ceil_err.exception.status, ceil_err.exception.code), (403, "schedule_authority_exceeded"))
+        self.assertEqual((agent_over_err.exception.status, agent_over_err.exception.code), (403, "schedule_authority_exceeded"))
+
+        res_indep, _ = self._run_agent_create_with_decision(
+            cid_ask,
+            dict(title="人工审批独立提权", instructions="测试独立权限上限", frequency="daily", time="12:00", timezone="UTC", mode="ask"),
+            {"overrides": {"authority": {"mode": "full", "write": False, "execute": False}}},
+        )
+        self.assertTrue(res_indep["ok"])
+        self.assertEqual(
+            res_indep["authority"],
+            {"mode": "full", "write": False, "execute": False, "independent": True},
+        )
+        self.assertTrue(res_indep["authorityOverridden"])
+
+    def test_independent_scheduled_authority_creation_edit_and_runtime_execution(self):
+        from loop import permissions, scheduled_execution, scheduled_tasks, workbench
+
+        # 1. 全局默认权限设为 ask
+        prof0 = permissions.default_profile()
+        permissions.change_preset({"mode": "ask", "expectedRevision": prof0["revision"]})
+        self.assertEqual(permissions.default_profile()["mode"], "ask")
+
+        # 2. 发起会话切到 full：模型省略 mode 时默认继承当前会话的 full + independent=True
+        status, chat = self.call("POST", body={"title": "高权限主会话"})
+        self.assertEqual(status, 200, chat)
+        cid = chat["id"]
+        chat_prof = permissions.profile(cid)
+        permissions.change_preset({"mode": "full", "confirm": True, "expectedRevision": chat_prof["revision"]}, session=cid)
+        self.assertEqual(permissions.profile(cid)["mode"], "full")
+
+        res_inherit, seen_inherit = self._run_agent_create_with_decision(
+            cid,
+            dict(title="继承会话全权计划", instructions="自动巡检并派发", frequency="event", event_topic="batch.done"),
+            {},
+        )
+        self.assertTrue(res_inherit["ok"])
+        self.assertEqual(seen_inherit["request"]["action"]["authority"]["mode"], "full")
+        self.assertEqual(
+            res_inherit["authority"],
+            {"mode": "full", "write": False, "execute": False, "independent": True},
+        )
+
+        # 3. 计划表单 API：不带 independent=True 时全局 ask 仍 403；显式带 independent=True 放行保存
+        rev = permissions.default_profile()["revision"]
+        code_reject, err_reject = self.sched("POST", body={
+            "title": "未声明独立上限",
+            "instructions": "test",
+            "timing": {"frequency": "event"},
+            "target": {"projectId": None},
+            "authority": {"mode": "full", "expectedRevision": rev, "write": False, "execute": False},
+            "confirm": True,
+        })
+        self.assertEqual((code_reject, err_reject["code"]), (403, "schedule_authority_exceeded"))
+
+        code_ok, indep_plan = self.sched("POST", body={
+            "title": "独立全权定时计划",
+            "instructions": "无人值守执行受控宿主写操作",
+            "timing": {"frequency": "event", "eventTopic": "night.job"},
+            "target": {"projectId": None},
+            "authority": {"mode": "full", "expectedRevision": rev, "write": False, "execute": False, "independent": True},
+            "confirm": True,
+        })
+        self.assertEqual(code_ok, 201, indep_plan)
+        self.assertEqual(indep_plan["authority"]["mode"], "full")
+        self.assertTrue(indep_plan["authority"].get("independent"))
+
+        # 4. 真正半夜运行时（全局默认仍为 ask）：
+        #    prepare() + freeze() + profile() 均保持 full，非破坏性回环宿主写操作免弹窗直通，破坏性操作仍强拦！
+        record = {"id": "runindep000000000000000000000001", "plan": indep_plan}
+        ident, _, _, execution = scheduled_execution.prepare(record, indep_plan["conversationId"], self.sv)
+        self.assertEqual(execution["authority"]["mode"], "full")
+        self.assertTrue(execution["authority"].get("independent"))
+        self.assertEqual(permissions.profile(ident)["mode"], "full")
+
+        frozen = permissions.freeze("exec-run-indep-1", ident)
+        self.assertEqual(frozen["mode"], "full")
+        self.assertEqual(frozen["parentCeiling"], "full")
+        with patch("loop.tools.current_call", return_value={"sessionId": ident, "runId": "exec-run-indep-1", "actionId": "act-mcp-write"}):
+            self.assertEqual(permissions.effective_mode(), "full")
+            # 非破坏性回环宿主 MCP 写操作（human_only=False）应直接返回 None，不弹审批卡！
+            grant = permissions.authorize(
+                {
+                    "kind": "remote-plugin",
+                    "pluginId": "local-host",
+                    "server": "host-ops",
+                    "tool": "dispatch_batch",
+                    "loopback": True,
+                    "hostTrusted": True,
+                    "readonly": False,
+                    "destructive": False,
+                },
+                human_only=False,
+            )
+            self.assertIsNone(grant)
+            self.assertEqual(permissions.listing(session=ident), [])
+
+        # 5. 编辑已有 ask 计划升级为 independent full，空闲时立即同步 thread["scheduledRun"]["authority"]
+        ask_plan = self.create_plan(
+            title="旧低权计划升级",
+            timing={"frequency": "event"},
+            authority={"mode": "ask", "expectedRevision": permissions.default_profile()["revision"], "write": False, "execute": False},
+        )
+        self.assertEqual(permissions.profile(ask_plan["conversationId"])["mode"], "ask")
+        code_upd, updated = self.sched("POST", f"/{ask_plan['id']}", body={
+            "title": ask_plan["title"],
+            "instructions": ask_plan["instructions"],
+            "timing": ask_plan["timing"],
+            "target": {"projectId": None},
+            "authority": {
+                "mode": "full",
+                "expectedRevision": permissions.default_profile()["revision"],
+                "write": False,
+                "execute": False,
+                "independent": True,
+            },
+            "expectedRevision": ask_plan["revision"],
+            "confirm": True,
+        })
+        self.assertEqual(code_upd, 200, updated)
+        self.assertEqual(permissions.profile(ask_plan["conversationId"])["mode"], "full")
 
     # ── 4. frequency == "event" 计划创建、时序隔离与 Agent 创建 ──
 

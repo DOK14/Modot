@@ -80,7 +80,7 @@ import ImageArtifactTab from "./ImageArtifactTab";
 import { PanelVisible } from "./PanelVisibility";
 import { StageProgress } from "./StageProgress";
 import { RoleHeartbeat } from "./RoleHeartbeat";
-import { ComposerPermissions, type PermissionMode } from "./ComposerPermissions";
+import { ComposerPermissions, permissionOptions, type PermissionMode } from "./ComposerPermissions";
 import { ComposerFeedback } from "./ComposerRunStatus";
 import { EvidenceInspector } from "./EvidenceInspector";
 import { DiscussionDraftDialog } from "./DiscussionContext";
@@ -1788,6 +1788,19 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       : <small className="conversation-project-label" title={t("项目会话")}>{captionProjectName}</small>)}
     {thread?.scheduledPlanId && <div className="conversation-schedule">
       <span className="conversation-schedule-label" title={t("定时任务")}><UiIcon name="calendar"/><span>{t("定时任务")}</span></span>
+      {scheduledPlan?.authority?.mode && (() => {
+        const modeEntry = permissionOptions.find(([id]) => id === scheduledPlan.authority.mode);
+        const modeLabel = modeEntry ? t(modeEntry[1]) : scheduledPlan.authority.mode;
+        return (
+          <span
+            className="conversation-schedule-authority"
+            data-mode={scheduledPlan.authority.mode}
+            title={t("当前生效权限上限：{mode}", { mode: modeLabel })}
+          >
+            {modeLabel}
+          </span>
+        );
+      })()}
       {scheduledPlan && <small className="conversation-schedule-next">
         {scheduledPlan.nextRunAt !== null ? t("下次运行 {time}",{time:nextRunLabel(scheduledPlan,locale)}) : nextRunLabel(scheduledPlan,locale)}
       </small>}

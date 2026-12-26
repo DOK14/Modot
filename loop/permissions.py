@@ -180,6 +180,16 @@ def profile(session=None):
         if not isinstance(parent_id, str) or not parent_id or parent_id == session:
             raise W.Problem("security_owner", "无法核对子任务所属会话", 403)
         return profile(parent_id)
+    if scheduled := thread.get("scheduledRun"):
+        sched_auth = scheduled.get("authority") or {}
+        if sched_auth.get("independent") is True and sched_auth.get("mode") in MODES:
+            base = default_profile()
+            eff_mode = sched_auth["mode"]
+            return dict(
+                base,
+                mode=eff_mode,
+                sandboxMode="danger-full-access" if eff_mode == "full" else DEFAULT_SANDBOX,
+            )
     if thread.get("projectless") and not (thread.get("scheduledPlanId") or thread.get("scheduledRun")):
         # 已有未设档的旧普通会话沿用旧安装默认，不因更改新建默认而静默提权。
         return _read_profile(directory() / "profile.json")
@@ -374,9 +384,13 @@ def freeze(run, session):
         parent_sandbox_ceiling = None
         thread = W.registry()["threads"].get(session, {})
         if scheduled := thread.get("scheduledRun"):
-            parent_ceiling = _min_mode(scheduled["authority"]["mode"], current_prof["mode"])
+            sched_auth = scheduled.get("authority") or {}
+            if sched_auth.get("independent") is True and sched_auth.get("mode") in MODES:
+                parent_ceiling = sched_auth["mode"]
+            else:
+                parent_ceiling = _min_mode(sched_auth["mode"], current_prof["mode"])
             parent_sandbox_ceiling = _min_sandbox(
-                scheduled["authority"].get("sandboxMode", DEFAULT_SANDBOX), current_prof["sandboxMode"]
+                sched_auth.get("sandboxMode", DEFAULT_SANDBOX), current_prof["sandboxMode"]
             )
             current_prof["mode"] = parent_ceiling
             current_prof["sandboxMode"] = parent_sandbox_ceiling

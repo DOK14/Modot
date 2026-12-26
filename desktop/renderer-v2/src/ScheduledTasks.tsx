@@ -32,7 +32,7 @@ const timeZones = [...new Set([localZone, "UTC", "Asia/Hong_Kong", ...Intl.suppo
 
 type PermissionMode = typeof permissionOptions[number][0];
 type PermissionProfile = { mode: PermissionMode; revision: number };
-type Limits = { mode: PermissionMode; write: boolean; execute: boolean };
+type Limits = { mode: PermissionMode; write: boolean; execute: boolean; independent?: boolean };
 type PlanModelSummary = { profileId?: string; name?: string; model?: string; providerName?: string };
 type ModelOption = { id: string; name: string; model: string; provider_name?: string; has_key?: boolean };
 type ModelsSnapshot = { main?: string; profiles?: ModelOption[]; effective?: { main?: { model?: string; name?: string } }; error?: string };
@@ -151,7 +151,13 @@ function initialTiming(): Timing {
 function LimitsSummary({ limits }: { limits: Limits }) {
   const { t } = useUiLanguage();
   const permission = permissionOptions.find(([id]) => id === limits.mode);
-  return <>{permission ? t(permission[1]) : limits.mode} · {t(limits.write ? "允许写入" : "只读")} · {t(limits.execute ? "允许命令" : "禁止命令")}</>;
+  return (
+    <>
+      {permission ? t(permission[1]) : limits.mode} · {t(limits.write ? "允许写入" : "只读")} ·{" "}
+      {t(limits.execute ? "允许命令" : "禁止命令")}
+      {limits.independent ? ` · ${t("独立上限")}` : ""}
+    </>
+  );
 }
 
 function PlanForm({
@@ -233,7 +239,9 @@ function PlanForm({
   );
   const profile = permissions.isError ? undefined : permissions.data;
   const maxMode = permissionOptions.findIndex(([id]) => id === profile?.mode);
-  const canSetMode = permissionOptions.findIndex(([id]) => id === limits.mode) <= maxMode;
+  const selectedModeIndex = permissionOptions.findIndex(([id]) => id === limits.mode);
+  const isIndependentMode = Boolean(profile && maxMode >= 0 && selectedModeIndex > maxMode);
+  const canSetMode = selectedModeIndex >= 0;
   const canWrite = !destination.projectId || root?.write === true;
   const canExecute = !destination.projectId || root?.execute === true;
   const isEventTiming = fields.timing.frequency === "event";
@@ -285,7 +293,13 @@ function PlanForm({
         projectId: destination.projectId, resourceId: destination.resourceId,
         ...(destination.worktree ? { checkoutConversationId: destination.owner } : {}),
       } : { projectId: null },
-      authority: { mode: limits.mode, write: limits.write, execute: limits.execute, expectedRevision: profile.revision },
+      authority: {
+        mode: limits.mode,
+        write: limits.write,
+        execute: limits.execute,
+        expectedRevision: profile.revision,
+        ...(isIndependentMode ? { independent: true } : {}),
+      },
       modelProfileId: modelProfileId || null,
       confirm: true,
     });
@@ -385,7 +399,7 @@ function PlanForm({
       <div className="schedule-preview-fields">
         <label>{t("权限上限")}<select value={limits.mode} disabled={!profile}
           onChange={event => setLimit({ mode: event.target.value as PermissionMode })}>
-          {permissionOptions.map(([id, label], index) => <option key={id} value={id} disabled={index > maxMode && id !== limits.mode}>{t(id === "full" ? "跳过常规审批" : label)}</option>)}
+          {permissionOptions.map(([id, label]) => <option key={id} value={id}>{t(label)}</option>)}
         </select></label>
         <div className="schedule-preview-checks">
           <label><input type="checkbox" checked={limits.write} disabled={!canWrite && !limits.write}
@@ -396,8 +410,13 @@ function PlanForm({
       </div>
       {permissions.error && <p role="alert">{message(permissions.error)} <button type="button" onClick={() => void permissions.refetch()}>{t("重试读取权限")}</button></p>}
       {permissions.isPending && <p className="schedule-preview-meta" role="status">{t("正在读取当前权限…")}</p>}
-      {profile && (!canSetMode || (limits.write && !canWrite) || (limits.execute && !canExecute)) &&
+      {profile && ((limits.write && !canWrite) || (limits.execute && !canExecute)) &&
         <p role="alert">{t("权限上限超出当前授权，请调整后确认。")}</p>}
+      {isIndependentMode && (
+        <p className="schedule-preview-meta" role="status">
+          {t("该计划的权限上限高于全局默认档位，保存后将仅对此定时计划独立生效。")}
+        </p>
+      )}
       <p className="schedule-preview-meta">{t("每次分派都会重新核对当前权限。")} {limits.mode === "full" && t("完全访问会跳过常规审批。")}</p>
       <label className="schedule-preview-confirm"><input type="checkbox" checked={checked} disabled={!ready}
         onChange={event => setConfirmation(event.target.checked ? confirmKey : "")}/>{t(isEventTiming ? "确认触发条件、工作目录和权限上限" : "确认执行时间、工作目录和权限上限")}</label>
