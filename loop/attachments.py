@@ -21,21 +21,28 @@ PER_MESSAGE_ATTACHMENT_LIMIT = 20
 DEFAULT_ATTACHMENT_COUNT = 1000
 MAX_ATTACHMENT_COUNT_CAP = 100_000
 DEFAULT_DIRECT_BYTES = 2 * 1024 * 1024
-MAX_DIRECT_BYTES_CAP = 20 * 1024 * 1024
+MAX_DIRECT_BYTES_CAP = 2 * 1024 * 1024
 DEFAULT_TOTAL_DIRECT_BYTES = 1024 * 1024 * 1024
 MAX_TOTAL_DIRECT_BYTES_CAP = 8 * 1024 * 1024 * 1024
 DEFAULT_IMAGE_PIXELS = 20_000_000
-MAX_IMAGE_PIXELS_CAP = 64_000_000
+MAX_IMAGE_PIXELS_CAP = 20_000_000
 DEFAULT_TOTAL_PIXELS = 4_000_000_000
 MAX_TOTAL_PIXELS_CAP = 100_000_000_000
+REGISTRY_TEXT_PREVIEW_CHARS = 500
 
 
 def message_attachments(ident, ids):
     """Resolve an explicit message selection to public, conversation-local metadata."""
     if ids is None:
         return []
-    if (not isinstance(ids, list) or len(ids) > PER_MESSAGE_ATTACHMENT_LIMIT
-            or any(not isinstance(rid, str) or not re.fullmatch(r"[a-fA-F0-9-]{32,36}", rid) for rid in ids)
+    if not isinstance(ids, list):
+        raise W.Problem("invalid_attachment_selection", "消息附件选择无效")
+    if len(ids) > PER_MESSAGE_ATTACHMENT_LIMIT:
+        raise W.Problem(
+            "invalid_attachment_selection",
+            f"单条消息最多附带 {PER_MESSAGE_ATTACHMENT_LIMIT} 个附件，请取消部分勾选后分批发送",
+        )
+    if (any(not isinstance(rid, str) or not re.fullmatch(r"[a-fA-F0-9-]{32,36}", rid) for rid in ids)
             or len(set(ids)) != len(ids)):
         raise W.Problem("invalid_attachment_selection", "消息附件选择无效")
     if not ids:
@@ -182,11 +189,18 @@ def _import_file(ident, body):
     if not data or len(data) > max_bytes:
         raise W.Problem("attachment_limit", "资料为空或超出体积上限", 413)
     active = list(t.get("attachments", {}).values())
-    if len(active) >= _max_attachment_count() or sum(
-        r["bytes"] for r in active
-        if not (attachment_references.is_reference(r) or attachment_references.is_streamed_copy(r))
-    ) + len(data) > limit("HARNESS_ATTACHMENT_TOTAL_BYTES", DEFAULT_TOTAL_DIRECT_BYTES, hard_max=MAX_TOTAL_DIRECT_BYTES_CAP):
-        raise W.Problem("attachment_limit", "本会话资料数量或总体积已达上限", 413)
+    if len(active) >= _max_attachment_count():
+        raise W.Problem("attachment_limit", "本会话资料数量已达上限", 413)
+    if (
+        sum(
+            r["bytes"]
+            for r in active
+            if not (attachment_references.is_reference(r) or attachment_references.is_streamed_copy(r))
+        )
+        + len(data)
+        > limit("HARNESS_ATTACHMENT_TOTAL_BYTES", DEFAULT_TOTAL_DIRECT_BYTES, hard_max=MAX_TOTAL_DIRECT_BYTES_CAP)
+    ):
+        raise W.Problem("attachment_limit", "本会话直传资料总体积已达上限", 413)
     item = {
         "id": body.get("importId") or uuid.uuid4().hex,
         "name": name,
@@ -218,7 +232,8 @@ def _import_file(ident, body):
                 "invalid_attachment", "文本必须是 UTF-8，且不能包含二进制内容"
             )
         item.update(
-            mime="text/markdown" if ext == ".md" else "text/plain", preview=text[:4000]
+            mime="text/markdown" if ext == ".md" else "text/plain",
+            preview=text[:REGISTRY_TEXT_PREVIEW_CHARS],
         )
     elif file_format in documents.FORMATS:
         if (ext == ".pdf" and b"%PDF-" not in data[:1024]) or (

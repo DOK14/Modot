@@ -8,6 +8,7 @@ import type { Attachment } from "./generated";
 const selectionKey = "composer-attachments-v1";
 const ATTACHMENT_CHUNK_BYTES = 1024 * 1024;
 const DIRECT_UPLOAD_BYTES = 2 * 1024 * 1024;
+export const MAX_MESSAGE_ATTACHMENTS = 20;
 
 export interface PendingUpload {
   id: string;
@@ -22,13 +23,13 @@ export interface PendingUpload {
 
 type QueuedUpload = PendingUpload & {
   file: File;
-  onUploaded?: (item: Attachment) => void;
+  onUploaded?: (item: Attachment, addedToMessage: boolean) => void;
   onFailed?: (error: unknown) => boolean | void;
 };
 
 export interface ImportFilesOptions {
   owner?: string;
-  onUploaded?: (item: Attachment) => void;
+  onUploaded?: (item: Attachment, addedToMessage: boolean) => void;
   onFailed?: (error: unknown) => boolean | void;
 }
 
@@ -111,8 +112,14 @@ export async function uploadAttachmentFile(
       try {
         return await api<Attachment>(url, { importId, name: file.name, data });
       } catch (directError) {
-        if (!(directError instanceof APIError) || directError.status !== 413
-            || directError.code !== "attachment_limit") throw directError;
+        if (
+          !(directError instanceof APIError) ||
+          directError.status !== 413 ||
+          directError.code !== "attachment_limit" ||
+          /数量|像素|尺寸/.test(directError.message)
+        ) {
+          throw directError;
+        }
         if (isCancelled()) return null;
       }
     }
@@ -132,13 +139,13 @@ export function useConversationAttachments(
     onClearError?: (owner: string) => void;
     onUploaded?: (owner: string, item: Attachment) => void;
     onUploadError?: (error: unknown, fileName: string, owner: string) => void;
+    onSelectionLimitReached?: (owner: string, fileName: string) => void;
   },
 ) {
   const queryClient = useQueryClient();
   const [attachmentDrafts, setAttachmentDrafts] = useState(() =>
     loadJSON<Record<string, { id: string; imported: boolean }[]>>(selectionKey, {}));
   const attachmentDraftsRef = useRef(attachmentDrafts);
-  attachmentDraftsRef.current = attachmentDrafts;
   const [removingAttachments, setRemovingAttachments] = useState<Record<string, boolean>>({});
   const [pendingList, setPendingList] = useState<PendingUpload[]>([]);
   const [localPreviews, setLocalPreviews] = useState<Record<string, string>>({});
@@ -159,14 +166,25 @@ export function useConversationAttachments(
     [pendingList, selected],
   );
   const attachmentBusy = pendingUploads.length > 0 || !!removingAttachments[selected];
+  const attachmentBusyRef = useRef(attachmentBusy);
+  attachmentBusyRef.current = attachmentBusy;
   // 上传只影响发送按钮，侧栏仍可使用。
   const scopeBusy = otherScopeBusy;
-  const selectedAttachmentIds = attachmentDrafts[selected]?.map(item => item.id) ?? [];
+  const selectedAttachmentIds = useMemo(
+    () => attachmentDrafts[selected]?.map(item => item.id) ?? [],
+    [attachmentDrafts, selected],
+  );
   const attachments = useQuery<{ attachments: Attachment[] }>({
     queryKey: ["attachments", selected],
     queryFn: () => api(attachmentUrl(selected)),
     enabled: !!selected && (callbacks?.visible !== false || attachmentBusy),
-    refetchInterval: 3000,
+    refetchInterval: query => {
+      const list = query.state.data?.attachments;
+      const parsing = list?.some(
+        item => item.document?.state === "queued" || item.document?.state === "running",
+      );
+      return (attachmentBusyRef.current || parsing) ? 3000 : 30000;
+    },
   });
 
   useEffect(() => { saveJSON(selectionKey, attachmentDrafts); }, [attachmentDrafts]);
@@ -226,6 +244,12 @@ export function useConversationAttachments(
 
   const restoreAttachmentSelection = useCallback((owner: string, entries: readonly { id: string; imported: boolean }[]) => {
     if (!entries.length) return;
+    const existingRef = attachmentDraftsRef.current[owner] ?? [];
+    const seenRef = new Set(existingRef.map(item => item.id));
+    const mergedRef = [...existingRef, ...entries.filter(item => !seenRef.has(item.id))];
+    if (mergedRef.length !== existingRef.length) {
+      attachmentDraftsRef.current = { ...attachmentDraftsRef.current, [owner]: mergedRef };
+    }
     setAttachmentDrafts(old => {
       const existing = old[owner] ?? [];
       const seen = new Set(existing.map(item => item.id));
@@ -234,12 +258,33 @@ export function useConversationAttachments(
     });
   }, []);
 
-  const addAttachmentSelection = useCallback((owner: string, id: string, imported: boolean) => {
-    setAttachmentDrafts(old => old[owner]?.some(item => item.id === id) ? old :
-      { ...old, [owner]: [...old[owner] ?? [], { id, imported }] });
+  const addAttachmentSelection = useCallback((owner: string, id: string, imported: boolean): boolean => {
+    const existingRef = attachmentDraftsRef.current[owner] ?? [];
+    if (existingRef.some(item => item.id === id)) return true;
+    if (existingRef.length >= MAX_MESSAGE_ATTACHMENTS) return false;
+    attachmentDraftsRef.current = {
+      ...attachmentDraftsRef.current,
+      [owner]: [...existingRef, { id, imported }],
+    };
+    setAttachmentDrafts(old => {
+      const existing = old[owner] ?? [];
+      if (existing.some(item => item.id === id) || existing.length >= MAX_MESSAGE_ATTACHMENTS) return old;
+      return { ...old, [owner]: [...existing, { id, imported }] };
+    });
+    return true;
   }, []);
 
   const discardAttachmentSelection = useCallback((owner: string, ids: readonly string[]) => {
+    const existingRef = attachmentDraftsRef.current[owner];
+    if (existingRef) {
+      const remainingRef = existingRef.filter(item => !ids.includes(item.id));
+      if (remainingRef.length !== existingRef.length) {
+        const nextRef = { ...attachmentDraftsRef.current };
+        if (remainingRef.length) nextRef[owner] = remainingRef;
+        else delete nextRef[owner];
+        attachmentDraftsRef.current = nextRef;
+      }
+    }
     setAttachmentDrafts(old => {
       const remaining = old[owner]?.filter(item => !ids.includes(item.id));
       if (!remaining || remaining.length === old[owner].length) return old;
@@ -289,6 +334,7 @@ export function useConversationAttachments(
     if (drainingRef.current[owner]) return;
     drainingRef.current[owner] = true;
     let anySucceeded = false;
+    let selectionLimitNotified = false;
     try {
       while (true) {
         const queue = queuesRef.current[owner];
@@ -318,11 +364,15 @@ export function useConversationAttachments(
             setLocalPreviews(old => ({ ...old, [item.id]: entry.previewUrl! }));
           }
           upsertAttachmentCache(owner, item);
-          addAttachmentSelection(owner, item.id, true);
+          const addedToMessage = addAttachmentSelection(owner, item.id, true);
+          if (!addedToMessage && !selectionLimitNotified) {
+            selectionLimitNotified = true;
+            callbacksRef.current?.onSelectionLimitReached?.(owner, item.name);
+          }
           anySucceeded = true;
           callbacksRef.current?.onClearError?.(owner);
           callbacksRef.current?.onUploaded?.(owner, item);
-          entry.onUploaded?.(item);
+          entry.onUploaded?.(item, addedToMessage);
         } catch (error) {
           if (entry.previewUrl) {
             try { URL.revokeObjectURL(entry.previewUrl); } catch {}

@@ -519,20 +519,347 @@ class AttachmentTests(ConversationFixture, unittest.TestCase):
             uploaded.append(item)
         self.assertEqual(len(self.call("GET", url)[1]["attachments"]), 28)
 
-        # 单条消息附带 21 份仍被 message_attachments 拒绝
+        # 单条消息附带 21 份仍被 message_attachments 拒绝并给出清晰中文提示
         status_too_many, err_too_many = self.call(
             "POST", f"/{ident}/send", {"text": "too many", "attachmentIds": [x["id"] for x in uploaded[:21]]}
         )
         self.assertEqual((status_too_many, err_too_many["code"]), (400, "invalid_attachment_selection"))
+        self.assertEqual(
+            err_too_many["error"],
+            "单条消息最多附带 20 个附件，请取消部分勾选后分批发送",
+        )
 
         # 3. 提示词仅展开最近 24 份历史附件并附省略提示，同时更早的第 0 份历史附件仍可按 ID 正常读取
         prepared = projects.prepare_turn(self.root / ident, "继续讨论", attachment_ids=[uploaded[-1]["id"]])
         self.assertIn("另有 3 份更早轮次的历史附件未在下方清单展开", prepared)
+        self.assertIn('read_project_resource(resource_id="__attachments__"', prepared)
         self.assertIn(uploaded[-1]["id"], prepared)
         self.assertIn(uploaded[-2]["id"], prepared)
         self.assertNotIn(uploaded[0]["id"], prepared)
         older = projects.read_resource(ident, uploaded[0]["id"], uploaded[0]["name"])
         self.assertEqual(older["text"], "# Note 0\nbody-0\n")
+
+    def test_set_scope_allows_over_100_attachments_and_still_caps_non_attachment_ids(self):
+        from loop import attachments, projects, workbench as W
+
+        checkout = self.root / "scope-project"
+        checkout.mkdir()
+        (checkout / "readme.txt").write_text("hello", encoding="utf-8")
+        status, proj = W.handle(
+            "POST", "/api/v2/projects", {},
+            {"path": str(checkout), "confirm": True}, self.sv,
+        )
+        self.assertEqual(status, 200, proj)
+        folder_id = proj["folderResourceId"]
+        _, thread = self.call("POST", body={"projectId": proj["id"]})
+        ident = thread["id"]
+
+        # Seed 105 readable attachments to verify set_scope works past the 100-item project resource cap.
+        att_ids = [uuid4().hex for _ in range(105)]
+
+        def seed_attachments(reg):
+            th = reg["threads"][ident]
+            atts = th.setdefault("attachments", {})
+            rids = th.setdefault("resourceIds", [])
+            for idx, rid in enumerate(att_ids):
+                atts[rid] = {
+                    "id": rid,
+                    "name": f"att-{idx:03d}.txt",
+                    "file": f"att-{idx:03d}.txt",
+                    "path": str(attachments.import_directory(ident, rid)),
+                    "kind": "attachment",
+                    "permission": "read",
+                    "status": "ready",
+                    "mime": "text/plain",
+                    "bytes": 4,
+                    "hash": W.digest(b"test"),
+                    "uploadedAt": 1700000000.0 + idx,
+                }
+                rids.append(rid)
+
+        W.change_registry(seed_attachments)
+
+        # 1. Including all 105 attachment IDs + project resource succeeds.
+        scoped_with = projects.set_scope(
+            ident, {"projectId": proj["id"], "resourceIds": [folder_id, *att_ids]}, self.sv
+        )
+        returned_ids = {r["id"] for r in scoped_with["resources"]}
+        self.assertIn(folder_id, returned_ids)
+        self.assertTrue(set(att_ids).issubset(returned_ids))
+
+        # 2. Omitting attachment IDs succeeds and still preserves all 105 readable attachments.
+        scoped_without = projects.set_scope(
+            ident, {"projectId": proj["id"], "resourceIds": [folder_id]}, self.sv
+        )
+        returned_ids_without = {r["id"] for r in scoped_without["resources"]}
+        self.assertIn(folder_id, returned_ids_without)
+        self.assertTrue(set(att_ids).issubset(returned_ids_without))
+
+        # 3. More than 100 non-attachment IDs are still rejected with invalid_scope.
+        with self.assertRaises(W.Problem) as err_non_att:
+            projects.set_scope(
+                ident,
+                {"projectId": proj["id"], "resourceIds": [f"unknown-{i}" for i in range(101)]},
+                self.sv,
+            )
+        self.assertEqual((err_non_att.exception.status, err_non_att.exception.code), (400, "invalid_scope"))
+
+        # 4. Mixed list with 101 non-attachment IDs plus valid attachments is still rejected.
+        with self.assertRaises(W.Problem) as err_mixed:
+            projects.set_scope(
+                ident,
+                {
+                    "projectId": proj["id"],
+                    "resourceIds": [folder_id, *(f"forged-{i}" for i in range(100)), *att_ids[:5]],
+                },
+                self.sv,
+            )
+        self.assertEqual((err_mixed.exception.status, err_mixed.exception.code), (400, "invalid_scope"))
+
+        # 5. Forged repetition exceeding _max_attachment_count() is rejected.
+        with self.assertRaises(W.Problem) as err_flood:
+            projects.set_scope(
+                ident,
+                {"projectId": proj["id"], "resourceIds": [att_ids[0]] * (attachments._max_attachment_count() + 1)},
+                self.sv,
+            )
+        self.assertEqual((err_flood.exception.status, err_flood.exception.code), (400, "invalid_scope"))
+
+    def test_env_caps_lock_direct_bytes_and_pixels_and_split_413_messages(self):
+        import os
+        from unittest.mock import patch
+        from loop import attachments
+
+        # Direct bytes cap locked at 2 MiB and image pixels cap locked at 20M even with huge env vars.
+        self.assertEqual(attachments.MAX_DIRECT_BYTES_CAP, 2 * 1024 * 1024)
+        self.assertEqual(attachments.MAX_IMAGE_PIXELS_CAP, 20_000_000)
+        with patch.dict(os.environ, {
+            "HARNESS_ATTACHMENT_BYTES": str(100 * 1024 * 1024),
+            "HARNESS_ATTACHMENT_PIXELS": str(100_000_000),
+            "HARNESS_ATTACHMENT_COUNT": "50000",
+            "HARNESS_ATTACHMENT_TOTAL_BYTES": str(4 * 1024 * 1024 * 1024),
+            "HARNESS_ATTACHMENT_TOTAL_PIXELS": str(50_000_000_000),
+        }):
+            self.assertEqual(
+                attachments.limit(
+                    "HARNESS_ATTACHMENT_BYTES",
+                    attachments.DEFAULT_DIRECT_BYTES,
+                    hard_max=attachments.MAX_DIRECT_BYTES_CAP,
+                ),
+                2 * 1024 * 1024,
+            )
+            self.assertEqual(
+                attachments.limit(
+                    "HARNESS_ATTACHMENT_PIXELS",
+                    attachments.DEFAULT_IMAGE_PIXELS,
+                    hard_max=attachments.MAX_IMAGE_PIXELS_CAP,
+                ),
+                20_000_000,
+            )
+            self.assertEqual(attachments._max_attachment_count(), 50000)
+            self.assertEqual(
+                attachments.limit(
+                    "HARNESS_ATTACHMENT_TOTAL_BYTES",
+                    attachments.DEFAULT_TOTAL_DIRECT_BYTES,
+                    hard_max=attachments.MAX_TOTAL_DIRECT_BYTES_CAP,
+                ),
+                4 * 1024 * 1024 * 1024,
+            )
+            self.assertEqual(
+                attachments.limit(
+                    "HARNESS_ATTACHMENT_TOTAL_PIXELS",
+                    attachments.DEFAULT_TOTAL_PIXELS,
+                    hard_max=attachments.MAX_TOTAL_PIXELS_CAP,
+                ),
+                50_000_000_000,
+            )
+
+        _, thread = self.call("POST")
+        url = f"/{thread['id']}/attachments"
+
+        # Uploading >2 MiB direct still fails with 413 even when HARNESS_ATTACHMENT_BYTES is set huge.
+        oversized = base64.b64encode(b"a" * (2 * 1024 * 1024 + 1)).decode("ascii")
+        with patch.dict(os.environ, {"HARNESS_ATTACHMENT_BYTES": str(50 * 1024 * 1024)}):
+            st_over, err_over = self.call("POST", url, {"name": "big.txt", "data": oversized})
+        self.assertEqual((st_over, err_over["code"]), (413, "attachment_limit"))
+
+        # Split 413 checks return distinct messages for count limit vs direct total bytes limit.
+        small = base64.b64encode(b"hello!").decode("ascii")
+        self.assertEqual(self.call("POST", url, {"name": "first.txt", "data": small})[0], 200)
+        with patch.dict(os.environ, {"HARNESS_ATTACHMENT_COUNT": "1"}):
+            st_cnt, err_cnt = self.call("POST", url, {"name": "second.txt", "data": small})
+        self.assertEqual((st_cnt, err_cnt["code"]), (413, "attachment_limit"))
+        self.assertEqual(err_cnt["error"], "本会话资料数量已达上限")
+
+        with patch.dict(os.environ, {"HARNESS_ATTACHMENT_TOTAL_BYTES": "10"}):
+            st_bytes, err_bytes = self.call("POST", url, {"name": "third.txt", "data": small})
+        self.assertEqual((st_bytes, err_bytes["code"]), (413, "attachment_limit"))
+        self.assertEqual(err_bytes["error"], "本会话直传资料总体积已达上限")
+
+    def test_prepare_turn_unavailable_refs_legacy_order_and_attachment_index_lookup(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from loop import projects, workbench as W
+
+        # Part A: unavailable local references must NOT steal the 24 valid historical slots,
+        # and unavailable-reference notices are capped at 10 most recent + compact summary.
+        _, thread_a = self.call("POST")
+        ident_a = thread_a["id"]
+        url_a = f"/{ident_a}/attachments"
+        valid_items = []
+        for idx in range(24):
+            encoded = base64.b64encode(f"valid-{idx}".encode("utf-8")).decode("ascii")
+            status, item = self.call("POST", url_a, {"name": f"valid-{idx:02d}.txt", "data": encoded})
+            self.assertEqual(status, 200, item)
+            valid_items.append(item)
+
+        originals = TemporaryDirectory(prefix="modot-unavail-refs-")
+        self.addCleanup(originals.cleanup)
+        ref_files = []
+        ref_items = []
+        for idx in range(12):
+            fp = Path(originals.name) / f"moved-{idx:02d}.txt"
+            fp.write_text(f"ref-{idx}", encoding="utf-8")
+            ref_files.append(fp)
+            rid = uuid4().hex
+            st1, _ = self.call("POST", url_a, {"referencePath": str(fp), "importId": rid, "staged": True})
+            self.assertEqual(st1, 200)
+            st2, ref_item = self.call("POST", url_a, {"activate": rid})
+            self.assertEqual(st2, 200, ref_item)
+            ref_items.append(ref_item)
+
+        # Give moved refs newer timestamps than all valid attachments, then delete all originals.
+        def bump_timestamps(reg):
+            atts = reg["threads"][ident_a]["attachments"]
+            for idx, item in enumerate(valid_items):
+                atts[item["id"]]["uploadedAt"] = 1000.0 + idx
+            for idx, item in enumerate(ref_items):
+                atts[item["id"]]["uploadedAt"] = 2000.0 + idx
+
+        W.change_registry(bump_timestamps)
+        for fp in ref_files:
+            fp.unlink()
+
+        prepared_a = projects.prepare_turn(self.root / ident_a, "检查历史资料", attachment_ids=[])
+        self.assertNotIn("未在下方清单展开", prepared_a)
+        listing_a = json.loads(prepared_a.split(projects.RESOURCE_NOTICE)[1])
+        listing_a_ids = {entry["id"] for entry in listing_a}
+        self.assertEqual(listing_a_ids, {item["id"] for item in valid_items})
+        # Cap individual notices to the 10 most recent (moved-02..moved-11) + compact summary for remaining 2.
+        self.assertNotIn("本地引用「moved-00.txt」", prepared_a)
+        self.assertNotIn("本地引用「moved-01.txt」", prepared_a)
+        for idx in range(2, 12):
+            self.assertIn(f"本地引用「moved-{idx:02d}.txt」", prepared_a)
+        self.assertIn("另有 2 份更早的本地引用", prepared_a)
+
+        # Part B: legacy attachments without uploadedAt preserve insertion order (not random UUID order),
+        # and tool_read("__attachments__") retrieves omitted older attachments & paginates newest-first.
+        _, thread_b = self.call("POST")
+        ident_b = thread_b["id"]
+        url_b = f"/{ident_b}/attachments"
+        legacy_items = []
+        # Create 54 attachments so pagination (>50) and omitted-history (>24) are both exercised.
+        for idx in range(54):
+            encoded = base64.b64encode(f"legacy-body-{idx:02d}".encode("utf-8")).decode("ascii")
+            status, item = self.call("POST", url_b, {"name": f"Legacy-{idx:02d}.txt", "data": encoded})
+            self.assertEqual(status, 200, item)
+            legacy_items.append(item)
+
+        # Also add one staged (not ready/read) attachment that must be excluded from __attachments__,
+        # and one local reference (moved) that must carry availability in __attachments__.
+        _, staged_item = self.call(
+            "POST", url_b, {"name": "hidden-staged.txt", "data": base64.b64encode(b"staged").decode("ascii"), "staged": True}
+        )
+        moved_file = Path(originals.name) / "ref-lookup.txt"
+        moved_file.write_text("ref-lookup", encoding="utf-8")
+        ref_id = uuid4().hex
+        self.assertEqual(
+            self.call("POST", url_b, {"referencePath": str(moved_file), "importId": ref_id, "staged": True})[0], 200
+        )
+        self.assertEqual(self.call("POST", url_b, {"activate": ref_id})[0], 200)
+
+        # Strip uploadedAt from all 54 legacy direct attachments so tie-breaking must use insertion index.
+        def strip_legacy_timestamps(reg):
+            atts = reg["threads"][ident_b]["attachments"]
+            for item in legacy_items:
+                atts[item["id"]].pop("uploadedAt", None)
+            # Keep ref_id older than or equal to 0 so legacy insertion order is cleanly tested.
+            atts[ref_id].pop("uploadedAt", None)
+
+        W.change_registry(strip_legacy_timestamps)
+        moved_file.unlink()
+
+        prepared_b = projects.prepare_turn(self.root / ident_b, "回看旧附件", attachment_ids=[])
+        self.assertIn("另有 30 份更早轮次的历史附件未在下方清单展开", prepared_b)
+        self.assertIn('read_project_resource(resource_id="__attachments__"', prepared_b)
+        listing_b = json.loads(prepared_b.split(projects.RESOURCE_NOTICE)[1])
+        # Exact newest 24 by insertion order: Legacy-30..Legacy-53.
+        self.assertEqual([entry["name"] for entry in listing_b], [f"Legacy-{idx:02d}.txt" for idx in range(30, 54)])
+        self.assertNotIn(legacy_items[0]["id"], prepared_b)
+
+        ws_b = Path(W.workspace(W.registry()["threads"][ident_b]["workspaceId"])["path"])
+
+        # Substring filter (case-insensitive) locates omitted Legacy-00.txt and returns its resource_id.
+        found = projects.tool_read(ws_b, "__attachments__", path="legacy-00", offset=0)
+        self.assertTrue(found["ok"], found)
+        self.assertEqual(found["readKind"], "attachment_index")
+        self.assertEqual((found["total"], found["offset"], found["nextOffset"]), (1, 0, None))
+        self.assertEqual(len(found["attachments"]), 1)
+        row0 = found["attachments"][0]
+        self.assertEqual(row0["id"], legacy_items[0]["id"])
+        self.assertEqual(row0["name"], "Legacy-00.txt")
+        self.assertEqual(row0["mime"], "text/plain")
+        self.assertEqual(row0["bytes"], len("legacy-body-00"))
+        self.assertIn("uploadedAt", row0)
+        self.assertNotIn("availability", row0)
+        self.assertNotIn("path", row0)
+
+        # Reading the discovered older resource_id returns its original content.
+        read_old = projects.tool_read(ws_b, row0["id"])
+        self.assertTrue(read_old["ok"], read_old)
+        self.assertEqual(read_old["text"], "legacy-body-00")
+
+        # Pagination on full index: 55 readable attachments (54 legacy + 1 local ref; staged excluded), newest-first.
+        page1 = projects.tool_read(ws_b, "__attachments__", offset=0)
+        self.assertTrue(page1["ok"], page1)
+        self.assertEqual((page1["readKind"], page1["total"], page1["offset"], page1["nextOffset"]),
+                         ("attachment_index", 55, 0, 50))
+        self.assertEqual(len(page1["attachments"]), 50)
+        # Newest-first: ref_id (idx 54), then Legacy-53 .. Legacy-05.
+        self.assertEqual(page1["attachments"][0]["id"], ref_id)
+        self.assertEqual(page1["attachments"][0]["availability"], "moved")
+        self.assertEqual(page1["attachments"][1]["id"], legacy_items[53]["id"])
+        self.assertNotIn(staged_item["id"], {x["id"] for x in page1["attachments"]})
+
+        page2 = projects.tool_read(ws_b, "__attachments__", offset=page1["nextOffset"])
+        self.assertTrue(page2["ok"], page2)
+        self.assertEqual((page2["total"], page2["offset"], page2["nextOffset"]), (55, 50, None))
+        self.assertEqual([x["id"] for x in page2["attachments"]], [legacy_items[i]["id"] for i in (4, 3, 2, 1, 0)])
+
+    def test_registry_text_preview_capped_at_500_chars(self):
+        from loop import projects, workbench as W
+
+        _, thread = self.call("POST")
+        ident = thread["id"]
+        url = f"/{ident}/attachments"
+        long_text = ("前缀测试内容-" + "abcdefghij" * 600)
+        self.assertGreater(len(long_text), 5000)
+        encoded = base64.b64encode(long_text.encode("utf-8")).decode("ascii")
+        status, item = self.call("POST", url, {"name": "long.md", "data": encoded})
+        self.assertEqual(status, 200, item)
+
+        stored = W.registry()["threads"][ident]["attachments"][item["id"]]
+        self.assertLessEqual(len(stored["preview"]), 500)
+        self.assertEqual(stored["preview"], long_text[:500])
+
+        # Pure-attachment 400-char prompt excerpt still works with ellipsis, and full preview pages from disk.
+        prepared = projects.prepare_turn(self.root / ident, "", attachment_ids=[item["id"]])
+        self.assertIn("前 400 字原文预览", prepared)
+        self.assertIn("前缀测试内容-", prepared)
+        st_prev, page = self.call("POST", url, {"preview": item["id"], "offset": 0})
+        self.assertEqual(st_prev, 200, page)
+        self.assertEqual(page["text"], long_text)
 
 
 if __name__ == "__main__":
