@@ -70,11 +70,11 @@
 :where(.legacy-conversation):is(.msg.user .av), :where(.legacy-conversation) :is(.msg.user .av){background:var(--accent-subtle);color:var(--accent-ink)}
 :where(.legacy-conversation):is(.msg .body h1,.msg .body h2,.msg .body h3), :where(.legacy-conversation) :is(.msg .body h1,.msg .body h2,.msg .body h3){line-height:1.5;color:var(--ink)}
 :where(.legacy-conversation):is(.msg .body p), :where(.legacy-conversation) :is(.msg .body p){margin:.45em 0}
-:where(.legacy-conversation):is(.msg .body code), :where(.legacy-conversation) :is(.msg .body code){background:var(--bg-sidebar);border-radius:var(--radius-sm);padding:.08em .34em;
-  font-size:var(--text-sm);color:var(--accent-text)}
-:where(.legacy-conversation):is(.msg .body pre), :where(.legacy-conversation) :is(.msg .body pre){background:var(--bg-sidebar);border:1px solid var(--line-soft);
+:where(.legacy-conversation .msg .body :not(pre):not(a):not(.message-inline-video-approval) > code){background:var(--code-inline-bg);border-radius:var(--radius-sm);padding:.08em .34em;
+  font-size:var(--text-sm);color:var(--code-inline-fg)}
+:where(.legacy-conversation .msg .body :not(.message-code-scroll) > pre){background:var(--bg-code);border:1px solid var(--line-soft);
   border-radius:var(--radius-md);box-shadow:none}
-:where(.legacy-conversation):is(.msg .body pre code), :where(.legacy-conversation) :is(.msg .body pre code){background:transparent;padding:0}
+:where(.legacy-conversation .msg .body pre > code){display:block;background:transparent;color:inherit;border:0;border-radius:0;margin:0;padding:0}
 :where(.legacy-conversation):is(.msg .body a), :where(.legacy-conversation) :is(.msg .body a){color:var(--accent);text-decoration:none;border-bottom:1px solid var(--accent-border)}
 :where(.legacy-conversation):is(.msg .body a:hover), :where(.legacy-conversation) :is(.msg .body a:hover){border-bottom-color:var(--accent)}
 /* ── 过程卡：退到背景里，但点得开、看得懂 ── */
@@ -279,8 +279,6 @@
   --sh-2:var(--shadow-md);
   --sh-3:var(--shadow-lg);
 }
-:where(.legacy-conversation):is(.legacy-conversation[data-theme="dark"] .msg .body code), :where(.legacy-conversation) :is(.legacy-conversation[data-theme="dark"] .msg .body code){background:var(--bg-surface);color:var(--fg-default)}
-:where(.legacy-conversation):is(.legacy-conversation[data-theme="dark"] .msg .body pre), :where(.legacy-conversation) :is(.legacy-conversation[data-theme="dark"] .msg .body pre){background:var(--bg-sidebar)}
 :where(.legacy-conversation):is(.legacy-conversation[data-theme="dark"] .msg.user .body), :where(.legacy-conversation) :is(.legacy-conversation[data-theme="dark"] .msg.user .body){border-color:var(--border-control)}
 :where(.legacy-conversation):is(.legacy-conversation[data-theme="dark"] .msg.user .av), :where(.legacy-conversation) :is(.legacy-conversation[data-theme="dark"] .msg.user .av){background:var(--accent-soft);color:var(--ink)}
 :where(.legacy-conversation):is(.legacy-conversation[data-theme="dark"] .sptab:hover), :where(.legacy-conversation) :is(.legacy-conversation[data-theme="dark"] .sptab:hover){background:var(--panel-2)}

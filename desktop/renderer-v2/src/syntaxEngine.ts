@@ -21,7 +21,7 @@ const extensions:Record<string,string>={js:"javascript",mjs:"javascript",cjs:"ja
 export type SyntaxSpan={text:string;light:string;dark:string;lightFont:number;darkFont:number};
 export type SyntaxLines=SyntaxSpan[][];
 // Chat and editor use distinct Codex palettes but share the syntax engine.
-const chatScopes=[
+const chatScopes: ReadonlyArray<readonly [string, string, string, string?]> = [
   ["comment","#666666","#aaaaaa"],
   ["keyword, storage","#ab4f7a","#f8a6c8"],
   ["constant","#ac4f23","#f1a275"],
@@ -29,10 +29,23 @@ const chatScopes=[
   ["variable","#643cae","#b897f4"],
   ["entity.other.attribute-name","#b8802b","#f9dc78"],
   ["entity.name, support.function, support.type","#1f4e94","#63a8f8"],
+  ["markup.heading, punctuation.definition.heading","#1f4e94","#63a8f8","bold"],
+  ["markup.bold","#ac4f23","#f1a275","bold"],
+  ["markup.italic","#643cae","#b897f4","italic"],
+  ["markup.inline.raw","#3a843f","#83d197"],
+  ["markup.list","#ab4f7a","#f8a6c8"],
+  ["markup.quote","#666666","#aaaaaa","italic"],
+  ["markup.underline.link","#1f4e94","#63a8f8"],
 ];
 const chatThemes:ThemeRegistration[]=[themes.light,themes.dark].map((theme,index)=>({
   ...theme,type:index===0?"light":"dark",name:theme.name+" Chat",
-  tokenColors:chatScopes.map(([scope,light,dark])=>({scope,settings:{foreground:index===0?light:dark}})),
+  tokenColors:chatScopes.map(([scope,light,dark,fontStyle])=>({
+    scope,
+    settings:{
+      foreground:index===0?light:dark,
+      ...(fontStyle?{fontStyle}:{}),
+    },
+  })),
 }));
 let highlighter:ReturnType<typeof createHighlighterCore>|undefined;
 // 仅从源码文件后缀选语法；缺少映射时上层可按普通文本呈现。

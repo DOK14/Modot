@@ -372,3 +372,8 @@
   display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,220px),1fr));
   gap:12px;margin-block:12px;
 }
+.relayed-origin-banner,
+.user-bubble-expand-btn {
+  user-select:none;
+  -webkit-user-select:none;
+}

@@ -39,6 +39,8 @@
   gap: 4px;
   flex-wrap: wrap;
   opacity: 0.94;
+  user-select: none;
+  -webkit-user-select: none;
 }
 .legacy-conversation .conversation-message-side button {
   color: var(--fg-muted);
@@ -84,6 +86,8 @@
   max-width: 100%;
   margin-top: -1px;
   opacity: 0.72;
+  user-select: none;
+  -webkit-user-select: none;
   transition: opacity var(--dur-fast) var(--ease-standard);
 }
 .conversation-item:is(:hover, :focus-within) .user-message-actions,
@@ -114,6 +118,8 @@
   line-height: 1;
   white-space: nowrap;
   cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
   transition:
     background-color var(--dur-fast) var(--ease-standard),
     border-color var(--dur-fast) var(--ease-standard),
@@ -388,4 +394,8 @@
 .composer-rewind-undo-close:disabled {
   opacity: 0.45;
   cursor: default;
+}
+.conversation-timeline .sr-only {
+  user-select: none;
+  -webkit-user-select: none;
 }

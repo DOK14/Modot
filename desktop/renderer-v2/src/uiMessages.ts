@@ -2005,6 +2005,8 @@ export const english = {
   "复制 Markdown": "Copy Markdown",
   "复制纯文本": "Copy plain text",
   "已复制纯文本": "Plain text copied",
+  "源码": "Source",
+  "视图模式": "View mode",
   "复制报错": "Copy error",
   "已复制报错详情": "Error details copied",
   "已复制消息内容": "Message copied",

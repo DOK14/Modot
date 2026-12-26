@@ -1,8 +1,27 @@
 import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
-import { unified } from "unified";
+import { unified, type Plugin } from "unified";
 
-const parser = unified().use(remarkParse).use(remarkGfm).freeze();
+const CJK_ATTENTION_MARKERS: number[] = Array.from(
+  "「」『』（）【】《》〈〉〔〕［］｛｝“”‘’〖〗〘〙〚〛，。、；：！？…—～·￥％`",
+).map(ch => ch.codePointAt(0)!);
+
+// Loosen CommonMark emphasis flanking around CJK/fullwidth punctuation and inline code backticks
+// using micromark's built-in `attentionMarkers` hook. Preserves exact source offsets and never
+// alters fenced code blocks, inline code, URLs, backslash escapes, or spaced math multiplication.
+export const remarkCjkAttention: Plugin<[]> = function remarkCjkAttention() {
+  const data = this.data() as { micromarkExtensions?: Array<Record<string, unknown>> };
+  const micromarkExtensions = data.micromarkExtensions ?? (data.micromarkExtensions = []);
+  micromarkExtensions.push({
+    attentionMarkers: { null: CJK_ATTENTION_MARKERS },
+  });
+};
+
+const parser = unified()
+  .use(remarkParse)
+  .use(remarkGfm, { singleTilde: false })
+  .use(remarkCjkAttention)
+  .freeze();
 const fenceLine = /^[ \t]*(?:>[ \t]*)*(?:(?:[-+*]|\d+[.)])[ \t]+)?(?:`{3,}[^`]*|~{3,}[^\n]*|`{1,2}[ \t]*|~{1,2}[ \t]*)$/;
 export type MarkdownTree = ReturnType<typeof parser.parse>;
 
@@ -17,6 +36,7 @@ type OpenFence = { marker: string; contentStart: number };
 export type MarkdownStream = {
   source: string;
   suffix: string;
+  streaming: boolean;
   stable: readonly Part[];
   tail: Part;
   documentReferences: boolean;
@@ -127,23 +147,45 @@ function holdPartialTableRow(tree: MarkdownTree, line: number, end: number) {
 
 // Keep one mutable top-level block behind the latest complete line. The
 // parser supplies the boundary so lists, quotes, and fences stay together.
-export function appendMarkdown(previous: MarkdownStream | undefined, source: string, suffix = ""): MarkdownStream {
-  if (source === previous?.source && suffix === previous.suffix) return previous;
+export function appendMarkdown(
+  previous: MarkdownStream | undefined,
+  source: string,
+  suffix = "",
+  streaming = true,
+): MarkdownStream {
+  if (
+    previous &&
+    source === previous.source &&
+    suffix === previous.suffix &&
+    streaming === previous.streaming
+  ) {
+    return previous;
+  }
   const prior = previous && source.startsWith(previous.source) ? previous : undefined;
   const start = prior?.tail.start ?? 0;
   const rawTail = source.slice(start);
   const lastLine = lineStart(rawTail, rawTail.length);
-  // An opening or closing marker may still be arriving. Keep it in the
-  // source so withholding the display never invalidates the prefix cache.
-  const pending = fenceLine.test(rawTail.slice(lastLine)) ? rawTail.slice(0, lastLine) : rawTail;
-  if (prior?.openFence && !suffix) {
+  // While streaming, an opening or closing marker may still be arriving. Keep it
+  // in `source` so withholding the display never invalidates the prefix cache.
+  // Once settled (`streaming === false`), never drop a trailing fence or table row.
+  const pending =
+    streaming && fenceLine.test(rawTail.slice(lastLine))
+      ? rawTail.slice(0, lastLine)
+      : rawTail;
+  if (streaming && prior?.openFence && !suffix) {
     // Only a simple, confirmed open top-level fence can accept raw code.
     // Let the Markdown parser interpret any possible close or normalization.
     const change = source.slice(lineStart(source, prior.source.length));
     const code = prior.tail.tree.children[0];
     if (code?.type === "code" && !/[\r\0]/.test(change) && !possibleFenceEnd(change, prior.openFence.marker)) {
       const value = codeValue(source, prior.openFence.contentStart, start + pending.length);
-      return { ...prior, source, suffix, tail: { ...prior.tail, tree: { type: "root", children: [{ ...code, value }] } } };
+      return {
+        ...prior,
+        source,
+        suffix,
+        streaming,
+        tail: { ...prior.tail, tree: { type: "root", children: [{ ...code, value }] } },
+      };
     }
   }
   const tree = parser.parse(pending + suffix);
@@ -152,8 +194,15 @@ export function appendMarkdown(previous: MarkdownStream | undefined, source: str
     // Definitions anywhere in the document can change links in sealed blocks.
     const fullEnd = start + pending.length;
     const full = start ? parser.parse(source.slice(0, fullEnd) + suffix) : tree;
-    holdPartialTableRow(full, start + lastLine, fullEnd);
-    return { source, suffix, stable: [], tail: { start: 0, origin: 0, tree: full }, documentReferences: true };
+    if (streaming) holdPartialTableRow(full, start + lastLine, fullEnd);
+    return {
+      source,
+      suffix,
+      streaming,
+      stable: [],
+      tail: { start: 0, origin: 0, tree: full },
+      documentReferences: true,
+    };
   }
 
   const blocks = tree.children;
@@ -161,7 +210,7 @@ export function appendMarkdown(previous: MarkdownStream | undefined, source: str
   while (lastComplete >= 0 && (blocks[lastComplete].position?.start.offset ?? Infinity) >= lastLine) {
     lastComplete--;
   }
-  holdPartialTableRow(tree, lastLine, pending.length);
+  if (streaming) holdPartialTableRow(tree, lastLine, pending.length);
   const commit = lastComplete > 0;
   const boundary = commit ? lineStart(pending, blocks[lastComplete].position!.start.offset!) : 0;
   const tailTree: MarkdownTree = commit ? { type: "root", children: blocks.slice(lastComplete) } : tree;
@@ -169,9 +218,10 @@ export function appendMarkdown(previous: MarkdownStream | undefined, source: str
   return {
     source,
     suffix,
+    streaming,
     stable: commit ? [...stable, { start, origin:start, tree: { type: "root", children: blocks.slice(0, lastComplete) } }] : stable,
     tail: { start: tailStart, origin:start, tree: tailTree },
     documentReferences: false,
-    openFence: detectOpenFence(rawTail.slice(boundary), tailStart, tailTree),
+    openFence: streaming ? detectOpenFence(rawTail.slice(boundary), tailStart, tailTree) : undefined,
   };
 }

@@ -14,10 +14,18 @@ import {
   type VideoStreamTicket,
 } from "./mediaStream";
 import { MessageArtifact } from "./MessageArtifact";
+import { MarkdownBlock } from "./MarkdownBlock";
 import { MermaidDiagram } from "./MermaidDiagram";
 import { fileQuery, ResourceLinkOwner, useResourceLinks, type LinkedFileTarget } from "./ResourceLinks";
 import { parseResourceLink, parseRetainedOutput, type ResourceLink } from "./resourceOpeners";
-import { indexReplyFiles, replyFileHref, resolveReplyLink, type ReplyFile, type ReplyFileIndex } from "./replyFiles";
+import {
+  indexReplyFiles,
+  isInlineVideoLinkEligible,
+  replyFileHref,
+  resolveReplyLink,
+  type ReplyFile,
+  type ReplyFileIndex,
+} from "./replyFiles";
 import { UiIcon } from "./UiIcon";
 import { VideoPlayer } from "./VideoPlayer";
 import Markdown, { type Components, type ExtraProps, type Options } from "react-markdown";
@@ -25,7 +33,7 @@ import remarkGfm from "remark-gfm";
 import type { Plugin } from "unified";
 import type { Element, Root } from "hast";
 import type { Parent, Text as MarkdownText } from "mdast";
-import { appendMarkdown, type MarkdownStream, type MarkdownTree } from "./streamingMarkdown";
+import { appendMarkdown, remarkCjkAttention, type MarkdownStream, type MarkdownTree } from "./streamingMarkdown";
 import { draftGlyphAge, proseFadeDuration, recordDraftPaint, type DraftPaint } from "./draftFade";
 import './message-reading.css';
 
@@ -81,7 +89,11 @@ function actionReferences() {
   };
 }
 const CodeStreaming=createContext(false);
-const EvidenceAction=createContext<((id: string) => void) | undefined>(undefined);
+export const EvidenceAction=createContext<((id: string) => void) | undefined>(undefined);
+export const MarkdownEmbedDepth=createContext(0);
+export const InsideTableCell=createContext(false);
+export const MAX_MARKDOWN_EMBED_DEPTH=1;
+export const MAX_MARKDOWN_BLOCK_CHARS=65536;
 function MarkdownTable({children}:{children?:ReactNode}) {
   const ref=useRef<HTMLDivElement>(null);
   const [overflow,setOverflow]=useState(false);
@@ -94,6 +106,12 @@ function MarkdownTable({children}:{children?:ReactNode}) {
   return <div ref={ref} className="message-table-scroll" role={overflow?'region':undefined} aria-label={overflow?'表格，可横向滚动':undefined} tabIndex={overflow?0:undefined}>
     <table>{children}</table>
   </div>;
+}
+function MarkdownTableCell({node: _node, ...props}:ComponentPropsWithoutRef<"td">&ExtraProps) {
+  return <InsideTableCell.Provider value={true}><td {...props}/></InsideTableCell.Provider>;
+}
+function MarkdownTableHeaderCell({node: _node, ...props}:ComponentPropsWithoutRef<"th">&ExtraProps) {
+  return <InsideTableCell.Provider value={true}><th {...props}/></InsideTableCell.Provider>;
 }
 function extractPreNodeText(node: ReactNode): string {
   if (typeof node === "string" || typeof node === "number") return String(node);
@@ -110,6 +128,7 @@ function isPlainTextNode(node: ReactNode): boolean {
 
 function MarkdownPre({children}:{children?:ReactNode}) {
   const streaming=useContext(CodeStreaming);
+  const embedDepth=useContext(MarkdownEmbedDepth);
   const {t}=useUiLanguage();
   const plainText=extractPreNodeText(children).replace(/\n$/,"");
   const latestPlainText=useRef(plainText);
@@ -117,9 +136,17 @@ function MarkdownPre({children}:{children?:ReactNode}) {
   const getLatestPlainText=useCallback(()=>latestPlainText.current,[]);
   if(isValidElement<{className?:string;children?:ReactNode}>(children)&&children.type==="code") {
     const language=/^language-([^\s]+)/.exec(children.props.className||"")?.[1]||"";
+    const langLower=language.toLowerCase();
     // remark appends one newline for the HTML pre element.
     const text=extractPreNodeText(children.props.children).replace(/\n$/,"");
-    if (!streaming && language.toLowerCase()==="mermaid") return <MermaidDiagram source={text}/>;
+    if (!streaming && langLower==="mermaid") return <MermaidDiagram source={text}/>;
+    if (
+      (langLower==="markdown" || langLower==="md") &&
+      embedDepth < MAX_MARKDOWN_EMBED_DEPTH &&
+      text.length <= MAX_MARKDOWN_BLOCK_CHARS
+    ) {
+      return <MarkdownBlock source={text} streaming={streaming}/>;
+    }
     return <CodeBlock text={text} language={language} streaming={streaming}/>;
   }
   if (isPlainTextNode(children)) {
@@ -163,11 +190,13 @@ const fileReferences:Plugin<[ReplyFileIndex],Parent> = files => tree => {
       if(child.type==="text" && (child.value.includes(".") || /[A-Za-z]:[\\/]/.test(child.value))){
         let last=0;
         for(const match of child.value.matchAll(/\$\$[\s\S]*?\$\$|\$[^$\n]*\$|[^$\s，。；：、！？（）【】《》“”‘’<>()[\]{},;]+/gu)){
+          const start=match.index!;
+          // Skip method/function calls like console.log("hi"), Math.log(x), response.json().
+          if(child.value[start+match[0].length]==="(")continue;
           const path=match[0].replace(/[.:!?]+$/,"");
           if(!path.includes(".") && !/^[A-Za-z]:[\\/]/.test(path))continue;
           const url=replyFileHref(path,files);
           if(!url)continue;
-          const start=match.index!;
           if(start>last)output.push(textFragment(child,last,start));
           last=start+path.length;
           output.push({type:"link",url,children:[textFragment(child,start,last)]});
@@ -465,6 +494,7 @@ function MarkdownLink({ href, children }: { href?: string; children?: ReactNode 
   const actions=useResourceLinks();
   const streaming=useContext(CodeStreaming);
   const insideLink=useContext(InsideLink);
+  const insideTableCell=useContext(InsideTableCell);
   if (!href) return <span>{children}</span>;
   if(href.startsWith("harness-action:"))return <AnswerCitationLink id={href.slice(15)} fallback={onEvidence}/>;
   const label = <InsideLink.Provider value={true}>{children}</InsideLink.Provider>;
@@ -472,7 +502,15 @@ function MarkdownLink({ href, children }: { href?: string; children?: ReactNode 
   if(reference)return <MessageArtifact reference={reference} label={label}/>;
   const link=resolveReplyLink(parseResourceLink(href),files);
   if(!link||link.kind==="file"&&!actions)return <span>{children}</span>;
-  if(link.kind==="file"&&actions&&owner&&!insideLink&&isStreamableVideoPath(link.path)){
+  if(
+    link.kind==="file" &&
+    actions &&
+    owner &&
+    !insideLink &&
+    !insideTableCell &&
+    isStreamableVideoPath(link.path) &&
+    isInlineVideoLinkEligible(link)
+  ){
     return <InlineLocalVideoLink link={link} owner={owner} label={label} streaming={streaming}/>;
   }
   return <a className="message-resource-link" data-link-kind={link.kind} href={link.kind==="file"?"#":link.href} onClick={event=>{
@@ -494,7 +532,7 @@ function MarkdownImage({src, alt}:{src?:string; alt?:string}) {
 
 const graphemes = new Intl.Segmenter();
 const literalBlocks = new Set(["a","code","pre","table"]);
-const ProsePaint = createContext<DraftPaint | undefined>(undefined);
+export const ProsePaint = createContext<DraftPaint | undefined>(undefined);
 
 // Limit animation to a short, mutable prose tail. Code, tables and link
 // controls retain the exact children their renderers expect.
@@ -554,12 +592,15 @@ function MarkdownSpan({children,node,...props}:ComponentPropsWithoutRef<"span">&
 const components: Components = {
   pre: MarkdownPre,
   table: MarkdownTable,
+  td: MarkdownTableCell,
+  th: MarkdownTableHeaderCell,
   a: MarkdownLink,
   span: MarkdownSpan,
   img: MarkdownImage,
 };
-const ordinaryPlugins: Options["remarkPlugins"] = [remarkGfm];
-const evidencePlugins: Options["remarkPlugins"] = [remarkGfm, actionReferences];
+const gfmPlugin: [typeof remarkGfm, { singleTilde: false }] = [remarkGfm, { singleTilde: false }];
+const ordinaryPlugins: NonNullable<Options["remarkPlugins"]> = [gfmPlugin, remarkCjkAttention];
+const evidencePlugins: NonNullable<Options["remarkPlugins"]> = [gfmPlugin, remarkCjkAttention, actionReferences];
 const softBreaksToHardBreaks: Plugin<[], MarkdownTree> = () => (tree) => {
   function visit(node: { type?: string; value?: string; children?: unknown[] }) {
     if (!Array.isArray(node.children)) return;
@@ -587,7 +628,7 @@ const useParsedTree: Plugin<[MarkdownTree], MarkdownTree> = function (tree) {
   this.parser = () => structuredClone(tree);
 };
 
-const MarkdownBody = memo(function MarkdownBody({ text, tree, streaming, evidence, preserveLineBreaks = false, fadeOrigin }: {
+export const MarkdownBody = memo(function MarkdownBody({ text, tree, streaming, evidence, preserveLineBreaks = false, fadeOrigin }: {
   text?: string; tree?: MarkdownTree; streaming: boolean; evidence: boolean; preserveLineBreaks?: boolean; fadeOrigin?:number;
 }) {
   const plugins = evidence ? evidencePlugins : ordinaryPlugins;
@@ -599,7 +640,6 @@ const MarkdownBody = memo(function MarkdownBody({ text, tree, streaming, evidenc
   return <CodeStreaming.Provider value={streaming}><Markdown
     remarkPlugins={remarkPlugins}
     rehypePlugins={fadeOrigin===undefined?undefined:[[fadeDraftTail,fadeOrigin]]}
-    skipHtml
     urlTransform={(url,key) => {
       if (parseRetainedOutput(url)) return url;
       if (key==="src") return parseResourceLink(url)?.kind==="file" ? url : "";
@@ -637,7 +677,7 @@ export function Message({
   // Keep block partition array shape intact across streaming -> settled transition so
   // completed CodeBlocks, headings and text selection never remount or flash.
   const keepPartitions = streaming || (wasStreamed.current && !!committed.current);
-  const live = keepPartitions ? appendMarkdown(committed.current, text, streaming ? markdownSuffix : "") : undefined;
+  const live = keepPartitions ? appendMarkdown(committed.current, text, streaming ? markdownSuffix : "", streaming) : undefined;
   const paint = recordDraftPaint(committedPaint.current,text,fade,fade?performance.now():0);
   useLayoutEffect(() => {
     committed.current = live;
