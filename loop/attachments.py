@@ -17,13 +17,24 @@ from .attachment_references import verify as verify_reference
 from .windows_paths import io_path, resolve_path
 
 REVOCATION_NOTICE_LIMIT = 20
+PER_MESSAGE_ATTACHMENT_LIMIT = 20
+DEFAULT_ATTACHMENT_COUNT = 1000
+MAX_ATTACHMENT_COUNT_CAP = 100_000
+DEFAULT_DIRECT_BYTES = 2 * 1024 * 1024
+MAX_DIRECT_BYTES_CAP = 20 * 1024 * 1024
+DEFAULT_TOTAL_DIRECT_BYTES = 1024 * 1024 * 1024
+MAX_TOTAL_DIRECT_BYTES_CAP = 8 * 1024 * 1024 * 1024
+DEFAULT_IMAGE_PIXELS = 20_000_000
+MAX_IMAGE_PIXELS_CAP = 64_000_000
+DEFAULT_TOTAL_PIXELS = 4_000_000_000
+MAX_TOTAL_PIXELS_CAP = 100_000_000_000
 
 
 def message_attachments(ident, ids):
     """Resolve an explicit message selection to public, conversation-local metadata."""
     if ids is None:
         return []
-    if (not isinstance(ids, list) or len(ids) > 20
+    if (not isinstance(ids, list) or len(ids) > PER_MESSAGE_ATTACHMENT_LIMIT
             or any(not isinstance(rid, str) or not re.fullmatch(r"[a-fA-F0-9-]{32,36}", rid) for rid in ids)
             or len(set(ids)) != len(ids)):
         raise W.Problem("invalid_attachment_selection", "消息附件选择无效")
@@ -78,12 +89,18 @@ def check_submission_access(body):
             raise ContextBlocked(message) from error
 
 
-# 附件上限从宿主配置读取，解析失败沿用内置上限。
-def limit(name, default):
+# 附件上限从宿主配置读取（支持按需调低或安全上限内调高），解析失败沿用内置默认值。
+def limit(name, default, *, hard_max=None):
     try:
-        return max(1, min(default, int(os.environ.get(name, default))))
-    except ValueError:
+        raw = int(os.environ.get(name, default))
+    except (TypeError, ValueError):
         return default
+    cap = hard_max if hard_max is not None else max(default, 10_000)
+    return max(1, min(cap, raw))
+
+
+def _max_attachment_count():
+    return limit("HARNESS_ATTACHMENT_COUNT", DEFAULT_ATTACHMENT_COUNT, hard_max=MAX_ATTACHMENT_COUNT_CAP)
 
 
 # 将附件 ID 定位到受控的独立导入目录。
@@ -108,7 +125,7 @@ def _reference_file(ident, body, thread):
                 or any(current[key] != item[key] for key in ("path", "file", "fileIdentity"))):
             raise W.Problem("import_conflict", "导入标识已取消或对应其他文件", 409)
         return attachment_references.public(current)
-    if len(thread.get("attachments", {})) >= limit("HARNESS_ATTACHMENT_COUNT", 20):
+    if len(thread.get("attachments", {})) >= _max_attachment_count():
         raise W.Problem("attachment_limit", "本会话资料数量已达上限", 413)
     try:
         directory.mkdir(parents=True)
@@ -155,7 +172,7 @@ def _import_file(ident, body):
     name = body.get("name")
     ext, file_format = _file_format(name)
     encoded = body.get("data")
-    max_bytes = limit("HARNESS_ATTACHMENT_BYTES", 2 * 1024 * 1024)
+    max_bytes = limit("HARNESS_ATTACHMENT_BYTES", DEFAULT_DIRECT_BYTES, hard_max=MAX_DIRECT_BYTES_CAP)
     if not isinstance(encoded, str) or len(encoded) > ((max_bytes + 2) // 3) * 4:
         raise W.Problem("attachment_limit", "单个资料超出导入体积上限", 413)
     try:
@@ -165,10 +182,10 @@ def _import_file(ident, body):
     if not data or len(data) > max_bytes:
         raise W.Problem("attachment_limit", "资料为空或超出体积上限", 413)
     active = list(t.get("attachments", {}).values())
-    if len(active) >= limit("HARNESS_ATTACHMENT_COUNT", 20) or sum(
+    if len(active) >= _max_attachment_count() or sum(
         r["bytes"] for r in active
         if not (attachment_references.is_reference(r) or attachment_references.is_streamed_copy(r))
-    ) + len(data) > limit("HARNESS_ATTACHMENT_TOTAL_BYTES", 20 * 1024 * 1024):
+    ) + len(data) > limit("HARNESS_ATTACHMENT_TOTAL_BYTES", DEFAULT_TOTAL_DIRECT_BYTES, hard_max=MAX_TOTAL_DIRECT_BYTES_CAP):
         raise W.Problem("attachment_limit", "本会话资料数量或总体积已达上限", 413)
     item = {
         "id": body.get("importId") or uuid.uuid4().hex,
@@ -227,9 +244,9 @@ def _import_file(ident, body):
                         raise ValueError("format")
                     width, height = image.size
                     pixels = width * height
-                    if pixels > limit("HARNESS_ATTACHMENT_PIXELS", 20_000_000) or sum(
+                    if pixels > limit("HARNESS_ATTACHMENT_PIXELS", DEFAULT_IMAGE_PIXELS, hard_max=MAX_IMAGE_PIXELS_CAP) or sum(
                         r.get("pixels", 0) for r in active
-                    ) + pixels > limit("HARNESS_ATTACHMENT_TOTAL_PIXELS", 40_000_000):
+                    ) + pixels > limit("HARNESS_ATTACHMENT_TOTAL_PIXELS", DEFAULT_TOTAL_PIXELS, hard_max=MAX_TOTAL_PIXELS_CAP):
                         raise W.Problem(
                             "attachment_limit", "图片尺寸或解码总预算超限", 413
                         )
@@ -290,12 +307,12 @@ def _stream_file(ident, thread, body, action):
     if action == "streamBegin":
         name = body.get("name")
         _file_format(name)
-        if len(attachments) >= limit("HARNESS_ATTACHMENT_COUNT", 20):
+        if len(attachments) >= _max_attachment_count():
             raise W.Problem("attachment_limit", "本会话资料数量已达上限", 413)
         return dict(attachment_stream.begin(directory, name, body.get("bytes")), ok=True)
     if action == "streamChunk":
         return dict(attachment_stream.append(directory, body.get("offset"), body.get("data")), ok=True)
-    if len(attachments) >= limit("HARNESS_ATTACHMENT_COUNT", 20):
+    if len(attachments) >= _max_attachment_count():
         raise W.Problem("attachment_limit", "本会话资料数量已达上限", 413)
     completed = attachment_stream.finish(directory)
     path = completed["path"]
@@ -361,7 +378,7 @@ def _save_copy(ident, source_id):
     if existing:
         verify_reference(existing)
         return attachment_references.public(existing)
-    if len(thread.get("attachments", {})) >= limit("HARNESS_ATTACHMENT_COUNT", 20):
+    if len(thread.get("attachments", {})) >= _max_attachment_count():
         raise W.Problem("attachment_limit", "本会话资料数量已达上限", 413)
 
     rid = uuid.uuid4().hex
@@ -400,7 +417,7 @@ def _save_copy(ident, source_id):
                     verify_reference(existing)
                     return existing
                 attachments = current.setdefault("attachments", {})
-                if len(attachments) >= limit("HARNESS_ATTACHMENT_COUNT", 20):
+                if len(attachments) >= _max_attachment_count():
                     raise W.Problem("attachment_limit", "本会话资料数量已达上限", 413)
                 verify_reference(refreshed, opened=original)
                 if W.file_text_stamp(original) != stamp:
@@ -490,7 +507,7 @@ def _finish_stream(ident, body):
                     return attachment_references.public(entry)
                 return attachment_references.public(current) if ready else {"ok": True}
             raise W.Problem("import_conflict", "此导入标识已对应会话中的附件。", 409)
-        if len(attachments) >= limit("HARNESS_ATTACHMENT_COUNT", 20):
+        if len(attachments) >= _max_attachment_count():
             raise W.Problem("attachment_limit", "本会话资料数量已达上限", 413)
 
     completed = attachment_stream.finish(directory)
@@ -532,7 +549,7 @@ def _finish_stream(ident, body):
                     th["resourceIds"] = list(dict.fromkeys(th.get("resourceIds", []) + [rid]))
                 return existing, activated
             raise W.Problem("import_conflict", "此导入标识已对应会话中的附件。", 409)
-        if len(th.get("attachments", {})) >= limit("HARNESS_ATTACHMENT_COUNT", 20):
+        if len(th.get("attachments", {})) >= _max_attachment_count():
             raise W.Problem("attachment_limit", "本会话资料数量已达上限", 413)
         if not attachment_stream.is_pending(directory):
             raise W.Problem("import_unavailable", "导入已取消，请重新选择文件", 409)

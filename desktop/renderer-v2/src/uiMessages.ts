@@ -2099,6 +2099,7 @@ export const english = {
   "该计划的权限上限高于全局默认档位，保存后将仅对此定时计划独立生效。": "This plan's permission limit exceeds the global default and will apply independently to this plan once saved.",
   "独立权限上限：该计划无人值守执行时将以「完全访问权限」运行（高危/破坏性操作仍需人工确认）": "Independent limit: this plan will run unattended with full access (destructive actions still require approval).",
   "当前生效权限上限：{mode}": "Effective permission limit: {mode}",
+  "未能保存为附件，已改为直接粘贴到输入框": "Could not save as attachment; pasted directly into the input box",
 } as const;
 
 export type UiMessage = keyof typeof english;

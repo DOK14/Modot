@@ -23,13 +23,13 @@ export interface PendingUpload {
 type QueuedUpload = PendingUpload & {
   file: File;
   onUploaded?: (item: Attachment) => void;
-  onFailed?: () => void;
+  onFailed?: (error: unknown) => boolean | void;
 };
 
 export interface ImportFilesOptions {
   owner?: string;
   onUploaded?: (item: Attachment) => void;
-  onFailed?: () => void;
+  onFailed?: (error: unknown) => boolean | void;
 }
 
 function encodeBlob(blob: Blob, onReader?: (reader: FileReader | null) => void): Promise<string> {
@@ -331,11 +331,13 @@ export function useConversationAttachments(
           // 尽力回收半成品或已取消的导入记录，不卡死主流程。
           void cancelImportedFile(owner, entry.id).catch(() => {});
           if (!wasCancelled) {
-            entry.onFailed?.();
-            if (callbacksRef.current?.onUploadError) {
-              callbacksRef.current.onUploadError(error, entry.name, owner);
-            } else {
-              fail(error, owner);
+            const handled = entry.onFailed?.(error) === true;
+            if (!handled) {
+              if (callbacksRef.current?.onUploadError) {
+                callbacksRef.current.onUploadError(error, entry.name, owner);
+              } else {
+                fail(error, owner);
+              }
             }
           }
         } finally {

@@ -677,9 +677,28 @@ def prepare_turn(directory, text, *, user_input=True, answer_text=None, display_
     from . import attachment_references, image_evidence
 
     inline_images = {item["id"] for item in selected if item["mime"] in image_evidence.SUPPORTED_MIMES}
+    # 长会话允许持续上传资料；为避免历史附件撑爆提示词，仅展开最近 24 份历史附件，其余仍保留在会话中可按 ID 读取。
+    historical_prompt_limit = 24
+    historical_all = [
+        item for item in value["resources"]
+        if item["kind"] == "attachment" and item["id"] not in selected_ids and item["id"] not in inline_images
+    ]
+    omitted_historical_count = max(0, len(historical_all) - historical_prompt_limit)
+    if omitted_historical_count:
+        newest_ids = {
+            item["id"]
+            for item in sorted(
+                historical_all,
+                key=lambda row: (float((thread_attachments.get(row["id"]) or {}).get("uploadedAt") or 0), row["id"]),
+            )[-historical_prompt_limit:]
+        }
+    else:
+        newest_ids = None
     tool_resources = []
     for item in value["resources"]:
         if item["id"] in inline_images:
+            continue
+        if newest_ids is not None and item["kind"] == "attachment" and item["id"] not in selected_ids and item["id"] not in newest_ids:
             continue
         if attachment_references.is_reference(item):
             item = {key: field for key, field in item.items() if key != "path"}
@@ -703,6 +722,11 @@ def prepare_turn(directory, text, *, user_input=True, answer_text=None, display_
                     item["previouslyRead"] = True
                     item["lastReadAt"] = last_read_text
         tool_resources.append(item)
+    if omitted_historical_count:
+        parts.append((
+            "resources",
+            f"\n另有 {omitted_historical_count} 份更早轮次的历史附件未在下方清单展开（文件仍保留在当前会话中，如用户明确提及可按历史消息中的附件编号读取）。",
+        ))
     if tool_resources:
         parts.append(("resources", RESOURCE_NOTICE + json.dumps(tool_resources, ensure_ascii=False)))
     text = "".join(fragment for _, fragment in parts)
