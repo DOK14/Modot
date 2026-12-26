@@ -496,6 +496,44 @@ class AttachmentTests(ConversationFixture, unittest.TestCase):
                 self.assertGreater(len(pages), 1)
                 self.assertEqual("".join(pages), text)
 
+    def test_long_conversation_supports_over_20_attachments_and_bounds_prompt_history(self):
+        import os
+        from unittest.mock import patch
+        from loop import attachments, projects
+
+        # 1. limit() 支持在安全上限内调高与调低
+        with patch.dict(os.environ, {"HARNESS_ATTACHMENT_COUNT": "2500"}):
+            self.assertEqual(attachments._max_attachment_count(), 2500)
+        with patch.dict(os.environ, {"HARNESS_ATTACHMENT_COUNT": "3"}):
+            self.assertEqual(attachments._max_attachment_count(), 3)
+
+        # 2. 单会话上传 28 份资料（超过旧 20 上限）全部成功；单条消息仍维持最多 20 份
+        _, thread = self.call("POST")
+        ident = thread["id"]
+        url = f"/{ident}/attachments"
+        uploaded = []
+        for idx in range(28):
+            encoded = base64.b64encode(f"# Note {idx}\nbody-{idx}\n".encode("utf-8")).decode("ascii")
+            status, item = self.call("POST", url, {"name": f"note-{idx:02d}.md", "data": encoded})
+            self.assertEqual(status, 200, item)
+            uploaded.append(item)
+        self.assertEqual(len(self.call("GET", url)[1]["attachments"]), 28)
+
+        # 单条消息附带 21 份仍被 message_attachments 拒绝
+        status_too_many, err_too_many = self.call(
+            "POST", f"/{ident}/send", {"text": "too many", "attachmentIds": [x["id"] for x in uploaded[:21]]}
+        )
+        self.assertEqual((status_too_many, err_too_many["code"]), (400, "invalid_attachment_selection"))
+
+        # 3. 提示词仅展开最近 24 份历史附件并附省略提示，同时更早的第 0 份历史附件仍可按 ID 正常读取
+        prepared = projects.prepare_turn(self.root / ident, "继续讨论", attachment_ids=[uploaded[-1]["id"]])
+        self.assertIn("另有 3 份更早轮次的历史附件未在下方清单展开", prepared)
+        self.assertIn(uploaded[-1]["id"], prepared)
+        self.assertIn(uploaded[-2]["id"], prepared)
+        self.assertNotIn(uploaded[0]["id"], prepared)
+        older = projects.read_resource(ident, uploaded[0]["id"], uploaded[0]["name"])
+        self.assertEqual(older["text"], "# Note 0\nbody-0\n")
+
 
 if __name__ == "__main__":
     import unittest

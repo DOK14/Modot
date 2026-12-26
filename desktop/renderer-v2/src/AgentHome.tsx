@@ -577,7 +577,18 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
             },
           },
         }),
-        onFailed: () => restore(ownerKey),
+        onFailed: error => {
+          restore(ownerKey);
+          const reason = error instanceof Error ? error.message : String(error ?? "");
+          toast({
+            id: "md-paste-fallback-" + ownerKey,
+            tone: "warning",
+            durationMs: 6500,
+            title: t("未能保存为附件，已改为直接粘贴到输入框"),
+            ...(reason ? { description: reason } : {}),
+          });
+          return true;
+        },
       });
       if (!queued) return false;
     } else {
@@ -2412,9 +2423,11 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       <div className="composer-toolbar">
         <ComposerAddMenu owner={selected} active={!settingsVisible && (chatActive || !!conversationDock)}
           disabled={!draftOwner || busy || currentScope.isPending} attachmentsBusy={scopeBusy} scopeRevision={availableScope?.revision}
-          existingAttachments={attachments.error ? [] : (attachments.data?.attachments ?? []).filter(item=>
-            item.permission==="read" && item.status==="ready" && !attachmentNeedsReselection(item) &&
-            !selectedAttachmentIds.includes(item.id))}
+          existingAttachments={attachments.error ? [] : [...(attachments.data?.attachments ?? [])]
+            .filter(item=>
+              item.permission==="read" && item.status==="ready" && !attachmentNeedsReselection(item) &&
+              !selectedAttachmentIds.includes(item.id))
+            .reverse()}
           referenceFolders={referenceFolders}
           onAttachReferenceFolder={activeProject ? attachReferenceFolder : undefined}
           onRemoveReferenceFolder={activeProject ? removeReferenceFolder : undefined}
