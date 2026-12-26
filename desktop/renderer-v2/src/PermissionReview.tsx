@@ -749,7 +749,16 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
                 </div>
               ) : (
                 <small className="schedule-approval-auth-note">
-                  {t("独立会话无项目写盘范围；档位控制 MCP/插件与工具审批")}
+                  {t(
+                    selectedScheduleAuthMode === "full"
+                      ? "独立权限上限：该计划无人值守执行时将以「完全访问权限」运行（高危/破坏性操作仍需人工确认）"
+                      : "独立会话无项目写盘范围；档位控制 MCP/插件与工具审批",
+                  )}
+                </small>
+              )}
+              {scheduledHasProject && selectedScheduleAuthMode === "full" && (
+                <small className="schedule-approval-auth-note">
+                  {t("独立权限上限：该计划无人值守执行时将以「完全访问权限」运行（高危/破坏性操作仍需人工确认）")}
                 </small>
               )}
             </div>

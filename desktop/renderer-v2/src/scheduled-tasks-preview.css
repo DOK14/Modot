@@ -19,6 +19,29 @@
   gap:8px;
   min-width:0;
 }
+.conversation-schedule-authority {
+  display:inline-flex;
+  flex:none;
+  align-items:center;
+  padding:2px 8px;
+  border-radius:var(--radius-full);
+  border:1px solid var(--border-control);
+  background:var(--bg-surface);
+  color:var(--fg-muted);
+  font-size:var(--text-2xs);
+  line-height:1.4;
+  white-space:nowrap;
+  user-select:none;
+  -webkit-user-select:none;
+}
+.conversation-schedule-authority[data-mode="full"] {
+  border-color:color-mix(in srgb, var(--accent) 42%, var(--border-control));
+  background:var(--accent-subtle);
+  color:var(--accent);
+}
+.conversation-schedule-authority[data-mode="auto"] {
+  color:var(--fg-default);
+}
 .conversation-schedule-next {
   overflow:hidden;
   text-overflow:ellipsis;

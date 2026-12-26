@@ -80,20 +80,25 @@ def _target(selection):
 
 
 # 输入来自 `scheduled_tasks.py` 的保存入口，使用 `permissions.py` 的当前版本验证模式及写入、执行上限。
-def confirm_plan(target, authority, confirmed):
+def confirm_plan(target, authority, confirmed, *, max_mode=None, allow_independent=False):
     if confirmed is not True:
         raise W.Problem("confirmation", "请核对计划说明、检出目录和权限上限后确认", 403)
     if not isinstance(target, dict) or set(target) - {"projectId", "resourceId", "checkoutConversationId"}:
         raise W.Problem("invalid_schedule_target", "使用项目和工作树登记身份选择执行目录")
-    if not isinstance(authority, dict) or set(authority) - {"mode", "expectedRevision", "write", "execute"}:
+    if not isinstance(authority, dict) or set(authority) - {"mode", "expectedRevision", "write", "execute", "independent"}:
         raise W.Problem("invalid_schedule_authority", "计划需要明确的权限上限")
+    independent_flag = authority.get("independent", False)
+    if type(independent_flag) is not bool:
+        raise W.Problem("invalid_schedule_authority", "独立权限上限标记必须是布尔值")
     profile = permissions.default_profile()
     if type(authority.get("expectedRevision")) is not int or authority["expectedRevision"] != profile["revision"]:
         raise W.Problem("permission_changed", "当前权限已变化，请重新核对计划", 409)
     mode = authority.get("mode")
     if not isinstance(mode, str) or mode not in permissions.MODES:
         raise W.Problem("invalid_schedule_authority", "请选择有效的权限模式")
-    if permissions.RANK[mode] > permissions.RANK[profile["mode"]]:
+    ceiling_mode = max_mode if isinstance(max_mode, str) and max_mode in permissions.MODES else profile["mode"]
+    effective_independent = bool(allow_independent or independent_flag)
+    if not effective_independent and permissions.RANK[mode] > permissions.RANK[ceiling_mode]:
         raise W.Problem("schedule_authority_exceeded", "计划上限不能超过当前权限模式", 403)
     selected, origin = _target(target)
     ceiling = dict(mode=mode, revision=profile["revision"], sandboxMode=(
@@ -105,6 +110,8 @@ def confirm_plan(target, authority, confirmed):
         if wanted and origin is not None and not origin.get(key):
             raise W.Problem("schedule_authority_exceeded", "目标目录尚无相应的写入或执行授权", 403)
         ceiling[key] = wanted
+    if permissions.RANK[mode] > permissions.RANK[profile["mode"]]:
+        ceiling["independent"] = True
     return selected, ceiling
 
 
@@ -259,7 +266,11 @@ def prepare(record, ident, sv):
         raise W.Problem("schedule_checkout_changed", "当前检出目录身份与计划确认时不同", 409)
     saved = plan["authority"]
     profile = permissions.default_profile()
-    authority = dict(saved, mode=permissions._ceiling(saved, profile))
+    if saved.get("independent") is True and saved.get("mode") in permissions.MODES:
+        eff_mode = saved["mode"]
+    else:
+        eff_mode = permissions._min_mode(saved["mode"], profile["mode"])
+    authority = dict(saved, mode=eff_mode)
     if origin is not None:
         for key in ("write", "execute"):
             authority[key] = bool(saved[key] and origin.get(key))

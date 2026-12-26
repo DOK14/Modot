@@ -1570,7 +1570,17 @@ def route(method, parts, query, body, sv):
                 raise W.Problem("schedule_binding_pending", "定时会话正在恢复，请刷新后再试", 409)
             tail = parts[1:]
             if not tail:
-                return (200, _plan_view(plan)) if method == "GET" else (200, _configure(db, body, plan))
+                if method == "GET":
+                    return 200, _plan_view(plan)
+                saved = _configure(db, body, plan)
+                conv_id = saved.get("conversationId")
+                if conv_id and not _conversation_active(conv_id, sv):
+                    def _sync_authority(reg_data):
+                        th = reg_data.get("threads", {}).get(conv_id)
+                        if th and th.get("scheduledPlanId") == saved["id"] and isinstance(th.get("scheduledRun"), dict):
+                            th["scheduledRun"]["authority"] = dict(saved["authority"])
+                    W.change_registry(_sync_authority)
+                return 200, saved
             if method == "POST" and tail == ["enabled"]:
                 return 200, _set_enabled(db, plan, body)
             if method == "POST" and tail == ["dismiss-waiting"]:
@@ -1762,6 +1772,7 @@ def _plan_summary(data, plan):
             mode=(view.get("authority") or {}).get("mode"),
             write=bool((view.get("authority") or {}).get("write")),
             execute=bool((view.get("authority") or {}).get("execute")),
+            **({"independent": True} if (view.get("authority") or {}).get("independent") is True else {}),
         ),
     )
 
@@ -1922,14 +1933,21 @@ def _agent_create(ident, args, sv, validate_live):
     target_selection = _resolve_agent_target(data, ident, thread, args)
     has_project = bool(target_selection.get("projectId"))
     default_prof = permissions.default_profile()
+    caller_prof = permissions.profile(ident)
     expected_perm_rev = default_prof["revision"]
-    mode = args.get("mode", default_prof["mode"])
+    proposal_ceiling = max(default_prof["mode"], caller_prof["mode"], key=permissions.RANK.__getitem__)
+    mode = args.get("mode") if args.get("mode") is not None else caller_prof["mode"]
     write_flag = args.get("write", False)
     exec_flag = args.get("execute", False)
     authority_req = dict(mode=mode, expectedRevision=expected_perm_rev, write=write_flag, execute=exec_flag)
 
-    # 审批弹窗前先走一遍 confirm_plan 与模型档案校验，拦截超权或失效目录/模型，避免弹出注定失败的审批卡。
-    preview_target, preview_ceiling = scheduled_execution.confirm_plan(target_selection, authority_req, confirmed=True)
+    # 审批弹窗前先走一遍 confirm_plan 与模型档案校验：
+    # 模型提案上限可跟随当前发起会话权限（如当前会话已是 full），但不可越权突破发起会话与全局默认上限。
+    preview_target, preview_ceiling = scheduled_execution.confirm_plan(
+        target_selection, authority_req, confirmed=True, max_mode=proposal_ceiling,
+    )
+    if preview_ceiling.get("independent") is True:
+        authority_req["independent"] = True
     model_pid, model_summary = _resolve_agent_model_profile(args.get("model_profile_id"))
     target_label, target_path = _target_display(data, preview_target)
 
@@ -1945,7 +1963,12 @@ def _agent_create(ident, args, sv, validate_live):
         hasProject=has_project,
         modelProfileId=model_pid,
         modelLabel=redact(_model_display(model_summary, include_effective_main=True)),
-        authority=dict(mode=preview_ceiling["mode"], write=preview_ceiling["write"], execute=preview_ceiling["execute"]),
+        authority=dict(
+            mode=preview_ceiling["mode"],
+            write=preview_ceiling["write"],
+            execute=preview_ceiling["execute"],
+            **({"independent": True} if preview_ceiling.get("independent") is True else {}),
+        ),
         instructionsPreview=redact(instructions.strip()[:500]),
     )
 
@@ -1960,6 +1983,7 @@ def _agent_create(ident, args, sv, validate_live):
     grant_id = permissions.authorize(action_payload, human_only=True, validate_live=live_check)
 
     # 拿到用户亲自批准后再落库并物化专属定时会话；若用户在审核卡上改选了任务模型或权限上限，以用户选择为准。
+    # 因审批卡强制 human_only=True，用户在审批卡上亲自选择的独立权限档位允许高于全局默认档位。
     live_check()
     overrides = permissions.request_overrides(grant_id)
     effective_model_pid = overrides["modelProfileId"] if "modelProfileId" in overrides else model_pid
@@ -1973,7 +1997,11 @@ def _agent_create(ident, args, sv, validate_live):
             write=bool(ov_auth["write"]) if has_project else False,
             execute=bool(ov_auth["execute"]) if has_project else False,
         )
-        _, confirmed_ceiling = scheduled_execution.confirm_plan(target_selection, candidate_authority, confirmed=True)
+        _, confirmed_ceiling = scheduled_execution.confirm_plan(
+            target_selection, candidate_authority, confirmed=True, allow_independent=True,
+        )
+        if confirmed_ceiling.get("independent") is True:
+            candidate_authority["independent"] = True
         effective_authority_req = candidate_authority
         authority_overridden = (
             confirmed_ceiling["mode"] != preview_ceiling["mode"]
