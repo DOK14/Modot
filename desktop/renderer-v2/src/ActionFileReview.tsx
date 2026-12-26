@@ -16,7 +16,7 @@ export type ActionFileTarget = {
   kind: TargetKind;
   resourceId: string;
   resourceName?: string;
-  observedChange?: "added" | "deleted" | "modified";
+  observedChange?: "added" | "deleted" | "modified" | "imported";
   changeId?: string;
   revision?: string;
   fileIndex?: number;
@@ -39,8 +39,11 @@ const labels: Record<TargetKind, string> = {
   attempt: "尝试修改 · 失败",
   conflict: "尝试修改 · 未写入",
 };
-const observedLabels = {
-  added: "运行期间观察到新增", deleted: "运行期间观察到删除", modified: "运行期间观察到修改",
+const observedLabels: Record<NonNullable<ActionFileTarget["observedChange"]>, string> = {
+  added: "运行期间观察到新增",
+  deleted: "运行期间观察到删除",
+  modified: "运行期间观察到修改",
+  imported: "运行期间引入已有文件",
 };
 
 // 时间线和证据查看器传入原动作及文件关系。可读定位由调用方打开源码，带变更版本的目标交给统一差异审查。
@@ -131,7 +134,7 @@ export function ActionFileReview({action, title, review, conversationId, onDiff,
                 ? () => onDiff({conversationId, changeId, revision, fileIndex, resourceId})
                 : target.kind === "read" ? () => onRead(target.path) : undefined;
               return <div className="action-file-edge" key={target.path + ":" + (changeId || index)} data-review-edge={target.kind}>
-                <small>{target.observedChange ? observedLabels[target.observedChange] : labels[target.kind]}</small>
+                <small>{target.observedChange ? (observedLabels[target.observedChange] ?? labels[target.kind]) : labels[target.kind]}</small>
                 {open ? <button type="button" title={target.path} aria-label={(target.kind === "read" ? "查看读取记录 " : "查看保留差异 ") + target.path}
                   onClick={open}>{name}</button> : <span title={target.path}>{name}</span>}
               </div>;

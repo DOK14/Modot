@@ -2138,6 +2138,24 @@ export const english = {
   "打开定时任务管理": "Open scheduled tasks",
   "打开应用设置": "Open application settings",
   "当前已在新建对话页面。": "Already on the new chat screen.",
+  // === 已有文件引入状态与差异统计文案 ===
+  "引入": "Imported",
+  "新增": "Added",
+  "修改": "Modified",
+  "引入 {count}": "Imported {count}",
+  "引入 {count} 个已有文件": "Imported {count} existing file(s)",
+  "已引入 {count} 个已有文件": "Imported {count} existing file(s)",
+  "失败前已引入 {count} 个已有文件": "Imported {count} existing file(s) before failure",
+  "中断前已引入 {count} 个已有文件": "Imported {count} existing file(s) before interruption",
+  "已引入的已有文件，不计入本轮新增行数": "Pre-existing imported file; lines are not counted toward turn additions",
+  "引入的已有文件不计入本轮新增行数": "Imported existing files are excluded from turn line additions",
+  "本轮引入 {count} 个已有文件（不计入新增行数）": "Imported {count} existing file(s) in this turn (excluded from added lines)",
+  "已修改 {files} 个文件 (+{added} -{removed}) · 另引入 {imported} 个已有文件": "Modified {files} file(s) (+{added} -{removed}) · imported {imported} existing file(s)",
+  "引入自已有文件，未计入本轮新增代码行数": "Imported from an existing file; not counted as new lines in this turn",
+  "已编辑 {count} 个文件": "Edited {count} file(s)",
+  "失败前已改动 {count} 个文件": "Changed {count} file(s) before failure",
+  "中断前已改动 {count} 个文件": "Changed {count} file(s) before interruption",
+  "{count} 个文件已变更": "{count} file(s) changed",
 } as const;
 
 export type UiMessage = keyof typeof english;

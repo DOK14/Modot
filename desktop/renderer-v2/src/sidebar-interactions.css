@@ -619,6 +619,7 @@
 }
 .sidebar-sub-diff .diff-add { color: var(--success-text); }
 .sidebar-sub-diff .diff-del { color: var(--danger-text); }
+.sidebar-sub-diff .diff-imported { color: var(--fg-muted); font-family: var(--font-sans); font-weight: 500; }
 .sidebar-sub-rework {
   color: var(--danger-text);
   font-weight: 600;

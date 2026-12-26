@@ -880,7 +880,10 @@ export function ConversationSidebar({
     const engineMeta = engineBadgeMeta(thread.engineBinding);
     const showEngineBadge = engineMeta.isCli || (!!thread.engineBinding?.model);
     const diff = thread.lastDiffSummary;
-    const hasDiff = !!(diff?.available && (diff.filesChanged > 0 || diff.added > 0 || diff.removed > 0));
+    const importedCount = diff?.available ? (diff.importedCount ?? 0) : 0;
+    const hasGenuineDiff = !!(diff?.available && (diff.filesChanged > 0 || diff.added > 0 || diff.removed > 0));
+    const hasImportedOnly = !!(diff?.available && !hasGenuineDiff && importedCount > 0);
+    const hasDiff = hasGenuineDiff || hasImportedOnly;
     const reworkCount = thread.reworkCount ?? 0;
     const isPaused = !!thread.supervisorPaused;
     // 方案 C：总控/主会话保留双行锚点，展开的子任务一律压成单行。
@@ -972,8 +975,25 @@ export function ConversationSidebar({
               <span className="sidebar-child-meta">
                 {rightStatus?.urgent ? (
                   <span className="sidebar-sub-status" data-tone={rightStatus.tone} data-urgent="true">{rightStatus.text}</span>
+                ) : hasImportedOnly ? (
+                  <span
+                    className="sidebar-sub-diff sidebar-sub-diff-imported"
+                    title={t("本轮引入 {count} 个已有文件（不计入新增行数）", { count: importedCount })}
+                  >
+                    <span className="diff-imported">{t("引入 {count}", { count: importedCount })}</span>
+                  </span>
                 ) : (
-                  <span className="sidebar-sub-diff" title={`已修改 ${diff!.filesChanged} 个文件 (+${diff!.added} -${diff!.removed})`}>
+                  <span
+                    className="sidebar-sub-diff"
+                    title={importedCount > 0
+                      ? t("已修改 {files} 个文件 (+{added} -{removed}) · 另引入 {imported} 个已有文件", {
+                          files: diff!.filesChanged,
+                          added: diff!.added,
+                          removed: diff!.removed,
+                          imported: importedCount,
+                        })
+                      : `已修改 ${diff!.filesChanged} 个文件 (+${diff!.added} -${diff!.removed})`}
+                  >
                     {(diff!.added > 0 || diff!.removed > 0) ? (
                       <>
                         <span className="diff-add">+{diff!.added}</span>
@@ -1020,7 +1040,11 @@ export function ConversationSidebar({
                       : runtime?.state === "failed" ? "danger"
                       : "muted"
                     }
-                    title={hasDiff ? `总控 · ${totalDescendants} 个子任务 · +${diff!.added} -${diff!.removed}` : `总控 · ${totalDescendants} 个子任务`}
+                    title={hasGenuineDiff
+                      ? `总控 · ${totalDescendants} 个子任务 · +${diff!.added} -${diff!.removed}${importedCount > 0 ? ` · ${t("引入 {count} 个已有文件", { count: importedCount })}` : ""}`
+                      : hasImportedOnly
+                        ? `总控 · ${totalDescendants} 个子任务 · ${t("引入 {count} 个已有文件", { count: importedCount })}`
+                        : `总控 · ${totalDescendants} 个子任务`}
                   >
                     {parentSummaryLabel}
                   </span>
@@ -1038,19 +1062,39 @@ export function ConversationSidebar({
                     )}
                     {rightStatus && hasDiff && <span className="sidebar-sub-sep" aria-hidden="true">·</span>}
                     {hasDiff && (
-                      <span
-                        className="sidebar-sub-diff"
-                        title={`${rightStatus ? rightStatus.text : t("已完成")} · 已修改 ${diff!.filesChanged} 个文件 (+${diff!.added} -${diff!.removed})`}
-                      >
-                        {(diff!.added > 0 || diff!.removed > 0) ? (
-                          <>
-                            <span className="diff-add">+{diff!.added}</span>
-                            <span className="diff-del">-{diff!.removed}</span>
-                          </>
-                        ) : (
-                          <span>{t("{count} 个文件", { count: diff!.filesChanged })}</span>
-                        )}
-                      </span>
+                      hasImportedOnly ? (
+                        <span
+                          className="sidebar-sub-diff sidebar-sub-diff-imported"
+                          title={rightStatus
+                            ? `${rightStatus.text} · ${t("本轮引入 {count} 个已有文件（不计入新增行数）", { count: importedCount })}`
+                            : t("本轮引入 {count} 个已有文件（不计入新增行数）", { count: importedCount })}
+                        >
+                          <span className="diff-imported">{t("引入 {count}", { count: importedCount })}</span>
+                        </span>
+                      ) : (
+                        <span
+                          className="sidebar-sub-diff"
+                          title={`${rightStatus ? rightStatus.text : t("已完成")} · ${
+                            importedCount > 0
+                              ? t("已修改 {files} 个文件 (+{added} -{removed}) · 另引入 {imported} 个已有文件", {
+                                  files: diff!.filesChanged,
+                                  added: diff!.added,
+                                  removed: diff!.removed,
+                                  imported: importedCount,
+                                })
+                              : `已修改 ${diff!.filesChanged} 个文件 (+${diff!.added} -${diff!.removed})`
+                          }`}
+                        >
+                          {(diff!.added > 0 || diff!.removed > 0) ? (
+                            <>
+                              <span className="diff-add">+{diff!.added}</span>
+                              <span className="diff-del">-{diff!.removed}</span>
+                            </>
+                          ) : (
+                            <span>{t("{count} 个文件", { count: diff!.filesChanged })}</span>
+                          )}
+                        </span>
+                      )
                     )}
                   </>
                 )}

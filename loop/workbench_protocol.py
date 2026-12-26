@@ -187,6 +187,7 @@ obj(
     filesChanged=N,
     added=N,
     removed=N,
+    importedCount=N,
     branch=S,
     files=array({"type": "object", "properties": {"status": S, "path": S}, "required": ["status", "path"]}),
 )
@@ -586,7 +587,7 @@ obj(
 )
 
 obj('SourceVersion','kind hash',kind=S,hash=NULL_S,bytes=N,bom=B,eol=S,mode=S)
-obj('ChangeTotals','additions deletions uncounted',additions=N,deletions=N,uncounted=N)
+obj('ChangeTotals','additions deletions uncounted',additions=N,deletions=N,uncounted=N,imported=N)
 obj('SourceChangeFile','path before after status attribution',path=S,before=ref('SourceVersion'),after=ref('SourceVersion'),staged=ref('SourceVersion'),status=S,attribution=S,sourceIds=array(S),additions=N,deletions=N)
 obj('SourceChange','id conversationId resourceId source operation started state files fileCount fileOffset hasMoreFiles',id=S,conversationId=S,resourceId=S,workspaceId=S,source={'type':'object'},operation=S,started=N,state=S,revision=S,files=array(ref('SourceChangeFile')),fileCount=N,fileOffset=N,hasMoreFiles=B,notice=S,coverage=S,unsupported=N,branch=NULL_S,head=NULL_S,before=S,after=NULL_S,baseline=S,finished=N,totals=ref('ChangeTotals'),projectBaseline=S,projectBaselineReason=S)
 obj('SourceChangeSummaryFile','index path status',index=N,path=S,status=S)

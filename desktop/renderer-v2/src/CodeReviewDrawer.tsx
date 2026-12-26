@@ -7,7 +7,7 @@ import type { ConversationScope,SourceChange,SourceChangePage,SourceRange,Correc
 import { CorrectionForm } from "./Corrections";
 import { SourceCodeView,initialCodeReading,type CodeAnchor,type CodeReading,type CodeTarget } from "./SourceCodeView";
 import type { ReviewLocation } from "./InlineCodeChanges";
-import { changeStatus, LineCounts, useRunChanges, runFileLocation } from "./RunChanges";
+import { formatChangeStatus, isImportedFile, LineCounts, splitChangeCounts, useRunChanges, runFileLocation } from "./RunChanges";
 import { UiIcon } from "./UiIcon";
 import {ReviewPopover} from "./ReviewPopover";
 import {ConversationFileLink} from "./ResourceLinks";
@@ -116,6 +116,7 @@ export function CodeReviewDrawer({conversationId,runId,running,initial,bookmark,
   const [selection,setSelection]=useState<CorrectionTarget|undefined>(bookmark?.selection);
   const [tabs,setTabs]=useState<SourceTab[]>([]);
   const [activeTab,setActiveTab]=useState("");
+  const [viewRev,setViewRev]=useState(0);
   const [pendingSource,setPendingSource]=useState<"before"|"after">();
   const [expectRevision,setExpectRevision]=useState(bookmark ? bookmark.expected : initial?.revision);
   const readings=useRef(new Map<string,CodeReading>(bookmark?.reading ? [[bookmark.reading.key,bookmark.reading.position]] : []));const heading=useRef<HTMLHeadingElement>(null);
@@ -184,8 +185,11 @@ export function CodeReviewDrawer({conversationId,runId,running,initial,bookmark,
   });
   useLayoutEffect(() => () => leave.current(), []);
   const initialAnchor=initial?.changeId===target?.id&&initial?.fileIndex===index?initial:undefined;
+  const defaultView = viewer && isImportedFile(viewer.file) && viewer.file.after.kind === "text" && !initialAnchor?.anchor && initialAnchor?.diffOffset === undefined
+    ? "after"
+    : initialCodeReading.view;
   const initialReading=readings.current.get(viewerKey)??{
-    ...initialCodeReading,anchor:initialAnchor?.anchor,after:initialAnchor?.diffOffset??0,
+    ...initialCodeReading,view:defaultView,anchor:initialAnchor?.anchor,after:initialAnchor?.diffOffset??0,
   };
   function openView(view:string,anchor?:CodeAnchor, selected=viewer){
     if(!selected)return;
@@ -205,8 +209,11 @@ export function CodeReviewDrawer({conversationId,runId,running,initial,bookmark,
       setIndex(selected.index);
       return;
     }
-    const saved=readings.current.get(baseKey)||initialCodeReading;
-    if(saved.view!==view)readings.current.set(baseKey,{...saved,view,after:0,line:undefined,hunk:undefined,scrollTop:undefined,scrollLeft:undefined});
+    const saved=readings.current.get(baseKey)||{...initialCodeReading,view:isImportedFile(selected.file)&&selected.file.after.kind==="text"?"after":initialCodeReading.view};
+    if(saved.view!==view){
+      readings.current.set(baseKey,{...saved,view,after:0,line:undefined,hunk:undefined,scrollTop:undefined,scrollLeft:undefined});
+      setViewRev(n=>n+1);
+    }
     setActiveTab("");
     if(index!==selected.index){setFileOffset(Math.floor(selected.index/100)*100);setIndex(selected.index);}
   }
@@ -240,10 +247,17 @@ export function CodeReviewDrawer({conversationId,runId,running,initial,bookmark,
   }
   const totals=summary?.totals||d?.totals;
   const count=summary?.fileCount??d?.fileCount;
+  const activeFiles=summary?.files??d?.files??[];
+  const { editedCount, importedCount } = count !== undefined
+    ? splitChangeCounts(count, totals, activeFiles)
+    : { editedCount: 0, importedCount: 0 };
+  const importedOnly = count !== undefined && editedCount === 0 && importedCount > 0;
+  const hasMixed = count !== undefined && editedCount > 0 && importedCount > 0;
   const filterFiles=<>{filterOpen&&<input autoFocus aria-label="筛选当前页代码文件" placeholder="筛选当前页文件" value={filter} onChange={e=>setFilter(e.target.value)}/>}</>;
-  function visibleFiles<T extends {path:string}>(files:T[]){
+  function visibleFiles<T extends {path:string;status?:string;attribution?:string}>(files:T[]){
     const rows=files.map((file,i)=>({file,i})).filter(({file})=>file.path.toLowerCase().includes(filter.toLowerCase()));
-    return sort?rows.sort((a,b)=>a.file.path.localeCompare(b.file.path,undefined,{numeric:true})):rows;
+    if(sort)return rows.sort((a,b)=>a.file.path.localeCompare(b.file.path,undefined,{numeric:true}));
+    return [...rows.filter(({file})=>!isImportedFile(file)),...rows.filter(({file})=>isImportedFile(file))];
   }
   function relatedCalls(location:ReviewLocation,path:string){
     return <RelatedCalls key={location.changeId+":"+location.revision+":"+location.fileIndex} location={location} path={path} accessVersion={access?.revision}
@@ -284,7 +298,21 @@ export function CodeReviewDrawer({conversationId,runId,running,initial,bookmark,
       {(viewer||scope==="run"&&resource)&&<button className="review-back" onClick={backToFiles} title="返回文件列表" aria-label="返回文件列表"><UiIcon name="back"/></button>}
       <select aria-label="代码审查范围" value={scope} onChange={e=>{setScope(e.target.value);setResource("");reset();}}>
         <option value="run">{selectedRun===runId&&running?"本轮":selectedRun===availableRuns[0]?"上一轮":"历史轮次"}</option><option value="operation">单次操作</option><option value="task">会话累计</option><option value="workspace">工作区</option></select>
-      {count!==undefined&&<span className="review-totals">{count} 个文件 {totals&&<LineCounts {...totals}/>}</span>}
+      {count!==undefined&&(importedOnly ? (
+        <span className="review-totals" title={t("引入的已有文件不计入本轮新增行数")}>
+          {t("已引入 {count} 个已有文件", { count: importedCount })}
+        </span>
+      ) : (
+        <span className="review-totals">
+          {t("{count} 个文件", { count: editedCount })}{" "}
+          {totals&&<LineCounts additions={totals.additions} deletions={totals.deletions} uncounted={totals.uncounted}/>}
+          {hasMixed && (
+            <span className="change-imported-summary" title={t("引入的已有文件不计入本轮新增行数")}>
+              {" "}· {t("引入 {count} 个已有文件", { count: importedCount })}
+            </span>
+          )}
+        </span>
+      ))}
       <div className="review-actions">
         <button type="button" title="筛选当前页代码文件" aria-label="筛选当前页代码文件" aria-pressed={filterOpen} onClick={()=>{setFilterOpen(!filterOpen);if(filterOpen)setFilter("");}}><UiIcon name="search"/></button>
         {d&&<ReviewPopover icon="info" label={t("审查信息")}>
@@ -292,7 +320,7 @@ export function CodeReviewDrawer({conversationId,runId,running,initial,bookmark,
           {initial&&<small>来源会话 {conversationId} · 原操作 {initial.changeId}</small>}</div>
           {viewer&&<div className="review-file-metadata"><strong>{viewer.file.path}</strong>
             <p>{viewer.file.before.kind} → {viewer.file.after.kind} · 行尾 {viewer.file.before.eol||"无"} → {viewer.file.after.eol||"无"} · 模式 {viewer.file.before.mode||"无"} → {viewer.file.after.mode||"无"}</p>
-            <p>{viewer.file.attribution==="verified_file_write"?"与受控写入字节核对一致":viewer.file.attribution==="derived_verified_writes"?"由已核对的写入合成":viewer.file.attribution==="workspace_user_and_agent"?"包含用户与 Agent 的工作区变化":"观察到的变化，来源需核对"}</p>
+            <p>{isImportedFile(viewer.file)?t("引入自已有文件，未计入本轮新增代码行数"):viewer.file.attribution==="verified_file_write"?"与受控写入字节核对一致":viewer.file.attribution==="derived_verified_writes"?"由已核对的写入合成":viewer.file.attribution==="workspace_user_and_agent"?"包含用户与 Agent 的工作区变化":"观察到的变化，来源需核对"}</p>
           </div>}
           {typeof source?.actionId==="string"&&<button onClick={()=>onEvidence(conversationId,String(source.actionId),String(source.runId||""))}>返回原动作的步骤与结果</button>}
         </ReviewPopover>}
@@ -329,17 +357,21 @@ export function CodeReviewDrawer({conversationId,runId,running,initial,bookmark,
     {aggregate&&overview.error&&<p role="alert">{overview.error.message}</p>}
     {aggregate&&selectedRun&&overview.isPending&&access&&<p role="status">正在读取本轮变更…</p>}
     {summary&&<div className="review-file-list">{filterFiles}
-      {visibleFiles(summary.files).map(({file})=><div className="review-file-row" key={file.resourceId+":"+file.path}>
-        <button type="button" className="review-file" onClick={()=>openRunFile(file)} title={file.path}
-          onContextMenu={event=>openWorkroomMenu?.(event,{...file,conversationId,kind:"range"})}>
-          <span className="change-path">{file.path}</span>{resources.length>1&&<small>{resources.find(r=>r.id===file.resourceId)?.name}</small>}
-          <small>{changeStatus(file.status)}</small><LineCounts {...file}/>
-        </button>
-        {file.status!=="deleted" && <ConversationFileLink conversationId={conversationId} resourceId={file.resourceId}
-          path={file.path} review={runFileLocation(conversationId,selectedRun,file)}>{t("打开文件")}</ConversationFileLink>}
-        <FileActions path={file.path} before={file.beforeKind} after={file.afterKind} onSource={side=>openRunFile(file,side)} onDiff={()=>openRunFile(file)}
-          related={relatedCalls({conversationId,changeId:file.changeId,revision:file.revision,fileIndex:file.fileIndex},file.path)}/>
-      </div>)}
+      {visibleFiles(summary.files).map(({file})=>{
+        const imported = isImportedFile(file);
+        return <div className="review-file-row" key={file.resourceId+":"+file.path}>
+          <button type="button" className="review-file" onClick={()=>openRunFile(file)} title={file.path}
+            onContextMenu={event=>openWorkroomMenu?.(event,{...file,conversationId,kind:"range"})}>
+            <span className="change-path">{file.path}</span>{resources.length>1&&<small>{resources.find(r=>r.id===file.resourceId)?.name}</small>}
+            <small className={imported ? "change-status-badge change-status-imported" : undefined} title={imported ? t("已引入的已有文件，不计入本轮新增行数") : undefined}>{formatChangeStatus(file.status, t)}</small>
+            {!imported && <LineCounts additions={file.additions} deletions={file.deletions}/>}
+          </button>
+          {file.status!=="deleted" && <ConversationFileLink conversationId={conversationId} resourceId={file.resourceId}
+            path={file.path} review={runFileLocation(conversationId,selectedRun,file)}>{t("打开文件")}</ConversationFileLink>}
+          <FileActions path={file.path} before={file.beforeKind} after={file.afterKind} onSource={side=>openRunFile(file,side)} onDiff={()=>openRunFile(file)}
+            related={relatedCalls({conversationId,changeId:file.changeId,revision:file.revision,fileIndex:file.fileIndex},file.path)}/>
+        </div>;
+      })}
       {fileOffset>0&&<button onClick={()=>overviewPage(Math.max(0,fileOffset-100))}>上一页文件</button>}
       {summary.nextOffset!==null&&<button onClick={()=>overviewPage(summary.nextOffset!)}>后续文件</button>}
       {!summary.fileCount&&<p>此轮没有可确认的净代码改动。</p>}
@@ -351,17 +383,19 @@ export function CodeReviewDrawer({conversationId,runId,running,initial,bookmark,
         {(d as SourceRange).hasMoreIssues&&<button onClick={()=>setIssueOffset(n=>n+20)}>继续读取缺口</button>}
         {!!issueOffset&&<button onClick={()=>setIssueOffset(0)}>缺口开头</button>}</details>}
       <div className="review-file-list">{filterFiles}
-        {visibleFiles(d.files).filter(({i})=>!viewer||filterOpen||d.fileOffset+i===viewer.index).map(({file:f,i:row})=>{const i=d.fileOffset+row;const fileTarget=targetAt(i);return <div className="review-file-row" key={i}>
+        {visibleFiles(d.files).filter(({i})=>!viewer||filterOpen||d.fileOffset+i===viewer.index).map(({file:f,i:row})=>{const i=d.fileOffset+row;const fileTarget=targetAt(i);const imported=isImportedFile(f);return <div className="review-file-row" key={i}>
           <button className="review-file" title={f.path} aria-expanded={index===i&&!activeTab} aria-current={index===i?"true":undefined} onClick={()=>{setActiveTab("");setIndex(index===i&&!activeTab?null:i);}}
             onContextMenu={event=>{if(d.revision)openWorkroomMenu?.(event,{conversationId,resourceId:d.resourceId,
               kind:isRange?"range":"operation",path:f.path,afterKind:f.after.kind,changeId:d.id,revision:d.revision,fileIndex:i});}}>
-            <span className="change-path">{f.path}</span><small>{changeStatus(f.status)}</small><LineCounts {...f}/>
+            <span className="change-path">{f.path}</span>
+            <small className={imported ? "change-status-badge change-status-imported" : undefined} title={imported ? t("已引入的已有文件，不计入本轮新增行数") : undefined}>{formatChangeStatus(f.status, t)}</small>
+            {!imported && <LineCounts additions={f.additions} deletions={f.deletions}/>}
           </button>
           {f.after.kind!=="absent" && <ConversationFileLink conversationId={conversationId} resourceId={d.resourceId} path={f.path}
             review={{conversationId,resourceId:d.resourceId,changeId:d.id,revision:d.revision,fileIndex:i,
               kind:isRange?"range":undefined,runId:selectedRun}}>{t("打开文件")}</ConversationFileLink>}
           {fileTarget&&<FileActions path={f.path} before={f.before.kind} after={f.after.kind} onSource={side=>openView(side,undefined,fileTarget)}
-            onDiff={()=>{setIndex(i);setActiveTab("");}}
+            onDiff={()=>openView("diff",undefined,fileTarget)}
             related={isRange&&f.sourceIds?.length?relatedCalls({conversationId,changeId:d.id,revision:d.revision,fileIndex:i},f.path):undefined}/>}
         </div>;})}
         {d.fileOffset>0&&<button onClick={()=>{setFileOffset(Math.max(0,d.fileOffset-100));setIndex(null);}}>上一页文件</button>}
@@ -382,7 +416,7 @@ export function CodeReviewDrawer({conversationId,runId,running,initial,bookmark,
         if (d?.id===viewer.id && line && (view==="diff" || view==="after"))
           openWorkroomMenu?.(event,{conversationId,resourceId:d.resourceId,kind:viewer.kind,changeId:viewer.id,
             revision:viewer.revision,fileIndex:viewer.index,path:viewer.file.path,afterKind:viewer.file.after.kind,line});
-      }}><SourceCodeView key={viewerKey} target={viewer} initial={initialReading} toolbar={toolbar}
+      }}><SourceCodeView key={currentTab?viewerKey:`${viewerKey}:${viewRev}`} target={viewer} initial={initialReading} toolbar={toolbar}
         onReading={state=>readings.current.set(viewerKey,state)} onView={openView}
         onFeedback={(side,line)=>{const view=readings.current.get(viewerKey)?.view||'diff';const selectedSide=side==='after'&&view.startsWith('staged')?'staged':side;
           setSelection({kind:'code',conversationId,sourceKind:viewer.kind,id:viewer.id,revision:viewer.revision,fileIndex:viewer.index,path:viewer.file.path,side:selectedSide,line,endLine:line,hash:viewer.file[selectedSide]?.hash||undefined});}}/></div>}

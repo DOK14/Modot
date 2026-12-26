@@ -22,6 +22,82 @@ MAX_SOURCE_BYTES = 64 * 1024 * 1024
 MAX_OBJECT_BYTES = 512 * 1024 * 1024
 MAX_METADATA_BYTES = 256 * 1024 * 1024
 MAX_SNAPSHOT_BYTES = 4 * 1024 * 1024
+IMPORTED_MTIME_GRACE_SEC = 2.0
+
+
+def _is_imported_entry(item):
+    return isinstance(item, dict) and (
+        item.get("status") == "imported"
+        or item.get("attribution") == "imported_existing_file"
+        or bool(item.get("imported"))
+    )
+
+
+def _path_mtime(root, rel):
+    try:
+        fp = Path(root) / rel
+        st = fp.lstat() if fp.is_symlink() else fp.stat()
+        return float(st.st_mtime)
+    except OSError:
+        return None
+
+
+def _imported_path_key(rel):
+    norm = str(rel or "").replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = norm.lstrip("/")
+    return norm.casefold() if os.name == "nt" else norm
+
+
+def imported_paths_for_conversation(ident, resource_path=None, *, db=None):
+    """Return relative paths currently tracked as untouched imported existing files for this conversation."""
+    if not ident:
+        return set()
+    if db is None and not (W.home() / "change-history.sqlite3").is_file():
+        return set()
+    target_norm = None
+    if resource_path:
+        try:
+            target_norm = os.path.normcase(str(Path(resource_path).resolve()))
+        except OSError:
+            target_norm = os.path.normcase(str(resource_path))
+    imported = {}
+    try:
+        if db is not None:
+            rows = db.execute("SELECT data FROM changes WHERE thread=? ORDER BY seq ASC", (ident,)).fetchall()
+        else:
+            with database() as conn:
+                rows = conn.execute("SELECT data FROM changes WHERE thread=? ORDER BY seq ASC", (ident,)).fetchall()
+    except (W.Problem, sqlite3.Error, OSError):
+        return set()
+    for (raw,) in rows:
+        try:
+            row = json.loads(raw)
+        except ValueError:
+            continue
+        if target_norm is not None:
+            rp = row.get("resourcePath")
+            if not rp:
+                continue
+            try:
+                rp_norm = os.path.normcase(str(Path(rp).resolve()))
+            except OSError:
+                rp_norm = os.path.normcase(str(rp))
+            if rp_norm != target_norm:
+                continue
+        for item in row.get("files") or ():
+            if not isinstance(item, dict) or not item.get("path"):
+                continue
+            p = str(item["path"])
+            k = _imported_path_key(p)
+            if not k:
+                continue
+            if _is_imported_entry(item):
+                imported[k] = p
+            else:
+                imported.pop(k, None)
+    return set(imported.values())
 
 
 class SourceSnapshotCapacity(W.Problem):
@@ -396,7 +472,7 @@ def completion(ident,cid,ws):
     return complete
 
 
-def finish(ident, cid, ws, outcome="observed", extra=(), verified=(), *, cancelled_before_effect=False):
+def finish(ident, cid, ws, outcome="observed", extra=(), verified=(), *, cancelled_before_effect=False, imported_paths=()):
     with FileLock(W.home() / "change-store.lock"), database() as db:
         metadata_capacity(db)
         row = get_record(db, ident, cid)
@@ -417,6 +493,13 @@ def finish(ident, cid, ws, outcome="observed", extra=(), verified=(), *, cancell
         old = load_snapshot(db, row["before"])
         key=lambda p:relative_name(ws,p).casefold() if os.name=='nt' else relative_name(ws,p)
         verified_paths={key(v["path"]):v for v in verified}
+        imported_lookup = set()
+        for raw_imp in (imported_paths or ()):
+            if isinstance(raw_imp, str) and raw_imp:
+                try:
+                    imported_lookup.add(key(raw_imp))
+                except W.Problem:
+                    pass
         if planned_after:
             after = planned_after
             current = load_snapshot(db, after)
@@ -426,16 +509,46 @@ def finish(ident, cid, ws, outcome="observed", extra=(), verified=(), *, cancell
                 raise W.Problem("history_unconfirmed", "单文件写入回执与已保留的目标版本不一致", 409)
         else:
             after, current = snapshot(db, ws, paths if paths is not None else extra, explicit=paths is not None, reference=old)
+        ws_root = Path(ws["path"]).resolve()
+        started_ts = row.get("started")
+        allow_mtime_import = (
+            not planned_after
+            and row.get("operation") not in {"write", "restore"}
+            and isinstance(started_ts, (int, float))
+        )
         changed = []
         for path in sorted(set(old["files"]) | set(current["files"])):
             a = old["files"].get(path, dict(kind="absent",hash=None))
             b = current["files"].get(path, dict(kind="absent",hash=None))
             if a == b and a["kind"] in {"text", "absent", "binary"}: continue
-            expected=verified_paths.get(key(path))
+            path_key = key(path)
+            expected=verified_paths.get(path_key)
             attributed=bool(expected and a.get("hash")==expected.get("before") and b.get("hash")==expected.get("after"))
-            changed.append(dict(path=path, before=a, after=b,
-                status="unknown" if a["kind"] not in {"text","binary","absent"} or b["kind"] not in {"text","binary","absent"} else "added" if a["kind"] == "absent" else "deleted" if b["kind"] == "absent" else "modified",
-                attribution="verified_file_write" if attributed else "observed_during_action"))
+            is_newly_present = a["kind"] == "absent" and b["kind"] in {"text", "binary", "large", "symlink"}
+            is_imported = False
+            if is_newly_present:
+                if path_key in imported_lookup:
+                    is_imported = True
+                elif allow_mtime_import and not attributed:
+                    mtime = _path_mtime(ws_root, path)
+                    if mtime is not None and mtime < float(started_ts) - IMPORTED_MTIME_GRACE_SEC:
+                        is_imported = True
+            if is_imported:
+                status = "imported"
+                attribution = "imported_existing_file"
+            else:
+                status = (
+                    "unknown"
+                    if a["kind"] not in {"text", "binary", "absent"} or b["kind"] not in {"text", "binary", "absent"}
+                    else "added"
+                    if a["kind"] == "absent"
+                    else "deleted"
+                    if b["kind"] == "absent"
+                    else "modified"
+                )
+                attribution = "verified_file_write" if attributed else "observed_during_action"
+            changed.append(dict(path=path, before=a, after=b, status=status, attribution=attribution))
+        changed.sort(key=lambda item: (1 if item.get("status") == "imported" else 0, item["path"]))
         row.update(after=after, finished=time.time(), state=outcome, files=changed,
             coverage=current["coverage"], unsupported=current["unsupported"],
             notice="保留的是明确写入目标或动作期间观察到的 Git 可见源文件变化。外部编辑并不受应用锁控制；未单独核实的变化不能全部归功于 Agent。Git 忽略文件（除明确目标）不包含在全源快照中。")
@@ -531,26 +644,37 @@ def record_external_cli_changes(
                 continue
             before_files[rel] = a
             after_files[rel] = b
-            status = (
-                "unknown"
-                if a["kind"] not in {"text", "binary", "absent"} or b["kind"] not in {"text", "binary", "absent"}
-                else "added"
-                if a["kind"] == "absent"
-                else "deleted"
-                if b["kind"] == "absent"
-                else "modified"
+            is_imported = (
+                _is_imported_entry(item)
+                and a["kind"] == "absent"
+                and b["kind"] in {"text", "binary", "large", "symlink"}
             )
+            if is_imported:
+                status = "imported"
+                attribution = "imported_existing_file"
+            else:
+                status = (
+                    "unknown"
+                    if a["kind"] not in {"text", "binary", "absent"} or b["kind"] not in {"text", "binary", "absent"}
+                    else "added"
+                    if a["kind"] == "absent"
+                    else "deleted"
+                    if b["kind"] == "absent"
+                    else "modified"
+                )
+                attribution = "observed_during_action"
             changed.append(
                 dict(
                     path=rel,
                     before=a,
                     after=b,
                     status=status,
-                    attribution="observed_during_action",
+                    attribution=attribution,
                 )
             )
         if not changed:
             return None
+        changed.sort(key=lambda entry: (1 if entry.get("status") == "imported" else 0, entry["path"]))
 
         before_row = dict(
             version=1,
@@ -803,13 +927,19 @@ def diff_inputs(item, side, redact=lambda value: value):
 def summarize_files(files):
     """Return bounded line counts for retained text versions, never live files."""
     result = []
-    additions = deletions = uncounted = size = 0
-    for index, item in enumerate(files):
+    additions = deletions = uncounted = imported = size = counted_genuine = 0
+    for item in files:
         entry = dict(item)
+        if _is_imported_entry(item):
+            entry.update(additions=0, deletions=0)
+            imported += 1
+            result.append(entry)
+            continue
         a, b = item["before"], item["after"]
         size += (a.get("bytes") or 0) + (b.get("bytes") or 0)
+        counted_genuine += 1
         try:
-            if index >= 250 or size > 24 * 1024 * 1024 or item["status"] == "unknown":
+            if counted_genuine > 250 or size > 24 * 1024 * 1024 or item["status"] == "unknown":
                 raise W.Problem("diff_unavailable", "未统计差异行数")
             _, _, al, bl = diff_inputs(item, "after")
             added = removed = 0
@@ -823,7 +953,10 @@ def summarize_files(files):
         except W.Problem:
             uncounted += 1
         result.append(entry)
-    return result, dict(additions=additions, deletions=deletions, uncounted=uncounted)
+    totals = dict(additions=additions, deletions=deletions, uncounted=uncounted)
+    if imported:
+        totals["imported"] = imported
+    return result, totals
 
 
 def file_page(ident, cid, index, revision, view="diff", after=0, context=3, line=None,hunk=None):
@@ -856,8 +989,12 @@ def read_file_page(row,index,revision,view='diff',after=0,context=3,line=None,hu
     if type(context) is not int or context not in {3,10,100000}:raise W.Problem('invalid_context','请选择 3 行、10 行或全部差异上下文')
     label=json.dumps(item['path'],ensure_ascii=False) if any(ord(c)<32 or ord(c)==127 for c in item['path']) else item['path']
     source_lines = list(difflib.unified_diff(al, bl, fromfile="a/"+label, tofile="b/"+label, n=context))
-    additions=sum(line.startswith('+') for line in source_lines[2:])
-    deletions=sum(line.startswith('-') for line in source_lines[2:])
+    if _is_imported_entry(item):
+        additions = 0
+        deletions = 0
+    else:
+        additions=sum(line.startswith('+') for line in source_lines[2:])
+        deletions=sum(line.startswith('-') for line in source_lines[2:])
     lines=[]
     for line in source_lines:
         lines.append(line if line.endswith('\n') else line+'\n')

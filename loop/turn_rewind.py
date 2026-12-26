@@ -2343,25 +2343,21 @@ def _refresh_thread_diff_summary(cid: str, workspaces: list[dict[str, Any]] | No
         return
     root = Path(git_root)
     try:
+        from . import change_history as _CH_RW
+
+        imported_raw = _CH_RW.imported_paths_for_conversation(cid, str(root))
+        imported_lookup = {
+            (_normalize_rel(p).casefold() if _CASE_INSENSITIVE_PATHS else _normalize_rel(p))
+            for p in imported_raw
+            if p
+        }
         rc_b, br_b, _ = _git_run(root, "rev-parse", "--abbrev-ref", "HEAD")
         branch = br_b.decode("utf-8", errors="replace").strip() if rc_b == 0 else "HEAD"
         rc_s, st_b, _ = _git_run(root, "status", "--porcelain=v1", "-uall", "-z")
         status_map = _parse_git_status_z(st_b) if rc_s == 0 else {}
-        files: list[dict[str, Any]] = []
-        for rel, xy in sorted(status_map.items()):
-            if _should_ignore_rel(root, rel, is_git=True):
-                continue
-            files.append({
-                "path": rel,
-                "status": "untracked" if xy == "??" else (xy.strip() or "M"),
-                "added": 0,
-                "deleted": 0,
-            })
         rc_n, num_b, _ = _git_run(root, "diff-index", "--numstat", "HEAD")
         if rc_n != 0:
             num_b = b""
-        added_total = 0
-        deleted_total = 0
         stats_by_path: dict[str, tuple[int, int]] = {}
         for ln in num_b.decode("utf-8", errors="replace").splitlines():
             parts = ln.split("\t")
@@ -2372,19 +2368,56 @@ def _refresh_thread_diff_summary(cid: str, workspaces: list[dict[str, Any]] | No
                 if _should_ignore_rel(root, p_k, is_git=True):
                     continue
                 stats_by_path[p_k] = (a_n, d_n)
-                added_total += a_n
-                deleted_total += d_n
-        for item in files:
-            if item["path"] in stats_by_path:
-                item["added"], item["deleted"] = stats_by_path[item["path"]]
-        summary = {
+        genuine_files: list[dict[str, Any]] = []
+        imported_files: list[dict[str, Any]] = []
+        seen_paths: set[str] = set()
+        added_total = 0
+        deleted_total = 0
+        for rel, xy in sorted(status_map.items()):
+            if _should_ignore_rel(root, rel, is_git=True):
+                continue
+            seen_paths.add(rel)
+            rel_key = _normalize_rel(rel).casefold() if _CASE_INSENSITIVE_PATHS else _normalize_rel(rel)
+            a_n, d_n = stats_by_path.get(rel, (0, 0))
+            st_code = "untracked" if xy == "??" else (xy.strip() or "M")
+            is_imported = rel_key in imported_lookup and (
+                xy == "??" or (d_n == 0 and st_code.startswith("A"))
+            )
+            if is_imported:
+                imported_files.append({
+                    "path": rel,
+                    "status": "imported",
+                    "added": 0,
+                    "deleted": 0,
+                })
+                continue
+            added_total += a_n
+            deleted_total += d_n
+            genuine_files.append({
+                "path": rel,
+                "status": st_code,
+                "added": a_n,
+                "deleted": d_n,
+            })
+        for p_k, (a_n, d_n) in stats_by_path.items():
+            if p_k in seen_paths:
+                continue
+            p_key = _normalize_rel(p_k).casefold() if _CASE_INSENSITIVE_PATHS else _normalize_rel(p_k)
+            if p_key in imported_lookup and d_n == 0:
+                continue
+            added_total += a_n
+            deleted_total += d_n
+        all_files = genuine_files + imported_files
+        summary: dict[str, Any] = {
             "available": True,
-            "filesChanged": len(files),
+            "filesChanged": len(genuine_files),
             "added": added_total,
             "removed": deleted_total,
             "branch": branch,
-            "files": files[:20],
+            "files": all_files[:20],
         }
+        if imported_files:
+            summary["importedCount"] = len(imported_files)
         W.change_registry(
             lambda data: data["threads"][cid].__setitem__("lastDiffSummary", summary)
             if cid in data.get("threads", {})

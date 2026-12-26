@@ -1,6 +1,7 @@
 """Versioned cumulative review frames. Never substitute live files for history."""
 # 主要引用方包括 `workbench.py` 和 `code_feedback.py`。
 import json
+import os
 from pathlib import Path
 import re
 import tempfile
@@ -97,7 +98,7 @@ def materialize(ident,rid,scope,run_id=None):
             # A staged writeback can retain exact touched files without copying
             # the project. Replay those originals and declare incomplete coverage.
             retained = any(row.get('capturePaths') and row['state'] == 'observed' and row.get('after')
-                           and any(file.get('attribution') == 'verified_file_write' for file in row['files'])
+                           and any(file.get('attribution') in {'verified_file_write', 'imported_existing_file'} for file in row['files'])
                            for row in changes)
             if not retained:
                 raise W.Problem('baseline_missing','此范围尚无已保留基线；不会用当前文件冒充操作前版本',404)
@@ -111,7 +112,7 @@ def materialize(ident,rid,scope,run_id=None):
         snapshot = H.load_snapshot(db, baseline_id)
         scoped = snapshot["coverage"] == "baseline-unavailable"
         initial = dict(snapshot["files"])
-        current=dict(initial);issues={};attributions={};links={};unresolved=set();external=[]
+        current=dict(initial);issues={};attributions={};statuses={};links={};unresolved=set();external=[]
         def issue(code,path=None,cid=None):
             issues[(code,path,cid)]=dict(code=code,path=path,changeId=cid)
         if scoped:
@@ -136,6 +137,7 @@ def materialize(ident,rid,scope,run_id=None):
                 now=current.get(path,ABSENT)
                 links.setdefault(path,[]).append(row['id'])
                 attributions.setdefault(path,set()).add(f['attribution'])
+                statuses.setdefault(path,set()).add(f['status'])
                 if f['status']=='unknown':issue('file_version_unavailable',path,row['id']);unresolved.add(path);continue
                 if equivalent(now,after):continue
                 if equivalent(now,before):current[path]=after;continue
@@ -155,10 +157,26 @@ def materialize(ident,rid,scope,run_id=None):
             a=initial.get(path,ABSENT);b=current.get(path,ABSENT)
             if path in unresolved:b=dict(kind='unresolved',hash=None)
             if equivalent(a,b) and path not in unresolved:continue
+            is_imported = (
+                path not in unresolved
+                and a['kind'] == 'absent'
+                and b['kind'] in {'text', 'binary', 'large', 'symlink'}
+                and (
+                    attributions.get(path) == {'imported_existing_file'}
+                    or statuses.get(path) == {'imported'}
+                )
+            )
+            if is_imported:
+                file_status = 'imported'
+                file_attribution = 'imported_existing_file'
+            else:
+                file_status = 'unknown' if path in unresolved else 'added' if a['kind']=='absent' else 'deleted' if b['kind']=='absent' else 'modified'
+                file_attribution = 'derived_verified_writes' if attributions.get(path)=={'verified_file_write'} else 'observed_during_actions'
             files.append(dict(path=path,before=a,after=b,
-                status='unknown' if path in unresolved else 'added' if a['kind']=='absent' else 'deleted' if b['kind']=='absent' else 'modified',
-                attribution='derived_verified_writes' if attributions.get(path)=={'verified_file_write'} else 'observed_during_actions',
+                status=file_status,
+                attribution=file_attribution,
                 sourceIds=list(dict.fromkeys(links.get(path,[])))))
+        files.sort(key=lambda item: (1 if item.get('status') == 'imported' else 0, item['path']))
         result=dict(id=version,conversationId=ident,resourceId=rid,resourcePath=value['path'],scope=scope,
             runId=signature['runId'],baseline=baseline_id,sourceVersions=signature['sources'],
             files=files,issues=list(issues.values()),incomplete=bool(issues),derived=True,
@@ -201,7 +219,12 @@ def workspace(ident,rid):
     with FileLock(W.home()/'change-store.lock'),H.database() as db:
         state=W.git_status(ws)
         if not state.get('available') or not state.get('head'):raise W.Problem('git_required','当前资料尚无 Git 基准',409)
-        version=H.version(dict(format=1,conversationId=ident,resourceId=rid,scope='workspace',head=state['head'],workspaceRevision=state['revision']))
+        imported_paths = H.imported_paths_for_conversation(ident, r['path'], db=db)
+        imported_lookup = {H._imported_path_key(p) for p in imported_paths}
+        version_payload = dict(format=1,conversationId=ident,resourceId=rid,scope='workspace',head=state['head'],workspaceRevision=state['revision'])
+        if imported_paths:
+            version_payload['imported'] = sorted(imported_paths)
+        version=H.version(version_payload)
         if db.execute('SELECT 1 FROM ranges WHERE thread=? AND id=?',(ident,version)).fetchone():return load(db,ident,version)
         H.metadata_capacity(db,8*1024*1024)
         paths=sorted({name for f in state['files'] for name in (f['path'],f.get('oldPath')) if name})
@@ -212,10 +235,23 @@ def workspace(ident,rid):
             # On Windows working-tree executability is represented by Git.
             if 'mode' not in b:b=dict(b,mode=staged.get('mode') or '100644')
             unsupported=any(m['kind'] not in {'text','binary','absent'} for m in (a,b,staged))
-            if unsupported:issues.append(dict(code='workspace_layer_unavailable',path=path,changeId=None))
+            is_imported = (
+                a['kind'] == 'absent'
+                and b['kind'] in {'text', 'binary', 'large', 'symlink'}
+                and staged['kind'] in {'absent', 'text', 'binary', 'large', 'symlink'}
+                and H._imported_path_key(path) in imported_lookup
+            )
+            if is_imported:
+                file_status = 'imported'
+                file_attribution = 'imported_existing_file'
+            else:
+                if unsupported:issues.append(dict(code='workspace_layer_unavailable',path=path,changeId=None))
+                file_status = 'unknown' if unsupported else 'added' if a['kind']=='absent' else 'deleted' if b['kind']=='absent' else 'modified'
+                file_attribution = 'workspace_user_and_agent'
             files.append(dict(path=path,before=a,after=b,staged=staged,
-                status='unknown' if unsupported else 'added' if a['kind']=='absent' else 'deleted' if b['kind']=='absent' else 'modified',
-                attribution='workspace_user_and_agent',sourceIds=[]))
+                status=file_status,
+                attribution=file_attribution,sourceIds=[]))
+        files.sort(key=lambda item: (1 if item.get('status') == 'imported' else 0, item['path']))
         if W.current_revision(ws)!=state['revision']:raise W.Problem('history_race','读取工作区期间版本已变化，请显式刷新；未混用两个版本',409)
         return store(db,ident,dict(id=version,conversationId=ident,resourceId=rid,resourcePath=r['path'],
             scope='workspace',runId=None,baseline=state['head'],workspaceRevision=state['revision'],
@@ -247,8 +283,17 @@ def run_summary(ident, run_id, offset, frames=None):
         raise W.Problem('invalid_cursor', '保留变更范围无效')
     with H.database() as db:
         resources = db.execute(
-            'SELECT resource FROM run_baselines WHERE thread=? AND run=? ORDER BY resource',
-            (ident, run_id),
+            """SELECT DISTINCT resource FROM (
+                   SELECT resource FROM run_baselines WHERE thread=? AND run=?
+                   UNION
+                   SELECT json_extract(data,'$.resourceId') AS resource FROM changes
+                   WHERE thread=? AND json_extract(data,'$.source.runId')=?
+                     AND json_extract(data,'$.resourceId') IS NOT NULL
+                     AND json_extract(data,'$.capturePaths') IS NOT NULL
+                     AND json_extract(data,'$.state')='observed'
+                     AND json_extract(data,'$.after') IS NOT NULL
+               ) ORDER BY resource""",
+            (ident, run_id, ident, run_id),
         ).fetchall() if frames is None else []
         retained = []
         for frame in dict.fromkeys(frames or []):
@@ -282,7 +327,7 @@ def run_summary(ident, run_id, offset, frames=None):
         entries, counts = H.summarize_files([file for _, file in selected])
         incomplete |= row['incomplete']
         for key, value in counts.items():
-            totals[key] += value
+            totals[key] = totals.get(key, 0) + value
         for (index, _), file in zip(selected, entries):
             files.append(dict(
                 path=file['path'], status=file['status'], attribution=file['attribution'],
@@ -290,6 +335,7 @@ def run_summary(ident, run_id, offset, frames=None):
                 additions=file.get('additions'), deletions=file.get('deletions'),
                 resourceId=rid, resourceName=names.get(rid, ''), changeId=row['id'], revision=row['revision'], fileIndex=index,
             ))
+    files.sort(key=lambda item: (1 if item.get('status') == 'imported' else 0, item['resourceId'], item['path']))
     return dict(runId=run_id, files=files[offset:offset+100], fileCount=len(files),
                 nextOffset=offset+100 if offset+100<len(files) else None,
                 frames=[row['id'] for row in retained],changedFileFrames=changed_file_frames,totals=totals,incomplete=incomplete)

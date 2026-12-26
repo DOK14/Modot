@@ -10,6 +10,8 @@ import { diffLines,type CodeLine } from "./codeDiff";
 import type { CodeAnchor } from "./sourceCode";
 import { useSourceSyntax } from "./useSourceSyntax";
 import { useWorkroomChangeMenu, workroomLine } from "./WorkroomChangeLink";
+import { useUiLanguage } from "./UiLanguage";
+import { formatChangeStatus, isImportedFile } from "./RunChanges";
 
 // 由时间线、证据和变更卡片传给审查抽屉。会话和原变更身份确定取证入口，版本及文件位置约束定位。
 export type ReviewLocation={conversationId:string;changeId:string;revision?:string;fileIndex?:number;anchor?:CodeAnchor;diffOffset?:number;kind?:"range";scope?:"workspace"|"task"|"run";runId?:string;resourceId?:string;frames?:string[]};
@@ -18,7 +20,9 @@ function ColoredInline({target,rows,onLine}:{target:CodeTarget;rows:CodeLine[];o
   return <CodeRows lines={rows} onLine={onLine} syntax={syntax.error?undefined:syntax.data}/>;
 }
 function InlineFile({target,resourceId,onReview}:{target:CodeTarget;resourceId:string;onReview:(location:ReviewLocation)=>void}) {
+  const { t } = useUiLanguage();
   const openMenu = useWorkroomChangeMenu();
+  const imported = isImportedFile(target.file);
   const element=useRef<HTMLElement>(null);const [visible,setVisible]=useState(false);
   useEffect(()=>{const observer=new IntersectionObserver(entries=>setVisible(entries.some(e=>e.isIntersecting)),{rootMargin:'150px'});
     if(element.current)observer.observe(element.current);return()=>observer.disconnect();},[]);
@@ -43,7 +47,9 @@ function InlineFile({target,resourceId,onReview}:{target:CodeTarget;resourceId:s
     changeId:target.id,revision:target.revision,fileIndex:target.index,afterKind:target.file.after.kind };
   return <section ref={element} className="inline-code-file" aria-label={`代码改动 ${target.file.path}`}>
     <div className="inline-code-heading" onContextMenu={denied?undefined:event=>openMenu?.(event,workroomTarget)}><strong>{target.file.path}</strong>
-      {page&&<span><span className="added">+{page.additions}</span> <span className="deleted">−{page.deletions}</span></span>}
+      {imported
+        ? <small className="change-status-badge change-status-imported" title={t("已引入的已有文件，不计入本轮新增行数")}>{t("引入")}</small>
+        : page&&<span><span className="added">+{page.additions}</span> <span className="deleted">−{page.deletions}</span></span>}
       <button onClick={()=>review()}>完整审查</button></div>
     {query.isPending&&<small>正在读取实际改动…</small>}
     {query.error&&<p role="alert">{query.error.message} <button type="button" onClick={()=>void (
@@ -62,6 +68,7 @@ function InlineFile({target,resourceId,onReview}:{target:CodeTarget;resourceId:s
   </section>;
 }
 function InlineChange({conversationId,change,onReview,accessVersion}:{accessVersion:string;conversationId:string;change:SourceChangeSummary;onReview:(location:ReviewLocation)=>void}) {
+  const { t } = useUiLanguage();
   const detail=usePanelQuery<SourceChange>({queryKey:["inline-change",conversationId,change.id,change.revision,accessVersion],
     queryFn:()=>api<SourceChange>(`/api/v2/conversations/threads/${queryString(conversationId)}/changes/${queryString(change.id)}`).then(result=>{
       if(result.revision!==change.revision)throw Error("动作版本已更新，正在等待新记录");
@@ -76,9 +83,10 @@ function InlineChange({conversationId,change,onReview,accessVersion}:{accessVers
     {detail.error&&<p role="alert">{detail.error.message}</p>}
     {files.slice(0,3).map((file,index)=>["text","absent"].includes(file.before.kind)&&["text","absent"].includes(file.after.kind)?
       <InlineFile key={index} target={{conversationId,kind:"operation",id:change.id,revision:change.revision!,index,file,accessVersion}} resourceId={detail.data!.resourceId} onReview={onReview}/>:
-      <p key={index}>{file.path} · {file.status}（{file.before.kind} → {file.after.kind}）<button onClick={()=>onReview({conversationId,changeId:change.id,revision:change.revision!,fileIndex:index})}>核对保留状态</button></p>)}
+      <p key={index}>{file.path} · {formatChangeStatus(file.status, t)}（{file.before.kind} → {file.after.kind}）<button onClick={()=>onReview({conversationId,changeId:change.id,revision:change.revision!,fileIndex:index})}>核对保留状态</button></p>)}
     {change.fileCount!>3&&<button onClick={()=>onReview({conversationId,changeId:change.id,revision:change.revision!})}>查看全部 {change.fileCount} 个文件</button>}
-    {files.some(f=>f.attribution!=="verified_file_write")&&<small>命令期间观察到的改动需核对来源，未全部标为 Agent 写入。</small>}
+    {files.some(f=>f.attribution!=="verified_file_write"&&!isImportedFile(f))&&<small>命令期间观察到的改动需核对来源，未全部标为 Agent 写入。</small>}
+    {files.some(isImportedFile)&&<small>{t("引入的已有文件不计入本轮新增行数")}</small>}
   </div>;
 }
 export function InlineCodeChanges({conversationId,actionId,active,onReview,accessVersion}:{accessVersion:string;conversationId:string;actionId:string;active?:boolean;onReview:(location:ReviewLocation)=>void}) {
