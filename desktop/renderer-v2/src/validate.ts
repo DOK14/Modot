@@ -76,6 +76,16 @@ export function validateReply(
     return Array.isArray(body.tools) && body.tools.every((item: any) =>
       typeof item?.name === "string" && typeof item.desc === "string" &&
       typeof item.denied === "boolean" && typeof item.need_approval === "boolean");
+  if (method === "GET" && route === "/api/v2/commands")
+    return body.ok === true && Array.isArray(body.commands) &&
+      body.commands.every((item: any) =>
+        ["name", "desc", "args", "level"].every(key => typeof item?.[key] === "string") &&
+        typeof item.chars === "number" &&
+        (item.source === undefined || item.source === null || typeof item.source === "string"));
+  if (method === "POST" && route === "/api/v2/commands/expand")
+    return body.ok === true && typeof body.name === "string" && typeof body.text === "string" &&
+      (body.usedArgs === undefined || typeof body.usedArgs === "boolean") &&
+      (body.hadPlaceholder === undefined || typeof body.hadPlaceholder === "boolean");
   if (/^\/api\/v2\/projects\/imports\/identities\/[^/]+$/.test(route)) {
     if (!body || typeof body !== "object") return false;
     if (method === "GET") return body.issue === null ||

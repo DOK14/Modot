@@ -64,18 +64,107 @@ def _norm_meta(text: str) -> tuple[dict, str]:
     return meta, body
 
 
-def roots(repo_root=None) -> list[tuple[str, Path]]:
-    """[(层级, 目录)]，用户级在前、项目级在后（后面的覆盖前面的）。"""
-    out = [("用户", HOME / ".harness" / "commands")]
-    if repo_root:
-        out.append(("项目", Path(repo_root) / ".harness" / "commands"))
+def _normalize_repo_roots(repo_root=None) -> list[Path]:
+    """把单个路径或目录迭代归一化为去重后的项目根目录列表。"""
+    if repo_root is None:
+        return []
+    if isinstance(repo_root, (str, os.PathLike)):
+        raw_items = [repo_root]
+    else:
+        raw_items = list(repo_root)
+    out: list[Path] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        if item is None:
+            continue
+        if isinstance(item, str) and not item.strip():
+            continue
+        p = Path(item)
+        try:
+            key = os.path.normcase(str(p.resolve()))
+        except OSError:
+            key = os.path.normcase(str(p))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(p)
     return out
+
+
+def _root_entries(repo_root=None) -> list[tuple[str, str, Path]]:
+    """[(层级, 来源类型, 目录)]，优先级由低到高（后者覆盖前者）：
+    ~/.claude/commands -> ~/.harness/commands -> <project>/.claude/commands -> <project>/.harness/commands
+    """
+    home = Path(HOME)
+    out: list[tuple[str, str, Path]] = [
+        ("用户", "claude", home / ".claude" / "commands"),
+        ("用户", "harness", home / ".harness" / "commands"),
+    ]
+    project_roots = _normalize_repo_roots(repo_root)
+    for p in project_roots:
+        out.append(("项目", "claude", p / ".claude" / "commands"))
+    for p in project_roots:
+        out.append(("项目", "harness", p / ".harness" / "commands"))
+    return out
+
+
+def _validate_name(name: str) -> tuple[str | None, str | None]:
+    """校验命令名，拒绝空名、路径分隔符、`..`、前导 `.`、空字节与非法冒号。"""
+    raw = "" if name is None else str(name).strip()
+    nm = raw[1:] if raw.startswith("/") else raw
+    if not nm:
+        return None, "没说要哪个命令"
+    # ★ 名字里不许有路径分隔符或穿越片段：`../../etc` 这种顺着 `load` 就能读到仓库外
+    if (
+        "/" in nm
+        or "\\" in nm
+        or ".." in nm
+        or nm.startswith(".")
+        or "\x00" in nm
+        or ":" in nm
+        or nm.endswith((" ", "."))
+    ):
+        return None, "命令名不合法：%r" % name
+    return nm, None
+
+
+def _safe_command_file(root_dir: Path, candidate: Path) -> Path | None:
+    """确认命令文件存在且真实路径未通过符号链接逃逸命令根目录。"""
+    try:
+        base = root_dir.resolve(strict=True)
+        if not base.is_dir():
+            return None
+        resolved = candidate.resolve(strict=True)
+        if not resolved.is_file():
+            return None
+        if not resolved.is_relative_to(base):
+            return None
+        return resolved
+    except OSError:
+        return None
+
+
+def _is_escaping_symlink(root_dir: Path, candidate: Path) -> bool:
+    """判断候选项是否为指向命令根目录之外（或失效）的符号链接。"""
+    try:
+        if not candidate.is_symlink():
+            return False
+        base = root_dir.resolve(strict=True)
+        resolved = candidate.resolve(strict=True)
+        return not resolved.is_relative_to(base)
+    except OSError:
+        return True
+
+
+def roots(repo_root=None) -> list[tuple[str, Path]]:
+    """[(层级, 目录)]，用户级在前、项目级在后，`.claude` 在前、`.harness` 在后（后面的覆盖前面的）。"""
+    return [(level, d) for level, _source, d in _root_entries(repo_root)]
 
 
 def scan(repo_root=None) -> list[dict]:
     """列出所有命令（名字 / 一句说明 / 从哪来）。按名字排序。"""
     found: dict[str, dict] = {}
-    for level, d in roots(repo_root):
+    for level, source, d in _root_entries(repo_root):
         if not d.is_dir():
             continue
         try:
@@ -86,16 +175,23 @@ def scan(repo_root=None) -> list[dict]:
             name = f.stem.strip()
             if not name or name.startswith("_"):
                 continue        # 下划线开头 = 草稿，不列出来
+            nm, err = _validate_name(name)
+            if err is not None or nm is None:
+                continue
+            safe_f = _safe_command_file(d, f)
+            if safe_f is None:
+                continue
             try:
                 meta, body = _norm_meta(
-                    f.read_text(encoding="utf-8", errors="replace"))
+                    safe_f.read_text(encoding="utf-8", errors="replace"))
             except OSError:
                 continue
-            found[name] = {
-                "name": name,
+            found[nm] = {
+                "name": nm,
                 "desc": str(meta.get("description") or "").strip(),
-                "args": str(meta.get("args") or "").strip(),
+                "args": str(meta.get("args") or meta.get("argument-hint") or "").strip(),
                 "level": level,
+                "source": source,
                 "file": str(f),
                 # 列表里带正文长度：人一眼知道"这是个短指令还是长流程"
                 "chars": len(body.strip()),
@@ -103,27 +199,57 @@ def scan(repo_root=None) -> list[dict]:
     return [found[k] for k in sorted(found)]
 
 
+def public_scan(repo_roots=None) -> list[dict]:
+    """面向 v2 API 的脱敏命令清单：不暴露本机绝对 `file` 路径。"""
+    return [
+        {
+            "name": item["name"],
+            "desc": item["desc"],
+            "args": item["args"],
+            "level": item["level"],
+            "chars": item["chars"],
+            "source": item["source"],
+        }
+        for item in scan(repo_roots)
+    ]
+
+
 def load(name: str, repo_root=None) -> dict:
-    """取一个命令的正文。项目级优先。"""
-    nm = str(name or "").strip().lstrip("/")
-    if not nm:
-        return {"ok": False, "error": "没说要哪个命令"}
-    # ★ 名字里不许有路径分隔符：`../../etc` 这种顺着 `load` 就能读到仓库外
-    if "/" in nm or "\\" in nm or nm.startswith("."):
-        return {"ok": False, "error": "命令名不合法：%r" % name}
-    hit = None
-    for _level, d in roots(repo_root):
+    """取一个命令的正文。项目级优先，`.harness` 优先于 `.claude`。"""
+    nm, err = _validate_name(name)
+    if err is not None or nm is None:
+        return {"ok": False, "code": "invalid_name", "error": err}
+    hit: Path | None = None
+    symlink_blocked = False
+    for _level, _source, d in _root_entries(repo_root):
+        if not d.is_dir():
+            continue
         p = d / (nm + ".md")
-        if p.is_file():
-            hit = p            # 后面的覆盖前面的 ⇒ 项目级胜出
+        if _is_escaping_symlink(d, p):
+            symlink_blocked = True
+            hit = None
+            continue
+        safe_p = _safe_command_file(d, p)
+        if safe_p is not None:
+            symlink_blocked = False
+            hit = safe_p        # 后面的覆盖前面的 ⇒ 项目级 / .harness 胜出
     if hit is None:
+        if symlink_blocked:
+            return {"ok": False, "code": "invalid_name",
+                    "error": "命令路径不合法（禁止跨目录符号链接）：%r" % name}
         have = [c["name"] for c in scan(repo_root)]
-        return {"ok": False, "error": "没有这个命令：%s" % nm,
+        return {"ok": False, "code": "command_not_found",
+                "error": "没有这个命令：%s" % nm,
                 "hint": ("有的是：%s" % "、".join(have)) if have
                         else "这个项目还没建过命令（.harness/commands/*.md）"}
-    meta, body = _norm_meta(hit.read_text(encoding="utf-8", errors="replace"))
+    try:
+        meta, body = _norm_meta(hit.read_text(encoding="utf-8", errors="replace"))
+    except OSError as exc:
+        return {"ok": False, "code": "command_unreadable",
+                "error": "读取命令失败：%s" % exc}
     return {"ok": True, "name": nm, "desc": str(meta.get("description") or ""),
-            "args_hint": str(meta.get("args") or ""), "body": body.strip(),
+            "args_hint": str(meta.get("args") or meta.get("argument-hint") or ""),
+            "body": body.strip(),
             "file": str(hit)}
 
 

@@ -257,6 +257,95 @@ def _parse_nonneg_int(raw: Any, name: str) -> int | None:
     return val
 
 
+def _plugin_tool_meta(entry: Any) -> tuple[str, str]:
+    """兼容 plugin_runtime.invoke('inspect') 的嵌套 spec 结构与扁平结构，提取工具名与说明。"""
+    if not isinstance(entry, dict):
+        return "", ""
+    spec = entry.get("spec") if isinstance(entry.get("spec"), dict) else {}
+    name = str(spec.get("name") or entry.get("name") or "").strip()
+    desc = str(spec.get("description") or entry.get("description") or "").strip()
+    return name, desc
+
+
+def _inspect_all_plugin_tools(
+    conv_id: str,
+    pid: str,
+    srv: str,
+    validate_live,
+    *,
+    stop_on_tool: str | None = None,
+    max_pages: int = 25,
+) -> dict[str, Any]:
+    """沿 plugin_runtime.invoke('inspect') 的 hasMore/next 完整翻页，避免 >40 工具被静默丢弃。"""
+    from .. import plugin_runtime
+
+    all_tools: list[dict[str, Any]] = []
+    first_res: dict[str, Any] | None = None
+    after = 0
+    catalog_hash: str | None = None
+    for _ in range(max_pages):
+        req_args: dict[str, Any] = {"plugin_id": pid, "server": srv}
+        if after > 0:
+            req_args["after"] = after
+            if catalog_hash:
+                req_args["catalog_hash"] = catalog_hash
+        page_res = plugin_runtime.invoke(conv_id, "inspect", req_args, validate_live)
+        if not isinstance(page_res, dict):
+            return {"ok": True, "result": page_res}
+        if first_res is None:
+            first_res = dict(page_res)
+            ch = page_res.get("catalogHash")
+            if isinstance(ch, str) and ch:
+                catalog_hash = ch
+        page_tools = page_res.get("tools") if isinstance(page_res.get("tools"), list) else []
+        all_tools.extend(page_tools)
+        if stop_on_tool and any(_plugin_tool_meta(t)[0] == stop_on_tool for t in page_tools):
+            break
+        if not page_res.get("hasMore"):
+            break
+        nxt = page_res.get("next")
+        if type(nxt) is not int or nxt <= after:
+            break
+        after = nxt
+    if first_res is None:
+        return {"ok": True, "tools": []}
+    merged = dict(first_res)
+    merged["tools"] = all_tools
+    merged["next"] = len(all_tools)
+    merged["hasMore"] = bool(isinstance(merged.get("total"), int) and len(all_tools) < merged["total"])
+    return merged
+
+
+def _authorized_code_roots(conv_id: str) -> list[Path]:
+    """收集当前会话已获读取授权的代码根目录列表（去重保序）。"""
+    from .. import projects
+
+    out: list[Path] = []
+    seen: set[str] = set()
+    try:
+        sc = projects.scope(conv_id)
+    except Exception:
+        sc = None
+    if isinstance(sc, dict):
+        for r in (sc.get("resources") or []):
+            if (
+                isinstance(r, dict)
+                and r.get("kind") == "code"
+                and r.get("permission") == "read"
+                and r.get("path")
+            ):
+                p = Path(r["path"])
+                if p.is_dir():
+                    try:
+                        key = os.path.normcase(str(p.resolve()))
+                    except OSError:
+                        key = os.path.normcase(str(p))
+                    if key not in seen:
+                        seen.add(key)
+                        out.append(p)
+    return out
+
+
 def _read_self_dialogue(conv_id: str, args: dict[str, Any], sv: Any) -> dict[str, Any]:
     """将 modot_read_conversation('self') 严格走 context_archive 鉴权与撤权校验，同时兼容外部 CLI 无 context-requests 快照与 1000 字预览契约。"""
     from .. import context_archive, event_index, projects, shared_conversations
@@ -448,6 +537,8 @@ def dispatch_mcp_call(auth_ctx: dict[str, Any], body: dict[str, Any], sv) -> dic
     conv_id = str(auth_ctx.get("conversationId") or body.get("conversationId") or "").strip()
     run_id = str(auth_ctx.get("runId") or body.get("runId") or "").strip()
     allowed_groups = set(auth_ctx.get("groups") or [])
+    if str(os.environ.get("MODOT_DISABLE_DESKTOP_TOOLS") or "").strip().lower() in {"1", "true", "yes", "on"}:
+        allowed_groups.discard("desktop")
 
     if tool_name == "_internal_clear_focus" and not auth_ctx.get("external"):
         from .. import desktop_tools
@@ -799,13 +890,15 @@ def dispatch_mcp_call(auth_ctx: dict[str, Any], body: dict[str, Any], sv) -> dic
                         "name": name,
                         "remoteEnabled": bool(meta.get("remoteEnabled")),
                         "enabledForTurn": enabled_for_turn,
+                        "skillsEnabled": bool(meta.get("skillsEnabled")),
+                        "skillCount": len(meta.get("skills") or []),
                         "servers": servers,
                     })
                 return {
                     "ok": True,
                     "count": len(listed),
                     "plugins": listed,
-                    "hint": "传入 plugin_id（及可选 server）即可查看该插件下的具体 MCP 工具与 schema_hash。",
+                    "hint": "传入 plugin_id（及可选 server）即可查看该插件下的具体 MCP 工具与 schema_hash；查看本地或插件技能请调 modot_list_skills。",
                 }
             if not srv:
                 meta = (plugins.state().get("plugins") or {}).get(pid) or {}
@@ -813,11 +906,11 @@ def dispatch_mcp_call(auth_ctx: dict[str, Any], body: dict[str, Any], sv) -> dic
                 if not servers:
                     return {"ok": False, "code": "plugin_no_server", "error": f"插件 {pid} 未声明可用 MCP 服务"}
                 srv = servers[0]
-            res = plugin_runtime.invoke(conv_id, "inspect", {"plugin_id": pid, "server": srv}, validate_live)
+            res = _inspect_all_plugin_tools(conv_id, pid, srv, validate_live)
             if q_kw and isinstance(res, dict) and isinstance(res.get("tools"), list):
                 res = dict(res, tools=[
                     t for t in res["tools"]
-                    if q_kw in f"{t.get('name', '')} {t.get('description', '')}".lower()
+                    if q_kw in f"{_plugin_tool_meta(t)[0]} {_plugin_tool_meta(t)[1]}".lower()
                 ])
             return dict(res, ok=True) if isinstance(res, dict) else {"ok": True, "result": res}
 
@@ -835,8 +928,11 @@ def dispatch_mcp_call(auth_ctx: dict[str, Any], body: dict[str, Any], sv) -> dic
                     return {"ok": False, "code": "plugin_no_server", "error": f"插件 {pid} 未找到可用 MCP 服务"}
                 srv = servers[0]
             if not shash:
-                insp = plugin_runtime.invoke(conv_id, "inspect", {"plugin_id": pid, "server": srv}, validate_live)
-                matched = next((t for t in (insp.get("tools") or []) if isinstance(t, dict) and t.get("name") == t_name), None)
+                insp = _inspect_all_plugin_tools(conv_id, pid, srv, validate_live, stop_on_tool=t_name)
+                matched = next(
+                    (t for t in (insp.get("tools") or []) if _plugin_tool_meta(t)[0] == t_name),
+                    None,
+                )
                 if not matched or not matched.get("schemaHash"):
                     return {"ok": False, "code": "plugin_tool_not_found", "error": f"插件 {pid}/{srv} 未暴露工具 {t_name}"}
                 shash = str(matched["schemaHash"])
@@ -846,6 +942,138 @@ def dispatch_mcp_call(auth_ctx: dict[str, Any], body: dict[str, Any], sv) -> dic
                 {"plugin_id": pid, "server": srv, "tool": t_name, "schema_hash": shash, "arguments": t_args},
                 validate_live,
             )
+
+        if tool_name == "modot_list_skills":
+            from .. import plugins, skills
+
+            q_kw = str(args.get("query") or "").strip().lower()
+            code_roots = _authorized_code_roots(conv_id)
+            local_seen: dict[str, dict[str, Any]] = {}
+            for proj_root in code_roots:
+                for it in skills.scan(proj_root):
+                    if it.get("level") != "项目":
+                        continue
+                    nm = str(it.get("name") or "").strip()
+                    if nm and nm not in local_seen:
+                        local_seen[nm] = it
+            fallback_root = code_roots[0] if code_roots else (W.home() / ".no-project-skills")
+            for it in skills.scan(fallback_root):
+                if it.get("level") != "用户":
+                    continue
+                nm = str(it.get("name") or "").strip()
+                if nm and nm not in local_seen:
+                    local_seen[nm] = it
+
+            local_items: list[dict[str, Any]] = []
+            for nm in sorted(local_seen):
+                it = local_seen[nm]
+                if not it.get("modelInvocable", True) or it.get("unsupported"):
+                    continue
+                desc = str(it.get("desc") or "").strip()
+                level = str(it.get("level") or "用户")
+                if q_kw and q_kw not in f"{nm} {desc} local {level}".lower():
+                    continue
+                local_items.append({
+                    "name": nm,
+                    "description": desc,
+                    "source": "local",
+                    "level": level,
+                    "hasBody": bool(it.get("has_body")),
+                })
+
+            plugin_items: list[dict[str, Any]] = []
+            try:
+                granted_plugins = plugins.grants(conv_id)
+            except W.Problem as err:
+                if err.code == "not_found":
+                    granted_plugins = []
+                else:
+                    raise
+            for p in granted_plugins:
+                if not p.get("skillsEnabled"):
+                    continue
+                pid = str(p.get("id") or "")
+                pname = str(p.get("name") or pid)
+                for s in (p.get("skills") or []):
+                    if not isinstance(s, dict):
+                        continue
+                    if not s.get("modelInvocable", True) or s.get("unsupported"):
+                        continue
+                    snm = str(s.get("name") or "").strip()
+                    if not snm:
+                        continue
+                    sdesc = str(s.get("description") or "").strip()
+                    if q_kw and q_kw not in f"{snm} {sdesc} {pid} {pname} plugin".lower():
+                        continue
+                    plugin_items.append({
+                        "name": snm,
+                        "description": sdesc,
+                        "source": "plugin",
+                        "pluginId": pid,
+                        "pluginName": pname,
+                    })
+
+            combined = [*local_items, *plugin_items]
+            return {
+                "ok": True,
+                "count": len(combined),
+                "localCount": len(local_items),
+                "pluginCount": len(plugin_items),
+                "skills": combined,
+                "hint": "调用 modot_read_skill(name=...) 读取本地技能正文；读取插件技能请同时传入 plugin_id。",
+            }
+
+        if tool_name == "modot_read_skill":
+            from .. import plugins, skills
+
+            skill_name = str(args.get("name") or "").strip()
+            if not skill_name:
+                return {"ok": False, "code": "invalid_arguments", "error": "请提供要读取的技能名称 name"}
+            off_val = _parse_nonneg_int(args.get("offset"), "offset")
+            offset = 0 if off_val is None else off_val
+            pid = str(args.get("plugin_id") or "").strip()
+            if pid:
+                res = plugins.skill(conv_id, pid, skill_name, after=offset)
+                out = dict(res)
+                out.setdefault("ok", True)
+                out["source"] = "plugin"
+                out["name"] = skill_name
+                out["offset"] = offset
+                has_more = bool(out.get("hasMore"))
+                out["truncated"] = has_more
+                out["nextOffset"] = out.get("next") if has_more else None
+                return out
+
+            raw_token = args.get("source_token")
+            if raw_token is not None and not isinstance(raw_token, str):
+                return {"ok": False, "code": "invalid_arguments", "error": "source_token 必须是字符串"}
+            expected_source = raw_token.strip() if isinstance(raw_token, str) and raw_token.strip() else None
+
+            code_roots = _authorized_code_roots(conv_id)
+            target_root: Path | None = None
+            for proj_root in code_roots:
+                if any(
+                    it.get("level") == "项目" and str(it.get("name") or "").strip() == skill_name
+                    for it in skills.scan(proj_root)
+                ):
+                    target_root = proj_root
+                    break
+            if target_root is None:
+                target_root = W.home() / ".no-project-skills"
+
+            loaded = skills.load(
+                skill_name,
+                target_root,
+                offset=offset,
+                model=True,
+                expected_source=expected_source,
+            )
+            if not loaded.get("ok"):
+                return loaded
+            sanitized = {k: v for k, v in loaded.items() if k != "dir"}
+            sanitized["source"] = "local"
+            sanitized["hasMore"] = bool(sanitized.get("truncated"))
+            return sanitized
 
         if tool_name == "modot_list_scheduled_tasks":
             from .. import scheduled_tasks

@@ -221,3 +221,98 @@ export function readSkillDraft(skill: CatalogSkill, conversationId: string, reso
         name: skill.name, sourceToken: skill.sourceToken, conversationId, resourceId,
       }, true);
 }
+
+// 独立配置的外部 MCP 服务列表，只读取配置概览而不主动探测连接。
+export const externalToolsKey = ['configured-external-tools'] as const;
+export type ExternalMcpServer = {
+  name: string;
+  target: string;
+  transport: 'http' | 'stdio';
+  disabled: boolean;
+  allow: string[];
+  deny: string[];
+  approval: string;
+  budget: number;
+};
+type ExternalToolsResponse = { servers: ExternalMcpServer[]; config: string };
+
+export function useExternalMcpServers(enabled: boolean) {
+  const query = useQuery({
+    queryKey: externalToolsKey,
+    queryFn: () => api<ExternalToolsResponse>('/api/v2/external-tools'),
+    enabled,
+    retry: false,
+    staleTime: 10_000,
+    gcTime: 60_000,
+  });
+  const allServers = query.data && !query.error ? query.data.servers : [];
+  const servers = allServers.filter(server => !server.disabled);
+  return {
+    servers,
+    allServers,
+    config: query.data?.config ?? '',
+    complete: query.isSuccess && query.fetchStatus === 'idle',
+    isFetched: query.isFetched,
+    isFetching: query.isFetching,
+    error: query.error?.message ?? '',
+    refetch: query.refetch,
+  };
+}
+
+// 项目级与用户级自定义斜杠命令（.harness/commands 与 .claude/commands）。
+export type SlashCommandItem = {
+  name: string;
+  desc: string;
+  args: string;
+  level: string;
+  chars: number;
+  source?: string;
+};
+type SlashCommandsResponse = { ok: true; commands: SlashCommandItem[] };
+export type ExpandedSlashCommand = {
+  ok: true;
+  name: string;
+  text: string;
+  usedArgs: boolean;
+  hadPlaceholder: boolean;
+};
+
+export function useSlashCommands(conversationId: string, projectId: string, enabled: boolean) {
+  const query = useQuery({
+    queryKey: ['slash-commands', conversationId, projectId],
+    enabled,
+    retry: false,
+    staleTime: 10_000,
+    gcTime: 60_000,
+    queryFn: async () => {
+      try {
+        const params = new URLSearchParams();
+        if (conversationId) params.set('conversationId', conversationId);
+        if (projectId) params.set('projectId', projectId);
+        const qs = params.toString();
+        const result = await api<SlashCommandsResponse>('/api/v2/commands' + (qs ? '?' + qs : ''));
+        return result.commands ?? [];
+      } catch {
+        return [] as SlashCommandItem[];
+      }
+    },
+  });
+  return {
+    commands: query.data ?? [],
+    isFetched: query.isFetched,
+    isFetching: query.isFetching,
+    refetch: query.refetch,
+  };
+}
+
+export function expandSlashCommand(
+  name: string,
+  args: string,
+  options?: { conversationId?: string; projectId?: string },
+) {
+  const payload: { name: string; args?: string; conversationId?: string; projectId?: string } = { name };
+  if (args) payload.args = args;
+  if (options?.conversationId) payload.conversationId = options.conversationId;
+  if (options?.projectId) payload.projectId = options.projectId;
+  return api<ExpandedSlashCommand>('/api/v2/commands/expand', payload, true);
+}

@@ -77,6 +77,8 @@ import { ProjectActivity } from "./ProjectActivity";
 import { ProjectWork } from "./ProjectWork";
 import { attachmentNeedsReselection, LocalFileChips, MessageAttachments } from "./ComposerInputs";
 import {ComposerAddMenu} from "./ComposerAddMenu";
+import {ComposerSlashMenu, useComposerSlash} from "./ComposerSlashMenu";
+import type {SlashBuiltinAction} from "./composerSlash";
 import ImageArtifactTab from "./ImageArtifactTab";
 import { PanelVisible } from "./PanelVisibility";
 import { StageProgress } from "./StageProgress";
@@ -1477,6 +1479,8 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       preserveDraft?: boolean;
       owner?: string;
       onError?: (reason: string) => void;
+      skipSlash?: boolean;
+      sourceDraftText?: string;
     },
   ): Promise<boolean> {
     const id = options?.owner ?? selected;
@@ -1484,14 +1488,29 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     const afterRewind = !!options?.afterRewind;
     const extraAttachmentIds = options?.extraAttachmentIds ?? [];
     const targetThread = threadsRef.current.find(item => item.id === id) ?? (id === selected ? thread : undefined);
+    let sourceDraftText = options?.sourceDraftText ?? replyText;
+    let effectiveReplyText = replyText;
+    if (!afterRewind && !options?.skipSlash && id === selected && replyText.trimStart().startsWith("/")) {
+      const slashResult = await activeSlash.resolveSubmission(replyText, {
+        canSend: () => !sendReason(replyText),
+        blockedReason: () => sendReason(replyText),
+      });
+      if (slashResult.kind === "handled") {
+        return slashResult.ok;
+      }
+      if (slashResult.kind === "expanded") {
+        effectiveReplyText = slashResult.text;
+        sourceDraftText = replyText;
+      }
+    }
     if (!afterRewind) {
-      const blocked = sendReason(replyText);
+      const blocked = sendReason(effectiveReplyText);
       if (blocked) {
         options?.onError?.(blocked);
         return false;
       }
     } else {
-      const hasInput = Boolean(replyText.trim() || extraAttachmentIds.length > 0);
+      const hasInput = Boolean(effectiveReplyText.trim() || extraAttachmentIds.length > 0);
       const targetModelUnavailable = targetThread?.engineBinding?.kind === "cli" ? "" : nativeModelUnavailable;
       let blockReason = "";
       if (!hasInput) blockReason = emptyDraftFeedback;
@@ -1506,7 +1525,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         return false;
       }
     }
-    const text = replyText;
+    const text = effectiveReplyText;
     clearUndoableRewind(id);
     const githubPage = !afterRewind && conversationDock?.expanded ? conversationDock.captureGitHubPage?.() : undefined;
     const localFilesForSend = afterRewind ? [] : [...(newChatFilesRef.current[id] ?? [])];
@@ -1534,9 +1553,9 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         activeSendMode,
       );
       // 确认发送瞬间把正文与已选附件同步移出输入栏，和暂态气泡一起飞出；若后续失败在 catch 里无损恢复。
-      if (!options?.preserveDraft && replyText === draft && text) {
+      if (!options?.preserveDraft && sourceDraftText === draft && sourceDraftText) {
         clearedDraft = true;
-        setDrafts((old) => (old[id] === text ? { ...old, [id]: "" } : old));
+        setDrafts((old) => (old[id] === sourceDraftText ? { ...old, [id]: "" } : old));
       }
       if (selectedEntriesForSend.length) {
         clearedSelections = true;
@@ -1580,7 +1599,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         text.includes("地址：" + item.url + "\n") ? {...item,sent:true} : item)} : old);
       // 若之前未乐观清空，成功发送后只清空原文，等待期间已被用户改写的草稿继续保留。
       if (!options?.preserveDraft && !clearedDraft) {
-        setDrafts((old) => ({ ...old, [id]: old[id] === text ? "" : old[id] }));
+        setDrafts((old) => ({ ...old, [id]: old[id] === sourceDraftText ? "" : old[id] }));
       }
       if(attachmentsForSend.length)discardAttachmentSelection(id,attachmentsForSend);
       // 发送请求已成功落盘并清空输入栏，立刻释放提交态，避免用户在后台列表/历史刷新期间粘贴图片被误拒。
@@ -1594,7 +1613,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       return true;
     } catch (e) {
       if (outgoing) settleMessage(id,outgoing.id);
-      if (clearedDraft && outgoing) restoreFailedSendDraft(id, outgoing.id, text);
+      if (clearedDraft && outgoing) restoreFailedSendDraft(id, outgoing.id, sourceDraftText);
       if (clearedSelections && selectedEntriesForSend.length) restoreAttachmentSelection(id, selectedEntriesForSend);
       if (newlyUploadedIds.length) {
         for (const uploadedId of newlyUploadedIds) addAttachmentSelection(id, uploadedId, true);
@@ -1736,6 +1755,8 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   const [contextOpen,setContextOpen]=useState(false);
   const filePick=useRef<HTMLInputElement>(null);
   const composerInput=useRef<HTMLTextAreaElement>(null);
+  const newChatComposerInput=useRef<HTMLTextAreaElement>(null);
+  const newChatComposing=useRef(false);
   function pickComposerFiles(accept: string) {
     const picker=filePick.current;
     if (!picker) return;
@@ -2328,6 +2349,240 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     if (!selected || rewindingRef.current.has(selected) || undoingRewindRef.current.has(selected)) return;
     return api(`${base}/threads/${selected}/stop`, {}).then(() => conversations.refetch()).catch(fail);
   };
+  const slashFileAccept = ".txt,.md,.png,.jpg,.jpeg,.pdf,.docx,.csv,.tsv,.xlsx,.mp4,.webm";
+  const activeRewindBusy = !!(selected && (rewindingOwners[selected] || undoingRewinds[selected]));
+  const activeSlashBuiltins = useMemo<SlashBuiltinAction[]>(() => {
+    const list: SlashBuiltinAction[] = [
+      {
+        name: "new",
+        description: t("新建对话"),
+        keywords: "new chat conversation 新建 对话",
+        icon: "compose",
+        disabled: !!newChatBlockedReason,
+        disabledReason: newChatBlockedReason || undefined,
+        onRun: () => startNewChat(),
+      },
+      {
+        name: "stop",
+        description: t("停止当前运行"),
+        keywords: "stop abort cancel 停止 取消",
+        icon: "stop",
+        disabled: !canStopActiveRun || !!thread?.subtaskOf || activeRewindBusy,
+        disabledReason: t("当前没有正在运行的任务。"),
+        onRun: () => { void stopActiveRun(); },
+      },
+    ];
+    if (canRewindThread) {
+      list.push({
+        name: "rewind",
+        description: t("撤回上一轮并还原文件"),
+        keywords: "rewind undo rollback 撤回 还原",
+        icon: "undo",
+        disabled: activeRewindBusy,
+        disabledReason: t("正在撤回…"),
+        onRun: () => { void handleRewindLastTurn(); },
+      });
+    }
+    list.push(
+      {
+        name: "clear",
+        description: t("清空输入框草稿"),
+        keywords: "clear reset draft 清空 草稿",
+        icon: "close",
+        onRun: () => {
+          setDrafts(old => ({ ...old, [selected]: "" }));
+          setError("", selected);
+        },
+      },
+      {
+        name: "files",
+        description: t("添加附件文件"),
+        keywords: "files attach upload 附件 文件 图片 文档",
+        icon: "paperclip",
+        disabled: !draftOwner || busy || scopeBusy,
+        disabledReason: t("当前无法添加附件。"),
+        onRun: () => pickComposerFiles(slashFileAccept),
+      },
+      {
+        name: "plugins",
+        description: t("打开插件与扩展设置"),
+        keywords: "plugins extensions mcp skills 插件 扩展",
+        icon: "extensions",
+        onRun: () => openSettingsAt("extensions"),
+      },
+      {
+        name: "engines",
+        description: t("打开外部 CLI 与 Local MCP 设置"),
+        keywords: "engines cli mcp 引擎 外部",
+        icon: "terminal",
+        onRun: () => openSettingsAt("engines"),
+      },
+      {
+        name: "schedules",
+        description: t("打开定时任务管理"),
+        keywords: "schedules cron timer 定时 任务",
+        icon: "calendar",
+        onRun: () => onOpenSchedules(),
+      },
+      {
+        name: "settings",
+        description: t("打开应用设置"),
+        keywords: "settings preferences config 设置 偏好",
+        icon: "settings",
+        onRun: () => openSettings(),
+      },
+    );
+    return list;
+  }, [
+    t, newChatBlockedReason, canStopActiveRun, thread?.subtaskOf, activeRewindBusy,
+    canRewindThread, selected, draftOwner, busy, scopeBusy,
+    openSettingsAt, onOpenSchedules, openSettings,
+  ]);
+  const activeSlash = useComposerSlash({
+    owner: selected,
+    projectId: availableScope?.projectId ?? thread?.projectId ?? "",
+    active: Boolean(selected && !settingsVisible && (chatActive || !!conversationDock)),
+    disabled: Boolean(!draftOwner || busy || activeRewindBusy),
+    text: selected ? draft : "",
+    textareaRef: composerInput,
+    composingRef: composing,
+    builtins: activeSlashBuiltins,
+    onChangeText: value => {
+      setDrafts(old => ({ ...old, [selected]: value }));
+      if (errors[selected]) setError("", selected);
+    },
+    onSendExpanded: (expandedText, sourceText) => send(expandedText, { skipSlash: true, sourceDraftText: sourceText }),
+    onError: message => {
+      setError(message, selected);
+      toast({ title: message, tone: "danger", durationMs: 4200 });
+    },
+    canSendReason: () => sendReason(draft),
+  });
+  const newChatSlashBuiltins = useMemo<SlashBuiltinAction[]>(() => [
+    {
+      name: "new",
+      description: t("新建对话"),
+      keywords: "new chat conversation 新建 对话",
+      icon: "compose",
+      disabled: !!newChatBlockedReason || !setup.projectId,
+      disabledReason: newChatBlockedReason || t("当前已在新建对话页面。"),
+      onRun: () => startNewChat(null),
+    },
+    {
+      name: "stop",
+      description: t("停止当前运行"),
+      keywords: "stop abort cancel 停止 取消",
+      icon: "stop",
+      disabled: true,
+      disabledReason: t("当前没有正在运行的任务。"),
+      onRun: () => {},
+    },
+    {
+      name: "clear",
+      description: t("清空输入框草稿"),
+      keywords: "clear reset draft 清空 草稿",
+      icon: "close",
+      onRun: () => {
+        setDrafts(old => ({ ...old, [inputOwner]: "" }));
+        setError("", inputOwner);
+      },
+    },
+    {
+      name: "files",
+      description: t("添加附件文件"),
+      keywords: "files attach upload 附件 文件 图片 文档",
+      icon: "paperclip",
+      disabled: busy || !!setup.attempt,
+      disabledReason: t("当前无法添加附件。"),
+      onRun: () => {
+        const input = newChatFilePick.current;
+        if (!input) return;
+        input.accept = slashFileAccept;
+        input.click();
+      },
+    },
+    {
+      name: "plugins",
+      description: t("打开插件与扩展设置"),
+      keywords: "plugins extensions mcp skills 插件 扩展",
+      icon: "extensions",
+      onRun: () => openSettingsAt("extensions"),
+    },
+    {
+      name: "engines",
+      description: t("打开外部 CLI 与 Local MCP 设置"),
+      keywords: "engines cli mcp 引擎 外部",
+      icon: "terminal",
+      onRun: () => openSettingsAt("engines"),
+    },
+    {
+      name: "schedules",
+      description: t("打开定时任务管理"),
+      keywords: "schedules cron timer 定时 任务",
+      icon: "calendar",
+      onRun: () => onOpenSchedules(),
+    },
+    {
+      name: "settings",
+      description: t("打开应用设置"),
+      keywords: "settings preferences config 设置 偏好",
+      icon: "settings",
+      onRun: () => openSettings(),
+    },
+  ], [
+    t, newChatBlockedReason, setup.projectId, setup.attempt, inputOwner, busy,
+    openSettingsAt, onOpenSchedules, openSettings,
+  ]);
+  const newChatSlash = useComposerSlash({
+    owner: "",
+    projectId: setup.projectId ?? "",
+    active: !selected && !settingsVisible && chatActive,
+    disabled: busy || !!setup.attempt,
+    text: !selected ? draft : "",
+    textareaRef: newChatComposerInput,
+    composingRef: newChatComposing,
+    builtins: newChatSlashBuiltins,
+    onChangeText: value => {
+      setDrafts(old => ({ ...old, [inputOwner]: value }));
+      if (errors[inputOwner]) setError("", inputOwner);
+    },
+    onSendExpanded: async (expandedText) => {
+      if (selectionRef.current) return false;
+      const owner = inputOwner;
+      setDrafts(old => ({ ...old, [owner]: expandedText }));
+      await confirmNewChat(true);
+      return true;
+    },
+    onError: message => {
+      setError(message, inputOwner);
+      toast({ title: message, tone: "danger", durationMs: 4200 });
+    },
+    canSendReason: () => getNewChatBlockedReason() || setupDestinationError || firstSendBlocked,
+  });
+  async function handleConfirmNewChat(sendFirst: boolean) {
+    if (!sendFirst) {
+      await confirmNewChat(false);
+      return;
+    }
+    if (selectionRef.current) return;
+    const owner = inputOwner;
+    const routeSnapshot = destination.routeRef.current;
+    const currentText = composerDrafts.readDraft(owner);
+    if (currentText.trimStart().startsWith("/")) {
+      const slashResult = await newChatSlash.resolveSubmission(currentText, {
+        canSend: () => !getNewChatBlockedReason() && !setupDestinationError && !firstSendBlocked,
+        blockedReason: () => getNewChatBlockedReason() || setupDestinationError || firstSendBlocked,
+      });
+      if (selectionRef.current || destination.routeRef.current !== routeSnapshot) return;
+      if (slashResult.kind === "handled") return;
+      if (slashResult.kind === "expanded") {
+        setDrafts(old => ({ ...old, [owner]: slashResult.text }));
+        await confirmNewChat(true);
+        return;
+      }
+    }
+    await confirmNewChat(true);
+  }
   const activeCliEngine = activeEngineIsCli
     ? ((selected ? thread?.engineBinding?.engine : newChatEngine?.engine) ?? "")
     : "";
@@ -2441,12 +2696,26 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     {selected && <LocalFileChips files={(newChatFiles[selected] ?? []).filter(entry =>
       !pendingMessage?.localFiles?.some(pendingEntry => pendingEntry.id === entry.id))} busy={busy}
       onRemove={id => removeNewChatFile(id, selected)}/>}
+    <ComposerSlashMenu
+      open={activeSlash.open}
+      pending={activeSlash.pending}
+      loading={activeSlash.loading}
+      listboxId={activeSlash.listboxId}
+      menuRef={activeSlash.menuRef}
+      items={activeSlash.items}
+      activeIndex={activeSlash.activeIndex}
+      onActiveIndexChange={activeSlash.setActiveIndex}
+      onSelect={activeSlash.selectItem}
+    />
     <form className="cmain" onSubmit={e=>{e.preventDefault();if(!composing.current)send();}} onDragOver={e=>{if(e.dataTransfer.types.includes('Files'))e.preventDefault();}} onDrop={e=>{if(e.dataTransfer.files.length){e.preventDefault();void importFiles(Array.from(e.dataTransfer.files));}}}>
 
       <input ref={filePick} type="file" multiple hidden onChange={e=>{const files=Array.from(e.target.files||[]);e.target.value='';void importFiles(files);}}/>
       <label htmlFor="agent-composer" className="sr-only">{t("告诉 Agent 你想做什么")}</label>
       <div className="composer-text-slot">
       <textarea ref={composerInput} id="agent-composer" rows={1} aria-describedby="composer-feedback" disabled={!!thread?.subtaskOf||!!thread?.archived} value={draft}
+        aria-expanded={activeSlash.open ? true : undefined}
+        aria-controls={activeSlash.open ? activeSlash.listboxId : undefined}
+        aria-activedescendant={activeSlash.activeOptionId}
         placeholder={t("告诉 Agent 你想做什么…")}
         onCompositionStart={()=>{composing.current=true;}} onCompositionEnd={()=>{composing.current=false;}}
         onPaste={e=>{
@@ -2467,6 +2736,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         }}
         onKeyDown={e=>{
           if((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.key.toLowerCase()==='v'){plainPasteUntil.current=Date.now()+400;return;}
+          if(activeSlash.handleKeyDown(e))return;
           handleComposerEnterKey(e,{
             value:draft,
             composing:composing.current,
@@ -2474,7 +2744,10 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
             onSend:()=>{send();},
           });
         }}
-        onChange={e=>{const value=e.target.value;setDrafts(old=>({...old,[selected]:value}));if(errors[selected])setError("",selected);}}/>
+        onSelect={e=>activeSlash.setCaret(e.currentTarget.selectionStart)}
+        onClick={e=>activeSlash.setCaret(e.currentTarget.selectionStart)}
+        onKeyUp={e=>activeSlash.setCaret(e.currentTarget.selectionStart)}
+        onChange={e=>{const value=e.target.value;setDrafts(old=>({...old,[selected]:value}));activeSlash.setCaret(e.currentTarget.selectionStart);if(errors[selected])setError("",selected);}}/>
       </div>
       <div className="composer-toolbar">
         <ComposerAddMenu owner={selected} active={!settingsVisible && (chatActive || !!conversationDock)}
@@ -2552,9 +2825,9 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
             className="primary composer-primary-action"
             data-composer-action="send"
             type="submit"
-            disabled={!!sendFeedback}
+            disabled={!!sendFeedback && !activeSlash.isBuiltinSubmission}
             aria-label={t("发送")}
-            title={sendFeedback || t("发送")}
+            title={activeSlash.isBuiltinSubmission ? t("执行") : sendFeedback || t("发送")}
           >
             <span key="send" className="composer-action-icon"><UiIcon name="send" /></span>
           </button>
@@ -2651,9 +2924,28 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
               input.accept = accept;
               input.click();
             }} onAttach={() => {}} onAppend={(_owner, value) => setDrafts(old => ({ ...old, [inputOwner]: appendDraftText(old[inputOwner], value) }))} />}
+            slashMenu={<ComposerSlashMenu
+              open={newChatSlash.open}
+              pending={newChatSlash.pending}
+              loading={newChatSlash.loading}
+              listboxId={newChatSlash.listboxId}
+              menuRef={newChatSlash.menuRef}
+              items={newChatSlash.items}
+              activeIndex={newChatSlash.activeIndex}
+              onActiveIndexChange={newChatSlash.setActiveIndex}
+              onSelect={newChatSlash.selectItem}
+            />}
+            slashOpen={newChatSlash.open}
+            slashListboxId={newChatSlash.listboxId}
+            slashActiveOptionId={newChatSlash.activeOptionId}
+            onSlashKeyDown={newChatSlash.handleKeyDown}
+            onSlashCaretChange={newChatSlash.setCaret}
+            canSubmitSlashBuiltin={newChatSlash.isBuiltinSubmission}
+            composerInputRef={newChatComposerInput}
+            composerComposingRef={newChatComposing}
             permissions={permissionControl} model={<ComposerModel control={modelControl} onSettings={openSettings} onOpenCliSettings={() => openSettingsAt("engines")} engineBinding={newChatEngine} onEngineBindingChange={binding => setNewChatEngine(binding)} sessionBudget={newExecution.contextLimit ?? 0} budgetDisabled={busy || !!setup.attempt} onResetSessionBudget={() => saveContextLimit(0)}/>}
             onChange={destination.update}
-            onText={text=>setDrafts(old=>({...old,[inputOwner]:text}))} onConfirm={sendFirst=>void confirmNewChat(sendFirst)}
+            onText={text=>{setDrafts(old=>({...old,[inputOwner]:text}));if(errors[inputOwner])setError("",inputOwner);}} onConfirm={sendFirst=>void handleConfirmNewChat(sendFirst)}
             onReturn={setupRoute.returnTo && sidebarThreads.some(row=>row.id===setupRoute.returnTo) ? ()=>{
               showConversation(setupRoute.returnTo);
               focusReader(setupRoute.returnTo);

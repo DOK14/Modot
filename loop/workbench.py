@@ -2102,6 +2102,7 @@ def _dispatch_route(method, path, query, body, sv):
         or (method == "POST" and path == "/api/v2/events/trigger")
         or (method == "POST" and re.fullmatch(r"/api/v2/conversations/threads/[^/]+/rewind(?:/undo)?", path))
         or (method == "POST" and path == "/api/v2/workroom/locations/resolve")
+        or (method == "POST" and path == "/api/v2/commands/expand")
         or (
             method == "POST"
             and re.fullmatch(
@@ -2244,6 +2245,86 @@ from .workbench_parts.workspace_routes import (
 )
 
 
+def _command_roots(conversation_id="", project_id=""):
+    """解析斜杠命令可见的授权项目目录列表：有会话时严格按会话范围，无会话时可选按项目。"""
+    if conversation_id is not None and not isinstance(conversation_id, str):
+        raise Problem("invalid_conversation", "会话身份无效")
+    if project_id is not None and not isinstance(project_id, str):
+        raise Problem("invalid_project", "项目身份无效")
+    cid = (conversation_id or "").strip()
+    pid = (project_id or "").strip()
+    roots = []
+    if cid:
+        thread = registry().get("threads", {}).get(cid)
+        if not thread:
+            raise Problem("not_found", "会话不存在", 404)
+        if thread.get("projectless"):
+            from . import projects
+
+            sc = projects.scope(cid)
+            for r in sc.get("resources") or []:
+                if (
+                    isinstance(r, dict)
+                    and r.get("kind") == "code"
+                    and r.get("permission") == "read"
+                    and r.get("path")
+                    and Path(r["path"]).is_dir()
+                ):
+                    roots.append(str(r["path"]))
+        else:
+            ws = workspace(thread["workspaceId"])
+            if ws.get("kind") != "conversation" and ws.get("path") and Path(ws["path"]).is_dir():
+                roots.append(str(ws["path"]))
+        return roots
+    if pid:
+        from . import projects
+
+        owner = projects.project(pid, active=True)
+        primary = owner.get("folderResourceId")
+        for r in (owner.get("resources") or {}).values():
+            if (
+                isinstance(r, dict)
+                and r.get("kind") == "code"
+                and (r.get("permission") == "read" or r.get("id") == primary)
+                and r.get("path")
+                and Path(r["path"]).is_dir()
+            ):
+                roots.append(str(r["path"]))
+    return roots
+
+
+def _commands_route(method, parts, q, b):
+    from . import commands
+
+    if not parts and method == "GET":
+        cid = ((q or {}).get("conversationId") or [""])[0]
+        pid = ((q or {}).get("projectId") or [""])[0]
+        roots = _command_roots(cid, pid)
+        return 200, {"ok": True, "commands": commands.public_scan(roots)}
+    if parts == ["expand"] and method == "POST":
+        body = b if isinstance(b, dict) else {}
+        raw_name = body.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            raise Problem("invalid_command", "请提供有效的命令名称")
+        raw_args = body.get("args")
+        if raw_args is not None and not isinstance(raw_args, str):
+            raise Problem("invalid_arguments", "命令参数必须为字符串")
+        roots = _command_roots(body.get("conversationId"), body.get("projectId"))
+        out = commands.render(raw_name, raw_args or "", roots)
+        if not out.get("ok"):
+            if out.get("code") == "invalid_name":
+                raise Problem("invalid_command", out.get("error") or "命令名不合法")
+            raise Problem("command_not_found", out.get("error") or "未找到该命令", 404)
+        return 200, {
+            "ok": True,
+            "name": out["name"],
+            "text": out["text"],
+            "usedArgs": bool(out.get("used_args")),
+            "hadPlaceholder": bool(out.get("had_placeholder")),
+        }
+    raise Problem("not_found", "没有这个命令接口", 404)
+
+
 # q 是 HTTP 查询参数，b 是 JSON 请求体。路径首段选择工作间、会话、权限等领域入口；
 # 工作区路由解析 workspaceId，项目工作间通过 resourceId 指向该会话看到的检出目录。
 def route(method, path, q, b, sv, _conversation=False, *, scheduled_start=False):
@@ -2252,6 +2333,8 @@ def route(method, path, q, b, sv, _conversation=False, *, scheduled_start=False)
     host_response = _host_lifecycle_route(method, parts, q, b, sv)
     if host_response is not None:
         return host_response
+    if action == "commands":
+        return _commands_route(method, parts[1:], q, b)
     if action == "permissions":
         from . import permissions
         return permissions.route(method, parts[1:], b, q)

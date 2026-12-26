@@ -2,8 +2,9 @@ import {useEffect, useLayoutEffect, useMemo, useRef, useState} from "react";
 import {useQueryClient} from "@tanstack/react-query";
 import {
   installationIsCurrent, localSkill, packageSkill, readSkillDraft, refreshInstalledCatalog, skillSourceLabel,
-  useInstalledPackages, useLocalSkills, type CatalogSkill,
+  useExternalMcpServers, useInstalledPackages, useLocalSkills, type CatalogSkill,
 } from "./extensionCatalog";
+import { pluginMcpPrompt, standaloneExternalMcpPrompt } from "./composerSlash";
 import type {Attachment} from "./generated";
 import {githubConnection} from "./githubIntegration";
 import type {WriteActiveDraft} from "./ToolHandoff";
@@ -65,6 +66,7 @@ export function ComposerAddMenu({
   const operation=useRef<AbortController>(null);
   const visible=open && active && !disabled;
   const catalog=useInstalledPackages(visible);
+  const externalTools=useExternalMcpServers(visible);
   const defaultSkills=useLocalSkills(owner,"",visible);
   const scopedSkills=useLocalSkills(owner,resourceId,visible && !!resourceId);
   const locals=resourceId ? scopedSkills : defaultSkills;
@@ -77,15 +79,19 @@ export function ComposerAddMenu({
   const pluginServices=visible && catalog.complete ? catalog.packages.flatMap(pkg=>pkg.servers
     .filter(server=>pkg.remoteEnabled && server.supported && (!githubConnection(pkg,server) || server.connected))
     .map(server=>({pkg,server}))) : [];
+  const externalServices=visible ? externalTools.servers : [];
 
   const query = filter.trim().toLocaleLowerCase();
-  const showFilter = skills.length + pluginServices.length + existingAttachments.length >= 4;
+  const showFilter = skills.length + pluginServices.length + externalServices.length + existingAttachments.length >= 4;
   const filteredSkills = useMemo(() => !query ? skills : skills.filter(skill =>
     `${skill.name} ${skill.description ?? ""} ${skillSourceLabel(skill, t)}`.toLocaleLowerCase().includes(query)
   ), [skills, query, t]);
   const filteredServices = useMemo(() => !query ? pluginServices : pluginServices.filter(({pkg, server}) =>
     `${pkg.name} ${server.name}`.toLocaleLowerCase().includes(query)
   ), [pluginServices, query]);
+  const filteredExternalServices = useMemo(() => !query ? externalServices : externalServices.filter(server =>
+    `${server.name} ${server.transport} ${server.target}`.toLocaleLowerCase().includes(query)
+  ), [externalServices, query]);
   const selectionLimitReached = selectedAttachmentCount >= maxMessageAttachments;
   const filteredAttachments = useMemo(() => !query ? existingAttachments : existingAttachments.filter(item =>
     item.name.toLocaleLowerCase().includes(query)
@@ -168,7 +174,7 @@ export function ComposerAddMenu({
   }
 
   const addFiles=(accept:string)=>{close(true);onPickFiles(accept);};
-  const emptyFiltered = !!query && !filteredFiles.length && !showAttachFolder && !filteredFolders.length && !filteredSkills.length && !filteredServices.length && !filteredAttachments.length;
+  const emptyFiltered = !!query && !filteredFiles.length && !showAttachFolder && !filteredFolders.length && !filteredSkills.length && !filteredServices.length && !filteredExternalServices.length && !filteredAttachments.length;
 
   return <div className="composer-add" ref={container}
     onBlur={event=>{
@@ -263,14 +269,12 @@ export function ComposerAddMenu({
           {t(locals.isFetching || !catalog.complete ? "正在读取技能…" : "当前没有可手动添加的技能。")}
         </p>}
       </section>}
-      {(!query || filteredServices.length > 0) && <section aria-label={t("MCP 服务")}>
+      {(!query || filteredServices.length > 0 || filteredExternalServices.length > 0) && <section aria-label={t("MCP 服务")}>
         <h3>{t("MCP 服务")}</h3>
         {filteredServices.map(({pkg,server})=><button key={pkg.id+"/"+server.name} type="button" disabled={pending} onClick={()=>{
           try {
             if (!installationIsCurrent(client,pkg)) throw Error(t("插件状态已变化，请重新选择。"));
-            append(t("请使用已选插件 {name} 的 MCP 服务 {server}（安装 ID {id}，版本 {version}）。先核对本轮的授权和可用工具。",{
-              name:pkg.name, server:server.name, id:pkg.id, version:pkg.version,
-            }));
+            append(pluginMcpPrompt(pkg, server, t));
           } catch (reason) {
             setError(reason instanceof Error ? reason.message : t("无法添加插件能力。"));
           }
@@ -278,9 +282,25 @@ export function ComposerAddMenu({
           <AddBadge icon="extensions" tone="info" />
           <span><strong>{pkg.name}</strong><small>{server.name} · MCP · {pkg.version}</small></span>
         </button>)}
-        {!query && !pluginServices.length&&<p className="composer-add-status" role="status">
-          {t(catalog.error ? "无法读取插件目录。" : catalog.complete ? "当前没有可添加的 MCP 能力。" : "正在读取插件目录…")}
+        {filteredExternalServices.map(server=><button key={"external/"+server.name} type="button" disabled={pending}
+          title={server.target || undefined} onClick={()=>{
+            append(standaloneExternalMcpPrompt(server.name, t));
+          }}>
+          <AddBadge icon="tool" tone="accent" />
+          <span><strong>{server.name}</strong><small>{t(server.transport === "http" ? "独立 MCP · http" : "独立 MCP · stdio")}</small></span>
+        </button>)}
+        {!query && catalog.error && !externalTools.error && <p className="composer-add-status" role="status">{t("无法读取插件目录。")}</p>}
+        {!query && externalTools.error && !catalog.error && <p className="composer-add-status" role="status">{t("无法读取外部 MCP 配置。")}</p>}
+        {!query && !pluginServices.length && !externalServices.length && <p className="composer-add-status" role="status">
+          {t(catalog.error && externalTools.error
+            ? "无法读取插件与外部 MCP 配置。"
+            : (!catalog.complete && !catalog.error) || externalTools.isFetching
+              ? "正在读取 MCP 服务…"
+              : "当前没有可添加的 MCP 能力。")}
         </p>}
+        {!query && (pluginServices.length > 0 || externalServices.length > 0) && (
+          <p className="composer-add-status">{t("新启用或调整的插件/MCP 将在下一轮生效，也可在输入框输入 / 快速调用。")}</p>
+        )}
       </section>}
       {!!filteredAttachments.length&&<section aria-label={t("已有附件")}>
         <h3>{t("已有附件")}</h3>

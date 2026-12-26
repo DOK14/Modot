@@ -34,11 +34,18 @@ ASSET_DIRS = (
 
 BASE_INCLUDE_MODULES = (
     "loop.approval_presenter",
+    "loop.commands",
     "loop.legacy_migration",
     "loop.cost",
     "loop.media_stream",
     "loop.turn_rewind",
     "loop.wire_protocols",
+)
+
+BASE_INCLUDE_PACKAGES = (
+    "loop.desktop_cu",
+    "loop.tool_impl",
+    "loop.workbench_parts",
 )
 
 CLIHUB_INCLUDE_MODULES = (
@@ -51,9 +58,6 @@ CLIHUB_INCLUDE_MODULES = (
 
 CLIHUB_INCLUDE_PACKAGES = (
     "loop.engines",
-    "loop.desktop_cu",
-    "loop.tool_impl",
-    "loop.workbench_parts",
 )
 
 RUNTIME_PACKAGES = (
@@ -122,6 +126,9 @@ def main():
     packages = list(RUNTIME_PACKAGES)
     if is_win:
         packages.insert(1, "winpty")
+    for pkg in BASE_INCLUDE_PACKAGES:
+        if (ROOT / Path(*pkg.split("."))).is_dir():
+            packages.append(pkg)
 
     nofollow = list(NOFOLLOW_COMMON)
     if include_clihub:
