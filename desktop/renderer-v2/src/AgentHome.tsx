@@ -39,7 +39,7 @@ import { useConversationSideTabs } from "./useConversationSideTabs";
 import { useConversationReview } from "./useConversationReview";
 import { useWorkroomFileRequests } from "./useWorkroomFileRequests";
 import { useComposerDrafts } from "./useComposerDrafts";
-import { uploadAttachmentFile, useConversationAttachments } from "./useConversationAttachments";
+import { MAX_MESSAGE_ATTACHMENTS, uploadAttachmentFile, useConversationAttachments } from "./useConversationAttachments";
 import { detectMarkdownPaste, insertRestoredPaste } from "./markdownPaste";
 import { useComposerRequests, type RunningSendMode } from "./useComposerRequests";
 import { conversationsKey, useNewConversationCreation, useNewConversationSetup } from "./useNewConversationCreation";
@@ -58,6 +58,7 @@ import "./conversation-composer.css";
 import "./conversation-record.css";
 import { appendDraftText, type DraftTarget, type PendingHandoff, type WriteActiveDraft } from "./ToolHandoff";
 import type {
+  Attachment,
   Conversation,
   ConversationScope,
   EngineBinding,
@@ -477,12 +478,38 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   } = useConversationAttachments(selected, projectBusy || executionBusy, isSubmitting, fail, {
     visible: conversationVisible,
     onClearError: owner => setError("", owner),
+    onSelectionLimitReached: owner => toast({
+      id: `attachment-selection-limit:${owner}`,
+      tone: "warning",
+      durationMs: 6500,
+      title: t("单条消息最多附带 {n} 个附件，其余已保存到会话附件库（可从 + 菜单分批发送）", { n: MAX_MESSAGE_ATTACHMENTS }),
+    }),
     onUploadError: (err, fileName) => toast({
       tone: "danger",
       title: t("附件导入失败"),
       description: `${fileName}：${err instanceof Error ? err.message : String(err)}`,
     }),
   });
+  const existingAttachments = useMemo(() => {
+    if (attachments.error) return [];
+    const list = attachments.data?.attachments ?? [];
+    const selectedSet = new Set(selectedAttachmentIds);
+    return list
+      .map((item, index) => ({ item, index }))
+      .filter(({ item }) =>
+        item.permission === "read" &&
+        item.status === "ready" &&
+        !attachmentNeedsReselection(item) &&
+        !selectedSet.has(item.id),
+      )
+      .sort((a, b) => {
+        const aTime = (a.item as Attachment & { uploadedAt?: number }).uploadedAt ?? 0;
+        const bTime = (b.item as Attachment & { uploadedAt?: number }).uploadedAt ?? 0;
+        if (bTime !== aTime) return bTime - aTime;
+        return b.index - a.index;
+      })
+      .map(({ item }) => item);
+  }, [attachments.error, attachments.data?.attachments, selectedAttachmentIds]);
   // 会话建档前按入口草稿键暂存，建档后按会话 ID 保存尚未导入的文件。
   const [newChatFiles, setNewChatFiles] = useState<Record<string, { id: string; file: File }[]>>({});
   const newChatFilesRef = useRef(newChatFiles);
@@ -496,9 +523,21 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
 
   function addNewChatFiles(files: File[], owner = inputOwner) {
     if (!files.length || isSubmitting(owner)) return [];
-    const created = files.map(file => ({ id: crypto.randomUUID(), file }));
     const old = newChatFilesRef.current;
-    updateNewChatFiles({ ...old, [owner]: [...(old[owner] ?? []), ...created] });
+    const existing = old[owner] ?? [];
+    const remaining = Math.max(0, MAX_MESSAGE_ATTACHMENTS - existing.length);
+    const accepted = files.slice(0, remaining);
+    if (files.length > remaining) {
+      toast({
+        id: `new-chat-attachment-limit:${owner}`,
+        tone: "warning",
+        durationMs: 6500,
+        title: t("单条消息最多附带 {n} 个附件，其余文件请在发送后继续添加", { n: MAX_MESSAGE_ATTACHMENTS }),
+      });
+    }
+    if (!accepted.length) return [];
+    const created = accepted.map(file => ({ id: crypto.randomUUID(), file }));
+    updateNewChatFiles({ ...old, [owner]: [...existing, ...created] });
     return created;
   }
 
@@ -565,23 +604,26 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     if (targetSelected) {
       const [queued] = importFiles([detected.file], {
         owner: targetSelected,
-        onUploaded: item => toast({
-          id: "md-paste-" + item.id,
-          tone: "info",
-          durationMs: 6500,
-          title: t("已将粘贴内容保存为 {name}", { name: detected.fileName }),
-          action: {
-            label: t("改为直接粘贴正文"),
-            onClick: async () => {
-              if (await removeComposerAttachment(item.id, targetSelected)) restore(ownerKey);
+        onUploaded: (item, addedToMessage) => {
+          if (!addedToMessage) return;
+          toast({
+            id: "md-paste-" + item.id,
+            tone: "info",
+            durationMs: 6500,
+            title: t("已将粘贴内容保存为 {name}", { name: detected.fileName }),
+            action: {
+              label: t("改为直接粘贴正文"),
+              onClick: async () => {
+                if (await removeComposerAttachment(item.id, targetSelected)) restore(ownerKey);
+              },
             },
-          },
-        }),
+          });
+        },
         onFailed: error => {
           restore(ownerKey);
           const reason = error instanceof Error ? error.message : String(error ?? "");
           toast({
-            id: "md-paste-fallback-" + ownerKey,
+            id: "md-paste-fallback-" + ownerKey + "-" + Date.now(),
             tone: "warning",
             durationMs: 6500,
             title: t("未能保存为附件，已改为直接粘贴到输入框"),
@@ -590,7 +632,16 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
           return true;
         },
       });
-      if (!queued) return false;
+      if (!queued) {
+        toast({
+          id: "md-paste-fallback-" + ownerKey + "-" + Date.now(),
+          tone: "warning",
+          durationMs: 6500,
+          title: t("未能保存为附件，已改为直接粘贴到输入框"),
+          description: t("当前正在提交消息，已直接粘贴到输入框"),
+        });
+        return false;
+      }
     } else {
       const [added] = addNewChatFiles([detected.file], ownerKey);
       if (!added) return false;
@@ -899,9 +950,11 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       engineBinding: newChatEngine,
     });
   // 统一核对会话是否可发送、运行收尾和资料范围。
-  const hasDraftAttachments = Boolean(
-    selected && (selectedAttachmentIds.length > 0 || (newChatFiles[selected]?.length ?? 0) > 0),
-  );
+  const draftAttachmentCount = selected
+    ? selectedAttachmentIds.length + (newChatFiles[selected]?.length ?? 0)
+    : 0;
+  const hasDraftAttachments = draftAttachmentCount > 0;
+  const tooManyDraftAttachments = draftAttachmentCount > MAX_MESSAGE_ATTACHMENTS;
   function sendReason(text:string){
     const hasInput = Boolean(text.trim() || hasDraftAttachments);
     if(thread?.archived)return t('此对话已归档，草稿保留。');
@@ -912,6 +965,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     if(interjectionHandoff)return hasInput ? t('正在结合插话调整…') : emptyDraftFeedback;
     if(nativeEnd&&thread?.runtime?.active)return t('正在同步本轮结束状态…');
     if(attachmentBusy)return t('正在上传附件，请稍候。');
+    if(tooManyDraftAttachments)return t('单条消息最多附带 {n} 个附件，请移除多余勾选后再发送。', { n: MAX_MESSAGE_ATTACHMENTS });
     if(scopeBusy)return t('正在保存设置，请稍候。');
     if(modelUnavailable)return modelUnavailable;
     if(selected&&(!currentScope.data||currentScope.error))return currentScope.error?t('会话状态读取失败，请稍后重试。'):t('正在同步会话状态…');
@@ -2044,7 +2098,9 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       ? t("请返回主会话继续输入。")
       : attachmentBusy
         ? t("正在上传附件，请稍候。")
-        : modelUnavailable
+        : tooManyDraftAttachments
+          ? t("单条消息最多附带 {n} 个附件，请移除多余勾选后再发送。", { n: MAX_MESSAGE_ATTACHMENTS })
+          : modelUnavailable
           ? modelUnavailable
           : selected && currentScope.error
             ? t("会话状态读取失败，请稍后重试。")
@@ -2423,11 +2479,9 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       <div className="composer-toolbar">
         <ComposerAddMenu owner={selected} active={!settingsVisible && (chatActive || !!conversationDock)}
           disabled={!draftOwner || busy || currentScope.isPending} attachmentsBusy={scopeBusy} scopeRevision={availableScope?.revision}
-          existingAttachments={attachments.error ? [] : [...(attachments.data?.attachments ?? [])]
-            .filter(item=>
-              item.permission==="read" && item.status==="ready" && !attachmentNeedsReselection(item) &&
-              !selectedAttachmentIds.includes(item.id))
-            .reverse()}
+          existingAttachments={existingAttachments}
+          selectedAttachmentCount={draftAttachmentCount}
+          maxMessageAttachments={MAX_MESSAGE_ATTACHMENTS}
           referenceFolders={referenceFolders}
           onAttachReferenceFolder={activeProject ? attachReferenceFolder : undefined}
           onRemoveReferenceFolder={activeProject ? removeReferenceFolder : undefined}
@@ -2588,7 +2642,10 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
               !pendingMessage?.localFiles?.some(pendingEntry => pendingEntry.id === entry.id))} busy={busy && creatingChat.current} onRemove={id => removeNewChatFile(id)}/>}
             onFiles={files => addNewChatFiles(files)}
             onPasteText={(pasted, range, html) => tryConvertMarkdownPaste(pasted, range, "", draft, html)}
-            addMenu={<ComposerAddMenu owner="" allowFiles={true} active={!settingsVisible && chatActive} disabled={busy || !!setup.attempt} attachmentsBusy={false} existingAttachments={[]} onPickFiles={accept => {
+            addMenu={<ComposerAddMenu owner="" allowFiles={true} active={!settingsVisible && chatActive} disabled={busy || !!setup.attempt} attachmentsBusy={false} existingAttachments={[]}
+              selectedAttachmentCount={newChatFiles[inputOwner]?.length ?? 0}
+              maxMessageAttachments={MAX_MESSAGE_ATTACHMENTS}
+              onPickFiles={accept => {
               const input = newChatFilePick.current;
               if (!input) return;
               input.accept = accept;

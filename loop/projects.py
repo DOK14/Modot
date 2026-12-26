@@ -391,11 +391,19 @@ def set_scope(ident, body, sv):
     pid = body.get("projectId")
     p = project(pid) if pid else None
     ids = body.get("resourceIds", [])
+    from .attachments import _max_attachment_count
+
+    max_attachments = _max_attachment_count()
     if (
         not isinstance(ids, list)
+        or len(ids) > 100 + max_attachments
         or any(not isinstance(i, str) for i in ids)
-        or len(ids) > 100
     ):
+        raise W.Problem("invalid_scope", "资料选择无效")
+    thread_attachments = t.get("attachments", {})
+    non_attachment_ids = [rid for rid in ids if rid not in thread_attachments]
+    attachment_ids_in_body = [rid for rid in ids if rid in thread_attachments]
+    if len(non_attachment_ids) > 100 or len(attachment_ids_in_body) > max_attachments:
         raise W.Problem("invalid_scope", "资料选择无效")
     if pid == t.get("projectId"):
         origins = {binding["id"]: origin for origin, binding in t.get("codeWorktrees", {}).items()
@@ -406,7 +414,7 @@ def set_scope(ident, body, sv):
             ids
             + [
                 r["id"]
-                for r in t.get("attachments", {}).values()
+                for r in thread_attachments.values()
                 if r["permission"] == "read"
             ]
         )
@@ -466,6 +474,16 @@ def _format_attachment_time(timestamp):
         return time.strftime("%Y-%m-%d %H:%M", time.localtime(timestamp))
     except (OSError, OverflowError, ValueError):
         return None
+
+
+def _attachment_uploaded_at(meta):
+    raw = (meta or {}).get("uploadedAt")
+    if raw is None:
+        return 0.0
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def _is_historical_attachment(conversation_id, snap, resource):
@@ -678,35 +696,61 @@ def prepare_turn(directory, text, *, user_input=True, answer_text=None, display_
     from . import attachment_references, image_evidence
 
     inline_images = {item["id"] for item in selected if item["mime"] in image_evidence.SUPPORTED_MIMES}
-    # 长会话允许持续上传资料；为避免历史附件撑爆提示词，仅展开最近 24 份历史附件，其余仍保留在会话中可按 ID 读取。
+    # 长会话允许持续上传资料；为避免历史附件撑爆提示词，仅展开最近 24 份有效历史附件，其余仍保留在会话中可按需检索读取。
     historical_prompt_limit = 24
-    historical_all = [
-        item for item in value["resources"]
-        if item["kind"] == "attachment" and item["id"] not in selected_ids and item["id"] not in inline_images
+    unavailable_ref_notice_limit = 10
+    unavailable_refs = [
+        (idx, item)
+        for idx, item in enumerate(value["resources"])
+        if item["id"] not in inline_images
+        and attachment_references.is_reference(item)
+        and item.get("availability") != "available"
     ]
-    omitted_historical_count = max(0, len(historical_all) - historical_prompt_limit)
+    unavailable_ref_ids = {item["id"] for _, item in unavailable_refs}
+    historical_valid = [
+        (idx, item)
+        for idx, item in enumerate(value["resources"])
+        if item["kind"] == "attachment"
+        and item["id"] not in selected_ids
+        and item["id"] not in inline_images
+        and item["id"] not in unavailable_ref_ids
+    ]
+    omitted_historical_count = max(0, len(historical_valid) - historical_prompt_limit)
     if omitted_historical_count:
         newest_ids = {
             item["id"]
-            for item in sorted(
-                historical_all,
-                key=lambda row: (float((thread_attachments.get(row["id"]) or {}).get("uploadedAt") or 0), row["id"]),
+            for _, item in sorted(
+                historical_valid,
+                key=lambda pair: (_attachment_uploaded_at(thread_attachments.get(pair[1]["id"])), pair[0]),
             )[-historical_prompt_limit:]
         }
     else:
         newest_ids = None
+    if unavailable_refs:
+        recent_unavailable = sorted(
+            unavailable_refs,
+            key=lambda pair: (_attachment_uploaded_at(thread_attachments.get(pair[1]["id"])), pair[0]),
+        )[-unavailable_ref_notice_limit:]
+        for _, ref_item in recent_unavailable:
+            parts.append((
+                "resources",
+                "\n本地引用「%s」的原文件已移动、变化或不可访问。"
+                "读取时提示用户重新定位或拖入文件。此状态与旧读取回执无关。" % ref_item["name"],
+            ))
+        omitted_unavailable = len(unavailable_refs) - len(recent_unavailable)
+        if omitted_unavailable > 0:
+            parts.append((
+                "resources",
+                f"\n另有 {omitted_unavailable} 份更早的本地引用原文件已移动、变化或不可访问（共 {len(unavailable_refs)} 份不可用引用，读取时均需提示用户重新定位或拖入文件）。",
+            ))
     tool_resources = []
     for item in value["resources"]:
-        if item["id"] in inline_images:
+        if item["id"] in inline_images or item["id"] in unavailable_ref_ids:
             continue
         if newest_ids is not None and item["kind"] == "attachment" and item["id"] not in selected_ids and item["id"] not in newest_ids:
             continue
         if attachment_references.is_reference(item):
             item = {key: field for key, field in item.items() if key != "path"}
-            if item["availability"] != "available":
-                parts.append(("resources", "\n本地引用「%s」的原文件已移动、变化或不可访问。"
-                              "读取时提示用户重新定位或拖入文件。此状态与旧读取回执无关。" % item["name"]))
-                continue
         if item["kind"] == "attachment":
             item = dict(item)
             meta = thread_attachments.get(item["id"]) or {}
@@ -726,7 +770,7 @@ def prepare_turn(directory, text, *, user_input=True, answer_text=None, display_
     if omitted_historical_count:
         parts.append((
             "resources",
-            f"\n另有 {omitted_historical_count} 份更早轮次的历史附件未在下方清单展开（文件仍保留在当前会话中，如用户明确提及可按历史消息中的附件编号读取）。",
+            f'\n另有 {omitted_historical_count} 份更早轮次的历史附件未在下方清单展开（文件仍保留在当前会话中，可调用 read_project_resource(resource_id="__attachments__", path="文件名关键词或留空", offset=0) 分页检索编号后按 resource_id 读取）。',
         ))
     if tool_resources:
         parts.append(("resources", RESOURCE_NOTICE + json.dumps(tool_resources, ensure_ascii=False)))
@@ -1112,6 +1156,64 @@ def tool_read_image(root, path, resource_id=None, *, allow_attachment=False, vie
         return dict(ok=False, code=error.code, error=error.message)
 
 
+def _list_attachment_index(ident, path=None, offset=0):
+    """按最新上传优先分页检索当前会话的可读附件目录（供 read_project_resource 按需查询）。"""
+    from . import attachment_references
+    from .subtasks import validate_child
+
+    t = conversation(ident)
+    validate_child(ident)
+    if path is not None and not isinstance(path, str):
+        raise W.Problem("invalid_path", "文件名关键词需为字符串")
+    query = path.strip().lower() if isinstance(path, str) else ""
+    selected_scope = _scope(t)
+    snap = t.get("resourceSnapshot")
+    allowed_ids = {i["id"] for i in snap["resources"]} if snap else set(t.get("resourceIds", []))
+    raw_attachments = t.get("attachments", {})
+    candidates = []
+    for idx, r in enumerate(selected_scope["resources"]):
+        if r.get("kind") != "attachment":
+            continue
+        rid = r["id"]
+        if rid not in allowed_ids or r.get("permission") != "read" or r.get("status") != "ready":
+            continue
+        if checkout_grant_changed(selected_scope, r):
+            continue
+        if query and query not in str(r.get("name") or "").lower():
+            continue
+        meta = raw_attachments.get(rid) or r
+        candidates.append((idx, r, meta))
+    candidates.sort(
+        key=lambda row: (_attachment_uploaded_at(row[2]), row[0]),
+        reverse=True,
+    )
+    total = len(candidates)
+    page_size = 50
+    page = candidates[offset : offset + page_size]
+    entries = []
+    for _, r, meta in page:
+        entry = {
+            "id": r["id"],
+            "name": r.get("name"),
+            "mime": r.get("mime"),
+            "bytes": r.get("bytes"),
+            "uploadedAt": _format_attachment_time(meta.get("uploadedAt")),
+        }
+        if attachment_references.is_reference(r):
+            entry["availability"] = attachment_references.describe(r).get("availability")
+        entries.append(entry)
+    next_offset = offset + len(page) if offset + len(page) < total else None
+    return {
+        "ok": True,
+        "readKind": "attachment_index",
+        "summary": "检索会话附件目录",
+        "total": total,
+        "offset": offset,
+        "nextOffset": next_offset,
+        "attachments": entries,
+    }
+
+
 # 读取代码行时交给 `code_service.invoke` 走代码检查入口。
 # 直接读取资料时 `offset` 表示字符偏移，并由本模块确认会话与资源的关系。
 def tool_read(root, resource_id, path=None, offset=None, line=None, line_count=None, video=None, cursor=None):
@@ -1135,6 +1237,10 @@ def tool_read(root, resource_id, path=None, offset=None, line=None, line_count=N
         w = data["workspaces"].get(t["workspaceId"], {})
         if t.get("projectless") and Path(w.get("path", "")).resolve() == root:
             try:
+                if resource_id == "__attachments__":
+                    if video is not None:
+                        raise W.Problem("unsupported_video", "只能对 MP4 或 WebM 附件指定抽帧范围")
+                    return _list_attachment_index(t["id"], path=path, offset=offset)
                 from .tools import current_call, current_stop
                 from . import code_service
                 resource_id = active_code_id(with_resource_snapshot(t), resource_id)

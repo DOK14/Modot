@@ -2137,6 +2137,12 @@ export const english = {
   "独立权限上限：该计划无人值守执行时将以「完全访问权限」运行（高危/破坏性操作仍需人工确认）": "Independent limit: this plan will run unattended with full access (destructive actions still require approval).",
   "当前生效权限上限：{mode}": "Effective permission limit: {mode}",
   "未能保存为附件，已改为直接粘贴到输入框": "Could not save as attachment; pasted directly into the input box",
+  "当前正在提交消息，已直接粘贴到输入框": "A message is currently being submitted; pasted directly into the input box",
+  "单条消息最多附带 {n} 个附件，其余已保存到会话附件库（可从 + 菜单分批发送）": "Up to {n} attachments per message. Remaining files were saved to the conversation attachment library (send them in batches from the + menu).",
+  "单条消息最多附带 {n} 个附件，请移除多余勾选后再发送。": "Up to {n} attachments per message. Remove extra attachments before sending.",
+  "单条消息最多附带 {n} 个附件，其余文件请在发送后继续添加": "Up to {n} attachments per message. Add remaining files after sending.",
+  "单条消息最多附带 {n} 个附件，已达本条上限。": "Up to {n} attachments per message (limit reached for this message).",
+  "还有 {n} 个更早附件，可在上方搜索框输入文件名查找。": "{n} older attachments not shown. Search by filename above to find them.",
 } as const;
 
 export type UiMessage = keyof typeof english;

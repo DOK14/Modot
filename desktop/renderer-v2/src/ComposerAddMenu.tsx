@@ -9,6 +9,9 @@ import {githubConnection} from "./githubIntegration";
 import type {WriteActiveDraft} from "./ToolHandoff";
 import {UiIcon, type UiIconName} from "./UiIcon";
 import {useUiLanguage} from "./UiLanguage";
+import {MAX_MESSAGE_ATTACHMENTS} from "./useConversationAttachments";
+
+const DEFAULT_VISIBLE_ATTACHMENTS = 20;
 
 type Props = {
   owner: string;
@@ -18,6 +21,8 @@ type Props = {
   attachmentsBusy: boolean;
   scopeRevision?: string;
   existingAttachments: readonly Pick<Attachment, "id" | "name" | "mime">[];
+  selectedAttachmentCount?: number;
+  maxMessageAttachments?: number;
   referenceFolders?: readonly { id: string; name: string; path: string }[];
   onAttachReferenceFolder?: () => void | Promise<void>;
   onRemoveReferenceFolder?: (id: string) => void | Promise<void>;
@@ -43,7 +48,8 @@ function attachmentIcon(mime: string): {icon: UiIconName; tone: "info" | "accent
 
 export function ComposerAddMenu({
   owner, active, disabled, allowFiles = true, attachmentsBusy, scopeRevision,
-  existingAttachments, referenceFolders, onAttachReferenceFolder, onRemoveReferenceFolder,
+  existingAttachments, selectedAttachmentCount = 0, maxMessageAttachments = MAX_MESSAGE_ATTACHMENTS,
+  referenceFolders, onAttachReferenceFolder, onRemoveReferenceFolder,
   onPickFiles, onAttach, onAppend,
 }: Props) {
   const {t}=useUiLanguage();
@@ -80,9 +86,14 @@ export function ComposerAddMenu({
   const filteredServices = useMemo(() => !query ? pluginServices : pluginServices.filter(({pkg, server}) =>
     `${pkg.name} ${server.name}`.toLocaleLowerCase().includes(query)
   ), [pluginServices, query]);
+  const selectionLimitReached = selectedAttachmentCount >= maxMessageAttachments;
   const filteredAttachments = useMemo(() => !query ? existingAttachments : existingAttachments.filter(item =>
     item.name.toLocaleLowerCase().includes(query)
   ), [existingAttachments, query]);
+  const visibleAttachments = query
+    ? filteredAttachments
+    : filteredAttachments.slice(0, DEFAULT_VISIBLE_ATTACHMENTS);
+  const hiddenAttachmentCount = filteredAttachments.length - visibleAttachments.length;
   const showAttachFolder = !!onAttachReferenceFolder && (!query ||
     `${t("附加参考文件夹")} ${t("让当前会话持久可读另一个本机目录")} folder reference`.toLocaleLowerCase().includes(query));
   const filteredFolders = useMemo(() => !query ? (referenceFolders ?? []) : (referenceFolders ?? []).filter(item =>
@@ -197,6 +208,11 @@ export function ComposerAddMenu({
       </section>}
       {!!filteredFiles.length && <section aria-label={t("附件")}>
         <h3>{t("附件")}</h3>
+        {selectionLimitReached && !filteredAttachments.length && !query && (
+          <p className="composer-add-status" role="status">
+            {t("单条消息最多附带 {n} 个附件，已达本条上限。", { n: maxMessageAttachments })}
+          </p>
+        )}
         {filteredFiles.map(item => (
           <button key={item.id} type="button" disabled={attachmentsBusy || pending} onClick={()=>addFiles(item.accept)}>
             <AddBadge icon={item.icon} tone={item.tone} />
@@ -268,14 +284,24 @@ export function ComposerAddMenu({
       </section>}
       {!!filteredAttachments.length&&<section aria-label={t("已有附件")}>
         <h3>{t("已有附件")}</h3>
-        {filteredAttachments.map(item=>{
+        {selectionLimitReached && (
+          <p className="composer-add-status" role="status">
+            {t("单条消息最多附带 {n} 个附件，已达本条上限。", { n: maxMessageAttachments })}
+          </p>
+        )}
+        {visibleAttachments.map(item=>{
           const meta = attachmentIcon(item.mime);
-          return <button key={item.id} type="button" title={item.name} disabled={attachmentsBusy || pending}
-            onClick={()=>{onAttach(item.id);close(true);}}>
+          return <button key={item.id} type="button" title={item.name} disabled={attachmentsBusy || pending || selectionLimitReached}
+            onClick={()=>{ if (selectionLimitReached) return; onAttach(item.id); close(true); }}>
             <AddBadge icon={meta.icon} tone={item.mime.startsWith("audio/") ? "warning" : meta.tone} />
             <span><strong>{item.name}</strong></span>
           </button>;
         })}
+        {hiddenAttachmentCount > 0 && (
+          <p className="composer-add-status" role="status">
+            {t("还有 {n} 个更早附件，可在上方搜索框输入文件名查找。", { n: hiddenAttachmentCount })}
+          </p>
+        )}
       </section>}
       {emptyFiltered && <p className="composer-add-status" role="status">{t("没有匹配的添加项。")}</p>}
       {pending&&<p className="composer-add-status" role="status">{t("正在添加技能…")}</p>}

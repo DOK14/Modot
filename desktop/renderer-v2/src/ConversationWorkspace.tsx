@@ -51,7 +51,9 @@ export async function prepareConversationWorktree(conversation: string, choice: 
   if (hasSelectedWorktree(scope, choice)) return scope;
   if (!scope.resources.some(resource => resource.id === choice.resourceId && resource.kind === "code" && resource.permission === "read")) {
     // 项目默认只选中主目录；在首页选择另一代码目录时，用该目录作为新会话的工作位置。
-    const resourceIds = scope.resources.filter(resource => resource.kind !== "code").map(resource => resource.id);
+    const resourceIds = scope.resources
+      .filter(resource => resource.kind !== "code" && resource.kind !== "attachment")
+      .map(resource => resource.id);
     scope = await api<ConversationScope>(base + "/scope", {
       projectId: choice.projectId, resourceIds: [...resourceIds, choice.resourceId],
     });
