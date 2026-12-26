@@ -841,7 +841,10 @@ def build_runtime_context_preamble(
     loopback_plugins = [
         p for p in remote_plugins
         if any(
-            isinstance(s, dict) and s.get("supported", True) and _is_loopback_url(s.get("url"))
+            isinstance(s, dict) and s.get("supported", True) and (
+                _is_loopback_url(s.get("url"))
+                or (s.get("hostManaged") and p.get("trustedLoopback"))
+            )
             for s in (p.get("servers") or ())
         )
     ]
@@ -873,22 +876,22 @@ def build_runtime_context_preamble(
             desc_clean = re.sub(r"\s+", " ", str(row.get("description") or "")).strip()
             if len(desc_clean) > 80:
                 desc_clean = desc_clean[:79].rstrip() + "…"
-            lines.append(
-                "  "
-                + json.dumps(
-                    {
-                        "plugin_id": row.get("id"),
-                        "name": row.get("name"),
-                        "version": row.get("version"),
-                        "description": desc_clean,
-                        "remoteEnabled": bool(row.get("remoteEnabled")),
-                        "servers": srvs,
-                        "skillsEnabled": bool(row.get("skillsEnabled")),
-                        "skills": sk_names,
-                    },
-                    ensure_ascii=False,
-                )
-            )
+            index_item: dict[str, Any] = {
+                "plugin_id": row.get("id"),
+                "name": row.get("name"),
+                "version": row.get("version"),
+                "description": desc_clean,
+                "remoteEnabled": bool(row.get("remoteEnabled")),
+                "servers": srvs,
+                "skillsEnabled": bool(row.get("skillsEnabled")),
+                "skills": sk_names,
+            }
+            if row.get("hostManaged"):
+                index_item["hostManaged"] = True
+            instr_clean = re.sub(r"\s+", " ", str(row.get("instructions") or "")).strip()
+            if instr_clean:
+                index_item["instructions"] = instr_clean[:400]
+            lines.append("  " + json.dumps(index_item, ensure_ascii=False))
     if remote_plugins:
         lines.append(
             "- 【MCP 插件优先于桌面操控】本轮存在已启用的 MCP 插件；遇到其覆盖域内的结构化查询与应用内控制时，"

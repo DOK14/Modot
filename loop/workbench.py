@@ -1957,7 +1957,7 @@ def guard_continuation(directory, policy, sv):
 def handle(method, path, query, body, sv):
     """Return (HTTP status, JSON). Called after existing auth/body/receipt middleware."""
     try:
-        if method == "POST":
+        if method in ("POST", "DELETE"):
             from . import human_actions
 
             return human_actions.perform(
@@ -2043,6 +2043,9 @@ def _dispatch_route(method, path, query, body, sv):
             notice='自有进程与检查回执已收齐' if complete else '仍有终态回执未确认；保留未知状态，不重放原操作')
         if receipt_read_error is not None:
             reply.update(checkReceiptReadError=receipt_read_error, notice='无法核对全部后台检查回执')
+        if body.get("shutdownServer") is True:
+            requester = getattr(sv, "_request_shutdown", None)
+            reply["serverShuttingDown"] = bool(requester()) if callable(requester) else False
         return 200, reply
     if method == "POST" and re.fullmatch(r"/api/v2/conversations/threads/[^/]+/attachments", path):
         from . import attachments
@@ -2055,7 +2058,8 @@ def _dispatch_route(method, path, query, body, sv):
     if (
         method == "GET"
         or professional(path)
-        or path.startswith(("/api/v2/processes/", "/api/v2/debug/", "/api/v2/cli-engines"))
+        or path == "/api/v2/host/mcp-servers"
+        or path.startswith(("/api/v2/host/mcp-servers/", "/api/v2/processes/", "/api/v2/debug/", "/api/v2/cli-engines"))
         # A remote catalog read must allow uninstall/revocation while it is in flight.
         or (method == "POST" and re.fullmatch(r"/api/v2/plugins/[0-9a-f]{32}/tools", path))
         # Language downloads/extraction may take minutes. The plugin registry serializes publication.
@@ -2294,6 +2298,14 @@ def _commands_route(method, parts, q, b):
 def route(method, path, q, b, sv, _conversation=False, *, scheduled_start=False):
     parts = path.removeprefix("/api/v2/").split("/")
     action = parts[0]
+    if parts[:2] == ["host", "mcp-servers"]:
+        try:
+            from . import host_mcp
+        except ImportError as exc:
+            raise Problem("host_mcp_unavailable", "宿主 MCP 注册模块不可用", 503) from exc
+        return host_mcp.route(method, path, q, b)
+    if method == "DELETE":
+        raise Problem("method_not_allowed", "该接口不支持 DELETE 请求", 405)
     host_response = _host_lifecycle_route(method, parts, q, b, sv)
     if host_response is not None:
         return host_response

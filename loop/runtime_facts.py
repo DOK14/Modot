@@ -272,6 +272,8 @@ def refresh(core,messages):
         registry.register('host.machine-room', lambda snap=room_snapshot: snap, source='host-machine-room')
     try:
         for plugin in plugins.grants(session.dir.name):
+            if plugin.get('hostManaged'):
+                continue
             if any(plugin.get(k) for k in ('skillsEnabled','remoteEnabled','hooksEnabled')):
                 registry.plugin(plugin)
     except (OSError,ValueError,W.Problem):

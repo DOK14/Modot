@@ -323,9 +323,10 @@ def capture():
         for p in state()['plugins'].values() if not p.get('removed') and (p['skillsEnabled'] or p['remoteEnabled'] or p.get('hooksEnabled') or p.get('contextEnabled') or p.get('memoryEnabled') or p.get('workersEnabled'))]
 
 
-# 将 `projects.py` 的本轮快照与实时安装登记逐项比对。
-# 停用、替换或权限变化会撤回原授权。
+# 将 `projects.py` 的本轮快照与实时安装登记逐项比对，并合并内存态宿主声明 MCP（不落盘 `installed.json`）。
+# 停用、替换或权限变化会撤回原授权；宿主声明 MCP 随重启/端口刷新实时生效。
 def grants(ident):
+    from . import host_mcp
     from .projects import conversation
     thread=conversation(ident)
     if thread.get('readonlyEvidence') or thread.get('subtaskOf'):return []
@@ -333,6 +334,10 @@ def grants(ident):
     for captured in (thread.get('resourceSnapshot') or {}).get('plugins',[]):
         value=live.get(captured['id'])
         if value and not value.get('removed') and all(value.get(k)==captured.get(k) for k in ('fingerprint','revision','skillsEnabled','remoteEnabled')) and all(bool(value.get(k))==bool(captured.get(k)) for k in ('writeEnabled','hooksEnabled','contextEnabled','memoryEnabled','workersEnabled')):result.append(value)
+    existing_ids={p['id'] for p in result}
+    for host_rec in host_mcp.plugin_records():
+        if host_rec['id'] not in existing_ids:
+            result.append(host_rec)
     return result
 
 
@@ -353,6 +358,10 @@ def model_list(ident,after=0,plugin_id=None,skill_after=0):
         skills=[s for s in p['skills'] if p['skillsEnabled'] and s.get('modelInvocable',True) and not s.get('unsupported')]
         value.update(skills=skills[skill_after:skill_after+20],hasMoreSkills=skill_after+20<len(skills),nextSkill=skill_after+20,
             servers=[{k:s[k] for k in ('name','transport','supported','reason')} for s in p['servers']])
+        if p.get('hostManaged'):
+            value['hostManaged']=True
+        if p.get('instructions'):
+            value['instructions']=_compact_description(p.get('instructions',''),limit=400)
         if p.get('workersEnabled'):
             value.update(workersEnabled=True,workers=[w['name'] for w in p.get('workers',[])],workerDiscovery='inspect_worker_plugins')
         selected.append(value)
@@ -430,7 +439,7 @@ def prompt_block(root,*,include_skills=True):
     for row in rows[:20]:
         servers=[s['name'] for s in (row.get('servers') or [])
                  if isinstance(s,dict) and s.get('supported',True) and s.get('name')][:8] if row.get('remoteEnabled') else []
-        lines.append(json.dumps(dict(
+        item=dict(
             name=row['name'],
             version=row['version'],
             plugin_id=row['id'],
@@ -439,7 +448,12 @@ def prompt_block(root,*,include_skills=True):
             skillsExcerpt=include_skills and len(row['skills'])>20,
             remoteEnabled=row['remoteEnabled'],
             servers=servers,
-        ),ensure_ascii=False))
+        )
+        if row.get('hostManaged'):
+            item['hostManaged']=True
+        if row.get('instructions'):
+            item['instructions']=_compact_description(row.get('instructions',''),limit=400)
+        lines.append(json.dumps(item,ensure_ascii=False))
     if len(rows)>20:lines.append('还有其他启用插件，请用 list_plugins 按 next 继续读取。')
     return '\n'.join(lines)
 

@@ -62,6 +62,31 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+def _extract_cli_data_dir(argv: list[str] | None) -> str:
+    """Scan CLI args for --data-dir before module-level paths cache data_root()."""
+    if not argv:
+        return ""
+    value = ""
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg == "--":
+            break
+        if arg == "--data-dir" and idx + 1 < len(argv):
+            value = argv[idx + 1]
+            idx += 2
+            continue
+        if arg.startswith("--data-dir="):
+            value = arg.split("=", 1)[1]
+        idx += 1
+    return value.strip()
+
+
+if __name__ == "__main__" or (sys.argv and Path(sys.argv[0]).name in ("server.py", "server")):
+    _early_data_dir = _extract_cli_data_dir(sys.argv[1:])
+    if _early_data_dir:
+        os.environ["HARNESS_DATA"] = str(Path(_early_data_dir).expanduser().resolve())
+
 # ★ 程序根 / 数据根（2026-10-26）：打包后代码在 asar 里（只读，python 还读不到），
 #   而 runs/、memory/、.harness/*.json 都要写 ⇒ 必须分成两个。
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -1307,11 +1332,13 @@ def _active_run_count() -> int:
 
 
 def _desktop_work_active() -> bool:
-    from loop import atlas_sidecar, check_sessions, project_processes, workbench
+    from loop import check_sessions, project_processes, workbench
 
+    atlas_sidecar = sys.modules.get("loop.atlas_sidecar")
+    atlas_active = bool(atlas_sidecar and atlas_sidecar.active_summary()["active"])
     return bool(PROCS or _ATLAS_WRITEBACK_JOBS or workbench._processes
                 or check_sessions.owned_jobs(include_finalizing=True) or project_processes.owned_jobs()
-                or atlas_sidecar.active_summary()["active"]
+                or atlas_active
                 or any(pid != os.getpid() for pid in win_efficiency.job_process_ids()))
 
 
@@ -1684,7 +1711,7 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Headers",
                          "Content-Type, X-Harness-Token, Authorization, X-Request-ID, X-Harness-Client-Version, Range")
-        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, DELETE, OPTIONS")
 
     def _key(self) -> str:
         """请求里带的钥匙。支持两种写法（curl 用前者更省事）。"""
@@ -1772,6 +1799,23 @@ class H(BaseHTTPRequestHandler):
         self.send_response(204)
         self._cors()
         self.end_headers()
+
+    def do_DELETE(self):
+        self._operation_id = None
+        self._human_action_id = None
+        u = urllib.parse.urlparse(self.path)
+        q = urllib.parse.parse_qs(u.query)
+        path = u.path.rstrip("/")
+        if not self._authed():
+            self.close_connection = True
+            return self._deny()
+        if path == "/api/v2/host/mcp-servers" or path.startswith("/api/v2/host/mcp-servers/"):
+            from loop import workbench
+            code, result = workbench.handle("DELETE", path, q, {}, sys.modules[__name__])
+            return self._json(result, code)
+        if path.startswith("/api/"):
+            return self._json({"error": "不支持该路径的 DELETE 请求"}, 405)
+        return self._json({"error": "没有这个接口"}, 404)
 
     def _inject_media_stream_url(self, code: int, result):
         if (
@@ -2423,10 +2467,17 @@ class H(BaseHTTPRequestHandler):
                     return self._json({"error":"人工操作留底不可用，尚未开始新操作"},503)
         if path.startswith("/api/v2/") and path not in (SKILL_INSTALL_ROUTE, SKILL_REMOVE_ROUTE):
             from loop import workbench
-            code, result = workbench.handle("POST", path, {}, body, sys.modules[__name__])
+            q = (
+                urllib.parse.parse_qs(u.query)
+                if (path == "/api/v2/host/mcp-servers" or path.startswith("/api/v2/host/mcp-servers/"))
+                else {}
+            )
+            code, result = workbench.handle("POST", path, q, body, sys.modules[__name__])
             result = self._inject_media_stream_url(code, result)
             if code == 200:
                 self._maybe_revoke_media_stream(path, body)
+                if isinstance(result, dict) and result.get("serverShuttingDown"):
+                    self.close_connection = True
             return self._json(result, code)
 
         pending_match = re.fullmatch(r"/api/sessions/([A-Za-z0-9._-]+)/pending/resolve", path)
@@ -3198,6 +3249,235 @@ def _install_shutdown_signals(srv):
     return installed, _handle_shutdown
 
 
+_ACTIVE_SERVER: WorkbenchHTTPServer | None = None
+_ACTIVE_SERVER_LOCK = threading.Lock()
+_SHUTDOWN_REQUESTED_SERVER: object | None = None
+
+
+def _set_active_server(srv: WorkbenchHTTPServer | None) -> None:
+    global _ACTIVE_SERVER, _SHUTDOWN_REQUESTED_SERVER
+    with _ACTIVE_SERVER_LOCK:
+        _ACTIVE_SERVER = srv
+        if srv is None or srv is not _SHUTDOWN_REQUESTED_SERVER:
+            _SHUTDOWN_REQUESTED_SERVER = None
+
+
+def _request_shutdown(delay: float = 0.05) -> bool:
+    """Thread-safe graceful server shutdown trigger with a brief yield so HTTP 200 flushes."""
+    global _SHUTDOWN_REQUESTED_SERVER
+    with _ACTIVE_SERVER_LOCK:
+        srv = _ACTIVE_SERVER
+        if srv is None:
+            return False
+        if _SHUTDOWN_REQUESTED_SERVER is srv:
+            return True
+        _SHUTDOWN_REQUESTED_SERVER = srv
+
+    def _do_shutdown():
+        if delay and delay > 0:
+            time.sleep(float(delay))
+        try:
+            srv.shutdown()
+        except Exception:
+            pass
+
+    threading.Thread(target=_do_shutdown, daemon=True, name="server-graceful-shutdown").start()
+    return True
+
+
+def _bind_data_dir(data_dir: str | Path) -> Path:
+    """Bind HARNESS_DATA and refresh cached module-level data-root paths."""
+    global ROOT, RUNS, JOBS, _WT_LOCK, GFLOW_CFG, TOKEN_PATH
+    resolved = Path(data_dir).expanduser().resolve()
+    os.environ["HARNESS_DATA"] = str(resolved)
+    ROOT = P.data_root()
+    RUNS = ROOT / "runs"
+    JOBS = RUNS / "jobs"
+    _WT_LOCK = RUNS / "watchtower.pid"
+    GFLOW_CFG = ROOT / "harness" / "gitflow.json"
+    TOKEN_PATH = P.token_file()
+    CH.ROOT = ROOT
+    for mod_name, attrs in (
+        ("loop.settings", (("ROOT", ROOT), ("CONFIG", ROOT / "harness" / "charter.json"))),
+        ("loop.session", (("ROOT", ROOT), ("SESSIONS", ROOT / "runs" / "sessions"))),
+        ("loop.claims", (("ROOT", ROOT), ("DIR", ROOT / "runs" / "claims"))),
+        ("loop.distill", (("ROOT", ROOT), ("INBOX", ROOT / "memory" / "inbox"))),
+    ):
+        mod = sys.modules.get(mod_name)
+        if mod is not None:
+            for attr, val in attrs:
+                setattr(mod, attr, val)
+    return ROOT
+
+
+def _write_ready_file(ready_path: Path, payload: dict) -> Path:
+    """Atomically write headless server readiness metadata (never including raw auth tokens)."""
+    resolved = ready_path.expanduser().resolve()
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(resolved.parent),
+        prefix="." + resolved.name + ".",
+        suffix=".tmp",
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_name, str(resolved))
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return resolved
+
+
+def _win32_pid_exists(pid: int) -> bool:
+    """Fallback Windows process existence check when OpenProcess(SYNCHRONIZE) gets ACCESS_DENIED."""
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    k32.GetExitCodeProcess.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+
+    handle = k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        err = ctypes.get_last_error()
+        return err == 5  # ERROR_ACCESS_DENIED => process exists under higher privilege
+    try:
+        exit_code = wintypes.DWORD(0)
+        if not k32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+            return False
+        return int(exit_code.value) == 259  # STILL_ACTIVE
+    finally:
+        k32.CloseHandle(handle)
+
+
+def _start_parent_watchdog(
+    parent_pid: int,
+    on_parent_exit,
+    *,
+    stop_event: threading.Event | None = None,
+    poll_interval: float = 1.0,
+) -> threading.Thread | None:
+    """Monitor parent_pid cross-platform and invoke on_parent_exit() cleanly when it exits."""
+    ppid = int(parent_pid or 0)
+    if ppid <= 0:
+        return None
+    stop = stop_event or threading.Event()
+    initial_ppid = os.getppid() if hasattr(os, "getppid") else 0
+
+    def _trigger():
+        if not stop.is_set():
+            try:
+                on_parent_exit()
+            except Exception:
+                pass
+
+    def _watch_windows():
+        import ctypes
+        from ctypes import wintypes
+
+        SYNCHRONIZE = 0x00100000
+        WAIT_OBJECT_0 = 0x00000000
+        WAIT_TIMEOUT = 0x00000102
+        ERROR_ACCESS_DENIED = 5
+        ERROR_INVALID_PARAMETER = 87
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.WaitForSingleObject.restype = wintypes.DWORD
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+
+        wait_ms = max(100, int(poll_interval * 1000))
+        handle = k32.OpenProcess(SYNCHRONIZE, False, ppid)
+        if handle:
+            try:
+                while not stop.is_set():
+                    res = k32.WaitForSingleObject(handle, wait_ms)
+                    if res == WAIT_OBJECT_0:
+                        _trigger()
+                        return
+                    if res != WAIT_TIMEOUT:
+                        if not _win32_pid_exists(ppid):
+                            _trigger()
+                            return
+                        stop.wait(poll_interval)
+            finally:
+                k32.CloseHandle(handle)
+            return
+
+        err = ctypes.get_last_error()
+        if err == ERROR_INVALID_PARAMETER:
+            _trigger()
+            return
+        if err == ERROR_ACCESS_DENIED or _win32_pid_exists(ppid):
+            while not stop.is_set():
+                if not _win32_pid_exists(ppid):
+                    _trigger()
+                    return
+                stop.wait(poll_interval)
+            return
+        _trigger()
+
+    def _watch_posix():
+        while not stop.is_set():
+            if initial_ppid and ppid == initial_ppid:
+                try:
+                    if os.getppid() == 1:
+                        _trigger()
+                        return
+                except OSError:
+                    pass
+            try:
+                os.kill(ppid, 0)
+            except ProcessLookupError:
+                _trigger()
+                return
+            except PermissionError:
+                pass
+            except OSError:
+                _trigger()
+                return
+            stop.wait(poll_interval)
+
+    target = _watch_windows if os.name == "nt" else _watch_posix
+    thread = threading.Thread(target=target, daemon=True, name="parent-pid-watchdog")
+    thread.start()
+    return thread
+
+
+def _reload_host_mcp_from_config(config_arg: str | None) -> None:
+    """Bind MODOT_HOST_MCP_CONFIG (when provided) and trigger host_mcp.reload_from_env()."""
+    if config_arg:
+        raw_cfg = str(config_arg).strip()
+        if raw_cfg and not raw_cfg.startswith(("{", "[")):
+            raw_cfg = str(Path(raw_cfg).expanduser().resolve())
+        if raw_cfg:
+            os.environ["MODOT_HOST_MCP_CONFIG"] = raw_cfg
+    if os.environ.get("MODOT_HOST_MCP_CONFIG"):
+        try:
+            from loop import host_mcp as _host_mcp
+            _host_mcp.reload_from_env()
+        except ImportError:
+            logging.getLogger(__name__).warning("loop.host_mcp 不可用，跳过宿主 MCP 配置加载")
+        except Exception as exc:
+            logging.getLogger(__name__).warning("宿主 MCP 配置加载失败（%s）：%s", type(exc).__name__, exc)
+
+
 def _start_cli_quota_prewarm(*, delay: float = 1.5, stop_event: threading.Event | None = None) -> threading.Thread:
     """服务监听就绪后延迟预热 CLI 引擎与额度缓存，异常静默记日志不阻断启动。"""
     def _warm():
@@ -3219,9 +3499,19 @@ def _start_cli_quota_prewarm(*, delay: float = 1.5, stop_event: threading.Event 
 
 # 启动本机 HTTP 服务并恢复未结束的持久操作，程序退出时回收实际拥有的进程。
 def main(argv=None) -> int:
-    global POLICY, SCHEDULED_TASKS
+    global POLICY, SCHEDULED_TASKS, TOKEN
     ap = argparse.ArgumentParser(description="harness 本地 API")
     ap.add_argument("--port", type=int, default=8788)
+    ap.add_argument("--data-dir", default=None,
+                    help="覆盖可写数据目录（等同于设置 HARNESS_DATA）")
+    ap.add_argument("--ready-file", default=None,
+                    help="绑定监听成功后原子写入就绪元信息 JSON 的路径，退出时清理")
+    ap.add_argument("--headless", action="store_true",
+                    help="无头嵌入模式：跳过图谱副核心预加载、watchtower 和 CLI 额度预热")
+    ap.add_argument("--host-mcp-config", default=None,
+                    help="宿主注入 MCP 配置文件路径或 JSON（设置 MODOT_HOST_MCP_CONFIG 并启动加载）")
+    ap.add_argument("--parent-pid", type=int, default=0,
+                    help="监听宿主父进程 PID，父进程退出后自动优雅关闭服务")
     ap.add_argument("--policy", default=None,
                     choices=POLICY_CHOICES,
                     help="门禁级别（进程级默认）。不给就用上次在界面上选的那一档，"
@@ -3231,8 +3521,13 @@ def main(argv=None) -> int:
                     help="只打印这把钥匙然后退出（命令行调试用；不启动服务）")
     a = ap.parse_args(argv)
 
+    if a.data_dir:
+        _bind_data_dir(a.data_dir)
+
+    if a.headless:
+        os.environ.setdefault("MODOT_DISABLE_CLI_PREWARM", "1")
+
     # ★ 钥匙要在起服务**之前**定下来：起完之后再定，中间那几毫秒是敞开的。
-    global TOKEN
     try:
         TOKEN, _src = load_token(mint=True)
     except OSError:
@@ -3242,15 +3537,19 @@ def main(argv=None) -> int:
         # 只打印钥匙本身，方便 `TOKEN=$(python bin/server.py --token)`。
         print(TOKEN)
         return 0
+    if a.port < 0 or a.port > 65535:
+        print("✗ 无效端口：%d（须在 0~65535 之间）" % a.port, file=sys.stderr)
+        return 2
     # 顺手把端口占用也查了（今天实测：两个进程蹲同一个端口，请求落到旧的那个上，
-        # 表现是"更新了但功能没出现"）。
-    if _port_busy(a.port):
+    # 表现是"更新了但功能没出现"）。--port 0 为系统分配临时端口，跳过占用检查。
+    if a.port != 0 and _port_busy(a.port):
         print("✗ 端口 %d 已经被别的进程占着 —— 先关掉它，或换个 --port。"
               % a.port, file=sys.stderr)
         return 2
 
-    # 首次开图会并发读取图谱和副核心状态。先在主线程加载两者共用的运行时。
-    from loop import atlas_sidecar  # noqa: F401
+    # 首次开图会并发读取图谱和副核心状态。先在主线程加载两者共用的运行时（无头模式跳过）。
+    if not a.headless:
+        from loop import atlas_sidecar  # noqa: F401
 
     POLICY = a.policy or _load_policy() or "workspace"
     # ★ 打包形态第一次启动：把模板/记忆树/配置从程序目录拷到数据目录（只拷缺的）。
@@ -3269,11 +3568,17 @@ def main(argv=None) -> int:
     from loop import check_sessions, project_processes
     check_sessions.recover()
     project_processes.recover()
-    # 旁路观察：跨委托的文件争用（只记、只投通知，不拦任何写）。
-    _watchtower_start()
+    # 旁路观察：跨委托的文件争用（只记、只投通知，不拦任何写；无头模式跳过）。
+    if not a.headless:
+        _watchtower_start()
+    _reload_host_mcp_from_config(a.host_mcp_config)
     srv = WorkbenchHTTPServer(("127.0.0.1", a.port), H)
+    bound_host = str(srv.server_address[0])
+    bound_port = int(srv.server_address[1])
+    base_url = "http://%s:%d" % (bound_host, bound_port)
+    _set_active_server(srv)
     from loop import agent_gateway
-    agent_gateway.origin = "http://127.0.0.1:%d" % srv.server_address[1]
+    agent_gateway.origin = base_url
     from loop import conversation_record, imagine_jobs, repository_staging, scheduled_tasks, subtasks
     SCHEDULED_TASKS = scheduled_tasks.Scheduler(sys.modules[__name__])
     SCHEDULED_TASKS.start()
@@ -3291,21 +3596,48 @@ def main(argv=None) -> int:
     checkout_reclaim.start(sys.modules[__name__])
     from loop import sandbox_lifecycle
     sandbox_lifecycle.start_recovery(P.data_root())
-    print("harness 接口：http://127.0.0.1:%d/api/health" % a.port)
+    print("harness 接口：%s/api/health" % base_url)
     # ★ 说清钥匙从哪来，但**不打印钥匙本身**：控制台会被截图、会进日志。
     print("接口钥匙：%s（`python bin/server.py --token` 查看）" % _src)
     print("门禁：%s（%s）" % (POLICY, "工作目录内自由，出界拒绝"
                               if POLICY == "workspace" else POLICY))
     _prewarm_stop = threading.Event()
-    if os.environ.get("MODOT_DISABLE_CLI_PREWARM") != "1":
+    _watchdog_stop = threading.Event()
+    if not a.headless and os.environ.get("MODOT_DISABLE_CLI_PREWARM") != "1":
         _start_cli_quota_prewarm(delay=1.5, stop_event=_prewarm_stop)
     _install_shutdown_signals(srv)
+    ready_file_path: Path | None = None
     try:
+        if a.ready_file:
+            ready_payload = {
+                "pid": os.getpid(),
+                "port": bound_port,
+                "host": bound_host,
+                "baseUrl": base_url,
+                "instanceId": INSTANCE_ID,
+                "protocol": "v2",
+                "headless": bool(a.headless),
+                "tokenPath": str(TOKEN_PATH),
+            }
+            ready_file_path = _write_ready_file(Path(a.ready_file), ready_payload)
+        if a.parent_pid and a.parent_pid > 0:
+            _start_parent_watchdog(
+                a.parent_pid,
+                lambda: _request_shutdown(delay=0.0),
+                stop_event=_watchdog_stop,
+            )
         srv.serve_forever()
     except KeyboardInterrupt:
         print("\n停了。")
     finally:
+        _watchdog_stop.set()
         _prewarm_stop.set()
+        _set_active_server(None)
+        if ready_file_path is not None:
+            try:
+                ready_file_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         try:
             from loop import cli_warm_pool as _cwp_exit
             _cwp_exit.shutdown_all()
