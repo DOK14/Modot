@@ -3,6 +3,7 @@
 """外部 CLI 工作区文件快照、Git Worktree 差异采集与进程树安全终止。"""
 from __future__ import annotations
 
+from collections.abc import Iterable
 import difflib
 import hashlib
 import json
@@ -25,6 +26,7 @@ _WS_SNAP_IGNORE_DIRS = {
 _WS_SNAP_RECORD_RE = re.compile(r"^会话记录(?: \((?:[2-9]|[1-9][0-9]+)\))?\.md$")
 _WS_SNAP_MAX_FILES = 4000
 _WS_SNAP_MAX_FILE_BYTES = 4 * 1024 * 1024
+_IMPORTED_MTIME_GRACE_SEC = 2.0
 
 
 def _should_ignore_snapshot_rel(rel: str) -> bool:
@@ -41,18 +43,112 @@ def _should_ignore_snapshot_rel(rel: str) -> bool:
     return False
 
 
-def _read_bounded_file(path: Path) -> bytes | dict[str, Any] | None:
+def _read_bounded_file_with_mtime(path: Path) -> tuple[bytes | dict[str, Any] | None, float | None]:
     try:
         if path.is_symlink():
-            return {"kind": "symlink", "hash": None}
+            try:
+                mtime_l: float | None = float(path.lstat().st_mtime)
+            except OSError:
+                mtime_l = None
+            return {"kind": "symlink", "hash": None}, mtime_l
         st = path.stat()
         if not os.path.isfile(path):
-            return None
+            return None, None
+        mtime = float(st.st_mtime)
         if st.st_size > _WS_SNAP_MAX_FILE_BYTES:
-            return {"kind": "large", "hash": None, "bytes": st.st_size}
-        return path.read_bytes()
+            return {"kind": "large", "hash": None, "bytes": st.st_size}, mtime
+        return path.read_bytes(), mtime
+    except OSError:
+        return None, None
+
+
+def _read_bounded_file(path: Path) -> bytes | dict[str, Any] | None:
+    return _read_bounded_file_with_mtime(path)[0]
+
+
+def _normalize_rel_path(cwd: Path, raw_path: Any) -> str:
+    s = str(raw_path or "").strip().strip('"').strip("'")
+    if not s:
+        return ""
+    norm_s = s.replace("\\", "/")
+    try:
+        p = Path(s)
+        if p.is_absolute():
+            root_resolved = cwd.resolve()
+            try:
+                rel = p.resolve().relative_to(root_resolved).as_posix()
+            except (ValueError, OSError):
+                try:
+                    rel = p.relative_to(cwd).as_posix()
+                except ValueError:
+                    return ""
+            norm_s = rel
+    except OSError:
+        return ""
+    while norm_s.startswith("./"):
+        norm_s = norm_s[2:]
+    norm_s = norm_s.lstrip("/")
+    if not norm_s or norm_s == "." or norm_s.startswith("../") or "/../" in norm_s:
+        return ""
+    return norm_s
+
+
+def _path_lookup_key(rel: str) -> str:
+    norm = str(rel or "").replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = norm.lstrip("/")
+    return norm.casefold() if IS_WINDOWS else norm
+
+
+def _build_path_lookup(cwd: Path, paths: Iterable[str] | None) -> set[str]:
+    out: set[str] = set()
+    if not paths:
+        return out
+    for raw in paths:
+        norm = _normalize_rel_path(cwd, raw)
+        if norm:
+            out.add(_path_lookup_key(norm))
+    return out
+
+
+def _resolve_after_mtime(root: Path, rel: str, a_entry: dict[str, Any] | None) -> float | None:
+    if isinstance(a_entry, dict) and isinstance(a_entry.get("mtime"), (int, float)):
+        return float(a_entry["mtime"])
+    try:
+        fp = root / rel
+        st = fp.lstat() if fp.is_symlink() else fp.stat()
+        return float(st.st_mtime)
     except OSError:
         return None
+
+
+def _count_text_lines(raw: bytes | dict[str, Any] | None) -> int:
+    if not isinstance(raw, bytes) or b"\0" in raw:
+        return 0
+    try:
+        txt = raw.decode("utf-8-sig").replace("\r\n", "\n")
+    except UnicodeDecodeError:
+        return 0
+    return len(txt.splitlines())
+
+
+def _is_imported_new_file(
+    root: Path,
+    rel: str,
+    a_entry: dict[str, Any] | None,
+    *,
+    cutoff_ts: float | None,
+    written_lookup: set[str],
+) -> bool:
+    if _path_lookup_key(rel) in written_lookup:
+        return False
+    if cutoff_ts is None:
+        return False
+    after_mtime = _resolve_after_mtime(root, rel, a_entry)
+    if after_mtime is None:
+        return False
+    return after_mtime < (cutoff_ts - _IMPORTED_MTIME_GRACE_SEC)
 
 
 def _git_run_bytes(git_bin: str, root: Path, *args: str, timeout: float = 8.0) -> tuple[int, bytes]:
@@ -70,7 +166,7 @@ def snapshot_workspace_files(cwd: str | Path) -> dict[str, Any]:
     """采集单轮 CLI 运行前/后的工作目录轻量快照（Git 仓库走快速状态索引，普通会话目录走有界遍历）。"""
     root = Path(cwd)
     if not root.is_dir():
-        return {"mode": "none", "root": str(root), "files": {}}
+        return {"mode": "none", "root": str(root), "capturedAt": time.time(), "files": {}}
 
     git_bin = os.environ.get("HARNESS_GIT") or shutil.which("git")
     if git_bin and (root / ".git").exists():
@@ -99,16 +195,22 @@ def snapshot_workspace_files(cwd: str | Path) -> dict[str, Any]:
                         dirty_paths.add(old_rel)
             files: dict[str, dict[str, Any]] = {}
             for rel in sorted(dirty_paths):
-                raw = _read_bounded_file(root / rel)
+                raw, mtime = _read_bounded_file_with_mtime(root / rel)
                 if raw is None:
-                    files[rel] = {"absent": True, "bytes": None, "hash": None}
+                    files[rel] = {"absent": True, "bytes": None, "hash": None, "mtime": None}
                 elif isinstance(raw, dict):
-                    files[rel] = {"absent": False, "bytes": raw, "hash": None}
+                    files[rel] = {"absent": False, "bytes": raw, "hash": None, "mtime": mtime}
                 else:
-                    files[rel] = {"absent": False, "bytes": raw, "hash": hashlib.sha256(raw).hexdigest()}
+                    files[rel] = {
+                        "absent": False,
+                        "bytes": raw,
+                        "hash": hashlib.sha256(raw).hexdigest(),
+                        "mtime": mtime,
+                    }
             return {
                 "mode": "git",
                 "root": str(root),
+                "capturedAt": time.time(),
                 "gitBin": git_bin,
                 "head": head,
                 "branch": branch,
@@ -130,16 +232,28 @@ def snapshot_workspace_files(cwd: str | Path) -> dict[str, Any]:
             count += 1
             if count > _WS_SNAP_MAX_FILES:
                 break
-            raw = _read_bounded_file(Path(base) / name)
+            raw, mtime = _read_bounded_file_with_mtime(Path(base) / name)
             if raw is None:
                 continue
             if isinstance(raw, dict):
-                files[rel] = {"absent": False, "bytes": raw, "hash": None}
+                files[rel] = {"absent": False, "bytes": raw, "hash": None, "mtime": mtime}
             else:
-                files[rel] = {"absent": False, "bytes": raw, "hash": hashlib.sha256(raw).hexdigest()}
+                files[rel] = {
+                    "absent": False,
+                    "bytes": raw,
+                    "hash": hashlib.sha256(raw).hexdigest(),
+                    "mtime": mtime,
+                }
         if count > _WS_SNAP_MAX_FILES:
             break
-    return {"mode": "fs", "root": str(root), "head": "", "branch": "", "files": files}
+    return {
+        "mode": "fs",
+        "root": str(root),
+        "capturedAt": time.time(),
+        "head": "",
+        "branch": "",
+        "files": files,
+    }
 
 
 def _line_diff_stats(before_bytes: bytes | dict[str, Any] | None, after_bytes: bytes | dict[str, Any] | None, rel: str) -> tuple[int, int, str]:
@@ -169,15 +283,80 @@ def _line_diff_stats(before_bytes: bytes | dict[str, Any] | None, after_bytes: b
     return added, removed, patch
 
 
-def diff_workspace_snapshots(before: dict[str, Any], after: dict[str, Any], cwd: str | Path, *, max_patch_chars: int = 8000) -> dict[str, Any]:
+def diff_workspace_snapshots(
+    before: dict[str, Any],
+    after: dict[str, Any],
+    cwd: str | Path,
+    *,
+    max_patch_chars: int = 8000,
+    turn_started_at: float | None = None,
+    written_paths: Iterable[str] | None = None,
+) -> dict[str, Any]:
     """比较 CLI 运行前/后快照，生成精确单轮文件变更明细（同时支持 Git 仓库与普通会话目录）。"""
     root = Path(cwd)
     mode = after.get("mode") or before.get("mode") or "none"
-    changes: list[dict[str, Any]] = []
-    summary_files: list[dict[str, Any]] = []
+    raw_cutoff = turn_started_at if turn_started_at is not None else before.get("capturedAt")
+    cutoff_ts = float(raw_cutoff) if isinstance(raw_cutoff, (int, float)) else None
+    written_lookup = _build_path_lookup(root, written_paths)
+
+    genuine_changes: list[dict[str, Any]] = []
+    genuine_summary_files: list[dict[str, Any]] = []
+    imported_changes: list[dict[str, Any]] = []
+    imported_summary_files: list[dict[str, Any]] = []
     patches: list[str] = []
     added_total = 0
     deleted_total = 0
+
+    def _record_entry(
+        rel: str,
+        b_raw: bytes | dict[str, Any] | None,
+        a_raw: bytes | dict[str, Any] | None,
+        a_entry: dict[str, Any] | None,
+    ) -> None:
+        nonlocal added_total, deleted_total
+        if b_raw is None and a_raw is not None and _is_imported_new_file(
+            root,
+            rel,
+            a_entry,
+            cutoff_ts=cutoff_ts,
+            written_lookup=written_lookup,
+        ):
+            imported_lines = _count_text_lines(a_raw)
+            imported_changes.append({
+                "path": rel,
+                "status": "imported",
+                "attribution": "imported_existing_file",
+                "imported": True,
+                "added": 0,
+                "deleted": 0,
+                "importedLines": imported_lines,
+                "beforeBytes": b_raw,
+                "afterBytes": a_raw,
+            })
+            imported_summary_files.append({
+                "path": rel,
+                "status": "imported",
+                "attribution": "imported_existing_file",
+                "imported": True,
+                "added": 0,
+                "deleted": 0,
+            })
+            return
+        status = "added" if b_raw is None else ("deleted" if a_raw is None else "modified")
+        add_n, del_n, p_txt = _line_diff_stats(b_raw, a_raw, rel)
+        added_total += add_n
+        deleted_total += del_n
+        if p_txt:
+            patches.append(p_txt)
+        genuine_changes.append({
+            "path": rel,
+            "status": status,
+            "added": add_n,
+            "deleted": del_n,
+            "beforeBytes": b_raw,
+            "afterBytes": a_raw,
+        })
+        genuine_summary_files.append({"path": rel, "status": status, "added": add_n, "deleted": del_n})
 
     if mode == "git" and before.get("mode") == "git":
         git_bin = after.get("gitBin") or before.get("gitBin") or os.environ.get("HARNESS_GIT") or shutil.which("git") or ""
@@ -204,26 +383,17 @@ def diff_workspace_snapshots(before: dict[str, Any], after: dict[str, Any], cwd:
             b_entry = before_map.get(rel)
             a_entry = after_map.get(rel)
             b_raw = b_entry["bytes"] if b_entry is not None else _git_blob(head_before, rel)
-            a_raw = a_entry["bytes"] if a_entry is not None else _read_bounded_file(root / rel)
+            if a_entry is not None:
+                a_raw = a_entry["bytes"]
+                eff_a_entry = a_entry
+            else:
+                a_raw, a_mtime = _read_bounded_file_with_mtime(root / rel)
+                eff_a_entry = {"mtime": a_mtime} if a_mtime is not None else None
             if _is_modot_ephemeral_agy_mcp(root, rel, b_raw=b_raw, a_raw=a_raw):
                 continue
             if b_raw == a_raw:
                 continue
-            status = "added" if b_raw is None else ("deleted" if a_raw is None else "modified")
-            add_n, del_n, p_txt = _line_diff_stats(b_raw, a_raw, rel)
-            added_total += add_n
-            deleted_total += del_n
-            if p_txt:
-                patches.append(p_txt)
-            changes.append({
-                "path": rel,
-                "status": status,
-                "added": add_n,
-                "deleted": del_n,
-                "beforeBytes": b_raw,
-                "afterBytes": a_raw,
-            })
-            summary_files.append({"path": rel, "status": status, "added": add_n, "deleted": del_n})
+            _record_entry(rel, b_raw, a_raw, eff_a_entry)
     elif mode == "fs":
         before_map = before.get("files") or {}
         after_map = after.get("files") or {}
@@ -238,38 +408,46 @@ def diff_workspace_snapshots(before: dict[str, Any], after: dict[str, Any], cwd:
                 continue
             if b_raw == a_raw:
                 continue
-            status = "added" if b_raw is None else ("deleted" if a_raw is None else "modified")
-            add_n, del_n, p_txt = _line_diff_stats(b_raw, a_raw, rel)
-            added_total += add_n
-            deleted_total += del_n
-            if p_txt:
-                patches.append(p_txt)
-            changes.append({
-                "path": rel,
-                "status": status,
-                "added": add_n,
-                "deleted": del_n,
-                "beforeBytes": b_raw,
-                "afterBytes": a_raw,
-            })
-            summary_files.append({"path": rel, "status": status, "added": add_n, "deleted": del_n})
+            _record_entry(rel, b_raw, a_raw, a_entry)
+
+    all_summary_files = genuine_summary_files + imported_summary_files
+    bounded_changes = genuine_changes[:120] + imported_changes[:_WS_SNAP_MAX_FILES]
+    genuine_count = len(genuine_summary_files)
+    imported_count = len(imported_summary_files)
+    imported_paths = [f["path"] for f in imported_summary_files]
+
+    if added_total or deleted_total or genuine_count:
+        summary_text = f"+{added_total} -{deleted_total}"
+    elif imported_count:
+        summary_text = f"引入 {imported_count} 个文件"
+    else:
+        summary_text = "无改动"
 
     full_patch = "".join(patches)
-    stat_lines = [f" {f['path']} | +{f['added']} -{f['deleted']} ({f['status']})" for f in summary_files[:40]]
+    stat_lines = [
+        (
+            f" {f['path']} | imported"
+            if f["status"] == "imported"
+            else f" {f['path']} | +{f['added']} -{f['deleted']} ({f['status']})"
+        )
+        for f in all_summary_files[:40]
+    ]
     return {
         "available": True,
         "source": "git_snapshot" if mode == "git" else "workspace_snapshot",
         "branch": str(after.get("branch") or before.get("branch") or ""),
         "head": str(after.get("head") or before.get("head") or ""),
         "cwd": str(root),
-        "changedCount": len(summary_files),
-        "filesChanged": len(summary_files),
+        "changedCount": genuine_count,
+        "filesChanged": genuine_count,
+        "importedCount": imported_count,
+        "importedPaths": imported_paths,
         "added": added_total,
         "deleted": deleted_total,
         "removed": deleted_total,
-        "summary": f"+{added_total} -{deleted_total}" if (added_total or deleted_total or summary_files) else "无改动",
-        "files": summary_files[:80],
-        "changes": changes[:120],
+        "summary": summary_text,
+        "files": all_summary_files[:80],
+        "changes": bounded_changes,
         "statText": "\n".join(stat_lines)[:4000],
         "patch": full_patch[:max_patch_chars],
         "patchTruncated": len(full_patch) > max_patch_chars,
@@ -321,7 +499,15 @@ def _is_modot_ephemeral_agy_mcp(
     return False
 
 
-def collect_worktree_diff(cwd: str | Path, *, max_patch_chars: int = 8000, include_untracked: bool = True) -> dict[str, Any]:
+def collect_worktree_diff(
+    cwd: str | Path,
+    *,
+    max_patch_chars: int = 8000,
+    include_untracked: bool = True,
+    turn_started_at: float | None = None,
+    written_paths: Iterable[str] | None = None,
+    imported_paths: Iterable[str] | None = None,
+) -> dict[str, Any]:
     """对任意会话目录/Worktree 跑只读 Git Diff 汇总，让 AGY/Codex/WorkBuddy/API 统一复用 Modot Diff 体系。"""
     root = Path(cwd)
     if not root.is_dir():
@@ -349,9 +535,12 @@ def collect_worktree_diff(cwd: str | Path, *, max_patch_chars: int = 8000, inclu
             return {"available": False, "reason": "当前目录不是 Git 仓库", "files": [], "added": 0, "deleted": 0}
         branch = "HEAD"
 
+    written_lookup = _build_path_lookup(root, written_paths)
+    imported_lookup = _build_path_lookup(root, imported_paths)
+    cutoff_ts = float(turn_started_at) if isinstance(turn_started_at, (int, float)) else None
+
     _, status_out = _git("status", "--porcelain=v1", "-uall" if include_untracked else "-uno")
-    files: list[dict[str, Any]] = []
-    untracked: list[str] = []
+    raw_files: list[dict[str, Any]] = []
     for ln in status_out.splitlines():
         if len(ln) < 4:
             continue
@@ -365,16 +554,13 @@ def collect_worktree_diff(cwd: str | Path, *, max_patch_chars: int = 8000, inclu
         if _is_modot_ephemeral_agy_mcp(root, rel):
             continue
         if code == "??":
-            untracked.append(rel)
-            files.append({"path": rel, "status": "untracked", "added": 0, "deleted": 0})
+            raw_files.append({"path": rel, "status": "untracked", "added": 0, "deleted": 0})
         else:
-            files.append({"path": rel, "status": code.strip() or "M", "added": 0, "deleted": 0})
+            raw_files.append({"path": rel, "status": code.strip() or "M", "added": 0, "deleted": 0})
 
     rc_num, numstat = _git("diff", "--numstat", "HEAD")
     if rc_num != 0:
         _, numstat = _git("diff", "--cached", "--numstat")
-    added_total = 0
-    deleted_total = 0
     stats_by_path: dict[str, tuple[int, int]] = {}
     for ln in numstat.splitlines():
         parts = ln.split("\t")
@@ -385,15 +571,43 @@ def collect_worktree_diff(cwd: str | Path, *, max_patch_chars: int = 8000, inclu
             if _is_modot_ephemeral_agy_mcp(root, p_key):
                 continue
             stats_by_path[p_key] = (a, d)
-            added_total += a
-            deleted_total += d
-    for f in files:
-        if f["path"] in stats_by_path:
-            f["added"], f["deleted"] = stats_by_path[f["path"]]
-        elif f["status"] == "untracked":
+
+    genuine_files: list[dict[str, Any]] = []
+    imported_files: list[dict[str, Any]] = []
+    untracked: list[str] = []
+    seen_paths: set[str] = set()
+    added_total = 0
+    deleted_total = 0
+
+    for f in raw_files:
+        rel = f["path"]
+        seen_paths.add(rel)
+        rel_key = _path_lookup_key(rel)
+        if f["status"] == "untracked":
+            is_imp = (
+                (rel_key in imported_lookup and rel_key not in written_lookup)
+                or _is_imported_new_file(
+                    root,
+                    rel,
+                    None,
+                    cutoff_ts=cutoff_ts,
+                    written_lookup=written_lookup,
+                )
+            )
+            if is_imp:
+                imported_files.append({
+                    "path": rel,
+                    "status": "imported",
+                    "attribution": "imported_existing_file",
+                    "imported": True,
+                    "added": 0,
+                    "deleted": 0,
+                })
+                continue
+            untracked.append(rel)
             # `git diff --numstat HEAD` 不统计未追踪新增文件；补齐非二进制新文件的行数，与 RunChangeCard 的 +N -0 完全对齐
             try:
-                fp = root / f["path"]
+                fp = root / rel
                 if fp.is_file() and not fp.is_symlink() and fp.stat().st_size <= 512 * 1024:
                     raw = fp.read_bytes()
                     if b"\x00" not in raw:
@@ -402,6 +616,47 @@ def collect_worktree_diff(cwd: str | Path, *, max_patch_chars: int = 8000, inclu
                         added_total += line_cnt
             except OSError:
                 pass
+            genuine_files.append(f)
+            continue
+
+        a_n, d_n = stats_by_path.get(rel, (0, 0))
+        if (
+            rel_key in imported_lookup
+            and rel_key not in written_lookup
+            and d_n == 0
+            and f["status"].startswith("A")
+        ):
+            imported_files.append({
+                "path": rel,
+                "status": "imported",
+                "attribution": "imported_existing_file",
+                "imported": True,
+                "added": 0,
+                "deleted": 0,
+            })
+            continue
+        f["added"], f["deleted"] = a_n, d_n
+        added_total += a_n
+        deleted_total += d_n
+        genuine_files.append(f)
+
+    for p_key, (a_n, d_n) in stats_by_path.items():
+        if p_key in seen_paths:
+            continue
+        if _path_lookup_key(p_key) in imported_lookup and _path_lookup_key(p_key) not in written_lookup and d_n == 0:
+            continue
+        added_total += a_n
+        deleted_total += d_n
+
+    all_files = genuine_files + imported_files
+    genuine_count = len(genuine_files)
+    imported_count = len(imported_files)
+    if added_total or deleted_total or genuine_count:
+        summary_text = f"+{added_total} -{deleted_total}"
+    elif imported_count:
+        summary_text = f"引入 {imported_count} 个文件"
+    else:
+        summary_text = "无改动"
 
     _, stat_text = _git("diff", "--stat", "HEAD")
     _, patch_text = _git("diff", "HEAD")
@@ -411,13 +666,14 @@ def collect_worktree_diff(cwd: str | Path, *, max_patch_chars: int = 8000, inclu
         "available": True,
         "branch": branch.strip(),
         "cwd": str(root),
-        "changedCount": len(files),
-        "filesChanged": len(files),
+        "changedCount": genuine_count,
+        "filesChanged": genuine_count,
+        "importedCount": imported_count,
         "added": added_total,
         "deleted": deleted_total,
         "removed": deleted_total,
-        "summary": f"+{added_total} -{deleted_total}" if (added_total or deleted_total or files) else "无改动",
-        "files": files[:80],
+        "summary": summary_text,
+        "files": all_files[:80],
         "untracked": untracked[:40],
         "statText": stat_text.strip()[:4000],
         "patch": patch_text[:max_patch_chars],

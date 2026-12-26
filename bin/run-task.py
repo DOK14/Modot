@@ -1820,7 +1820,14 @@ def _execute_external_cli_engine(
 
     final_text = str(res.get("text") or "").strip()
     diff_info_r = res.get("diff") if isinstance(res.get("diff"), dict) else {}
-    changed_n = int(diff_info_r.get("filesChanged") or len(res.get("turnChanges") or []))
+    if "filesChanged" in diff_info_r and diff_info_r.get("filesChanged") is not None:
+        changed_n = int(diff_info_r.get("filesChanged") or 0)
+    else:
+        changed_n = sum(
+            1
+            for c in (res.get("turnChanges") or ())
+            if isinstance(c, dict) and c.get("status") != "imported"
+        )
     preserved_suffix = f"（工作区已有 {changed_n} 个文件改动已保留）" if changed_n > 0 else ""
     if res.get("stopped"):
         st, why = "paused", str(res.get("error") or "已停止外部 CLI 运行") + preserved_suffix
@@ -1993,7 +2000,12 @@ def _execute_external_cli_engine(
                 head=(diff_info or {}).get("head") or None,
             )
             # 仅在 Git 仓库确有实质源码改动且模型未主动登记 Atlas 轮次时，宿主零负担补记一条可读摘要
-            if st != "failed":
+            genuine_changed_paths = [
+                str(c.get("path") or "")
+                for c in turn_changes
+                if isinstance(c, dict) and c.get("path") and c.get("status") != "imported"
+            ]
+            if st != "failed" and genuine_changed_paths:
                 try:
                     from loop import atlas_annotations as _ATLAS_ANN
                     _ATLAS_ANN.auto_record_git_turn_if_needed(
@@ -2002,7 +2014,7 @@ def _execute_external_cli_engine(
                         code_res["path"],
                         task_text=clean_task_label,
                         final_text=final_text,
-                        changed_paths=[str(c.get("path") or "") for c in turn_changes if isinstance(c, dict)],
+                        changed_paths=genuine_changed_paths,
                         engine_label=eid,
                     )
                 except Exception as _exc_atlas:
@@ -2067,7 +2079,7 @@ def _execute_external_cli_engine(
                 elif _cli_rewind_needs_ctx:
                     th["cliRewindNeedsContext"] = True
                 if diff_info and diff_info.get("available"):
-                    th["lastDiffSummary"] = {
+                    summary_payload = {
                         "available": True,
                         "filesChanged": int(diff_info.get("filesChanged") or 0),
                         "added": int(diff_info.get("added") or 0),
@@ -2075,6 +2087,10 @@ def _execute_external_cli_engine(
                         "branch": str(diff_info.get("branch") or ""),
                         "files": list(diff_info.get("files") or [])[:20],
                     }
+                    imp_cnt = int(diff_info.get("importedCount") or 0)
+                    if imp_cnt > 0:
+                        summary_payload["importedCount"] = imp_cnt
+                    th["lastDiffSummary"] = summary_payload
             W.change_registry(_save_meta)
         except Exception:
             pass
@@ -2864,6 +2880,28 @@ def main(argv=None) -> int:
                      ctx_limit=_lim, **image_input)
             return run_execution
 
+        _native_turn_started_at = time.time()
+        _native_pre_untracked: set[str] = set()
+        if _bound_thread and _bound_thread.get("id"):
+            try:
+                from loop import projects as _PRJ_PRE
+                from loop.engines.workspace_diff import _git_run_bytes as _pre_git_run
+                import shutil as _shutil_pre
+
+                _sc_pre = _PRJ_PRE.scope(_bound_thread["id"])
+                _code_pre = next(
+                    (item for item in (_sc_pre.get("resources") or []) if item.get("kind") == "code" and item.get("path")),
+                    None,
+                )
+                _git_pre = os.environ.get("HARNESS_GIT") or _shutil_pre.which("git")
+                if _code_pre and _git_pre and (Path(_code_pre["path"]) / ".git").exists():
+                    _rc_pre, _st_pre = _pre_git_run(_git_pre, Path(_code_pre["path"]), "status", "--porcelain=v1", "-uall", "-z")
+                    if _rc_pre == 0:
+                        for _tok in _st_pre.split(b"\0"):
+                            if len(_tok) >= 4 and _tok[:2] == b"??":
+                                _native_pre_untracked.add(_tok[3:].decode("utf-8", errors="replace").replace("\\", "/"))
+            except Exception:
+                pass
         r = _dispatch_cli_execution(_entry, prepare_execution, _resume_msgs, task, _watch, watcher=watcher)
 
     if _native_l0:
@@ -2889,7 +2927,9 @@ def main(argv=None) -> int:
     # 同步刷新原生 API 会话的 Git 工作树 diff 摘要到线程注册表，让左栏行数与正文 RunChangeCard 始终一致
     if _bound_thread and _bound_thread.get("id"):
         try:
-            from loop import cli_engines as _CE_DIFF, projects as _PRJ_DIFF, workbench as _W_DIFF
+            from loop import change_history as _CH_DIFF, cli_engines as _CE_DIFF, projects as _PRJ_DIFF, workbench as _W_DIFF
+            from loop.engines.workspace_diff import _git_run_bytes as _post_git_run, _is_imported_new_file as _is_imp_new
+            import shutil as _shutil_post
             _cid_diff = _bound_thread["id"]
             _sc_diff = _PRJ_DIFF.scope(_cid_diff)
             _code_diff = next(
@@ -2897,7 +2937,53 @@ def main(argv=None) -> int:
                 None,
             )
             if _code_diff and Path(_code_diff["path"]).is_dir():
-                _gd = _CE_DIFF.collect_worktree_diff(_code_diff["path"], max_patch_chars=2000)
+                _code_root = Path(_code_diff["path"])
+                _imp_map: dict[str, str] = {}
+                for _ip in _CH_DIFF.imported_paths_for_conversation(_cid_diff, _code_diff["path"]):
+                    if _ip:
+                        _imp_map[_CH_DIFF._imported_path_key(_ip)] = str(_ip)
+                _prev_lds = _bound_thread.get("lastDiffSummary") if isinstance(_bound_thread.get("lastDiffSummary"), dict) else {}
+                for _pf in (_prev_lds.get("files") or ()):
+                    if isinstance(_pf, dict) and _pf.get("status") == "imported" and _pf.get("path"):
+                        _pstr = str(_pf["path"])
+                        _imp_map.setdefault(_CH_DIFF._imported_path_key(_pstr), _pstr)
+                _written_native: set[str] = set()
+                for _act in (r.get("actions") or ()):
+                    if not isinstance(_act, dict):
+                        continue
+                    if str(_act.get("tool") or "") in {"write_project_file", "edit_project_file", "download_project_file"}:
+                        _a_args = _act.get("args") if isinstance(_act.get("args"), dict) else {}
+                        _rp = str(_a_args.get("relative_path") or _a_args.get("path") or "").strip().replace("\\", "/")
+                        if _rp:
+                            _written_native.add(_rp)
+                            _imp_map.pop(_CH_DIFF._imported_path_key(_rp), None)
+                _git_post = os.environ.get("HARNESS_GIT") or _shutil_post.which("git")
+                _turn_started_native = locals().get("_native_turn_started_at")
+                _pre_untracked_native = locals().get("_native_pre_untracked") or set()
+                if _git_post and (_code_root / ".git").exists() and isinstance(_turn_started_native, (int, float)):
+                    _rc_post, _st_post = _post_git_run(_git_post, _code_root, "status", "--porcelain=v1", "-uall", "-z")
+                    if _rc_post == 0:
+                        _written_lkp = {_CH_DIFF._imported_path_key(_p) for _p in _written_native}
+                        _pre_u_lkp = {_CH_DIFF._imported_path_key(_p) for _p in _pre_untracked_native}
+                        for _tok in _st_post.split(b"\0"):
+                            if len(_tok) >= 4 and _tok[:2] == b"??":
+                                _rel_u = _tok[3:].decode("utf-8", errors="replace").replace("\\", "/")
+                                _rel_u_key = _CH_DIFF._imported_path_key(_rel_u)
+                                if _rel_u_key not in _pre_u_lkp and _is_imp_new(
+                                    _code_root,
+                                    _rel_u,
+                                    None,
+                                    cutoff_ts=float(_turn_started_native),
+                                    written_lookup=_written_lkp,
+                                ):
+                                    _imp_map[_rel_u_key] = _rel_u
+                _imp_paths = set(_imp_map.values())
+                _gd = _CE_DIFF.collect_worktree_diff(
+                    _code_diff["path"],
+                    max_patch_chars=2000,
+                    imported_paths=_imp_paths,
+                    written_paths=_written_native,
+                )
                 if _gd.get("available"):
                     _diff_summary = {
                         "available": True,
@@ -2907,6 +2993,9 @@ def main(argv=None) -> int:
                         "branch": str(_gd.get("branch") or ""),
                         "files": list(_gd.get("files") or [])[:20],
                     }
+                    _imp_cnt_n = int(_gd.get("importedCount") or 0)
+                    if _imp_cnt_n > 0:
+                        _diff_summary["importedCount"] = _imp_cnt_n
                     _W_DIFF.change_registry(
                         lambda reg: reg["threads"][_cid_diff].__setitem__("lastDiffSummary", _diff_summary)
                         if _cid_diff in reg.get("threads", {}) else None

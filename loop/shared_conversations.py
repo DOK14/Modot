@@ -950,10 +950,19 @@ def inspect_diff(reader_id, conversation_id, *, max_patch_chars=8000, include_un
             "note": "该会话尚未绑定代码仓库或 Worktree 目录。",
         }
 
+    from . import change_history as _CH_INSP
+
+    imported_paths = set(_CH_INSP.imported_paths_for_conversation(conversation_id, str(target_dir)))
+    if isinstance(target.get("lastDiffSummary"), dict):
+        for prev_f in (target["lastDiffSummary"].get("files") or ()):
+            if isinstance(prev_f, dict) and prev_f.get("status") == "imported" and prev_f.get("path"):
+                imported_paths.add(str(prev_f["path"]))
+
     diff_data = cli_engines.collect_worktree_diff(
         target_dir,
         max_patch_chars=max(500, min(int(max_patch_chars or 8000), 32000)),
         include_untracked=bool(include_untracked),
+        imported_paths=imported_paths,
     )
     if diff_data.get("available"):
         try:
@@ -965,23 +974,37 @@ def inspect_diff(reader_id, conversation_id, *, max_patch_chars=8000, include_un
                 "branch": str(diff_data.get("branch") or ""),
                 "files": list(diff_data.get("files") or [])[:20],
             }
+            imp_cnt = int(diff_data.get("importedCount") or 0)
+            if imp_cnt > 0:
+                summary["importedCount"] = imp_cnt
             W.change_registry(lambda reg: reg["threads"][conversation_id].__setitem__("lastDiffSummary", summary)
                               if conversation_id in reg.get("threads", {}) else None)
         except Exception:
             pass
     elif isinstance(target.get("lastDiffSummary"), dict) and target["lastDiffSummary"].get("available"):
         saved_diff = dict(target["lastDiffSummary"])
+        files_changed = int(saved_diff.get("filesChanged") or 0)
+        added_n = int(saved_diff.get("added") or 0)
+        removed_n = int(saved_diff.get("removed") or 0)
+        imp_cnt = int(saved_diff.get("importedCount") or 0)
+        if added_n or removed_n or files_changed:
+            summary_txt = f"+{added_n} -{removed_n}"
+        elif imp_cnt > 0:
+            summary_txt = f"引入 {imp_cnt} 个文件"
+        else:
+            summary_txt = "无改动"
         diff_data = {
             "available": True,
             "source": "workspace_snapshot",
             "branch": str(saved_diff.get("branch") or ""),
             "cwd": str(target_dir),
-            "changedCount": int(saved_diff.get("filesChanged") or 0),
-            "filesChanged": int(saved_diff.get("filesChanged") or 0),
-            "added": int(saved_diff.get("added") or 0),
-            "deleted": int(saved_diff.get("removed") or 0),
-            "removed": int(saved_diff.get("removed") or 0),
-            "summary": f"+{int(saved_diff.get('added') or 0)} -{int(saved_diff.get('removed') or 0)}",
+            "changedCount": files_changed,
+            "filesChanged": files_changed,
+            "importedCount": imp_cnt,
+            "added": added_n,
+            "deleted": removed_n,
+            "removed": removed_n,
+            "summary": summary_txt,
             "files": list(saved_diff.get("files") or [])[:80],
             "note": "当前目录非 Git 仓库，已返回最近一轮工作目录快照差异摘要。",
         }

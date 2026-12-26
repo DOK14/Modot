@@ -47,8 +47,8 @@ from .engines.common import (
 from .engines.workspace_diff import (
     _WS_SNAP_IGNORE_DIRS, _WS_SNAP_MAX_FILES, _WS_SNAP_MAX_FILE_BYTES, _WS_SNAP_RECORD_RE,
     _git_run_bytes, _is_modot_ephemeral_agy_mcp, _kill_process_tree, _line_diff_stats,
-    _read_bounded_file, _should_ignore_snapshot_rel, collect_worktree_diff,
-    diff_workspace_snapshots, snapshot_workspace_files,
+    _normalize_rel_path, _path_lookup_key, _read_bounded_file, _should_ignore_snapshot_rel,
+    collect_worktree_diff, diff_workspace_snapshots, snapshot_workspace_files,
 )
 from .engines.codex import (
     CodexAdapter, _CODEX_BOILERPLATE_PREFIXES, _RE_UUID_ONLY, _clean_win_path,
@@ -1474,6 +1474,94 @@ def _parse_terminal_result(engine_id: str, raw_line: str) -> tuple[bool, bool]:
     return False, False
 
 
+_CLI_FILE_WRITE_TOOLS = frozenset({
+    "write_file",
+    "write_to_file",
+    "edit_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "apply_patch",
+    "file_change",
+    "filechange",
+    "write",
+    "edit",
+    "multi_edit",
+    "multiedit",
+    "notebook_edit",
+    "notebookedit",
+    "str_replace",
+    "str_replace_editor",
+    "str_replace_based_edit_tool",
+    "create_file",
+    "save_file",
+    "patch_file",
+    "insert_text",
+    "write_project_file",
+    "edit_project_file",
+})
+_CLI_NON_WRITE_TOOLS = frozenset({
+    "run_command", "run_in_terminal", "bash", "shell", "exec", "exec_command",
+    "execute_command", "terminal", "powershell", "cmd", "delete_file", "remove_file",
+})
+_CLI_WRITE_PATH_KEYS = (
+    "TargetFile", "target_file", "Path", "path", "file_path", "filePath",
+    "AbsolutePath", "absolute_path", "relative_path", "relativePath",
+    "file", "filename", "notebook_path",
+)
+_CLI_WRITE_LIST_KEYS = ("files", "paths", "relative_paths", "TargetFiles", "changes")
+_PATCH_FILE_RE = re.compile(
+    r"^(?:\*\*\*\s+(?:Add|Update|Move to)\s+File:\s+|\+\+\+\s+(?:b/)?)(.+?)\s*$",
+    re.MULTILINE,
+)
+
+
+def _extract_written_paths_from_step(ev: dict[str, Any], cwd: str) -> list[str]:
+    """从外部 CLI 的显式写/改文件工具调用事件中提取相对工作区路径，避免将显式创作文件误判为外部引入。"""
+    if not cwd or not isinstance(ev, dict):
+        return []
+    tname = _normalize_tool_name(str(ev.get("tool") or ""))
+    kind = str(ev.get("kind") or "").strip().lower()
+    if tname in _CLI_NON_WRITE_TOOLS:
+        return []
+    is_write_tool = (tname in _CLI_FILE_WRITE_TOOLS) or (kind == "edit" and "delete" not in tname and "remove" not in tname)
+    if not is_write_tool:
+        return []
+    args = ev.get("args")
+    if not isinstance(args, dict):
+        return []
+    root = Path(cwd)
+    candidates: list[str] = []
+    for k in _CLI_WRITE_PATH_KEYS:
+        val = args.get(k)
+        if isinstance(val, str) and val.strip():
+            candidates.append(val)
+    for lk in _CLI_WRITE_LIST_KEYS:
+        seq = args.get(lk)
+        if isinstance(seq, list):
+            for item in seq:
+                if isinstance(item, str) and item.strip():
+                    candidates.append(item)
+                elif isinstance(item, dict):
+                    for k in _CLI_WRITE_PATH_KEYS:
+                        val = item.get(k)
+                        if isinstance(val, str) and val.strip():
+                            candidates.append(val)
+                            break
+    for pk in ("patch", "diff", "input"):
+        raw_p = args.get(pk)
+        if isinstance(raw_p, str) and raw_p:
+            for m in _PATCH_FILE_RE.finditer(raw_p):
+                cand = m.group(1).strip()
+                if cand and cand != "/dev/null":
+                    candidates.append(cand)
+    out: list[str] = []
+    for raw in candidates:
+        norm = _normalize_rel_path(root, raw)
+        if norm:
+            out.append(norm)
+    return out
+
+
 class _CliTurnState:
     """单轮外部 CLI 执行的线程安全事件聚合与等待态追踪（单次子进程与 AGY 暖复用共用）。"""
 
@@ -1486,12 +1574,15 @@ class _CliTurnState:
         resume_session_id: str,
         started_at: float,
         on_ir: Callable[[dict[str, Any]], None] | None = None,
+        cwd: str = "",
     ) -> None:
         self.engine_id = engine_id
         self.adapter = adapter
         self.on_ir = on_ir
+        self.cwd = cwd
         self.started_at = started_at
         self.lock = threading.Lock()
+        self.written_paths: set[str] = set()
         self.first_event_at: float | None = None
         self.last_activity_at: float = started_at
         self.last_activity_wall: float = time.time()
@@ -1636,7 +1727,10 @@ class _CliTurnState:
                 sid_ev = str(ev.get("stepId") or "").strip()
                 ev_args = ev.get("args") if isinstance(ev.get("args"), dict) else None
                 ev_detail = str(ev.get("detail") or "")
+                written_here = _extract_written_paths_from_step(ev, self.cwd)
                 with self.lock:
+                    if written_here:
+                        self.written_paths.update(written_here)
                     if st_val == "running" and _is_wait_capable_tool(tname_ev):
                         wkey = sid_ev or _normalize_tool_name(tname_ev) or f"wait_{self.step_count}"
                         if wkey not in self.active_wait_steps:
@@ -2074,6 +2168,7 @@ def run_cli_turn(
             build_runtime_context_preamble(eid, conversation_id, is_supervised_child=is_supervised_child, cwd=cwd_str) + prompt
         )
     before_snap = snapshot_workspace_files(cwd_str)
+    turn_started_at = float(before_snap.get("capturedAt") or time.time())
     extra_read_dirs: list[str] = []
     if conversation_id:
         try:
@@ -2094,6 +2189,7 @@ def run_cli_turn(
         resume_session_id=resume_session_id,
         started_at=started_at,
         on_ir=on_ir,
+        cwd=cwd_str,
     )
     exec_mode = "oneshot"
     warm_hit = False
@@ -2369,13 +2465,56 @@ def run_cli_turn(
         stopped=stopped,
     )
     after_snap = snapshot_workspace_files(cwd_str)
-    turn_diff = diff_workspace_snapshots(before_snap, after_snap, cwd_str)
-    git_diff = collect_worktree_diff(cwd_str)
-    if git_diff.get("available"):
-        diff_info = git_diff
-    else:
-        diff_info = {k: v for k, v in turn_diff.items() if k != "changes"}
+    with state.lock:
+        written_paths = set(state.written_paths)
+    turn_diff = diff_workspace_snapshots(
+        before_snap,
+        after_snap,
+        cwd_str,
+        turn_started_at=turn_started_at,
+        written_paths=written_paths,
+    )
     turn_changes = turn_diff.get("changes") or []
+    imported_map: dict[str, str] = {}
+    for raw_ip in (turn_diff.get("importedPaths") or ()):
+        if raw_ip:
+            imported_map[_path_lookup_key(str(raw_ip))] = str(raw_ip)
+    if conversation_id:
+        try:
+            from . import change_history as _CH_IMP
+
+            for raw_ip in _CH_IMP.imported_paths_for_conversation(conversation_id, cwd_str):
+                if raw_ip:
+                    imported_map.setdefault(_path_lookup_key(str(raw_ip)), str(raw_ip))
+        except Exception:
+            pass
+    for tc in turn_changes:
+        if isinstance(tc, dict) and tc.get("path") and tc.get("status") != "imported":
+            imported_map.pop(_path_lookup_key(str(tc["path"])), None)
+    for wp in written_paths:
+        imported_map.pop(_path_lookup_key(str(wp)), None)
+    imported_paths_all = set(imported_map.values())
+
+    git_diff = collect_worktree_diff(
+        cwd_str,
+        imported_paths=imported_paths_all,
+        written_paths=written_paths,
+    )
+    if git_diff.get("available"):
+        diff_info = dict(git_diff)
+        if (
+            int(diff_info.get("filesChanged") or 0) == 0
+            and int(diff_info.get("importedCount") or 0) == 0
+            and int(turn_diff.get("importedCount") or 0) > 0
+        ):
+            diff_info["importedCount"] = int(turn_diff["importedCount"])
+            diff_info["summary"] = turn_diff.get("summary") or f"引入 {diff_info['importedCount']} 个文件"
+            diff_info["files"] = [
+                f for f in (turn_diff.get("files") or ())
+                if isinstance(f, dict) and f.get("status") == "imported"
+            ][:80]
+    else:
+        diff_info = {k: v for k, v in turn_diff.items() if k not in {"changes", "importedPaths"}}
     elapsed_sec = round(time.monotonic() - started_at, 2)
     metrics = {
         "mode": exec_mode,

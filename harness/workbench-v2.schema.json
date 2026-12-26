@@ -2921,6 +2921,9 @@
         "removed": {
           "type": "number"
         },
+        "importedCount": {
+          "type": "number"
+        },
         "branch": {
           "type": "string"
         },
@@ -5412,6 +5415,9 @@
           "type": "number"
         },
         "uncounted": {
+          "type": "number"
+        },
+        "imported": {
           "type": "number"
         }
       }

@@ -110,6 +110,8 @@ class WorkspaceChanges:
     def __init__(self, ws, staging, hidden):
         self.ws, self.staging, self.hidden = ws, staging, hidden
         self.changes, self.folders, self.removed_folders = {}, set(), set()
+        self.imported = set()
+        self.started = time.time()
         self.root = Path(ws["path"])
         self.root_key = repository_staging._identity(io_path(self.root).lstat())
         self.checkout = W.file_workspace_state(ws)
@@ -117,6 +119,7 @@ class WorkspaceChanges:
         self.failure = None
 
     def capture_base(self, root):
+        self.started = time.time()
         self.base, self.dirs = _scan(root, self.hidden)
 
     def collect(self, root):
@@ -134,8 +137,15 @@ class WorkspaceChanges:
                 continue
             target = None
             if rel in final:
+                src = io_path(root / rel)
+                if rel not in self.base:
+                    try:
+                        if src.stat().st_mtime < self.started - change_history.IMPORTED_MTIME_GRACE_SEC:
+                            self.imported.add(rel)
+                    except OSError:
+                        pass
                 target = self.staging / str(len(self.changes))
-                shutil.copyfile(io_path(root / rel), io_path(target))
+                shutil.copyfile(src, io_path(target))
             self.changes[rel] = target
         self.ready = True
         return {"changedFiles": len(self.changes)}
@@ -217,7 +227,13 @@ class WorkspaceChanges:
                             error=getattr(error, "message", str(error)), applied=applied, changeId=change_id)
             if change_id:
                 try:
-                    change_history.finish(thread["id"], change_id, self.ws, verified=receipts)
+                    change_history.finish(
+                        thread["id"],
+                        change_id,
+                        self.ws,
+                        verified=receipts,
+                        imported_paths=self.imported,
+                    )
                 except (OSError, W.Problem):
                     change_history.mark_unknown(thread["id"], change_id)
                     return dict(ok=False, code="history_unconfirmed", applied=applied, changeId=change_id)
