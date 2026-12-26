@@ -44,8 +44,8 @@ CAPABILITY_GROUPS: dict[str, dict[str, Any]] = {
         "defaultEnabled": True,
     },
     "plugins": {
-        "label": "Modot 已装插件与第三方 MCP 代理",
-        "description": "用 2 个轻量工具安全代理 Modot 已连接的 GitHub/Notion 等插件和 MCP，复用 Modot 授权且不暴露 Token。",
+        "label": "Modot 已装插件、技能与第三方 MCP 代理",
+        "description": "用轻量工具安全代理 Modot 已连接的插件、本地/插件技能（Skills）与第三方 MCP，复用 Modot 授权且不暴露 Token。",
         "defaultEnabled": True,
     },
     "memory": {
@@ -351,6 +351,26 @@ TOOL_CATALOG: list[dict[str, Any]] = [
         },
         required=["plugin_id", "tool"],
     ),
+    _tool_spec(
+        "modot_list_skills",
+        "plugins",
+        "列出当前会话在 Modot 中可用的本地技能（~/.harness/skills 与当前授权项目 .harness/skills）以及本轮已启用插件提供的技能（仅返回允许模型调用且兼容的技能清单，不含正文；需读正文请调 modot_read_skill）。",
+        {
+            "query": {"type": "string", "description": "可选：按技能名称、说明或插件名关键词筛选"},
+        },
+    ),
+    _tool_spec(
+        "modot_read_skill",
+        "plugins",
+        "按名称读取 Modot 本地技能或本轮已启用插件技能的完整 SKILL.md 正文（只读，严格遵守本轮插件授权与 disable-model-invocation 策略；超长正文可按 offset 分页续读，本地技能续页请一并传入上一页返回的 source_token）。",
+        {
+            "name": {"type": "string", "minLength": 1, "description": "技能名称（由 modot_list_skills 返回）"},
+            "plugin_id": {"type": "string", "description": "可选：读取插件技能时传入该技能所属的 plugin_id；留空则读取本地技能"},
+            "offset": {"type": "integer", "minimum": 0, "description": "可选：字符偏移量（分页续读时传入上次返回的 nextOffset，默认 0）"},
+            "source_token": {"type": "string", "description": "可选：本地技能分页续读（offset > 0）时传入上一页返回的 source_token 以校验版本一致性"},
+        },
+        required=["name"],
+    ),
 
     # ── 4. Modot 跨引擎共享记忆 ──
     _tool_spec(
@@ -529,9 +549,15 @@ TOOL_CATALOG: list[dict[str, Any]] = [
 ]
 
 
+def _desktop_tools_disabled() -> bool:
+    return str(os.environ.get("MODOT_DISABLE_DESKTOP_TOOLS") or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def enabled_tools(groups: list[str] | set[str] | tuple[str, ...] | None = None) -> list[dict[str, Any]]:
     """按启用的能力组筛选 MCP 工具清单，返回标准 MCP tools/list 条目（不含内部 group 字段）。"""
     allowed = set(groups) if groups is not None else set(DEFAULT_ENABLED_GROUPS)
+    if _desktop_tools_disabled():
+        allowed.discard("desktop")
     out = []
     for item in TOOL_CATALOG:
         if item["group"] in allowed:
@@ -545,10 +571,14 @@ def enabled_tools(groups: list[str] | set[str] | tuple[str, ...] | None = None) 
 
 def parse_groups_env(raw: str | None) -> list[str]:
     if not raw or not raw.strip():
-        return list(DEFAULT_ENABLED_GROUPS)
-    parts = [p.strip() for p in raw.split(",") if p.strip()]
-    valid = [p for p in parts if p in CAPABILITY_GROUPS]
-    return valid or list(DEFAULT_ENABLED_GROUPS)
+        groups = list(DEFAULT_ENABLED_GROUPS)
+    else:
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+        valid = [p for p in parts if p in CAPABILITY_GROUPS]
+        groups = valid or list(DEFAULT_ENABLED_GROUPS)
+    if _desktop_tools_disabled():
+        groups = [g for g in groups if g != "desktop"]
+    return groups
 
 
 _DEFAULT_MCP_IMAGE_TARGET_B64 = 32_000
@@ -686,7 +716,10 @@ class ModotMcpServer:
         run_id: str = "",
         timeout_sec: float = 290.0,
     ) -> None:
-        self.groups = list(groups) if groups is not None else parse_groups_env(os.environ.get("MODOT_MCP_GROUPS"))
+        raw_groups = list(groups) if groups is not None else parse_groups_env(os.environ.get("MODOT_MCP_GROUPS"))
+        if _desktop_tools_disabled():
+            raw_groups = [g for g in raw_groups if g != "desktop"]
+        self.groups = raw_groups
         self.endpoint = endpoint or os.environ.get("MODOT_MCP_URL", "")
         self.token = token or os.environ.get("MODOT_MCP_TOKEN", "")
         self.conversation_id = conversation_id or os.environ.get("MODOT_CONVERSATION_ID", "")

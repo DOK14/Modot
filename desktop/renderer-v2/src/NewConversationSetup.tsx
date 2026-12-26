@@ -1,6 +1,6 @@
 import { useUiLanguage } from "./UiLanguage";
 import type { PermissionMode } from "./ComposerPermissions";
-import { useLayoutEffect, useRef, type ReactNode, type RefObject } from "react";
+import { useLayoutEffect, useRef, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { useApplicationSettings } from "./ApplicationSettings";
 import type { EngineBinding, Project } from "./generated";
 import { groupSidebarConversations } from "./conversationSidebarGroups";
@@ -78,7 +78,7 @@ const STARTER_CARDS: ReadonlyArray<{
   },
 ];
 
-export function NewConversationHome({ draft, text, projects, heading, blockedReason, sendBlocked, busy, error, onDismissError, pendingMessage, onChange, onText, onConfirm, onReturn, onNewProject, addMenu, attachments, hasAttachments, onFiles, onPasteText, permissions, model, children }: {
+export function NewConversationHome({ draft, text, projects, heading, blockedReason, sendBlocked, busy, error, onDismissError, pendingMessage, onChange, onText, onConfirm, onReturn, onNewProject, addMenu, slashMenu, slashOpen, slashListboxId, slashActiveOptionId, onSlashKeyDown, onSlashCaretChange, canSubmitSlashBuiltin, composerInputRef, composerComposingRef, attachments, hasAttachments, onFiles, onPasteText, permissions, model, children }: {
   draft: SetupDraft;
   text: string;
   projects: readonly Project[];
@@ -95,6 +95,15 @@ export function NewConversationHome({ draft, text, projects, heading, blockedRea
   onReturn?: () => void;
   onNewProject: () => void;
   addMenu?: ReactNode;
+  slashMenu?: ReactNode;
+  slashOpen?: boolean;
+  slashListboxId?: string;
+  slashActiveOptionId?: string;
+  onSlashKeyDown?: (event: KeyboardEvent<HTMLTextAreaElement>) => boolean;
+  onSlashCaretChange?: (caret: number | null) => void;
+  canSubmitSlashBuiltin?: boolean;
+  composerInputRef?: RefObject<HTMLTextAreaElement | null>;
+  composerComposingRef?: RefObject<boolean>;
   attachments?: ReactNode;
   hasAttachments?: boolean;
   onFiles?: (files: File[]) => void;
@@ -106,9 +115,11 @@ export function NewConversationHome({ draft, text, projects, heading, blockedRea
   const { t } = useUiLanguage();
   const { reducedMotion, preferences } = useApplicationSettings();
   const skipMotion = reducedMotion || preferences.interfaceMode === "minimal";
-  const composing = useRef(false);
+  const localComposing = useRef(false);
+  const composing = composerComposingRef ?? localComposing;
   const plainPasteUntil = useRef(0);
-  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const localInputRef = useRef<HTMLTextAreaElement>(null);
+  const inputRef = composerInputRef ?? localInputRef;
   const formRef = useRef<HTMLFormElement>(null);
   const lastFormTop = useRef<number | null>(null);
   const wasSending = useRef(!!pendingMessage);
@@ -195,7 +206,7 @@ export function NewConversationHome({ draft, text, projects, heading, blockedRea
         onCompositionEnd={() => { composing.current = false; }}
         onSubmit={event => {
           event.preventDefault();
-          if (!composing.current && !sendDisabled) onConfirm(true);
+          if (!composing.current && (!sendDisabled || canSubmitSlashBuiltin)) onConfirm(true);
         }}>
         {children}
         <fieldset disabled={busy || !!draft.attempt} className="new-conversation-destination">
@@ -241,9 +252,20 @@ export function NewConversationHome({ draft, text, projects, heading, blockedRea
               onFiles(Array.from(event.dataTransfer.files));
             }
           }}>
+          {slashMenu}
           {attachments}
           <label className="sr-only" htmlFor="agent-composer">{t("首条消息")}</label>
-          <textarea ref={inputRef} id="agent-composer" value={text} placeholder={t("输入第一条消息…")} onChange={event => onText(event.target.value)}
+          <textarea ref={inputRef} id="agent-composer" value={text} placeholder={t("输入第一条消息…")}
+            aria-expanded={slashOpen ? true : undefined}
+            aria-controls={slashOpen ? slashListboxId : undefined}
+            aria-activedescendant={slashOpen ? slashActiveOptionId : undefined}
+            onChange={event => {
+              onText(event.target.value);
+              onSlashCaretChange?.(event.currentTarget.selectionStart);
+            }}
+            onSelect={event => onSlashCaretChange?.(event.currentTarget.selectionStart)}
+            onClick={event => onSlashCaretChange?.(event.currentTarget.selectionStart)}
+            onKeyUp={event => onSlashCaretChange?.(event.currentTarget.selectionStart)}
             onPaste={event => {
               const files = Array.from(event.clipboardData.files);
               if (files.length && onFiles) {
@@ -265,11 +287,12 @@ export function NewConversationHome({ draft, text, projects, heading, blockedRea
                 plainPasteUntil.current = Date.now() + 400;
                 return;
               }
+              if (onSlashKeyDown?.(event)) return;
               handleComposerEnterKey(event, {
                 value: text,
                 composing: composing.current,
                 onChange: onText,
-                onSend: () => { if (!sendDisabled) onConfirm(true); },
+                onSend: () => { if (!sendDisabled || canSubmitSlashBuiltin) onConfirm(true); },
               });
             }}/>
           <div className="composer-toolbar new-conversation-toolbar">
@@ -282,8 +305,8 @@ export function NewConversationHome({ draft, text, projects, heading, blockedRea
               onClick={() => { if (!composing.current) onConfirm(false); }}>
               {busy ? t("准备中…") : draft.attempt ? t("核对创建回执") : t("创建会话")}
             </button>
-            <button id="go" className="primary" type="submit" aria-label={t("发送")} title={sendDisabled || t("发送并开始会话")}
-              disabled={!!sendDisabled}><UiIcon name="send"/></button>
+            <button id="go" className="primary" type="submit" aria-label={t("发送")} title={canSubmitSlashBuiltin ? t("执行") : sendDisabled || t("发送并开始会话")}
+              disabled={!!sendDisabled && !canSubmitSlashBuiltin}><UiIcon name="send"/></button>
           </div>
           {error && (
             <p className="new-conversation-feedback" role="alert">

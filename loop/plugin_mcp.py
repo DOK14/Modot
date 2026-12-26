@@ -140,8 +140,10 @@ class Client:
 
 
 def readonly(spec, *, endpoint=None):
-    hints=spec.get('annotations',{})
-    if not isinstance(hints,dict) or hints.get('readOnlyHint') is not True:
+    hints = spec.get('annotations', {})
+    if not isinstance(hints, dict) or hints.get('readOnlyHint') is not True:
         return False
-    # GitHub omits the destructive hint on its read-only tools.
-    return hints.get('destructiveHint') is False or (endpoint==GITHUB_RESOURCE and 'destructiveHint' not in hints)
+    # Treat readOnlyHint=True without destructiveHint=True as read-only for all MCP-compliant servers;
+    # keep explicit destructiveHint=True (or malformed non-boolean values) fail-closed.
+    destructive = hints.get('destructiveHint')
+    return destructive is False or destructive is None
