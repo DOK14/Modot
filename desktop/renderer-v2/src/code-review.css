@@ -1,12 +1,15 @@
 /* Extracted default code metrics; final screenshot parity is tracked separately. */
 .legacy-conversation { --code-ink:var(--fg-default);--code-added:var(--success-text);--code-deleted:var(--danger-text);--code-add-bg:color-mix(in oklab,var(--success) 15%,transparent);--code-del-bg:color-mix(in oklab,var(--danger) 15%,transparent); }
 .legacy-conversation.theme-dark { --code-ink:var(--fg-default);--code-added:var(--success-text);--code-deleted:var(--danger-text);--code-add-bg:color-mix(in oklab,var(--success) 23%,transparent);--code-del-bg:color-mix(in oklab,var(--danger) 23%,transparent); }
+:root .source-syntax-token,
 .legacy-conversation .source-syntax-token { color:var(--token-light);font-style:var(--token-light-style);font-weight:var(--token-light-weight);text-decoration:var(--token-light-decoration); }
+:root[data-theme="dark"] .source-syntax-token,
 .legacy-conversation.theme-dark .source-syntax-token { color:var(--token-dark);font-style:var(--token-dark-style);font-weight:var(--token-dark-weight);text-decoration:var(--token-dark-decoration); }
 .legacy-conversation.theme-dark { color-scheme:dark; }
 .legacy-conversation.theme-dark input:not([role=switch]),.legacy-conversation.theme-dark select,.legacy-conversation.theme-dark textarea { background:var(--panel);color:var(--ink);border-color:var(--line); }
 .legacy-conversation.theme-contrast { --code-ink:var(--fg-default);--code-added:var(--fg-default);--code-deleted:var(--fg-default);--code-add-bg:transparent;--code-del-bg:transparent; }
-.legacy-conversation.theme-contrast .source-syntax-token { color:var(--ink); }
+:root[data-theme="contrast"] .source-syntax-token,
+.legacy-conversation.theme-contrast .source-syntax-token { color:var(--fg-default); }
 .legacy-conversation .added { color:var(--code-added); }
 .legacy-conversation .deleted { color:var(--code-deleted); }
 .legacy-conversation .inline-code-file { border:1px solid var(--border-hairline);border-radius:var(--radius-lg);overflow:hidden;margin:8px 0;background:var(--bg-surface);box-shadow:var(--shadow-xs); }
@@ -88,7 +91,7 @@
 }
 @media(forced-colors:active) {
  .legacy-conversation .source-code-table .addition,.legacy-conversation .source-code-table .deletion { background:Canvas;color:CanvasText; }
- .legacy-conversation .source-syntax-token { color:CanvasText; }
+ :root .source-syntax-token,:root[data-theme] .source-syntax-token,.legacy-conversation .source-syntax-token { color:CanvasText; }
 }
 
 .shared-settings { position:fixed;inset:0;z-index:var(--z-tooltip);pointer-events:none; }
@@ -102,24 +105,24 @@
 .tool-handoff-dialog pre { white-space:pre-wrap;overflow-wrap:anywhere;max-height:50vh;overflow:auto;padding:var(--space-3);border:1px solid var(--border-hairline);border-radius:var(--radius-md);background:var(--bg-code);font-family:var(--font-mono);font-size:var(--text-xs); }
 .tool-handoff-dialog label { display:block;margin:12px 0; }
 
-:where(.legacy-conversation,.conversation-timeline) {
+:where(.legacy-conversation,.conversation-timeline,.message-reading) {
   --code-font:var(--font-mono);
   --code-size:var(--app-code-size,13px);
   --code-surface:var(--bg-code);
   --code-border:var(--border-hairline);
 }
 .legacy-conversation .source-code-table { font-family:var(--code-font);font-size:var(--code-size); }
-.conversation-timeline :not(pre):not(a)>code,.legacy-conversation .md :not(pre):not(a)>code {
+.conversation-timeline :not(pre):not(a):not(.message-inline-video-approval)>code,.legacy-conversation .md :not(pre):not(a):not(.message-inline-video-approval)>code {
   font-family:var(--font-mono);font-size:var(--text-xs);font-variant-ligatures:none;line-height:1.45;
   background:var(--code-inline-bg);color:var(--code-inline-fg);
   border:1px solid var(--code-inline-border);
   padding:1px 6px;margin:0 2px;border-radius:var(--radius-sm);overflow-wrap:anywhere;box-decoration-break:clone;
 }
 .message-code-block {
-  container-type:inline-size;
   margin-block:1em;min-width:0;max-width:100%;overflow:clip;
   border:1px solid var(--border-hairline);border-radius:var(--radius-lg);
-  background:var(--bg-code);color:inherit;box-shadow:var(--shadow-xs);
+  background:var(--bg-code);color:var(--fg-default);box-shadow:var(--shadow-xs);
+  text-align:start;
 }
 .message-code-toolbar {
   position:sticky;top:0;z-index:var(--z-sticky);
@@ -128,6 +131,7 @@
   backdrop-filter:blur(8px);
   border-bottom:1px solid var(--border-hairline);
   color:var(--fg-muted);font-size:var(--text-xs);font-weight:500;
+  user-select:none;-webkit-user-select:none;
 }
 .message-code-toolbar > span { flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }
 .message-code-toolbar button {
@@ -138,18 +142,24 @@
 .message-code-toolbar button:hover:not([data-copied="true"]) { background:var(--bg-hover);color:var(--fg-default); }
 .message-code-toolbar button[aria-pressed="true"] { background:var(--bg-selected);color:var(--accent-text); }
 .message-code-scroll {
-  max-height:clamp(10rem,56.25cqw,26rem);overflow:auto;
+  max-height:clamp(10rem,42vh,26rem);overflow:auto;
   /* 内层代码块滚到底后要把滚动交还正文，contain 会把用户卡在内层。 */
   overscroll-behavior:auto;scrollbar-width:thin;
+  user-select:text;-webkit-user-select:text;
 }
-.message-code-block .message-code-scroll pre {
+:is(.message-code-block,.message-md-source) .message-code-scroll pre {
   margin:0;padding:6px 12px 12px;max-height:none;overflow:visible;border:0;
-  border-radius:0;background:none;color:inherit;box-shadow:none;
+  border-radius:0;background:transparent;color:inherit;box-shadow:none;
   font:var(--code-size,12px)/max(1.5em,20px) var(--code-font,monospace);
   white-space:pre;tab-size:4;
 }
-.message-code-block .message-code-scroll.wrap pre { white-space:pre-wrap;overflow-wrap:anywhere; }
-.message-code-block .message-code-scroll pre>code { font:inherit;background:none;color:inherit;border:0;padding:0;white-space:inherit; }
+:is(.message-code-block,.message-md-source) .message-code-scroll.wrap pre { white-space:pre-wrap;overflow-wrap:anywhere; }
+:is(.message-code-block,.message-md-source) .message-code-scroll pre>code,
+.message-reading pre>code,
+.legacy-conversation .msg .body pre>code {
+  display:block;font:inherit;background:transparent;color:inherit;border:0;border-radius:0;margin:0;padding:0;white-space:inherit;
+  user-select:text;-webkit-user-select:text;
+}
 
 .legacy-conversation .inline-code-scroll { overscroll-behavior:auto;scrollbar-width:thin;max-height:16rem; }
 .legacy-conversation .inline-code-file .code-line-number:hover,

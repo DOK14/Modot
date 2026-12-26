@@ -209,9 +209,6 @@
      但我们的正文已经 14.5px，13px 的标题反而更小 —— 用户：「正文的格式也该严格对齐
      workbuddy 这种标题类文本字号和醒目处理」。⇒ 加粗 + 比正文大 + 上面留白。
      段与段之间靠 margin 拉开，行内仍保持 22px（同段行距不变）。 */
-:where(.legacy-conversation):is(.md h1), :where(.legacy-conversation) :is(.md h1){font-size:var(--text-lg)}
-:where(.legacy-conversation):is(.md h2), :where(.legacy-conversation) :is(.md h2){font-size:var(--text-lg)}
-:where(.legacy-conversation):is(.md h3,.md h4), :where(.legacy-conversation) :is(.md h3,.md h4){font-size:var(--text-lg)}
 :where(.legacy-conversation):is(.md code), :where(.legacy-conversation) :is(.md code){font-size:var(--text-xs)}
 :where(.legacy-conversation):is(.md table), :where(.legacy-conversation) :is(.md table){font-size:var(--text-sm)}
 :where(.legacy-conversation):is(.md th), :where(.legacy-conversation) :is(.md th){font-size:var(--text-xs)}

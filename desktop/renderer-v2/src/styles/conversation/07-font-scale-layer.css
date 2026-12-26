@@ -8,7 +8,6 @@
 .legacy-conversation[data-theme="dark"] .benniblock,
 .legacy-conversation[data-theme="dark"] .bennihead){color:var(--ink-2)}
 :where(.legacy-conversation):is(.legacy-conversation[data-theme="dark"] .bennihead), :where(.legacy-conversation) :is(.legacy-conversation[data-theme="dark"] .bennihead){color:var(--benni)}
-:where(.legacy-conversation):is(.legacy-conversation[data-theme="dark"] .msg .body :not(pre):not(a) > code), :where(.legacy-conversation) :is(.legacy-conversation[data-theme="dark"] .msg .body :not(pre):not(a) > code){color:var(--code-inline-fg)}
 /* ── 正在做什么（2026-10-28）：一条**不用点开**就能看见的当前动作。
    过程卡是折叠的、思考块只写"思考中"，所以"它在读哪个文件、跑哪条命令"
    得有自己固定的一行。动词加粗主色、对象等宽、意图附在最后。 ── */

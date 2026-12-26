@@ -67,6 +67,8 @@
 .vp-loading-text {
   font-size: var(--text-xs);
   color: var(--fg-muted);
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .vp-error-stage {
@@ -95,6 +97,8 @@
   font-size: var(--text-2xs);
   color: var(--fg-muted);
   overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .vp-error-actions {
@@ -104,6 +108,8 @@
   flex-wrap: wrap;
   gap: var(--space-1_5);
   margin-top: var(--space-1);
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 /* 非遮挡紧凑控制与元数据增强栏（位于视频画面下方） */
@@ -118,6 +124,12 @@
   border-radius: var(--radius-md);
   background: var(--bg-surface);
   min-width: 0;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.vp-bar :is(button, select, option) {
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .vp-meta {
@@ -182,6 +194,8 @@
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .vp-rate-select:hover:not(:disabled),
@@ -225,6 +239,8 @@
   line-height: 1;
   white-space: nowrap;
   cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
   transition:
     background-color var(--dur-fast) var(--ease-standard),
     border-color var(--dur-fast) var(--ease-standard),
@@ -339,6 +355,8 @@
   border-radius: var(--radius-xl);
   background: color-mix(in srgb, var(--bg-surface-raised) 94%, transparent);
   box-shadow: var(--shadow-lg);
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .vp-lightbox-name {
