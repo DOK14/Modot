@@ -70,8 +70,11 @@ _DANGEROUS_SHELL_RE = re.compile(
 
 
 def installed_plugins():
-    from . import plugins
-    return plugins.state()["plugins"]
+    from . import host_mcp, plugins
+    merged = dict(plugins.state()["plugins"])
+    for rec in host_mcp.plugin_records():
+        merged[rec["id"]] = rec
+    return merged
 
 
 def expire(row, installed=installed_plugins):

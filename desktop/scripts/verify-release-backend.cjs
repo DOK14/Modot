@@ -20,7 +20,7 @@ function verifyReleaseBackend(resourceRoot, interpreter, { extraLoopModules = []
   Object.assign(env, { HARNESS_APP: backend, HARNESS_DATA: profile });
   const loopModules = [
     "approval_presenter",
-    "archived_conversations", "commands", "context_manager", "context_view", "conversation_recovery", "history_groups", "input_budget", "session_folders",
+    "archived_conversations", "commands", "context_manager", "context_view", "conversation_recovery", "history_groups", "host_mcp", "input_budget", "session_folders",
     "desktop_backend", "desktop_coop", "desktop_cursor", "desktop_ocr", "desktop_tools",
     "atlas_annotations", "atlas_observations", "atlas_shared", "atlas_sidecar", "native_atlas", "native_atlas_preview",
     "media_stream", "turn_rewind",

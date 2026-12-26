@@ -864,7 +864,7 @@ def dispatch_mcp_call(auth_ctx: dict[str, Any], body: dict[str, Any], sv) -> dic
             return tool_obj.fn(**call_args)
 
         if tool_name == "modot_inspect_plugin_tools":
-            from .. import plugin_runtime, plugins
+            from .. import host_mcp, plugin_runtime, plugins
             pid = str(args.get("plugin_id") or "").strip()
             srv = str(args.get("server") or "").strip()
             q_kw = str(args.get("query") or "").strip().lower()
@@ -894,6 +894,33 @@ def dispatch_mcp_call(auth_ctx: dict[str, Any], body: dict[str, Any], sv) -> dic
                         "skillCount": len(meta.get("skills") or []),
                         "servers": servers,
                     })
+                for h_rec in host_mcp.plugin_records():
+                    h_id = str(h_rec.get("id") or "")
+                    h_servers = [s.get("name") for s in (h_rec.get("servers") or []) if isinstance(s, dict) and s.get("name")]
+                    h_name = str(h_rec.get("name") or h_id)
+                    h_instr = str(h_rec.get("instructions") or "").strip()
+                    if q_kw and q_kw not in f"{h_id} {h_name} {' '.join(h_servers)} {h_instr}".lower():
+                        continue
+                    enabled_for_turn = False
+                    try:
+                        plugins.authorized(conv_id, h_id, "remoteEnabled")
+                        enabled_for_turn = True
+                    except Exception:
+                        enabled_for_turn = False
+                    h_row: dict[str, Any] = {
+                        "pluginId": h_id,
+                        "name": h_name,
+                        "remoteEnabled": True,
+                        "writeEnabled": bool(h_rec.get("writeEnabled")),
+                        "enabledForTurn": enabled_for_turn,
+                        "skillsEnabled": False,
+                        "skillCount": 0,
+                        "servers": h_servers,
+                        "hostManaged": True,
+                    }
+                    if h_instr:
+                        h_row["instructions"] = h_instr
+                    listed.append(h_row)
                 return {
                     "ok": True,
                     "count": len(listed),
@@ -901,7 +928,7 @@ def dispatch_mcp_call(auth_ctx: dict[str, Any], body: dict[str, Any], sv) -> dic
                     "hint": "传入 plugin_id（及可选 server）即可查看该插件下的具体 MCP 工具与 schema_hash；查看本地或插件技能请调 modot_list_skills。",
                 }
             if not srv:
-                meta = (plugins.state().get("plugins") or {}).get(pid) or {}
+                meta = (plugins.state().get("plugins") or {}).get(pid) or host_mcp.get_plugin_record(pid) or {}
                 servers = [s.get("name") for s in (meta.get("servers") or []) if isinstance(s, dict) and s.get("name")]
                 if not servers:
                     return {"ok": False, "code": "plugin_no_server", "error": f"插件 {pid} 未声明可用 MCP 服务"}
@@ -915,14 +942,14 @@ def dispatch_mcp_call(auth_ctx: dict[str, Any], body: dict[str, Any], sv) -> dic
             return dict(res, ok=True) if isinstance(res, dict) else {"ok": True, "result": res}
 
         if tool_name == "modot_call_plugin_tool":
-            from .. import plugin_runtime, plugins
+            from .. import host_mcp, plugin_runtime, plugins
             pid = str(args.get("plugin_id") or "").strip()
             t_name = str(args.get("tool") or "").strip()
             srv = str(args.get("server") or "").strip()
             shash = str(args.get("schema_hash") or "").strip()
             t_args = args.get("arguments") if isinstance(args.get("arguments"), dict) else {}
             if not srv:
-                meta = (plugins.state().get("plugins") or {}).get(pid) or {}
+                meta = (plugins.state().get("plugins") or {}).get(pid) or host_mcp.get_plugin_record(pid) or {}
                 servers = [s.get("name") for s in (meta.get("servers") or []) if isinstance(s, dict) and s.get("name")]
                 if not servers:
                     return {"ok": False, "code": "plugin_no_server", "error": f"插件 {pid} 未找到可用 MCP 服务"}
