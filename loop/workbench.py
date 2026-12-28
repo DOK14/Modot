@@ -2043,7 +2043,7 @@ def _dispatch_route(method, path, query, body, sv):
             notice='自有进程与检查回执已收齐' if complete else '仍有终态回执未确认；保留未知状态，不重放原操作')
         if receipt_read_error is not None:
             reply.update(checkReceiptReadError=receipt_read_error, notice='无法核对全部后台检查回执')
-        if body.get("shutdownServer") is True:
+        if body.get("shutdownServer") is True or body.get("action") == "shutdown":
             requester = getattr(sv, "_request_shutdown", None)
             reply["serverShuttingDown"] = bool(requester()) if callable(requester) else False
         return 200, reply

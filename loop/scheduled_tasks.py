@@ -14,22 +14,53 @@ import uuid
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import operations, permissions, runtime as RT, scheduled_execution, workbench as W
-from .filelock import FileLock
+from .filelock import FileLock, atomic_json, read_text
 
 IN_FLIGHT_SQL = "('queued','dispatching','running','waiting','unknown')"
+ACTIVE_SERIAL_SQL = "('dispatching','running','waiting','unknown')"
 HARD_ACTIVE_SQL = "('queued','dispatching','running')"
 TERMINAL_RUN_STATES = frozenset({"completed", "failed", "skipped", "missed", "stopped"})
+OUTCOME_TERMINAL_STATES = frozenset({"completed", "failed", "stopped"})
 UNRESOLVED_DISPATCH_STATES = frozenset({"sending", "unknown"})
 UNRESOLVED_RUN_STATES = frozenset({"dispatching", "unknown"})
 POLL_SECONDS = 0.5
 DISPATCH_GRACE_SECONDS = 8
 DISPATCH_IN_FLIGHT_GRACE_SECONDS = 30.0
 FORCE_STOP_TIMEOUT_SECONDS = 5.0
+MAX_QUEUED_EVENTS_PER_PLAN = 8
+EVENT_GUARD_CONTEXT_FILENAME = "event-guard-context.json"
+MCP_CALL_LEDGER_FILENAME = "mcp-call-ledger.json"
 EVENT_TOPIC_RE = re.compile(r"[A-Za-z0-9._:/-]+")
 EVENT_ID_RE = re.compile(r"[A-Za-z0-9._:/+@=-]{1,128}")
 EVENT_PAYLOAD_MAX_BYTES = 32 * 1024
 EVENT_TRIGGERS_MAX_ROWS = 2000
 EVENT_IN_PROGRESS_TTL_SECONDS = 60.0
+_WAIT_SLOT_CAUSES = frozenset({
+    "concurrency_rejected",
+    "capacity_full",
+    "slot_full",
+    "busy",
+    "backpressure",
+    "slot_limit",
+})
+_DEGRADED_CAUSES = frozenset({
+    "product_unregistered",
+    "unregistered_target",
+    "invalid_target",
+    "network_nas_outage",
+    "network_outage",
+    "disk_pressure",
+    "service_unavailable",
+    "unavailable",
+    "target_unavailable_write_blocked",
+    "unregistered_target_write_blocked",
+})
+_EVENT_GUARDRAILS_BLOCK = "\n".join([
+    "[事件驱动执行约束]",
+    "1. 单轮禁止更换幂等键重试写操作：若任意写/派发工具返回并发/容量/空位已满、前置条件不满足、目标不可用或目标未注册等拒单，本轮严禁更换 requestKey / idempotencyKey 或重复调用同一写工具，应直接汇总当前状态并干净结束本轮。",
+    "2. 不可用状态的降级排查与占槽核对：若事件载荷表明 targetAvailable=false（available=false）或状态查询工具报错/返回 available=false，切勿在第一步直接退出，也不要假定空闲而强行发起写操作；应调用可用的只读诊断工具（如告警、失败记录、目录/产品清单、隔离/挂起列表等）收集证据，给出根因与人工修复建议后干净结束。即便 available=true，只要 unclosed > 0，在写操作前也必须先通过只读工具核实当前占槽与在途任务情况。",
+    "3. 正式参数显式传参及目录核对：调用正式写/派发工具前，先通过只读目录/可用项工具核对目标是否已注册且可用，并按计划说明显式传入必需的限额/配额/批次参数，严禁省略参数而退化为探测默认值。",
+])
 _ACTIVE_DISPATCH_LOCK = threading.Lock()
 _ACTIVE_DISPATCH_RUN_IDS = set()
 LOG = logging.getLogger(__name__)
@@ -717,21 +748,29 @@ def _run(db, plan_id, run_id):
     return json.loads(record[0])
 
 
+def _run_by_id(db, run_id):
+    record = db.execute("SELECT data FROM runs WHERE id=?", (run_id,)).fetchone()
+    if not record:
+        raise W.Problem("schedule_run_not_found", "运行记录不存在", 404)
+    return json.loads(record[0])
+
+
 def _by_trigger(db, plan_id, key):
     record = db.execute("SELECT data FROM runs WHERE plan_id=? AND trigger_key=?", (plan_id, key)).fetchone()
     return json.loads(record[0]) if record else None
 
 
 def _new_run(db, plan, key, source, *, scheduled_at=None, missed_id=None, missed=False,
-             event_block=None, event_meta=None):
+             event_block=None, event_meta=None, event_guard_context=None, queue_on_busy=False):
     existing = _by_trigger(db, plan["id"], key)
     if existing is not None:
         return existing
-    busy = db.execute(f"SELECT id FROM runs WHERE plan_id=? AND state IN {IN_FLIGHT_SQL} LIMIT 1",
+    busy = db.execute(f"SELECT id FROM runs WHERE plan_id=? AND state IN {IN_FLIGHT_SQL} ORDER BY seq ASC LIMIT 1",
                       (plan["id"],)).fetchone()
     now = time.time()
+    run_id = uuid.uuid4().hex
     record = dict(
-        id=uuid.uuid4().hex, planId=plan["id"], planRevision=plan["revision"], plan=plan,
+        id=run_id, planId=plan["id"], planRevision=plan["revision"], plan=plan,
         source=source, scheduledAt=scheduled_at, missedRunId=missed_id, triggeredAt=now,
         startedAt=None, endedAt=None, conversationId=None, runId=None, activeRunId=None,
         dispatchReceiptId=None, dispatchState="queued", state="queued", reasonCode=None, reason=None,
@@ -741,19 +780,30 @@ def _new_run(db, plan, key, source, *, scheduled_at=None, missed_id=None, missed
         record["eventBlock"] = event_block
     if event_meta:
         record["eventMeta"] = event_meta
+    if isinstance(event_guard_context, dict):
+        record["eventGuardContext"] = dict(event_guard_context, scheduledRunId=run_id)
     if missed:
         record.update(state="missed", dispatchState="not_dispatched", endedAt=now,
                       reasonCode="service_unavailable", reason="到点时本地服务未及时运行，等待手动补跑")
     elif busy:
-        record.update(state="skipped", dispatchState="not_dispatched", endedAt=now,
-                      reasonCode="overlap", reason="同一计划已有在途或待核对的运行",
-                      blockingRunId=busy[0])
+        queued_count = 0
+        if queue_on_busy:
+            queued_count = db.execute(
+                "SELECT COUNT(*) FROM runs WHERE plan_id=? AND state='queued'",
+                (plan["id"],),
+            ).fetchone()[0]
+        if queue_on_busy and queued_count < MAX_QUEUED_EVENTS_PER_PLAN:
+            record.update(state="queued", dispatchState="queued", queuedBehindRunId=busy[0])
+        else:
+            record.update(state="skipped", dispatchState="not_dispatched", endedAt=now,
+                          reasonCode="overlap", reason="同一计划已有在途或待核对的运行",
+                          blockingRunId=busy[0])
     db.execute("INSERT INTO runs(id,plan_id,trigger_key,state,data) VALUES(?,?,?,?,?)",
                (record["id"], plan["id"], key, record["state"], json.dumps(record, ensure_ascii=False)))
     return record
 
 
-def _history(db, plan_id, query):
+def _history(db, plan_id, query, *, sv=None):
     cursor = (query.get("cursor") or [""])[0]
     limit = (query.get("limit") or ["20"])[0]
     if not re.fullmatch(r"[0-9]{1,2}", limit) or not 1 <= int(limit) <= 50:
@@ -768,7 +818,7 @@ def _history(db, plan_id, query):
     else:
         rows = db.execute("SELECT seq,data FROM runs WHERE plan_id=? ORDER BY seq DESC LIMIT ?",
                           (plan_id, count + 1)).fetchall()
-    return dict(runs=[json.loads(row["data"]) for row in rows[:count]],
+    return dict(runs=[_enrich_run_record(json.loads(row["data"]), sv) for row in rows[:count]],
                 nextCursor=f"{plan_id}:{rows[count - 1]['seq']}" if len(rows) > count else None)
 
 
@@ -846,8 +896,343 @@ def _run_had_approval_expired(directory, run_id, checkpoint=None):
     return False
 
 
+def _read_json_dict(path):
+    if not path:
+        return None
+    p = Path(path)
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(read_text(p))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _clean_short_str(value, limit=500):
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    return cleaned[:limit]
+
+
+def _extract_event_guard_fields(payload):
+    result = dict(
+        failureCause=None,
+        stationAvailable=None,
+        statusError=None,
+        unclosed=None,
+        targetName=None,
+    )
+    if not isinstance(payload, dict):
+        return result
+    nested_event = payload.get("event") if isinstance(payload.get("event"), dict) else {}
+    nested_station = payload.get("station") if isinstance(payload.get("station"), dict) else None
+    nested_status = payload.get("status") if isinstance(payload.get("status"), dict) else None
+
+    for container in (nested_event, payload, nested_station, nested_status):
+        if not isinstance(container, dict):
+            continue
+        for key in ("failureCause", "failure_cause"):
+            val = _clean_short_str(container.get(key), limit=120)
+            if val is not None:
+                result["failureCause"] = val
+                break
+        if result["failureCause"] is not None:
+            break
+
+    for container, keys in (
+        (nested_station, ("available",)),
+        (nested_status, ("available",)),
+        (payload, ("targetAvailable", "stationAvailable", "available")),
+    ):
+        if not isinstance(container, dict):
+            continue
+        for key in keys:
+            raw = container.get(key)
+            if type(raw) is bool:
+                result["stationAvailable"] = raw
+                break
+        if result["stationAvailable"] is not None:
+            break
+
+    for container, keys in (
+        (nested_station, ("error", "statusError", "status_error")),
+        (nested_status, ("error", "statusError", "status_error")),
+        (payload, ("statusError", "status_error")),
+    ):
+        if not isinstance(container, dict):
+            continue
+        for key in keys:
+            val = _clean_short_str(container.get(key), limit=500)
+            if val is not None:
+                result["statusError"] = val
+                break
+        if result["statusError"] is not None:
+            break
+
+    for container in (nested_station, nested_status, payload):
+        if not isinstance(container, dict):
+            continue
+        raw = container.get("unclosed")
+        if type(raw) is int:
+            result["unclosed"] = raw
+            break
+
+    target_keys = (
+        "targetName", "target_name", "itemName", "item_name",
+        "productName", "product_name", "product", "target",
+    )
+    for container in (nested_event, payload):
+        if not isinstance(container, dict):
+            continue
+        for key in target_keys:
+            raw = container.get(key)
+            if isinstance(raw, dict):
+                raw = raw.get("name")
+            val = _clean_short_str(raw, limit=200)
+            if val is not None:
+                result["targetName"] = val
+                break
+        if result["targetName"] is not None:
+            break
+
+    return result
+
+
+def _build_event_guard_context(*, scheduled_run_id=None, run_id=None, event_name=None, event_id=None, payload=None):
+    fields = _extract_event_guard_fields(payload)
+    return dict(
+        version=1,
+        scheduledRunId=scheduled_run_id,
+        runId=run_id,
+        event=event_name,
+        eventId=event_id,
+        failureCause=fields["failureCause"],
+        stationAvailable=fields["stationAvailable"],
+        statusError=fields["statusError"],
+        unclosed=fields["unclosed"],
+        targetName=fields["targetName"],
+        writtenAt=time.time(),
+    )
+
+
+def _write_event_guard_context(directory, context):
+    if not directory or not isinstance(context, dict):
+        return
+    run_dir = Path(directory)
+    if not run_dir.is_dir():
+        return
+    try:
+        atomic_json(run_dir / EVENT_GUARD_CONTEXT_FILENAME, context)
+    except OSError as error:
+        LOG.warning("Unable to persist event guard context (%s)", type(error).__name__)
+
+
+def _bind_event_guard_context_run_id(directory, *, scheduled_run_id=None, run_id=None, base_context=None):
+    if not directory or not run_id:
+        return
+    run_dir = Path(directory)
+    if not run_dir.is_dir():
+        return
+    existing = _read_json_dict(run_dir / EVENT_GUARD_CONTEXT_FILENAME)
+    context = None
+    if isinstance(existing, dict) and (
+        (scheduled_run_id is not None and existing.get("scheduledRunId") == scheduled_run_id)
+        or (scheduled_run_id is None and existing.get("runId") is None)
+    ):
+        context = dict(existing)
+    elif isinstance(base_context, dict):
+        context = dict(base_context)
+    if context is None:
+        return
+    context["runId"] = run_id
+    if scheduled_run_id is not None:
+        context["scheduledRunId"] = scheduled_run_id
+    context["writtenAt"] = time.time()
+    _write_event_guard_context(run_dir, context)
+
+
+def _cleanup_unbound_event_guard_context(directory, *, scheduled_run_id=None):
+    if not directory:
+        return
+    ctx_path = Path(directory) / EVENT_GUARD_CONTEXT_FILENAME
+    existing = _read_json_dict(ctx_path)
+    if not isinstance(existing, dict) or existing.get("runId") is not None:
+        return
+    if scheduled_run_id is not None and existing.get("scheduledRunId") != scheduled_run_id:
+        return
+    try:
+        ctx_path.unlink()
+    except OSError:
+        pass
+
+
+def _compute_run_outcome_summary(directory, record):
+    """Derive optional read-only disposition/outcome metadata for a terminal run without mutating state."""
+    if not isinstance(record, dict) or record.get("state") not in OUTCOME_TERMINAL_STATES:
+        return {}
+    run_dir = Path(directory) if directory else None
+    native_ids = {
+        x.strip()
+        for x in (record.get("activeRunId"), record.get("runId"))
+        if isinstance(x, str) and x.strip()
+    }
+    sched_id = record.get("id")
+
+    ledger = None
+    if run_dir is not None and native_ids:
+        raw_ledger = _read_json_dict(run_dir / MCP_CALL_LEDGER_FILENAME)
+        if isinstance(raw_ledger, dict) and raw_ledger.get("runId") in native_ids:
+            ledger = raw_ledger
+
+    event_ctx = dict(record["eventGuardContext"]) if isinstance(record.get("eventGuardContext"), dict) else None
+    if run_dir is not None:
+        disk_ctx = _read_json_dict(run_dir / EVENT_GUARD_CONTEXT_FILENAME)
+        if isinstance(disk_ctx, dict) and (
+            (sched_id and disk_ctx.get("scheduledRunId") == sched_id)
+            or (native_ids and disk_ctx.get("runId") in native_ids)
+        ):
+            if event_ctx is None:
+                event_ctx = dict(disk_ctx)
+            else:
+                merged = dict(event_ctx)
+                for k, v in disk_ctx.items():
+                    if v is not None:
+                        merged[k] = v
+                event_ctx = merged
+
+    calls = [c for c in ((ledger or {}).get("calls") or []) if isinstance(c, dict)]
+    blocked_bp = (
+        ledger.get("blockedBackpressure")
+        if isinstance(ledger, dict) and isinstance(ledger.get("blockedBackpressure"), dict)
+        else {}
+    )
+    last_status_available = (
+        ledger.get("lastStatusAvailable")
+        if isinstance(ledger, dict) and type(ledger.get("lastStatusAvailable")) is bool
+        else None
+    )
+    station_available = (
+        event_ctx.get("stationAvailable")
+        if isinstance(event_ctx, dict) and type(event_ctx.get("stationAvailable")) is bool
+        else None
+    )
+    failure_cause = str((event_ctx or {}).get("failureCause") or "").strip().lower()
+    status_error = _clean_short_str((event_ctx or {}).get("statusError"), limit=200)
+
+    mutating_ok = [
+        c for c in calls
+        if c.get("readonly") is False and c.get("ok") is True and not c.get("blocked")
+    ]
+    dispatched_batch_ids = []
+    seen_batches = set()
+    for call in mutating_ok:
+        candidates = []
+        raw_list = call.get("extractedBatchIds")
+        if isinstance(raw_list, list):
+            candidates.extend(raw_list)
+        for key in ("batchId", "batch_id"):
+            if call.get(key) is not None:
+                candidates.append(call.get(key))
+        for raw_bid in candidates:
+            bid = _clean_short_str(raw_bid, limit=120)
+            if bid and bid not in seen_batches:
+                seen_batches.add(bid)
+                dispatched_batch_ids.append(bid)
+
+    bp_kinds = {
+        str(v.get("kind") or "").strip().lower()
+        for v in blocked_bp.values()
+        if isinstance(v, dict) and v.get("kind")
+    }
+    call_rejection_kinds = {
+        str(c.get("rejectionKind") or "").strip().lower()
+        for c in calls
+        if c.get("rejectionKind")
+    }
+    has_backpressure_block = "mutating_tool_backpressure_blocked" in call_rejection_kinds
+    has_wait_slot = bool(
+        failure_cause in _WAIT_SLOT_CAUSES
+        or (bp_kinds & _WAIT_SLOT_CAUSES)
+        or (call_rejection_kinds & _WAIT_SLOT_CAUSES)
+        or (has_backpressure_block and not (bp_kinds & _DEGRADED_CAUSES))
+    )
+    has_degraded = bool(
+        last_status_available is False
+        or (station_available is False and last_status_available is not True)
+        or failure_cause in _DEGRADED_CAUSES
+        or (bp_kinds & _DEGRADED_CAUSES)
+        or (call_rejection_kinds & _DEGRADED_CAUSES)
+    )
+    readonly_count = sum(1 for c in calls if c.get("readonly") is True)
+
+    if mutating_ok:
+        disposition = "dispatched"
+        if dispatched_batch_ids:
+            shown = ", ".join(dispatched_batch_ids[:5])
+            summary = f"已执行 {len(mutating_ok)} 次写操作并派发批次：{shown}"
+        else:
+            summary = f"已执行 {len(mutating_ok)} 次写操作"
+    elif has_wait_slot:
+        disposition = "wait_slot"
+        bp_reason = None
+        for v in blocked_bp.values():
+            if isinstance(v, dict):
+                bp_reason = _clean_short_str(v.get("reason"), limit=160)
+                if bp_reason:
+                    break
+        if bp_reason:
+            summary = f"检测到并发/空位受限，本轮未重发写操作（{bp_reason}）"
+        else:
+            summary = "检测到并发/空位受限，本轮未重发写操作，等待后续空位"
+    elif has_degraded:
+        disposition = "degraded_report"
+        hint = failure_cause or status_error or "target_unavailable"
+        summary = f"目标不可用或处于降级状态（{hint}），已完成只读排查（{readonly_count} 次只读调用）并中止写操作"
+    elif record.get("state") == "failed":
+        disposition = "error"
+        reason = _clean_short_str(record.get("reason") or record.get("reasonCode"), limit=200) or "运行失败"
+        summary = f"运行失败：{reason}"
+    else:
+        disposition = "no_action"
+        if readonly_count > 0:
+            summary = f"本轮已完成只读检查（{readonly_count} 次只读调用），未执行写操作"
+        else:
+            summary = "本轮已结束，未执行写操作"
+
+    return dict(
+        disposition=disposition,
+        dispatchedBatchIds=dispatched_batch_ids,
+        outcomeSummary=summary,
+    )
+
+
+def _enrich_run_record(record, sv=None):
+    if not isinstance(record, dict) or record.get("state") not in OUTCOME_TERMINAL_STATES:
+        return record
+    if record.get("disposition"):
+        return record
+    directory = _conversation_dir(record.get("conversationId"), sv)
+    outcome = _compute_run_outcome_summary(directory, record)
+    if not outcome:
+        return record
+    return dict(record, **outcome)
+
+
 def _execution_state(record, sv, handle):
     directory = sv._resolve_sid(record["conversationId"])
+    result = _execution_state_raw(record, sv, handle, directory)
+    if result and result.get("state") in OUTCOME_TERMINAL_STATES and "disposition" not in result:
+        outcome = _compute_run_outcome_summary(directory, dict(record, **result))
+        if outcome:
+            result = dict(result, **outcome)
+    return result
+
+
+def _execution_state_raw(record, sv, handle, directory):
     if not directory:
         return _unknown("schedule_conversation_missing", "原运行会话不可用，保留分派回执待核对")
     runtime = RT.status(directory)
@@ -1144,6 +1529,13 @@ def _reconcile_dispatch_record(
             )
         if r_state == "completed":
             if matched and response.get("runId"):
+                if record.get("source") == "event" or isinstance(record.get("eventGuardContext"), dict):
+                    _bind_event_guard_context_run_id(
+                        _conversation_dir(conv_id, sv),
+                        scheduled_run_id=record["id"],
+                        run_id=response["runId"],
+                        base_context=record.get("eventGuardContext"),
+                    )
                 return _save_dispatch_transition(
                     record,
                     conversationId=conv_id,
@@ -1250,6 +1642,30 @@ def _dispatch_record(record, sv, *, register_handle=None, handles=None, lock_wor
             allow_pending_wait=True,
             expected_conv=ident,
         )
+    pre_directory = _conversation_dir(ident, sv)
+    is_event_run = record.get("source") == "event" or isinstance(record.get("eventGuardContext"), dict)
+    event_guard_ctx = None
+    if is_event_run:
+        if isinstance(record.get("eventGuardContext"), dict):
+            event_guard_ctx = dict(
+                record["eventGuardContext"],
+                version=1,
+                scheduledRunId=record["id"],
+                runId=None,
+                writtenAt=time.time(),
+            )
+        else:
+            meta = record.get("eventMeta") if isinstance(record.get("eventMeta"), dict) else {}
+            event_guard_ctx = _build_event_guard_context(
+                scheduled_run_id=record["id"],
+                run_id=None,
+                event_name=meta.get("event"),
+                event_id=meta.get("eventId"),
+                payload=None,
+            )
+        _write_event_guard_context(pre_directory, event_guard_ctx)
+    else:
+        _cleanup_unbound_event_guard_context(pre_directory)
     try:
         if lock_workbench:
             deadline = None
@@ -1273,6 +1689,8 @@ def _dispatch_record(record, sv, *, register_handle=None, handles=None, lock_wor
         status, response = error.status, dict(code=error.code, error=error.message)
     bound = dict(scheduledRunId=record["id"], conversationId=ident)
     if status >= 400:
+        if is_event_run:
+            _cleanup_unbound_event_guard_context(pre_directory, scheduled_run_id=record["id"])
         code = response.get("code", "schedule_launch_rejected")
         reason = response.get("error", "默认 L0 发送被拒绝")
         operations.finish(root, request_id, status, dict(bound, code=code, error=reason))
@@ -1280,10 +1698,19 @@ def _dispatch_record(record, sv, *, register_handle=None, handles=None, lock_wor
     directory = sv._resolve_sid(ident)
     runtime = RT.read(directory) if directory else {}
     if not runtime.get("run_id") or not response.get("pid") or runtime.get("pid") != response["pid"]:
+        if is_event_run:
+            _cleanup_unbound_event_guard_context(directory or pre_directory, scheduled_run_id=record["id"])
         operations.finish(root, request_id, 202, bound, state="unknown")
         return _save_dispatch_transition(record, dispatchState="unknown", **_unknown(
             "schedule_dispatch_unknown", "分派回执与实际运行身份无法核对"))
     run_id = runtime["run_id"]
+    if is_event_run:
+        _bind_event_guard_context_run_id(
+            directory or pre_directory,
+            scheduled_run_id=record["id"],
+            run_id=run_id,
+            base_context=event_guard_ctx,
+        )
     started = runtime.get("started_at")
     operations.finish(root, request_id, 200, dict(bound, runId=run_id, startedAt=started))
     procs = getattr(sv, "PROCS", None)
@@ -1365,6 +1792,12 @@ class Scheduler:
             self.worker.join(timeout=2)
 
     def _save(self, original, **changes):
+        if changes.get("state") in OUTCOME_TERMINAL_STATES and "disposition" not in changes:
+            conv_id = changes.get("conversationId") or original.get("conversationId")
+            directory = _conversation_dir(conv_id, self.sv)
+            outcome = _compute_run_outcome_summary(directory, dict(original, **changes))
+            if outcome:
+                changes = dict(changes, **outcome)
         _save_run_if_unchanged(original, **changes)
 
     def _observe(self, recover):
@@ -1428,7 +1861,17 @@ class Scheduler:
 
     def _take(self):
         with _database(write=True) as db:
-            row = db.execute("SELECT data FROM runs WHERE state='queued' ORDER BY seq LIMIT 1").fetchone()
+            row = db.execute(
+                f"""SELECT r.data FROM runs r
+                    WHERE r.state='queued'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM runs a
+                          WHERE a.plan_id = r.plan_id
+                            AND a.state IN {ACTIVE_SERIAL_SQL}
+                      )
+                    ORDER BY r.seq ASC
+                    LIMIT 1"""
+            ).fetchone()
             if not row:
                 return None
             record = json.loads(row[0])
@@ -1479,7 +1922,8 @@ class Scheduler:
             owner.release()
 
 
-def _format_event_block(header, *, event, event_id, source=None, message=None, payload=None):
+def _format_event_block(header, *, event, event_id, source=None, message=None, payload=None,
+                        include_guardrails=True):
     lines = [header, f"event: {event}"]
     if source:
         lines.append(f"source: {source}")
@@ -1487,11 +1931,26 @@ def _format_event_block(header, *, event, event_id, source=None, message=None, p
         lines.append(f"eventId: {event_id}")
     if message:
         lines.append(f"message: {message}")
+    if isinstance(payload, dict):
+        fields = _extract_event_guard_fields(payload)
+        if fields["failureCause"] is not None:
+            lines.append(f"failureCause: {fields['failureCause']}")
+        if fields["stationAvailable"] is not None:
+            lines.append(f"targetAvailable: {'true' if fields['stationAvailable'] else 'false'}")
+        if fields["statusError"] is not None:
+            lines.append(f"statusError: {fields['statusError']}")
+        if fields["unclosed"] is not None:
+            lines.append(f"unclosed: {fields['unclosed']}")
+        if fields["targetName"] is not None:
+            lines.append(f"targetName: {fields['targetName']}")
     if payload is not None:
         lines.append("payload:")
         lines.append("```json")
         lines.append(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
         lines.append("```")
+    if include_guardrails:
+        lines.append("")
+        lines.append(_EVENT_GUARDRAILS_BLOCK)
     return "\n".join(lines)
 
 
@@ -1499,7 +1958,7 @@ def _validate_event_trigger_body(body, *, fixed_plan_id=None):
     if not isinstance(body, dict):
         raise W.Problem("invalid_event", "事件触发请求体必须是 JSON 对象", 400)
     allowed = (
-        {"event", "eventId", "source", "message", "payload", "_request_id"}
+        {"event", "eventId", "source", "message", "payload", "mode", "_request_id"}
         if fixed_plan_id is not None
         else {"event", "eventId", "source", "conversationId", "planId", "message", "payload", "mode", "_request_id"}
     )
@@ -1565,9 +2024,14 @@ def _validate_event_trigger_body(body, *, fixed_plan_id=None):
         if len(encoded) > EVENT_PAYLOAD_MAX_BYTES:
             raise W.Problem("invalid_event_payload", "payload 序列化大小不能超过 32 KiB", 400)
 
-    mode = body.get("mode", "queued")
-    if mode not in ("queued", "steer", "interrupt_now"):
-        raise W.Problem("invalid_event", "mode 仅支持 queued、steer 或 interrupt_now", 400)
+    if "mode" in body:
+        mode = body.get("mode")
+        if mode not in ("queued", "steer", "interrupt_now"):
+            raise W.Problem("invalid_event", "mode 仅支持 queued、steer 或 interrupt_now", 400)
+        explicit_mode = mode
+    else:
+        mode = "queued"
+        explicit_mode = None
 
     return dict(
         event=event_name,
@@ -1578,6 +2042,7 @@ def _validate_event_trigger_body(body, *, fixed_plan_id=None):
         message=message_text,
         payload=payload,
         mode=mode,
+        explicit_mode=explicit_mode,
     )
 
 
@@ -1666,7 +2131,8 @@ def _broadcast_plan_mismatch(plan, broadcast_topic):
     return None
 
 
-def _dispatch_event_to_plan(plan_id, *, event_name, event_id, source, message, payload, sv, broadcast_topic=None):
+def _dispatch_event_to_plan(plan_id, *, event_name, event_id, source, message, payload, sv,
+                            broadcast_topic=None, explicit_mode=None):
     event_block = _format_event_block(
         "[外部事件触发]",
         event=event_name,
@@ -1676,6 +2142,14 @@ def _dispatch_event_to_plan(plan_id, *, event_name, event_id, source, message, p
         payload=payload,
     )
     event_meta = dict(event=event_name, eventId=event_id, source=source)
+    event_guard_context = _build_event_guard_context(
+        scheduled_run_id=None,
+        run_id=None,
+        event_name=event_name,
+        event_id=event_id,
+        payload=payload,
+    )
+    queue_on_busy = explicit_mode == "queued"
     key = f"event:{event_id}:{plan_id}"
     dispatched_id = None
     try:
@@ -1718,8 +2192,17 @@ def _dispatch_event_to_plan(plan_id, *, event_name, event_id, source, message, p
                     reason="收到新的外部事件触发，已自动结束此前非活跃等待记录",
                     skip_unresolved_dispatch=True,
                 )
-            record = _new_run(db, plan, key, "event", event_block=event_block, event_meta=event_meta)
-            should_dispatch = record["state"] == "queued"
+            record = _new_run(
+                db,
+                plan,
+                key,
+                "event",
+                event_block=event_block,
+                event_meta=event_meta,
+                event_guard_context=event_guard_context,
+                queue_on_busy=queue_on_busy,
+            )
+            should_dispatch = record["state"] == "queued" and not record.get("queuedBehindRunId")
             if should_dispatch:
                 # 先登记在途派发集合再落库为 dispatching，确保并发的 Scheduler._observe 绝不误判为 unknown。
                 dispatched_id = record["id"]
@@ -1756,6 +2239,8 @@ def _dispatch_event_to_plan(plan_id, *, event_name, event_id, source, message, p
         queued=record["state"] == "queued",
         state=record["state"],
     )
+    if record.get("queuedBehindRunId"):
+        entry["queuedBehindRunId"] = record["queuedBehindRunId"]
     if record.get("runId"):
         entry["runId"] = record["runId"]
     if record.get("state") in ("failed", "skipped", "unknown") and record.get("reason"):
@@ -1794,6 +2279,19 @@ def _dispatch_event_to_conversation(conversation_id, *, event_name, event_id, so
         mode=mode,
         _request_id=f"evt_{event_id}_{conversation_id}",
     )
+    pre_directory = _conversation_dir(conversation_id, sv)
+    wrote_guard_ctx = False
+    conv_guard_ctx = None
+    if pre_directory is not None and not _conversation_active(conversation_id, sv):
+        conv_guard_ctx = _build_event_guard_context(
+            scheduled_run_id=None,
+            run_id=None,
+            event_name=event_name,
+            event_id=event_id,
+            payload=payload,
+        )
+        _write_event_guard_context(pre_directory, conv_guard_ctx)
+        wrote_guard_ctx = True
     deadline = None
     try:
         while True:
@@ -1809,6 +2307,8 @@ def _dispatch_event_to_conversation(conversation_id, *, event_name, event_id, so
             if directory_wait is None or not W._wait_for_launch(directory_wait, deadline):
                 break
     except W.Problem as error:
+        if wrote_guard_ctx:
+            _cleanup_unbound_event_guard_context(pre_directory)
         return dict(
             kind="conversation",
             targetId=conversation_id,
@@ -1817,6 +2317,8 @@ def _dispatch_event_to_conversation(conversation_id, *, event_name, event_id, so
             error=error.message,
         )
     if status >= 400:
+        if wrote_guard_ctx:
+            _cleanup_unbound_event_guard_context(pre_directory)
         return dict(
             kind="conversation",
             targetId=conversation_id,
@@ -1830,6 +2332,15 @@ def _dispatch_event_to_conversation(conversation_id, *, event_name, event_id, so
         directory = _conversation_dir(conversation_id, sv)
         if directory:
             run_id = RT.read(directory).get("run_id")
+            if run_id and conv_guard_ctx is not None:
+                _bind_event_guard_context_run_id(
+                    directory,
+                    scheduled_run_id=None,
+                    run_id=run_id,
+                    base_context=conv_guard_ctx,
+                )
+    elif wrote_guard_ctx:
+        _cleanup_unbound_event_guard_context(pre_directory)
     entry = dict(
         kind="conversation",
         targetId=conversation_id,
@@ -1880,6 +2391,7 @@ def trigger_event(body, sv, *, fixed_plan_id=None):
                     message=params["message"],
                     payload=params["payload"],
                     sv=sv,
+                    explicit_mode=params["explicit_mode"],
                 )
             )
         if conv_id is not None:
@@ -1922,6 +2434,7 @@ def trigger_event(body, sv, *, fixed_plan_id=None):
                             payload=params["payload"],
                             sv=sv,
                             broadcast_topic=event_name,
+                            explicit_mode=params["explicit_mode"],
                         )
                     )
                 except W.Problem as error:
@@ -1970,6 +2483,8 @@ def route(method, parts, query, body, sv):
         with _database(method == "POST") as db:
             if not parts:
                 return 200, dict(plans=[_plan_view(_plan(row)) for row in db.execute("SELECT * FROM plans ORDER BY rowid DESC")])
+            if method == "GET" and len(parts) == 2 and parts[0] == "runs":
+                return 200, _enrich_run_record(_run_by_id(db, parts[1]), sv)
             plan = _get_plan(db, parts[0])
             if method == "POST" and "_binding" in plan:
                 raise W.Problem("schedule_binding_pending", "定时会话正在恢复，请刷新后再试", 409)
@@ -1993,9 +2508,9 @@ def route(method, parts, query, body, sv):
             if method == "POST" and tail in (["run-now"], ["catch-up"]):
                 return _human_trigger(db, plan, tail[0], body)
             if method == "GET" and tail == ["runs"]:
-                return 200, _history(db, plan["id"], query)
+                return 200, _history(db, plan["id"], query, sv=sv)
             if method == "GET" and len(tail) == 2 and tail[0] == "runs":
-                return 200, _run(db, plan["id"], tail[1])
+                return 200, _enrich_run_record(_run(db, plan["id"], tail[1]), sv)
             if method == "POST" and len(tail) == 3 and tail[0] == "runs" and tail[2] == "stop":
                 return 200, _request_stop(db, _run(db, plan["id"], tail[1]), body, sv)
     except sqlite3.Error as error:
@@ -2289,6 +2804,10 @@ def _agent_list(ident, args):
                 runId=r.get("runId"),
                 reasonCode=r.get("reasonCode"),
                 reason=r.get("reason"),
+                **({"queuedBehindRunId": r["queuedBehindRunId"]} if r.get("queuedBehindRunId") else {}),
+                **({"disposition": r["disposition"]} if r.get("disposition") else {}),
+                **({"dispatchedBatchIds": r["dispatchedBatchIds"]} if r.get("dispatchedBatchIds") is not None else {}),
+                **({"outcomeSummary": r["outcomeSummary"]} if r.get("outcomeSummary") else {}),
             )
             for r in (runs or [])
         ]

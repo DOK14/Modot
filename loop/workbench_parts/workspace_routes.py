@@ -347,7 +347,7 @@ def _host_lifecycle_route(method, parts, q, b, sv):
             return 200, _wb().lifecycle(sv)
         if b.get("confirm") is not True:
             raise _wb().Problem("confirmation", "需要明确结束工作台进程")
-        if b.get("shutdownServer") is True:
+        if b.get("shutdownServer") is True or b.get("action") == "shutdown":
             mark = getattr(sv, "_mark_shutting_down", None)
             if callable(mark):
                 mark()
