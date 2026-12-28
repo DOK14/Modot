@@ -2947,6 +2947,41 @@
         }
       }
     },
+    "ScheduledWaiting": {
+      "type": "object",
+      "required": [
+        "planId"
+      ],
+      "properties": {
+        "planId": {
+          "type": "string"
+        },
+        "runId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "activeRunId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reasonCode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
     "Conversation": {
       "type": "object",
       "required": [
@@ -2973,6 +3008,16 @@
         },
         "scheduledPlanId": {
           "type": "string"
+        },
+        "scheduledWaiting": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScheduledWaiting"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "archived": {
           "type": "boolean"
@@ -5019,6 +5064,239 @@
         },
         "version": {
           "$ref": "#/$defs/ArtifactVersion"
+        }
+      }
+    },
+    "ThreadEventsPage": {
+      "type": "object",
+      "required": [
+        "events",
+        "total"
+      ],
+      "properties": {
+        "events": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EventRow"
+          }
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "generation": {
+          "type": "string"
+        },
+        "next_offset": {
+          "type": "integer"
+        },
+        "has_more": {
+          "type": "boolean"
+        },
+        "next_after": {
+          "type": "number"
+        },
+        "first": {
+          "type": "number"
+        },
+        "gap": {
+          "type": "boolean"
+        },
+        "gapCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sequenceConflicts": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "catchingUp": {
+          "type": "boolean"
+        },
+        "historyNotice": {
+          "type": "string"
+        },
+        "pageClipped": {
+          "type": "boolean"
+        },
+        "returnedBytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "malformedCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "oversizedCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "verificationPending": {
+          "type": "boolean"
+        }
+      }
+    },
+    "RewindConflictItem": {
+      "type": "object",
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "rel": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "detail": {
+          "type": "string"
+        }
+      }
+    },
+    "RewindFileRollback": {
+      "type": "object",
+      "required": [
+        "status",
+        "restored",
+        "removed",
+        "skipped",
+        "warnings"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "rolled_back",
+            "no_changes",
+            "no_checkpoint",
+            "partial"
+          ]
+        },
+        "restored": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "removed": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "skipped": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "conflicts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RewindConflictItem"
+          }
+        }
+      }
+    },
+    "RewindReply": {
+      "type": "object",
+      "required": [
+        "ok"
+      ],
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "rewindId": {
+          "type": "string"
+        },
+        "restoredText": {
+          "type": "string"
+        },
+        "restoredAttachments": {
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "generation": {
+          "type": "string"
+        },
+        "remainingTurns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "stoppedRunning": {
+          "type": "boolean"
+        },
+        "cliSessionReset": {
+          "type": "boolean"
+        },
+        "cancelledQueued": {
+          "type": "boolean"
+        },
+        "fileRollback": {
+          "$ref": "#/$defs/RewindFileRollback"
+        }
+      }
+    },
+    "RewindUndoReply": {
+      "type": "object",
+      "required": [
+        "ok",
+        "rewindId"
+      ],
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "rewindId": {
+          "type": "string"
+        },
+        "generation": {
+          "type": "string"
+        },
+        "restoredFiles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "partial": {
+          "type": "boolean"
+        },
+        "retryable": {
+          "type": "boolean"
+        },
+        "conflicts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RewindConflictItem"
+          }
         }
       }
     },

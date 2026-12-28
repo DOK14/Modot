@@ -110,11 +110,21 @@ class CopilotAdapter(CliEngineAdapter):
             return events
         if etype in {"assistant.message_delta", "assistant.message", "message"}:
             txt = data.get("deltaContent") or data.get("delta") or data.get("content") or data.get("text") or ""
+            mid = str(data.get("messageId") or data.get("message_id") or data.get("id") or obj.get("messageId") or obj.get("id") or "").strip()
+            is_delta = etype.endswith("_delta")
+            is_snap = (not is_delta) and (bool(data.get("partial")) or str(data.get("mode") or "").strip().lower() == "snapshot")
             if txt:
-                is_delta = etype.endswith("_delta")
                 if is_delta:
                     self._streamed_text = True
-                events.append(ir_message(str(txt), delta=is_delta))
+                events.append(ir_message(
+                    str(txt),
+                    delta=is_delta,
+                    message_id=mid,
+                    mode=("delta" if is_delta else ("snapshot" if is_snap else "final")),
+                    completed=(False if (is_delta or is_snap) else True),
+                    stage=etype,
+                    seq=data.get("seq"),
+                ))
             return events
         if etype in {"tool.execution_start", "tool_use", "tool_call"}:
             tname = str(data.get("toolName") or data.get("name") or "tool")
@@ -146,7 +156,7 @@ class CopilotAdapter(CliEngineAdapter):
         if etype in {"result", "session.idle", "turn.completed"}:
             txt = data.get("result") or data.get("text") or ""
             if txt and not self._streamed_text:
-                events.append(ir_message(str(txt), delta=False))
+                events.append(ir_message(str(txt), delta=False, mode="final", completed=True, stage="turn_result"))
             usage = data.get("usage") if isinstance(data.get("usage"), dict) else None
             if usage:
                 events.append(ir_usage(

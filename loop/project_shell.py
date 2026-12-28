@@ -107,10 +107,12 @@ def _scan(root, hidden):
 
 
 class WorkspaceChanges:
-    def __init__(self, ws, staging, hidden):
+    def __init__(self, ws, staging, hidden, *, argv=None, imported_baselines=None):
         self.ws, self.staging, self.hidden = ws, staging, hidden
+        self.argv = list(argv) if isinstance(argv, (list, tuple)) else argv
         self.changes, self.folders, self.removed_folders = {}, set(), set()
         self.imported = set()
+        self.imported_baselines = dict(imported_baselines or {})
         self.started = time.time()
         self.root = Path(ws["path"])
         self.root_key = repository_staging._identity(io_path(self.root).lstat())
@@ -125,6 +127,7 @@ class WorkspaceChanges:
     def collect(self, root):
         # Runs after the OS job has stopped every descendant. Never read a live writer.
         import shutil
+        from .engines import workspace_diff as _WD_SH
         try:
             final, dirs = _scan(root, self.hidden)
         except W.Problem as error:
@@ -132,6 +135,24 @@ class WorkspaceChanges:
             return self.failure
         self.final = final
         self.folders, self.removed_folders = dirs - self.dirs, self.dirs - dirs
+        if self.argv:
+            try:
+                detected = _WD_SH.extract_copy_baselines_from_command(
+                    self.argv,
+                    root,
+                    before_files=self.base,
+                    turn_started_at=self.started,
+                )
+                for k_rel, k_val in detected.items():
+                    self.imported_baselines.setdefault(k_rel, k_val)
+            except Exception:
+                pass
+        ci_root = change_history._path_is_case_insensitive(str(root))
+        baseline_by_key = {
+            change_history._imported_path_key(k, case_insensitive=ci_root): (k, v)
+            for k, v in self.imported_baselines.items()
+            if k and v is not None
+        }
         for rel in self.base.keys() | final.keys():
             if self.base.get(rel) == final.get(rel):
                 continue
@@ -139,11 +160,25 @@ class WorkspaceChanges:
             if rel in final:
                 src = io_path(root / rel)
                 if rel not in self.base:
-                    try:
-                        if src.stat().st_mtime < self.started - change_history.IMPORTED_MTIME_GRACE_SEC:
+                    rk = change_history._imported_path_key(rel, case_insensitive=ci_root)
+                    b_pair = baseline_by_key.get(rk)
+                    if b_pair is not None:
+                        _, b_val = b_pair
+                        b_hash = (
+                            hashlib.sha256(b_val).hexdigest()
+                            if isinstance(b_val, (bytes, bytearray))
+                            else (b_val.get("hash") if isinstance(b_val, dict) else None)
+                        )
+                        if b_hash and b_hash == final.get(rel):
                             self.imported.add(rel)
-                    except OSError:
-                        pass
+                        else:
+                            self.imported_baselines[rel] = b_val
+                    else:
+                        try:
+                            if src.stat().st_mtime < self.started - change_history.IMPORTED_MTIME_GRACE_SEC:
+                                self.imported.add(rel)
+                        except OSError:
+                            pass
                 target = self.staging / str(len(self.changes))
                 shutil.copyfile(src, io_path(target))
             self.changes[rel] = target
@@ -233,6 +268,7 @@ class WorkspaceChanges:
                         self.ws,
                         verified=receipts,
                         imported_paths=self.imported,
+                        imported_baselines=self.imported_baselines,
                     )
                 except (OSError, W.Problem):
                     change_history.mark_unknown(thread["id"], change_id)
@@ -399,7 +435,7 @@ def _run(root, resource_id, argv, timeout, outside_reason, *, background=None, c
                         pass
                 hidden = {str(record).casefold()} if record else set()
                 folder = staging.enter_context(tempfile.TemporaryDirectory(prefix="modot-shell-writes-"))
-                sync = WorkspaceChanges(ws, Path(folder), hidden)
+                sync = WorkspaceChanges(ws, Path(folder), hidden, argv=argv)
         tested_stage = project_view.revision() if project_view is not None else None
         launch_workspace = ws if isolated else dict(ws, path=str(actual_cwd))
         with ExitStack() as starting:

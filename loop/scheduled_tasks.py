@@ -18,8 +18,12 @@ from .filelock import FileLock
 
 IN_FLIGHT_SQL = "('queued','dispatching','running','waiting','unknown')"
 HARD_ACTIVE_SQL = "('queued','dispatching','running')"
+TERMINAL_RUN_STATES = frozenset({"completed", "failed", "skipped", "missed", "stopped"})
+UNRESOLVED_DISPATCH_STATES = frozenset({"sending", "unknown"})
+UNRESOLVED_RUN_STATES = frozenset({"dispatching", "unknown"})
 POLL_SECONDS = 0.5
 DISPATCH_GRACE_SECONDS = 8
+DISPATCH_IN_FLIGHT_GRACE_SECONDS = 30.0
 FORCE_STOP_TIMEOUT_SECONDS = 5.0
 EVENT_TOPIC_RE = re.compile(r"[A-Za-z0-9._:/-]+")
 EVENT_ID_RE = re.compile(r"[A-Za-z0-9._:/+@=-]{1,128}")
@@ -306,7 +310,16 @@ def _conversation_active(conv_id, sv=None):
     return False
 
 
-def _settle_runs(db, plan_id, states, *, reason_code, reason, skip_active_run_id=None):
+def _settle_runs(
+    db,
+    plan_id,
+    states,
+    *,
+    reason_code,
+    reason,
+    skip_active_run_id=None,
+    skip_unresolved_dispatch=False,
+):
     placeholders = ",".join("?" for _ in states)
     rows = db.execute(
         f"SELECT data FROM runs WHERE plan_id=? AND state IN ({placeholders})",
@@ -317,6 +330,8 @@ def _settle_runs(db, plan_id, states, *, reason_code, reason, skip_active_run_id
     for (raw,) in rows:
         record = json.loads(raw)
         if skip_active_run_id and record.get("activeRunId") == skip_active_run_id:
+            continue
+        if skip_unresolved_dispatch and record.get("dispatchState") in UNRESOLVED_DISPATCH_STATES:
             continue
         _put_run(
             db,
@@ -476,6 +491,35 @@ def _force_stop_plan_conversation(conv_id, sv, *, timeout=None):
     return not _still_busy()
 
 
+def _seal_pending_dispatches(db, plan_id):
+    """Fence late claims while the plan write transaction prevents new dispatches."""
+    pending = [json.loads(row[0]) for row in db.execute("""
+        SELECT data FROM runs WHERE plan_id=?
+        AND json_extract(data, '$.dispatchState') IN ('sending','unknown')
+        AND json_extract(data, '$.dispatchReceiptId') IS NOT NULL
+    """, (plan_id,))]
+    if not pending:
+        return
+    # INSERT OR IGNORE competes with operations.claim on the same durable key.
+    # A claim that won the race can still launch after a process-only stop check.
+    root = W.P.data_root()
+    states = operations.reconcile(root, [r["dispatchReceiptId"] for r in pending], seal_missing=True)
+    for record in pending:
+        key = record["dispatchReceiptId"]
+        if states.get(key) in ("not_dispatched", "failed", "completed"):
+            continue
+        # A crashed owner cannot launch again. A bound unknown receipt also
+        # means send already returned. In either case still check the actual
+        # conversation below: the child may have outlived its dispatcher.
+        if _dispatch_owner_status(record)[0] == "dead":
+            continue
+        response = (operations.get(root, key) or {}).get("response") or {}
+        if (response.get("scheduledRunId") == record["id"]
+                and response.get("conversationId") == record.get("conversationId")):
+            continue
+        raise W.Problem("schedule_active_run", "派发已领取，尚未确认结束，请稍后重试删除", 409)
+
+
 def _delete_plan(plan_id, body, sv=None):
     body = body if isinstance(body, dict) else {}
     if body.get("confirm") is not True:
@@ -501,7 +545,7 @@ def _delete_plan(plan_id, body, sv=None):
                 reason_code="user_stopped", reason="删除定时任务时已强制停止",
             )
         stopped_cleanly = _force_stop_plan_conversation(conv_id, sv, timeout=FORCE_STOP_TIMEOUT_SECONDS)
-        if conv_id and delete_conversation and not stopped_cleanly:
+        if conv_id and not stopped_cleanly:
             raise W.Problem(
                 "schedule_active_run",
                 "强制停止超时，关联定时会话仍在运行（已暂停计划不再触发，请稍后重试删除）",
@@ -513,6 +557,9 @@ def _delete_plan(plan_id, body, sv=None):
                 _expected(plan, body)
             conv_id = plan.get("conversationId")
             title = plan.get("title") or ""
+            _seal_pending_dispatches(db, plan_id)
+            if _conversation_active(conv_id, sv):
+                raise W.Problem("schedule_active_run", "关联定时会话仍在运行，请稍后重试删除", 409)
             _settle_runs(
                 db, plan["id"], ("queued", "dispatching", "running", "waiting", "unknown"),
                 reason_code="user_stopped", reason="删除定时任务时已强制停止",
@@ -525,7 +572,10 @@ def _delete_plan(plan_id, body, sv=None):
             if "expectedRevision" in body and body.get("expectedRevision") is not None:
                 _expected(plan, body)
             _check_plan_not_active(db, plan, sv)
+            _seal_pending_dispatches(db, plan_id)
             conv_id = plan.get("conversationId")
+            if _conversation_active(conv_id, sv):
+                raise W.Problem("schedule_active_run", "关联定时会话仍在运行，请稍后重试删除", 409)
             title = plan.get("title") or ""
             # 关联进程已退出的非活跃 waiting/unknown 记录自动结为 stopped 后直接删除，避免删除死锁。
             _settle_runs(
@@ -922,17 +972,251 @@ def _save_run_if_unchanged(original, **changes):
     if not changes or all(original.get(k) == v for k, v in changes.items()):
         return original
     with _database(write=True) as db:
-        current = _run(db, original["planId"], original["id"])
+        row = db.execute(
+            "SELECT data FROM runs WHERE plan_id=? AND id=?",
+            (original["planId"], original["id"]),
+        ).fetchone()
+        if not row:
+            return original
+        current = json.loads(row[0])
         if current == original:
             return _put_run(db, current, **changes)
         return current
 
 
-def _dispatch_record(record, sv, *, handles=None, lock_workbench=False):
+def _dispatch_claim_fields(record, plan=None):
+    now = time.time()
+    fields = dict(
+        state="dispatching",
+        dispatchState="sending",
+        dispatchReceiptId=record.get("dispatchReceiptId") or ("schedule_" + record["id"]),
+        dispatchOwnerPid=os.getpid(),
+        dispatchOwnerIdentity=RT.identity(os.getpid()),
+        dispatchStartedAt=now,
+        dispatchGeneration=int(record.get("dispatchGeneration") or 0) + 1,
+    )
+    conv_id = record.get("conversationId") or (plan.get("conversationId") if isinstance(plan, dict) else None)
+    if conv_id:
+        fields["conversationId"] = conv_id
+    return fields
+
+
+def _same_dispatch_identity(current, original):
+    if current.get("id") != original.get("id") or current.get("planId") != original.get("planId"):
+        return False
+    orig_receipt = original.get("dispatchReceiptId")
+    if orig_receipt is not None and current.get("dispatchReceiptId") != orig_receipt:
+        return False
+    orig_gen = original.get("dispatchGeneration")
+    if orig_gen is not None and current.get("dispatchGeneration") != orig_gen:
+        return False
+    return True
+
+
+def _save_dispatch_transition(
+    original,
+    *,
+    allow_states=UNRESOLVED_RUN_STATES,
+    allow_dispatch_states=UNRESOLVED_DISPATCH_STATES,
+    **changes,
+):
+    if not changes:
+        return original
+    with _database(write=True) as db:
+        row = db.execute(
+            "SELECT data FROM runs WHERE plan_id=? AND id=?",
+            (original["planId"], original["id"]),
+        ).fetchone()
+        if not row:
+            return dict(original, state="stopped", dispatchState="not_dispatched",
+                        reasonCode="plan_deleted", reason="计划已删除，分派已取消")
+        current = json.loads(row[0])
+        if current == original:
+            if all(current.get(k) == v for k, v in changes.items()):
+                return current
+            return _put_run(db, current, **changes)
+        if not _same_dispatch_identity(current, original):
+            return current
+        if current.get("state") in TERMINAL_RUN_STATES or current.get("stopRequestedAt"):
+            return current
+        if (
+            current.get("state") not in allow_states
+            or current.get("dispatchState") not in allow_dispatch_states
+        ):
+            return current
+        if all(current.get(k) == v for k, v in changes.items()):
+            return current
+        return _put_run(db, current, **changes)
+
+
+def _dispatch_owner_status(record):
+    """Classify the persisted dispatcher process liveness and age since dispatch started."""
+    now = time.time()
+    started = record.get("dispatchStartedAt")
+    if not isinstance(started, (int, float)):
+        started = record.get("triggeredAt")
+    age = max(0.0, now - float(started)) if isinstance(started, (int, float)) else float("inf")
+
+    with _ACTIVE_DISPATCH_LOCK:
+        if record["id"] in _ACTIVE_DISPATCH_RUN_IDS:
+            return "alive", age
+
+    owner_pid = record.get("dispatchOwnerPid")
+    owner_identity = record.get("dispatchOwnerIdentity")
+    if not isinstance(owner_pid, int) or owner_pid <= 0:
+        return "unknown", age
+
+    actual = RT.identity(owner_pid)
+    if actual is None:
+        return "dead", age
+    if actual == "unknown":
+        return "unknown", age
+    if owner_identity and owner_identity != "unknown" and actual != owner_identity:
+        return "dead", age
+    return "alive", age
+
+
+def _resolve_expected_conversation_id(record, expected_conv=None):
+    if expected_conv:
+        return expected_conv
+    if record.get("conversationId"):
+        return record["conversationId"]
+    plan_snap = record.get("plan")
+    if isinstance(plan_snap, dict) and plan_snap.get("conversationId"):
+        return plan_snap["conversationId"]
+    try:
+        with _database() as db:
+            row = db.execute("SELECT data FROM plans WHERE id=?", (record["planId"],)).fetchone()
+            if row:
+                return json.loads(row[0]).get("conversationId")
+    except (sqlite3.Error, ValueError):
+        pass
+    return None
+
+
+def _reconcile_dispatch_record(
+    record,
+    sv,
+    *,
+    receipt=None,
+    recover=False,
+    allow_pending_wait=True,
+    expected_conv=None,
+):
+    receipt_id = record.get("dispatchReceiptId")
+    root = W.P.data_root()
+    if receipt is None and receipt_id:
+        receipt = operations.get(root, receipt_id)
+
+    conv_id = _resolve_expected_conversation_id(record, expected_conv=expected_conv)
+    owner_status, age = _dispatch_owner_status(record)
+    within_grace = allow_pending_wait and owner_status == "alive" and age < DISPATCH_IN_FLIGHT_GRACE_SECONDS
+
+    if receipt is None and receipt_id and owner_status == "dead":
+        sealed = operations.reconcile(root, [receipt_id], seal_missing=True)
+        if sealed.get(receipt_id) == "not_dispatched":
+            return _save_dispatch_transition(
+                record,
+                state="failed",
+                dispatchState="not_dispatched",
+                endedAt=time.time(),
+                reasonCode="schedule_dispatch_aborted",
+                reason="派发进程在发送前退出，原请求未发出",
+            )
+        receipt = operations.get(root, receipt_id)
+
+    if isinstance(receipt, dict):
+        r_state = receipt.get("state")
+        response = receipt.get("response") or {}
+        matched = (
+            bool(conv_id)
+            and response.get("scheduledRunId") == record["id"]
+            and response.get("conversationId") == conv_id
+        )
+        if r_state == "not_dispatched":
+            return _save_dispatch_transition(
+                record,
+                state="failed",
+                dispatchState="not_dispatched",
+                endedAt=time.time(),
+                reasonCode=response.get("code") or "schedule_dispatch_aborted",
+                reason=response.get("error") or "原派发请求未送达，已结束本次尝试",
+            )
+        if r_state == "completed":
+            if matched and response.get("runId"):
+                return _save_dispatch_transition(
+                    record,
+                    conversationId=conv_id,
+                    dispatchState="accepted",
+                    state="running",
+                    runId=response["runId"],
+                    activeRunId=response["runId"],
+                    startedAt=response.get("startedAt"),
+                    reasonCode=None,
+                    reason=None,
+                )
+            return _save_dispatch_transition(
+                record,
+                dispatchState="unknown",
+                **_unknown("schedule_dispatch_unknown", "原分派回执身份不匹配，保留记录待核对"),
+            )
+        if r_state == "failed":
+            if matched:
+                return _save_dispatch_transition(
+                    record,
+                    **_rejected(
+                        response.get("code") or "schedule_launch_rejected",
+                        response.get("error") or "默认 L0 发送被拒绝",
+                    ),
+                )
+            return _save_dispatch_transition(
+                record,
+                dispatchState="unknown",
+                **_unknown("schedule_dispatch_unknown", "原分派失败回执身份不匹配，保留记录待核对"),
+            )
+        if r_state == "processing":
+            if within_grace:
+                return record
+            return _save_dispatch_transition(
+                record,
+                dispatchState="unknown",
+                **_unknown("schedule_dispatch_unknown", "原分派结果未确认，保留记录待核对"),
+            )
+        if r_state == "unknown":
+            if not response and within_grace:
+                return record
+            return _save_dispatch_transition(
+                record,
+                dispatchState="unknown",
+                **_unknown("schedule_dispatch_unknown", "原分派结果未确认，保留记录待核对"),
+            )
+        if within_grace:
+            return record
+        return _save_dispatch_transition(
+            record,
+            dispatchState="unknown",
+            **_unknown("schedule_dispatch_unknown", "原分派结果未确认，保留记录待核对"),
+        )
+
+    if within_grace:
+        return record
+    return _save_dispatch_transition(
+        record,
+        dispatchState="unknown",
+        **_unknown("schedule_dispatch_unknown", "原分派结果未确认，保留记录待核对"),
+    )
+
+
+def _dispatch_record(record, sv, *, register_handle=None, handles=None, lock_workbench=False):
     with _database() as db:
-        current = _get_plan(db, record["planId"])
+        row = db.execute("SELECT * FROM plans WHERE id=?", (record["planId"],)).fetchone()
+        if not row:
+            return _save_dispatch_transition(
+                record, **_rejected("schedule_not_found", "计划已被删除，未发送运行请求")
+            )
+        current = _plan(row)
     if any(record["plan"][key] != current[key] for key in ("target", "authority")):
-        return _save_run_if_unchanged(
+        return _save_dispatch_transition(
             record, **_rejected("schedule_authority_changed", "计划授权或目标已修改，请重新触发")
         )
     try:
@@ -947,13 +1231,25 @@ def _dispatch_record(record, sv, *, handles=None, lock_workbench=False):
                 current = _complete_binding(current, sv)
         ident, route_path, body, execution = scheduled_execution.prepare(record, current["conversationId"], sv)
     except W.Problem as error:
-        return _save_run_if_unchanged(record, **_rejected(error.code, error.message))
-    record = _save_run_if_unchanged(record, conversationId=ident, execution=execution)
+        return _save_dispatch_transition(record, **_rejected(error.code, error.message))
+    record = _save_dispatch_transition(record, conversationId=ident, execution=execution)
+    if (
+        record.get("state") in TERMINAL_RUN_STATES
+        or record.get("stopRequestedAt")
+        or record.get("dispatchState") not in UNRESOLVED_DISPATCH_STATES
+    ):
+        return record
     request_id = record["dispatchReceiptId"]
     root = W.P.data_root()
-    fresh, _ = operations.claim(root, request_id, route_path, body)
+    fresh, existing_receipt = operations.claim(root, request_id, route_path, body)
     if not fresh:
-        return record
+        return _reconcile_dispatch_record(
+            record,
+            sv,
+            receipt=existing_receipt,
+            allow_pending_wait=True,
+            expected_conv=ident,
+        )
     try:
         if lock_workbench:
             deadline = None
@@ -980,23 +1276,34 @@ def _dispatch_record(record, sv, *, handles=None, lock_workbench=False):
         code = response.get("code", "schedule_launch_rejected")
         reason = response.get("error", "默认 L0 发送被拒绝")
         operations.finish(root, request_id, status, dict(bound, code=code, error=reason))
-        return _save_run_if_unchanged(record, **_rejected(code, reason))
+        return _save_dispatch_transition(record, **_rejected(code, reason))
     directory = sv._resolve_sid(ident)
     runtime = RT.read(directory) if directory else {}
     if not runtime.get("run_id") or not response.get("pid") or runtime.get("pid") != response["pid"]:
         operations.finish(root, request_id, 202, bound, state="unknown")
-        return _save_run_if_unchanged(record, dispatchState="unknown", **_unknown(
+        return _save_dispatch_transition(record, dispatchState="unknown", **_unknown(
             "schedule_dispatch_unknown", "分派回执与实际运行身份无法核对"))
     run_id = runtime["run_id"]
     started = runtime.get("started_at")
     operations.finish(root, request_id, 200, dict(bound, runId=run_id, startedAt=started))
     procs = getattr(sv, "PROCS", None)
     handle = procs.get(ident) if isinstance(procs, dict) else None
-    if handle is not None and handles is not None:
-        handles[record["id"]] = handle
-    return _save_run_if_unchanged(
-        record, state="running", dispatchState="accepted", runId=run_id, activeRunId=run_id,
-        startedAt=started, reasonCode=None, reason=None,
+    if handle is not None:
+        if callable(register_handle):
+            register_handle(record["id"], handle)
+        elif handles is not None:
+            handles[record["id"]] = handle
+    return _save_dispatch_transition(
+        record,
+        conversationId=ident,
+        execution=execution,
+        state="running",
+        dispatchState="accepted",
+        runId=run_id,
+        activeRunId=run_id,
+        startedAt=started,
+        reasonCode=None,
+        reason=None,
     )
 
 
@@ -1006,7 +1313,45 @@ class Scheduler:
         self.started_at = time.time()
         self.stopping = threading.Event()
         self.worker = threading.Thread(target=self._serve, name="local-scheduled-tasks", daemon=True)
+        self._handles_lock = threading.Lock()
         self.handles = {}
+
+    def register_handle(self, run_id, handle):
+        if not run_id or handle is None:
+            return
+        with self._handles_lock:
+            self.handles[run_id] = handle
+
+    def get_handle(self, run_id):
+        with self._handles_lock:
+            return self.handles.get(run_id)
+
+    def has_handle(self, run_id):
+        with self._handles_lock:
+            return run_id in self.handles
+
+    def _snapshot_handles(self):
+        with self._handles_lock:
+            return list(self.handles.items())
+
+    def _prune_handles(self):
+        snapshot = self._snapshot_handles()
+        if not snapshot:
+            return
+        with _ACTIVE_DISPATCH_LOCK:
+            active_dispatches = set(_ACTIVE_DISPATCH_RUN_IDS)
+        finished = []
+        for ident, handle in snapshot:
+            if ident in active_dispatches:
+                continue
+            if handle.poll() is not None:
+                finished.append((ident, handle))
+        if not finished:
+            return
+        with self._handles_lock:
+            for ident, handle in finished:
+                if self.handles.get(ident) is handle:
+                    del self.handles[ident]
 
     def start(self):
         self.worker.start()
@@ -1016,40 +1361,46 @@ class Scheduler:
 
     def close(self):
         self.stop()
-        self.worker.join(timeout=2)
+        if self.worker.ident is not None:
+            self.worker.join(timeout=2)
 
     def _save(self, original, **changes):
         _save_run_if_unchanged(original, **changes)
 
     def _observe(self, recover):
-        states = ("dispatching", "running", "waiting", "unknown") if recover else ("dispatching", "running", "waiting")
         with _database() as db:
-            rows = db.execute("SELECT data FROM runs WHERE state IN (" + ",".join("?" for _ in states) + ")",
-                              states).fetchall()
+            if recover:
+                rows = db.execute(
+                    "SELECT data FROM runs WHERE state IN ('dispatching','running','waiting','unknown')"
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT data FROM runs WHERE state IN ('dispatching','running','waiting') "
+                    "OR (state='unknown' AND json_extract(data,'$.dispatchState') IN ('sending','unknown') "
+                    "AND json_extract(data,'$.dispatchReceiptId') IS NOT NULL)"
+                ).fetchall()
         for (raw,) in rows:
             record = json.loads(raw)
             with _ACTIVE_DISPATCH_LOCK:
                 if record["id"] in _ACTIVE_DISPATCH_RUN_IDS:
                     continue
-            if record["dispatchState"] in ("sending", "unknown"):
-                receipt = operations.get(W.P.data_root(), record["dispatchReceiptId"])
-                response = (receipt or {}).get("response") or {}
-                if (response.get("scheduledRunId") != record["id"]
-                        or response.get("conversationId") != record["conversationId"]):
-                    self._save(record, dispatchState="unknown", **_unknown(
-                        "schedule_dispatch_unknown", "原分派结果未确认，保留记录待核对"))
-                elif receipt["state"] == "completed" and response.get("runId"):
-                    self._save(record, dispatchState="accepted", state="running", runId=response["runId"],
-                               activeRunId=response["runId"], startedAt=response.get("startedAt"),
-                               reasonCode=None, reason=None)
-                elif receipt["state"] == "failed":
-                    self._save(record, **_rejected(response["code"], response["error"]))
+            if record.get("dispatchState") in UNRESOLVED_DISPATCH_STATES:
+                reconciled = _reconcile_dispatch_record(record, self.sv, recover=recover)
+                if (
+                    reconciled.get("dispatchState") == "accepted"
+                    and reconciled.get("state") in ("running", "waiting")
+                    and reconciled.get("activeRunId")
+                    and reconciled.get("conversationId")
+                ):
+                    handle = self.get_handle(reconciled["id"])
+                    result = _execution_state(reconciled, self.sv, handle)
+                    self._save(reconciled, **result)
                 continue
-            handle = self.handles.get(record["id"])
+            handle = self.get_handle(record["id"])
             result = _execution_state(record, self.sv, handle)
             self._save(record, **result)
         # A run can publish its terminal checkpoint before its process exits.
-        self.handles = {ident: handle for ident, handle in self.handles.items() if handle.poll() is None}
+        self._prune_handles()
 
     def _claim_due(self, now):
         before = max(self.started_at, now - DISPATCH_GRACE_SECONDS)
@@ -1085,15 +1436,18 @@ class Scheduler:
                 _put_run(db, record, state="missed", dispatchState="not_dispatched", endedAt=time.time(),
                          reasonCode="service_unavailable", reason="服务重启前到期，原记录尚未分派")
                 return None
-            return _put_run(db, record, state="dispatching", dispatchState="sending",
-                            dispatchReceiptId="schedule_" + record["id"])
+            plan_row = db.execute("SELECT * FROM plans WHERE id=?", (record["planId"],)).fetchone()
+            plan = _plan(plan_row) if plan_row else (
+                record.get("plan") if isinstance(record.get("plan"), dict) else None
+            )
+            return _put_run(db, record, **_dispatch_claim_fields(record, plan))
 
     def _dispatch(self, record):
         run_id = record["id"]
         with _ACTIVE_DISPATCH_LOCK:
             _ACTIVE_DISPATCH_RUN_IDS.add(run_id)
         try:
-            _dispatch_record(record, self.sv, handles=self.handles, lock_workbench=False)
+            _dispatch_record(record, self.sv, register_handle=self.register_handle, lock_workbench=False)
         finally:
             with _ACTIVE_DISPATCH_LOCK:
                 _ACTIVE_DISPATCH_RUN_IDS.discard(run_id)
@@ -1299,7 +1653,20 @@ def _release_event_idempotency(event_id):
         pass
 
 
-def _dispatch_event_to_plan(plan_id, *, event_name, event_id, source, message, payload, sv):
+def _broadcast_plan_mismatch(plan, broadcast_topic):
+    if "_binding" in plan:
+        return "schedule_binding_pending", "定时会话正在恢复，本次广播未派发"
+    if plan.get("enabled") is not True:
+        return "plan_disabled", "计划已暂停，本次广播未派发"
+    timing = plan.get("timing") or {}
+    if timing.get("frequency") != "event":
+        return "plan_frequency_changed", "计划触发方式已变更，本次广播未派发"
+    if timing.get("eventTopic") != broadcast_topic:
+        return "plan_topic_changed", "计划事件主题已变更，本次广播未派发"
+    return None
+
+
+def _dispatch_event_to_plan(plan_id, *, event_name, event_id, source, message, payload, sv, broadcast_topic=None):
     event_block = _format_event_block(
         "[外部事件触发]",
         event=event_name,
@@ -1313,10 +1680,35 @@ def _dispatch_event_to_plan(plan_id, *, event_name, event_id, source, message, p
     dispatched_id = None
     try:
         with _database(write=True) as db:
-            plan = _get_plan(db, plan_id)
-            if "_binding" in plan:
+            row = db.execute("SELECT * FROM plans WHERE id=?", (plan_id,)).fetchone()
+            if row is None:
+                if broadcast_topic is not None:
+                    return dict(
+                        kind="plan",
+                        targetId=plan_id,
+                        queued=False,
+                        state="skipped",
+                        reasonCode="plan_deleted",
+                        error="计划已被删除，本次广播未派发",
+                    )
+                raise W.Problem("schedule_not_found", "计划不存在", 404)
+            plan = _plan(row)
+            if broadcast_topic is not None:
+                mismatch = _broadcast_plan_mismatch(plan, broadcast_topic)
+                if mismatch is not None:
+                    reason_code, reason_text = mismatch
+                    return dict(
+                        kind="plan",
+                        targetId=plan_id,
+                        queued=False,
+                        state="skipped",
+                        reasonCode=reason_code,
+                        error=reason_text,
+                    )
+            elif "_binding" in plan:
                 raise W.Problem("schedule_binding_pending", "定时会话正在恢复，请稍后再试", 409)
             # 若该计划之前有进程已退的僵尸 waiting/unknown 状态，先自动结算再派发，避免误报 overlap。
+            # 但对未确认派发结果的 unresolved dispatch（sending/unknown）不自动覆盖，保留待对账/人工核对。
             if not _conversation_active(plan.get("conversationId"), sv):
                 _settle_runs(
                     db,
@@ -1324,6 +1716,7 @@ def _dispatch_event_to_plan(plan_id, *, event_name, event_id, source, message, p
                     ("waiting", "unknown"),
                     reason_code="superseded_by_event",
                     reason="收到新的外部事件触发，已自动结束此前非活跃等待记录",
+                    skip_unresolved_dispatch=True,
                 )
             record = _new_run(db, plan, key, "event", event_block=event_block, event_meta=event_meta)
             should_dispatch = record["state"] == "queued"
@@ -1335,14 +1728,23 @@ def _dispatch_event_to_plan(plan_id, *, event_name, event_id, source, message, p
                 record = _put_run(
                     db,
                     record,
-                    state="dispatching",
-                    dispatchState="sending",
-                    dispatchReceiptId="schedule_" + record["id"],
+                    **_dispatch_claim_fields(record, plan),
                 )
         if should_dispatch:
             scheduler = getattr(sv, "SCHEDULED_TASKS", None) if sv is not None else None
-            handles = scheduler.handles if scheduler is not None and hasattr(scheduler, "handles") else None
-            record = _dispatch_record(record, sv, handles=handles, lock_workbench=True)
+            register_handle = getattr(scheduler, "register_handle", None) if scheduler is not None else None
+            handles = (
+                scheduler.handles
+                if (register_handle is None and scheduler is not None and hasattr(scheduler, "handles"))
+                else None
+            )
+            record = _dispatch_record(
+                record,
+                sv,
+                register_handle=register_handle,
+                handles=handles,
+                lock_workbench=True,
+            )
     finally:
         if dispatched_id is not None:
             with _ACTIVE_DISPATCH_LOCK:
@@ -1358,6 +1760,8 @@ def _dispatch_event_to_plan(plan_id, *, event_name, event_id, source, message, p
         entry["runId"] = record["runId"]
     if record.get("state") in ("failed", "skipped", "unknown") and record.get("reason"):
         entry["error"] = record["reason"]
+    if record.get("state") in ("failed", "skipped", "unknown") and record.get("reasonCode"):
+        entry["reasonCode"] = record["reasonCode"]
     return entry
 
 
@@ -1517,6 +1921,7 @@ def trigger_event(body, sv, *, fixed_plan_id=None):
                             message=params["message"],
                             payload=params["payload"],
                             sv=sv,
+                            broadcast_topic=event_name,
                         )
                     )
                 except W.Problem as error:

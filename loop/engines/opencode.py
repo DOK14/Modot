@@ -105,7 +105,18 @@ class OpenCodeAdapter(CliEngineAdapter):
             txt = part.get("text") or obj.get("text") or obj.get("delta") or ""
             if txt:
                 self._streamed_text = True
-                events.append(ir_message(str(txt), delta=True))
+                mid = str(part.get("messageID") or part.get("id") or obj.get("messageID") or obj.get("id") or "").strip()
+                is_snap = bool(part.get("snapshot") or obj.get("mode") == "snapshot")
+                comp_val = bool(part.get("completed")) if "completed" in part else (False if mid else None)
+                events.append(ir_message(
+                    str(txt),
+                    delta=(not is_snap),
+                    message_id=mid,
+                    mode=("snapshot" if is_snap else "delta"),
+                    completed=comp_val,
+                    stage="text",
+                    seq=part.get("seq") if part.get("seq") is not None else obj.get("seq"),
+                ))
             return events
         if etype in {"tool_use", "tool"}:
             state_obj = part.get("state") if isinstance(part.get("state"), dict) else {}

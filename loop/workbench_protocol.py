@@ -192,6 +192,15 @@ obj(
     files=array({"type": "object", "properties": {"status": S, "path": S}, "required": ["status", "path"]}),
 )
 obj(
+    "ScheduledWaiting",
+    "planId",
+    planId=S,
+    runId=NULL_S,
+    activeRunId=NULL_S,
+    reasonCode=NULL_S,
+    reason=NULL_S,
+)
+obj(
     "Conversation",
     "id title workspaceId projectId",
     id=S,
@@ -199,6 +208,7 @@ obj(
     workspaceId={"type": "null"},
     projectId=NULL_S,
     scheduledPlanId=S,
+    scheduledWaiting={"anyOf": [ref("ScheduledWaiting"), {"type": "null"}]},
     archived=B,
     deletionPending=B,
     pinned=B,
@@ -491,6 +501,72 @@ obj(
     version=ref("ArtifactVersion"),
 )
 SCHEMA["$defs"]["EventRow"]["additionalProperties"] = True
+obj(
+    "ThreadEventsPage",
+    "events total",
+    events=array(ref("EventRow")),
+    total={"type": "integer", "minimum": 0},
+    generation=S,
+    next_offset={"type": "integer"},
+    has_more=B,
+    next_after=N,
+    first=N,
+    gap=B,
+    gapCount={"type": "integer", "minimum": 0},
+    sequenceConflicts={"type": "integer", "minimum": 0},
+    catchingUp=B,
+    historyNotice=S,
+    pageClipped=B,
+    returnedBytes={"type": "integer", "minimum": 0},
+    malformedCount={"type": "integer", "minimum": 0},
+    oversizedCount={"type": "integer", "minimum": 0},
+    verificationPending=B,
+)
+obj(
+    "RewindConflictItem",
+    "path",
+    path=S,
+    rel=S,
+    root=S,
+    reason=S,
+    detail=S,
+)
+obj(
+    "RewindFileRollback",
+    "status restored removed skipped warnings",
+    status={"enum": ["rolled_back", "no_changes", "no_checkpoint", "partial"]},
+    restored=array(S),
+    removed=array(S),
+    skipped=array(S),
+    warnings=array(S),
+    conflicts=array(ref("RewindConflictItem")),
+)
+obj(
+    "RewindReply",
+    "ok",
+    ok={"const": True},
+    rewindId=S,
+    restoredText=S,
+    restoredAttachments=array({"anyOf": [S, {"type": "object"}]}),
+    generation=S,
+    remainingTurns={"type": "integer", "minimum": 0},
+    stoppedRunning=B,
+    cliSessionReset=B,
+    cancelledQueued=B,
+    fileRollback=ref("RewindFileRollback"),
+)
+obj(
+    "RewindUndoReply",
+    "ok rewindId",
+    ok={"const": True},
+    rewindId=S,
+    generation=S,
+    restoredFiles=array(S),
+    warnings=array(S),
+    partial=B,
+    retryable=B,
+    conflicts=array(ref("RewindConflictItem")),
+)
 obj(
     "DebugFrame",
     "id name line",

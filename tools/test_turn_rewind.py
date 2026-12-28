@@ -47,6 +47,17 @@ def _run_git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
     )
 
 
+def _file_receipts(run_id: str, root: Path, *paths: str):
+    """Make the offline fixture's explicitly listed edits verifiable at turn end."""
+    for path in paths:
+        file = root / path
+        row = dict(act="tool", run_id=run_id, state="completed", ok=True, args={"relative_path": path})
+        if file.is_file():
+            yield dict(row, tool="write_project_file", afterSha256=W.digest(file.read_bytes()))
+        else:
+            yield dict(row, tool="delete_project_file")
+
+
 def _write_events(events_path: Path, rows: list[dict]) -> None:
     lines = []
     for seq, row in enumerate(rows, 1):
@@ -290,12 +301,26 @@ class TurnRewindTests(unittest.TestCase):
         # 回合前捕获检查点
         TR.capture_turn_checkpoint(run_dir, "run-git-1", [repo], session_path=run_dir / "session.json", conversation_id=cid)
 
+        from loop import change_history as history
+        ws = W.register(str(repo))
+        paths = ["clean_mod.py", "clean_del.py", "newdir/sub/added.py", "dirty_mod_again.py"]
+        before = {p: W.digest((repo / p).read_bytes()) if (repo / p).is_file() else None for p in paths}
+        history.prepare(cid, {"id": "res-code", "path": str(repo)}, ws, {
+            "id": "git-edit", "operation": "write", "source": {"runId": "run-git-1", "actor": "agent"},
+            "target": {"relative_paths": paths},
+        })
+
         # 模拟本轮执行产生的文件改动 + 应被过滤的临时/忽略文件
         (repo / "clean_mod.py").write_text("agent edited clean_mod\n", encoding="utf-8")
         (repo / "clean_del.py").unlink()
         (repo / "newdir" / "sub").mkdir(parents=True)
         (repo / "newdir" / "sub" / "added.py").write_text("agent created file\n", encoding="utf-8")
         (repo / "dirty_mod_again.py").write_text("agent overwrote dirty v2\n", encoding="utf-8")
+        history.finish(cid, "git-edit", ws, verified=[
+            {"path": p, "before": before[p],
+             "after": W.digest((repo / p).read_bytes()) if (repo / p).is_file() else None}
+            for p in paths
+        ])
         (repo / ".agents").mkdir(exist_ok=True)
         (repo / ".agents" / "mcp_config.json").write_text('{"_modotEphemeral": true}\n', encoding="utf-8")
         (repo / ".mcp.json").write_text('{"MODOT_MCP_TOKEN": "tok", "cmd": "loop.modot_mcp_server"}\n', encoding="utf-8")
@@ -374,6 +399,7 @@ class TurnRewindTests(unittest.TestCase):
             run_dir / "events.jsonl",
             [
                 {"run_id": "run-commit", "act": "user", "text": "提交一版"},
+                *_file_receipts("run-commit", repo, "app.py"),
                 {"run_id": "run-commit", "act": "end", "status": "success"},
             ],
         )
@@ -431,6 +457,7 @@ class TurnRewindTests(unittest.TestCase):
                 {"run_id": "run-fs-0", "act": "say", "role": "executor", "turn": 1, "text": "好的"},
                 {"run_id": "run-fs-1", "act": "run_config", "crew": "l0"},
                 {"run_id": "run-fs-1", "act": "user", "text": "改普通目录"},
+                *_file_receipts("run-fs-1", folder, "edit.txt", "gone.txt", "nested/created.txt"),
                 {"run_id": "run-fs-1", "act": "end", "status": "success"},
             ],
         )
@@ -655,6 +682,7 @@ class TurnRewindTests(unittest.TestCase):
             [
                 {"run_id": "run-live", "act": "run_config", "crew": "l0"},
                 {"run_id": "run-live", "act": "user", "text": "正在跑的一轮"},
+                *_file_receipts("run-live", folder, "f.txt"),
             ],
         )
         (run_dir / "interrupt.json").write_text('{"note": "old"}\n', encoding="utf-8")
@@ -979,7 +1007,10 @@ class TurnRewindTests(unittest.TestCase):
             secret_file.write_text("outside-changed\n", encoding="utf-8")
             _write_events(
                 run_dir / "events.jsonl",
-                [{"run_id": "run-junc", "act": "user", "text": "测试联接保护"}],
+                [
+                    {"run_id": "run-junc", "act": "user", "text": "测试联接保护"},
+                    *_file_receipts("run-junc", ws_dir, "normal.txt"),
+                ],
             )
             code, res = self.call("POST", f"/{cid}/rewind", {"restoreFiles": True})
             self.assertEqual(code, 200, res)
@@ -1329,6 +1360,7 @@ class TurnRewindTests(unittest.TestCase):
             [
                 {"run_id": "r1", "act": "user", "text": "第一轮"},
                 {"run_id": "r2", "act": "user", "text": "第二轮"},
+                *_file_receipts("r2", folder, "code.py"),
             ],
         )
 
@@ -1410,7 +1442,10 @@ class TurnRewindTests(unittest.TestCase):
         shutil.rmtree(repo / "dir2file")
         (repo / "dir2file").write_text("file-replacing-dir\n", encoding="utf-8")
 
-        _write_events(run_dir / "events.jsonl", [{"run_id": "run-swap-git", "act": "user", "text": "文件目录互换"}])
+        _write_events(run_dir / "events.jsonl", [
+            {"run_id": "run-swap-git", "act": "user", "text": "文件目录互换"},
+            *_file_receipts("run-swap-git", repo, "clash", "clash/child.txt", "dir2file/inner.txt", "dir2file"),
+        ])
 
         c1, r1 = self.call("POST", f"/{cid}/rewind", {"restoreFiles": True})
         self.assertEqual(c1, 200, r1)
@@ -1447,7 +1482,10 @@ class TurnRewindTests(unittest.TestCase):
         (fs_dir / "clash" / "child.txt").write_text("fs-child\n", encoding="utf-8")
         shutil.rmtree(fs_dir / "dir2file")
         (fs_dir / "dir2file").write_text("fs-file-now\n", encoding="utf-8")
-        _write_events(run_dir_fs / "events.jsonl", [{"run_id": "run-swap-fs", "act": "user", "text": "FS互换"}])
+        _write_events(run_dir_fs / "events.jsonl", [
+            {"run_id": "run-swap-fs", "act": "user", "text": "FS互换"},
+            *_file_receipts("run-swap-fs", fs_dir, "clash", "clash/child.txt", "dir2file/inner.txt", "dir2file"),
+        ])
 
         c_fs, r_fs = self.call("POST", f"/{cid_fs}/rewind", {"restoreFiles": True})
         self.assertEqual(c_fs, 200, r_fs)
@@ -1496,7 +1534,10 @@ class TurnRewindTests(unittest.TestCase):
         cp = TR.capture_turn_checkpoint(run_dir, "run-mode", [repo], conversation_id=cid)
         self.assertEqual(cp["workspaces"][0]["mode"], "git")
         (repo / "deploy.sh").write_bytes(b"#!/bin/sh\necho v2\n")
-        _write_events(run_dir / "events.jsonl", [{"run_id": "run-mode", "act": "user", "text": "改脚本"}])
+        _write_events(run_dir / "events.jsonl", [
+            {"run_id": "run-mode", "act": "user", "text": "改脚本"},
+            *_file_receipts("run-mode", repo, "deploy.sh"),
+        ])
 
         recorded_modes: list[tuple[str, int | None]] = []
         orig_awb = TR._atomic_write_bytes
@@ -1563,7 +1604,10 @@ class TurnRewindTests(unittest.TestCase):
         (folder_a / "f.txt").write_text("v1\n", encoding="utf-8")
         TR.capture_turn_checkpoint(run_dir_a, "run-a", [folder_a], conversation_id=cid_a)
         (folder_a / "f.txt").write_text("v2\n", encoding="utf-8")
-        _write_events(run_dir_a / "events.jsonl", [{"run_id": "run-a", "act": "user", "text": "运行中"}])
+        _write_events(run_dir_a / "events.jsonl", [
+            {"run_id": "run-a", "act": "user", "text": "运行中"},
+            *_file_receipts("run-a", folder_a, "f.txt"),
+        ])
 
         stop_entered = threading.Event()
         release_stop = threading.Event()
@@ -1856,7 +1900,10 @@ class TurnRewindTests(unittest.TestCase):
 
         TR.capture_turn_checkpoint(run_dir_crlf, "run-crlf", [repo], conversation_id=cid_crlf)
         (repo / "run.bat").write_bytes(b"@echo off\r\necho modified\r\n")
-        _write_events(run_dir_crlf / "events.jsonl", [{"run_id": "run-crlf", "act": "user", "text": "改bat"}])
+        _write_events(run_dir_crlf / "events.jsonl", [
+            {"run_id": "run-crlf", "act": "user", "text": "改bat"},
+            *_file_receipts("run-crlf", repo, "run.bat"),
+        ])
 
         c_crlf, r_crlf = self.call("POST", f"/{cid_crlf}/rewind", {"restoreFiles": True})
         self.assertEqual(c_crlf, 200, r_crlf)
@@ -1875,7 +1922,10 @@ class TurnRewindTests(unittest.TestCase):
                 {"available": True, "filesChanged": 1, "added": 1, "removed": 1, "branch": "", "files": [{"path": "a.txt"}]},
             )
         )
-        _write_events(run_dir_ng / "events.jsonl", [{"run_id": "run-ng", "act": "user", "text": "改普通文件"}])
+        _write_events(run_dir_ng / "events.jsonl", [
+            {"run_id": "run-ng", "act": "user", "text": "改普通文件"},
+            *_file_receipts("run-ng", plain, "a.txt"),
+        ])
         c_ng, r_ng = self.call("POST", f"/{cid_ng}/rewind", {"restoreFiles": True})
         self.assertEqual(c_ng, 200, r_ng)
         self.assertNotIn("lastDiffSummary", W.registry()["threads"][cid_ng])

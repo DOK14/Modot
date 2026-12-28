@@ -85,38 +85,72 @@ def materialize(ident,rid,scope,run_id=None):
             if scope=='run' else db.execute('SELECT snapshot FROM baselines WHERE thread=? AND resource=?',(ident,rid)).fetchone())
         filters = " AND json_extract(data,'$.source.runId')=?" if scope == "run" else ""
         parameters = (ident, rid, run_id) if scope == "run" else (ident, rid)
-        rows=db.execute("SELECT data FROM changes WHERE thread=? AND json_extract(data,'$.resourceId')=?"+filters+" ORDER BY seq LIMIT 4097",parameters).fetchall()
+        rows=db.execute("SELECT seq, data FROM changes WHERE thread=? AND json_extract(data,'$.resourceId')=?"+filters+" ORDER BY seq LIMIT 4097",parameters).fetchall()
         if len(rows)>4096:raise W.Problem('range_capacity','源操作过多，请按轮次或原操作审查；未截断为全部历史',413)
-        changes=[json.loads(row[0]) for row in rows]
+        seq_by_id = {}
+        changes = []
+        for seq_val, raw_data in rows:
+            parsed = json.loads(raw_data)
+            seq_by_id[parsed['id']] = int(seq_val)
+            changes.append(parsed)
         for r in changes:
             H.authorize(ident,r)
             if r.get('revision') and H.version({k:v for k,v in r.items() if k!='revision'})!=r['revision']:
                 raise W.Problem('history_changed','累计差异引用的原操作记录发生变化',409)
+        rw_by_run_path, rw_removed_wm, rw_sig = (
+            H.active_rewound_effects_for_resource(ident, value['path'], db=db)
+            if scope == 'task'
+            else ({}, {}, [])
+        )
+        ci_res = H._path_is_case_insensitive(value['path'])
+        batch_rows = db.execute(
+            "SELECT batch_key, status, total_chunks, completed_chunks, data FROM cli_change_batches WHERE thread=? AND resource=?"
+            + (" AND run_id=?" if scope == "run" else "")
+            + " ORDER BY created_at ASC",
+            (ident, rid, run_id) if scope == "run" else (ident, rid),
+        ).fetchall()
+        incomplete_batches = []
+        for b_key, b_status, b_total, b_done_raw, b_data_raw in batch_rows:
+            if b_status == 'complete':
+                continue
+            try:
+                done_set = {int(x) for x in json.loads(b_done_raw)}
+            except (ValueError, TypeError):
+                done_set = set()
+            missing = [idx for idx in range(int(b_total)) if idx not in done_set]
+            incomplete_batches.append(dict(batchKey=b_key, status=b_status, totalChunks=int(b_total), missingChunks=missing))
         if baseline:
             baseline_id = baseline[0]
         else:
             # A staged writeback can retain exact touched files without copying
             # the project. Replay those originals and declare incomplete coverage.
             retained = any(row.get('capturePaths') and row['state'] == 'observed' and row.get('after')
-                           and any(file.get('attribution') in {'verified_file_write', 'imported_existing_file'} for file in row['files'])
+                           and any(file.get('attribution') in {'verified_file_write', 'imported_existing_file', 'imported_then_edited'} for file in row['files'])
                            for row in changes)
-            if not retained:
+            if not retained and not incomplete_batches:
                 raise W.Problem('baseline_missing','此范围尚无已保留基线；不会用当前文件冒充操作前版本',404)
             baseline_id = H.store_snapshot(db, dict(version=1, coverage='baseline-unavailable', files={},
-                                                   reason='仅保留了实际写回文件的前后版本。'))
+                                                   reason='分片持久化尚未完成，部分文件历史缺失。' if (incomplete_batches and not retained) else '仅保留了实际写回文件的前后版本。'))
         signature=dict(format=1,conversationId=ident,resourceId=rid,scope=scope,runId=run_id if scope=='run' else None,
             baseline=baseline_id,sources=[dict(id=r['id'],revision=r.get('revision'),state=r['state']) for r in changes])
+        if rw_sig:
+            signature['rewinds'] = rw_sig
+        if incomplete_batches:
+            signature['incompleteBatches'] = incomplete_batches
         version=H.version(signature)
         if db.execute('SELECT 1 FROM ranges WHERE thread=? AND id=?',(ident,version)).fetchone():return load(db,ident,version)
         H.metadata_capacity(db,8*1024*1024)
         snapshot = H.load_snapshot(db, baseline_id)
         scoped = snapshot["coverage"] == "baseline-unavailable"
         initial = dict(snapshot["files"])
-        current=dict(initial);issues={};attributions={};statuses={};links={};unresolved=set();external=[]
+        current=dict(initial);issues={};attributions={};statuses={};links={};unresolved=set();external=[];imported_baselines={}
         def issue(code,path=None,cid=None):
             issues[(code,path,cid)]=dict(code=code,path=path,changeId=cid)
         if scoped:
             issue('project_baseline_unavailable')
+        for ib in incomplete_batches:
+            missing_label = "missing_chunks:" + ",".join(str(x) for x in ib['missingChunks']) if ib['missingChunks'] else "incomplete_batch"
+            issue('change_batch_incomplete', missing_label, ib['batchKey'])
         # Observation order handles a long-lived debugger containing several
         # narrower operations. Start order would replay their changes twice.
         finished=[r for r in changes if r.get('after')]
@@ -127,9 +161,28 @@ def materialize(ident,rid,scope,run_id=None):
         for r in changes:
             if not r.get('after') and r["state"] != "failed":
                 issue('after_version_unconfirmed',cid=r['id'])
+            if r.get('scanIncomplete'):
+                s_issues = r.get('scanIssues') or []
+                if s_issues:
+                    for si in s_issues:
+                        if isinstance(si, dict):
+                            issue(str(si.get('code') or 'workspace_scan_incomplete'), si.get('path'), r['id'])
+                else:
+                    issue('workspace_scan_incomplete', None, r['id'])
         for row in finished:
+            row_seq = seq_by_id.get(row['id'], 0)
+            row_run = str((row.get('source') or {}).get('runId') or '').strip()
             for f in row['files']:
                 path=f['path'];before=f['before'];after=f['after']
+                if scope == 'task' and (rw_by_run_path or rw_removed_wm):
+                    pk = H._imported_path_key(path, case_insensitive=ci_res)
+                    rw_seq = rw_by_run_path.get((row_run, pk)) if row_run else None
+                    if rw_seq is not None and row_seq <= rw_seq:
+                        continue
+                    if f.get('status') == 'imported':
+                        wm_seq = rw_removed_wm.get(pk)
+                        if wm_seq is not None and row_seq <= wm_seq:
+                            continue
                 if scoped and path not in initial:
                     # Use the first retained before-image. A missing entry in a
                     # scoped baseline says nothing about the file's existence.
@@ -138,6 +191,8 @@ def materialize(ident,rid,scope,run_id=None):
                 links.setdefault(path,[]).append(row['id'])
                 attributions.setdefault(path,set()).add(f['attribution'])
                 statuses.setdefault(path,set()).add(f['status'])
+                if f.get('attribution') == 'imported_then_edited' and isinstance(f.get('importedBaseline'), dict):
+                    imported_baselines.setdefault(path, f['importedBaseline'])
                 if f['status']=='unknown':issue('file_version_unavailable',path,row['id']);unresolved.add(path);continue
                 if equivalent(now,after):continue
                 if equivalent(now,before):current[path]=after;continue
@@ -166,16 +221,29 @@ def materialize(ident,rid,scope,run_id=None):
                     or statuses.get(path) == {'imported'}
                 )
             )
+            imp_base_meta = None
             if is_imported:
                 file_status = 'imported'
                 file_attribution = 'imported_existing_file'
             else:
                 file_status = 'unknown' if path in unresolved else 'added' if a['kind']=='absent' else 'deleted' if b['kind']=='absent' else 'modified'
-                file_attribution = 'derived_verified_writes' if attributions.get(path)=={'verified_file_write'} else 'observed_during_actions'
-            files.append(dict(path=path,before=a,after=b,
+                if (
+                    path not in unresolved
+                    and a['kind'] == 'absent'
+                    and path in imported_baselines
+                    and attributions.get(path) == {'imported_then_edited'}
+                ):
+                    file_attribution = 'imported_then_edited'
+                    imp_base_meta = imported_baselines[path]
+                else:
+                    file_attribution = 'derived_verified_writes' if attributions.get(path)=={'verified_file_write'} else 'observed_during_actions'
+            file_rec = dict(path=path,before=a,after=b,
                 status=file_status,
                 attribution=file_attribution,
-                sourceIds=list(dict.fromkeys(links.get(path,[])))))
+                sourceIds=list(dict.fromkeys(links.get(path,[]))))
+            if imp_base_meta is not None:
+                file_rec['importedBaseline'] = imp_base_meta
+            files.append(file_rec)
         files.sort(key=lambda item: (1 if item.get('status') == 'imported' else 0, item['path']))
         result=dict(id=version,conversationId=ident,resourceId=rid,resourcePath=value['path'],scope=scope,
             runId=signature['runId'],baseline=baseline_id,sourceVersions=signature['sources'],
@@ -220,7 +288,8 @@ def workspace(ident,rid):
         state=W.git_status(ws)
         if not state.get('available') or not state.get('head'):raise W.Problem('git_required','当前资料尚无 Git 基准',409)
         imported_paths = H.imported_paths_for_conversation(ident, r['path'], db=db)
-        imported_lookup = {H._imported_path_key(p) for p in imported_paths}
+        ci_ws = H._path_is_case_insensitive(r['path'])
+        imported_lookup = {H._imported_path_key(p, case_insensitive=ci_ws) for p in imported_paths}
         version_payload = dict(format=1,conversationId=ident,resourceId=rid,scope='workspace',head=state['head'],workspaceRevision=state['revision'])
         if imported_paths:
             version_payload['imported'] = sorted(imported_paths)
@@ -239,7 +308,7 @@ def workspace(ident,rid):
                 a['kind'] == 'absent'
                 and b['kind'] in {'text', 'binary', 'large', 'symlink'}
                 and staged['kind'] in {'absent', 'text', 'binary', 'large', 'symlink'}
-                and H._imported_path_key(path) in imported_lookup
+                and H._imported_path_key(path, case_insensitive=ci_ws) in imported_lookup
             )
             if is_imported:
                 file_status = 'imported'
@@ -292,8 +361,11 @@ def run_summary(ident, run_id, offset, frames=None):
                      AND json_extract(data,'$.capturePaths') IS NOT NULL
                      AND json_extract(data,'$.state')='observed'
                      AND json_extract(data,'$.after') IS NOT NULL
+                   UNION
+                   SELECT resource FROM cli_change_batches
+                   WHERE thread=? AND run_id=? AND status<>'complete'
                ) ORDER BY resource""",
-            (ident, run_id, ident, run_id),
+            (ident, run_id, ident, run_id, ident, run_id),
         ).fetchall() if frames is None else []
         retained = []
         for frame in dict.fromkeys(frames or []):
@@ -306,9 +378,17 @@ def run_summary(ident, run_id, offset, frames=None):
             if row['scope'] != 'run' or row['runId'] != run_id:
                 raise W.Problem('wrong_run', '保留变更范围不属于所选轮次', 409)
             retained.append(row)
+        incomplete_batch_rids = {
+            r[0]
+            for r in db.execute(
+                "SELECT DISTINCT resource FROM cli_change_batches WHERE thread=? AND run_id=? AND status<>'complete'",
+                (ident, run_id),
+            ).fetchall()
+            if r[0] in names
+        }
     files = []
     totals = dict(additions=0, deletions=0, uncounted=0)
-    incomplete = False
+    incomplete = bool(incomplete_batch_rids)
     changed_file_frames = []
     for (rid,) in resources:
         try:

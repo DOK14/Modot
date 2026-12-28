@@ -10,6 +10,8 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import socket
+import _socket
 import subprocess
 import sys
 import tempfile
@@ -48,7 +50,8 @@ from .engines.workspace_diff import (
     _WS_SNAP_IGNORE_DIRS, _WS_SNAP_MAX_FILES, _WS_SNAP_MAX_FILE_BYTES, _WS_SNAP_RECORD_RE,
     _git_run_bytes, _is_modot_ephemeral_agy_mcp, _kill_process_tree, _line_diff_stats,
     _normalize_rel_path, _path_lookup_key, _read_bounded_file, _should_ignore_snapshot_rel,
-    collect_worktree_diff, diff_workspace_snapshots, snapshot_workspace_files,
+    collect_worktree_diff, diff_workspace_snapshots, extract_copy_baselines_from_step,
+    snapshot_workspace_files,
 )
 from .engines.codex import (
     CodexAdapter, _CODEX_BOILERPLATE_PREFIXES, _RE_UUID_ONLY, _clean_win_path,
@@ -59,7 +62,7 @@ from .engines.agy import (
     AgyAdapter, _AGY_MCP_LOCKS, _AGY_MCP_LOCKS_GUARD, _RE_AGY_CONV_ROW,
     _agy_acp_list_sessions, _agy_acp_local_path, _agy_workspace_lock,
     _ensure_git_info_exclude, _parse_agy_conversations_list_text, _parse_agy_models_output,
-    _prepare_agy_workspace_mcp,
+    _prepare_agy_workspace_mcp, overlay_wait_controls, OverlayWaitStopped,
 )
 from .engines.workbuddy import (
     WorkBuddyAdapter, clear_workbuddy_auth_failure, is_workbuddy_auth_error_text,
@@ -838,26 +841,53 @@ def _build_resumed_collab_reminder(prompt: str, *, is_supervised_child: bool = F
     )
 
 
+_INCOMPLETE_REPLY_MARKER = "[未完成回复]"
+
+
 def _resolve_cli_text_output(
     final_message: str,
     message_chunks: list[str] | tuple[str, ...],
     chunks_after_final: list[str] | tuple[str, ...] | None = None,
     *,
     stopped: bool = False,
+    segments: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
 ) -> str:
-    """汇总本轮 CLI 正文：防止中断或后续流式长回复被更早的短非增量 final_message（如首步开场白）覆盖丢失。"""
+    """汇总本轮 CLI 正文：按消息标识、阶段、模式与完成信号选择与保留，绝不依赖字符长度比较。"""
+    if segments is not None:
+        non_empty = [s for s in segments if isinstance(s, dict) and str(s.get("text") or "").strip()]
+        if not non_empty:
+            return ""
+        last = non_empty[-1]
+        last_txt = str(last.get("text") or "").strip()
+        if last.get("completed"):
+            if stopped and last.get("unconfirmed_replacement") and len(non_empty) > 1:
+                # 无 ID 的停止状态帧不能作为上一条增量正文的完整替代。
+                non_empty.pop()
+                last = non_empty[-1]
+                last_txt = str(last["text"]).strip()
+            else:
+                return last_txt
+        completed_prev = [
+            str(s.get("text") or "").strip()
+            for s in non_empty[:-1]
+            if s.get("completed")
+        ]
+        if completed_prev:
+            prev_joined = "\n\n".join(completed_prev)
+            return f"{prev_joined}\n\n{_INCOMPLETE_REPLY_MARKER}\n{last_txt}"
+        return last_txt
+
     final_txt = str(final_message or "").strip()
     after_txt = "".join(chunks_after_final or ()).strip()
     streamed_txt = "".join(message_chunks or ()).strip()
     if after_txt:
-        if not final_txt or len(after_txt) >= len(final_txt):
+        if not final_txt:
             return after_txt
-        if stopped:
-            return streamed_txt if len(streamed_txt) > len(final_txt) else final_txt
-    if stopped:
-        if len(streamed_txt) > len(final_txt):
-            return streamed_txt
-        return final_txt or streamed_txt
+        if after_txt == final_txt:
+            return final_txt
+        return f"{final_txt}\n\n{_INCOMPLETE_REPLY_MARKER}\n{after_txt}"
+    if stopped and streamed_txt:
+        return streamed_txt
     return final_txt or streamed_txt
 
 
@@ -1405,7 +1435,14 @@ def classify_cli_transient_failure(res: dict[str, Any] | None) -> tuple[bool, st
     if not isinstance(res, dict) or res.get("ok") or res.get("stopped"):
         return False, ""
     code = str(res.get("code") or "").strip().lower()
-    if code in {"cli_not_installed", "interrupted"}:
+    if res.get("unverified") or code in {
+        "cli_not_installed",
+        "interrupted",
+        "warm_result_unverified",
+        "delivery_uncertain",
+        "acp_set_model_failed",
+        "incomplete_stream",
+    }:
         return False, ""
     err_low = str(res.get("error") or "").strip().lower()
     if any(h in err_low for h in _NON_RETRYABLE_ERROR_HINTS):
@@ -1502,6 +1539,7 @@ _CLI_FILE_WRITE_TOOLS = frozenset({
 _CLI_NON_WRITE_TOOLS = frozenset({
     "run_command", "run_in_terminal", "bash", "shell", "exec", "exec_command",
     "execute_command", "terminal", "powershell", "cmd", "delete_file", "remove_file",
+    "copy_file", "copy", "cp", "copy_item", "import_file", "extract_archive", "unzip",
 })
 _CLI_WRITE_PATH_KEYS = (
     "TargetFile", "target_file", "Path", "path", "file_path", "filePath",
@@ -1575,14 +1613,19 @@ class _CliTurnState:
         started_at: float,
         on_ir: Callable[[dict[str, Any]], None] | None = None,
         cwd: str = "",
+        before_files: dict[str, Any] | None = None,
+        turn_started_at: float | None = None,
     ) -> None:
         self.engine_id = engine_id
         self.adapter = adapter
         self.on_ir = on_ir
         self.cwd = cwd
+        self.before_files = before_files
+        self.turn_started_at = turn_started_at
         self.started_at = started_at
         self.lock = threading.Lock()
         self.written_paths: set[str] = set()
+        self.imported_baselines: dict[str, Any] = {}
         self.first_event_at: float | None = None
         self.last_activity_at: float = started_at
         self.last_activity_wall: float = time.time()
@@ -1593,6 +1636,11 @@ class _CliTurnState:
         self.message_chunks: list[str] = []
         self.chunks_after_final: list[str] = []
         self.final_message: str = ""
+        self.message_segments: list[dict[str, Any]] = []
+        self.raw_message_events: list[dict[str, Any]] = []
+        self._msg_seq_counter: int = 0
+        self._legacy_seg_counter: int = 0
+        self._saw_step_since_last_msg: bool = False
         self.errors: list[str] = []
         self.seen_errors: set[str] = set()
         self.has_step_prompt: bool = False
@@ -1645,6 +1693,315 @@ class _CliTurnState:
                 self.terminal_result_error,
             )
 
+    def record_message_event(self, ev: dict[str, Any]) -> bool:
+        """按消息标识、阶段、增量/快照模式与完成信号归并消息事件；返回 True 表示重复重传需抑制重复直播。"""
+        txt = str(ev.get("text") or "")
+        is_delta = bool(ev.get("delta"))
+        mid = str(ev.get("messageId") or "").strip()
+        mode_raw = str(ev.get("mode") or "").strip().lower()
+        mode = mode_raw if mode_raw in {"delta", "snapshot", "final"} else ("delta" if is_delta else "final")
+        completed_field = ev.get("completed")
+        completed_known = completed_field is not None
+        completed = bool(completed_field) if completed_known else (mode == "final")
+        stage = str(ev.get("stage") or "").strip()
+        ev_seq = ev.get("seq")
+        if ev_seq is not None:
+            try:
+                ev_seq = int(ev_seq)
+            except (TypeError, ValueError):
+                ev_seq = None
+
+        self._msg_seq_counter += 1
+        order_seq = self._msg_seq_counter
+        if len(self.raw_message_events) < 500:
+            self.raw_message_events.append({
+                "order": order_seq,
+                "messageId": mid,
+                "mode": mode,
+                "delta": is_delta,
+                "completed": completed_field,
+                "stage": stage,
+                "seq": ev_seq,
+                "text": txt,
+            })
+
+        def _find_seg_by_id(target_id: str) -> dict[str, Any] | None:
+            for seg in reversed(self.message_segments):
+                if seg.get("explicit_id") and seg.get("id") == target_id:
+                    return seg
+            return None
+
+        def _sync_legacy_buffers(delta_chunk: str | None = None, final_text: str | None = None) -> None:
+            if delta_chunk is not None:
+                self.message_chunks.append(delta_chunk)
+                self.chunks_after_final.append(delta_chunk)
+            if final_text is not None:
+                self.final_message = final_text
+                self.chunks_after_final.clear()
+
+        def _update_snapshot(seg: dict[str, Any]) -> bool:
+            if ev_seq is not None and seg["last_seq"] is not None and ev_seq < seg["last_seq"]:
+                return True
+            old_text = str(seg["text"])
+            duplicate = txt == old_text
+            if not completed and not duplicate and seg.get("mode") == "snapshot" and old_text.startswith(txt):
+                return True
+            seg.update(text=txt, mode="snapshot", completed_known=True, completed=completed)
+            if ev_seq is not None:
+                seg["last_seq"] = ev_seq
+            if stage:
+                seg["stage"] = stage
+            if completed:
+                _sync_legacy_buffers(final_text=txt)
+            else:
+                self.chunks_after_final = [txt]
+            # 直播去重与完成信号分开处理。
+            return duplicate
+
+        # 空文本帧处理：绝不清空既有正文；仅在携带明确完成信号时关闭已有消息段
+        if not txt:
+            if completed and mid:
+                existing_empty = _find_seg_by_id(mid)
+                if existing_empty is not None and str(existing_empty.get("text") or "").strip():
+                    existing_empty["completed"] = True
+                    existing_empty["completed_known"] = True
+                    existing_empty["mode"] = "final"
+                    if stage:
+                        existing_empty["stage"] = stage
+                    _sync_legacy_buffers(final_text=str(existing_empty["text"]))
+            return True
+
+        # 1) 带明确 messageId 的结构化协议事件
+        if mid:
+            self._saw_step_since_last_msg = False
+            seg = _find_seg_by_id(mid)
+            if seg is None:
+                seg = {
+                    "id": mid,
+                    "explicit_id": True,
+                    "text": "",
+                    "mode": mode,
+                    "completed": False,
+                    "completed_known": completed_known or True,
+                    "stage": stage,
+                    "order": order_seq,
+                    "last_seq": None,
+                    "seen_seq_keys": set(),
+                }
+                self.message_segments.append(seg)
+
+            if mode == "delta":
+                if seg["completed"]:
+                    return True
+                if ev_seq is not None:
+                    skey = (ev_seq, txt)
+                    if skey in seg["seen_seq_keys"]:
+                        return True
+                    if seg["last_seq"] is not None and ev_seq < seg["last_seq"]:
+                        return True
+                    seg["seen_seq_keys"].add(skey)
+                    seg["last_seq"] = ev_seq
+                seg["text"] += txt
+                seg["mode"] = "delta"
+                if stage:
+                    seg["stage"] = stage
+                if completed:
+                    seg["completed"] = True
+                _sync_legacy_buffers(delta_chunk=txt)
+                return False
+
+            if mode == "snapshot":
+                if seg["completed"]:
+                    return True
+                return _update_snapshot(seg)
+
+            # mode == "final"
+            if seg["completed"] and str(seg.get("text") or "") == txt:
+                return True
+            seg["text"] = txt
+            seg["mode"] = "final"
+            seg["completed"] = True
+            seg["completed_known"] = True
+            if ev_seq is not None:
+                seg["last_seq"] = ev_seq
+            if stage:
+                seg["stage"] = stage
+            _sync_legacy_buffers(final_text=txt)
+            return False
+
+        last_seg = self.message_segments[-1] if self.message_segments else None
+        pending_legacy = (
+            last_seg is not None
+            and not last_seg.get("explicit_id")
+            and not last_seg.get("completed")
+        )
+        pending_delta = pending_legacy and last_seg.get("mode") == "delta"
+
+        # 2) 无 ID 的轮次汇总。若前面仍在无 ID 流式输出，和 assistant 终稿一起
+        # 交给下方的 final 分支，避免进程退出前的停止提示抹掉增量正文。
+        if stage == "turn_result" and not (mode == "final" and pending_delta):
+            self._saw_step_since_last_msg = False
+            non_empty = [s for s in self.message_segments if str(s.get("text") or "").strip()]
+            if non_empty:
+                last_s = non_empty[-1]
+                if str(last_s.get("text") or "").strip() == txt.strip():
+                    already_complete = bool(last_s.get("completed"))
+                    last_s["completed"] = True
+                    last_s["completed_known"] = True
+                    last_s["mode"] = "final"
+                    _sync_legacy_buffers(final_text=str(last_s["text"]))
+                    return already_complete
+                if not last_s.get("completed"):
+                    last_s["text"] = txt
+                    last_s["completed"] = True
+                    last_s["completed_known"] = True
+                    last_s["mode"] = "final"
+                    last_s["stage"] = stage
+                    _sync_legacy_buffers(final_text=txt)
+                    return False
+            self._legacy_seg_counter += 1
+            self.message_segments.append({
+                "id": f"__turn_result_{self._legacy_seg_counter}__",
+                "explicit_id": False,
+                "text": txt,
+                "mode": "final",
+                "completed": True,
+                "completed_known": True,
+                "stage": stage,
+                "order": order_seq,
+                "last_seq": ev_seq,
+                "seen_seq_keys": set(),
+            })
+            _sync_legacy_buffers(final_text=txt)
+            return False
+
+        # 3) 兼容无 messageId 的旧协议事件
+        has_prior_completed = any(s.get("completed") and str(s.get("text") or "").strip() for s in self.message_segments)
+        if mode == "delta":
+            can_append = pending_legacy and not self._saw_step_since_last_msg
+            self._saw_step_since_last_msg = False
+            if can_append:
+                if ev_seq is not None:
+                    skey = (ev_seq, txt)
+                    if skey in last_seg["seen_seq_keys"]:
+                        return True
+                    last_seg["seen_seq_keys"].add(skey)
+                    last_seg["last_seq"] = ev_seq
+                last_seg["text"] += txt
+                if completed:
+                    last_seg["completed"] = True
+            else:
+                self._legacy_seg_counter += 1
+                self.message_segments.append({
+                    "id": f"__legacy_{self._legacy_seg_counter}__",
+                    "explicit_id": False,
+                    "text": txt,
+                    "mode": "delta",
+                    "completed": bool(completed) if completed_known else False,
+                    "completed_known": completed_known or has_prior_completed,
+                    "stage": stage,
+                    "order": order_seq,
+                    "last_seq": ev_seq,
+                    "seen_seq_keys": {(ev_seq, txt)} if ev_seq is not None else set(),
+                })
+            _sync_legacy_buffers(delta_chunk=txt)
+            return False
+
+        if mode == "snapshot":
+            can_replace = pending_legacy and not self._saw_step_since_last_msg
+            self._saw_step_since_last_msg = False
+            if can_replace:
+                return _update_snapshot(last_seg)
+            self._legacy_seg_counter += 1
+            self.message_segments.append({
+                "id": f"__legacy_{self._legacy_seg_counter}__",
+                "explicit_id": False,
+                "text": txt,
+                "mode": "snapshot",
+                "completed": bool(completed) if completed_known else False,
+                "completed_known": True,
+                "stage": stage,
+                "order": order_seq,
+                "last_seq": ev_seq,
+                "seen_seq_keys": set(),
+            })
+            if completed:
+                _sync_legacy_buffers(final_text=txt)
+            else:
+                self.chunks_after_final = [txt]
+            return False
+
+        # Legacy mode == "final" (delta=False)
+        can_finalize = pending_legacy and (not self._saw_step_since_last_msg or stage == "turn_result")
+        self._saw_step_since_last_msg = False
+        # 无 ID 的 final 可能是停止提示。工具步能分段，completed 只能证明
+        # 这一帧结束。除非终稿包含已有增量，须等本轮停止状态定下来再选正文。
+        unconfirmed_replacement = pending_delta and not txt.strip().startswith(last_seg["text"].strip())
+        if can_finalize and not unconfirmed_replacement:
+            last_seg["text"] = txt
+            last_seg["mode"] = "final"
+            last_seg["completed"] = True
+            last_seg["completed_known"] = True
+            if stage:
+                last_seg["stage"] = stage
+        else:
+            if last_seg is not None and last_seg.get("completed") and str(last_seg.get("text") or "") == txt:
+                return True
+            self._legacy_seg_counter += 1
+            self.message_segments.append({
+                "id": f"__legacy_{self._legacy_seg_counter}__",
+                "explicit_id": False,
+                "text": txt,
+                "mode": "final",
+                "completed": True,
+                "completed_known": True,
+                "unconfirmed_replacement": unconfirmed_replacement,
+                "replaces_previous": can_finalize and (completed_known or bool(mode_raw) or stage == "turn_result"),
+                "stage": stage,
+                "order": order_seq,
+                "last_seq": ev_seq,
+                "seen_seq_keys": set(),
+            })
+        _sync_legacy_buffers(final_text=txt)
+        return False
+
+    def has_incomplete_message(self) -> bool:
+        """判断本轮是否存在未完成的新消息（断流/提前退出时绝不可伪装为 ok=True）。"""
+        non_empty = [s for s in self.message_segments if str(s.get("text") or "").strip()]
+        if not non_empty:
+            return False
+        last = non_empty[-1]
+        if last.get("completed"):
+            return False
+        if self.got_terminal_result and not self.terminal_result_error:
+            return False
+        if last.get("explicit_id") or last.get("completed_known"):
+            return True
+        return any(s.get("completed") for s in non_empty[:-1])
+
+    def export_messages(self, *, stopped: bool | None = None) -> list[dict[str, Any]]:
+        """导出有序消息段。未给出停止状态时保留原段，便于排查。"""
+        out: list[dict[str, Any]] = []
+        for s in self.message_segments:
+            txt = str(s.get("text") or "").strip()
+            if not txt:
+                continue
+            # 正常修订仍只导出明确终稿。停止时保留有歧义的最后一对原段。
+            if (out and s.get("replaces_previous") and stopped is not None
+                    and not (stopped and s is self.message_segments[-1])):
+                out.pop()
+            row: dict[str, Any] = {
+                "text": txt,
+                "completed": bool(s.get("completed")),
+                "mode": str(s.get("mode") or "final"),
+            }
+            if s.get("explicit_id") and s.get("id"):
+                row["messageId"] = str(s["id"])
+            if s.get("stage"):
+                row["stage"] = str(s["stage"])
+            out.append(row)
+        return out
+
     def consume_line(self, raw: str) -> bool:
         """消费一行原始输出；若该行是本轮结构化终态 result 事件则返回 True。"""
         now = time.monotonic()
@@ -1669,13 +2026,8 @@ class _CliTurnState:
             if etype == "session" and ev.get("sessionId"):
                 self.external_session_id = str(ev["sessionId"])
             elif etype == "message":
-                if ev.get("delta"):
-                    chunk = ev.get("text") or ""
-                    self.message_chunks.append(chunk)
-                    self.chunks_after_final.append(chunk)
-                else:
-                    self.final_message = str(ev.get("text") or "")
-                    self.chunks_after_final.clear()
+                if self.record_message_event(ev):
+                    suppress_ir = True
             elif etype == "usage":
                 ev_prompt = int(ev.get("promptTokens") or ev.get("inputTokens") or 0)
                 ev_in = int(ev.get("inputTokens") or 0)
@@ -1721,6 +2073,7 @@ class _CliTurnState:
                 if ev.get("model"):
                     self.usage_total["model"] = str(ev["model"])
             elif etype == "step":
+                self._saw_step_since_last_msg = True
                 self.step_count += 1
                 st_val = str(ev.get("state") or "").strip().lower()
                 tname_ev = str(ev.get("tool") or "").strip()
@@ -1728,7 +2081,24 @@ class _CliTurnState:
                 ev_args = ev.get("args") if isinstance(ev.get("args"), dict) else None
                 ev_detail = str(ev.get("detail") or "")
                 written_here = _extract_written_paths_from_step(ev, self.cwd)
+                copy_baselines_here: dict[str, Any] = {}
+                if st_val != "failed" and self.cwd:
+                    try:
+                        with self.lock:
+                            snap_written = set(self.written_paths)
+                        copy_baselines_here = extract_copy_baselines_from_step(
+                            ev,
+                            self.cwd,
+                            before_files=self.before_files,
+                            written_paths=snap_written,
+                            turn_started_at=self.turn_started_at,
+                        )
+                    except Exception:
+                        copy_baselines_here = {}
                 with self.lock:
+                    if copy_baselines_here:
+                        for cb_rel, cb_val in copy_baselines_here.items():
+                            self.imported_baselines.setdefault(cb_rel, cb_val)
                     if written_here:
                         self.written_paths.update(written_here)
                     if st_val == "running" and _is_wait_capable_tool(tname_ev):
@@ -1808,7 +2178,14 @@ def _try_run_agy_warm_turn(
     wait_limit: float,
     wall_limit: float,
 ) -> dict[str, Any] | None:
-    """尝试通过宿主机 `/api/v2/cli-engines/warm-turn` 流式复用常驻暖进程；不可用或要求降级时先止损服务端再回退 oneshot。"""
+    """尝试通过宿主机 `/api/v2/cli-engines/warm-turn` 流式复用常驻暖进程。
+
+    防重放边界：
+    - 仅在“确证未提交”（建连失败未发出字节、服务端明确启动前拒绝或提交前 fallback）时返回 None 回退单次执行；
+    - 一旦请求已发出且未收到明确提交前拒绝，连接断开/丢头/首帧丢失/正文缺 end/协议异常或 warm-stop 任意回执
+      均优先凭 dispatchId 走 `/warm-attach` 续接进度或复用可信终态；无法核实时返回显式 `unverified=True`
+      （结果待确认），绝不自动重发 oneshot 进程。
+    """
     import http.client
     from urllib.parse import urlparse
 
@@ -1825,43 +2202,168 @@ def _try_run_agy_warm_turn(
             "stderrLines": [],
         }
 
+    req_payload = dict(payload)
+    dispatch_id = str(req_payload.get("dispatchId") or "").strip() or f"wd_{uuid.uuid4().hex}"
+    req_payload["dispatchId"] = dispatch_id
+
     root_url = base[: -len("/mcp-call")]
     turn_u = urlparse(root_url + "/warm-turn")
+    attach_u = urlparse(root_url + "/warm-attach")
     stop_u = urlparse(root_url + "/warm-stop")
     host = turn_u.hostname or "127.0.0.1"
     port = turn_u.port or (443 if turn_u.scheme == "https" else 80)
     turn_path = turn_u.path or "/api/v2/cli-engines/warm-turn"
+    attach_path = attach_u.path or "/api/v2/cli-engines/warm-attach"
     stop_path = stop_u.path or "/api/v2/cli-engines/warm-stop"
-    raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    conv_id = str(payload.get("conversationId") or "")
-    engine_id = str(payload.get("engineId") or "agy")
+    raw_body = json.dumps(req_payload, ensure_ascii=False).encode("utf-8")
+    conv_id = str(req_payload.get("conversationId") or "")
+    engine_id = str(req_payload.get("engineId") or "agy")
+    run_id = str(req_payload.get("runId") or "")
 
     conn_lock = threading.Lock()
+    stop_lock = threading.Lock()
     conn_box: list[Any] = [None]
     resp_box: list[Any] = [None]
     sock_box: list[Any] = [None]
+    transport_aborted = [False]
+    aborted_sock_ids: set[int] = set()
+    closed_obj_ids: set[int] = set()
     stop_sent = [False]
+    stop_receipt_box: list[dict[str, Any] | None] = [None]
+    stop_receipt_status = [""]
+
+    request_sent = [False]
+    provably_pre_submit_reject = [False]
+    needs_stop_before_fallback = [False]
 
     warm_hit_box = [False]
     warm_pid_box: list[int | None] = [None]
     warm_ready = [False]
+    server_submitted = [False]
+    saw_warm_protocol = [False]
     connected_200 = [False]
-    http_rejected = [False]
     fallback_reason = [""]
     bad_protocol = [False]
+    received_seq = [0]
+    unverified_end = [False]
+    missing_frames = [0]
     end_meta: dict[str, Any] = {}
     stderr_lines: list[str] = []
     stream_exc: list[str] = []
+    drop_notes: list[str] = []
 
-    def _fire_warm_stop() -> None:
-        stop_sent[0] = True
+    def _extract_raw_sock(conn: Any, resp: Any) -> Any:
+        fp = getattr(resp, "fp", None) if resp is not None else None
+        raw = getattr(fp, "raw", None) if fp is not None else None
+        sk = getattr(raw, "_sock", None) if raw is not None else None
+        if sk is None and fp is not None:
+            sk = getattr(fp, "_sock", None)
+        if sk is None and conn is not None:
+            sk = getattr(conn, "sock", None)
+        return sk
+
+    def _abort_socket_unlocked(sk: Any) -> None:
+        if sk is None:
+            return
         try:
-            sc = http.client.HTTPConnection(host, port, timeout=2.0)
+            sk.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        if IS_WINDOWS:
+            # Windows Winsock 下仅 shutdown(SD_BOTH) 不会唤醒同线程组阻塞在 recv() 的 readline()，
+            # 而 socket.close() 在 SocketIO 持有 _io_refs 时不触发 _real_close()，故显式释放底层句柄以毫秒级唤醒读线程。
+            real_close = getattr(sk, "_real_close", None)
+            if callable(real_close):
+                try:
+                    real_close()
+                except OSError:
+                    pass
+            else:
+                try:
+                    _socket.socket.close(sk)
+                except OSError:
+                    pass
+        else:
+            try:
+                sk.close()
+            except OSError:
+                pass
+
+    def _abort_active_transport() -> None:
+        """先置取消态并在短锁内取底层 socket，锁外中止底层传输唤醒阻塞读；绝不跨线程抢 BufferedReader 锁。"""
+        to_abort: list[Any] = []
+        with conn_lock:
+            transport_aborted[0] = True
+            cands = (
+                sock_box[0],
+                getattr(conn_box[0], "sock", None) if conn_box[0] is not None else None,
+                _extract_raw_sock(None, resp_box[0]),
+            )
+            sock_box[0] = None
+            for sk in cands:
+                if sk is None:
+                    continue
+                sid = id(sk)
+                if sid not in aborted_sock_ids:
+                    aborted_sock_ids.add(sid)
+                    to_abort.append(sk)
+        for sk in to_abort:
+            _abort_socket_unlocked(sk)
+
+    def _close_local_conn_resp(conn: Any, resp: Any) -> None:
+        """由读线程自身（或在读线程退出后的主线程收尾）幂等关闭高层 HTTPResponse / HTTPConnection。"""
+        with conn_lock:
+            if resp is not None and resp_box[0] is resp:
+                resp_box[0] = None
+            if conn is not None and conn_box[0] is conn:
+                conn_box[0] = None
+            if resp is not None or conn is not None:
+                sk_local = _extract_raw_sock(conn, resp)
+                if sk_local is not None and sock_box[0] is sk_local:
+                    sock_box[0] = None
+            r_do = resp if (resp is not None and id(resp) not in closed_obj_ids) else None
+            c_do = conn if (conn is not None and id(conn) not in closed_obj_ids) else None
+            if r_do is not None:
+                closed_obj_ids.add(id(r_do))
+            if c_do is not None:
+                closed_obj_ids.add(id(c_do))
+        if r_do is not None:
+            try:
+                r_do.close()
+            except Exception:
+                pass
+        if c_do is not None:
+            try:
+                c_do.close()
+            except Exception:
+                pass
+
+    def _close_active_transport() -> None:
+        _abort_active_transport()
+
+    def _fire_warm_stop() -> dict[str, Any] | None:
+        # 1) 立刻标记取消并唤醒本地阻塞读流（绝不等待对端静默流关闭或暖停往返）
+        _abort_active_transport()
+        with stop_lock:
+            if stop_sent[0]:
+                return stop_receipt_box[0]
+            stop_sent[0] = True
+        receipt: dict[str, Any] | None = None
+        status_tag = "error"
+        sc = None
+        try:
+            stop_timeout = max(0.2, float(getattr(sys.modules[__name__], "_WARM_STOP_TIMEOUT_SEC", 2.0)))
+            sc = http.client.HTTPConnection(host, port, timeout=stop_timeout)
             sc.request(
                 "POST",
                 stop_path,
                 body=json.dumps(
-                    {"conversationId": conv_id, "engineId": engine_id},
+                    {
+                        "conversationId": conv_id,
+                        "engineId": engine_id,
+                        "runId": run_id,
+                        "dispatchId": dispatch_id,
+                    },
                     ensure_ascii=False,
                 ).encode("utf-8"),
                 headers={
@@ -1869,126 +2371,343 @@ def _try_run_agy_warm_turn(
                     "X-Modot-Mcp-Token": mcp_token,
                 },
             )
-            sc.getresponse().read()
-            sc.close()
+            s_resp = sc.getresponse()
+            raw_stop = s_resp.read(8192)
+            if s_resp.status == 200 and raw_stop:
+                parsed = json.loads(raw_stop.decode("utf-8", errors="replace"))
+                if isinstance(parsed, dict):
+                    receipt = parsed
+                    if receipt.get("ok") is True and (
+                        receipt.get("stopped") is not False or receipt.get("preCancelled") is True
+                    ):
+                        status_tag = "confirmed"
+                    elif receipt.get("stale") is True and (end_meta or state.got_terminal_result):
+                        status_tag = "already_terminal"
+                    else:
+                        status_tag = "unconfirmed"
+                else:
+                    status_tag = "error"
+            else:
+                status_tag = "error"
+        except (TimeoutError, socket.timeout):
+            status_tag = "timeout"
         except Exception:
-            pass
-        with conn_lock:
-            r_cur = resp_box[0]
-            c_cur = conn_box[0]
-            s_cur = sock_box[0]
-        if r_cur is not None:
-            try:
-                r_cur.close()
-            except Exception:
-                pass
-        for sk in (s_cur, getattr(c_cur, "sock", None)):
-            if sk is not None:
+            status_tag = "error"
+        finally:
+            if sc is not None:
                 try:
-                    sk.close()
+                    sc.close()
                 except Exception:
                     pass
-        if c_cur is not None:
-            try:
-                c_cur.close()
-            except Exception:
-                pass
+        with stop_lock:
+            stop_receipt_box[0] = receipt
+            stop_receipt_status[0] = status_tag
+        _abort_active_transport()
+        return receipt
 
-    liveness = _CliLivenessTracker(pid=None, cwd=str(payload.get("cwd") or ""), started_mono=started_at)
+    def _register_resp_and_clear_timeout(conn: Any, resp: Any) -> bool:
+        # 服务端响应带 `Connection: close` 时，Python `conn.getresponse()` 会把 `conn.sock` 置为 None，
+        # 并将带建连超时的底层 socket 移交给 `resp.fp.raw._sock`；在读取首行前立刻清掉超时，
+        # 防止 Codex 27s 慢握手或模型长思考触发 15s TimeoutError。
+        resp_sock = _extract_raw_sock(conn, resp)
+        with conn_lock:
+            if transport_aborted[0]:
+                aborted_now = True
+            else:
+                resp_box[0] = resp
+                sock_box[0] = resp_sock
+                aborted_now = False
+        if aborted_now:
+            if resp_sock is not None:
+                _abort_socket_unlocked(resp_sock)
+            return False
+        for sk in (resp_sock, getattr(conn, "sock", None)):
+            if sk is not None:
+                try:
+                    sk.settimeout(None)
+                except OSError:
+                    pass
+        return True
+
+    def _consume_ndjson_stream(resp: Any) -> bool:
+        """消费一条 200 NDJSON 暖流；返回 True 表示收到终态/明确回退/主动停止，False 表示流异常或提前断开。"""
+        while True:
+            if transport_aborted[0] or stop_sent[0]:
+                return True
+            raw_b = resp.readline()
+            if not raw_b:
+                return bool(end_meta or provably_pre_submit_reject[0] or stop_sent[0] or transport_aborted[0])
+            if not raw_b.endswith(b"\n"):
+                if transport_aborted[0] or stop_sent[0]:
+                    return True
+                # 半行截断（连接中途断开），不计入 received_seq 也不误判协议错误，交由 /warm-attach 续传该完整帧
+                drop_notes.append("warm stream truncated mid-frame")
+                return False
+            line = raw_b.decode("utf-8", errors="replace").rstrip("\r\n")
+            if not line:
+                continue
+            if line.startswith("{"):
+                try:
+                    ctrl = json.loads(line)
+                except ValueError:
+                    ctrl = None
+                if isinstance(ctrl, dict):
+                    if ctrl.get("_modot_warm_ping"):
+                        # 保活心跳不计入帧序号，也不重置三层空闲/等待超时计时器
+                        continue
+                    if ctrl.get("_modot_warm_attach") or ctrl.get("_modot_warm_gap"):
+                        first = int(ctrl.get("baseSeq") or 0)
+                        if first > received_seq[0]:
+                            missing_frames[0] += first - received_seq[0]
+                            received_seq[0] = first
+                            # 就绪帧也可能已被淘汰，不再允许自动回退。
+                            server_submitted[0] = True
+                            warm_ready[0] = True
+                        saw_warm_protocol[0] = True
+                        bad_protocol[0] = False
+                        if ctrl.get("pid"):
+                            warm_pid_box[0] = int(ctrl["pid"])
+                        if "warmHit" in ctrl:
+                            warm_hit_box[0] = bool(ctrl["warmHit"])
+                        if ctrl.get("submitted"):
+                            server_submitted[0] = True
+                        if (unverified_end[0] and ctrl.get("_modot_warm_attach")
+                                and ctrl.get("done") is True and ctrl.get("nextSeq") == received_seq[0]):
+                            # No further frames exist. Leave end_meta empty so EOF
+                            # remains unverified without retrying the same cursor.
+                            return True
+                        state.touch_activity()
+                        continue
+                    if ctrl.get("_modot_warm_starting"):
+                        received_seq[0] += 1
+                        saw_warm_protocol[0] = True
+                        bad_protocol[0] = False
+                        if ctrl.get("pid"):
+                            warm_pid_box[0] = int(ctrl["pid"])
+                        if "warmHit" in ctrl:
+                            warm_hit_box[0] = bool(ctrl["warmHit"])
+                        state.touch_activity()
+                        continue
+                    if ctrl.get("_modot_warm"):
+                        received_seq[0] += 1
+                        saw_warm_protocol[0] = True
+                        bad_protocol[0] = False
+                        if ctrl.get("fallback"):
+                            if (
+                                (not warm_ready[0])
+                                and (not server_submitted[0])
+                                and (ctrl.get("submitted") is not True)
+                                and (state.first_event_at is None)
+                                and (not state.got_terminal_result)
+                            ):
+                                fallback_reason[0] = str(ctrl["fallback"])
+                                provably_pre_submit_reject[0] = True
+                                needs_stop_before_fallback[0] = True
+                                return True
+                            drop_notes.append(f"unexpected post-submit fallback: {ctrl.get('fallback')}")
+                            return False
+                        warm_hit_box[0] = bool(ctrl.get("warmHit"))
+                        if ctrl.get("pid"):
+                            warm_pid_box[0] = int(ctrl["pid"])
+                        if ctrl.get("submitted", True):
+                            server_submitted[0] = True
+                        warm_ready[0] = True
+                        state.touch_activity()
+                        continue
+                    if "_modot_warm_approval_wait" in ctrl:
+                        received_seq[0] += 1
+                        saw_warm_protocol[0] = True
+                        wait_k = f"warm_appr:{ctrl.get('id', '')}"
+                        with state.lock:
+                            if ctrl.get("_modot_warm_approval_wait"):
+                                state.active_wait_steps.add(wait_k)
+                                state.wait_step_count += 1
+                            else:
+                                state.active_wait_steps.discard(wait_k)
+                        state.touch_activity()
+                        continue
+                    if ctrl.get("_modot_warm_end"):
+                        received_seq[0] += 1
+                        saw_warm_protocol[0] = True
+                        if not (state.got_terminal_result or ctrl.get("aborted") or (
+                            ctrl.get("ok") is True and not ctrl.get("eof") and not ctrl.get("unverified")
+                        )):
+                            # 管道退出、后台异常及 HTTP 流异常只能证明流已结束。
+                            # 用同一派发和当前位置续读，不能将它当成业务完成或未提交。
+                            details = ctrl.get("error") or ctrl.get("stderr") or "未收到模型完成信号"
+                            drop_notes.append(f"暖池流已结束，结果待确认（{details}）")
+                            server_submitted[0] = True
+                            unverified_end[0] = True
+                            return False
+                        end_meta.update(ctrl)
+                        return True
+            if not saw_warm_protocol[0]:
+                bad_protocol[0] = True
+                drop_notes.append("unexpected non-warm-protocol frame before handshake")
+                return False
+            received_seq[0] += 1
+            state.consume_line(line)
+
+    liveness = _CliLivenessTracker(pid=None, cwd=str(req_payload.get("cwd") or ""), started_mono=started_at)
 
     def _read_stream() -> None:
+        # 1) 建立 TCP 连接：若建连即失败，可 100% 确证零请求字节发出，允许安全回退单次执行
+        conn = http.client.HTTPConnection(host, port, timeout=15.0)
+        resp = None
         try:
-            conn = http.client.HTTPConnection(host, port, timeout=15.0)
             with conn_lock:
+                if transport_aborted[0]:
+                    return
                 conn_box[0] = conn
-            conn.request(
-                "POST",
-                turn_path,
-                body=raw_body,
-                headers={
-                    "Content-Type": "application/json; charset=utf-8",
-                    "X-Modot-Mcp-Token": mcp_token,
-                },
-            )
-            resp = conn.getresponse()
-            with conn_lock:
-                resp_box[0] = resp
-            if resp.status != 200:
-                http_rejected[0] = True
+            try:
+                conn.connect()
+            except Exception as exc:
+                if not stop_sent[0] and not transport_aborted[0]:
+                    provably_pre_submit_reject[0] = True
+                    drop_notes.append(f"warm connect failed before send ({type(exc).__name__}: {exc})")
                 return
-            connected_200[0] = True
-            # 关键修复：服务端响应带 `Connection: close` 时，Python `conn.getresponse()` 会把 `conn.sock` 置为 None，
-            # 并将带建连超时的底层 socket 移交给 `resp.fp.raw._sock`；在读取首行前立刻清掉超时，
-            # 既防止 Codex 27s 慢握手或模型长思考触发 15s TimeoutError，也防止回退 oneshot 造成双执行竞态。
-            resp_sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
             with conn_lock:
-                sock_box[0] = resp_sock
-            for sk in (resp_sock, conn.sock):
-                if sk is not None:
-                    try:
-                        sk.settimeout(None)
-                    except OSError:
-                        pass
+                if transport_aborted[0]:
+                    return
+                sock_box[0] = getattr(conn, "sock", None)
 
-            saw_warm_protocol = False
-            while True:
-                raw_b = resp.readline()
-                if not raw_b:
-                    break
-                line = raw_b.decode("utf-8", errors="replace").rstrip("\r\n")
-                if not line:
-                    continue
-                if line.startswith("{"):
+            # 2) 发送 /warm-turn 请求：一旦进入写请求阶段，未收到明确提交前拒绝前严禁静默重发
+            try:
+                request_sent[0] = True
+                conn.request(
+                    "POST",
+                    turn_path,
+                    body=raw_body,
+                    headers={
+                        "Content-Type": "application/json; charset=utf-8",
+                        "X-Modot-Mcp-Token": mcp_token,
+                    },
+                )
+                resp = conn.getresponse()
+                if not _register_resp_and_clear_timeout(conn, resp):
+                    return
+                if resp.status != 200:
+                    raw_err = b""
                     try:
-                        ctrl = json.loads(line)
-                    except ValueError:
-                        ctrl = None
-                    if isinstance(ctrl, dict):
-                        if ctrl.get("_modot_warm_starting"):
-                            saw_warm_protocol = True
-                            if ctrl.get("pid"):
-                                warm_pid_box[0] = int(ctrl["pid"])
-                            if "warmHit" in ctrl:
-                                warm_hit_box[0] = bool(ctrl["warmHit"])
-                            state.touch_activity()
-                            continue
-                        if ctrl.get("_modot_warm"):
-                            saw_warm_protocol = True
-                            if ctrl.get("fallback"):
-                                fallback_reason[0] = str(ctrl["fallback"])
-                                break
-                            warm_hit_box[0] = bool(ctrl.get("warmHit"))
-                            if ctrl.get("pid"):
-                                warm_pid_box[0] = int(ctrl["pid"])
-                            warm_ready[0] = True
-                            state.touch_activity()
-                            continue
-                        if "_modot_warm_approval_wait" in ctrl:
-                            wait_k = f"warm_appr:{ctrl.get('id', '')}"
-                            with state.lock:
-                                if ctrl.get("_modot_warm_approval_wait"):
-                                    state.active_wait_steps.add(wait_k)
-                                    state.wait_step_count += 1
-                                else:
-                                    state.active_wait_steps.discard(wait_k)
-                            state.touch_activity()
-                            continue
-                        if ctrl.get("_modot_warm_ping"):
-                            # 保活心跳仅用于服务端及时探测断连，绝不重置三层空闲/等待超时计时器
-                            continue
-                        if ctrl.get("_modot_warm_end"):
-                            end_meta.update(ctrl)
-                            break
-                if not saw_warm_protocol:
-                    bad_protocol[0] = True
-                    break
-                state.consume_line(line)
-        except Exception as exc:
-            if not stop_sent[0]:
-                stream_exc.append(f"warm stream interrupted ({type(exc).__name__}: {exc})")
+                        raw_err = resp.read(4096)
+                    except Exception:
+                        pass
+                    err_obj: dict[str, Any] = {}
+                    if raw_err:
+                        try:
+                            parsed_err = json.loads(raw_err.decode("utf-8", errors="replace"))
+                            if isinstance(parsed_err, dict):
+                                err_obj = parsed_err
+                        except ValueError:
+                            pass
+                    is_explicit_pre_reject = (
+                        err_obj.get("submitted") is not True
+                        and (
+                            # 旧宿主未提供此路由，或在路由前已经拒绝请求。
+                            resp.status in {401, 403, 404, 405, 501}
+                            or err_obj.get("safeFallback") is True
+                            or err_obj.get("submitted") is False
+                        )
+                    )
+                    if is_explicit_pre_reject and err_obj.get("safeFallback") is not False:
+                        provably_pre_submit_reject[0] = True
+                        return
+                    drop_notes.append(f"warm-turn returned ambiguous HTTP {resp.status}")
+                else:
+                    connected_200[0] = True
+                    completed_stream = _consume_ndjson_stream(resp)
+                    if completed_stream:
+                        return
+                    if not stop_sent[0] and not transport_aborted[0] and not state.got_terminal_result:
+                        drop_notes.append("warm stream closed before terminal frame")
+            except Exception as exc:
+                if not stop_sent[0] and not transport_aborted[0]:
+                    drop_notes.append(f"warm stream interrupted ({type(exc).__name__}: {exc})")
+        finally:
+            _close_local_conn_resp(conn, resp)
+
+        # 3) 断连/丢头/未见终态：先尝试通过独立 `/warm-attach` 凭 dispatchId 续接或读取可信终态（绝不重发 prompt）
+        attach_delays = (0.05, 0.15, 0.35)
+        for attempt_idx, delay_s in enumerate(attach_delays):
+            if (
+                stop_sent[0]
+                or transport_aborted[0]
+                or provably_pre_submit_reject[0]
+                or end_meta
+                or state.got_terminal_result
+                or (should_stop and should_stop())
+            ):
+                return
+            if attempt_idx > 0:
+                sleep_until = time.monotonic() + delay_s
+                while time.monotonic() < sleep_until:
+                    if (
+                        stop_sent[0]
+                        or transport_aborted[0]
+                        or (should_stop and should_stop())
+                        or (time.monotonic() - started_at) > wall_limit
+                    ):
+                        return
+                    time.sleep(0.02)
+            a_conn = http.client.HTTPConnection(host, port, timeout=10.0)
+            a_resp = None
+            try:
+                with conn_lock:
+                    if transport_aborted[0]:
+                        return
+                    conn_box[0] = a_conn
+                a_conn.connect()
+                with conn_lock:
+                    if transport_aborted[0]:
+                        return
+                    sock_box[0] = getattr(a_conn, "sock", None)
+                attach_body = json.dumps(
+                    {
+                        "conversationId": conv_id,
+                        "engineId": engine_id,
+                        "runId": run_id,
+                        "dispatchId": dispatch_id,
+                        "fromSeq": received_seq[0],
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                a_conn.request(
+                    "POST",
+                    attach_path,
+                    body=attach_body,
+                    headers={
+                        "Content-Type": "application/json; charset=utf-8",
+                        "X-Modot-Mcp-Token": mcp_token,
+                    },
+                )
+                a_resp = a_conn.getresponse()
+                if not _register_resp_and_clear_timeout(a_conn, a_resp):
+                    return
+                if a_resp.status == 404:
+                    # 服务端不支持 /warm-attach 或找不到该派发记录：立即可知无法核实，不空等
+                    drop_notes.append("warm-attach returned 404 (dispatch unverifiable)")
+                    return
+                if a_resp.status != 200:
+                    drop_notes.append(f"warm-attach returned HTTP {a_resp.status}")
+                    continue
+                connected_200[0] = True
+                if _consume_ndjson_stream(a_resp):
+                    return
+                if not stop_sent[0] and not transport_aborted[0] and not state.got_terminal_result:
+                    drop_notes.append("warm-attach stream closed before terminal frame")
+            except Exception as exc:
+                if stop_sent[0] or transport_aborted[0]:
+                    return
+                drop_notes.append(f"warm-attach interrupted ({type(exc).__name__}: {exc})")
+            finally:
+                _close_local_conn_resp(a_conn, a_resp)
 
     # 从 t=0 就在后台线程建连并读流，主线程每 50ms 轮询 should_stop()，彻底消除冷启与慢握手期间的停止盲区
-    t_out = threading.Thread(target=_read_stream, daemon=True)
+    t_out = threading.Thread(
+        target=_read_stream,
+        name=f"warm-stream-{engine_id}-{dispatch_id[:10]}",
+        daemon=True,
+    )
     t_out.start()
 
     startup_limit = min(wall_limit, max(35.0 if idle_limit >= 10.0 else max(idle_limit * 2.0, 5.0), idle_limit))
@@ -2014,6 +2733,7 @@ def _try_run_agy_warm_turn(
                 continue
             last_act, last_wall, in_wait, got_term, term_at, _ = state.snapshot_timing()
             if got_term and term_at is not None and (now_mono - term_at) >= 1.5:
+                _abort_active_transport()
                 break
             effective_idle = wait_limit if in_wait else idle_limit
             liveness.maybe_refresh_baseline(now_mono, effective_idle)
@@ -2034,24 +2754,44 @@ def _try_run_agy_warm_turn(
             time.sleep(0.05)
         t_out.join(timeout=0.8)
     finally:
-        # 若服务端已接受请求但未收到正常 _modot_warm_end 且尚未显式通知停机，主动止损清理孤儿暖进程
-        if connected_200[0] and not end_meta and not state.got_terminal_result and not stop_sent[0]:
+        # 若请求已发出但未获明确提交前拒绝、未收到可信终态且尚未止损，尝试按 dispatchId 止损（任何回执均不触发重发）
+        if (
+            request_sent[0]
+            and not provably_pre_submit_reject[0]
+            and not end_meta
+            and not state.got_terminal_result
+            and not stop_sent[0]
+        ):
             _fire_warm_stop()
-        with conn_lock:
-            c_fin = conn_box[0]
-        if c_fin is not None:
-            try:
-                c_fin.close()
-            except Exception:
-                pass
+        _abort_active_transport()
+        if t_out.is_alive():
+            t_out.join(timeout=0.3)
+        if not t_out.is_alive():
+            with conn_lock:
+                rem_conn = conn_box[0]
+                rem_resp = resp_box[0]
+            _close_local_conn_resp(rem_conn, rem_resp)
 
     if stopped:
+        stop_status_val = stop_receipt_status[0] or "not_needed"
+        stop_uncertain = bool(
+            request_sent[0]
+            and not provably_pre_submit_reject[0]
+            and not end_meta
+            and not state.got_terminal_result
+            and stop_status_val not in {"not_needed", "confirmed", "already_terminal"}
+        )
         return {
             "warmHit": warm_hit_box[0],
             "rc": -1,
             "stopped": True,
             "timedOut": False,
             "timeoutKind": "",
+            "dispatchId": dispatch_id,
+            "stopReceiptStatus": stop_status_val,
+            "stopConfirmed": not stop_uncertain,
+            "stopUncertain": stop_uncertain,
+            "unverified": stop_uncertain,
             "stderrLines": stderr_lines,
         }
     if end_meta.get("aborted") and not timed_out:
@@ -2061,41 +2801,84 @@ def _try_run_agy_warm_turn(
             "stopped": True,
             "timedOut": False,
             "timeoutKind": "",
+            "dispatchId": dispatch_id,
             "stderrLines": stderr_lines,
         }
-    if http_rejected[0]:
-        return None
-    # 任何尚未产生内容前的回退（pool_full / cwd_busy / handshake 失败或超时 / 协议异常），
-    # 必先保证服务端已收到 warm-stop 止损（杜绝 Codex 慢握手回退 oneshot 的双执行竞态）再返回 None。
-    no_content_yet = (not state.got_terminal_result) and (state.first_event_at is None) and (not end_meta)
-    if fallback_reason[0] or bad_protocol[0] or startup_timed_out or (not warm_ready[0] and no_content_yet):
-        if connected_200[0] and not stop_sent[0]:
+    if timed_out:
+        if drop_notes:
+            stderr_lines.extend(drop_notes)
+        return {
+            "warmHit": warm_hit_box[0],
+            "rc": -1,
+            "stopped": False,
+            "timedOut": True,
+            "timeoutKind": timeout_kind,
+            "dispatchId": dispatch_id,
+            "stderrLines": stderr_lines,
+        }
+
+    # 仅在确证未提交时允许自动降级单次执行；若服务端已返回提交前 fallback 帧，先按旧契约调一次 warm-stop 止损再返回 None
+    if provably_pre_submit_reject[0]:
+        if needs_stop_before_fallback[0] and connected_200[0] and not stop_sent[0]:
             _fire_warm_stop()
         return None
 
+    if missing_frames[0] and (end_meta or state.got_terminal_result):
+        return {
+            "warmHit": warm_hit_box[0],
+            "rc": -1,
+            "incomplete": True,
+            "dispatchId": dispatch_id,
+            "stderrLines": [f"暖池回放缺少 {missing_frames[0]} 帧，已保留收到的内容，未重新执行。"],
+        }
+
+    # 仅复用已确认的终态。
+    if end_meta or state.got_terminal_result:
+        if isinstance(end_meta.get("stderr"), list):
+            stderr_lines.extend(str(x) for x in end_meta["stderr"] if x)
+        if end_meta.get("error"):
+            stderr_lines.append(str(end_meta["error"]))
+        if end_meta.get("ok") is True:
+            rc = 0
+        elif state.got_terminal_result:
+            rc = 1 if state.terminal_result_error else 0
+        else:
+            rc = -1
+        return {
+            "warmHit": warm_hit_box[0],
+            "rc": rc,
+            "stopped": False,
+            "timedOut": False,
+            "timeoutKind": "",
+            "dispatchId": dispatch_id,
+            "stderrLines": stderr_lines,
+        }
+
+    # 请求已提交（或可能已提交）但未获得明确提交前拒绝、也未核实到远端终态：
+    # 严禁回退 oneshot、严禁伪装成 ok=True 或用户取消，显式返回“结果待确认”
+    if startup_timed_out:
+        reason = "常驻进程启动等待超时，无法确认提示是否已交付执行"
+    elif bad_protocol[0]:
+        reason = "暖池返回异常协议帧且无法核实远端状态"
+    elif drop_notes:
+        reason = drop_notes[0]
+    else:
+        reason = "暖池连接断开且未收到终态回执"
+    if drop_notes:
+        stderr_lines.extend(drop_notes)
     if stream_exc:
         stderr_lines.extend(stream_exc)
-
-    if isinstance(end_meta.get("stderr"), list):
-        stderr_lines.extend(str(x) for x in end_meta["stderr"] if x)
-    if end_meta.get("error"):
-        stderr_lines.append(str(end_meta["error"]))
-
-    if end_meta.get("ok") is True:
-        rc = 0
-    elif state.got_terminal_result:
-        rc = 1 if state.terminal_result_error else 0
-    elif end_meta.get("eof"):
-        rc = int(end_meta.get("exitCode") if end_meta.get("exitCode") is not None else -1)
-    else:
-        rc = -1
-
     return {
         "warmHit": warm_hit_box[0],
-        "rc": rc,
-        "stopped": stopped,
-        "timedOut": timed_out,
-        "timeoutKind": timeout_kind,
+        "rc": -1,
+        "stopped": False,
+        "timedOut": False,
+        "timeoutKind": "",
+        "unverified": True,
+        "code": "warm_result_unverified",
+        "incomplete": bool(missing_frames[0]),
+        "dispatchId": dispatch_id,
+        "unverifiedReason": reason,
         "stderrLines": stderr_lines,
     }
 
@@ -2107,6 +2890,7 @@ def run_cli_turn(
     cwd: str | Path,
     conversation_id: str,
     run_id: str,
+    dispatch_id: str = "",
     model: str = "",
     effort: str = "",
     permission_mode: str = "workspace",
@@ -2190,12 +2974,25 @@ def run_cli_turn(
         started_at=started_at,
         on_ir=on_ir,
         cwd=cwd_str,
+        before_files=before_snap.get("files") if isinstance(before_snap, dict) else None,
+        turn_started_at=turn_started_at,
     )
     exec_mode = "oneshot"
     warm_hit = False
     stopped = False
     timed_out = False
     timeout_kind = ""
+    warm_unverified = False
+    warm_unverified_reason = ""
+    warm_stop_receipt_status = ""
+    warm_stop_uncertain = False
+    acp_code = ""
+    acp_error = ""
+    acp_requested_model = ""
+    acp_confirmed_model = ""
+    acp_model_switch_status = ""
+    eff_dispatch_id = str(dispatch_id or "").strip() or f"wd_{uuid.uuid4().hex}"
+    warm_dispatch_id = ""
     stderr_lines: list[str] = []
     rc = -1
 
@@ -2266,6 +3063,7 @@ def run_cli_turn(
                 "engineId": eid,
                 "conversationId": conversation_id,
                 "runId": run_id,
+                "dispatchId": eff_dispatch_id,
                 "prompt": full_prompt,
                 "cwd": cwd_str,
                 "exe": exe,
@@ -2291,6 +3089,11 @@ def run_cli_turn(
         stopped = bool(acp_result.get("stopped"))
         timed_out = bool(acp_result.get("timedOut"))
         timeout_kind = str(acp_result.get("timeoutKind") or "")
+        acp_code = str(acp_result.get("code") or "")
+        acp_error = str(acp_result.get("error") or "")
+        acp_requested_model = str(acp_result.get("requestedModel") if "requestedModel" in acp_result else eff_model)
+        acp_confirmed_model = str(acp_result.get("confirmedModel") or "")
+        acp_model_switch_status = str(acp_result.get("modelSwitchStatus") or "")
         stderr_lines.extend(acp_result.get("stderrLines") or [])
     elif warm_result is not None:
         exec_mode = "warm"
@@ -2299,38 +3102,44 @@ def run_cli_turn(
         stopped = bool(warm_result.get("stopped"))
         timed_out = bool(warm_result.get("timedOut"))
         timeout_kind = str(warm_result.get("timeoutKind") or "")
+        warm_unverified = bool(warm_result.get("unverified"))
+        warm_unverified_reason = str(warm_result.get("unverifiedReason") or "")
+        warm_stop_receipt_status = str(warm_result.get("stopReceiptStatus") or "")
+        warm_stop_uncertain = bool(warm_result.get("stopUncertain"))
+        warm_dispatch_id = str(warm_result.get("dispatchId") or eff_dispatch_id)
         stderr_lines.extend(warm_result.get("stderrLines") or [])
     else:
         temp_files: list[Path] = []
         cleanup_hooks: list[Callable[[], None]] = []
-        argv, stdin_text = adapter.build_command(
-            exe,
-            prompt=full_prompt,
-            cwd=cwd_str,
-            model=eff_model,
-            effort=eff_effort,
-            permission_mode=permission_mode,
-            resume_session_id=resume_session_id,
-            mcp_bridge_cmd=mcp_cmd,
-            mcp_bridge_env=mcp_env,
-            temp_files=temp_files,
-            cleanup_hooks=cleanup_hooks,
-            extra_read_dirs=extra_read_dirs,
-        )
-
-        adapter_env = adapter.turn_env(
-            cwd=cwd_str,
-            model=eff_model,
-            effort=eff_effort,
-            permission_mode=permission_mode,
-            mcp_bridge_cmd=mcp_cmd,
-            mcp_bridge_env=mcp_env,
-        )
-        env = ensure_subprocess_env(exe, extra_env={**adapter_env, "MODOT_CONVERSATION_ID": conversation_id})
-        proc_exited_at: float | None = None
-        finished_by_terminal_result = False
-
         try:
+            with overlay_wait_controls(should_stop, started_at + wall_limit):
+                argv, stdin_text = adapter.build_command(
+                    exe,
+                    prompt=full_prompt,
+                    cwd=cwd_str,
+                    model=eff_model,
+                    effort=eff_effort,
+                    permission_mode=permission_mode,
+                    resume_session_id=resume_session_id,
+                    mcp_bridge_cmd=mcp_cmd,
+                    mcp_bridge_env=mcp_env,
+                    temp_files=temp_files,
+                    cleanup_hooks=cleanup_hooks,
+                    extra_read_dirs=extra_read_dirs,
+                )
+
+            adapter_env = adapter.turn_env(
+                cwd=cwd_str,
+                model=eff_model,
+                effort=eff_effort,
+                permission_mode=permission_mode,
+                mcp_bridge_cmd=mcp_cmd,
+                mcp_bridge_env=mcp_env,
+            )
+            env = ensure_subprocess_env(exe, extra_env={**adapter_env, "MODOT_CONVERSATION_ID": conversation_id})
+            proc_exited_at: float | None = None
+            finished_by_terminal_result = False
+
             proc = subprocess.Popen(
                 argv,
                 cwd=cwd_str,
@@ -2439,6 +3248,10 @@ def run_cli_turn(
                     proc.stderr.close()
                 except OSError:
                     pass
+        except OverlayWaitStopped as exc:
+            stopped, timed_out = not exc.timed_out, exc.timed_out
+            timeout_kind = "wall" if timed_out else ""
+            stderr_lines.append(str(exc))
         finally:
             for hook in reversed(cleanup_hooks):
                 try:
@@ -2451,9 +3264,19 @@ def run_cli_turn(
                 except OSError:
                     pass
 
+    reported_model = acp_confirmed_model if exec_mode == "acp" else eff_model
+    model_meta_fields: dict[str, Any] = {}
+    if exec_mode == "acp":
+        model_meta_fields["requestedModel"] = acp_requested_model
+        model_meta_fields["confirmedModel"] = acp_confirmed_model
+        if acp_model_switch_status:
+            model_meta_fields["modelSwitchStatus"] = acp_model_switch_status
+
     usage_total = state.usage_total
+    if exec_mode == "acp":
+        usage_total["model"] = acp_confirmed_model
     if int(usage_total.get("contextWindow") or 0) <= 0:
-        cw, cw_src = adapter.resolve_context_window(str(usage_total.get("model") or eff_model))
+        cw, cw_src = adapter.resolve_context_window(str(usage_total.get("model") or reported_model))
         if cw > 0:
             usage_total["contextWindow"] = cw
             usage_total["contextWindowSource"] = cw_src
@@ -2463,18 +3286,31 @@ def run_cli_turn(
         state.message_chunks,
         state.chunks_after_final,
         stopped=stopped,
+        segments=state.message_segments,
     )
-    after_snap = snapshot_workspace_files(cwd_str)
+    incomplete_msg = state.has_incomplete_message() or bool(warm_result and warm_result.get("incomplete"))
+    exported_messages = state.export_messages(stopped=stopped)
+    msg_meta_fields: dict[str, Any] = {}
+    if exported_messages:
+        msg_meta_fields["messages"] = exported_messages
+    if incomplete_msg:
+        msg_meta_fields["incomplete"] = True
+    after_snap = snapshot_workspace_files(cwd_str, reference=before_snap)
     with state.lock:
         written_paths = set(state.written_paths)
+        imported_baselines = dict(state.imported_baselines)
     turn_diff = diff_workspace_snapshots(
         before_snap,
         after_snap,
         cwd_str,
         turn_started_at=turn_started_at,
         written_paths=written_paths,
+        imported_baselines=imported_baselines,
     )
     turn_changes = turn_diff.get("changes") or []
+    turn_scan_incomplete = bool(turn_diff.get("incomplete"))
+    turn_scan_issues = list(turn_diff.get("scanIssues") or [])
+    turn_unverified_paths = list(turn_diff.get("unverifiedPaths") or [])
     imported_map: dict[str, str] = {}
     for raw_ip in (turn_diff.get("importedPaths") or ()):
         if raw_ip:
@@ -2499,9 +3335,14 @@ def run_cli_turn(
         cwd_str,
         imported_paths=imported_paths_all,
         written_paths=written_paths,
+        imported_baselines=imported_baselines,
     )
     if git_diff.get("available"):
         diff_info = dict(git_diff)
+        if turn_scan_incomplete:
+            diff_info["incomplete"] = True
+            diff_info["scanIssues"] = turn_scan_issues
+            diff_info["unverifiedPaths"] = turn_unverified_paths
         if (
             int(diff_info.get("filesChanged") or 0) == 0
             and int(diff_info.get("importedCount") or 0) == 0
@@ -2515,6 +3356,15 @@ def run_cli_turn(
             ][:80]
     else:
         diff_info = {k: v for k, v in turn_diff.items() if k not in {"changes", "importedPaths"}}
+    scan_meta_fields = (
+        {
+            "turnScanIncomplete": True,
+            "turnScanIssues": turn_scan_issues,
+            "turnUnverifiedPaths": turn_unverified_paths,
+        }
+        if turn_scan_incomplete
+        else {}
+    )
     elapsed_sec = round(time.monotonic() - started_at, 2)
     metrics = {
         "mode": exec_mode,
@@ -2524,25 +3374,63 @@ def run_cli_turn(
         "waitSteps": state.wait_step_count,
         "livenessExtensions": state.liveness_extensions,
         "timeoutKind": timeout_kind or "",
+        **({"dispatchId": warm_dispatch_id} if warm_dispatch_id else {}),
+        **({"deliveryStatus": "unverified"} if (warm_unverified or warm_stop_uncertain) else {}),
+        **({"stopReceiptStatus": warm_stop_receipt_status} if warm_stop_receipt_status else {}),
+        **({"modelSwitchStatus": acp_model_switch_status} if acp_model_switch_status else {}),
     }
 
     if stopped:
+        stop_err = "已按你的停止请求终止外部 CLI 进程。"
+        if warm_stop_uncertain:
+            stop_err = (
+                f"已按你的停止请求断开本地连接，但未收到服务端确认停止回执（{warm_stop_receipt_status or 'lost'}），"
+                "远端任务停止状态待确认（结果不确定）；已阻止自动重发，请核对后再继续。"
+            )
         return {
             "ok": False,
             "stopped": True,
             "code": "interrupted",
             "engine": eid,
-            "model": eff_model,
+            "model": reported_model,
+            **model_meta_fields,
             "effort": eff_effort,
             "externalSessionId": state.external_session_id,
             "text": text_out,
+            **msg_meta_fields,
             "usage": usage_total,
             "stepCount": state.step_count,
             "diff": diff_info,
             "turnChanges": turn_changes,
+            **scan_meta_fields,
             "elapsedSec": elapsed_sec,
             "metrics": metrics,
-            "error": "已按你的停止请求终止外部 CLI 进程。",
+            **({"dispatchId": warm_dispatch_id} if warm_dispatch_id else {}),
+            **({"stopReceiptStatus": warm_stop_receipt_status, "stopConfirmed": not warm_stop_uncertain} if warm_stop_receipt_status else {}),
+            **({"unverified": True, "stopUncertain": True} if warm_stop_uncertain else {}),
+            "error": stop_err,
+        }
+    if acp_code == "acp_set_model_failed":
+        return {
+            "ok": False,
+            "stopped": False,
+            "code": "acp_set_model_failed",
+            "exitCode": rc,
+            "engine": eid,
+            "model": reported_model,
+            **model_meta_fields,
+            "effort": eff_effort,
+            "externalSessionId": state.external_session_id,
+            "text": text_out,
+            **msg_meta_fields,
+            "usage": usage_total,
+            "stepCount": state.step_count,
+            "diff": diff_info,
+            "turnChanges": turn_changes,
+            **scan_meta_fields,
+            "elapsedSec": elapsed_sec,
+            "metrics": metrics,
+            "error": acp_error or f"ACP 切换模型为「{acp_requested_model}」失败，已中止提交提示。",
         }
     if timed_out:
         if timeout_kind == "wall":
@@ -2556,17 +3444,50 @@ def run_cli_turn(
             "code": "timeout",
             "timeoutKind": timeout_kind or "idle",
             "engine": eid,
-            "model": eff_model,
+            "model": reported_model,
+            **model_meta_fields,
             "effort": eff_effort,
             "externalSessionId": state.external_session_id,
             "text": text_out,
+            **msg_meta_fields,
             "usage": usage_total,
             "stepCount": state.step_count,
             "diff": diff_info,
             "turnChanges": turn_changes,
+            **scan_meta_fields,
             "elapsedSec": elapsed_sec,
             "metrics": metrics,
+            **({"dispatchId": warm_dispatch_id} if warm_dispatch_id else {}),
             "error": to_err,
+        }
+    if warm_unverified:
+        reason_detail = warm_unverified_reason or "流连接中断且未核实到终态回执"
+        unv_err = (
+            f"结果待确认：请求已发送至 {eid} 常驻进程（派发号 {warm_dispatch_id or eff_dispatch_id}），"
+            f"但连接中断且无法核实远端最终执行结果（{reason_detail}）。"
+            "已阻止自动重发以免重复执行；已收到的输出与工作区文件改动均已保留，请核对后再决定是否继续。"
+        )
+        return {
+            "ok": False,
+            "stopped": False,
+            "unverified": True,
+            "code": "warm_result_unverified",
+            "dispatchId": warm_dispatch_id or eff_dispatch_id,
+            "engine": eid,
+            "model": reported_model,
+            **model_meta_fields,
+            "effort": eff_effort,
+            "externalSessionId": state.external_session_id,
+            "text": text_out,
+            **msg_meta_fields,
+            "usage": usage_total,
+            "stepCount": state.step_count,
+            "diff": diff_info,
+            "turnChanges": turn_changes,
+            **scan_meta_fields,
+            "elapsedSec": elapsed_sec,
+            "metrics": metrics,
+            "error": unv_err,
         }
     from .engines.approval_bridge import format_headless_permission_error
     headless_perm_err = format_headless_permission_error(eid, "\n".join(stderr_lines))
@@ -2579,14 +3500,18 @@ def run_cli_turn(
                     on_ir(ir_attention(headless_perm_err, level="error"))
                 except Exception:
                     pass
-    ok = (rc == 0) and not (state.errors and not text_out)
+    ok = (rc == 0) and (not incomplete_msg) and not (state.errors and not text_out)
+    err_code = "incomplete_stream" if (incomplete_msg and not ok) else ""
     err_msg = ""
     if not ok:
-        err_msg = (
-            "; ".join(state.errors)
-            or headless_perm_err
-            or ("\n".join(stderr_lines[-8:]) if stderr_lines else f"{eid} CLI 返回非零退出码 {rc}")
-        )
+        if incomplete_msg and rc == 0 and not state.errors and not headless_perm_err:
+            err_msg = f"{eid} CLI 输出流在最新一条消息完成前中断，已保留已完成内容与未完成尾部片段。"
+        else:
+            err_msg = (
+                "; ".join(state.errors)
+                or headless_perm_err
+                or ("\n".join(stderr_lines[-8:]) if stderr_lines else f"{eid} CLI 返回非零退出码 {rc}")
+            )
         if eid == "workbuddy" and is_workbuddy_auth_error_text(err_msg + "\n" + text_out):
             record_workbuddy_auth_failure(err_msg)
             invalidate_engine_probe_cache("workbuddy")
@@ -2595,15 +3520,19 @@ def run_cli_turn(
     return {
         "ok": ok,
         "exitCode": rc,
+        **({"code": err_code} if err_code else {}),
         "engine": eid,
-        "model": eff_model,
+        "model": reported_model,
+        **model_meta_fields,
         "effort": eff_effort,
         "externalSessionId": state.external_session_id,
         "text": text_out,
+        **msg_meta_fields,
         "usage": usage_total,
         "stepCount": state.step_count,
         "diff": diff_info,
         "turnChanges": turn_changes,
+        **scan_meta_fields,
         "elapsedSec": elapsed_sec,
         "metrics": metrics,
         **({"error": err_msg[:2000]} if err_msg else {}),

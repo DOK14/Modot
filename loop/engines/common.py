@@ -1538,8 +1538,34 @@ def _human_tool_title(tool_name: str, params: dict[str, Any] | None = None, *, p
     return f"{prefix}{t}" if prefix else t
 
 
-def ir_message(text: str, *, delta: bool = False) -> dict[str, Any]:
-    return {"type": "message", "text": str(text or ""), "delta": bool(delta)}
+def ir_message(
+    text: str,
+    *,
+    delta: bool = False,
+    message_id: str = "",
+    mode: str = "",
+    completed: bool | None = None,
+    stage: str = "",
+    seq: int | None = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {"type": "message", "text": str(text or ""), "delta": bool(delta)}
+    mid = str(message_id or "").strip()
+    if mid:
+        out["messageId"] = mid
+    m_norm = str(mode or "").strip().lower()
+    if m_norm:
+        out["mode"] = m_norm
+    if completed is not None:
+        out["completed"] = bool(completed)
+    st = str(stage or "").strip()
+    if st:
+        out["stage"] = st
+    if seq is not None:
+        try:
+            out["seq"] = int(seq)
+        except (TypeError, ValueError):
+            pass
+    return out
 
 
 def ir_attention(text: str, *, level: str = "error") -> dict[str, Any]:

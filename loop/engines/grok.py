@@ -41,7 +41,7 @@ def _prepare_grok_workspace_mcp(
                 }
             }
         },
-        exclude_patterns=(".mcp.json", ".agents/mcp_config.json"),
+        exclude_patterns=(".mcp.json",),
     )
 
 

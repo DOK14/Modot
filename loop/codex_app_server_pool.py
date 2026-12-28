@@ -27,6 +27,7 @@ from .cli_warm_pool import (
     _HEARTBEAT_INTERVAL_SEC,
     _STDOUT_QUEUE_MAXSIZE,
     _WarmAbortedError,
+    _WarmNotWritten,
     _WarmSlotReservation,
     _WinProcessJob,
     _attach_win_job,
@@ -381,7 +382,7 @@ class CodexAppServerSession:
     def send_rpc(self, method: str, params: dict[str, Any] | None = None, *, is_notification: bool = False) -> int:
         with self._write_lock:
             if self.closed or self.proc.stdin is None or self.proc.poll() is not None:
-                raise BrokenPipeError("codex app-server stdin closed")
+                raise _WarmNotWritten("codex app-server stdin closed")
             req_id = 0
             body: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
             if params is not None:
@@ -1020,7 +1021,7 @@ class CodexAppServerPool:
 
             try:
                 turn_req_id = sess.send_rpc("turn/start", turn_params)
-            except (BrokenPipeError, OSError):
+            except _WarmNotWritten:
                 if not warm_hit:
                     yield json.dumps({"_modot_warm": True, "fallback": "codex_app_server_pipe"}, ensure_ascii=False)
                     return
@@ -1087,7 +1088,6 @@ class CodexAppServerPool:
                     )
                     sess.current_run_id = str(run_id or "")
                     turn_params["threadId"] = sess.external_session_id
-                    turn_req_id = sess.send_rpc("turn/start", turn_params)
                 except _WarmAbortedError:
                     yield json.dumps({"_modot_warm_end": True, "aborted": True}, ensure_ascii=False)
                     return
@@ -1097,6 +1097,8 @@ class CodexAppServerPool:
                         ensure_ascii=False,
                     )
                     return
+                # 已过握手，写入异常不得复用初始化失败的回退分支。
+                turn_req_id = sess.send_rpc("turn/start", turn_params)
 
             yield json.dumps(
                 {

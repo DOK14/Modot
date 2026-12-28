@@ -109,6 +109,10 @@ def process_ram_mb(pid: int | None) -> float:
     return 0.0
 
 
+class _WarmNotWritten(BrokenPipeError):
+    """仅限向 stdin 写入前已确认管道不可用。"""
+
+
 class _WarmAbortedError(RuntimeError):
     """暖会话在冷启/握手阶段被用户停止或外部中止。"""
 
@@ -750,6 +754,17 @@ CLAUDE_WARM_SPEC = WarmStreamSpec(
 )
 
 
+def _warm_mcp_env(conversation_id: str, run_id: str, endpoint: str, token: str, groups: list[str]) -> dict[str, str]:
+    return {
+        "PYTHONPATH": CE._modot_pythonpath(),
+        "MODOT_MCP_URL": endpoint,
+        "MODOT_MCP_TOKEN": token,
+        "MODOT_CONVERSATION_ID": conversation_id,
+        "MODOT_RUN_ID": run_id,
+        "MODOT_MCP_GROUPS": ",".join(groups),
+    }
+
+
 class StreamJsonWarmSession:
     """单个会话绑定的 stream-json 常驻子进程及其 MCP 配置/令牌生命周期。"""
 
@@ -845,6 +860,34 @@ class StreamJsonWarmSession:
     def is_alive(self) -> bool:
         return (not self.closed) and (self.proc.poll() is None)
 
+    def prepare_agy_reuse(self, run_id: str, endpoint: str, groups: list[str]) -> None:
+        # 暖令牌与进程共存，工作区配置只在轮次运行时占用。等待期间不持池锁或关闭锁，
+        # 以便同目录的单次任务能先退出，也允许 abort_session 唤醒本轮。
+        from .engines.agy import OverlayWaitStopped, overlay_wait_controls
+
+        env = _warm_mcp_env(self.conversation_id, run_id, endpoint, self.warm_mcp_token, groups)
+        try:
+            with overlay_wait_controls(self.abort_event.is_set):
+                hook = CE._prepare_agy_workspace_mcp(self.cwd, mcp_server_command(), env)
+        except OverlayWaitStopped as exc:
+            raise _WarmAbortedError(str(exc)) from exc
+        if hook is not None:
+            with self._close_lock:
+                if not self.closed:
+                    self.cleanup_hooks.append(hook)
+                    return
+            # 租约刚获取就与 close 交错，不能挂到已关闭会话上。
+            hook()
+            raise _WarmAbortedError("agy warm reuse aborted")
+
+    def finish_agy_turn(self) -> None:
+        # AGY 的 cleanup_hooks 仅含工作区覆盖，--settings 临时文件仍随进程保留。
+        with self._close_lock:
+            if not self.closed:
+                for hook in reversed(self.cleanup_hooks):
+                    hook()
+                self.cleanup_hooks.clear()
+
     def drain_stale_output(self) -> None:
         """新一轮写入前排空队列里可能残留的空行，防止脏数据串轮。"""
         while True:
@@ -858,7 +901,7 @@ class StreamJsonWarmSession:
 
     def write_turn(self, prompt: str) -> None:
         if self.closed or self.proc.stdin is None or self.proc.poll() is not None:
-            raise BrokenPipeError(f"{self.engine_id} warm process is not writable")
+            raise _WarmNotWritten(f"{self.engine_id} warm process is not writable")
         payload = self._format_turn_payload(prompt)
         self.proc.stdin.write(payload)
         self.proc.stdin.flush()
@@ -1039,32 +1082,27 @@ class StreamJsonWarmPool:
                 persistent=True,
             )
             mcp_cmd = mcp_server_command()
-            mcp_env = {
-                "PYTHONPATH": CE._modot_pythonpath(),
-                "MODOT_MCP_URL": mcp_endpoint,
-                "MODOT_MCP_TOKEN": warm_token,
-                "MODOT_CONVERSATION_ID": conversation_id,
-                "MODOT_RUN_ID": run_id,
-                "MODOT_MCP_GROUPS": ",".join(mcp_groups),
-            }
+            mcp_env = _warm_mcp_env(conversation_id, run_id, mcp_endpoint, warm_token, mcp_groups)
 
         temp_files: list[Path] = []
         cleanup_hooks: list[Callable[[], None]] = []
         win_job: _WinProcessJob | None = None
+        from .engines.agy import OverlayWaitStopped, overlay_wait_controls
         try:
-            argv = self.spec.build_command(
-                exe,
-                cwd=cwd,
-                model=model,
-                effort=effort,
-                permission_mode=permission_mode,
-                resume_session_id=resume_session_id,
-                mcp_bridge_cmd=mcp_cmd,
-                mcp_bridge_env=mcp_env,
-                temp_files=temp_files,
-                cleanup_hooks=cleanup_hooks,
-                extra_read_dirs=extra_read_dirs,
-            )
+            with overlay_wait_controls(reservation.abort_event.is_set if reservation else None):
+                argv = self.spec.build_command(
+                    exe,
+                    cwd=cwd,
+                    model=model,
+                    effort=effort,
+                    permission_mode=permission_mode,
+                    resume_session_id=resume_session_id,
+                    mcp_bridge_cmd=mcp_cmd,
+                    mcp_bridge_env=mcp_env,
+                    temp_files=temp_files,
+                    cleanup_hooks=cleanup_hooks,
+                    extra_read_dirs=extra_read_dirs,
+                )
             if reservation is not None:
                 reservation.cleanup_hooks = list(cleanup_hooks)
                 reservation.temp_files = list(temp_files)
@@ -1091,7 +1129,7 @@ class StreamJsonWarmPool:
             if reservation is not None and not reservation.attach_proc(proc, win_job=win_job):
                 win_job = None
                 raise _WarmAbortedError(f"{self.engine_id} warm spawn aborted after Popen")
-        except Exception:
+        except Exception as exc:
             if win_job is not None:
                 win_job.terminate_and_close()
             if warm_token:
@@ -1106,6 +1144,8 @@ class StreamJsonWarmPool:
                     tf.unlink(missing_ok=True)
                 except OSError:
                     pass
+            if isinstance(exc, OverlayWaitStopped):
+                raise _WarmAbortedError(str(exc)) from exc
             raise
 
         sess = StreamJsonWarmSession(
@@ -1213,10 +1253,14 @@ class StreamJsonWarmPool:
         mcp_endpoint: str = "",
         mcp_groups: list[str] | None = None,
         extra_read_dirs: list[str] | None = None,
+        _on_submitted: Callable[[], None] | None = None,
     ) -> Iterator[str]:
         cid = str(conversation_id or "").strip()
         if not cid:
-            yield json.dumps({"_modot_warm": True, "fallback": "missing_conversation_id"}, ensure_ascii=False)
+            yield json.dumps(
+                {"_modot_warm": True, "fallback": "missing_conversation_id", "submitted": False, "safeFallback": True},
+                ensure_ascii=False,
+            )
             return
 
         cwd_str = CE._canonical_cwd(cwd)
@@ -1227,6 +1271,8 @@ class StreamJsonWarmPool:
         groups = sorted({str(g).strip() for g in (mcp_groups or ()) if str(g).strip()})
         extras = [CE._canonical_cwd(d) for d in (extra_read_dirs or ()) if str(d or "").strip()]
         fingerprint = (exe, cwd_str, eff_model, eff_effort, pm, tuple(groups), tuple(extras))
+        if self.engine_id == "agy" and groups:
+            fingerprint += (mcp_endpoint,)
 
         conv_lock = self._conv_lock(cid)
         conv_lock.acquire()
@@ -1252,12 +1298,18 @@ class StreamJsonWarmPool:
                     pass
 
             if fallback_reason:
-                yield json.dumps({"_modot_warm": True, "fallback": fallback_reason}, ensure_ascii=False)
+                yield json.dumps(
+                    {"_modot_warm": True, "fallback": fallback_reason, "submitted": False, "safeFallback": True},
+                    ensure_ascii=False,
+                )
                 return
 
             warm_hit = sess is not None
-            if sess is None:
-                try:
+            try:
+                if sess is not None:
+                    if self.engine_id == "agy" and sess.warm_mcp_token:
+                        sess.prepare_agy_reuse(run_id, mcp_endpoint, groups)
+                else:
                     sess = self._spawn_session(
                         conversation_id=cid,
                         run_id=run_id,
@@ -1273,9 +1325,21 @@ class StreamJsonWarmPool:
                         extra_read_dirs=extras,
                         reservation=reservation,
                     )
-                except _WarmAbortedError:
-                    yield json.dumps({"_modot_warm_end": True, "aborted": True}, ensure_ascii=False)
-                    return
+            except _WarmAbortedError:
+                yield json.dumps({"_modot_warm_end": True, "aborted": True}, ensure_ascii=False)
+                return
+            except Exception as exc:
+                yield json.dumps(
+                    {
+                        "_modot_warm": True,
+                        "fallback": f"{self.engine_id}_warm_spawn:{str(exc)[:180]}",
+                        "submitted": False,
+                        "safeFallback": True,
+                    },
+                    ensure_ascii=False,
+                )
+                return
+            if not warm_hit:
                 sess.busy = True
                 with self._lock:
                     if reservation is not None and (self._sessions.get(cid) is not reservation or reservation.abort_event.is_set()):
@@ -1288,10 +1352,40 @@ class StreamJsonWarmPool:
                     yield json.dumps({"_modot_warm_end": True, "aborted": True}, ensure_ascii=False)
                     return
 
+            if sess.abort_event.is_set():
+                yield json.dumps({"_modot_warm_end": True, "aborted": True}, ensure_ascii=False)
+                return
+
+            def _notify_submitted() -> None:
+                if _on_submitted is not None:
+                    try:
+                        _on_submitted()
+                    except Exception:
+                        pass
+
+            # 若冷启进程在写入提示前已意外退出，可确证提示从未投递，安全降级单次执行
+            if not warm_hit and not sess.is_alive():
+                yield json.dumps(
+                    {
+                        "_modot_warm": True,
+                        "fallback": f"{self.engine_id}_warm_exited_before_submit",
+                        "submitted": False,
+                        "safeFallback": True,
+                    },
+                    ensure_ascii=False,
+                )
+                return
+
             try:
-                sess.write_turn(prompt)
-            except (BrokenPipeError, OSError):
                 if not warm_hit:
+                    _notify_submitted()
+                sess.write_turn(prompt)
+                if warm_hit:
+                    _notify_submitted()
+            except OSError as exc:
+                # 写入或 flush 抛错后进程退出，也不能证明它没有收到提示。
+                if not warm_hit or not isinstance(exc, _WarmNotWritten):
+                    _notify_submitted()
                     raise
                 broken = sess
                 respawn_resv = _WarmSlotReservation(
@@ -1335,6 +1429,17 @@ class StreamJsonWarmPool:
                 except _WarmAbortedError:
                     yield json.dumps({"_modot_warm_end": True, "aborted": True}, ensure_ascii=False)
                     return
+                except Exception as exc:
+                    yield json.dumps(
+                        {
+                            "_modot_warm": True,
+                            "fallback": f"{self.engine_id}_warm_respawn:{str(exc)[:180]}",
+                            "submitted": False,
+                            "safeFallback": True,
+                        },
+                        ensure_ascii=False,
+                    )
+                    return
                 sess.busy = True
                 with self._lock:
                     if self._sessions.get(cid) is not respawn_resv or respawn_resv.abort_event.is_set():
@@ -1346,6 +1451,18 @@ class StreamJsonWarmPool:
                 if aborted_respawn:
                     yield json.dumps({"_modot_warm_end": True, "aborted": True}, ensure_ascii=False)
                     return
+                if not sess.is_alive():
+                    yield json.dumps(
+                        {
+                            "_modot_warm": True,
+                            "fallback": f"{self.engine_id}_warm_exited_before_submit",
+                            "submitted": False,
+                            "safeFallback": True,
+                        },
+                        ensure_ascii=False,
+                    )
+                    return
+                _notify_submitted()
                 sess.write_turn(prompt)
 
             yield json.dumps(
@@ -1355,6 +1472,7 @@ class StreamJsonWarmPool:
                     "warmHit": warm_hit,
                     "pid": sess.proc.pid,
                     "turnsServed": sess.turns_served,
+                    "submitted": True,
                 },
                 ensure_ascii=False,
             )
@@ -1423,6 +1541,8 @@ class StreamJsonWarmPool:
                     elif is_term_err and not sess.external_session_id:
                         completed_cleanly = False
                     else:
+                        if self.engine_id == "agy":
+                            sess.finish_agy_turn()
                         completed_cleanly = True
                         if not is_term_err and self.engine_id == "workbuddy":
                             CE.clear_workbuddy_auth_failure()
@@ -1733,6 +1853,10 @@ def abort_conversation_everywhere(conversation_id: str, *, engine_id: str = "") 
     out: dict[str, bool] = {}
     if not cid:
         return out
+    try:
+        DISPATCH_MANAGER.mark_conversation_aborted(cid, engine_id=target)
+    except Exception:
+        pass
     for eid, pool in _iter_registered_pools():
         if target and eid != target:
             continue
@@ -1741,6 +1865,620 @@ def abort_conversation_everywhere(conversation_id: str, *, engine_id: str = "") 
         except Exception:
             out[eid] = False
     return out
+
+
+# ---------------------------------------------------------------------------
+# 执行层与传输层解耦：按派发标识 (dispatchId) 管理的暖池任务状态机与断线续接缓存
+# ---------------------------------------------------------------------------
+
+_DISPATCH_MAX_FRAMES = 20000
+_DISPATCH_RETAIN_TTL_SEC = 600.0
+_DISPATCH_MAX_RETAINED = 128
+_PRE_CANCEL_TTL_SEC = 120.0
+
+
+@dataclass
+class WarmDispatchRecord:
+    dispatch_id: str
+    conversation_id: str
+    engine_id: str
+    run_id: str
+    created_at: float
+    updated_at: float
+    state: str = "accepted"
+    submitted: bool = False
+    safe_fallback: bool = False
+    fallback_reason: str = ""
+    warm_hit: bool = False
+    pid: int | None = None
+    frames: list[str] = field(default_factory=list)
+    base_seq: int = 0
+    end_meta: dict[str, Any] = field(default_factory=dict)
+    stop_requested: bool = False
+    done: bool = False
+    cond: threading.Condition = field(default_factory=threading.Condition)
+    worker: threading.Thread | None = None
+    stop_gate: threading.Lock = field(default_factory=threading.Lock)
+
+    def snapshot(self, *, from_seq: int = 0, include_frames: bool = False) -> dict[str, Any]:
+        with self.cond:
+            next_seq = self.base_seq + len(self.frames)
+            out: dict[str, Any] = {
+                "ok": True,
+                "found": True,
+                "dispatchId": self.dispatch_id,
+                "conversationId": self.conversation_id,
+                "engineId": self.engine_id,
+                "runId": self.run_id,
+                "state": self.state,
+                "submitted": self.submitted,
+                "safeFallback": self.safe_fallback,
+                "fallbackReason": self.fallback_reason,
+                "warmHit": self.warm_hit,
+                "pid": self.pid,
+                "done": self.done,
+                "stopRequested": self.stop_requested,
+                "baseSeq": self.base_seq,
+                "nextSeq": next_seq,
+                "endMeta": dict(self.end_meta),
+            }
+            if include_frames:
+                start = max(self.base_seq, int(from_seq or 0))
+                out["frames"] = list(self.frames[start - self.base_seq :])
+            return out
+
+
+class WarmDispatchManager:
+    """将暖池 CLI 执行生命周期与单次 HTTP 响应流解耦：
+    1. 每次派发按 (conversationId, engineId, runId, dispatchId) 独立建账并由后台线程驱动 pool.run_turn_stream；
+    2. HTTP 断连仅脱离观察者，不误杀正在执行的任务，客户端可凭 dispatchId + fromSeq 续接进度或复用可信终态；
+    3. 携带旧 dispatchId/runId 的迟到 warm-stop 绝不误杀新一轮派发或已恢复空闲的健康暖进程。
+    """
+
+    def __init__(
+        self,
+        *,
+        retain_ttl_sec: float = _DISPATCH_RETAIN_TTL_SEC,
+        max_retained: int = _DISPATCH_MAX_RETAINED,
+        max_frames: int = _DISPATCH_MAX_FRAMES,
+    ) -> None:
+        self._retain_ttl_sec = max(5.0, float(retain_ttl_sec))
+        self._max_retained = max(8, int(max_retained))
+        self._max_frames = max(64, int(max_frames))
+        self._lock = threading.Lock()
+        self._by_id: dict[str, WarmDispatchRecord] = {}
+        self._running_by_key: dict[tuple[str, str], str] = {}
+        self._slot_locks: dict[tuple[str, str], threading.Lock] = {}
+        self._pre_cancelled: dict[str, float] = {}
+
+    def _slot_lock(self, key: tuple[str, str]) -> threading.Lock:
+        with self._lock:
+            lk = self._slot_locks.get(key)
+            if lk is None:
+                lk = threading.Lock()
+                self._slot_locks[key] = lk
+            return lk
+
+    def _prune_locked(self, now: float) -> None:
+        for did, ts in list(self._pre_cancelled.items()):
+            if (now - ts) > _PRE_CANCEL_TTL_SEC:
+                self._pre_cancelled.pop(did, None)
+        completed: list[tuple[float, str]] = []
+        for did, rec in list(self._by_id.items()):
+            if rec.done:
+                if (now - rec.updated_at) > self._retain_ttl_sec:
+                    self._by_id.pop(did, None)
+                else:
+                    completed.append((rec.updated_at, did))
+        overflow = len(self._by_id) - self._max_retained
+        if overflow > 0 and completed:
+            completed.sort(key=lambda item: item[0])
+            for _, did in completed[:overflow]:
+                self._by_id.pop(did, None)
+
+    def _append_frame_locked(self, rec: WarmDispatchRecord, line: str) -> None:
+        rec.frames.append(line)
+        excess = len(rec.frames) - self._max_frames
+        if excess > 0:
+            del rec.frames[:excess]
+            rec.base_seq += excess
+
+    def _record_line(self, rec: WarmDispatchRecord, raw_line: str) -> None:
+        line = str(raw_line or "").rstrip("\r\n")
+        if not line:
+            return
+        ctrl: dict[str, Any] | None = None
+        if line.startswith("{"):
+            try:
+                parsed = json.loads(line)
+                if isinstance(parsed, dict):
+                    ctrl = parsed
+            except ValueError:
+                ctrl = None
+        if ctrl is not None and ctrl.get("_modot_warm_ping"):
+            return
+
+        now = time.monotonic()
+        with rec.cond:
+            if ctrl is not None:
+                if ctrl.get("_modot_warm_starting"):
+                    if not rec.submitted and rec.state == "accepted":
+                        rec.state = "starting"
+                    if ctrl.get("pid"):
+                        rec.pid = int(ctrl["pid"])
+                    if "warmHit" in ctrl:
+                        rec.warm_hit = bool(ctrl["warmHit"])
+                    self._append_frame_locked(rec, line)
+                elif ctrl.get("_modot_warm"):
+                    if ctrl.get("fallback"):
+                        if (not rec.submitted) and (ctrl.get("submitted") is not True):
+                            rec.state = "rejected_before_submit"
+                            rec.safe_fallback = True
+                            rec.fallback_reason = str(ctrl["fallback"])
+                            rec.done = True
+                            norm_ctrl = dict(ctrl)
+                            norm_ctrl["submitted"] = False
+                            norm_ctrl["safeFallback"] = True
+                            self._append_frame_locked(rec, json.dumps(norm_ctrl, ensure_ascii=False))
+                        else:
+                            err_meta = {
+                                "_modot_warm_end": True,
+                                "ok": False,
+                                "error": f"post-submit fallback rejected: {ctrl.get('fallback')}",
+                            }
+                            rec.end_meta = err_meta
+                            rec.state = "failed"
+                            rec.done = True
+                            self._append_frame_locked(rec, json.dumps(err_meta, ensure_ascii=False))
+                    else:
+                        rec.submitted = True
+                        rec.state = "running"
+                        rec.warm_hit = bool(ctrl.get("warmHit"))
+                        if ctrl.get("pid"):
+                            rec.pid = int(ctrl["pid"])
+                        norm_ready = dict(ctrl)
+                        norm_ready["submitted"] = True
+                        self._append_frame_locked(rec, json.dumps(norm_ready, ensure_ascii=False))
+                elif ctrl.get("_modot_warm_end"):
+                    rec.end_meta = dict(ctrl)
+                    if ctrl.get("aborted") or rec.stop_requested:
+                        rec.state = "stopped"
+                    elif ctrl.get("eof") or ctrl.get("unverified"):
+                        rec.state = "unverified"
+                    elif ctrl.get("ok") is True:
+                        rec.state = "completed"
+                    else:
+                        rec.state = "failed"
+                    rec.done = True
+                    self._append_frame_locked(rec, line)
+                else:
+                    self._append_frame_locked(rec, line)
+            else:
+                self._append_frame_locked(rec, line)
+            rec.updated_at = now
+            rec.cond.notify_all()
+
+    def _run_worker(self, rec: WarmDispatchRecord, pool: Any, turn_kwargs: dict[str, Any]) -> None:
+        key = (rec.conversation_id, rec.engine_id)
+        slot_lock = self._slot_lock(key)
+        with slot_lock:
+            with self._lock:
+                if rec.stop_requested:
+                    aborted_meta = {"_modot_warm_end": True, "aborted": True}
+                    with rec.cond:
+                        rec.state = "stopped"
+                        rec.end_meta = aborted_meta
+                        rec.done = True
+                        rec.updated_at = time.monotonic()
+                        self._append_frame_locked(rec, json.dumps(aborted_meta, ensure_ascii=False))
+                        rec.cond.notify_all()
+                    return
+                self._running_by_key[key] = rec.dispatch_id
+            try:
+                call_kwargs = dict(turn_kwargs)
+                if isinstance(pool, StreamJsonWarmPool):
+                    def _on_submitted() -> None:
+                        with rec.cond:
+                            rec.submitted = True
+                            if rec.state in {"accepted", "starting"}:
+                                rec.state = "submitted"
+                            rec.updated_at = time.monotonic()
+                            rec.cond.notify_all()
+
+                    call_kwargs["_on_submitted"] = _on_submitted
+
+                for line in pool.run_turn_stream(**call_kwargs):
+                    self._record_line(rec, line)
+                    if rec.stop_requested and not rec.done:
+                        try:
+                            pool.abort_session(rec.conversation_id)
+                        except Exception:
+                            pass
+            except Exception as exc:
+                err_meta = {"_modot_warm_end": True, "ok": False, "error": str(exc)[:600], "unverified": True}
+                self._record_line(rec, json.dumps(err_meta, ensure_ascii=False))
+            finally:
+                # 等待本派发已经开始的停止操作返回后，才把同会话槽位交给下一轮。
+                with rec.stop_gate, self._lock:
+                    if self._running_by_key.get(key) == rec.dispatch_id:
+                        self._running_by_key.pop(key, None)
+                with rec.cond:
+                    if not rec.done:
+                        if rec.stop_requested:
+                            rec.state = "stopped"
+                            if not rec.end_meta:
+                                rec.end_meta = {"_modot_warm_end": True, "aborted": True}
+                                self._append_frame_locked(rec, json.dumps(rec.end_meta, ensure_ascii=False))
+                        else:
+                            rec.state = "unverified"
+                            if not rec.end_meta:
+                                rec.end_meta = {
+                                    "_modot_warm_end": True,
+                                    "ok": False,
+                                    "error": "warm stream terminated unexpectedly",
+                                    "unverified": True,
+                                }
+                                self._append_frame_locked(rec, json.dumps(rec.end_meta, ensure_ascii=False))
+                        rec.done = True
+                        rec.updated_at = time.monotonic()
+                        rec.cond.notify_all()
+
+    def start_or_get_dispatch(
+        self,
+        *,
+        pool: Any,
+        dispatch_id: str,
+        conversation_id: str,
+        engine_id: str,
+        run_id: str,
+        turn_kwargs: dict[str, Any],
+    ) -> tuple[WarmDispatchRecord, bool]:
+        did = str(dispatch_id or "").strip() or f"wd_{uuid.uuid4().hex}"
+        cid = str(conversation_id or "").strip()
+        eid = str(engine_id or "").strip().lower()
+        rid = str(run_id or "").strip()
+        now = time.monotonic()
+
+        with self._lock:
+            self._prune_locked(now)
+            existing = self._by_id.get(did)
+            if existing is not None:
+                if existing.conversation_id == cid and existing.engine_id == eid:
+                    return existing, False
+                raise ValueError("dispatchId conflict with another conversation/engine")
+
+            if did in self._pre_cancelled:
+                self._pre_cancelled.pop(did, None)
+                aborted_meta = {"_modot_warm_end": True, "aborted": True}
+                rec = WarmDispatchRecord(
+                    dispatch_id=did,
+                    conversation_id=cid,
+                    engine_id=eid,
+                    run_id=rid,
+                    created_at=now,
+                    updated_at=now,
+                    state="stopped",
+                    stop_requested=True,
+                    done=True,
+                    end_meta=aborted_meta,
+                    frames=[json.dumps(aborted_meta, ensure_ascii=False)],
+                )
+                self._by_id[did] = rec
+                return rec, False
+
+            rec = WarmDispatchRecord(
+                dispatch_id=did,
+                conversation_id=cid,
+                engine_id=eid,
+                run_id=rid,
+                created_at=now,
+                updated_at=now,
+            )
+            self._by_id[did] = rec
+            t = threading.Thread(
+                target=self._run_worker,
+                args=(rec, pool, dict(turn_kwargs)),
+                name=f"warm-dispatch-{eid}-{did[:12]}",
+                daemon=True,
+            )
+            rec.worker = t
+            t.start()
+            return rec, True
+
+    def get_dispatch(
+        self,
+        dispatch_id: str,
+        *,
+        conversation_id: str = "",
+        engine_id: str = "",
+    ) -> WarmDispatchRecord | None:
+        did = str(dispatch_id or "").strip()
+        if not did:
+            return None
+        cid = str(conversation_id or "").strip()
+        eid = str(engine_id or "").strip().lower()
+        with self._lock:
+            rec = self._by_id.get(did)
+        if rec is None:
+            return None
+        if cid and rec.conversation_id != cid:
+            return None
+        if eid and rec.engine_id != eid:
+            return None
+        return rec
+
+    def status_snapshot(
+        self,
+        dispatch_id: str,
+        *,
+        conversation_id: str = "",
+        engine_id: str = "",
+        from_seq: int = 0,
+        include_frames: bool = False,
+    ) -> dict[str, Any] | None:
+        rec = self.get_dispatch(dispatch_id, conversation_id=conversation_id, engine_id=engine_id)
+        if rec is None:
+            return None
+        return rec.snapshot(from_seq=from_seq, include_frames=include_frames)
+
+    def stream_dispatch(
+        self,
+        rec: WarmDispatchRecord,
+        *,
+        from_seq: int = 0,
+        include_attach_header: bool = False,
+    ) -> Iterator[str]:
+        if include_attach_header:
+            with rec.cond:
+                hdr = {
+                    "_modot_warm_attach": True,
+                    "dispatchId": rec.dispatch_id,
+                    "conversationId": rec.conversation_id,
+                    "engineId": rec.engine_id,
+                    "runId": rec.run_id,
+                    "state": rec.state,
+                    "submitted": rec.submitted,
+                    "safeFallback": rec.safe_fallback,
+                    "warmHit": rec.warm_hit,
+                    "pid": rec.pid,
+                    "baseSeq": rec.base_seq,
+                    "nextSeq": rec.base_seq + len(rec.frames),
+                    "done": rec.done,
+                }
+            yield json.dumps(hdr, ensure_ascii=False)
+
+        cursor = max(0, int(from_seq or 0))
+        last_emit = time.monotonic()
+        while True:
+            batch: list[str] = []
+            requested = cursor
+            is_done = False
+            with rec.cond:
+                if cursor < rec.base_seq:
+                    cursor = rec.base_seq
+                idx = cursor - rec.base_seq
+                if idx < len(rec.frames):
+                    batch = list(rec.frames[idx:])
+                    cursor += len(batch)
+                    is_done = rec.done
+                elif rec.done:
+                    is_done = True
+                else:
+                    rec.cond.wait(timeout=0.25)
+                    if cursor < rec.base_seq:
+                        cursor = rec.base_seq
+                    idx = cursor - rec.base_seq
+                    if idx < len(rec.frames):
+                        batch = list(rec.frames[idx:])
+                        cursor += len(batch)
+                    is_done = rec.done and (cursor >= rec.base_seq + len(rec.frames))
+
+            # 发送期间缓存也会滚动。即便没有重连，也要通知慢读者实际的首帧序号。
+            actual = cursor - len(batch)
+            if actual > requested:
+                yield json.dumps({"_modot_warm_gap": True, "baseSeq": actual})
+            if batch:
+                for ln in batch:
+                    last_emit = time.monotonic()
+                    yield ln
+                if is_done:
+                    return
+                continue
+            if is_done:
+                return
+            now = time.monotonic()
+            if (now - last_emit) >= _HEARTBEAT_INTERVAL_SEC:
+                last_emit = now
+                yield '{"_modot_warm_ping":true}'
+
+    def mark_conversation_aborted(self, conversation_id: str, *, engine_id: str = "") -> None:
+        cid = str(conversation_id or "").strip()
+        target = str(engine_id or "").strip().lower()
+        if not cid:
+            return
+        with self._lock:
+            recs = [
+                r for r in self._by_id.values()
+                if r.conversation_id == cid and (not target or r.engine_id == target) and not r.done
+            ]
+        for r in recs:
+            with r.cond:
+                r.stop_requested = True
+                r.cond.notify_all()
+
+    def abort_dispatch(
+        self,
+        conversation_id: str,
+        *,
+        engine_id: str = "",
+        dispatch_id: str = "",
+        run_id: str = "",
+        pool_resolver: Callable[[str], Any] | None = None,
+    ) -> dict[str, Any]:
+        cid = str(conversation_id or "").strip()
+        eid = str(engine_id or "").strip().lower()
+        did = str(dispatch_id or "").strip()
+        rid = str(run_id or "").strip()
+        resolve_pool = pool_resolver or get_pool
+
+        if not cid:
+            return {"stopped": False, "stale": False, "engines": {}, "dispatchId": did}
+
+        # 无派发标识与 runId 的会话级硬停（宿主停止按钮/撤回/子任务回收）：全量中止该会话
+        if not did and not rid:
+            stopped_map = abort_conversation_everywhere(cid, engine_id=eid)
+            return {
+                "stopped": any(stopped_map.values()),
+                "stale": False,
+                "engines": stopped_map,
+                "dispatchId": "",
+            }
+
+        target_rec: WarmDispatchRecord | None = None
+        should_abort_pool = False
+        target_eid = eid
+        now = time.monotonic()
+
+        with self._lock:
+            self._prune_locked(now)
+            if did:
+                rec = self._by_id.get(did)
+                if rec is None:
+                    # 若当前已有另一派发在运行，该回执必属迟到/过期，严禁触碰当前暖进程
+                    active_other = any(
+                        k[0] == cid and (not eid or k[1] == eid) and cur_did != did
+                        for k, cur_did in self._running_by_key.items()
+                    )
+                    if active_other:
+                        return {
+                            "stopped": False,
+                            "stale": True,
+                            "reason": "different_dispatch_active",
+                            "engines": {},
+                            "dispatchId": did,
+                        }
+                    # 未见过的派发且当前无在途任务：记录预取消墓碑以防 stop 先于 turn 到达，但绝不误杀空闲暖进程
+                    self._pre_cancelled[did] = now
+                    return {
+                        "stopped": False,
+                        "stale": False,
+                        "preCancelled": True,
+                        "engines": {},
+                        "dispatchId": did,
+                    }
+                if rec.conversation_id != cid or (eid and rec.engine_id != eid) or (rid and rec.run_id and rec.run_id != rid):
+                    return {
+                        "stopped": False,
+                        "stale": True,
+                        "reason": "identity_mismatch",
+                        "engines": {},
+                        "dispatchId": did,
+                    }
+                if rec.done:
+                    return {
+                        "stopped": False,
+                        "stale": True,
+                        "reason": "dispatch_already_terminal",
+                        "state": rec.state,
+                        "submitted": rec.submitted,
+                        "safeFallback": rec.safe_fallback,
+                        "engines": {},
+                        "dispatchId": did,
+                    }
+                target_rec = rec
+                target_eid = rec.engine_id
+                rec.stop_requested = True
+                should_abort_pool = (self._running_by_key.get((cid, rec.engine_id)) == rec.dispatch_id)
+            else:
+                # 仅带 runId：只允许中止与当前在途 runId 精确匹配的派发
+                matched: list[WarmDispatchRecord] = []
+                for (k_cid, k_eid), cur_did in self._running_by_key.items():
+                    if k_cid != cid or (eid and k_eid != eid):
+                        continue
+                    cur_rec = self._by_id.get(cur_did)
+                    if cur_rec is not None and (not cur_rec.done) and cur_rec.run_id == rid:
+                        matched.append(cur_rec)
+                if not matched:
+                    return {
+                        "stopped": False,
+                        "stale": True,
+                        "reason": "run_id_not_active",
+                        "engines": {},
+                        "dispatchId": "",
+                    }
+                target_rec = matched[0]
+                target_eid = target_rec.engine_id
+                target_rec.stop_requested = True
+                should_abort_pool = True
+
+        with target_rec.cond:
+            target_rec.cond.notify_all()
+            rec_state = target_rec.state
+            rec_submitted = target_rec.submitted
+            rec_safe_fb = target_rec.safe_fallback
+
+        engines_map: dict[str, bool] = {}
+        pool_aborted = False
+        if should_abort_pool and target_eid:
+            pool = resolve_pool(target_eid)
+            # 解析池可能阻塞。真正执行前重新核对，且只锁住该派发，不占用管理锁等待进程退出。
+            with target_rec.stop_gate:
+                with self._lock:
+                    if target_rec.done or self._running_by_key.get((cid, target_eid)) != target_rec.dispatch_id:
+                        return {
+                            "stopped": False, "stale": True, "reason": "dispatch_already_terminal",
+                            "dispatchId": target_rec.dispatch_id, "engines": {},
+                        }
+                if pool is not None:
+                    try:
+                        pool_aborted = bool(pool.abort_session(cid))
+                    except Exception:
+                        pool_aborted = False
+                    engines_map[target_eid] = pool_aborted
+
+        return {
+            "stopped": bool(pool_aborted or not should_abort_pool),
+            "stale": False,
+            "dispatchId": target_rec.dispatch_id,
+            "state": rec_state,
+            "submitted": rec_submitted,
+            "safeFallback": rec_safe_fb,
+            "engines": engines_map,
+        }
+
+    def shutdown_all(self) -> None:
+        with self._lock:
+            recs = list(self._by_id.values())
+            self._running_by_key.clear()
+        for rec in recs:
+            with rec.cond:
+                if not rec.done:
+                    rec.stop_requested = True
+                    rec.state = "stopped"
+                    if not rec.end_meta:
+                        rec.end_meta = {"_modot_warm_end": True, "aborted": True}
+                        self._append_frame_locked(rec, json.dumps(rec.end_meta, ensure_ascii=False))
+                    rec.done = True
+                    rec.updated_at = time.monotonic()
+                rec.cond.notify_all()
+
+
+DISPATCH_MANAGER = WarmDispatchManager()
+
+
+def abort_dispatch(
+    conversation_id: str,
+    *,
+    engine_id: str = "",
+    dispatch_id: str = "",
+    run_id: str = "",
+) -> dict[str, Any]:
+    return DISPATCH_MANAGER.abort_dispatch(
+        conversation_id,
+        engine_id=engine_id,
+        dispatch_id=dispatch_id,
+        run_id=run_id,
+    )
 
 
 def release_all(*, engine_id: str = "", idle_only: bool = False) -> int:
@@ -1757,6 +2495,10 @@ def release_all(*, engine_id: str = "", idle_only: bool = False) -> int:
 
 
 def shutdown_all() -> None:
+    try:
+        DISPATCH_MANAGER.shutdown_all()
+    except Exception:
+        pass
     with _REGISTRY_LOCK:
         pools = list(_POOLS.values())
     for pool in pools:
