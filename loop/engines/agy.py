@@ -3,16 +3,27 @@
 """Google Antigravity (AGY) CLI 薄适配器（基于统一 ACP 薄底座 + stream-json IR + 工作区 MCP 注入）。"""
 from __future__ import annotations
 
+import base64
+from contextlib import contextmanager
+from contextvars import ContextVar
+from collections import deque
+import copy
+import ctypes
+import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
+import subprocess
+import sys
 import tempfile
 import threading
 import time
 import uuid
 from typing import Any, Callable
 
+from ..filelock import FileLock, atomic_json
 from .acp_base import acp_list_sessions, normalize_acp_cwd
 from .common import (
     CliEngineAdapter, IS_WINDOWS, _DEFAULT_MODELS, _canonical_cwd, _ce_attr,
@@ -22,8 +33,18 @@ from .common import (
 )
 from .workspace_diff import _kill_process_tree
 
+_OVERLAY_LOGGER = logging.getLogger(__name__)
 _AGY_MCP_LOCKS_GUARD = threading.Lock()
 _AGY_MCP_LOCKS: dict[str, threading.Lock] = {}
+_OVERLAY_PROCESS_TOKEN = uuid.uuid4().hex
+_OVERLAY_LOCAL_LOCK = threading.Lock()
+_OVERLAY_LOCAL_HOLDS: dict[str, tuple[FileLock, Path]] = {}
+_OVERLAY_CONFLICTS_LOCK = threading.Lock()
+_OVERLAY_CONFLICTS: dict[str, deque[dict[str, Any]]] = {}
+_OVERLAY_EXCLUDE_HEADER = "# Modot ephemeral MCP config (local exclude)"
+_MISSING = object()
+_UNSET = object()
+_OVERLAY_LOCK_TIMEOUT_SEC = 10.0
 
 
 def _agy_workspace_lock(cwd: Path) -> threading.Lock:
@@ -36,8 +57,7 @@ def _agy_workspace_lock(cwd: Path) -> threading.Lock:
         return lock
 
 
-def _ensure_git_info_exclude(root: Path, patterns: tuple[str, ...]) -> None:
-    """将临时 MCP 配置文件加入本地 `.git/info/exclude`（绝不修改受跟踪的 `.gitignore`），防止 `MODOT_MCP_TOKEN` 出现在 `git status` 或被误提交。"""
+def _resolve_git_info_exclude_path(root: Path) -> Path | None:
     try:
         git_marker = root / ".git"
         git_dir: Path | None = None
@@ -53,17 +73,26 @@ def _ensure_git_info_exclude(root: Path, patterns: tuple[str, ...]) -> None:
                 if common_dir.is_dir():
                     git_dir = common_dir
         if git_dir is None:
+            return None
+        return git_dir / "info" / "exclude"
+    except OSError:
+        return None
+
+
+def _ensure_git_info_exclude(root: Path, patterns: tuple[str, ...]) -> None:
+    """将临时 MCP 配置文件加入本地 `.git/info/exclude`（绝不修改受跟踪的 `.gitignore`），防止 `MODOT_MCP_TOKEN` 出现在 `git status` 或被误提交。"""
+    try:
+        excl = _resolve_git_info_exclude_path(root)
+        if excl is None:
             return
-        info_dir = git_dir / "info"
-        info_dir.mkdir(parents=True, exist_ok=True)
-        excl = info_dir / "exclude"
+        excl.parent.mkdir(parents=True, exist_ok=True)
         existing = excl.read_text(encoding="utf-8", errors="replace").splitlines() if excl.is_file() else []
         existing_set = {ln.strip() for ln in existing}
         to_add = [p for p in patterns if p not in existing_set]
         if to_add:
             prefix = ("\n" if existing and existing[-1].strip() else "")
-            if "# Modot ephemeral MCP config (local exclude)" not in existing_set:
-                block = prefix + "# Modot ephemeral MCP config (local exclude)\n" + "\n".join(to_add) + "\n"
+            if _OVERLAY_EXCLUDE_HEADER not in existing_set:
+                block = prefix + _OVERLAY_EXCLUDE_HEADER + "\n" + "\n".join(to_add) + "\n"
             else:
                 block = prefix + "\n".join(to_add) + "\n"
             with excl.open("a", encoding="utf-8") as fh:
@@ -72,14 +101,818 @@ def _ensure_git_info_exclude(root: Path, patterns: tuple[str, ...]) -> None:
         pass
 
 
+def _overlay_state_dir() -> Path:
+    override = (os.environ.get("MODOT_OVERLAY_STATE_DIR") or "").strip()
+    if override:
+        base = Path(override)
+    else:
+        user_tag = ""
+        try:
+            if hasattr(os, "getuid"):
+                user_tag = f"u{os.getuid()}"
+            else:
+                uname = os.environ.get("USERNAME") or os.environ.get("USER") or "user"
+                user_tag = hashlib.sha256(uname.encode("utf-8", errors="replace")).hexdigest()[:10]
+        except Exception:
+            user_tag = "default"
+        base = Path(tempfile.gettempdir()) / f"modot-overlay-leases-{user_tag}"
+    base.mkdir(parents=True, exist_ok=True)
+    if not IS_WINDOWS:
+        try:
+            os.chmod(base, 0o700)
+        except OSError:
+            pass
+    return base
+
+
+def _canonical_overlay_target(cfg_path: Path) -> str:
+    try:
+        resolved = os.path.realpath(str(cfg_path))
+    except OSError:
+        resolved = os.path.abspath(str(cfg_path))
+    return os.path.normcase(resolved)
+
+
+def _overlay_target_key(cfg_path: Path) -> str:
+    canon = _canonical_overlay_target(cfg_path)
+    return hashlib.sha256(canon.encode("utf-8", errors="replace")).hexdigest()[:24]
+
+
+def _sha256_bytes(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".modot-ov-", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        deadline = time.monotonic() + 1.5
+        while True:
+            try:
+                os.replace(tmp_name, path)
+                break
+            except PermissionError as err:
+                transient = (
+                    IS_WINDOWS
+                    and (getattr(err, "winerror", None) in (5, 32, 33) or err.errno == 13)
+                )
+                if not transient or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def _read_bytes_retry(path: Path) -> bytes | None:
+    deadline = time.monotonic() + 1.0
+    while True:
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:
+            return None
+        except PermissionError as err:
+            transient = (
+                IS_WINDOWS
+                and (getattr(err, "winerror", None) in (5, 32, 33) or err.errno == 13)
+            )
+            if not transient or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
+
+
+def _record_overlay_conflict(target_key: str, *, target_path: str, kind: str, detail: str) -> None:
+    entry = {
+        "ts": time.time(),
+        "targetPath": target_path,
+        "kind": kind,
+        "detail": detail,
+    }
+    with _OVERLAY_CONFLICTS_LOCK:
+        buf = _OVERLAY_CONFLICTS.setdefault(target_key, deque(maxlen=32))
+        buf.append(entry)
+    _OVERLAY_LOGGER.warning("MCP overlay conflict [%s] on %s: %s", kind, target_path, detail)
+
+
+def _normalize_overlay_rel_path(rel_path: str) -> str:
+    norm_rel = str(rel_path or "").replace("\\", "/")
+    while norm_rel.startswith("./"):
+        norm_rel = norm_rel[2:]
+    return norm_rel.lstrip("/")
+
+
+def get_overlay_conflicts(cwd: str | Path, rel_path: str) -> list[dict[str, Any]]:
+    """Return recorded non-sensitive overlay conflict diagnostics for `<cwd>/<rel_path>`."""
+    norm_rel = _normalize_overlay_rel_path(rel_path)
+    if not cwd or not norm_rel:
+        return []
+    key = _overlay_target_key(Path(cwd) / norm_rel)
+    with _OVERLAY_CONFLICTS_LOCK:
+        return list(_OVERLAY_CONFLICTS.get(key) or ())
+
+
+def _get_process_create_time(pid: int) -> int | str | None:
+    if pid <= 0:
+        return None
+    if IS_WINDOWS:
+        try:
+            from ctypes import wintypes
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            open_proc = k32.OpenProcess
+            open_proc.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            open_proc.restype = wintypes.HANDLE
+            close_handle = k32.CloseHandle
+            close_handle.argtypes = [wintypes.HANDLE]
+            close_handle.restype = wintypes.BOOL
+            get_times = k32.GetProcessTimes
+            get_times.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(ctypes.c_ulonglong)] * 4
+            get_times.restype = wintypes.BOOL
+
+            handle = open_proc(0x1000, False, int(pid))
+            if not handle:
+                return None
+            try:
+                vals = [ctypes.c_ulonglong() for _ in range(4)]
+                if not get_times(handle, *(ctypes.byref(v) for v in vals)):
+                    return None
+                if vals[1].value != 0:
+                    return None
+                return int(vals[0].value)
+            finally:
+                close_handle(handle)
+        except Exception:
+            return None
+    if sys.platform.startswith("linux"):
+        try:
+            raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+            rparen = raw.rfind(")")
+            if rparen >= 0:
+                fields = raw[rparen + 2 :].split()
+                if len(fields) >= 20:
+                    if fields[0] in ("Z", "X", "x"):
+                        return None
+                    return int(fields[19])
+        except (OSError, ValueError):
+            return None
+    if sys.platform == "darwin":
+        try:
+            res = subprocess.run(
+                ["ps", "-o", "lstart=", "-p", str(pid)],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                return res.stdout.strip()
+        except Exception:
+            return None
+    return None
+
+
+def _is_process_alive(pid: int, expected_create_time: int | str | None) -> bool | None:
+    """Return True if process with matching identity is live, False if confirmed dead/reused, None if indeterminate."""
+    if pid <= 0:
+        return False
+    if IS_WINDOWS:
+        try:
+            from ctypes import wintypes
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            open_proc = k32.OpenProcess
+            open_proc.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            open_proc.restype = wintypes.HANDLE
+            close_handle = k32.CloseHandle
+            close_handle.argtypes = [wintypes.HANDLE]
+            close_handle.restype = wintypes.BOOL
+            get_times = k32.GetProcessTimes
+            get_times.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(ctypes.c_ulonglong)] * 4
+            get_times.restype = wintypes.BOOL
+            get_exit = k32.GetExitCodeProcess
+            get_exit.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            get_exit.restype = wintypes.BOOL
+
+            ctypes.set_last_error(0)
+            handle = open_proc(0x1000, False, int(pid))
+            if not handle:
+                err = ctypes.get_last_error()
+                if err == 5:  # ERROR_ACCESS_DENIED -> live process owned by another context
+                    return None
+                return False
+            try:
+                exit_code = wintypes.DWORD(0)
+                if get_exit(handle, ctypes.byref(exit_code)) and exit_code.value != 259:
+                    return False
+                vals = [ctypes.c_ulonglong() for _ in range(4)]
+                if get_times(handle, *(ctypes.byref(v) for v in vals)):
+                    if vals[1].value != 0:
+                        return False
+                    if expected_create_time is not None and int(vals[0].value) != int(expected_create_time):
+                        return False
+                return True
+            finally:
+                close_handle(handle)
+        except Exception:
+            return None
+
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    except OSError:
+        return False
+
+    if expected_create_time is not None:
+        cur_ct = _get_process_create_time(pid)
+        if cur_ct is None:
+            return False if sys.platform.startswith("linux") else None
+        if cur_ct != expected_create_time:
+            return False
+    return True
+
+
+def _acquire_local_hold(lease_id: str, hold_path: Path) -> bool:
+    lk = FileLock(hold_path, timeout=1.0)
+    if not lk.acquire():
+        return False
+    with _OVERLAY_LOCAL_LOCK:
+        _OVERLAY_LOCAL_HOLDS[lease_id] = (lk, hold_path)
+    return True
+
+
+def _release_local_hold(lease_id: str) -> None:
+    with _OVERLAY_LOCAL_LOCK:
+        item = _OVERLAY_LOCAL_HOLDS.pop(lease_id, None)
+    if item is None:
+        return
+    lk, hold_path = item
+    try:
+        lk.release()
+    except Exception:
+        pass
+    try:
+        hold_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _cleanup_dead_hold_file(lease: dict[str, Any], state_dir: Path) -> None:
+    hold_name = str(lease.get("holdFile") or "").strip()
+    if not hold_name:
+        return
+    try:
+        (state_dir / hold_name).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _is_lease_alive(lease: dict[str, Any], state_dir: Path) -> bool:
+    if not isinstance(lease, dict):
+        return False
+    lease_id = str(lease.get("leaseId") or "")
+    proc_token = str(lease.get("processToken") or "")
+    if proc_token and proc_token == _OVERLAY_PROCESS_TOKEN:
+        with _OVERLAY_LOCAL_LOCK:
+            return lease_id in _OVERLAY_LOCAL_HOLDS
+
+    pid = lease.get("pid")
+    create_time = lease.get("createTime")
+    if isinstance(pid, int) and pid > 0:
+        if pid == os.getpid() and proc_token and proc_token != _OVERLAY_PROCESS_TOKEN:
+            return False
+        alive_os = _is_process_alive(pid, create_time)
+        if alive_os is False:
+            return False
+
+    hold_name = str(lease.get("holdFile") or "").strip()
+    if hold_name:
+        hold_path = state_dir / hold_name
+        if not hold_path.exists():
+            return False
+        probe = FileLock(hold_path, timeout=0, create_parent=False)
+        if probe.acquire():
+            probe.release()
+            try:
+                hold_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False
+        return True
+
+    if isinstance(pid, int) and pid > 0:
+        return _is_process_alive(pid, create_time) is not False
+    return False
+
+
+def _is_mcp_server_spec(val: Any) -> bool:
+    return isinstance(val, dict) and ("command" in val or "url" in val)
+
+
 def _deep_merge_json(dst: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
     out = dict(dst)
     for k, v in patch.items():
-        if isinstance(v, dict) and isinstance(out.get(k), dict):
-            out[k] = _deep_merge_json(out[k], v)
+        cur = out.get(k)
+        if isinstance(v, dict) and isinstance(cur, dict):
+            if _is_mcp_server_spec(cur) and _is_mcp_server_spec(v):
+                out[k] = copy.deepcopy(v)
+            else:
+                out[k] = _deep_merge_json(cur, v)
         else:
-            out[k] = v
+            out[k] = copy.deepcopy(v)
     return out
+
+
+def _combine_lease_patches(leases: list[dict[str, Any]]) -> dict[str, Any]:
+    combined: dict[str, Any] = {}
+    for lease in leases:
+        patch = lease.get("patch")
+        if isinstance(patch, dict):
+            combined = _deep_merge_json(combined, patch)
+    return combined
+
+
+def _reconcile_user_obj(
+    cur_obj: dict[str, Any],
+    prev_base: Any,
+    prev_injected: dict[str, Any],
+    *,
+    conflicts_out: list[dict[str, str]],
+    path: tuple[str, ...] = (),
+) -> tuple[dict[str, Any], bool]:
+    """Strip ONLY provably-injected temporary fields from `cur_obj`, preserving all user edits/additions."""
+    out: dict[str, Any] = {}
+    removed_any = False
+    for k, cur_val in cur_obj.items():
+        if k not in prev_injected:
+            out[k] = copy.deepcopy(cur_val)
+            continue
+        inj_val = prev_injected[k]
+        had_base = isinstance(prev_base, dict) and (k in prev_base)
+        base_val = prev_base[k] if had_base else _MISSING
+
+        # Recurse into container namespaces (e.g. mcpServers, modelConfigs, model) BEFORE equality
+        # shortcuts so user deletions of sibling keys inside those containers are never resurrected.
+        if isinstance(cur_val, dict) and isinstance(inj_val, dict) and not _is_mcp_server_spec(inj_val):
+            sub_base, sub_removed = _reconcile_user_obj(
+                cur_val,
+                base_val if (had_base and isinstance(base_val, dict)) else _MISSING,
+                inj_val,
+                conflicts_out=conflicts_out,
+                path=(*path, k),
+            )
+            if sub_removed:
+                removed_any = True
+            if sub_base or had_base:
+                out[k] = sub_base
+            continue
+
+        if cur_val == inj_val:
+            removed_any = True
+            if had_base:
+                out[k] = copy.deepcopy(base_val)
+            continue
+
+        # Value was modified by user/external writer: ownership cannot be proven ours -> preserve it!
+        out[k] = copy.deepcopy(cur_val)
+        conflicts_out.append({
+            "kind": "injected_key_modified",
+            "keyPath": ".".join((*path, k)),
+        })
+    return out, removed_any
+
+
+def _parse_strict_json_dict(raw: bytes) -> dict[str, Any] | None:
+    try:
+        text = raw.decode("utf-8")
+        parsed = json.loads(text)
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _load_overlay_state(state_path: Path) -> dict[str, Any] | None:
+    if not state_path.is_file():
+        return None
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _save_overlay_state(state_path: Path, state: dict[str, Any]) -> None:
+    atomic_json(state_path, state)
+    if not IS_WINDOWS:
+        try:
+            os.chmod(state_path, 0o600)
+        except OSError:
+            pass
+
+
+def _git_exclude_acquire(root: Path, target_key: str, patterns: tuple[str, ...], state_dir: Path) -> None:
+    excl = _resolve_git_info_exclude_path(root)
+    if excl is None or not patterns:
+        return
+    clean_pats = [str(p).strip() for p in patterns if str(p).strip()]
+    if not clean_pats:
+        return
+    excl_key = _overlay_target_key(excl)
+    excl_lock = FileLock(state_dir / f"gitexcl-{excl_key}.lck", timeout=_OVERLAY_LOCK_TIMEOUT_SEC)
+    excl_state_path = state_dir / f"gitexcl-{excl_key}.json"
+    try:
+        with excl_lock:
+            tracked = _load_overlay_state(excl_state_path) or {}
+            pat_map_raw = tracked.get("patterns") if isinstance(tracked.get("patterns"), dict) else {}
+            pat_map: dict[str, list[str]] = {}
+            for p, holders in pat_map_raw.items():
+                if isinstance(holders, list):
+                    alive_holders = [
+                        str(h) for h in holders
+                        if str(h) == target_key or (state_dir / f"{h}.state.json").is_file()
+                    ]
+                    if alive_holders:
+                        pat_map[str(p)] = alive_holders
+
+            excl.parent.mkdir(parents=True, exist_ok=True)
+            existing_lines = excl.read_text(encoding="utf-8", errors="replace").splitlines() if excl.is_file() else []
+            existing_set = {ln.strip() for ln in existing_lines}
+            to_append: list[str] = []
+            for pat in clean_pats:
+                if pat in pat_map:
+                    if target_key not in pat_map[pat]:
+                        pat_map[pat].append(target_key)
+                    if pat not in existing_set:
+                        to_append.append(pat)
+                elif pat not in existing_set:
+                    pat_map[pat] = [target_key]
+                    to_append.append(pat)
+                # Else: pattern already existed in user's .git/info/exclude -> do not claim ownership!
+
+            if to_append:
+                prefix = ("\n" if existing_lines and existing_lines[-1].strip() else "")
+                if _OVERLAY_EXCLUDE_HEADER not in existing_set:
+                    block = prefix + _OVERLAY_EXCLUDE_HEADER + "\n" + "\n".join(to_append) + "\n"
+                else:
+                    block = prefix + "\n".join(to_append) + "\n"
+                with excl.open("a", encoding="utf-8") as fh:
+                    fh.write(block)
+            if pat_map:
+                _save_overlay_state(excl_state_path, {"patterns": pat_map})
+    except (OSError, TimeoutError):
+        pass
+
+
+def _git_exclude_release(root: Path, target_key: str, state_dir: Path) -> None:
+    excl = _resolve_git_info_exclude_path(root)
+    if excl is None:
+        return
+    excl_key = _overlay_target_key(excl)
+    excl_state_path = state_dir / f"gitexcl-{excl_key}.json"
+    if not excl_state_path.is_file():
+        return
+    excl_lock = FileLock(state_dir / f"gitexcl-{excl_key}.lck", timeout=_OVERLAY_LOCK_TIMEOUT_SEC)
+    try:
+        with excl_lock:
+            tracked = _load_overlay_state(excl_state_path)
+            if not tracked or not isinstance(tracked.get("patterns"), dict):
+                excl_state_path.unlink(missing_ok=True)
+                return
+            pat_map: dict[str, list[str]] = {}
+            to_remove: set[str] = set()
+            for pat, holders in tracked["patterns"].items():
+                if not isinstance(holders, list):
+                    continue
+                kept = [
+                    str(h) for h in holders
+                    if str(h) != target_key and (state_dir / f"{h}.state.json").is_file()
+                ]
+                if kept:
+                    pat_map[str(pat)] = kept
+                else:
+                    to_remove.add(str(pat))
+
+            if to_remove and excl.is_file():
+                lines = excl.read_text(encoding="utf-8", errors="replace").splitlines()
+                new_lines: list[str] = []
+                for ln in lines:
+                    stripped = ln.strip()
+                    if stripped in to_remove:
+                        continue
+                    if not pat_map and stripped == _OVERLAY_EXCLUDE_HEADER:
+                        continue
+                    new_lines.append(ln)
+                while new_lines and not new_lines[-1].strip() and (not lines or lines[-1].strip() != ""):
+                    new_lines.pop()
+                content = ("\n".join(new_lines) + "\n") if new_lines else ""
+                _atomic_write_bytes(excl, content.encode("utf-8"))
+
+            if pat_map:
+                _save_overlay_state(excl_state_path, {"patterns": pat_map})
+            else:
+                excl_state_path.unlink(missing_ok=True)
+    except (OSError, TimeoutError):
+        pass
+
+
+def _inspect_overlay_disk(
+    cfg_path: Path,
+    state: dict[str, Any],
+    *,
+    target_key: str,
+    target_path_str: str,
+) -> tuple[str, bool, list[dict[str, str]]]:
+    """Inspect current disk file relative to `state["lastRendered"]` and reconcile user edits into `state["baseObj"]`.
+
+    Returns `(disk_status, removed_any, conflicts)` where `disk_status` is one of:
+    `"unchanged"`, `"absent"`, `"user_json_dict"`, `"unparseable_or_replaced"`.
+    """
+    last_rendered = state.get("lastRendered") if isinstance(state.get("lastRendered"), dict) else {}
+    last_sha = last_rendered.get("rawSha256")
+    last_base = last_rendered.get("baseObj") if isinstance(last_rendered.get("baseObj"), dict) else {}
+    last_injected = last_rendered.get("injected") if isinstance(last_rendered.get("injected"), dict) else {}
+
+    cur_bytes = _read_bytes_retry(cfg_path)
+    if cur_bytes is None:
+        if last_sha is not None:
+            state["userDeleted"] = True
+            state["userModified"] = True
+        return "absent", False, []
+
+    if last_sha is not None and _sha256_bytes(cur_bytes) == last_sha:
+        return "unchanged", False, []
+
+    parsed = _parse_strict_json_dict(cur_bytes)
+    if parsed is None:
+        _record_overlay_conflict(
+            target_key,
+            target_path=target_path_str,
+            kind="unparseable_or_replaced",
+            detail="Target config file was externally modified to non-JSON or non-object content; preserving disk bytes untouched.",
+        )
+        return "unparseable_or_replaced", False, [{"kind": "unparseable_or_replaced"}]
+
+    conflicts: list[dict[str, str]] = []
+    new_base, removed_any = _reconcile_user_obj(
+        parsed,
+        last_base,
+        last_injected,
+        conflicts_out=conflicts,
+    )
+    for c in conflicts:
+        _record_overlay_conflict(
+            target_key,
+            target_path=target_path_str,
+            kind=c.get("kind") or "injected_key_modified",
+            detail=f"Key '{c.get('keyPath') or ''}' was modified while overlay was active; preserving user value.",
+        )
+    state["userModified"] = True
+    state["userDeleted"] = False
+    state["baseObj"] = new_base
+    return "user_json_dict", removed_any, conflicts
+
+
+def _remove_empty_created_parent(parent_dir: Path, root: Path, dir_existed: bool) -> None:
+    if dir_existed or parent_dir == root or not parent_dir.is_dir():
+        return
+    try:
+        if not any(parent_dir.iterdir()):
+            parent_dir.rmdir()
+    except OSError:
+        pass
+
+
+def _render_active_leases(
+    cfg_path: Path,
+    state: dict[str, Any],
+    leases: list[dict[str, Any]],
+) -> None:
+    base_obj = state.get("baseObj") if isinstance(state.get("baseObj"), dict) else {}
+    combined_patch = _combine_lease_patches(leases)
+    merged = _deep_merge_json(base_obj, combined_patch)
+    rendered_bytes = (json.dumps(merged, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    _atomic_write_bytes(cfg_path, rendered_bytes)
+    state["leases"] = leases
+    state["lastRendered"] = {
+        "rawSha256": _sha256_bytes(rendered_bytes),
+        "baseObj": copy.deepcopy(base_obj),
+        "injected": copy.deepcopy(combined_patch),
+    }
+
+
+def describe_overlay_file_state(cwd: str | Path, rel_path: str) -> dict[str, Any] | None:
+    """Read-only inspection of active overlay state for `<cwd>/<rel_path>` (used by diff filtering)."""
+    norm_rel = _normalize_overlay_rel_path(rel_path)
+    if not cwd or not norm_rel:
+        return None
+    cfg_path = Path(cwd) / norm_rel
+    state_dir = _overlay_state_dir()
+    target_key = _overlay_target_key(cfg_path)
+    state = _load_overlay_state(state_dir / f"{target_key}.state.json")
+    if not state:
+        return None
+    live_leases = [l for l in (state.get("leases") or []) if _is_lease_alive(l, state_dir)]
+    if not live_leases:
+        return None
+    last_rendered = state.get("lastRendered") if isinstance(state.get("lastRendered"), dict) else {}
+    return {
+        "liveLeaseCount": len(live_leases),
+        "userModified": bool(state.get("userModified")),
+        "userDeleted": bool(state.get("userDeleted")),
+        "lastSha256": last_rendered.get("rawSha256"),
+        "baseObj": copy.deepcopy(last_rendered.get("baseObj")) if isinstance(last_rendered.get("baseObj"), dict) else {},
+        "injected": copy.deepcopy(last_rendered.get("injected")) if isinstance(last_rendered.get("injected"), dict) else {},
+    }
+
+
+def _has_ephemeral_marker_bytes(raw: bytes) -> bool:
+    return (
+        (b"MODOT_MCP_TOKEN" in raw and (b"loop.modot_mcp_server" in raw or b"mcp-server" in raw))
+        or b'"_modotEphemeral"' in raw
+    )
+
+
+def _strip_ephemeral_for_diff(
+    raw: bytes | dict[str, Any] | None,
+    active_injected: dict[str, Any] | None = None,
+    active_base: dict[str, Any] | None = None,
+) -> tuple[bool, Any]:
+    """Return `(had_ephemeral, canonical_user_view)` for comparing before/after snapshots."""
+    if raw is None:
+        return False, None
+    if not isinstance(raw, bytes):
+        return False, raw
+    parsed = _parse_strict_json_dict(raw)
+    if parsed is None:
+        return False, raw
+
+    cleaned = copy.deepcopy(parsed)
+    had_eph = False
+
+    if isinstance(active_injected, dict) and active_injected:
+        stripped, removed_any = _reconcile_user_obj(
+            cleaned,
+            active_base if isinstance(active_base, dict) else _MISSING,
+            active_injected,
+            conflicts_out=[],
+        )
+        if removed_any:
+            cleaned = stripped
+            had_eph = True
+
+    if cleaned.pop("_modotEphemeral", None) is not None:
+        had_eph = True
+
+    servers = cleaned.get("mcpServers")
+    if isinstance(servers, dict) and isinstance(servers.get("modot"), dict):
+        modot_str = json.dumps(servers["modot"], ensure_ascii=False)
+        if "MODOT_MCP_TOKEN" in modot_str and ("loop.modot_mcp_server" in modot_str or "mcp-server" in modot_str):
+            del servers["modot"]
+            had_eph = True
+            if not servers:
+                cleaned.pop("mcpServers", None)
+
+    if _has_ephemeral_marker_bytes(raw) and cleaned:
+        synthetic_keys = {"MODOT_MCP_TOKEN", "cmd", "command", "args", "env", "_modotEphemeral"}
+        if set(cleaned.keys()) <= synthetic_keys:
+            cleaned = {}
+            had_eph = True
+
+    return had_eph, cleaned
+
+
+def is_ephemeral_only_mcp_diff(
+    root: Path,
+    norm_rel: str,
+    *,
+    b_raw: bytes | dict[str, Any] | None | object = _UNSET,
+    a_raw: bytes | dict[str, Any] | None | object = _UNSET,
+    head_loader: Callable[[], bytes | None] | None = None,
+    warm_pool_owned: bool = False,
+) -> bool:
+    """Return True ONLY when the observed file difference consists exclusively of Modot ephemeral overlay fields."""
+    ov_state = describe_overlay_file_state(root, norm_rel)
+    has_live = ov_state is not None
+    active_inj = ov_state["injected"] if has_live else None
+    active_base = ov_state["baseObj"] if has_live else None
+
+    # Pattern 1: Both before and after versions explicitly supplied (diff_workspace_snapshots)
+    if b_raw is not _UNSET and a_raw is not _UNSET:
+        b_eph, b_view = _strip_ephemeral_for_diff(b_raw, active_inj, active_base)
+        a_eph, a_view = _strip_ephemeral_for_diff(a_raw, active_inj, active_base)
+        if not b_eph and not a_eph and not has_live and not warm_pool_owned:
+            return False
+        if b_view is None and isinstance(a_view, dict) and not a_view and (a_eph or warm_pool_owned):
+            return True
+        if a_view is None and isinstance(b_view, dict) and not b_view and (b_eph or warm_pool_owned):
+            return True
+        return b_view == a_view and (b_eph or a_eph or warm_pool_owned)
+
+    # Pattern 2: Only after version supplied (turn_rewind single-file check)
+    if a_raw is not _UNSET and b_raw is _UNSET:
+        if isinstance(a_raw, bytes) and has_live and not ov_state["userModified"]:
+            if ov_state["lastSha256"] and _sha256_bytes(a_raw) == ov_state["lastSha256"]:
+                return True
+        a_eph, a_view = _strip_ephemeral_for_diff(a_raw, active_inj, active_base)
+        if a_eph and isinstance(a_view, dict) and not a_view:
+            return True
+        return False
+
+    # Pattern 3: Neither supplied (collect_worktree_diff inspecting current working tree vs HEAD)
+    cfg_path = root / norm_rel
+    disk_raw: bytes | None = None
+    try:
+        if cfg_path.is_file() and cfg_path.stat().st_size <= 256 * 1024:
+            disk_raw = cfg_path.read_bytes()
+    except OSError:
+        disk_raw = None
+
+    disk_has_marker = isinstance(disk_raw, bytes) and _has_ephemeral_marker_bytes(disk_raw)
+    if not has_live and not disk_has_marker and not warm_pool_owned:
+        return False
+
+    head_raw = head_loader() if callable(head_loader) else None
+    return is_ephemeral_only_mcp_diff(
+        root,
+        norm_rel,
+        b_raw=head_raw,
+        a_raw=disk_raw,
+        warm_pool_owned=warm_pool_owned,
+    )
+
+
+class OverlayWaitStopped(Exception):
+    def __init__(self, timed_out: bool):
+        super().__init__("等待工作区配置超时" if timed_out else "已停止等待工作区配置")
+        self.timed_out = timed_out
+
+
+_overlay_wait = ContextVar("overlay_wait", default=None)
+
+
+@contextmanager
+def overlay_wait_controls(should_stop, deadline=None):
+    token = _overlay_wait.set((should_stop, deadline))
+    try:
+        yield
+    finally:
+        _overlay_wait.reset(token)
+
+
+def _patch_conflicts(left, right):
+    for name in left.keys() & right.keys():
+        a, b = left[name], right[name]
+        if a == b:
+            continue
+        # Server definitions are atomic. Never merge credentials from two sessions.
+        if (not isinstance(a, dict) or not isinstance(b, dict)
+                or _is_mcp_server_spec(a) or _is_mcp_server_spec(b)
+                or _patch_conflicts(a, b)):
+            return True
+    return False
+
+
+@contextmanager
+def _overlay_write_slot(mem_lock, lock_path, state_path, patch):
+    # Only hold writer locks while checking and publishing. Cleanup needs both
+    # locks to release an earlier claim. Recheck after every wait and process exit.
+    controls = _overlay_wait.get()
+    while True:
+        if controls:
+            should_stop, deadline = controls
+            if should_stop and should_stop():
+                raise OverlayWaitStopped(False)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise OverlayWaitStopped(True)
+        with mem_lock, FileLock(lock_path, timeout=_OVERLAY_LOCK_TIMEOUT_SEC):
+            state = _load_overlay_state(state_path)
+            live = []
+            for lease in (state or {}).get("leases") or ():
+                if _is_lease_alive(lease, state_path.parent):
+                    live.append(lease)
+                else:
+                    _cleanup_dead_hold_file(lease, state_path.parent)
+            conflicts = [l for l in live if _patch_conflicts(l.get("patch") or {}, patch)]
+            if not conflicts:
+                yield state, live
+                return
+            if any(
+                l.get("processToken") == _OVERLAY_PROCESS_TOKEN and l.get("ownerThread") == threading.get_ident()
+                for l in conflicts
+            ):
+                raise RuntimeError("当前调用仍持有同一工作区配置，请先释放原租约")
+        time.sleep(0.05)
 
 
 def prepare_workspace_json_overlay(
@@ -89,51 +922,218 @@ def prepare_workspace_json_overlay(
     *,
     exclude_patterns: tuple[str, ...] | None = None,
 ) -> Callable[[], None] | None:
-    """线程安全地将临时 JSON 覆盖项（MCP / 推理配置）合并写入 `<workspace>/<rel_path>`，并写入 `.git/info/exclude`，轮次结束原样还原。"""
+    """跨进程、多会话安全地将临时 JSON 覆盖项（MCP / 推理配置）合并写入 `<workspace>/<rel_path>`，
+    通过租约协调避免多任务互踩与崩溃残留，并在清理时保护用户的手工编辑、删除或外部替换。"""
     if not cwd or not rel_path or not isinstance(patch, dict) or not patch:
         return None
     root = Path(cwd)
     if not root.is_dir():
         return None
-    norm_rel = str(rel_path).replace("\\", "/")
-    while norm_rel.startswith("./"):
-        norm_rel = norm_rel[2:]
-    norm_rel = norm_rel.lstrip("/")
-    _ensure_git_info_exclude(root, exclude_patterns or (norm_rel,))
-    lock = _agy_workspace_lock(root)
+    norm_rel = _normalize_overlay_rel_path(rel_path)
+    if not norm_rel:
+        return None
+
     cfg_path = root / norm_rel
     parent_dir = cfg_path.parent
-    with lock:
-        dir_existed = parent_dir.is_dir()
-        file_existed = cfg_path.is_file()
-        orig_bytes = cfg_path.read_bytes() if file_existed else None
-        existing_obj: dict[str, Any] = {}
-        if orig_bytes is not None:
-            try:
-                parsed = json.loads(orig_bytes.decode("utf-8", errors="replace"))
-                if isinstance(parsed, dict):
-                    existing_obj = parsed
-            except ValueError:
-                existing_obj = {}
-        merged = _deep_merge_json(existing_obj, patch)
-        parent_dir.mkdir(parents=True, exist_ok=True)
-        cfg_path.write_text(json.dumps(merged, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    state_dir = _overlay_state_dir()
+    target_key = _overlay_target_key(cfg_path)
+    target_path_str = _canonical_overlay_target(cfg_path)
+    lock_path = state_dir / f"{target_key}.lck"
+    state_path = state_dir / f"{target_key}.state.json"
+    patterns = tuple(exclude_patterns) if exclude_patterns is not None else (norm_rel,)
+
+    lease_id = uuid.uuid4().hex
+    hold_name = f"{target_key}.{lease_id}.hold"
+    hold_path = state_dir / hold_name
+    mem_lock = _agy_workspace_lock(root)
+
+    with _overlay_write_slot(mem_lock, lock_path, state_path, patch) as (state, live_leases):
+        if state is not None:
+            disk_status, _removed_any, _conflicts = _inspect_overlay_disk(
+                cfg_path,
+                state,
+                target_key=target_key,
+                target_path_str=target_path_str,
+            )
+            if disk_status == "unparseable_or_replaced":
+                if not live_leases:
+                    state_path.unlink(missing_ok=True)
+                    _git_exclude_release(root, target_key, state_dir)
+                else:
+                    state["leases"] = live_leases
+                    _save_overlay_state(state_path, state)
+                return None
+            if disk_status == "absent":
+                # User deleted the file while previous leases were active (or after crash).
+                # Never resurrect pre-delete original bytes; treat base as absent/empty.
+                state["baseObj"] = {}
+                if not live_leases:
+                    state["orig"] = {
+                        "dirExisted": parent_dir.is_dir(),
+                        "fileExisted": False,
+                        "rawBase64": None,
+                        "rawSha256": None,
+                    }
+                    state["userModified"] = False
+                    state["userDeleted"] = False
+        else:
+            dir_existed = parent_dir.is_dir()
+            orig_bytes = _read_bytes_retry(cfg_path)
+            file_existed = orig_bytes is not None
+            base_obj: dict[str, Any] = {}
+            if orig_bytes is not None:
+                parsed = _parse_strict_json_dict(orig_bytes)
+                if parsed is None:
+                    _record_overlay_conflict(
+                        target_key,
+                        target_path=target_path_str,
+                        kind="preexisting_unparseable_or_non_object",
+                        detail="Existing target config file is not a valid JSON object; refusing to overwrite user data.",
+                    )
+                    return None
+                base_obj = parsed
+            state = {
+                "version": 1,
+                "targetPath": target_path_str,
+                "orig": {
+                    "dirExisted": dir_existed,
+                    "fileExisted": file_existed,
+                    "rawBase64": base64.b64encode(orig_bytes).decode("ascii") if orig_bytes is not None else None,
+                    "rawSha256": _sha256_bytes(orig_bytes) if orig_bytes is not None else None,
+                },
+                "baseObj": base_obj,
+                "userModified": False,
+                "userDeleted": False,
+                "leases": [],
+                "lastRendered": {"rawSha256": None, "baseObj": copy.deepcopy(base_obj), "injected": {}},
+            }
+
+        if not _acquire_local_hold(lease_id, hold_path):
+            return None
+
+        my_pid = os.getpid()
+        lease_entry = {
+            "leaseId": lease_id,
+            "createdAt": time.time(),
+            "pid": my_pid,
+            "createTime": _get_process_create_time(my_pid),
+            "processToken": _OVERLAY_PROCESS_TOKEN,
+            "ownerThread": threading.get_ident(),
+            "holdFile": hold_name,
+            "patch": copy.deepcopy(patch),
+        }
+        live_leases.append(lease_entry)
+        try:
+            _render_active_leases(cfg_path, state, live_leases)
+            _save_overlay_state(state_path, state)
+            _git_exclude_acquire(root, target_key, patterns, state_dir)
+        except Exception:
+            _release_local_hold(lease_id)
+            raise
+
+    cleaned_flag = [False]
+    cleaned_guard = threading.Lock()
 
     def _cleanup() -> None:
-        with lock:
+        with cleaned_guard:
+            if cleaned_flag[0]:
+                return
+            cleaned_flag[0] = True
+        with mem_lock:
+            file_lock = FileLock(lock_path, timeout=_OVERLAY_LOCK_TIMEOUT_SEC)
             try:
-                if file_existed and orig_bytes is not None:
-                    cfg_path.write_bytes(orig_bytes)
-                else:
-                    cfg_path.unlink(missing_ok=True)
-                    if not dir_existed and parent_dir != root and parent_dir.is_dir():
-                        try:
-                            if not any(parent_dir.iterdir()):
-                                parent_dir.rmdir()
-                        except OSError:
+                with file_lock:
+                    _release_local_hold(lease_id)
+                    cur_state = _load_overlay_state(state_path)
+                    if cur_state is None:
+                        _git_exclude_release(root, target_key, state_dir)
+                        return
+
+                    remaining: list[dict[str, Any]] = []
+                    for item in cur_state.get("leases") or []:
+                        if not isinstance(item, dict):
+                            continue
+                        if str(item.get("leaseId") or "") == lease_id:
+                            continue
+                        if _is_lease_alive(item, state_dir):
+                            remaining.append(item)
+                        else:
+                            _cleanup_dead_hold_file(item, state_dir)
+
+                    disk_status, removed_any, conflicts = _inspect_overlay_disk(
+                        cfg_path,
+                        cur_state,
+                        target_key=target_key,
+                        target_path_str=target_path_str,
+                    )
+                    orig_meta = cur_state.get("orig") if isinstance(cur_state.get("orig"), dict) else {}
+                    orig_file_existed = bool(orig_meta.get("fileExisted"))
+                    orig_dir_existed = bool(orig_meta.get("dirExisted"))
+                    orig_b64 = orig_meta.get("rawBase64")
+
+                    if disk_status == "unparseable_or_replaced":
+                        # Never overwrite or destroy malformed/externally replaced user data.
+                        if remaining:
+                            cur_state["leases"] = remaining
+                            _save_overlay_state(state_path, cur_state)
+                        else:
+                            state_path.unlink(missing_ok=True)
+                            _git_exclude_release(root, target_key, state_dir)
+                        return
+
+                    if disk_status == "absent":
+                        # User deleted the file while overlay was active: NEVER resurrect it!
+                        if remaining:
+                            cur_state["leases"] = remaining
+                            if isinstance(cur_state.get("lastRendered"), dict):
+                                cur_state["lastRendered"]["rawSha256"] = None
+                            _save_overlay_state(state_path, cur_state)
+                        else:
+                            state_path.unlink(missing_ok=True)
+                            _git_exclude_release(root, target_key, state_dir)
+                        return
+
+                    if remaining:
+                        _render_active_leases(cfg_path, cur_state, remaining)
+                        _save_overlay_state(state_path, cur_state)
+                        return
+
+                    # No active leases remain: restore exact base or preserve user edits cleanly.
+                    if disk_status == "unchanged" and not cur_state.get("userModified") and not cur_state.get("userDeleted"):
+                        if orig_file_existed and isinstance(orig_b64, str):
+                            _atomic_write_bytes(cfg_path, base64.b64decode(orig_b64.encode("ascii")))
+                        else:
+                            cfg_path.unlink(missing_ok=True)
+                            _remove_empty_created_parent(parent_dir, root, orig_dir_existed)
+                    elif disk_status == "user_json_dict":
+                        base_obj = cur_state.get("baseObj") if isinstance(cur_state.get("baseObj"), dict) else {}
+                        if not removed_any:
+                            # File no longer contains any provably-injected fields (e.g. replaced by user);
+                            # keep user's exact formatting/bytes untouched!
                             pass
-            except OSError:
-                pass
+                        elif not base_obj and not orig_file_existed and not conflicts:
+                            cfg_path.unlink(missing_ok=True)
+                            _remove_empty_created_parent(parent_dir, root, orig_dir_existed)
+                        else:
+                            out_bytes = (json.dumps(base_obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+                            _atomic_write_bytes(cfg_path, out_bytes)
+                    else:
+                        # disk_status == "unchanged" but an earlier user edit or delete occurred during overlap
+                        base_obj = cur_state.get("baseObj") if isinstance(cur_state.get("baseObj"), dict) else {}
+                        if cur_state.get("userDeleted") and not base_obj:
+                            cfg_path.unlink(missing_ok=True)
+                            _remove_empty_created_parent(parent_dir, root, orig_dir_existed)
+                        elif not base_obj and not orig_file_existed:
+                            cfg_path.unlink(missing_ok=True)
+                            _remove_empty_created_parent(parent_dir, root, orig_dir_existed)
+                        else:
+                            out_bytes = (json.dumps(base_obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+                            _atomic_write_bytes(cfg_path, out_bytes)
+
+                    state_path.unlink(missing_ok=True)
+                    _git_exclude_release(root, target_key, state_dir)
+            except (OSError, TimeoutError):
+                _release_local_hold(lease_id)
 
     return _cleanup
 
@@ -144,52 +1144,22 @@ def _prepare_agy_workspace_mcp(
     mcp_bridge_env: dict[str, str] | None,
 ) -> Callable[[], None] | None:
     """按 Antigravity 官方文档将 Modot Local MCP 临时注入 `<workspace>/.agents/mcp_config.json`，轮次结束前原样还原并清理。"""
-    root = Path(cwd)
-    if not root.is_dir():
+    if not cwd or not mcp_bridge_cmd:
         return None
-    _ensure_git_info_exclude(root, (".agents/mcp_config.json", ".mcp.json"))
-    lock = _agy_workspace_lock(root)
-    agents_dir = root / ".agents"
-    cfg_path = agents_dir / "mcp_config.json"
-    with lock:
-        dir_existed = agents_dir.is_dir()
-        file_existed = cfg_path.is_file()
-        orig_bytes = cfg_path.read_bytes() if file_existed else None
-        existing_obj: dict[str, Any] = {}
-        if orig_bytes is not None:
-            try:
-                parsed = json.loads(orig_bytes.decode("utf-8", errors="replace"))
-                if isinstance(parsed, dict):
-                    existing_obj = parsed
-            except ValueError:
-                existing_obj = {}
-        servers = dict(existing_obj.get("mcpServers") or {}) if isinstance(existing_obj.get("mcpServers"), dict) else {}
-        servers["modot"] = {
-            "command": mcp_bridge_cmd[0],
-            "args": list(mcp_bridge_cmd[1:]),
-            "env": dict(mcp_bridge_env or {}),
-        }
-        merged = dict(existing_obj, mcpServers=servers)
-        agents_dir.mkdir(parents=True, exist_ok=True)
-        cfg_path.write_text(json.dumps(merged, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-    def _cleanup() -> None:
-        with lock:
-            try:
-                if file_existed and orig_bytes is not None:
-                    cfg_path.write_bytes(orig_bytes)
-                else:
-                    cfg_path.unlink(missing_ok=True)
-                    if not dir_existed and agents_dir.is_dir():
-                        try:
-                            if not any(agents_dir.iterdir()):
-                                agents_dir.rmdir()
-                        except OSError:
-                            pass
-            except OSError:
-                pass
-
-    return _cleanup
+    return prepare_workspace_json_overlay(
+        cwd,
+        ".agents/mcp_config.json",
+        {
+            "mcpServers": {
+                "modot": {
+                    "command": mcp_bridge_cmd[0],
+                    "args": list(mcp_bridge_cmd[1:]),
+                    "env": dict(mcp_bridge_env or {}),
+                }
+            }
+        },
+        exclude_patterns=(".agents/mcp_config.json",),
+    )
 
 
 def _agy_acp_local_path(raw_cwd: Any) -> str:

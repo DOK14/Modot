@@ -1983,23 +1983,39 @@ def _execute_external_cli_engine(
     #    让 RunChangeCard、CodeReviewDrawer 差异审查与侧栏点击预览 100% 原生工作
     turn_changes = res.get("turnChanges") if isinstance(res.get("turnChanges"), list) else []
     diff_info = res.get("diff") if isinstance(res.get("diff"), dict) else None
-    if turn_changes and conv_id and code_res and code_res.get("id") and code_res.get("path"):
+    turn_scan_incomplete = bool(
+        res.get("turnScanIncomplete")
+        or (isinstance(diff_info, dict) and diff_info.get("incomplete"))
+    )
+    turn_scan_issues = list(
+        res.get("turnScanIssues")
+        or ((diff_info.get("scanIssues") or []) if isinstance(diff_info, dict) else [])
+    )
+    turn_unverified_paths = list(
+        res.get("turnUnverifiedPaths")
+        or ((diff_info.get("unverifiedPaths") or []) if isinstance(diff_info, dict) else [])
+    )
+    if (turn_changes or turn_scan_incomplete) and conv_id and code_res and code_res.get("id") and code_res.get("path"):
         try:
             from loop import change_history as _CH_STORE
             ws_obj = W.register(code_res["path"])
+            det_action_id = f"cli_{str(_runtime.get('run_id') or '')[:18]}_{str(code_res['id'])[:12]}"
             _CH_STORE.record_external_cli_changes(
                 conv_id,
                 code_res,
                 ws_obj,
                 run_id=_runtime["run_id"],
-                action_id=_uuid.uuid4().hex[:24],
+                action_id=det_action_id,
                 engine=eid,
                 model=actual_model,
                 files_diff=turn_changes,
                 branch=(diff_info or {}).get("branch") or None,
                 head=(diff_info or {}).get("head") or None,
+                scan_incomplete=turn_scan_incomplete,
+                scan_issues=turn_scan_issues,
+                unverified_paths=turn_unverified_paths,
             )
-            # 仅在 Git 仓库确有实质源码改动且模型未主动登记 Atlas 轮次时，宿主零负担补记一条可读摘要
+            # 仅在 Git 仓库确有实质源码改动且模型未主动登记 Atlas 轮次时，宿主零负担补记一条可读摘要（传全量 turnChanges，绝不用预览截断列表）
             genuine_changed_paths = [
                 str(c.get("path") or "")
                 for c in turn_changes
@@ -2939,14 +2955,19 @@ def main(argv=None) -> int:
             if _code_diff and Path(_code_diff["path"]).is_dir():
                 _code_root = Path(_code_diff["path"])
                 _imp_map: dict[str, str] = {}
+                _ci_diff = _CH_DIFF._path_is_case_insensitive(_code_diff["path"])
                 for _ip in _CH_DIFF.imported_paths_for_conversation(_cid_diff, _code_diff["path"]):
                     if _ip:
-                        _imp_map[_CH_DIFF._imported_path_key(_ip)] = str(_ip)
+                        _imp_map[_CH_DIFF._imported_path_key(_ip, case_insensitive=_ci_diff)] = str(_ip)
+                _rw_by_rp, _rw_rem_wm, _ = _CH_DIFF.active_rewound_effects_for_resource(_cid_diff, _code_diff["path"])
+                _rw_excluded_keys = set(_rw_rem_wm.keys()) | {pk for (_rid_k, pk) in _rw_by_rp.keys()}
                 _prev_lds = _bound_thread.get("lastDiffSummary") if isinstance(_bound_thread.get("lastDiffSummary"), dict) else {}
                 for _pf in (_prev_lds.get("files") or ()):
                     if isinstance(_pf, dict) and _pf.get("status") == "imported" and _pf.get("path"):
                         _pstr = str(_pf["path"])
-                        _imp_map.setdefault(_CH_DIFF._imported_path_key(_pstr), _pstr)
+                        _pkey = _CH_DIFF._imported_path_key(_pstr, case_insensitive=_ci_diff)
+                        if _pkey not in _rw_excluded_keys:
+                            _imp_map.setdefault(_pkey, _pstr)
                 _written_native: set[str] = set()
                 for _act in (r.get("actions") or ()):
                     if not isinstance(_act, dict):

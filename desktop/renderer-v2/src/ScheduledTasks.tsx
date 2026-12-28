@@ -565,7 +565,12 @@ export function ScheduledTasks({ active, planRequest, returnLabel, onReturn, onO
     setDeleteError("");
     setError(undefined);
     setNotice("");
-    const latestRevision = plans.data?.plans.find(item => item.id === current.id)?.revision ?? current.revision;
+    const latestRevision =
+      queryClient
+        .getQueryData<{ plans: Plan[] }>(schedulesKey)
+        ?.plans.find(item => item.id === current.id)?.revision ??
+      plans.data?.plans.find(item => item.id === current.id)?.revision ??
+      current.revision;
     void (async () => {
       try {
         const payload: {
@@ -603,7 +608,14 @@ export function ScheduledTasks({ active, planRequest, returnLabel, onReturn, onO
           setDeleteForceStopAvailable(true);
         }
         setDeleteError(cause instanceof Error ? cause.message : String(cause));
-        void queryClient.invalidateQueries({ queryKey: schedulesKey });
+        void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+        await queryClient.invalidateQueries({ queryKey: schedulesKey }).catch(() => {});
+        const latestPlan = queryClient
+          .getQueryData<{ plans: Plan[] }>(schedulesKey)
+          ?.plans.find(item => item.id === current.id);
+        if (latestPlan) {
+          setDeleteTarget(prev => (prev && prev.id === current.id ? latestPlan : prev));
+        }
       } finally {
         performing.current = false;
         setBusy(false);

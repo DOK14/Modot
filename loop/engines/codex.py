@@ -204,9 +204,19 @@ class CodexAdapter(CliEngineAdapter):
         if etype == "item.delta":
             itype_d = str(obj.get("item_type") or "").strip().lower()
             delta_txt = str(obj.get("delta") or "")
+            item_id_d = str(obj.get("item_id") or obj.get("itemId") or "").strip()
+            seq_d = obj.get("seq") if obj.get("seq") is not None else obj.get("sequence")
             if delta_txt:
                 if itype_d == "agent_message":
-                    events.append(ir_message(delta_txt, delta=True))
+                    events.append(ir_message(
+                        delta_txt,
+                        delta=True,
+                        message_id=item_id_d,
+                        mode="delta",
+                        completed=False,
+                        stage="item_delta",
+                        seq=seq_d,
+                    ))
                 elif itype_d == "reasoning":
                     events.append(ir_thought(delta_txt, delta=True))
             return events
@@ -252,8 +262,28 @@ class CodexAdapter(CliEngineAdapter):
                 return events
             if itype == "agent_message":
                 txt = item.get("text") or ""
-                if txt and done:
-                    events.append(ir_message(str(txt), delta=False))
+                seq_m = obj.get("seq") if obj.get("seq") is not None else item.get("seq")
+                if done:
+                    if txt or item_id:
+                        events.append(ir_message(
+                            str(txt),
+                            delta=False,
+                            message_id=item_id,
+                            mode="final",
+                            completed=True,
+                            stage="item_completed",
+                            seq=seq_m,
+                        ))
+                elif txt:
+                    events.append(ir_message(
+                        str(txt),
+                        delta=False,
+                        message_id=item_id,
+                        mode="snapshot",
+                        completed=False,
+                        stage=etype.replace(".", "_"),
+                        seq=seq_m,
+                    ))
                 return events
             if itype == "command_execution":
                 cmd = str(item.get("command") or "")

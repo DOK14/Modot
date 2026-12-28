@@ -109,10 +109,17 @@ class KimiAdapter(CliEngineAdapter):
                 events.append(ir_thought(str(txt), delta=bool(obj.get("delta")) or str(obj.get("subtype") or "").lower() == "delta"))
             return events
         if etype == "assistant":
+            mid = str(obj.get("message_id") or obj.get("messageId") or obj.get("id") or "").strip()
+            is_snap = bool(obj.get("partial") is True or str(obj.get("mode") or "").strip().lower() == "snapshot")
+            msg_mode = "snapshot" if is_snap else "final"
+            msg_done = not is_snap
             content = obj.get("content")
             if isinstance(content, str) and content:
-                events.append(ir_message(content, delta=False))
+                events.append(ir_message(content, delta=False, message_id=mid, mode=msg_mode, completed=msg_done, stage="assistant", seq=obj.get("seq")))
             elif isinstance(content, list):
+                # 一帧只发一次消息快照，保留首个文本块相对工具和思考的位置。
+                text_parts: list[str] = []
+                text_pos = 0
                 for blk in content:
                     if not isinstance(blk, dict):
                         continue
@@ -122,7 +129,9 @@ class KimiAdapter(CliEngineAdapter):
                         if th:
                             events.append(ir_thought(str(th), delta=False))
                     elif bt == "text" and blk.get("text"):
-                        events.append(ir_message(str(blk["text"]), delta=False))
+                        if not text_parts:
+                            text_pos = len(events)
+                        text_parts.append(str(blk["text"]))
                     elif bt in {"tool_use", "tool_call"}:
                         tname = str(blk.get("name") or "tool")
                         inp = blk.get("input") or blk.get("arguments")
@@ -136,6 +145,11 @@ class KimiAdapter(CliEngineAdapter):
                             tool=tname,
                             args=inp_dict,
                         ))
+                if text_parts:
+                    events.insert(text_pos, ir_message(
+                        "".join(text_parts), delta=False, message_id=mid, mode=msg_mode,
+                        completed=msg_done, stage="assistant", seq=obj.get("seq"),
+                    ))
             tool_calls = obj.get("tool_calls")
             if isinstance(tool_calls, list):
                 for tc in tool_calls:
@@ -202,15 +216,25 @@ class KimiAdapter(CliEngineAdapter):
                     return events
             txt = obj.get("delta") or obj.get("text") or obj.get("content") or ""
             if txt:
+                mid = str(obj.get("message_id") or obj.get("messageId") or obj.get("id") or "").strip()
                 is_delta = ("delta" in obj) or (etype == "text")
+                is_snap = (not is_delta) and (obj.get("partial") is True or str(obj.get("mode") or "").strip().lower() == "snapshot")
                 if is_delta:
                     self._streamed_text = True
-                events.append(ir_message(str(txt), delta=is_delta))
+                events.append(ir_message(
+                    str(txt),
+                    delta=is_delta,
+                    message_id=mid,
+                    mode=("delta" if is_delta else ("snapshot" if is_snap else "final")),
+                    completed=(False if (is_delta or is_snap) else True),
+                    stage=etype,
+                    seq=obj.get("seq"),
+                ))
             return events
         if etype == "result":
             txt = obj.get("result") or obj.get("text") or ""
             if txt and not self._streamed_text:
-                events.append(ir_message(str(txt), delta=False))
+                events.append(ir_message(str(txt), delta=False, mode="final", completed=True, stage="turn_result"))
             usage = obj.get("usage") if isinstance(obj.get("usage"), dict) else None
             if usage:
                 events.append(ir_usage(

@@ -373,18 +373,17 @@ class TestCliPreambleResumedReminderAndStopText(unittest.TestCase):
         self.assertIn("modot_fork_conversation", seen_prompts[0])
         self.assertEqual(seen_prompts[1], "把 README.md 里的错别字改一下")
 
+    class StreamAdapter(CliEngineAdapter):
+        engine_id = "codex"
+
+        def parse_line(self, raw_line: str):
+            obj = json.loads(raw_line)
+            return [ir_message(obj["text"], delta=obj["delta"])]
+
     def test_streamed_text_preserved_when_stopped_after_early_final_message(self) -> None:
-        # Reproduce stopped Codex/CLI child: short early non-delta preamble followed by long streamed report
-        class StreamAdapter(CliEngineAdapter):
-            engine_id = "codex"
-
-            def parse_line(self, raw_line: str):
-                obj = json.loads(raw_line)
-                return [ir_message(obj["text"], delta=obj["delta"])]
-
         state = CE._CliTurnState(
             engine_id="codex",
-            adapter=StreamAdapter(),
+            adapter=self.StreamAdapter(),
             eff_model="test-model",
             resume_session_id="",
             started_at=0.0,
@@ -403,8 +402,10 @@ class TestCliPreambleResumedReminderAndStopText(unittest.TestCase):
             state.chunks_after_final,
             stopped=True,
         )
-        self.assertEqual(out_stopped, long_report)
+        self.assertEqual(out_stopped, f"{preamble}\n\n{CE._INCOMPLETE_REPLY_MARKER}\n{long_report}")
 
+    def test_stop_status_does_not_replace_legacy_stream(self) -> None:
+        long_report = "完整深度分析报告：" + ("细节段落。" * 800)
         # Even if a tiny non-delta fragment arrived after long chunks before stop, stopped keeps fuller streamed text
         out_short_final_on_stop = CE._resolve_cli_text_output(
             "已中断",
@@ -413,12 +414,24 @@ class TestCliPreambleResumedReminderAndStopText(unittest.TestCase):
             stopped=True,
         )
         self.assertEqual(out_short_final_on_stop, long_report)
+        state = CE._CliTurnState(
+            engine_id="codex", adapter=CE.CodexAdapter(), eff_model="test-model",
+            resume_session_id="", started_at=0.0,
+        )
+        state.record_message_event({"text": long_report, "delta": True})
+        state.record_message_event({"text": "已中断", "delta": False})
+        self.assertEqual(state.export_messages()[0]["text"], long_report)
+        self.assertEqual(CE._resolve_cli_text_output(
+            state.final_message, state.message_chunks, state.chunks_after_final,
+            segments=state.message_segments, stopped=True,
+        ), long_report)
 
+    def test_completed_stream_selects_authoritative_final(self) -> None:
         # Normal completed multi-step turn: short step-1 preamble + full step-2 non-delta answer -> clean final_message
         step2_answer = "最终结论与改动清单：" + ("条目说明。" * 80)
         state2 = CE._CliTurnState(
             engine_id="codex",
-            adapter=StreamAdapter(),
+            adapter=self.StreamAdapter(),
             eff_model="test-model",
             resume_session_id="",
             started_at=0.0,
@@ -442,7 +455,7 @@ class TestCliPreambleResumedReminderAndStopText(unittest.TestCase):
         concise_final = "已完成修复并通过全部 12 项测试。"
         state3 = CE._CliTurnState(
             engine_id="codex",
-            adapter=StreamAdapter(),
+            adapter=self.StreamAdapter(),
             eff_model="test-model",
             resume_session_id="",
             started_at=0.0,

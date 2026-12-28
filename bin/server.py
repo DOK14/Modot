@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -103,7 +104,7 @@ from loop import isolate as ISO
 from loop import operations as OPS
 from loop import win_efficiency
 from loop.core_runtime import command as core_command
-from loop.filelock import atomic_json, FileLock
+from loop.filelock import atomic_json, FileLock, read_text
 from loop.legacy_job_archive import LegacyJobArchive
 from loop.session import fmt_event      # noqa: E402
 
@@ -251,9 +252,53 @@ POLICY_CN = {"readonly": "只读", "workspace": "工作目录内", "trusted": "�
 # 每个被这个服务启动的会话 → Popen。**只用来判断"还在不在跑"和"要不要回收"**，
 # 不存任务内容、不存进度 —— 那些都在文件里。
 PROCS: dict[str, subprocess.Popen] = {}
+_PROC_OWNERSHIP: dict[str, tuple[subprocess.Popen, str | None, object | None]] = {}
+_PROC_OWNERSHIP_LOCK = threading.Lock()
+_ATTACH_PROC_FAMILY = False
 _DESKTOP_EFFICIENCY = win_efficiency.DesktopEfficiency()
 _ATLAS_WRITEBACK_JOBS: set[tuple[str, int]] = set()
 _ATLAS_WRITEBACK_LOCK = threading.Lock()
+
+
+def _track_owned_proc(sid: str, proc: subprocess.Popen) -> None:
+    """Record creation identity and (in headless/supervised Windows mode) a Job Object for a spawned Popen."""
+    if not isinstance(proc, subprocess.Popen):
+        return
+    ident = RT.identity(proc.pid)
+    family = None
+    if _ATTACH_PROC_FAMILY and os.name == "nt":
+        try:
+            from loop.process_family import Family
+
+            family = Family(proc)
+        except Exception:
+            family = None
+    old_family = None
+    with _PROC_OWNERSHIP_LOCK:
+        prev = _PROC_OWNERSHIP.get(sid)
+        if prev is not None and prev[0] is not proc:
+            old_family = prev[2]
+        _PROC_OWNERSHIP[sid] = (proc, ident, family)
+    if old_family is not None:
+        try:
+            old_family.close()
+        except Exception:
+            pass
+
+
+def _release_owned_proc(sid: str, proc: subprocess.Popen | None = None) -> None:
+    """Release tracked ownership metadata and Job Object handle after a spawned Popen has exited."""
+    family = None
+    with _PROC_OWNERSHIP_LOCK:
+        rec = _PROC_OWNERSHIP.get(sid)
+        if rec is not None and (proc is None or rec[0] is proc):
+            _PROC_OWNERSHIP.pop(sid, None)
+            family = rec[2]
+    if family is not None:
+        try:
+            family.close()
+        except Exception:
+            pass
 
 
 def _schedule_atlas_writeback(directory, process):
@@ -315,6 +360,7 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
                         pass
                     _schedule_atlas_writeback(RUNS / ident, process)
                     del PROCS[ident]
+                    _release_owned_proc(ident, process)
                     conversation_record.schedule(RUNS / ident)
         finally:
             workbench._lock.release()
@@ -784,6 +830,7 @@ def _start_unlocked(task: str, min_reads=None, min_chars=None, max_turns=None,
     with _DESKTOP_EFFICIENCY.starting_run():
         p = spawn(args, cwd=str(APP), log=log_path, env=_env)
         PROCS[sid] = p
+        _track_owned_proc(sid, p)
     RT.register(RUNS / sid, p.pid, policy=policy)
     return 200, {"session": sid, "dir": str(d), "pid": p.pid}
 
@@ -1380,6 +1427,7 @@ def _spawn_conversation(d, args, policy, launch_intent, *, stdin=None):
         with _DESKTOP_EFFICIENCY.starting_run():
             process = spawn(args, cwd=str(APP), log=d / "run.log", env=env, stdin=stdin)
             PROCS[d.name] = process
+            _track_owned_proc(d.name, process)
     except BaseException:
         agent_gateway.retire(d.name, token=grant.get("HARNESS_AGENT_TOKEN"))
         if mcp_token:
@@ -1732,6 +1780,8 @@ class H(BaseHTTPRequestHandler):
         if req_path in (
             "/api/v2/cli-engines/mcp-call",
             "/api/v2/cli-engines/warm-turn",
+            "/api/v2/cli-engines/warm-attach",
+            "/api/v2/cli-engines/warm-status",
             "/api/v2/cli-engines/warm-stop",
         ):
             if self.command != "POST":
@@ -1809,6 +1859,9 @@ class H(BaseHTTPRequestHandler):
         if not self._authed():
             self.close_connection = True
             return self._deny()
+        if _is_shutting_down(getattr(self, "server", None)):
+            self.close_connection = True
+            return self._json({"ok": False, "code": "server_shutting_down", "error": "服务正在关闭，未接受新请求"}, 503)
         if path == "/api/v2/host/mcp-servers" or path.startswith("/api/v2/host/mcp-servers/"):
             from loop import workbench
             code, result = workbench.handle("DELETE", path, q, {}, sys.modules[__name__])
@@ -2305,6 +2358,30 @@ class H(BaseHTTPRequestHandler):
         if not self._authed():
             return self._deny()
 
+        if _is_shutting_down(getattr(self, "server", None)) and path not in (
+            "/api/v2/lifecycle",
+            "/api/operations/reconcile",
+            "/api/v2/cli-engines/warm-stop",
+            "/api/v2/cli-engines/warm-status",
+            "/api/v2/desktop/efficiency",
+        ):
+            self.close_connection = True
+            if path == "/api/v2/cli-engines/warm-turn":
+                return self._json(
+                    {
+                        "ok": False,
+                        "code": "server_shutting_down",
+                        "error": "服务正在关闭，未接受新派发",
+                        "submitted": False,
+                        "safeFallback": False,
+                    },
+                    503,
+                )
+            return self._json(
+                {"ok": False, "code": "server_shutting_down", "error": "服务正在关闭，未接受新任务"},
+                503,
+            )
+
         if path == "/api/v2/desktop/efficiency":
             background, revision = body.get("background"), body.get("revision")
             if type(background) is not bool or type(revision) is not int or revision < 1:
@@ -2375,11 +2452,20 @@ class H(BaseHTTPRequestHandler):
                 return self._deny()
             conv_id = str(auth_ctx.get("conversationId") or body.get("conversationId") or "").strip()
             if not conv_id:
-                return self._json({"ok": False, "error": "missing_conversation_id"}, 400)
+                return self._json({"ok": False, "error": "missing_conversation_id", "submitted": False, "safeFallback": True}, 400)
             engine_id = str(body.get("engineId") or "agy").strip().lower()
             pool = _cwp.get_pool(engine_id)
             if pool is None:
-                return self._json({"ok": False, "code": "warm_pool_unsupported", "error": f"引擎 {engine_id} 未启用常驻暖池"}, 400)
+                return self._json(
+                    {
+                        "ok": False,
+                        "code": "warm_pool_unsupported",
+                        "error": f"引擎 {engine_id} 未启用常驻暖池",
+                        "submitted": False,
+                        "safeFallback": True,
+                    },
+                    400,
+                )
             from loop import permissions as _perm_warm
             eff_pm = str(body.get("permissionMode") or auth_ctx.get("permissionMode") or "workspace").strip()
             try:
@@ -2397,50 +2483,130 @@ class H(BaseHTTPRequestHandler):
             cfg_eng = (_ce.load_config().get("engines") or {}).get(engine_id) or {}
             exe_resolved, _ = _ce.detect_executable(engine_id, configured_path=str(cfg_eng.get("executablePath") or ""))
             if not exe_resolved:
-                return self._json({"ok": False, "code": "cli_not_installed", "error": f"本机未检测到 {engine_id} 可执行文件"}, 503)
+                return self._json(
+                    {
+                        "ok": False,
+                        "code": "cli_not_installed",
+                        "error": f"本机未检测到 {engine_id} 可执行文件",
+                        "submitted": False,
+                        "safeFallback": True,
+                    },
+                    503,
+                )
             mcp_url = str(body.get("mcpEndpoint") or "").strip()
             if not mcp_url and _ag_warm.origin:
                 mcp_url = _ag_warm.origin.rstrip("/") + "/api/v2/cli-engines/mcp-call"
+            run_id = str(body.get("runId") or auth_ctx.get("runId") or "")
+            dispatch_id = str(body.get("dispatchId") or "").strip() or f"wd_{uuid.uuid4().hex}"
+            try:
+                rec, _created = _cwp.DISPATCH_MANAGER.start_or_get_dispatch(
+                    pool=pool,
+                    dispatch_id=dispatch_id,
+                    conversation_id=conv_id,
+                    engine_id=engine_id,
+                    run_id=run_id,
+                    turn_kwargs={
+                        "conversation_id": conv_id,
+                        "run_id": run_id,
+                        "prompt": str(body.get("prompt") or ""),
+                        "cwd": str(body.get("cwd") or ""),
+                        "exe": exe_resolved,
+                        "model": str(body.get("model") or ""),
+                        "effort": str(body.get("effort") or ""),
+                        "permission_mode": eff_pm,
+                        "resume_session_id": str(body.get("resumeSessionId") or ""),
+                        "mcp_endpoint": mcp_url,
+                        "mcp_groups": eff_groups,
+                        "extra_read_dirs": [str(x) for x in (body.get("extraReadDirs") or []) if x],
+                    },
+                )
+            except ValueError as exc:
+                return self._json(
+                    {"ok": False, "code": "dispatch_conflict", "error": str(exc), "submitted": False, "safeFallback": False},
+                    409,
+                )
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
+            self.send_header("X-Modot-Dispatch-Id", rec.dispatch_id)
             self._cors()
             self.end_headers()
             self.close_connection = True
-            stream_broken = False
             try:
-                for line in pool.run_turn_stream(
-                    conversation_id=conv_id,
-                    run_id=str(body.get("runId") or auth_ctx.get("runId") or ""),
-                    prompt=str(body.get("prompt") or ""),
-                    cwd=str(body.get("cwd") or ""),
-                    exe=exe_resolved,
-                    model=str(body.get("model") or ""),
-                    effort=str(body.get("effort") or ""),
-                    permission_mode=eff_pm,
-                    resume_session_id=str(body.get("resumeSessionId") or ""),
-                    mcp_endpoint=mcp_url,
-                    mcp_groups=eff_groups,
-                    extra_read_dirs=[str(x) for x in (body.get("extraReadDirs") or []) if x],
-                ):
+                for line in _cwp.DISPATCH_MANAGER.stream_dispatch(rec, from_seq=0, include_attach_header=False):
                     self.wfile.write((line + "\n").encode("utf-8"))
                     self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-                stream_broken = True
+                # 执行层与传输层解耦：断流仅释放当前 HTTP 连接，不强杀后台派发，客户端可凭 dispatchId 续接或查询终态
+                pass
             except Exception as exc:
                 try:
                     err_line = json.dumps({"_modot_warm_end": True, "error": str(exc)[:600]}, ensure_ascii=False) + "\n"
                     self.wfile.write(err_line.encode("utf-8"))
                     self.wfile.flush()
                 except OSError:
-                    stream_broken = True
-            if stream_broken:
-                try:
-                    pool.abort_session(conv_id)
-                except Exception:
                     pass
             return None
+
+        if path == "/api/v2/cli-engines/warm-attach":
+            from loop import cli_engines as _ce, cli_warm_pool as _cwp
+            auth_ctx = getattr(self, "_mcp_auth", None) or _ce.authorize_mcp_token(
+                self.headers.get("X-Modot-Mcp-Token") or ""
+            )
+            if auth_ctx is None or not isinstance(body, dict):
+                return self._deny()
+            conv_id = str(auth_ctx.get("conversationId") or body.get("conversationId") or "").strip()
+            engine_id = str(body.get("engineId") or "").strip().lower()
+            dispatch_id = str(body.get("dispatchId") or "").strip()
+            try:
+                from_seq = max(0, int(body.get("fromSeq") or 0))
+            except (TypeError, ValueError):
+                from_seq = 0
+            rec = _cwp.DISPATCH_MANAGER.get_dispatch(dispatch_id, conversation_id=conv_id, engine_id=engine_id)
+            if rec is None:
+                return self._json({"ok": False, "found": False, "code": "dispatch_not_found"}, 404)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.send_header("X-Modot-Dispatch-Id", rec.dispatch_id)
+            self._cors()
+            self.end_headers()
+            self.close_connection = True
+            try:
+                for line in _cwp.DISPATCH_MANAGER.stream_dispatch(rec, from_seq=from_seq, include_attach_header=True):
+                    self.wfile.write((line + "\n").encode("utf-8"))
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+            return None
+
+        if path == "/api/v2/cli-engines/warm-status":
+            from loop import cli_engines as _ce, cli_warm_pool as _cwp
+            auth_ctx = getattr(self, "_mcp_auth", None) or _ce.authorize_mcp_token(
+                self.headers.get("X-Modot-Mcp-Token") or ""
+            )
+            if auth_ctx is None or not isinstance(body, dict):
+                return self._deny()
+            conv_id = str(auth_ctx.get("conversationId") or body.get("conversationId") or "").strip()
+            engine_id = str(body.get("engineId") or "").strip().lower()
+            dispatch_id = str(body.get("dispatchId") or "").strip()
+            try:
+                from_seq = max(0, int(body.get("fromSeq") or 0))
+            except (TypeError, ValueError):
+                from_seq = 0
+            include_frames = bool(body.get("includeFrames"))
+            snap = _cwp.DISPATCH_MANAGER.status_snapshot(
+                dispatch_id,
+                conversation_id=conv_id,
+                engine_id=engine_id,
+                from_seq=from_seq,
+                include_frames=include_frames,
+            )
+            if snap is None:
+                return self._json({"ok": False, "found": False, "code": "dispatch_not_found"}, 404)
+            return self._json(snap, 200)
 
         if path == "/api/v2/cli-engines/warm-stop":
             from loop import cli_engines as _ce, cli_warm_pool as _cwp
@@ -2455,8 +2621,14 @@ class H(BaseHTTPRequestHandler):
                 or ""
             ).strip()
             engine_id = str((body.get("engineId") if isinstance(body, dict) else "") or "").strip().lower()
-            stopped_map = _cwp.abort_conversation_everywhere(conv_id, engine_id=engine_id) if conv_id else {}
-            return self._json({"ok": True, "stopped": any(stopped_map.values()), "engines": stopped_map}, 200)
+            dispatch_id = str((body.get("dispatchId") if isinstance(body, dict) else "") or "").strip()
+            run_id = str((body.get("runId") if isinstance(body, dict) else "") or "").strip()
+            stop_res = (
+                _cwp.abort_dispatch(conv_id, engine_id=engine_id, dispatch_id=dispatch_id, run_id=run_id)
+                if conv_id
+                else {"stopped": False, "stale": False, "engines": {}, "dispatchId": dispatch_id}
+            )
+            return self._json({"ok": True, **stop_res}, 200)
 
         if not path.startswith("/api/v2/"):
             from loop import human_actions
@@ -3225,7 +3397,7 @@ def _port_busy(port: int) -> bool:
 
 
 def _install_shutdown_signals(srv):
-    """注册 SIGTERM（及 Windows SIGBREAK）信号处理器，触发优雅 srv.shutdown()，避免跳过 finally 清理。"""
+    """注册 SIGTERM（及 Windows SIGBREAK）信号处理器，触发优雅关闭流程，避免跳过共享收尾清理。"""
     triggered = threading.Event()
 
     def _handle_shutdown(signum, frame):
@@ -3233,8 +3405,9 @@ def _install_shutdown_signals(srv):
             return
         triggered.set()
         # 不能在 serve_forever() 所在主线程的信号回调中直接调用 srv.shutdown()（会死锁），
-        # 通过轻量 daemon 线程触发 shutdown() 让主循环干净退出并走 finally。
-        threading.Thread(target=srv.shutdown, daemon=True, name="server-signal-shutdown").start()
+        # 通过共享优雅关闭入口先拒收新任务、再由轻量 daemon 线程唤醒主循环进入 finally。
+        if not _request_shutdown(delay=0.0):
+            threading.Thread(target=srv.shutdown, daemon=True, name="server-signal-shutdown").start()
 
     installed = []
     for sig_name in ("SIGTERM", "SIGBREAK"):
@@ -3252,14 +3425,67 @@ def _install_shutdown_signals(srv):
 _ACTIVE_SERVER: WorkbenchHTTPServer | None = None
 _ACTIVE_SERVER_LOCK = threading.Lock()
 _SHUTDOWN_REQUESTED_SERVER: object | None = None
+_SERVER_SERVE_STATE = "stopped"  # "starting" | "serving" | "stopped"
+_SERVER_RUN_COUNT = 0
 
 
 def _set_active_server(srv: WorkbenchHTTPServer | None) -> None:
-    global _ACTIVE_SERVER, _SHUTDOWN_REQUESTED_SERVER
+    global _ACTIVE_SERVER, _SHUTDOWN_REQUESTED_SERVER, _SERVER_SERVE_STATE
     with _ACTIVE_SERVER_LOCK:
         _ACTIVE_SERVER = srv
-        if srv is None or srv is not _SHUTDOWN_REQUESTED_SERVER:
+        if srv is None:
             _SHUTDOWN_REQUESTED_SERVER = None
+            _SERVER_SERVE_STATE = "stopped"
+        else:
+            srv._shutting_down = False
+            srv._owned_cleanup_done = False
+            _SHUTDOWN_REQUESTED_SERVER = None
+            _SERVER_SERVE_STATE = "starting"
+
+
+def _mark_shutting_down(srv: WorkbenchHTTPServer | None = None) -> bool:
+    """Stop accepting new mutating work on the active server immediately."""
+    with _ACTIVE_SERVER_LOCK:
+        target = srv if srv is not None else _ACTIVE_SERVER
+        if target is None:
+            return False
+        target._shutting_down = True
+        return True
+
+
+def _mark_owned_cleanup_done(srv: WorkbenchHTTPServer | None = None) -> None:
+    """Record that owned-resource stop already completed after shutdown began."""
+    with _ACTIVE_SERVER_LOCK:
+        target = srv if srv is not None else _ACTIVE_SERVER
+        if target is not None and getattr(target, "_shutting_down", False):
+            target._owned_cleanup_done = True
+
+
+def _is_shutting_down(srv: object | None = None) -> bool:
+    if srv is not None:
+        return bool(getattr(srv, "_shutting_down", False))
+    with _ACTIVE_SERVER_LOCK:
+        return bool(getattr(_ACTIVE_SERVER, "_shutting_down", False)) if _ACTIVE_SERVER is not None else False
+
+
+def _enter_serve_loop(srv: WorkbenchHTTPServer) -> bool:
+    """Atomically transition starting -> serving unless shutdown was already requested."""
+    global _SERVER_SERVE_STATE
+    with _ACTIVE_SERVER_LOCK:
+        if _ACTIVE_SERVER is not srv:
+            return False
+        if _SHUTDOWN_REQUESTED_SERVER is srv or getattr(srv, "_shutting_down", False):
+            _SERVER_SERVE_STATE = "stopped"
+            return False
+        _SERVER_SERVE_STATE = "serving"
+        return True
+
+
+def _leave_serve_loop(srv: WorkbenchHTTPServer) -> None:
+    global _SERVER_SERVE_STATE
+    with _ACTIVE_SERVER_LOCK:
+        if _ACTIVE_SERVER is srv:
+            _SERVER_SERVE_STATE = "stopped"
 
 
 def _request_shutdown(delay: float = 0.05) -> bool:
@@ -3269,9 +3495,14 @@ def _request_shutdown(delay: float = 0.05) -> bool:
         srv = _ACTIVE_SERVER
         if srv is None:
             return False
+        srv._shutting_down = True
         if _SHUTDOWN_REQUESTED_SERVER is srv:
             return True
         _SHUTDOWN_REQUESTED_SERVER = srv
+        should_call_shutdown = _SERVER_SERVE_STATE == "serving"
+
+    if not should_call_shutdown:
+        return True
 
     def _do_shutdown():
         if delay and delay > 0:
@@ -3310,31 +3541,150 @@ def _bind_data_dir(data_dir: str | Path) -> Path:
     return ROOT
 
 
-def _write_ready_file(ready_path: Path, payload: dict) -> Path:
-    """Atomically write headless server readiness metadata (never including raw auth tokens)."""
+def _ready_file_lock_path(ready_path: Path) -> Path:
+    """Return a short-lived cross-process lock file path keyed on the canonical ready-file path."""
+    resolved = ready_path.expanduser().resolve()
+    canonical = os.path.normcase(str(resolved))
+    key = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+    return resolved.parent / f".ready-{key}.lock"
+
+
+def _retry_win_replace(src: str, dst: str, timeout: float = 1.0, *, before_publish=None) -> bool:
+    deadline = time.monotonic() + timeout
+    while True:
+        if before_publish is not None and not before_publish():
+            return False
+        try:
+            os.replace(src, dst)
+            return True
+        except PermissionError as error:
+            if (
+                os.name != "nt"
+                or getattr(error, "winerror", None) not in (5, 32, 33)
+                or time.monotonic() >= deadline
+            ):
+                raise
+            time.sleep(0.01)
+
+
+def _retry_win_unlink(target: Path, timeout: float = 1.0) -> None:
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            target.unlink()
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError as error:
+            if (
+                os.name != "nt"
+                or getattr(error, "winerror", None) not in (5, 32, 33)
+                or time.monotonic() >= deadline
+            ):
+                raise
+            time.sleep(0.01)
+
+
+def _write_ready_file(
+    ready_path: Path,
+    payload: dict,
+    *,
+    before_publish=None,
+    enter_service=None,
+    lock_timeout: float = 10.0,
+) -> Path | None:
+    """Atomically write headless server readiness metadata under a short-lived path lock.
+
+    Never includes raw auth tokens and never holds the lock beyond publish.
+    """
     resolved = ready_path.expanduser().resolve()
     resolved.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=str(resolved.parent),
-        prefix="." + resolved.name + ".",
-        suffix=".tmp",
-    )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
-            fh.flush()
+    lock_path = _ready_file_lock_path(resolved)
+    with FileLock(lock_path, timeout=lock_timeout):
+        if before_publish is not None and not before_publish():
+            return None
+        previous = None
+        if enter_service is not None and resolved.is_file():
             try:
-                os.fsync(fh.fileno())
-            except OSError:
+                previous = json.loads(read_text(resolved))
+            except (FileNotFoundError, ValueError):
                 pass
-        os.replace(tmp_name, str(resolved))
-    except BaseException:
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(resolved.parent),
+            prefix=".ready-",
+            suffix=".tmp",
+        )
         try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
+            if not _retry_win_replace(tmp_name, str(resolved), before_publish=before_publish):
+                return None
+            if enter_service is not None:
+                # Commit the handoff before releasing the same lock used by old
+                # owners and subsequent publishers. A failed start cannot evict A.
+                committed = False
+                try:
+                    committed = enter_service()
+                finally:
+                    if not committed:
+                        try:
+                            current = json.loads(read_text(resolved))
+                        except (OSError, ValueError):
+                            current = None
+                        if isinstance(current, dict) and current.get("instanceId") == payload["instanceId"]:
+                            pid = previous.get("pid") if isinstance(previous, dict) else None
+                            dead = isinstance(pid, int) and pid > 0 and RT.identity(pid) is None
+                            if isinstance(previous, dict) and previous.get("instanceId") and not dead:
+                                atomic_json(resolved, previous)
+                            else:
+                                _retry_win_unlink(resolved)
+                if not committed:
+                    return None
+        finally:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
     return resolved
+
+
+def _cleanup_ready_file(
+    ready_path: Path,
+    expected_instance_id: str,
+    *,
+    lock_timeout: float = 10.0,
+) -> bool:
+    """Remove ready_path under the shared path lock ONLY if its instanceId still matches ours.
+
+    Leaves missing, corrupted, or re-owned files untouched without error or stuck locks.
+    """
+    if not expected_instance_id:
+        return False
+    try:
+        resolved = ready_path.expanduser().resolve()
+    except OSError:
+        return False
+    if not resolved.parent.is_dir():
+        return False
+    lock_path = _ready_file_lock_path(resolved)
+    try:
+        with FileLock(lock_path, timeout=lock_timeout, create_parent=False):
+            if not os.path.lexists(resolved) or not resolved.is_file():
+                return False
+            try:
+                raw = read_text(resolved)
+                data = json.loads(raw)
+            except (OSError, ValueError):
+                return False
+            if not isinstance(data, dict) or data.get("instanceId") != expected_instance_id:
+                return False
+            _retry_win_unlink(resolved)
+            return True
+    except (OSError, TimeoutError):
+        return False
 
 
 def _win32_pid_exists(pid: int) -> bool:
@@ -3363,19 +3713,253 @@ def _win32_pid_exists(pid: int) -> bool:
         k32.CloseHandle(handle)
 
 
+class _ParentProcessMonitor:
+    """Early-bound parent process monitor with creation-identity & kernel-handle pinning."""
+
+    def __init__(self, parent_pid: int, *, identity_fn=None):
+        self.pid = int(parent_pid or 0)
+        self.initial_ppid = os.getppid() if hasattr(os, "getppid") else 0
+        self._identity_fn = identity_fn or RT.identity
+        self._custom_identity = identity_fn is not None
+        self._lock = threading.Lock()
+        self._handle = None
+        self._k32 = None
+        self._in_use = 0
+        self._close_requested = False
+        self._access_denied_fallback = False
+        self.identity: str | None = None
+        self.alive_at_bind = False
+
+    def _init_win32_k32(self):
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(ctypes.c_ulonglong)] * 4
+        k32.GetProcessTimes.restype = wintypes.BOOL
+        k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.WaitForSingleObject.restype = wintypes.DWORD
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        return k32
+
+    def bind(self) -> bool:
+        """Bind parent identity & handle as early as possible; returns False if parent is already gone."""
+        if self.pid <= 0:
+            self.alive_at_bind = False
+            return False
+        if self._custom_identity:
+            ident = self._identity_fn(self.pid)
+            if ident is None:
+                self.alive_at_bind = False
+                return False
+            self.identity = ident
+            self.alive_at_bind = True
+            return True
+        if os.name == "nt":
+            import ctypes
+
+            SYNCHRONIZE = 0x00100000
+            QUERY_LIMITED = 0x1000
+            WAIT_OBJECT_0 = 0x00000000
+            ERROR_ACCESS_DENIED = 5
+            ERROR_INVALID_PARAMETER = 87
+
+            k32 = self._init_win32_k32()
+            self._k32 = k32
+            handle = k32.OpenProcess(SYNCHRONIZE | QUERY_LIMITED, False, self.pid)
+            if handle:
+                vals = [ctypes.c_ulonglong() for _ in range(4)]
+                if k32.GetProcessTimes(handle, *(ctypes.byref(v) for v in vals)):
+                    if vals[1].value != 0:
+                        k32.CloseHandle(handle)
+                        self.alive_at_bind = False
+                        return False
+                    self.identity = str(vals[0].value)
+                else:
+                    if k32.WaitForSingleObject(handle, 0) == WAIT_OBJECT_0:
+                        k32.CloseHandle(handle)
+                        self.alive_at_bind = False
+                        return False
+                    self.identity = "unknown"
+                self._handle = handle
+                self.alive_at_bind = True
+                return True
+
+            err = ctypes.get_last_error()
+            if err == ERROR_INVALID_PARAMETER:
+                self.alive_at_bind = False
+                return False
+            handle = k32.OpenProcess(SYNCHRONIZE, False, self.pid)
+            if handle:
+                if k32.WaitForSingleObject(handle, 0) == WAIT_OBJECT_0:
+                    k32.CloseHandle(handle)
+                    self.alive_at_bind = False
+                    return False
+                self._handle = handle
+                self.identity = self._identity_fn(self.pid)
+                self.alive_at_bind = True
+                return True
+            if err == ERROR_ACCESS_DENIED or _win32_pid_exists(self.pid):
+                self._access_denied_fallback = err == ERROR_ACCESS_DENIED
+                self.identity = self._identity_fn(self.pid)
+                self.alive_at_bind = True
+                return True
+            self.alive_at_bind = False
+            return False
+
+        # POSIX
+        if self.initial_ppid and self.pid == self.initial_ppid:
+            try:
+                if os.getppid() == 1:
+                    self.alive_at_bind = False
+                    return False
+            except OSError:
+                pass
+        try:
+            os.kill(self.pid, 0)
+        except ProcessLookupError:
+            self.alive_at_bind = False
+            return False
+        except PermissionError:
+            pass
+        except OSError:
+            self.alive_at_bind = False
+            return False
+        self.identity = self._identity_fn(self.pid)
+        self.alive_at_bind = True
+        return True
+
+    def _acquire_handle(self):
+        with self._lock:
+            if not self._handle or self._close_requested:
+                return None
+            self._in_use += 1
+            return self._handle
+
+    def _release_handle(self):
+        to_close = None
+        with self._lock:
+            self._in_use = max(0, self._in_use - 1)
+            if self._close_requested and self._in_use == 0 and self._handle:
+                to_close = self._handle
+                self._handle = None
+        if to_close and self._k32 is not None:
+            try:
+                self._k32.CloseHandle(to_close)
+            except Exception:
+                pass
+
+    def is_alive(self) -> bool:
+        if not self.alive_at_bind:
+            return False
+        if self._custom_identity:
+            cur = self._identity_fn(self.pid)
+            if cur is None:
+                return False
+            if self.identity not in (None, "unknown") and cur != self.identity:
+                return False
+            return True
+        if os.name == "nt":
+            WAIT_OBJECT_0 = 0x00000000
+            WAIT_TIMEOUT = 0x00000102
+            handle = self._acquire_handle()
+            if handle:
+                try:
+                    res = self._k32.WaitForSingleObject(handle, 0)
+                    if res == WAIT_OBJECT_0:
+                        return False
+                    if res == WAIT_TIMEOUT:
+                        return True
+                finally:
+                    self._release_handle()
+            if not self._access_denied_fallback and self.identity not in (None, "unknown"):
+                return self._identity_fn(self.pid) == self.identity
+            return _win32_pid_exists(self.pid)
+        if self.initial_ppid and self.pid == self.initial_ppid:
+            try:
+                if os.getppid() == 1:
+                    return False
+            except OSError:
+                pass
+        if self.identity not in (None, "unknown"):
+            cur = self._identity_fn(self.pid)
+            if cur is None or (cur != "unknown" and cur != self.identity):
+                return False
+        try:
+            os.kill(self.pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+
+    def wait_until_exit(self, stop_event: threading.Event, poll_interval: float = 0.25) -> bool:
+        """Block until the bound parent exits (returns True) or stop_event is set (returns False)."""
+        if not self.alive_at_bind:
+            return not stop_event.is_set()
+        if not self._custom_identity and os.name == "nt":
+            WAIT_OBJECT_0 = 0x00000000
+            WAIT_TIMEOUT = 0x00000102
+            wait_ms = max(50, min(250, int(poll_interval * 1000)))
+            while not stop_event.is_set():
+                handle = self._acquire_handle()
+                if not handle:
+                    break
+                try:
+                    res = self._k32.WaitForSingleObject(handle, wait_ms)
+                finally:
+                    self._release_handle()
+                if res == WAIT_OBJECT_0:
+                    return True
+                if res != WAIT_TIMEOUT:
+                    if not self.is_alive():
+                        return True
+                    stop_event.wait(poll_interval)
+            if stop_event.is_set():
+                return False
+        while not stop_event.is_set():
+            if not self.is_alive():
+                return True
+            stop_event.wait(poll_interval)
+        return False
+
+    def close(self) -> None:
+        to_close = None
+        with self._lock:
+            self._close_requested = True
+            if self._in_use == 0 and self._handle:
+                to_close = self._handle
+                self._handle = None
+        if to_close and self._k32 is not None:
+            try:
+                self._k32.CloseHandle(to_close)
+            except Exception:
+                pass
+
+
 def _start_parent_watchdog(
     parent_pid: int,
     on_parent_exit,
     *,
     stop_event: threading.Event | None = None,
-    poll_interval: float = 1.0,
+    poll_interval: float = 0.25,
+    monitor: _ParentProcessMonitor | None = None,
+    identity_fn=None,
 ) -> threading.Thread | None:
     """Monitor parent_pid cross-platform and invoke on_parent_exit() cleanly when it exits."""
     ppid = int(parent_pid or 0)
     if ppid <= 0:
         return None
     stop = stop_event or threading.Event()
-    initial_ppid = os.getppid() if hasattr(os, "getppid") else 0
+    owns_monitor = monitor is None
+    mon = monitor if monitor is not None else _ParentProcessMonitor(ppid, identity_fn=identity_fn)
+    if owns_monitor:
+        mon.bind()
 
     def _trigger():
         if not stop.is_set():
@@ -3384,80 +3968,132 @@ def _start_parent_watchdog(
             except Exception:
                 pass
 
-    def _watch_windows():
-        import ctypes
-        from ctypes import wintypes
-
-        SYNCHRONIZE = 0x00100000
-        WAIT_OBJECT_0 = 0x00000000
-        WAIT_TIMEOUT = 0x00000102
-        ERROR_ACCESS_DENIED = 5
-        ERROR_INVALID_PARAMETER = 87
-
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        k32.OpenProcess.restype = wintypes.HANDLE
-        k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-        k32.WaitForSingleObject.restype = wintypes.DWORD
-        k32.CloseHandle.argtypes = [wintypes.HANDLE]
-        k32.CloseHandle.restype = wintypes.BOOL
-
-        wait_ms = max(100, int(poll_interval * 1000))
-        handle = k32.OpenProcess(SYNCHRONIZE, False, ppid)
-        if handle:
-            try:
-                while not stop.is_set():
-                    res = k32.WaitForSingleObject(handle, wait_ms)
-                    if res == WAIT_OBJECT_0:
-                        _trigger()
-                        return
-                    if res != WAIT_TIMEOUT:
-                        if not _win32_pid_exists(ppid):
-                            _trigger()
-                            return
-                        stop.wait(poll_interval)
-            finally:
-                k32.CloseHandle(handle)
-            return
-
-        err = ctypes.get_last_error()
-        if err == ERROR_INVALID_PARAMETER:
-            _trigger()
-            return
-        if err == ERROR_ACCESS_DENIED or _win32_pid_exists(ppid):
-            while not stop.is_set():
-                if not _win32_pid_exists(ppid):
-                    _trigger()
-                    return
-                stop.wait(poll_interval)
-            return
-        _trigger()
-
-    def _watch_posix():
-        while not stop.is_set():
-            if initial_ppid and ppid == initial_ppid:
-                try:
-                    if os.getppid() == 1:
-                        _trigger()
-                        return
-                except OSError:
-                    pass
-            try:
-                os.kill(ppid, 0)
-            except ProcessLookupError:
+    def _watch():
+        try:
+            if mon.wait_until_exit(stop, poll_interval=poll_interval):
                 _trigger()
-                return
-            except PermissionError:
-                pass
-            except OSError:
-                _trigger()
-                return
-            stop.wait(poll_interval)
+        finally:
+            if owns_monitor:
+                mon.close()
 
-    target = _watch_windows if os.name == "nt" else _watch_posix
-    thread = threading.Thread(target=target, daemon=True, name="parent-pid-watchdog")
+    thread = threading.Thread(target=_watch, daemon=True, name="parent-pid-watchdog")
     thread.start()
     return thread
+
+
+def _stop_owned_procs(*, grace_seconds: float = 1.5) -> None:
+    """Terminate only Popen handles owned by this server, verifying identity before any signal.
+
+    Never kills recovered bare PIDs, never kills by process name or directory, and never writes
+    control.json for ordinary conversations so conversation_recovery stays eligible on restart.
+    """
+    from loop import agent_gateway, delegations, subtasks
+
+    has_cooperative = bool(getattr(subtasks, "_workers", None) or getattr(delegations, "_controllers", None))
+    if has_cooperative and grace_seconds > 0:
+        deadline = time.monotonic() + float(grace_seconds)
+        while time.monotonic() < deadline:
+            alive_any = any(
+                isinstance(p, subprocess.Popen) and p.poll() is None
+                for p in list(PROCS.values())
+            )
+            if not alive_any:
+                break
+            time.sleep(0.05)
+
+    for sid, proc in list(PROCS.items()):
+        meta = None
+        with _PROC_OWNERSHIP_LOCK:
+            rec = _PROC_OWNERSHIP.get(sid)
+            if rec is not None and rec[0] is proc:
+                meta = _PROC_OWNERSHIP.pop(sid, None)
+        if not isinstance(proc, subprocess.Popen):
+            continue
+        family = meta[2] if meta is not None else None
+        saved_ident = meta[1] if meta is not None else None
+        if proc.poll() is None:
+            identity_ok = True
+            if saved_ident not in (None, "unknown"):
+                cur_ident = RT.identity(proc.pid)
+                if cur_ident != saved_ident:
+                    identity_ok = False
+            if identity_ok:
+                if family is not None:
+                    try:
+                        family.close()
+                    except Exception:
+                        pass
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=2.0)
+                        except Exception:
+                            pass
+                    except OSError:
+                        pass
+        elif family is not None:
+            try:
+                family.close()
+            except Exception:
+                pass
+        PROCS.pop(sid, None)
+        try:
+            agent_gateway.retire(sid, pid=proc.pid)
+        except Exception:
+            pass
+        try:
+            from loop import cli_engines as _ce
+
+            _ce.revoke_run_mcp_token(conversation_id=sid)
+        except Exception:
+            pass
+
+    # Allow subtask worker threads (never our own thread) to observe child exit and settle rows.
+    me = threading.current_thread()
+    workers = [w for w in list(getattr(subtasks, "_workers", {}).values()) if w is not me and w.is_alive()]
+    if workers:
+        deadline = time.monotonic() + 2.0
+        for worker in workers:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            worker.join(timeout=rem)
+
+
+def _shutdown_server_resources(
+    sv,
+    srv: WorkbenchHTTPServer | None,
+    *,
+    drain_timeout: float = 8.0,
+) -> None:
+    """Shared, idempotent, re-entrant shutdown cleanup for lifecycle, parent-watchdog, and signal exits."""
+    _mark_shutting_down(srv)
+    try:
+        from loop import workbench as _wb  # noqa: F401
+        from loop.workbench_parts import workspace_routes as _wsr
+
+        already_stopped = bool(getattr(srv, "_owned_cleanup_done", False)) if srv is not None else False
+        if not already_stopped or _wsr._has_active_owned_resources(sv):
+            _wsr.stop_owned_resources(sv)
+            if srv is not None:
+                srv._owned_cleanup_done = True
+        _wsr.drain_owned_resources(sv, timeout=drain_timeout)
+    except Exception:
+        pass
+    try:
+        _stop_owned_procs(grace_seconds=1.5)
+    except Exception:
+        pass
+    try:
+        from loop import cli_warm_pool as _cwp_exit
+
+        _cwp_exit.shutdown_all()
+    except Exception:
+        pass
 
 
 def _reload_host_mcp_from_config(config_arg: str | None) -> None:
@@ -3499,7 +4135,7 @@ def _start_cli_quota_prewarm(*, delay: float = 1.5, stop_event: threading.Event 
 
 # 启动本机 HTTP 服务并恢复未结束的持久操作，程序退出时回收实际拥有的进程。
 def main(argv=None) -> int:
-    global POLICY, SCHEDULED_TASKS, TOKEN
+    global POLICY, SCHEDULED_TASKS, TOKEN, INSTANCE_ID, _SERVER_RUN_COUNT, _ATTACH_PROC_FAMILY
     ap = argparse.ArgumentParser(description="harness 本地 API")
     ap.add_argument("--port", type=int, default=8788)
     ap.add_argument("--data-dir", default=None,
@@ -3547,108 +4183,179 @@ def main(argv=None) -> int:
               % a.port, file=sys.stderr)
         return 2
 
-    # 首次开图会并发读取图谱和副核心状态。先在主线程加载两者共用的运行时（无头模式跳过）。
-    if not a.headless:
-        from loop import atlas_sidecar  # noqa: F401
+    parent_monitor: _ParentProcessMonitor | None = None
+    if a.parent_pid and a.parent_pid > 0:
+        parent_monitor = _ParentProcessMonitor(a.parent_pid)
+        if not parent_monitor.bind():
+            parent_monitor.close()
+            print("父进程已退出，取消无头服务启动。", file=sys.stderr)
+            return 0
 
-    POLICY = a.policy or _load_policy() or "workspace"
-    # ★ 打包形态第一次启动：把模板/记忆树/配置从程序目录拷到数据目录（只拷缺的）。
-    #   开发形态下这是空操作（两个根是同一个）。
-    _sd = P.seed()
-    if _sd.get("copied"):
-        print("首次启动：把模板拷到数据目录 —— %s" % "；".join(_sd["copied"]))
-    if _sd.get("error"):
-        print("✗ 数据目录有问题：%s" % _sd["error"])
-    # Snapshot before the queue can create tickets for this process's new sends.
-    from loop import conversation_recovery
-    tickets = conversation_recovery.candidates(RUNS)
-    # 恢复上次服务退出时仍在等待的暂停/插话；claimed 不自动重放，防止重复起任务。
-    OPS.recover(ROOT)
-    _recover_pending()
-    from loop import check_sessions, project_processes
-    check_sessions.recover()
-    project_processes.recover()
-    # 旁路观察：跨委托的文件争用（只记、只投通知，不拦任何写；无头模式跳过）。
-    if not a.headless:
-        _watchtower_start()
-    _reload_host_mcp_from_config(a.host_mcp_config)
-    srv = WorkbenchHTTPServer(("127.0.0.1", a.port), H)
-    bound_host = str(srv.server_address[0])
-    bound_port = int(srv.server_address[1])
-    base_url = "http://%s:%d" % (bound_host, bound_port)
-    _set_active_server(srv)
-    from loop import agent_gateway
-    agent_gateway.origin = base_url
-    from loop import conversation_record, imagine_jobs, repository_staging, scheduled_tasks, subtasks
-    SCHEDULED_TASKS = scheduled_tasks.Scheduler(sys.modules[__name__])
-    SCHEDULED_TASKS.start()
-    threading.Thread(target=imagine_jobs.recover, args=(_resolve_sid,), daemon=True).start()
-    threading.Thread(target=conversation_record.recover, args=(_resolve_sid,), daemon=True).start()
-    threading.Thread(target=repository_staging.recover, name="repository-staging-recovery", daemon=True).start()
-    from loop import project_task_view, project_transaction
-    def recover_projects(store):
-        project_transaction.recover(store)
-        subtasks.recover(sys.modules[__name__])
-        conversation_recovery.recover(sys.modules[__name__], tickets)
-    threading.Thread(target=recover_projects, args=(project_task_view.store(),),
-                     name="project-write-staging-recovery", daemon=True).start()
-    from loop import checkout_reclaim
-    checkout_reclaim.start(sys.modules[__name__])
-    from loop import sandbox_lifecycle
-    sandbox_lifecycle.start_recovery(P.data_root())
-    print("harness 接口：%s/api/health" % base_url)
-    # ★ 说清钥匙从哪来，但**不打印钥匙本身**：控制台会被截图、会进日志。
-    print("接口钥匙：%s（`python bin/server.py --token` 查看）" % _src)
-    print("门禁：%s（%s）" % (POLICY, "工作目录内自由，出界拒绝"
-                              if POLICY == "workspace" else POLICY))
+    if _SERVER_RUN_COUNT > 0:
+        INSTANCE_ID = uuid.uuid4().hex
+    _SERVER_RUN_COUNT += 1
+    run_instance_id = INSTANCE_ID
+
+    _prev_attach_family = _ATTACH_PROC_FAMILY
+    _ATTACH_PROC_FAMILY = bool(a.headless or (a.parent_pid and a.parent_pid > 0))
+    srv: WorkbenchHTTPServer | None = None
+    imagine_jobs = None
     _prewarm_stop = threading.Event()
     _watchdog_stop = threading.Event()
-    if not a.headless and os.environ.get("MODOT_DISABLE_CLI_PREWARM") != "1":
-        _start_cli_quota_prewarm(delay=1.5, stop_event=_prewarm_stop)
-    _install_shutdown_signals(srv)
+    watchdog_thread: threading.Thread | None = None
     ready_file_path: Path | None = None
     try:
+        # 首次开图会并发读取图谱和副核心状态。先在主线程加载两者共用的运行时（无头模式跳过）。
+        if not a.headless:
+            from loop import atlas_sidecar  # noqa: F401
+
+        POLICY = a.policy or _load_policy() or "workspace"
+        # ★ 打包形态第一次启动：把模板/记忆树/配置从程序目录拷到数据目录（只拷缺的）。
+        #   开发形态下这是空操作（两个根是同一个）。
+        _sd = P.seed()
+        if _sd.get("copied"):
+            print("首次启动：把模板拷到数据目录 —— %s" % "；".join(_sd["copied"]))
+        if _sd.get("error"):
+            print("✗ 数据目录有问题：%s" % _sd["error"])
+        if parent_monitor is not None and not parent_monitor.is_alive():
+            return 0
+        # Snapshot before the queue can create tickets for this process's new sends.
+        from loop import conversation_recovery
+        tickets = conversation_recovery.candidates(RUNS)
+        # 恢复上次服务退出时仍在等待的暂停/插话；claimed 不自动重放，防止重复起任务。
+        OPS.recover(ROOT)
+        try:
+            from loop import change_history
+            change_history.recover_pending_cli_changes()
+        except Exception:
+            logging.getLogger(__name__).exception("Pending CLI change recovery failed")
+        _recover_pending()
+        from loop import check_sessions, project_processes
+        check_sessions.recover()
+        project_processes.recover()
+        if parent_monitor is not None and not parent_monitor.is_alive():
+            return 0
+        # 旁路观察：跨委托的文件争用（只记、只投通知，不拦任何写；无头模式跳过）。
+        if not a.headless:
+            _watchtower_start()
+        _reload_host_mcp_from_config(a.host_mcp_config)
+        srv = WorkbenchHTTPServer(("127.0.0.1", a.port), H)
+        bound_host = str(srv.server_address[0])
+        bound_port = int(srv.server_address[1])
+        base_url = "http://%s:%d" % (bound_host, bound_port)
+        _set_active_server(srv)
+        _install_shutdown_signals(srv)
+        if parent_monitor is not None:
+            if not parent_monitor.is_alive():
+                _mark_shutting_down(srv)
+                return 0
+            watchdog_thread = _start_parent_watchdog(
+                a.parent_pid,
+                lambda: _request_shutdown(delay=0.0),
+                stop_event=_watchdog_stop,
+                monitor=parent_monitor,
+            )
+        from loop import agent_gateway
+        agent_gateway.origin = base_url
+        from loop import conversation_record, imagine_jobs as _imagine_jobs, repository_staging, scheduled_tasks, subtasks
+        imagine_jobs = _imagine_jobs
+        if _is_shutting_down(srv) or (parent_monitor is not None and not parent_monitor.is_alive()):
+            _mark_shutting_down(srv)
+            return 0
+        SCHEDULED_TASKS = scheduled_tasks.Scheduler(sys.modules[__name__])
+        SCHEDULED_TASKS.start()
+        threading.Thread(target=imagine_jobs.recover, args=(_resolve_sid,), daemon=True).start()
+        threading.Thread(target=conversation_record.recover, args=(_resolve_sid,), daemon=True).start()
+        threading.Thread(target=repository_staging.recover, name="repository-staging-recovery", daemon=True).start()
+        from loop import project_task_view, project_transaction
+
+        def recover_projects(store):
+            if _is_shutting_down(srv):
+                return
+            project_transaction.recover(store)
+            subtasks.recover(sys.modules[__name__])
+            conversation_recovery.recover(sys.modules[__name__], tickets)
+
+        threading.Thread(target=recover_projects, args=(project_task_view.store(),),
+                         name="project-write-staging-recovery", daemon=True).start()
+        from loop import checkout_reclaim
+        checkout_reclaim.start(sys.modules[__name__])
+        from loop import sandbox_lifecycle
+        sandbox_lifecycle.start_recovery(P.data_root())
+        print("harness 接口：%s/api/health" % base_url)
+        # ★ 说清钥匙从哪来，但**不打印钥匙本身**：控制台会被截图、会进日志。
+        print("接口钥匙：%s（`python bin/server.py --token` 查看）" % _src)
+        print("门禁：%s（%s）" % (POLICY, "工作目录内自由，出界拒绝"
+                                  if POLICY == "workspace" else POLICY))
+        if not a.headless and os.environ.get("MODOT_DISABLE_CLI_PREWARM") != "1":
+            _start_cli_quota_prewarm(delay=1.5, stop_event=_prewarm_stop)
         if a.ready_file:
             ready_payload = {
                 "pid": os.getpid(),
                 "port": bound_port,
                 "host": bound_host,
                 "baseUrl": base_url,
-                "instanceId": INSTANCE_ID,
+                "instanceId": run_instance_id,
                 "protocol": "v2",
                 "headless": bool(a.headless),
                 "tokenPath": str(TOKEN_PATH),
             }
-            ready_file_path = _write_ready_file(Path(a.ready_file), ready_payload)
-        if a.parent_pid and a.parent_pid > 0:
-            _start_parent_watchdog(
-                a.parent_pid,
-                lambda: _request_shutdown(delay=0.0),
-                stop_event=_watchdog_stop,
+            ready_file_path = _write_ready_file(
+                Path(a.ready_file),
+                ready_payload,
+                before_publish=lambda: (
+                    not _is_shutting_down(srv)
+                    and (parent_monitor is None or parent_monitor.is_alive())
+                ),
+                enter_service=lambda: (
+                    (parent_monitor is None or parent_monitor.is_alive()) and _enter_serve_loop(srv)
+                ),
             )
-        srv.serve_forever()
+            if ready_file_path is None:
+                _mark_shutting_down(srv)
+                return 0
+        if ready_file_path is not None or _enter_serve_loop(srv):
+            try:
+                srv.serve_forever()
+            finally:
+                _leave_serve_loop(srv)
     except KeyboardInterrupt:
         print("\n停了。")
     finally:
         _watchdog_stop.set()
         _prewarm_stop.set()
-        _set_active_server(None)
-        if ready_file_path is not None:
+        if watchdog_thread is not None and watchdog_thread is not threading.current_thread():
+            watchdog_thread.join(timeout=1.0)
+        if srv is not None:
+            _shutdown_server_resources(sys.modules[__name__], srv)
+            _set_active_server(None)
+        if imagine_jobs is not None:
             try:
-                ready_file_path.unlink(missing_ok=True)
-            except OSError:
+                imagine_jobs.close()
+            except Exception:
+                pass
+        scheduler_obj = globals().get("SCHEDULED_TASKS")
+        if scheduler_obj is not None:
+            try:
+                scheduler_obj.close()
+            except Exception:
+                pass
+        if srv is not None:
+            try:
+                srv.server_close()
+            except Exception:
                 pass
         try:
-            from loop import cli_warm_pool as _cwp_exit
-            _cwp_exit.shutdown_all()
+            from loop import verification_workspace
+
+            verification_workspace.cleanup()
         except Exception:
             pass
-        imagine_jobs.close()
-        SCHEDULED_TASKS.close()
-        srv.server_close()
-        from loop import verification_workspace
-
-        verification_workspace.cleanup()
+        if ready_file_path is not None:
+            _cleanup_ready_file(ready_file_path, run_instance_id)
+        if parent_monitor is not None:
+            parent_monitor.close()
+        _ATTACH_PROC_FAMILY = _prev_attach_family
     return 0
 
 

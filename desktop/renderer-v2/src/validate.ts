@@ -22,6 +22,7 @@ function test(spec: any, value: any): boolean {
   const types = Array.isArray(effectiveType) ? effectiveType : [effectiveType];
   return types.some((type: string) => {
     if (type === "null") return value === null;
+    if (type === "number") return typeof value === "number" && Number.isFinite(value);
     if (type === "integer") return typeof value === "number" && Number.isInteger(value) &&
       (spec.minimum === undefined || value >= spec.minimum);
     if (type === "array") {
@@ -49,6 +50,58 @@ function test(spec: any, value: any): boolean {
     return typeof value === type;
   });
 }
+const EVENTS_MODERN_KEYS = [
+  "generation",
+  "next_offset",
+  "has_more",
+  "gap",
+  "gapCount",
+  "sequenceConflicts",
+  "catchingUp",
+  "historyNotice",
+  "pageClipped",
+  "returnedBytes",
+  "malformedCount",
+  "oversizedCount",
+  "verificationPending",
+];
+
+function validEventsReply(path: string, body: any): boolean {
+  if (!valid("ThreadEventsPage", body)) return false;
+  const query = new URLSearchParams(path.split("?")[1] || "");
+  const hasCursorQuery =
+    query.has("tail") ||
+    query.has("generation") ||
+    query.has("after_offset") ||
+    query.has("before_offset");
+  const hasAnyModernKey = EVENTS_MODERN_KEYS.some((key) =>
+    Object.hasOwn(body, key),
+  );
+  if (hasCursorQuery || hasAnyModernKey) {
+    return (
+      typeof body.generation === "string" &&
+      body.generation.length > 0 &&
+      typeof body.next_offset === "number" &&
+      Number.isInteger(body.next_offset) &&
+      typeof body.has_more === "boolean"
+    );
+  }
+  // 兼容旧版极简 /events 样本（无分页游标参数且仅返回 { events, total }）。
+  return true;
+}
+
+function validRewindReply(body: any): boolean {
+  if (!valid("RewindReply", body)) return false;
+  if (body.cancelledQueued === true) {
+    return typeof body.restoredText === "string";
+  }
+  return (
+    typeof body.rewindId === "string" &&
+    body.rewindId.length > 0 &&
+    valid("RewindFileRollback", body.fileRollback)
+  );
+}
+
 // 由 `client.ts` 在使用后端响应前调用。
 // 按方法和路径选择契约，同一接口的部分查询参数也决定返回形状。
 export function validateReply(
@@ -296,22 +349,23 @@ export function validateReply(
   if (route === "/api/v2/conversations/threads")
     return method === "POST"
       ? valid("Conversation", body)
-      : Array.isArray(body.threads) &&
+      : !!body &&
+          typeof body === "object" &&
+          !Array.isArray(body) &&
+          Array.isArray(body.threads) &&
           body.threads.every((v: unknown) => valid("Conversation", v));
-  if (/\/api\/v2\/conversations\/threads\/[^/]+\/events$/.test(route))
-    return (
-      Array.isArray(body.events) &&
-      body.events.every((v: unknown) => valid("EventRow", v)) &&
-      typeof body.total === "number"
-    );
+  if (method === "GET" && /^\/api\/v2\/conversations\/threads\/[^/]+$/.test(route))
+    return valid("Conversation", body);
+  if (method === "POST" && /^\/api\/v2\/conversations\/threads\/[^/]+\/rewind\/undo$/.test(route))
+    return valid("RewindUndoReply", body) && typeof body.rewindId === "string" && body.rewindId.length > 0;
+  if (method === "POST" && /^\/api\/v2\/conversations\/threads\/[^/]+\/rewind$/.test(route))
+    return validRewindReply(body);
+  if (method === "GET" && /^\/api\/v2\/conversations\/threads\/[^/]+\/events$/.test(route))
+    return validEventsReply(path, body);
   if (route === "/api/models" && method === "GET")
     return Array.isArray(body.profiles);
-  if (/\/api\/v2\/workspaces\/[^/]+\/threads\/[^/]+\/events$/.test(route))
-    return (
-      Array.isArray(body.events) &&
-      body.events.every((row: unknown) => valid("EventRow", row)) &&
-      typeof body.total === "number"
-    );
+  if (method === "GET" && /^\/api\/v2\/workspaces\/[^/]+\/threads\/[^/]+\/events$/.test(route))
+    return validEventsReply(path, body);
   if (/\/api\/v2\/processes\/[^/]+$/.test(route) && method === "GET")
     return (
       valid("ProcessRun", body.process) &&

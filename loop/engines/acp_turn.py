@@ -27,7 +27,7 @@ import time
 import uuid
 from typing import Any, Callable
 
-from .agy import _prepare_agy_workspace_mcp
+from .agy import _prepare_agy_workspace_mcp, overlay_wait_controls, OverlayWaitStopped
 from .approval_bridge import is_modot_mcp_tool_name, request_cli_tool_approval
 from .common import (
     IS_WINDOWS,
@@ -50,6 +50,7 @@ from .workspace_diff import _kill_process_tree
 
 _ACP_INIT_TIMEOUT_SEC = 18.0
 _ACP_SESSION_TIMEOUT_SEC = 20.0
+_ACP_SET_MODEL_TIMEOUT_SEC = 6.0
 
 
 def _build_acp_argv(
@@ -130,23 +131,77 @@ def _build_acp_argv(
     raise ValueError(f"Unsupported ACP engine: {engine_id}")
 
 
-def _resolve_acp_model_id(requested_model: str, session_result: dict[str, Any]) -> str:
-    """将用户/配置模型名（ID 或显示名）精准匹配到 ACP `availableModels` 中的 `modelId`。"""
+def _resolve_acp_model_selection(requested_model: str, session_result: dict[str, Any]) -> dict[str, Any]:
+    """解析 ACP 模型选择状态：区分请求模型、当前已确认模型以及是否需要发 `session/set_model`。"""
     want = str(requested_model or "").strip()
-    if not want or want.lower() in {"default", "default-model"}:
-        return ""
     models_obj = session_result.get("models") if isinstance(session_result.get("models"), dict) else {}
     cur_mid = str(models_obj.get("currentModelId") or "").strip()
     avail = models_obj.get("availableModels") if isinstance(models_obj.get("availableModels"), list) else []
+
+    if not want or want.lower() in {"default", "default-model"}:
+        return {
+            "requestedModel": want,
+            "currentModel": cur_mid,
+            "resolvedModel": cur_mid,
+            "targetModelId": "",
+            "needsSwitch": False,
+            "matchedDisplayName": False,
+        }
+
     want_low = want.lower()
+    resolved_mid = want
+    matched_display_name = False
     for row in avail:
         if not isinstance(row, dict):
             continue
         mid = str(row.get("modelId") or row.get("id") or "").strip()
         name = str(row.get("name") or "").strip()
-        if mid and (mid.lower() == want_low or name.lower() == want_low):
-            return "" if (cur_mid and cur_mid.lower() == mid.lower()) else mid
-    return "" if (cur_mid and cur_mid.lower() == want_low) else want
+        if mid and mid.lower() == want_low:
+            resolved_mid = mid
+            break
+        if mid and name and name.lower() == want_low:
+            resolved_mid = mid
+            matched_display_name = True
+            break
+
+    already_selected = bool(cur_mid and cur_mid.lower() == resolved_mid.lower())
+    return {
+        "requestedModel": want,
+        "currentModel": cur_mid,
+        "resolvedModel": resolved_mid,
+        "targetModelId": "" if already_selected else resolved_mid,
+        "needsSwitch": not already_selected,
+        "matchedDisplayName": matched_display_name,
+    }
+
+
+def _resolve_acp_model_id(requested_model: str, session_result: dict[str, Any]) -> str:
+    """将用户/配置模型名（ID 或显示名）精准匹配到 ACP `availableModels` 中的 `modelId`。"""
+    return str(_resolve_acp_model_selection(requested_model, session_result).get("targetModelId") or "")
+
+
+def _validate_acp_set_model_result(res_obj: Any, target_mid: str, fallback_current: str = "") -> tuple[bool, str, str]:
+    """校验 `session/set_model` 的 JSON-RPC result 字段，返回 `(ok, confirmed_model, error_detail)`。"""
+    if res_obj is True:
+        return True, target_mid, ""
+    if isinstance(res_obj, dict):
+        flags = [res_obj[k] for k in ("ok", "accepted", "success") if k in res_obj]
+        if any(flag is not True for flag in flags) or res_obj.get("error"):
+            models_sub = res_obj.get("models") if isinstance(res_obj.get("models"), dict) else {}
+            cur = str(res_obj.get("currentModelId") or models_sub.get("currentModelId") or fallback_current).strip()
+            detail = str(res_obj.get("error") or res_obj.get("message") or "服务端拒绝切换模型").strip()
+            return False, cur, detail
+        models_sub = res_obj.get("models") if isinstance(res_obj.get("models"), dict) else {}
+        echoed = str(res_obj.get("currentModelId") or res_obj.get("modelId") or models_sub.get("currentModelId") or "").strip()
+        if echoed:
+            if echoed.lower() != target_mid.lower():
+                return False, echoed, f"服务端实际模型仍为「{echoed}」，与请求的「{target_mid}」不一致"
+            return True, echoed, ""
+        # 标准 ACP 成功回执为空对象，可携带 _meta 扩展。
+        if flags or not (res_obj.keys() - {"_meta"}):
+            return True, target_mid, ""
+    detail = "服务端拒绝切换模型" if res_obj is False else "无法确认选模回执"
+    return False, fallback_current, detail
 
 
 def _pick_acp_permission_outcome(
@@ -231,7 +286,10 @@ def _emit_ir_to_state(state: Any, ev: dict[str, Any]) -> None:
     if etype == "session" and ev.get("sessionId"):
         state.external_session_id = str(ev["sessionId"])
     elif etype == "message":
-        if ev.get("delta"):
+        if hasattr(state, "record_message_event"):
+            if state.record_message_event(ev):
+                return
+        elif ev.get("delta"):
             state.message_chunks.append(ev.get("text") or "")
         else:
             state.final_message = str(ev.get("text") or "")
@@ -307,8 +365,16 @@ def _translate_acp_update_to_ir(engine_id: str, msg: dict[str, Any], seen_tool_a
     if utype in {"agent_message_chunk", "message", "text"}:
         content = upd.get("content")
         txt = content.get("text") if isinstance(content, dict) else (upd.get("text") or "")
+        mid = str(upd.get("messageId") or upd.get("message_id") or upd.get("itemId") or "").strip()
         if txt:
-            return [ir_message(str(txt), delta=True)]
+            return [ir_message(
+                str(txt),
+                delta=True,
+                message_id=mid,
+                mode="delta",
+                completed=False if mid else None,
+                stage=utype,
+            )]
         return []
 
     if utype in {"tool_call", "tool_call_update"}:
@@ -419,17 +485,24 @@ def run_acp_approval_turn(
     t_out: threading.Thread | None = None
     t_err: threading.Thread | None = None
 
+    def _close_pipe(pipe) -> None:
+        try:
+            pipe.close()
+        except OSError:
+            pass
+
     try:
-        argv, mcp_servers_param = _build_acp_argv(
-            engine_id,
-            exe,
-            cwd=cwd,
-            mcp_bridge_cmd=mcp_bridge_cmd,
-            mcp_bridge_env=mcp_bridge_env,
-            temp_files=temp_files,
-            cleanup_hooks=cleanup_hooks,
-            extra_read_dirs=extra_read_dirs,
-        )
+        with overlay_wait_controls(should_stop, started_at + wall_limit):
+            argv, mcp_servers_param = _build_acp_argv(
+                engine_id,
+                exe,
+                cwd=cwd,
+                mcp_bridge_cmd=mcp_bridge_cmd,
+                mcp_bridge_env=mcp_bridge_env,
+                temp_files=temp_files,
+                cleanup_hooks=cleanup_hooks,
+                extra_read_dirs=extra_read_dirs,
+            )
         env = ensure_subprocess_env(exe, extra_env={"MODOT_CONVERSATION_ID": conversation_id})
         proc = subprocess.Popen(
             argv,
@@ -480,6 +553,7 @@ def run_acp_approval_turn(
                 pass
             finally:
                 msg_q.put(None)
+                _close_pipe(proc.stdout)
 
         def _read_err() -> None:
             assert proc is not None and proc.stderr is not None
@@ -492,28 +566,51 @@ def run_acp_approval_turn(
                             del stderr_lines[:-40]
             except Exception:
                 pass
+            finally:
+                _close_pipe(proc.stderr)
 
         t_out = threading.Thread(target=_read_out, daemon=True)
         t_err = threading.Thread(target=_read_err, daemon=True)
         t_out.start()
         t_err.start()
 
-        def _wait_rpc(req_id: int, timeout: float) -> dict[str, Any] | None:
-            dl = time.monotonic() + timeout
-            while time.monotonic() < dl:
+        stale_timed_out_ids: set[int] = set()
+
+        def _wait_rpc_outcome(
+            req_id: int,
+            timeout: float,
+            *,
+            strict_id_match: bool = False,
+        ) -> tuple[str, dict[str, Any] | None, str]:
+            dl = time.monotonic() + max(0.05, float(timeout))
+            while True:
                 if should_stop and should_stop():
-                    return None
+                    return "cancelled", None, ""
+                rem = dl - time.monotonic()
+                if rem <= 0:
+                    stale_timed_out_ids.add(req_id)
+                    return "timeout", None, f"等待响应超时（{float(timeout):.1f}s）"
                 try:
-                    m = msg_q.get(timeout=min(0.2, max(0.05, dl - time.monotonic())))
+                    m = msg_q.get(timeout=min(0.15, max(0.02, rem)))
                 except queue.Empty:
                     if proc.poll() is not None:
-                        return None
-                    continue
+                        try:
+                            m = msg_q.get_nowait()
+                        except queue.Empty:
+                            return "disconnected", None, f"ACP 进程提前退出（exitCode={proc.returncode}）"
+                    else:
+                        continue
                 if m is None:
-                    return None
-                if m.get("id") == req_id and "method" not in m:
-                    return m
-            return None
+                    return "disconnected", None, f"ACP 通道断开（exitCode={proc.returncode}）"
+                if "method" in m:
+                    continue
+                resp_id = m.get("id")
+                if not isinstance(resp_id, bool) and resp_id == req_id:
+                    return "ok", m, ""
+                if strict_id_match:
+                    if isinstance(resp_id, int) and not isinstance(resp_id, bool) and resp_id in stale_timed_out_ids:
+                        continue
+                    return "id_mismatch", m, f"JSON-RPC 响应 ID 不匹配（期望 {req_id!r}，收到 {resp_id!r}）"
 
         # 1. initialize
         init_id = _send_rpc("initialize", {
@@ -521,8 +618,19 @@ def run_acp_approval_turn(
             "clientCapabilities": {},
             "clientInfo": {"name": "modot-cli-hub", "title": "Modot CLI Hub", "version": "1.1.16"},
         })
-        init_res = _wait_rpc(init_id, _ACP_INIT_TIMEOUT_SEC)
-        if not isinstance(init_res, dict) or not isinstance(init_res.get("result"), dict):
+        init_status, init_res, _ = _wait_rpc_outcome(init_id, _ACP_INIT_TIMEOUT_SEC)
+        if init_status == "cancelled":
+            return {
+                "rc": -1,
+                "stopped": True,
+                "timedOut": False,
+                "timeoutKind": "",
+                "stderrLines": stderr_lines,
+                "requestedModel": str(model or "").strip(),
+                "confirmedModel": "",
+                "modelSwitchStatus": "cancelled",
+            }
+        if init_status != "ok" or not isinstance(init_res, dict) or not isinstance(init_res.get("result"), dict):
             return None
 
         # 2. session/load (when resuming) or session/new
@@ -534,15 +642,42 @@ def run_acp_approval_turn(
                 "cwd": cwd,
                 "mcpServers": mcp_servers_param,
             })
-            load_resp = _wait_rpc(load_id, _ACP_SESSION_TIMEOUT_SEC)
-            if isinstance(load_resp, dict) and isinstance(load_resp.get("result"), dict) and not load_resp.get("error"):
+            load_status, load_resp, _ = _wait_rpc_outcome(load_id, _ACP_SESSION_TIMEOUT_SEC)
+            if load_status == "cancelled":
+                return {
+                    "rc": -1,
+                    "stopped": True,
+                    "timedOut": False,
+                    "timeoutKind": "",
+                    "stderrLines": stderr_lines,
+                    "requestedModel": str(model or "").strip(),
+                    "confirmedModel": "",
+                    "modelSwitchStatus": "cancelled",
+                }
+            if (
+                load_status == "ok"
+                and isinstance(load_resp, dict)
+                and isinstance(load_resp.get("result"), dict)
+                and not load_resp.get("error")
+            ):
                 sess_res_obj = load_resp["result"]
                 acp_sid = str(sess_res_obj.get("sessionId") or resume_session_id).strip()
 
         if not acp_sid:
             new_id = _send_rpc("session/new", {"cwd": cwd, "mcpServers": mcp_servers_param})
-            new_resp = _wait_rpc(new_id, _ACP_SESSION_TIMEOUT_SEC)
-            if not isinstance(new_resp, dict) or not isinstance(new_resp.get("result"), dict):
+            new_status, new_resp, _ = _wait_rpc_outcome(new_id, _ACP_SESSION_TIMEOUT_SEC)
+            if new_status == "cancelled":
+                return {
+                    "rc": -1,
+                    "stopped": True,
+                    "timedOut": False,
+                    "timeoutKind": "",
+                    "stderrLines": stderr_lines,
+                    "requestedModel": str(model or "").strip(),
+                    "confirmedModel": "",
+                    "modelSwitchStatus": "cancelled",
+                }
+            if new_status != "ok" or not isinstance(new_resp, dict) or not isinstance(new_resp.get("result"), dict):
                 return None
             sess_res_obj = new_resp["result"]
             acp_sid = str(sess_res_obj.get("sessionId") or "").strip()
@@ -551,11 +686,108 @@ def run_acp_approval_turn(
 
         _emit_ir_to_state(state, ir_session(acp_sid))
 
-        # 3. optional session/set_model
-        target_mid = _resolve_acp_model_id(model, sess_res_obj or {})
+        # 3. optional session/set_model (MUST validate receipt before sending session/prompt!)
+        model_sel = _resolve_acp_model_selection(model, sess_res_obj or {})
+        requested_model = str(model_sel["requestedModel"] or "")
+        confirmed_model = str(model_sel["currentModel"] or "")
+        target_mid = str(model_sel["targetModelId"] or "")
+        model_switch_status = "already_selected" if (requested_model and not target_mid and confirmed_model) else "default"
+
         if target_mid:
             sm_id = _send_rpc("session/set_model", {"sessionId": acp_sid, "modelId": target_mid})
-            _wait_rpc(sm_id, 6.0)
+            sm_status, sm_resp, sm_detail = _wait_rpc_outcome(
+                sm_id,
+                _ACP_SET_MODEL_TIMEOUT_SEC,
+                strict_id_match=True,
+            )
+            if sm_status == "cancelled":
+                try:
+                    _send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": acp_sid}})
+                except Exception:
+                    pass
+                return {
+                    "rc": -1,
+                    "stopped": True,
+                    "timedOut": False,
+                    "timeoutKind": "",
+                    "stderrLines": stderr_lines,
+                    "requestedModel": requested_model,
+                    "confirmedModel": confirmed_model,
+                    "modelSwitchStatus": "cancelled",
+                }
+            if sm_status != "ok" or not isinstance(sm_resp, dict):
+                err_msg = f"ACP 切换模型为「{target_mid}」失败（{sm_detail or sm_status}），已中止提交提示。"
+                _emit_ir_to_state(state, ir_attention(err_msg, level="error"))
+                return {
+                    "rc": 1,
+                    "stopped": False,
+                    "timedOut": False,
+                    "timeoutKind": "",
+                    "code": "acp_set_model_failed",
+                    "error": err_msg,
+                    "stderrLines": stderr_lines,
+                    "requestedModel": requested_model,
+                    "confirmedModel": confirmed_model,
+                    "modelSwitchStatus": sm_status,
+                }
+            if sm_resp.get("error"):
+                err_obj = sm_resp["error"]
+                emsg = str(err_obj.get("message") if isinstance(err_obj, dict) else err_obj).strip() or "model switch rejected"
+                err_msg = f"ACP 拒绝切换模型为「{target_mid}」：{emsg}（已中止提交提示）"
+                _emit_ir_to_state(state, ir_attention(err_msg, level="error"))
+                return {
+                    "rc": 1,
+                    "stopped": False,
+                    "timedOut": False,
+                    "timeoutKind": "",
+                    "code": "acp_set_model_failed",
+                    "error": err_msg,
+                    "stderrLines": stderr_lines,
+                    "requestedModel": requested_model,
+                    "confirmedModel": confirmed_model,
+                    "modelSwitchStatus": "rejected",
+                }
+            if "result" not in sm_resp:
+                err_msg = f"ACP 切换模型为「{target_mid}」返回非法 JSON-RPC 响应（缺少 result/error），已中止提交提示。"
+                _emit_ir_to_state(state, ir_attention(err_msg, level="error"))
+                return {
+                    "rc": 1,
+                    "stopped": False,
+                    "timedOut": False,
+                    "timeoutKind": "",
+                    "code": "acp_set_model_failed",
+                    "error": err_msg,
+                    "stderrLines": stderr_lines,
+                    "requestedModel": requested_model,
+                    "confirmedModel": confirmed_model,
+                    "modelSwitchStatus": "invalid_response",
+                }
+            ok_sm, confirmed_after, mismatch_err = _validate_acp_set_model_result(
+                sm_resp.get("result"),
+                target_mid,
+                fallback_current=confirmed_model,
+            )
+            if not ok_sm:
+                if confirmed_after:
+                    confirmed_model = confirmed_after
+                err_msg = f"ACP 切换模型为「{target_mid}」未生效：{mismatch_err}（已中止提交提示）"
+                _emit_ir_to_state(state, ir_attention(err_msg, level="error"))
+                return {
+                    "rc": 1,
+                    "stopped": False,
+                    "timedOut": False,
+                    "timeoutKind": "",
+                    "code": "acp_set_model_failed",
+                    "error": err_msg,
+                    "stderrLines": stderr_lines,
+                    "requestedModel": requested_model,
+                    "confirmedModel": confirmed_model,
+                    "modelSwitchStatus": "rejected",
+                }
+            confirmed_model = confirmed_after
+            model_switch_status = "switched"
+
+        state.usage_total["model"] = confirmed_model
 
         # 4. session/prompt
         prompt_id = _send_rpc("session/prompt", {
@@ -718,7 +950,13 @@ def run_acp_approval_turn(
             "timedOut": timed_out,
             "timeoutKind": timeout_kind,
             "stderrLines": stderr_lines,
+            "requestedModel": requested_model,
+            "confirmedModel": confirmed_model,
+            "modelSwitchStatus": model_switch_status,
         }
+    except OverlayWaitStopped as exc:
+        return {"rc": -1, "stopped": not exc.timed_out, "timedOut": exc.timed_out,
+                "timeoutKind": "wall" if exc.timed_out else "", "stderrLines": [str(exc)]}
     finally:
         if proc is not None:
             try:
@@ -730,20 +968,12 @@ def run_acp_approval_turn(
                     proc.stdin.close()
                 except OSError:
                     pass
-            if t_out is not None:
-                t_out.join(timeout=0.4)
-            if t_err is not None:
-                t_err.join(timeout=0.3)
-            if proc.stdout is not None and (t_out is None or not t_out.is_alive()):
-                try:
-                    proc.stdout.close()
-                except OSError:
-                    pass
-            if proc.stderr is not None and (t_err is None or not t_err.is_alive()):
-                try:
-                    proc.stderr.close()
-                except OSError:
-                    pass
+            # The readers own their pipes even after the bounded joins expire.
+            for reader, pipe, timeout in ((t_out, proc.stdout, 0.4), (t_err, proc.stderr, 0.3)):
+                if reader is not None and reader.ident is not None:
+                    reader.join(timeout=timeout)
+                elif pipe is not None:
+                    _close_pipe(pipe)
         for hk in cleanup_hooks:
             try:
                 hk()

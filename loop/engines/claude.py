@@ -26,6 +26,7 @@ class ClaudeAdapter(CliEngineAdapter):
     def __init__(self) -> None:
         self._streamed_thinking = False
         self._streamed_text = False
+        self._current_message_id = ""
 
     def build_command(
         self,
@@ -45,6 +46,7 @@ class ClaudeAdapter(CliEngineAdapter):
     ) -> tuple[list[str], str | None]:
         self._streamed_thinking = False
         self._streamed_text = False
+        self._current_message_id = ""
         argv = [exe_path, "--print", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
         if resume_session_id:
             argv.extend(["--resume", resume_session_id])
@@ -105,6 +107,18 @@ class ClaudeAdapter(CliEngineAdapter):
         if etype == "stream_event" and isinstance(obj.get("event"), dict):
             se = obj["event"]
             se_type = str(se.get("type") or "").lower()
+            if se_type == "message_start":
+                se_msg = se.get("message") if isinstance(se.get("message"), dict) else {}
+                mid = str(se_msg.get("id") or obj.get("message_id") or obj.get("messageId") or "").strip()
+                if mid:
+                    self._current_message_id = mid
+                return events
+            if se_type == "message_stop":
+                mid = str(se.get("message_id") or obj.get("message_id") or self._current_message_id or "").strip()
+                if mid:
+                    events.append(ir_message("", delta=False, message_id=mid, mode="final", completed=True, stage="message_stop"))
+                self._current_message_id = ""
+                return events
             if se_type == "content_block_delta" and isinstance(se.get("delta"), dict):
                 delta_obj = se["delta"]
                 d_type = str(delta_obj.get("type") or "").lower()
@@ -113,11 +127,32 @@ class ClaudeAdapter(CliEngineAdapter):
                     events.append(ir_thought(str(delta_obj["thinking"]), delta=True))
                 elif d_type == "text_delta" and delta_obj.get("text"):
                     self._streamed_text = True
-                    events.append(ir_message(str(delta_obj["text"]), delta=True))
+                    mid = str(se.get("message_id") or obj.get("message_id") or self._current_message_id or "").strip()
+                    seq_v = se.get("seq") if se.get("seq") is not None else obj.get("seq")
+                    events.append(ir_message(
+                        str(delta_obj["text"]),
+                        delta=True,
+                        message_id=mid,
+                        mode="delta",
+                        completed=False,
+                        stage="stream_delta",
+                        seq=seq_v,
+                    ))
             return events
         if etype == "assistant" and isinstance(obj.get("message"), dict):
-            content = obj["message"].get("content")
+            msg_obj = obj["message"]
+            mid = str(msg_obj.get("id") or obj.get("message_id") or obj.get("messageId") or self._current_message_id or "").strip()
+            sub_low = str(obj.get("subtype") or "").strip().lower()
+            mode_hint = str(obj.get("mode") or "").strip().lower()
+            is_snap = bool(obj.get("partial") is True or sub_low in {"partial", "snapshot"} or mode_hint == "snapshot")
+            msg_mode = "snapshot" if is_snap else "final"
+            msg_completed = not is_snap
+            seq_v = obj.get("seq")
+            content = msg_obj.get("content")
             if isinstance(content, list):
+                # 一帧只发一次消息快照，保留首个文本块相对工具和思考的位置。
+                text_parts: list[str] = []
+                text_pos = 0
                 for blk in content:
                     if not isinstance(blk, dict):
                         continue
@@ -126,8 +161,11 @@ class ClaudeAdapter(CliEngineAdapter):
                         if not self._streamed_thinking:
                             events.append(ir_thought(str(blk["thinking"])))
                     elif bt == "text" and blk.get("text"):
-                        events.append(ir_message(str(blk["text"]), delta=False))
+                        if not text_parts:
+                            text_pos = len(events)
+                        text_parts.append(str(blk["text"]))
                     elif bt == "tool_use":
+                        self._current_message_id = ""
                         tname = str(blk.get("name") or "tool")
                         inp = blk.get("input") if isinstance(blk.get("input"), dict) else None
                         events.append(ir_step(
@@ -139,6 +177,11 @@ class ClaudeAdapter(CliEngineAdapter):
                             tool=tname,
                             args=inp,
                         ))
+                if text_parts:
+                    events.insert(text_pos, ir_message(
+                        "".join(text_parts), delta=False, message_id=mid, mode=msg_mode,
+                        completed=msg_completed, stage="assistant", seq=seq_v,
+                    ))
                 if events:
                     return events
         if etype == "user" and isinstance(obj.get("message"), dict):
@@ -163,7 +206,7 @@ class ClaudeAdapter(CliEngineAdapter):
         if etype == "result":
             txt = obj.get("result") or obj.get("text") or ""
             if txt and not self._streamed_text:
-                events.append(ir_message(str(txt), delta=False))
+                events.append(ir_message(str(txt), delta=False, mode="final", completed=True, stage="turn_result"))
             if obj.get("is_error"):
                 events.append(ir_attention(str(obj.get("error") or txt or "Claude Code 执行失败")))
             usage = obj.get("usage") if isinstance(obj.get("usage"), dict) else None

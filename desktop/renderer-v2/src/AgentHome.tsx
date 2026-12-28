@@ -89,12 +89,19 @@ import { EvidenceInspector } from "./EvidenceInspector";
 import { DiscussionDraftDialog } from "./DiscussionContext";
 import { readAtlasActivity, type AtlasActivity } from "./workroomAtlasData";
 const base = "/api/v2/conversations";
+type RewindConflictItem = {
+  path: string;
+  rel?: string;
+  reason?: string;
+  detail?: string;
+};
 type RewindFileRollback = {
   status: "rolled_back" | "no_changes" | "no_checkpoint" | "partial";
   restored: string[];
   removed: string[];
   skipped: string[];
   warnings: string[];
+  conflicts?: RewindConflictItem[];
 };
 type RewindResponse = {
   ok: boolean;
@@ -114,6 +121,9 @@ type RewindUndoResponse = {
   generation?: string;
   restoredFiles?: string[];
   warnings?: string[];
+  partial?: boolean;
+  retryable?: boolean;
+  conflicts?: RewindConflictItem[];
 };
 type UndoableRewind = {
   rewindId: string;
@@ -122,6 +132,33 @@ type UndoableRewind = {
   restoredText?: string;
   restoredAttachmentIds?: string[];
 };
+const UNDOABLE_REWINDS_STORAGE_KEY = "undoable-rewinds-v1";
+const PERMANENT_UNDO_ERROR_CODES = new Set([
+  "rewind_undo_expired",
+  "rewind_backup_not_found",
+  "rewind_backup_corrupt",
+  "rewind_not_committed",
+]);
+function loadUndoableRewinds(): Record<string, UndoableRewind> {
+  const raw = loadJSON<unknown>(UNDOABLE_REWINDS_STORAGE_KEY, {});
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const result: Record<string, UndoableRewind> = {};
+  for (const [owner, entry] of Object.entries(raw as Record<string, unknown>)) {
+    if (!owner || !entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    if (typeof rec.rewindId !== "string" || !rec.rewindId || typeof rec.title !== "string") continue;
+    result[owner] = {
+      rewindId: rec.rewindId,
+      title: rec.title,
+      description: typeof rec.description === "string" ? rec.description : undefined,
+      restoredText: typeof rec.restoredText === "string" ? rec.restoredText : undefined,
+      restoredAttachmentIds: Array.isArray(rec.restoredAttachmentIds)
+        ? rec.restoredAttachmentIds.filter((id): id is string => typeof id === "string" && !!id)
+        : undefined,
+    };
+  }
+  return result;
+}
 function extractRestoredAttachmentIds(raw?: unknown[]): string[] {
   if (!Array.isArray(raw)) return [];
   const ids: string[] = [];
@@ -176,9 +213,12 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   const rewindingRef = useRef(new Set<string>());
   const rewindingQueuedRef = useRef(new Set<string>());
   const [rewindEpochs, setRewindEpochs] = useState<Record<string, number>>({});
-  const [undoableRewinds, setUndoableRewinds] = useState<Record<string, UndoableRewind>>({});
+  const [undoableRewinds, setUndoableRewinds] = useState<Record<string, UndoableRewind>>(() => loadUndoableRewinds());
   const undoableRewindsRef = useRef(undoableRewinds);
   undoableRewindsRef.current = undoableRewinds;
+  useEffect(() => {
+    saveJSON(UNDOABLE_REWINDS_STORAGE_KEY, undoableRewinds);
+  }, [undoableRewinds]);
   const [undoingRewinds, setUndoingRewinds] = useState<Record<string, boolean>>({});
   const undoingRewindRef = useRef(new Set<string>());
   const [dockedProjectPanel, setDockedProjectPanel] = useState<"" | "activity" | "work">("");
@@ -202,6 +242,14 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   const composerDrafts = useComposerDrafts(inputOwner);
   const { drafts, draft, setDrafts, appendSavedDraft, busy, isSubmitting, setBusy,
     pendingMessage, presentMessage, settleMessage, failedSendDrafts, restoreFailedSendDraft, restoreDraftToComposer, stashRecoverableDraft, openFailedSendDraft } = composerDrafts;
+  const draftEditRevisionsRef = useRef<Record<string, number>>({});
+  const [draftEditRevisions, setDraftEditRevisions] = useState<Record<string, number>>({});
+  function bumpDraftEditRevision(ownerKey: string) {
+    const next = (draftEditRevisionsRef.current[ownerKey] ?? 0) + 1;
+    draftEditRevisionsRef.current = { ...draftEditRevisionsRef.current, [ownerKey]: next };
+    setDraftEditRevisions(old => ({ ...old, [ownerKey]: next }));
+  }
+  const readDraftEditRevision = (ownerKey: string) => draftEditRevisionsRef.current[ownerKey] ?? 0;
   const { sendComposerMessage, sendExistingReply } = useComposerRequests();
   const [runningSendMode, setRunningSendMode] = useState<RunningSendMode>(() => {
     const saved = loadJSON<string>("composer-running-send-mode", "steer");
@@ -1030,7 +1078,11 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     const descParts: string[] = [];
     if (result.stoppedRunning) descParts.push(t("已停止当前运行并回退本轮。"));
     if (result.cliSessionReset) descParts.push(t("外部 CLI 将在下次发送时以干净上下文续接。"));
-    if (rb?.warnings?.length) descParts.push(...rb.warnings.slice(0, 2));
+    if (rb?.warnings?.length) {
+      descParts.push(...rb.warnings.slice(0, 3));
+    } else if (rb?.skipped?.length) {
+      descParts.push(rb.skipped.slice(0, 5).join("、"));
+    }
     return {
       title,
       description: descParts.length ? descParts.join(" ") : undefined,
@@ -1077,9 +1129,19 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         { rewindId },
         true,
       );
+      if (res.partial && res.retryable) {
+        const description = res.warnings?.filter(Boolean).slice(0, 3).join(" ") || t("部分文件尚未恢复，请再次撤销撤回");
+        setUndoableRewinds(old => old[owner]?.rewindId === rewindId
+          ? { ...old, [owner]: { ...old[owner], description } } : old);
+        toast({ id: `rewind-undo:${owner}`, title: toastTitleForOwner(owner, t("部分文件尚未恢复，请再次撤销撤回")),
+          description, tone: "warning", durationMs: 6500 });
+        await refreshAfterRewind(owner);
+        return;
+      }
       clearUndoableRewind(owner);
       const restoredSeed = savedUndo?.restoredText?.trim();
       if (restoredSeed) {
+        bumpDraftEditRevision(owner);
         setDrafts(old => ((old[owner] ?? "").trim() === restoredSeed ? { ...old, [owner]: "" } : old));
       }
       if (savedUndo?.restoredAttachmentIds?.length) {
@@ -1088,6 +1150,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       await refreshAfterRewind(owner);
       const restoredCount = res.restoredFiles?.length ?? 0;
       const warnings = res.warnings?.filter(Boolean) ?? [];
+      const hasWarning = Boolean(res.partial || warnings.length);
       toast({
         id: `rewind-undo:${owner}`,
         title: toastTitleForOwner(
@@ -1096,20 +1159,37 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
             ? t("已撤销撤回，并恢复了 {n} 个文件", { n: restoredCount })
             : t("已撤销撤回，对话已恢复"),
         ),
-        description: warnings.length ? warnings.slice(0, 2).join(" ") : undefined,
-        tone: warnings.length ? "warning" : "success",
-        durationMs: 3600,
+        description: warnings.length ? warnings.slice(0, 3).join(" ") : undefined,
+        tone: hasWarning ? "warning" : "success",
+        durationMs: hasWarning ? 6500 : 3600,
       });
     } catch (failure) {
-      if (failure instanceof APIError && [404, 409, 410].includes(failure.status)) {
+      const errMessage = failure instanceof Error ? failure.message : String(failure);
+      const isPermanent =
+        failure instanceof APIError &&
+        ([404, 410].includes(failure.status) ||
+          (failure.status === 409 && PERMANENT_UNDO_ERROR_CODES.has(failure.code)));
+      if (isPermanent) {
         clearUndoableRewind(owner);
+      } else {
+        setUndoableRewinds(old => {
+          const prev = old[owner];
+          if (!prev || prev.rewindId !== rewindId) return old;
+          return {
+            ...old,
+            [owner]: {
+              ...prev,
+              description: errMessage || prev.description,
+            },
+          };
+        });
       }
       toast({
         id: `rewind-undo-err:${owner}`,
         title: toastTitleForOwner(owner, t("撤销撤回失败")),
-        description: failure instanceof Error ? failure.message : String(failure),
+        description: errMessage,
         tone: "danger",
-        durationMs: 4200,
+        durationMs: isPermanent ? 4200 : 6500,
       });
     } finally {
       setOwnerUndoingRewind(owner, false);
@@ -1199,11 +1279,39 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     }
     return preserved;
   }
+  async function requestLastTurnRewind(owner: string, payload: Record<string, unknown>) {
+    // A response can be lost after the log was cut. Save the undo handle
+    // before dispatch so it also survives a renderer restart.
+    const rewindId = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
+    const previous = undoableRewindsRef.current[owner];
+    const pending = { rewindId, title: t("撤回结果待确认，可尝试撤销撤回") };
+    const next = { ...undoableRewindsRef.current, [owner]: pending };
+    saveJSON(UNDOABLE_REWINDS_STORAGE_KEY, next);
+    undoableRewindsRef.current = next;
+    setUndoableRewinds(old => ({ ...old, [owner]: pending }));
+    try {
+      const result = await api<RewindResponse>(
+        `${base}/threads/${queryString(owner)}/rewind`,
+        { ...payload, rewindId },
+        true,
+      );
+      if (!result.rewindId) clearUndoableRewind(owner);
+      else if (result.rewindId !== rewindId) {
+        setUndoableRewinds(old => ({ ...old, [owner]: { ...pending, rewindId: result.rewindId! } }));
+      }
+      return result;
+    } catch (failure) {
+      if (failure instanceof APIError && failure.status >= 400 && failure.status < 500) {
+        if (previous) setUndoableRewinds(old => ({ ...old, [owner]: previous }));
+        else clearUndoableRewind(owner);
+      }
+      throw failure;
+    }
+  }
   async function handleRewindLastTurn(meta?: { expectedRunId?: string; fallbackText?: string }) {
     const owner = selected;
     if (!owner || !canRewindThread || rewindingRef.current.has(owner) || undoingRewindRef.current.has(owner)) return;
     setOwnerRewinding(owner, true);
-    clearUndoableRewind(owner);
     setError("", owner);
     try {
       const payload: Record<string, unknown> = {
@@ -1214,15 +1322,12 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       if (history.data?.generation) payload.expectedGeneration = history.data.generation;
       const expectedRunId = meta?.expectedRunId || thread?.runtime?.run_id;
       if (expectedRunId) payload.expectedRunId = expectedRunId;
-      const result = await api<RewindResponse>(
-        `${base}/threads/${queryString(owner)}/rewind`,
-        payload,
-        true,
-      );
+      const result = await requestLastTurnRewind(owner, payload);
       const cancelledQueued = await collectAndClearQueuedFollowups(owner, pendingMessage);
       if (pendingMessage) settleMessage(owner, pendingMessage.id);
       const restoredText = result.restoredText ?? meta?.fallbackText ?? "";
       if (restoredText.trim()) {
+        bumpDraftEditRevision(owner);
         restoreDraftToComposer(owner, result.rewindId || crypto.randomUUID(), restoredText);
       }
       const restoredAttachmentIds = extractRestoredAttachmentIds(result.restoredAttachments);
@@ -1294,11 +1399,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       if (history.data?.generation) payload.expectedGeneration = history.data.generation;
       const expectedRunId = meta?.expectedRunId || thread?.runtime?.run_id;
       if (expectedRunId) payload.expectedRunId = expectedRunId;
-      rewindResult = await api<RewindResponse>(
-        `${base}/threads/${queryString(owner)}/rewind`,
-        payload,
-        true,
-      );
+      rewindResult = await requestLastTurnRewind(owner, payload);
     } catch (failure) {
       const message = failure instanceof Error ? failure.message : String(failure);
       toast({
@@ -1332,6 +1433,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       });
       if (!sent) {
         if (editedText.trim()) {
+          bumpDraftEditRevision(owner);
           restoreDraftToComposer(owner, rewindResult.rewindId || crypto.randomUUID(), editedText);
         }
         for (const attId of restoredAttachmentIds) addAttachmentSelection(owner, attId, false);
@@ -1371,21 +1473,27 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       }
       const rb = rewindResult.fileRollback;
       const changedCount = (rb?.restored?.length ?? 0) + (rb?.removed?.length ?? 0);
+      const isPartialRollback = rb?.status === "partial";
       const successDesc = [
         rewindResult.cliSessionReset ? t("外部 CLI 将在下次发送时以干净上下文续接。") : "",
+        isPartialRollback && rb?.warnings?.length ? rb.warnings.slice(0, 2).join(" ") : "",
         queuedNote,
       ].filter(Boolean).join(" ") || undefined;
       toast({
         id: `rewind-resend:${owner}`,
         title: toastTitleForOwner(
           owner,
-          changedCount > 0
-            ? t("已还原 {n} 个文件改动并重新发送", { n: changedCount })
-            : t("已编辑并重新发送"),
+          isPartialRollback
+            ? (changedCount > 0
+                ? t("已还原 {n} 个文件改动并重新发送（部分文件跳过）", { n: changedCount })
+                : t("已编辑并重新发送（部分文件改动未能自动还原）"))
+            : (changedCount > 0
+                ? t("已还原 {n} 个文件改动并重新发送", { n: changedCount })
+                : t("已编辑并重新发送")),
         ),
         description: successDesc,
-        tone: "success",
-        durationMs: 3200,
+        tone: isPartialRollback ? "warning" : "success",
+        durationMs: isPartialRollback ? 6000 : 3200,
       });
       return { ok: true };
     } finally {
@@ -1417,6 +1525,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       if (pendingMessage?.followupId === followupId) settleMessage(owner, pendingMessage.id);
       const restoredText = result.restoredText ?? fallbackText ?? "";
       if (restoredText.trim()) {
+        bumpDraftEditRevision(owner);
         restoreDraftToComposer(owner, result.rewindId || followupId, restoredText);
       }
       const restoredAttachmentIds = extractRestoredAttachmentIds(result.restoredAttachments);
@@ -1540,6 +1649,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     let clearedDraft = false;
     let clearedSelections = false;
     let newlyUploadedIds: string[] = [];
+    bumpDraftEditRevision(id);
     setBusy(true,id);
     setError('',id);
     try {
@@ -1637,11 +1747,13 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   }
   // 所有新建入口共用草稿与创建检查，避免同时登记同一个编辑起点。
   // 单会话的上下文上限/压缩比例保存仅作用于当前会话的下一轮发送，不阻塞左侧全局「新聊天 / 新建项目」，避免修改滑块时左侧栏抖动。
+  const projectBusyRef = useRef(projectBusy);
+  projectBusyRef.current = projectBusy;
   function getNewChatBlockedReason() {
     if (creatingChat.current) return t("正在创建会话，请稍候。");
     if (folderOpening.current) return t("正在准备项目，请稍候。");
     if (isSubmitting(inputOwner)) return t("正在提交，请稍候。");
-    if (projectBusy) return t("正在保存设置，请稍候。");
+    if (projectBusyRef.current) return t("正在保存设置，请稍候。");
     return "";
   }
   const newChatBlockedReason = getNewChatBlockedReason();
@@ -1764,6 +1876,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     picker.click();
   }
   function appendComposerDraft(owner: string, text: string) {
+    bumpDraftEditRevision(owner);
     appendActiveDraft(owner,text);
     requestAnimationFrame(()=>{
       const field=composerInput.current;
@@ -2390,6 +2503,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         keywords: "clear reset draft 清空 草稿",
         icon: "close",
         onRun: () => {
+          bumpDraftEditRevision(selected);
           setDrafts(old => ({ ...old, [selected]: "" }));
           setError("", selected);
         },
@@ -2440,6 +2554,9 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   ]);
   const activeSlash = useComposerSlash({
     owner: selected,
+    draftTarget: selected,
+    draftRevision: draftEditRevisions[selected] ?? 0,
+    readDraftRevision: () => readDraftEditRevision(selected),
     projectId: availableScope?.projectId ?? thread?.projectId ?? "",
     active: Boolean(selected && !settingsVisible && (chatActive || !!conversationDock)),
     disabled: Boolean(!draftOwner || busy || activeRewindBusy),
@@ -2448,6 +2565,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     composingRef: composing,
     builtins: activeSlashBuiltins,
     onChangeText: value => {
+      if (!selected || selectionRef.current !== selected) return;
       setDrafts(old => ({ ...old, [selected]: value }));
       if (errors[selected]) setError("", selected);
     },
@@ -2455,6 +2573,9 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     onError: message => {
       setError(message, selected);
       toast({ title: message, tone: "danger", durationMs: 4200 });
+    },
+    onNotice: message => {
+      toast({ id: `slash-skip:${selected}`, title: message, tone: "info", durationMs: 3600 });
     },
     canSendReason: () => sendReason(draft),
   });
@@ -2483,6 +2604,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       keywords: "clear reset draft 清空 草稿",
       icon: "close",
       onRun: () => {
+        bumpDraftEditRevision(inputOwner);
         setDrafts(old => ({ ...old, [inputOwner]: "" }));
         setError("", inputOwner);
       },
@@ -2535,6 +2657,9 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   ]);
   const newChatSlash = useComposerSlash({
     owner: "",
+    draftTarget: !selected ? inputOwner : "",
+    draftRevision: !selected ? (draftEditRevisions[inputOwner] ?? 0) : 0,
+    readDraftRevision: () => (!selected ? readDraftEditRevision(inputOwner) : 0),
     projectId: setup.projectId ?? "",
     active: !selected && !settingsVisible && chatActive,
     disabled: busy || !!setup.attempt,
@@ -2543,12 +2668,14 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     composingRef: newChatComposing,
     builtins: newChatSlashBuiltins,
     onChangeText: value => {
+      if (selectionRef.current) return;
       setDrafts(old => ({ ...old, [inputOwner]: value }));
       if (errors[inputOwner]) setError("", inputOwner);
     },
     onSendExpanded: async (expandedText) => {
       if (selectionRef.current) return false;
       const owner = inputOwner;
+      bumpDraftEditRevision(owner);
       setDrafts(old => ({ ...old, [owner]: expandedText }));
       await confirmNewChat(true);
       return true;
@@ -2556,6 +2683,9 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     onError: message => {
       setError(message, inputOwner);
       toast({ title: message, tone: "danger", durationMs: 4200 });
+    },
+    onNotice: message => {
+      toast({ id: `slash-skip:${inputOwner || "new-chat"}`, title: message, tone: "info", durationMs: 3600 });
     },
     canSendReason: () => getNewChatBlockedReason() || setupDestinationError || firstSendBlocked,
   });
@@ -2569,18 +2699,23 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     const routeSnapshot = destination.routeRef.current;
     const currentText = composerDrafts.readDraft(owner);
     if (currentText.trimStart().startsWith("/")) {
+      const submittedRevision = readDraftEditRevision(owner);
       const slashResult = await newChatSlash.resolveSubmission(currentText, {
         canSend: () => !getNewChatBlockedReason() && !setupDestinationError && !firstSendBlocked,
         blockedReason: () => getNewChatBlockedReason() || setupDestinationError || firstSendBlocked,
       });
       if (selectionRef.current || destination.routeRef.current !== routeSnapshot) return;
       if (slashResult.kind === "handled") return;
+      if (readDraftEditRevision(owner) !== submittedRevision || composerDrafts.readDraft(owner) !== currentText) return;
       if (slashResult.kind === "expanded") {
+        if (getNewChatBlockedReason()) return;
+        bumpDraftEditRevision(owner);
         setDrafts(old => ({ ...old, [owner]: slashResult.text }));
         await confirmNewChat(true);
         return;
       }
     }
+    bumpDraftEditRevision(owner);
     await confirmNewChat(true);
   }
   const activeCliEngine = activeEngineIsCli
@@ -2597,9 +2732,9 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     <summary>{failedSendDrafts.length ? t("可恢复的草稿 · {n}", { n: recoveredDrafts.length + failedSendDrafts.length }) : <>未建档的本机草稿 · {recoveredDrafts.length}</>}</summary>
     {failedSendDrafts.map(([key, text]) => <div key={key}><pre>{text}</pre><button type="button"
       disabled={!!thread?.archived || !!thread?.subtaskOf}
-      onClick={() => openFailedSendDraft(inputOwner, key)}>{t("换到输入框")}</button></div>)}
+      onClick={() => { bumpDraftEditRevision(inputOwner); openFailedSendDraft(inputOwner, key); }}>{t("换到输入框")}</button></div>)}
     {recoveredDrafts.map(([key,text])=><div key={key}><pre>{text}</pre><button type="button" disabled={!!thread?.archived||!!thread?.subtaskOf}
-      onClick={()=>setDrafts(old=>{const next={...old,[inputOwner]:[old[inputOwner],old[key]].filter(Boolean).join("\n\n")};delete next[key];return next;})}>加入当前草稿</button></div>)}
+      onClick={()=>{ bumpDraftEditRevision(inputOwner); setDrafts(old=>{const next={...old,[inputOwner]:[old[inputOwner],old[key]].filter(Boolean).join("\n\n")};delete next[key];return next;}); }}>加入当前草稿</button></div>)}
   </details>;
   const scrollToLatest = historyBefore
     ? () => historyNavigation.toLatest()
@@ -2655,7 +2790,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       </div>}
       <small>{t("也可以在下方输入自己的回复。")}</small>
     </section>}
-    {selected && undoableRewinds[selected] && (
+    {selected && !rewindingOwners[selected] && undoableRewinds[selected] && (
       <div className="composer-rewind-undo-bar" role="status">
         <span className="composer-rewind-undo-icon" aria-hidden="true">
           <UiIcon name="undo" size="sm" />
@@ -2719,6 +2854,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         placeholder={t("告诉 Agent 你想做什么…")}
         onCompositionStart={()=>{composing.current=true;}} onCompositionEnd={()=>{composing.current=false;}}
         onPaste={e=>{
+          bumpDraftEditRevision(selected);
           const files=Array.from(e.clipboardData.files);
           if(files.length){
             e.preventDefault();
@@ -2740,14 +2876,14 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
           handleComposerEnterKey(e,{
             value:draft,
             composing:composing.current,
-            onChange:value=>{setDrafts(old=>({...old,[selected]:value}));if(errors[selected])setError("",selected);},
+            onChange:value=>{bumpDraftEditRevision(selected);setDrafts(old=>({...old,[selected]:value}));if(errors[selected])setError("",selected);},
             onSend:()=>{send();},
           });
         }}
         onSelect={e=>activeSlash.setCaret(e.currentTarget.selectionStart)}
         onClick={e=>activeSlash.setCaret(e.currentTarget.selectionStart)}
         onKeyUp={e=>activeSlash.setCaret(e.currentTarget.selectionStart)}
-        onChange={e=>{const value=e.target.value;setDrafts(old=>({...old,[selected]:value}));activeSlash.setCaret(e.currentTarget.selectionStart);if(errors[selected])setError("",selected);}}/>
+        onChange={e=>{const value=e.target.value;bumpDraftEditRevision(selected);setDrafts(old=>({...old,[selected]:value}));activeSlash.setCaret(e.currentTarget.selectionStart);if(errors[selected])setError("",selected);}}/>
       </div>
       <div className="composer-toolbar">
         <ComposerAddMenu owner={selected} active={!settingsVisible && (chatActive || !!conversationDock)}
@@ -2850,7 +2986,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
             : undefined) ||
           (thread?.archived ? t("此对话已归档，历史与草稿保留。") : undefined) ||
           (isScheduledWaiting
-            ? (thread?.scheduledWaiting?.reason?.trim() || t("可直接输入回复继续，或结束本次等待"))
+            ? ((typeof thread?.scheduledWaiting?.reason === "string" ? thread.scheduledWaiting.reason.trim() : "") || t("可直接输入回复继续，或结束本次等待"))
             : undefined) ||
           (hasFailedFollowup && !runtime?.active && !draft.trim()
             ? hasRestorableFollowup
@@ -2913,8 +3049,8 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
             hasAttachments={(newChatFiles[inputOwner]?.length ?? 0) > 0}
             attachments={<LocalFileChips files={(newChatFiles[inputOwner] ?? []).filter(entry =>
               !pendingMessage?.localFiles?.some(pendingEntry => pendingEntry.id === entry.id))} busy={busy && creatingChat.current} onRemove={id => removeNewChatFile(id)}/>}
-            onFiles={files => addNewChatFiles(files)}
-            onPasteText={(pasted, range, html) => tryConvertMarkdownPaste(pasted, range, "", draft, html)}
+            onFiles={files => { bumpDraftEditRevision(inputOwner); addNewChatFiles(files); }}
+            onPasteText={(pasted, range, html) => { bumpDraftEditRevision(inputOwner); return tryConvertMarkdownPaste(pasted, range, "", draft, html); }}
             addMenu={<ComposerAddMenu owner="" allowFiles={true} active={!settingsVisible && chatActive} disabled={busy || !!setup.attempt} attachmentsBusy={false} existingAttachments={[]}
               selectedAttachmentCount={newChatFiles[inputOwner]?.length ?? 0}
               maxMessageAttachments={MAX_MESSAGE_ATTACHMENTS}
@@ -2923,7 +3059,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
               if (!input) return;
               input.accept = accept;
               input.click();
-            }} onAttach={() => {}} onAppend={(_owner, value) => setDrafts(old => ({ ...old, [inputOwner]: appendDraftText(old[inputOwner], value) }))} />}
+            }} onAttach={() => {}} onAppend={(_owner, value) => { bumpDraftEditRevision(inputOwner); setDrafts(old => ({ ...old, [inputOwner]: appendDraftText(old[inputOwner], value) })); }} />}
             slashMenu={<ComposerSlashMenu
               open={newChatSlash.open}
               pending={newChatSlash.pending}
@@ -2945,7 +3081,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
             composerComposingRef={newChatComposing}
             permissions={permissionControl} model={<ComposerModel control={modelControl} onSettings={openSettings} onOpenCliSettings={() => openSettingsAt("engines")} engineBinding={newChatEngine} onEngineBindingChange={binding => setNewChatEngine(binding)} sessionBudget={newExecution.contextLimit ?? 0} budgetDisabled={busy || !!setup.attempt} onResetSessionBudget={() => saveContextLimit(0)}/>}
             onChange={destination.update}
-            onText={text=>{setDrafts(old=>({...old,[inputOwner]:text}));if(errors[inputOwner])setError("",inputOwner);}} onConfirm={sendFirst=>void handleConfirmNewChat(sendFirst)}
+            onText={text=>{bumpDraftEditRevision(inputOwner);setDrafts(old=>({...old,[inputOwner]:text}));if(errors[inputOwner])setError("",inputOwner);}} onConfirm={sendFirst=>void handleConfirmNewChat(sendFirst)}
             onReturn={setupRoute.returnTo && sidebarThreads.some(row=>row.id===setupRoute.returnTo) ? ()=>{
               showConversation(setupRoute.returnTo);
               focusReader(setupRoute.returnTo);

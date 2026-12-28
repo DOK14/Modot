@@ -39,6 +39,9 @@ export type SlashSubmissionResolution =
 
 export type UseComposerSlashOptions = {
   owner: string;
+  draftTarget?: string;
+  draftRevision?: number;
+  readDraftRevision?: () => number;
   projectId: string;
   active: boolean;
   disabled: boolean;
@@ -49,11 +52,39 @@ export type UseComposerSlashOptions = {
   onChangeText: (next: string) => void;
   onSendExpanded: (expandedText: string, sourceText: string) => Promise<boolean> | void;
   onError: (message: string) => void;
+  onNotice?: (message: string) => void;
   canSendReason?: () => string;
+};
+
+type FocusApplyGuard = {
+  reqGen: number;
+  owner: string;
+  target: string;
+  targetEpoch: number;
+  appliedExternalRev: number;
+  appliedInternalRev: number;
+  expectedValue: string;
+  textareaNode: HTMLTextAreaElement | null;
+};
+
+type DraftSnapshot = {
+  owner: string;
+  target: string;
+  targetEpoch: number;
+  externalRev: number;
+  internalRev: number;
+  text: string;
+  domValue: string;
+  selectionStart: number | null;
+  selectionEnd: number | null;
+  textareaNode: HTMLTextAreaElement | null;
 };
 
 export function useComposerSlash({
   owner,
+  draftTarget,
+  draftRevision = 0,
+  readDraftRevision,
   projectId,
   active,
   disabled,
@@ -64,15 +95,100 @@ export function useComposerSlash({
   onChangeText,
   onSendExpanded,
   onError,
+  onNotice,
   canSendReason,
 }: UseComposerSlashOptions) {
-  const { t } = useUiLanguage();
+  const { t, locale } = useUiLanguage();
   const queryClient = useQueryClient();
   const listboxId = useId();
   const menuRef = useRef<HTMLDivElement>(null);
+  const target = draftTarget ?? owner;
   const ownerRef = useRef(owner);
   ownerRef.current = owner;
-  const expandingRef = useRef(false);
+  const targetRef = useRef(target);
+  targetRef.current = target;
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const disabledRef = useRef(disabled);
+  disabledRef.current = disabled;
+  const textRef = useRef(text);
+  textRef.current = text;
+  const draftRevisionRef = useRef(draftRevision);
+  draftRevisionRef.current = draftRevision;
+  const readDraftRevisionRef = useRef(readDraftRevision);
+  readDraftRevisionRef.current = readDraftRevision;
+  const onChangeTextRef = useRef(onChangeText);
+  onChangeTextRef.current = onChangeText;
+  const onSendExpandedRef = useRef(onSendExpanded);
+  onSendExpandedRef.current = onSendExpanded;
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
+  const onNoticeRef = useRef(onNotice);
+  onNoticeRef.current = onNotice;
+
+  const requestGenRef = useRef(0);
+  const activeRequestGenRef = useRef(0);
+  const activeRequestKindRef = useRef<"skill" | "command" | "submission" | null>(null);
+  const inFlightSkillRef = useRef<{
+    gen: number;
+    itemId: string;
+    target: string;
+    targetEpoch: number;
+    externalRev: number;
+    internalRev: number;
+  } | null>(null);
+  const targetEpochRef = useRef(0);
+  const prevIdentityRef = useRef({ owner, target, active });
+  const internalTextRevRef = useRef(0);
+  const prevTextRef = useRef(text);
+  const expectedAppliedTextRef = useRef<{ reqGen: number; text: string } | null>(null);
+  const pendingRafRef = useRef<number | null>(null);
+
+  const cancelPendingFocusRaf = () => {
+    if (pendingRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(pendingRafRef.current);
+    }
+    pendingRafRef.current = null;
+  };
+
+  const getExternalDraftRevision = () => {
+    if (readDraftRevisionRef.current) return readDraftRevisionRef.current();
+    return draftRevisionRef.current;
+  };
+
+  // Synchronous render-phase invalidation catches target switches (including switch-away-and-back)
+  // and concurrent edits before any pending microtask or animation frame executes.
+  if (
+    prevIdentityRef.current.owner !== owner ||
+    prevIdentityRef.current.target !== target ||
+    prevIdentityRef.current.active !== active
+  ) {
+    prevIdentityRef.current = { owner, target, active };
+    targetEpochRef.current += 1;
+    expectedAppliedTextRef.current = null;
+    activeRequestGenRef.current = 0;
+    activeRequestKindRef.current = null;
+    inFlightSkillRef.current = null;
+    cancelPendingFocusRaf();
+  }
+
+  if (prevTextRef.current !== text) {
+    prevTextRef.current = text;
+    const expected = expectedAppliedTextRef.current;
+    if (expected && expected.text === text && activeRequestGenRef.current === expected.reqGen) {
+      expectedAppliedTextRef.current = null;
+    } else {
+      internalTextRevRef.current += 1;
+      expectedAppliedTextRef.current = null;
+      if (activeRequestKindRef.current === "skill" || activeRequestKindRef.current === "submission") {
+        activeRequestGenRef.current = 0;
+        activeRequestKindRef.current = null;
+        inFlightSkillRef.current = null;
+      }
+      cancelPendingFocusRaf();
+    }
+  }
+
   const [pending, setPending] = useState(false);
   const [caret, setCaret] = useState<number | null>(null);
   const [dismissedText, setDismissedText] = useState<string | null>(null);
@@ -97,7 +213,40 @@ export function useComposerSlash({
     setDismissedText(null);
     setCaret(null);
     setActiveIndex(0);
-  }, [owner]);
+    if (activeRequestGenRef.current === 0) {
+      setPending(false);
+    }
+  }, [owner, target, active]);
+
+  useEffect(() => {
+    const inFlight = inFlightSkillRef.current;
+    if (activeRequestKindRef.current === "skill" && inFlight) {
+      const currentExternalRev = getExternalDraftRevision();
+      if (
+        inFlight.externalRev !== currentExternalRev ||
+        inFlight.internalRev !== internalTextRevRef.current
+      ) {
+        activeRequestGenRef.current = 0;
+        activeRequestKindRef.current = null;
+        inFlightSkillRef.current = null;
+        cancelPendingFocusRaf();
+        setPending(false);
+      }
+    } else if (activeRequestGenRef.current === 0) {
+      setPending(false);
+    }
+  }, [text, draftRevision]);
+
+  useEffect(
+    () => () => {
+      activeRequestGenRef.current = 0;
+      activeRequestKindRef.current = null;
+      inFlightSkillRef.current = null;
+      expectedAppliedTextRef.current = null;
+      cancelPendingFocusRaf();
+    },
+    [],
+  );
 
   const catalog = useInstalledPackages(hasLeadingSlash);
   const locals = useLocalSkills(owner, "", hasLeadingSlash);
@@ -162,28 +311,167 @@ export function useComposerSlash({
     return () => document.removeEventListener("pointerdown", outside);
   }, [open, text, textareaRef]);
 
-  function focusTextareaEnd(nextLength?: number) {
-    requestAnimationFrame(() => {
+  function isSameActiveTarget(snapshot: { owner: string; target: string; targetEpoch: number }) {
+    return (
+      ownerRef.current === snapshot.owner &&
+      targetRef.current === snapshot.target &&
+      targetEpochRef.current === snapshot.targetEpoch &&
+      activeRef.current &&
+      !disabledRef.current
+    );
+  }
+
+  function hasComposerFocus(field: HTMLTextAreaElement | null) {
+    if (!field || typeof document === "undefined") return false;
+    const activeEl = document.activeElement;
+    return activeEl === field || Boolean(menuRef.current && activeEl && menuRef.current.contains(activeEl));
+  }
+
+  function skippedSkillNotice(skillName: string) {
+    return locale === "en"
+      ? `Kept your current draft instead of inserting /${skillName}. Choose it again if needed.`
+      : `草稿或焦点已变化，已保留当前输入，未插入 /${skillName}；如需使用可重新选择。`;
+  }
+
+  function captureDraft(): DraftSnapshot {
+    const field = textareaRef.current;
+    return {
+      owner: ownerRef.current,
+      target: targetRef.current,
+      targetEpoch: targetEpochRef.current,
+      externalRev: getExternalDraftRevision(),
+      internalRev: internalTextRevRef.current,
+      text: textRef.current,
+      domValue: field?.value ?? textRef.current,
+      selectionStart: field?.selectionStart ?? null,
+      selectionEnd: field?.selectionEnd ?? null,
+      textareaNode: field,
+    };
+  }
+
+  function isDraftCurrent(snapshot: DraftSnapshot, requireFocus: boolean): boolean {
+    if (!isSameActiveTarget(snapshot)) return false;
+    if (composingRef.current) return false;
+    if (getExternalDraftRevision() !== snapshot.externalRev) return false;
+    if (internalTextRevRef.current !== snapshot.internalRev) return false;
+    if (textRef.current !== snapshot.text) return false;
+    const field = textareaRef.current;
+    if (snapshot.textareaNode) {
+      if (
+        field !== snapshot.textareaNode ||
+        !field.isConnected ||
+        field.disabled ||
+        field.closest("[hidden],[inert]")
+      ) {
+        return false;
+      }
+      if (field.value !== snapshot.domValue) return false;
+      if (
+        (snapshot.selectionStart !== null && field.selectionStart !== snapshot.selectionStart) ||
+        (snapshot.selectionEnd !== null && field.selectionEnd !== snapshot.selectionEnd)
+      ) {
+        return false;
+      }
+      if (requireFocus && !hasComposerFocus(field)) return false;
+    }
+    return true;
+  }
+
+  function focusTextareaEnd(nextLength?: number, guard?: FocusApplyGuard) {
+    cancelPendingFocusRaf();
+    const rafId = requestAnimationFrame(() => {
+      if (pendingRafRef.current === rafId) {
+        pendingRafRef.current = null;
+      }
       const field = textareaRef.current;
-      if (!field || !field.isConnected || field.closest("[hidden],[inert]")) return;
+      if (!field || !field.isConnected || field.disabled || field.closest("[hidden],[inert]")) return;
+      if (guard) {
+        if (
+          activeRequestGenRef.current !== guard.reqGen ||
+          !isSameActiveTarget(guard) ||
+          composingRef.current ||
+          getExternalDraftRevision() !== guard.appliedExternalRev ||
+          internalTextRevRef.current !== guard.appliedInternalRev ||
+          (guard.textareaNode && field !== guard.textareaNode) ||
+          field.value !== guard.expectedValue ||
+          (typeof document !== "undefined" && document.activeElement !== field)
+        ) {
+          return;
+        }
+      }
       field.focus({ preventScroll: true });
       const pos = typeof nextLength === "number" ? nextLength : field.value.length;
       field.setSelectionRange(pos, pos);
       setCaret(pos);
     });
+    pendingRafRef.current = rafId;
   }
 
-  function replaceDraftAndFocus(nextValue: string) {
-    onChangeText(nextValue);
+  function replaceDraftAndFocus(nextValue: string, reqGen?: number) {
+    const field = textareaRef.current;
+    const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+    if (field && activeEl !== field && menuRef.current && activeEl && menuRef.current.contains(activeEl)) {
+      field.focus({ preventScroll: true });
+    }
+    const effectiveReqGen = reqGen ?? ++requestGenRef.current;
+    if (reqGen === undefined) {
+      activeRequestGenRef.current = effectiveReqGen;
+      activeRequestKindRef.current = null;
+      inFlightSkillRef.current = null;
+      setPending(false);
+    }
+    expectedAppliedTextRef.current = { reqGen: effectiveReqGen, text: nextValue };
+    onChangeTextRef.current(nextValue);
     setDismissedText(null);
-    focusTextareaEnd(nextValue.length);
+    const guard: FocusApplyGuard = {
+      reqGen: effectiveReqGen,
+      owner: ownerRef.current,
+      target: targetRef.current,
+      targetEpoch: targetEpochRef.current,
+      appliedExternalRev: getExternalDraftRevision(),
+      appliedInternalRev: internalTextRevRef.current,
+      expectedValue: nextValue,
+      textareaNode: field,
+    };
+    focusTextareaEnd(nextValue.length, guard);
   }
 
   async function loadSkillIntoComposer(item: Extract<SlashPaletteItem, { kind: "skill" }>) {
-    if (expandingRef.current) return;
-    const capturedOwner = owner;
-    expandingRef.current = true;
+    if (activeRequestKindRef.current === "command" || activeRequestKindRef.current === "submission") return;
+    const capturedOwner = ownerRef.current;
+    const capturedTarget = targetRef.current;
+    const capturedEpoch = targetEpochRef.current;
+    const capturedExternalRev = getExternalDraftRevision();
+    const capturedInternalRev = internalTextRevRef.current;
+    const existing = inFlightSkillRef.current;
+    if (
+      existing &&
+      activeRequestGenRef.current === existing.gen &&
+      existing.itemId === item.id &&
+      existing.target === capturedTarget &&
+      existing.targetEpoch === capturedEpoch &&
+      existing.externalRev === capturedExternalRev &&
+      existing.internalRev === capturedInternalRev
+    ) {
+      return;
+    }
+
+    const reqGen = ++requestGenRef.current;
+    activeRequestGenRef.current = reqGen;
+    activeRequestKindRef.current = "skill";
+    inFlightSkillRef.current = {
+      gen: reqGen,
+      itemId: item.id,
+      target: capturedTarget,
+      targetEpoch: capturedEpoch,
+      externalRev: capturedExternalRev,
+      internalRev: capturedInternalRev,
+    };
+    cancelPendingFocusRaf();
+    const snapshot = captureDraft();
+
     setPending(true);
+    let applied = false;
     try {
       const verifyInstallation = () => {
         if (item.skill.pkg && !installationIsCurrent(queryClient, item.skill.pkg)) {
@@ -192,17 +480,31 @@ export function useComposerSlash({
       };
       verifyInstallation();
       const draft = await readSkillDraft(item.skill, capturedOwner, "");
-      if (ownerRef.current !== capturedOwner) return;
+      if (!isSameActiveTarget(snapshot)) return;
+      if (requestGenRef.current !== reqGen) return;
+      if (activeRequestGenRef.current !== reqGen || !isDraftCurrent(snapshot, true)) {
+        onNoticeRef.current?.(skippedSkillNotice(item.command));
+        return;
+      }
       verifyInstallation();
-      replaceDraftAndFocus(draft.text);
+      applied = true;
+      replaceDraftAndFocus(draft.text, reqGen);
     } catch (reason) {
-      if (ownerRef.current !== capturedOwner) return;
+      if (activeRequestGenRef.current !== reqGen || !isSameActiveTarget(snapshot)) return;
       if (item.skill.pkg) void refreshInstalledCatalog(queryClient);
       else void locals.refetch();
-      onError(reason instanceof Error ? reason.message : t("无法添加技能。"));
+      onErrorRef.current(reason instanceof Error ? reason.message : t("无法添加技能。"));
     } finally {
-      expandingRef.current = false;
-      setPending(false);
+      if (inFlightSkillRef.current?.gen === reqGen) {
+        inFlightSkillRef.current = null;
+      }
+      if (activeRequestGenRef.current === reqGen) {
+        activeRequestKindRef.current = null;
+        if (!applied) {
+          activeRequestGenRef.current = 0;
+        }
+        setPending(false);
+      }
     }
   }
 
@@ -214,7 +516,7 @@ export function useComposerSlash({
       }
       replaceDraftAndFocus(buildSlashMcpPrompt(item, t));
     } catch (reason) {
-      onError(reason instanceof Error ? reason.message : t("无法添加插件能力。"));
+      onErrorRef.current(reason instanceof Error ? reason.message : t("无法添加插件能力。"));
     }
   }
 
@@ -223,37 +525,62 @@ export function useComposerSlash({
     args: string,
     sourceText: string,
   ) {
-    if (expandingRef.current) return;
+    if (activeRequestKindRef.current === "command" || activeRequestKindRef.current === "submission") return;
     const blocked = canSendReason?.();
     if (blocked) {
-      onError(blocked);
+      onErrorRef.current(blocked);
       return;
     }
-    const capturedOwner = owner;
-    expandingRef.current = true;
+    const capturedOwner = ownerRef.current;
+    const capturedTarget = targetRef.current;
+    const capturedEpoch = targetEpochRef.current;
+    const capturedExternalRev = getExternalDraftRevision();
+    const capturedInternalRev = internalTextRevRef.current;
+    const reqGen = ++requestGenRef.current;
+    activeRequestGenRef.current = reqGen;
+    activeRequestKindRef.current = "command";
+    inFlightSkillRef.current = null;
+    cancelPendingFocusRaf();
     setPending(true);
     try {
       const expanded = await expandSlashCommand(item.command, args, {
         conversationId: capturedOwner || undefined,
         projectId: projectId || undefined,
       });
-      if (ownerRef.current !== capturedOwner) return;
+      if (
+        activeRequestGenRef.current !== reqGen ||
+        !isSameActiveTarget({ owner: capturedOwner, target: capturedTarget, targetEpoch: capturedEpoch }) ||
+        composingRef.current ||
+        getExternalDraftRevision() !== capturedExternalRev ||
+        internalTextRevRef.current !== capturedInternalRev
+      ) {
+        return;
+      }
       const expandedText = expanded.text.trim();
       if (!expandedText) {
         throw Error(t("自定义命令展开结果为空。"));
       }
-      await onSendExpanded(expandedText, sourceText);
+      await onSendExpandedRef.current(expandedText, sourceText);
     } catch (reason) {
-      if (ownerRef.current !== capturedOwner) return;
-      onError(reason instanceof Error ? reason.message : t("无法展开斜杠命令。"));
+      if (
+        activeRequestGenRef.current !== reqGen ||
+        !isSameActiveTarget({ owner: capturedOwner, target: capturedTarget, targetEpoch: capturedEpoch })
+      ) {
+        return;
+      }
+      onErrorRef.current(reason instanceof Error ? reason.message : t("无法展开斜杠命令。"));
     } finally {
-      expandingRef.current = false;
-      setPending(false);
+      if (activeRequestGenRef.current === reqGen) {
+        activeRequestGenRef.current = 0;
+        activeRequestKindRef.current = null;
+        setPending(false);
+      }
     }
   }
 
   function applyItem(item: SlashPaletteItem | undefined, trigger: "enter" | "tab") {
-    if (!item || item.disabled || expandingRef.current) return;
+    if (!item || item.disabled) return;
+    if (activeRequestKindRef.current === "command" || activeRequestKindRef.current === "submission") return;
     if (trigger === "tab") {
       if (item.kind === "builtin" || item.kind === "command") {
         replaceDraftAndFocus(`/${item.command} `);
@@ -268,7 +595,12 @@ export function useComposerSlash({
     }
 
     if (item.kind === "builtin") {
-      onChangeText("");
+      activeRequestGenRef.current = 0;
+      activeRequestKindRef.current = null;
+      inFlightSkillRef.current = null;
+      cancelPendingFocusRaf();
+      setPending(false);
+      onChangeTextRef.current("");
       setDismissedText(null);
       item.onRun();
       return;
@@ -352,6 +684,10 @@ export function useComposerSlash({
       return { kind: "none" };
     }
 
+    // Clicking Send moves focus to the button. The original input, selection
+    // and draft revision still have to match, including across catalog refresh.
+    const snapshot = captureDraft();
+    const catalogGeneration = requestGenRef.current;
     let currentItems = items;
     let matched = parseSlashSubmission(submissionText, currentItems);
 
@@ -364,6 +700,9 @@ export function useComposerSlash({
         externalTools.isFetched ? Promise.resolve(null) : externalTools.refetch(),
         needCatalog ? catalog.retry() : Promise.resolve(null),
       ]);
+      if (requestGenRef.current !== catalogGeneration || !isDraftCurrent(snapshot, false)) {
+        return { kind: "handled", ok: false };
+      }
       const freshCommands = refetchedCommands?.data ?? commandsQuery.commands;
       const freshLocalData = refetchedLocals && !refetchedLocals.error
         ? refetchedLocals.data
@@ -405,10 +744,15 @@ export function useComposerSlash({
     const { item, args } = matched;
     if (item.kind === "builtin") {
       if (item.disabled) {
-        onError(item.disabledReason || t("当前无法执行该指令。"));
+        onErrorRef.current(item.disabledReason || t("当前无法执行该指令。"));
         return { kind: "handled", ok: false };
       }
-      onChangeText("");
+      activeRequestGenRef.current = 0;
+      activeRequestKindRef.current = null;
+      inFlightSkillRef.current = null;
+      cancelPendingFocusRaf();
+      setPending(false);
+      onChangeTextRef.current("");
       setDismissedText(null);
       item.onRun();
       return { kind: "handled", ok: true };
@@ -416,16 +760,20 @@ export function useComposerSlash({
 
     if (guard?.canSend && !guard.canSend()) {
       const reason = guard.blockedReason?.();
-      if (reason) onError(reason);
+      if (reason) onErrorRef.current(reason);
       return { kind: "handled", ok: false };
     }
 
-    if (expandingRef.current) {
+    if (activeRequestKindRef.current === "command" || activeRequestKindRef.current === "submission") {
       return { kind: "handled", ok: false };
     }
 
-    const capturedOwner = owner;
-    expandingRef.current = true;
+    const capturedOwner = snapshot.owner;
+    const reqGen = ++requestGenRef.current;
+    activeRequestGenRef.current = reqGen;
+    activeRequestKindRef.current = "submission";
+    inFlightSkillRef.current = null;
+    cancelPendingFocusRaf();
     setPending(true);
     try {
       if (item.kind === "command") {
@@ -433,7 +781,9 @@ export function useComposerSlash({
           conversationId: capturedOwner || undefined,
           projectId: projectId || undefined,
         });
-        if (ownerRef.current !== capturedOwner) return { kind: "handled", ok: false };
+        if (activeRequestGenRef.current !== reqGen || !isDraftCurrent(snapshot, false)) {
+          return { kind: "handled", ok: false };
+        }
         const expandedText = expanded.text.trim();
         if (!expandedText) {
           throw Error(t("自定义命令展开结果为空。"));
@@ -449,7 +799,9 @@ export function useComposerSlash({
         };
         verifyInstallation();
         const skillDraft = await readSkillDraft(item.skill, capturedOwner, "");
-        if (ownerRef.current !== capturedOwner) return { kind: "handled", ok: false };
+        if (activeRequestGenRef.current !== reqGen || !isDraftCurrent(snapshot, false)) {
+          return { kind: "handled", ok: false };
+        }
         verifyInstallation();
         const combined = args ? `${skillDraft.text}\n\n${args}` : skillDraft.text;
         return { kind: "expanded", text: combined };
@@ -463,16 +815,21 @@ export function useComposerSlash({
       const combined = args ? `${mcpPrompt}\n\n${args}` : mcpPrompt;
       return { kind: "expanded", text: combined };
     } catch (reason) {
-      if (ownerRef.current !== capturedOwner) return { kind: "handled", ok: false };
+      if (activeRequestGenRef.current !== reqGen || !isDraftCurrent(snapshot, false)) {
+        return { kind: "handled", ok: false };
+      }
       if (item.kind === "skill") {
         if (item.skill.pkg) void refreshInstalledCatalog(queryClient);
         else void locals.refetch();
       }
-      onError(reason instanceof Error ? reason.message : t("无法执行斜杠命令。"));
+      onErrorRef.current(reason instanceof Error ? reason.message : t("无法执行斜杠命令。"));
       return { kind: "handled", ok: false };
     } finally {
-      expandingRef.current = false;
-      setPending(false);
+      if (activeRequestGenRef.current === reqGen) {
+        activeRequestGenRef.current = 0;
+        activeRequestKindRef.current = null;
+        setPending(false);
+      }
     }
   }
 
@@ -572,7 +929,7 @@ export function ComposerSlashMenu({
                     role="option"
                     aria-selected={isActive}
                     data-active={isActive || undefined}
-                    disabled={item.disabled || pending}
+                    disabled={item.disabled || (pending && item.kind !== "skill")}
                     title={item.disabled ? item.disabledReason : item.description}
                     className="composer-slash-item"
                     onPointerMove={() => {

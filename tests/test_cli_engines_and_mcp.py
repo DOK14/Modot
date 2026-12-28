@@ -2045,8 +2045,10 @@ class TestRound12CliHardeningAndAgyWarmPool(unittest.TestCase):
 
         pool = AWP.AgyWarmPool(ttl_sec=0.8, max_sessions=2, reap_interval_sec=0.15)
         try:
-            # 1. 第 1 轮冷启动 + 写入 .agents/mcp_config.json
-            lines1 = list(pool.run_turn_stream(
+            # 1. 第 1 轮冷启动：轮次进行中持有 .agents/mcp_config.json 覆盖租约且不污染 Git Diff，
+            #    轮次完成后立刻释放覆盖文件，同时保留空闲暖进程与常驻令牌供第 2 轮复用
+            cfg_path = self.work / ".agents" / "mcp_config.json"
+            stream1 = pool.run_turn_stream(
                 conversation_id="conv-w1",
                 run_id="run-1",
                 prompt="first hello",
@@ -2057,21 +2059,30 @@ class TestRound12CliHardeningAndAgyWarmPool(unittest.TestCase):
                 resume_session_id="",
                 mcp_endpoint="http://127.0.0.1:19999/api/v2/cli-engines/mcp-call",
                 mcp_groups=["core"],
-            ))
-            meta1 = json.loads(lines1[0])
-            self.assertTrue(meta1["_modot_warm"])
-            self.assertFalse(meta1["warmHit"])
-            pid1 = meta1["pid"]
-            self.assertTrue((self.work / ".agents" / "mcp_config.json").is_file())
-            self.assertTrue(pool.owns_mcp_config(self.work))
-            with mock.patch.dict(os.environ, {"HARNESS_GIT": git}):
-                gd = CE.collect_worktree_diff(self.work)
-            self.assertEqual(gd["filesChanged"], 0, msg=f".agents/mcp_config.json 不应污染 Git Diff: {gd}")
+            )
+            try:
+                first_line1 = next(stream1)
+                meta1 = json.loads(first_line1)
+                self.assertTrue(meta1["_modot_warm"])
+                self.assertFalse(meta1["warmHit"])
+                pid1 = meta1["pid"]
+                self.assertTrue(cfg_path.is_file())
+                self.assertTrue(pool.owns_mcp_config(self.work))
+                with mock.patch.dict(os.environ, {"HARNESS_GIT": git}):
+                    gd = CE.collect_worktree_diff(self.work)
+                self.assertEqual(gd["filesChanged"], 0, msg=f".agents/mcp_config.json 不应污染 Git Diff: {gd}")
+                lines1 = [first_line1, *stream1]
+            finally:
+                stream1.close()
+            self.assertFalse(cfg_path.exists())
+            self.assertFalse(pool.owns_mcp_config(self.work))
 
-            # 2. 第 2 轮同指纹续跑 -> 暖命中同一 PID，且常驻令牌 runId 刷新为 run-2
+            # 2. 第 2 轮同指纹续跑 -> 暖命中同一 PID，轮次中重新持有覆盖租约、结束后归还，且常驻令牌 runId 刷新为 run-2
             sess_obj = pool._sessions["conv-w1"]
+            self.assertTrue(sess_obj.is_alive())
             warm_tok = sess_obj.warm_mcp_token
-            lines2 = list(pool.run_turn_stream(
+            self.assertIsNotNone(CE.authorize_mcp_token(warm_tok))
+            stream2 = pool.run_turn_stream(
                 conversation_id="conv-w1",
                 run_id="run-2",
                 prompt="second hello",
@@ -2082,10 +2093,19 @@ class TestRound12CliHardeningAndAgyWarmPool(unittest.TestCase):
                 resume_session_id="agy-warm-sid-1",
                 mcp_endpoint="http://127.0.0.1:19999/api/v2/cli-engines/mcp-call",
                 mcp_groups=["core"],
-            ))
-            meta2 = json.loads(lines2[0])
-            self.assertTrue(meta2["warmHit"])
-            self.assertEqual(meta2["pid"], pid1)
+            )
+            try:
+                first_line2 = next(stream2)
+                meta2 = json.loads(first_line2)
+                self.assertTrue(meta2["warmHit"])
+                self.assertEqual(meta2["pid"], pid1)
+                self.assertTrue(cfg_path.is_file())
+                self.assertTrue(pool.owns_mcp_config(self.work))
+                lines2 = [first_line2, *stream2]
+            finally:
+                stream2.close()
+            self.assertFalse(cfg_path.exists())
+            self.assertFalse(pool.owns_mcp_config(self.work))
             self.assertTrue(any("TURN=2" in ln for ln in lines2))
             self.assertEqual(CE.authorize_mcp_token(warm_tok)["runId"], "run-2")
 
@@ -2368,13 +2388,13 @@ class TestRound12CliHardeningAndAgyWarmPool(unittest.TestCase):
         work_live.mkdir(parents=True, exist_ok=True)
         shim_fs = self._make_py_cli_shim(
             "fake_agy_fs_write",
-            f"import json, time\n"
-            f"from pathlib import Path\n"
-            f"print(json.dumps({{'event': 'init', 'conversation_id': 'sid-fs-1'}}), flush=True)\n"
-            f"time.sleep(0.45)\n"
-            f"(Path({str(work_live)!r}) / 'progress_1.js').write_text('ok1', encoding='utf-8')\n"
-            f"time.sleep(0.55)\n"
-            f"print(json.dumps({{'event': 'result', 'result': {{'conversation_id': 'sid-fs-1', 'status': 'SUCCESS', 'response': 'FS_ALIVE_OK'}}}}), flush=True)\n",
+            "import json, time\n"
+            "from pathlib import Path\n"
+            "print(json.dumps({'event': 'init', 'conversation_id': 'sid-fs-1'}), flush=True)\n"
+            "time.sleep(0.55)\n"
+            "(Path('progress_1.js')).write_text('ok1', encoding='utf-8')\n"
+            "time.sleep(0.75)\n"
+            "print(json.dumps({'event': 'result', 'result': {'conversation_id': 'sid-fs-1', 'status': 'SUCCESS', 'response': 'FS_ALIVE_OK'}}), flush=True)\n",
         )
         ir_events = []
         with mock.patch.object(CE, "detect_executable", return_value=(str(shim_fs), True)):
@@ -2385,7 +2405,7 @@ class TestRound12CliHardeningAndAgyWarmPool(unittest.TestCase):
                 conversation_id="c-fs",
                 run_id="r-fs",
                 on_ir=ir_events.append,
-                timeout_sec=0.75,
+                timeout_sec=1.1,
                 wait_timeout_sec=4.0,
             )
         self.assertTrue(res_fs.get("ok"), msg=str(res_fs))

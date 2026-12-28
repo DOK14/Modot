@@ -5,13 +5,140 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sqlite3
 import sys
+import threading
+import time
 import uuid
 from pathlib import Path
 
 from .. import event_index as EI
 from ..filelock import FileLock
 from ..windows_paths import io_path
+
+
+_SHUTDOWN_STOP_LOCK = threading.RLock()
+
+
+def _has_active_owned_resources(sv) -> bool:
+    """Return True when this backend still holds any unstopped owned resource requiring shutdown cleanup."""
+    wb = _wb()
+    if getattr(wb, "_processes", None):
+        return True
+    for d in list(getattr(wb, "_debuggers", {}).values()):
+        if getattr(d, "closed", False):
+            continue
+        proc = getattr(d, "p", None)
+        if proc is not None and hasattr(proc, "poll") and proc.poll() is not None:
+            continue
+        if proc is not None:
+            return True
+    try:
+        from .. import check_sessions, delegations, project_processes, repository_import, subtasks
+
+        if any(not job.cancel.is_set() for job in check_sessions.owned_jobs()):
+            return True
+        if any(not job.cancel.is_set() for job in project_processes.owned_jobs()):
+            return True
+        if getattr(subtasks, "_workers", None):
+            return True
+        if getattr(delegations, "_controllers", None):
+            return True
+        with repository_import._LOCK:
+            if any(not stop.is_set() for stop in repository_import._IMPORTS.values()):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def stop_owned_resources(sv) -> dict:
+    """Idempotently stop all backend-owned tasks, processes, debuggers, scheduler, and warm pools.
+
+    Always acquires workbench._lock before _SHUTDOWN_STOP_LOCK to prevent ABBA lock-order
+    inversions across concurrent lifecycle and server-shutdown paths. Never waits on its own
+    thread inside workbench._lock and never signals recovered bare PIDs.
+    """
+    wb = _wb()
+    with wb._lock, _SHUTDOWN_STOP_LOCK:
+        from .. import conversation_recovery
+
+        conversation_recovery.before_shutdown(sv)
+        scheduler = getattr(sv, "SCHEDULED_TASKS", None)
+        if scheduler:
+            scheduler.stop()
+        from .. import delegations
+
+        delegations.stop_all()
+        from ..subtasks import stop_owned
+
+        stop_owned(sv)
+        from ..repository_import import stop_owned as stop_repository_imports
+        from ..check_sessions import owned_jobs
+        from .. import project_processes
+
+        stop_repository_imports()
+        for job in owned_jobs():
+            job.cancel.set()
+        for job in project_processes.owned_jobs():
+            job.cancel.set()
+        # Only handles owned by this backend are signalled; recovered PIDs are never killed.
+        for ident in list(wb._processes):
+            try:
+                wb.stop_process(ident)
+            except (wb.Problem, OSError):
+                pass
+        for d in list(wb._debuggers.values()):
+            if getattr(d, "closed", False):
+                continue
+            try:
+                d.close()
+            except Exception:
+                pass
+        try:
+            from .. import cli_warm_pool as _cwp_lifecycle
+
+            _cwp_lifecycle.shutdown_all()
+        except Exception:
+            pass
+        mark_done = getattr(sv, "_mark_owned_cleanup_done", None)
+        if callable(mark_done):
+            mark_done()
+    return {"stopRequested": True}
+
+
+def drain_owned_resources(sv, *, timeout: float = 8.0) -> dict:
+    """Wait outside workbench._lock for owned processes/checks/commands to finish settling receipts."""
+    wb = _wb()
+    from .. import check_sessions, project_processes, verification_workspace
+
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while (
+        wb._processes
+        or check_sessions.owned_jobs(include_finalizing=True)
+        or project_processes.owned_jobs()
+    ) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    pending_processes = list(wb._processes) + [job.id for job in project_processes.owned_jobs()]
+    pending_checks = [job.operation_id for job in check_sessions.owned_jobs(include_finalizing=True)]
+    receipt_read_error = None
+    try:
+        pending_checks = list(dict.fromkeys(pending_checks + check_sessions.unpublished_receipt_ids()))
+    except (wb.Problem, OSError, sqlite3.Error) as error:
+        receipt_read_error = str(getattr(error, "message", error))
+    try:
+        verification_workspace.cleanup()
+    except Exception:
+        pass
+    complete = not (pending_processes or pending_checks) and receipt_read_error is None
+    reply = dict(
+        ok=complete,
+        pendingProcessReceipts=pending_processes,
+        pendingCheckReceipts=pending_checks,
+    )
+    if receipt_read_error is not None:
+        reply["checkReceiptReadError"] = receipt_read_error
+    return reply
 
 
 def _wb():
@@ -220,40 +347,11 @@ def _host_lifecycle_route(method, parts, q, b, sv):
             return 200, _wb().lifecycle(sv)
         if b.get("confirm") is not True:
             raise _wb().Problem("confirmation", "需要明确结束工作台进程")
-        from .. import conversation_recovery
-        conversation_recovery.before_shutdown(sv)
-        scheduler = getattr(sv, "SCHEDULED_TASKS", None)
-        if scheduler:
-            scheduler.stop()
-        from .. import delegations
-
-        delegations.stop_all()
-        from ..subtasks import stop_owned
-
-        stop_owned(sv)
-        from ..repository_import import stop_owned as stop_repository_imports
-        from ..check_sessions import owned_jobs
-        from .. import project_processes
-
-        stop_repository_imports()
-        for job in owned_jobs():
-            job.cancel.set()
-        for job in project_processes.owned_jobs():
-            job.cancel.set()
-        # Only handles owned by this backend are signalled; recovered PIDs are never killed.
-        for ident in list(_wb()._processes):
-            try:
-                _wb().stop_process(ident)
-            except (_wb().Problem, OSError):
-                pass
-        for d in list(_wb()._debuggers.values()):
-            d.close()
-        try:
-            from .. import cli_warm_pool as _cwp_lifecycle
-            _cwp_lifecycle.shutdown_all()
-        except Exception:
-            pass
-        return 200, {"stopRequested": True}
+        if b.get("shutdownServer") is True:
+            mark = getattr(sv, "_mark_shutting_down", None)
+            if callable(mark):
+                mark()
+        return 200, stop_owned_resources(sv)
     return None
 
 

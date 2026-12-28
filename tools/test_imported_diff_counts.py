@@ -467,7 +467,10 @@ class ChangeHistoryRangesAndRewindImportedTests(ConversationFixture, unittest.Te
             files_diff=turn_diff["changes"],
         )
         (run_dir / "events.jsonl").write_text(
-            json.dumps({"seq": 1, "run_id": "run-rw-1", "act": "user", "text": "import files"}, ensure_ascii=False) + "\n",
+            json.dumps({"seq": 1, "run_id": "run-rw-1", "act": "user", "text": "import files"}, ensure_ascii=False) + "\n"
+            # An old mtime by itself is not evidence that the CLI imported this file.
+            + json.dumps({"seq": 2, "run_id": "run-rw-1", "act": "tool", "tool": "import_file",
+                          "kind": "edit", "args": {"path": imp.name}, "state": "completed", "ok": True}) + "\n",
             encoding="utf-8",
         )
 
@@ -766,12 +769,20 @@ class ChangeHistoryRangesAndRewindImportedTests(ConversationFixture, unittest.Te
 
         # Turn 2 edits calc.py
         TR.capture_turn_checkpoint(run_dir, "run-t2", [repo], conversation_id=cid)
+        before2 = WD.snapshot_workspace_files(repo)
         orig_calc = (repo / "calc.py").read_text(encoding="utf-8")
         (repo / "calc.py").write_text(orig_calc + "# turn 2 edit\n", encoding="utf-8")
+        after2 = WD.snapshot_workspace_files(repo, reference=before2)
+        H.record_external_cli_changes(
+            cid, self.r, self.ws, run_id="run-t2", action_id="act-t2", engine="agy",
+            files_diff=WD.diff_workspace_snapshots(before2, after2, repo)["changes"],
+        )
         (run_dir / "events.jsonl").write_text(
             json.dumps({"seq": 1, "run_id": "run-t1", "act": "user", "text": "import"}, ensure_ascii=False) + "\n"
             + json.dumps({"seq": 2, "run_id": "run-t1", "act": "end", "status": "success"}, ensure_ascii=False) + "\n"
-            + json.dumps({"seq": 3, "run_id": "run-t2", "act": "user", "text": "edit calc"}, ensure_ascii=False) + "\n",
+            + json.dumps({"seq": 3, "run_id": "run-t2", "act": "user", "text": "edit calc"}, ensure_ascii=False) + "\n"
+            + json.dumps({"seq": 4, "run_id": "run-t2", "act": "tool", "tool": "edit_file",
+                          "kind": "edit", "args": {"path": "calc.py"}, "state": "completed", "ok": True}) + "\n",
             encoding="utf-8",
         )
 

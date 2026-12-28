@@ -60,7 +60,7 @@ obj('ContextDelivery','status',status={'enum':['confirmed','unconfirmed']},evide
 obj('ContextEvidenceSource','runId role',runId=S,role=S,checkpointId=S,messageIndex=N,contentField=NULL_S,snapshotId=S,actionId=S)
 obj('ContextEvidencePage','kind source text nextOffset hasMore version',kind={'enum':['checkpoint_message','tool_result']},source=ref('ContextEvidenceSource'),text=S,nextOffset=N,hasMore=B,version=S)
 obj('ContextRequestParameters','protocol',protocol=S,reasoningEffort=S,thinkingMode=S,thinkingLevel=S,thinkingBudget=N,maxOutputTokens=N)
-obj('ContextSnapshot','id runId role at state model requestVersion systemVersion messageCount sources results preferences',id=S,runId=S,role=S,at=N,state=S,model=ref('ContextModel'),requestVersion=S,systemVersion=S,messageCount=N,sources=array(ref('ContextSource')),results=array(ref('ContextSource')),preferences=ref('ContextPreferences'),notice=S,resourceScope={'type':'object'},toolNames=array(S),omittedResults=N,capacity=ref('ContextCapacity'),checkpointId=NULL_S,delivery=ref('ContextDelivery'),requestParameters=ref('ContextRequestParameters'),continuationMode=S,promptTokens=N,cacheHitTokens=N,cacheHitRate=N)
+obj('ContextSnapshot','id runId role at state model requestVersion systemVersion messageCount sources results preferences',id=S,runId=S,role=S,at=N,state=S,model=ref('ContextModel'),requestVersion=S,systemVersion=S,messageCount=N,sources=array(ref('ContextSource')),results=array(ref('ContextSource')),preferences=ref('ContextPreferences'),notice=S,resourceScope={'type':'object'},toolNames=array(S),omittedResults=N,capacity=ref('ContextCapacity'),checkpointId=NULL_S,delivery=ref('ContextDelivery'),requestParameters=ref('ContextRequestParameters'),continuationMode=S,promptTokens=N,cacheHitTokens=N,cacheHitRate=N,engineKind=S,cliEngine=S,contextWindowSource=S,outputTokens=N,reasoningTokens=N)
 obj('ContextManualCompactResult','ok compacted prunedToolResults savedBytes estimatedSavedTokens scheduledSummary note',ok=B,compacted=B,prunedToolResults=N,savedBytes=N,estimatedSavedTokens=N,scheduledSummary=B,note=S)
 obj('ContextView','snapshot snapshots preferences authority managementNotice offset hasMore totalSnapshots',snapshot={'anyOf':[ref('ContextSnapshot'),{'type':'null'}]},snapshots=array(ref('ContextChoice')),preferences=ref('ContextPreferences'),authority={'type':'object'},managementNotice=S,offset=N,hasMore=B,totalSnapshots=N,preferenceChanges=array({"type":"object"}),checkpoints=array(ref('ContextCheckpoint')),checkpointOffset=N,checkpointsHasMore=B,totalCheckpoints=N)
 obj('ExecutionConfig','revision crew maxTurns modelCalls charter', revision=N,crew={'enum':['l0','l4']},maxTurns=N,modelCalls=N,charter={'enum':['legacy','off']},contextLimit=N,compactThresholdPercent=N,parallelRoles={'type':'boolean'},backgroundPlanner={'type':'boolean'},workerContinuation={'enum':['parent-run','manual','wake']},purpose={'enum':['execute','delegation_draft']},delegationId=NULL_S,subtaskId=NULL_S)
@@ -192,6 +192,15 @@ obj(
     files=array({"type": "object", "properties": {"status": S, "path": S}, "required": ["status", "path"]}),
 )
 obj(
+    "ScheduledWaiting",
+    "planId",
+    planId=S,
+    runId=NULL_S,
+    activeRunId=NULL_S,
+    reasonCode=NULL_S,
+    reason=NULL_S,
+)
+obj(
     "Conversation",
     "id title workspaceId projectId",
     id=S,
@@ -199,6 +208,7 @@ obj(
     workspaceId={"type": "null"},
     projectId=NULL_S,
     scheduledPlanId=S,
+    scheduledWaiting={"anyOf": [ref("ScheduledWaiting"), {"type": "null"}]},
     archived=B,
     deletionPending=B,
     pinned=B,
@@ -491,6 +501,72 @@ obj(
     version=ref("ArtifactVersion"),
 )
 SCHEMA["$defs"]["EventRow"]["additionalProperties"] = True
+obj(
+    "ThreadEventsPage",
+    "events total",
+    events=array(ref("EventRow")),
+    total={"type": "integer", "minimum": 0},
+    generation=S,
+    next_offset={"type": "integer"},
+    has_more=B,
+    next_after=N,
+    first=N,
+    gap=B,
+    gapCount={"type": "integer", "minimum": 0},
+    sequenceConflicts={"type": "integer", "minimum": 0},
+    catchingUp=B,
+    historyNotice=S,
+    pageClipped=B,
+    returnedBytes={"type": "integer", "minimum": 0},
+    malformedCount={"type": "integer", "minimum": 0},
+    oversizedCount={"type": "integer", "minimum": 0},
+    verificationPending=B,
+)
+obj(
+    "RewindConflictItem",
+    "path",
+    path=S,
+    rel=S,
+    root=S,
+    reason=S,
+    detail=S,
+)
+obj(
+    "RewindFileRollback",
+    "status restored removed skipped warnings",
+    status={"enum": ["rolled_back", "no_changes", "no_checkpoint", "partial"]},
+    restored=array(S),
+    removed=array(S),
+    skipped=array(S),
+    warnings=array(S),
+    conflicts=array(ref("RewindConflictItem")),
+)
+obj(
+    "RewindReply",
+    "ok",
+    ok={"const": True},
+    rewindId=S,
+    restoredText=S,
+    restoredAttachments=array({"anyOf": [S, {"type": "object"}]}),
+    generation=S,
+    remainingTurns={"type": "integer", "minimum": 0},
+    stoppedRunning=B,
+    cliSessionReset=B,
+    cancelledQueued=B,
+    fileRollback=ref("RewindFileRollback"),
+)
+obj(
+    "RewindUndoReply",
+    "ok rewindId",
+    ok={"const": True},
+    rewindId=S,
+    generation=S,
+    restoredFiles=array(S),
+    warnings=array(S),
+    partial=B,
+    retryable=B,
+    conflicts=array(ref("RewindConflictItem")),
+)
 obj(
     "DebugFrame",
     "id name line",

@@ -218,6 +218,7 @@ class WorkBuddyAdapter(CliEngineAdapter):
     def __init__(self) -> None:
         self._streamed_thinking = False
         self._streamed_text = False
+        self._current_message_id = ""
 
     def build_command(
         self,
@@ -237,6 +238,7 @@ class WorkBuddyAdapter(CliEngineAdapter):
     ) -> tuple[list[str], str | None]:
         self._streamed_thinking = False
         self._streamed_text = False
+        self._current_message_id = ""
         # 启用 --verbose --include-partial-messages 以实时流出 thinking_delta / text_delta（光学眼可读思考过程）
         argv = [exe_path, "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
         if resume_session_id:
@@ -299,6 +301,18 @@ class WorkBuddyAdapter(CliEngineAdapter):
         if etype == "stream_event" and isinstance(obj.get("event"), dict):
             se = obj["event"]
             se_type = str(se.get("type") or "").lower()
+            if se_type == "message_start":
+                se_msg = se.get("message") if isinstance(se.get("message"), dict) else {}
+                mid = str(se_msg.get("id") or obj.get("message_id") or obj.get("messageId") or "").strip()
+                if mid:
+                    self._current_message_id = mid
+                return events
+            if se_type == "message_stop":
+                mid = str(se.get("message_id") or obj.get("message_id") or self._current_message_id or "").strip()
+                if mid:
+                    events.append(ir_message("", delta=False, message_id=mid, mode="final", completed=True, stage="message_stop"))
+                self._current_message_id = ""
+                return events
             if se_type == "content_block_delta" and isinstance(se.get("delta"), dict):
                 delta_obj = se["delta"]
                 d_type = str(delta_obj.get("type") or "").lower()
@@ -307,14 +321,34 @@ class WorkBuddyAdapter(CliEngineAdapter):
                     events.append(ir_thought(str(delta_obj["thinking"]), delta=True))
                 elif d_type == "text_delta" and delta_obj.get("text"):
                     self._streamed_text = True
-                    events.append(ir_message(str(delta_obj["text"]), delta=True))
+                    mid = str(se.get("message_id") or obj.get("message_id") or self._current_message_id or "").strip()
+                    seq_v = se.get("seq") if se.get("seq") is not None else obj.get("seq")
+                    events.append(ir_message(
+                        str(delta_obj["text"]),
+                        delta=True,
+                        message_id=mid,
+                        mode="delta",
+                        completed=False,
+                        stage="stream_delta",
+                        seq=seq_v,
+                    ))
             return events
         if etype == "assistant" and isinstance(obj.get("message"), dict):
             msg_obj = obj["message"]
+            mid = str(msg_obj.get("id") or obj.get("message_id") or obj.get("messageId") or self._current_message_id or "").strip()
+            sub_low = str(obj.get("subtype") or "").strip().lower()
+            mode_hint = str(obj.get("mode") or "").strip().lower()
+            is_snap = bool(obj.get("partial") is True or sub_low in {"partial", "snapshot"} or mode_hint == "snapshot")
+            msg_mode = "snapshot" if is_snap else "final"
+            msg_completed = not is_snap
+            seq_v = obj.get("seq")
             content = msg_obj.get("content")
             msg_usage = msg_obj.get("usage") if isinstance(msg_obj.get("usage"), dict) else {}
             zero_out = int(msg_usage.get("output_tokens") or 0) == 0 and msg_obj.get("stop_reason") is None
             if isinstance(content, list):
+                # 同一帧的 text 块共同组成一份快照，不能逐块替换同一个 messageId。
+                text_parts: list[str] = []
+                text_pos = 0
                 for blk in content:
                     if not isinstance(blk, dict):
                         continue
@@ -329,8 +363,11 @@ class WorkBuddyAdapter(CliEngineAdapter):
                             record_workbuddy_auth_failure(txt_val)
                             events.append(ir_attention(friendly, level="error"))
                         else:
-                            events.append(ir_message(txt_val, delta=False))
+                            if not text_parts:
+                                text_pos = len(events)
+                            text_parts.append(txt_val)
                     elif bt == "tool_use":
+                        self._current_message_id = ""
                         tname = str(blk.get("name") or "tool")
                         inp = blk.get("input") if isinstance(blk.get("input"), dict) else None
                         events.append(ir_step(
@@ -342,6 +379,11 @@ class WorkBuddyAdapter(CliEngineAdapter):
                             tool=tname,
                             args=inp,
                         ))
+                if text_parts:
+                    events.insert(text_pos, ir_message(
+                        "".join(text_parts), delta=False, message_id=mid, mode=msg_mode,
+                        completed=msg_completed, stage="assistant", seq=seq_v,
+                    ))
                 if events:
                     return events
         if etype == "user" and isinstance(obj.get("message"), dict):
@@ -448,9 +490,23 @@ class WorkBuddyAdapter(CliEngineAdapter):
                 return events
             if etype == "result":
                 clear_workbuddy_auth_failure()
-            txt = obj.get("text") or obj.get("result") or obj.get("content") or ""
+            mid = str(obj.get("message_id") or obj.get("messageId") or obj.get("id") or "").strip()
+            mode_hint = str(obj.get("mode") or "").strip().lower()
+            is_delta = (etype == "text") or ("delta" in obj) or (sub_low == "delta") or (mode_hint == "delta")
+            is_snap = (not is_delta) and (obj.get("partial") is True or sub_low in {"partial", "snapshot"} or mode_hint == "snapshot")
+            txt = obj.get("delta") if ("delta" in obj and obj.get("delta") is not None) else (obj.get("text") or obj.get("result") or obj.get("content") or "")
             if txt:
-                events.append(ir_message(str(txt), delta=(etype == "text")))
+                if is_delta:
+                    self._streamed_text = True
+                events.append(ir_message(
+                    str(txt),
+                    delta=is_delta,
+                    message_id=mid,
+                    mode=("delta" if is_delta else ("snapshot" if is_snap else "final")),
+                    completed=(False if (is_delta or is_snap) else True),
+                    stage=("turn_result" if etype == "result" else etype),
+                    seq=obj.get("seq"),
+                ))
             usage = obj.get("usage") if isinstance(obj.get("usage"), dict) else None
             model_usage = obj.get("modelUsage") if isinstance(obj.get("modelUsage"), dict) else None
             mu_entry: dict[str, Any] = {}
