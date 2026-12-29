@@ -78,7 +78,7 @@ const STARTER_CARDS: ReadonlyArray<{
   },
 ];
 
-export function NewConversationHome({ draft, text, projects, heading, blockedReason, sendBlocked, busy, error, onDismissError, pendingMessage, onChange, onText, onConfirm, onReturn, onNewProject, addMenu, slashMenu, slashOpen, slashListboxId, slashActiveOptionId, onSlashKeyDown, onSlashCaretChange, canSubmitSlashBuiltin, composerInputRef, composerComposingRef, attachments, hasAttachments, onFiles, onPasteText, permissions, model, children }: {
+export function NewConversationHome({ draft, text, projects, heading, blockedReason, sendBlocked, busy, error, onDismissError, pendingMessage, onChange, onText, onConfirm, onReturn, onNewProject, addMenu, slashMenu, slashOpen, slashListboxId, slashActiveOptionId, onSlashKeyDown, onSlashCaretChange, canSubmitSlashBuiltin, composerInputRef, composerComposingRef, attachments, hasAttachments, onFiles, onPasteText, permissions, model, voiceControl, children }: {
   draft: SetupDraft;
   text: string;
   projects: readonly Project[];
@@ -110,6 +110,7 @@ export function NewConversationHome({ draft, text, projects, heading, blockedRea
   onPasteText?: (text: string, range: { start: number; end: number }, html?: string) => boolean;
   permissions: ReactNode;
   model: ReactNode;
+  voiceControl?: ReactNode;
   children?: ReactNode;
 }) {
   const { t } = useUiLanguage();
@@ -299,6 +300,7 @@ export function NewConversationHome({ draft, text, projects, heading, blockedRea
             {addMenu}
             {permissions}
             {model}
+            {voiceControl}
             <button type="button" className="new-conversation-confirm" disabled={busy || !!blockedReason}
               title={draft.attempt ? undefined : t("创建会话并保留草稿")}
               aria-describedby={feedback ? "new-conversation-feedback" : undefined}

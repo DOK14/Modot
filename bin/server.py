@@ -46,12 +46,15 @@ from __future__ import annotations
 
 import argparse
 import base64
+from datetime import datetime, timezone
+import email.parser
 import hashlib
 import json
 import logging
 import os
 import re
 import select
+import shlex
 import shutil
 import signal
 import socket
@@ -61,7 +64,9 @@ import tempfile
 import threading
 import time
 import uuid
+import urllib.error
 import urllib.parse
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -118,6 +123,769 @@ SKILL_ARCHIVE_LIMIT = 30 * 1024 * 1024
 SKILL_ARCHIVE_JSON_LIMIT = 4 * ((SKILL_ARCHIVE_LIMIT + 2) // 3) + 4096
 SKILL_INSTALL_ROUTE = "/api/v2/skills/install"
 SKILL_REMOVE_ROUTE = "/api/v2/skills/remove"
+
+VOICE_AUDIO_MAX_BYTES = 16 * 1024 * 1024
+VOICE_TRANSCRIBE_JSON_LIMIT = 4 * ((VOICE_AUDIO_MAX_BYTES + 2) // 3) + 65536
+VOICE_TRANSCRIBE_MULTIPART_LIMIT = VOICE_AUDIO_MAX_BYTES + 262144
+VOICE_TRANSCRIBE_ROUTE = "/api/v2/voice/transcribe"
+ONBOARDING_STATUS_ROUTE = "/api/v2/onboarding/status"
+ONBOARDING_COMPLETE_ROUTE = "/api/v2/onboarding/complete"
+
+_VOICE_MIME_TO_EXT: dict[str, str] = {
+    "audio/webm": ".webm",
+    "video/webm": ".webm",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/wave": ".wav",
+    "audio/mpeg": ".mp3",
+    "audio/mp3": ".mp3",
+    "audio/mp4": ".m4a",
+    "audio/m4a": ".m4a",
+    "audio/x-m4a": ".m4a",
+    "audio/ogg": ".ogg",
+    "audio/opus": ".ogg",
+    "audio/flac": ".flac",
+    "audio/aac": ".aac",
+    "application/octet-stream": ".webm",
+}
+
+ONBOARDING_STARTER_TASKS: tuple[dict[str, str], ...] = (
+    {
+        "id": "workspace_tour",
+        "titleZh": "认识当前工作环境",
+        "titleEn": "Inspect your workspace",
+        "summaryZh": "检查目录结构、可用工具与关键文件，3 分钟快速上手。",
+        "summaryEn": "Inspect directory layout, available tools, and key files in minutes.",
+        "promptZh": "请帮我快速概览当前工作目录的结构、常用开发工具以及可以立刻开始的下一步建议。",
+        "promptEn": "Please give me a concise overview of the current working directory, available tools, and recommended next steps.",
+    },
+    {
+        "id": "repo_health",
+        "titleZh": "体检项目改动与风险",
+        "titleEn": "Review recent changes & risks",
+        "summaryZh": "梳理近期代码状态、待办事项与潜在隐患并列出清单。",
+        "summaryEn": "Summarize recent changes, open risks, and a prioritized checklist.",
+        "promptZh": "请检查当前目录（若是 Git 仓库则查看最近状态与改动），总结核心模块职责并列出优先级最高的 3 条改进建议。",
+        "promptEn": "Inspect the current folder (and git status/recent diffs if it is a git repo), summarize the core modules, and list the top 3 improvements.",
+    },
+    {
+        "id": "quick_script",
+        "titleZh": "写一个可验证的小工具",
+        "titleEn": "Build & verify a quick utility",
+        "summaryZh": "生成一个自包含脚本并附上运行与自测命令。",
+        "summaryEn": "Create a self-contained helper script with a verification command.",
+        "promptZh": "请用 Python 写一个轻量的本地目录统计小脚本（按文件类型统计数量与体积），并运行一次验证结果。",
+        "promptEn": "Write a lightweight Python utility script that summarizes file counts and sizes by extension in the working directory, then run it to verify.",
+    },
+)
+
+
+def _voice_mime_to_ext(raw_mime: str) -> tuple[str, str]:
+    base = str(raw_mime or "").split(";", 1)[0].strip().lower()
+    if base in _VOICE_MIME_TO_EXT:
+        return base, _VOICE_MIME_TO_EXT[base]
+    return "audio/webm", ".webm"
+
+
+def _sanitize_voice_language(raw: object) -> str:
+    val = str(raw or "").strip()
+    if not val or val.lower() == "auto":
+        return ""
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,23}", val):
+        return val
+    return ""
+
+
+def _redact_secret_text(text: str, *secrets: str) -> str:
+    out = str(text or "")
+    for sec in secrets:
+        s = str(sec or "").strip()
+        if len(s) >= 6:
+            out = out.replace(s, "[REDACTED]")
+    try:
+        from loop.evidence_redaction import redact as _redact_ev
+        out = _redact_ev(out)
+    except Exception:
+        pass
+    return out
+
+
+def _read_voice_stt_file() -> dict:
+    cfg = _read_json(P.data_root() / "voice_stt.json", {})
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def _resolve_voice_stt_provider() -> dict | None:
+    file_cfg = _read_voice_stt_file()
+    env_url = (os.environ.get("HARNESS_STT_BASE_URL") or "").strip()
+    env_key = (os.environ.get("HARNESS_STT_API_KEY") or "").strip()
+    env_model = (os.environ.get("HARNESS_STT_MODEL") or "").strip()
+    file_url = str(file_cfg.get("baseUrl") or file_cfg.get("base_url") or "").strip()
+    file_key = str(file_cfg.get("apiKey") or file_cfg.get("api_key") or "").strip()
+    file_model = str(file_cfg.get("model") or "").strip()
+
+    stt_url = env_url or file_url
+    stt_key = env_key or file_key
+    stt_model = env_model or file_model or "whisper-1"
+
+    if stt_url:
+        if not (stt_url.startswith("http://") or stt_url.startswith("https://")):
+            return {"invalid": True, "error": "HARNESS_STT_BASE_URL 必须以 http:// 或 https:// 开头"}
+        return {"base_url": stt_url, "api_key": stt_key, "model": stt_model, "explicit": True}
+
+    if stt_key:
+        fallback_url = "https://api.openai.com/v1"
+        try:
+            from loop import models as _MD
+            resolved = _MD.resolve("main")
+            cand = str(resolved.get("base_url") or "").strip()
+            host = (urllib.parse.urlsplit(cand).hostname or "").lower()
+            if (cand.startswith("http://") or cand.startswith("https://")) and not host.endswith("anthropic.com"):
+                fallback_url = cand
+        except Exception:
+            pass
+        return {"base_url": fallback_url, "api_key": stt_key, "model": stt_model, "explicit": True}
+
+    try:
+        from loop import models as _MD
+        resolved = _MD.resolve("main")
+        cand_url = str(resolved.get("base_url") or "").strip()
+        cand_key = str(resolved.get("api_key") or "").strip()
+        host = (urllib.parse.urlsplit(cand_url).hostname or "").lower()
+        if (
+            cand_url
+            and cand_key
+            and (cand_url.startswith("http://") or cand_url.startswith("https://"))
+            and not host.endswith("anthropic.com")
+        ):
+            return {"base_url": cand_url, "api_key": cand_key, "model": stt_model, "explicit": False}
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_local_stt_cmd() -> list[str]:
+    file_cfg = _read_voice_stt_file()
+    raw = (os.environ.get("HARNESS_LOCAL_STT_CMD") or "").strip()
+    if not raw:
+        raw_cfg = file_cfg.get("localCmd") or file_cfg.get("local_cmd")
+        if isinstance(raw_cfg, list):
+            parts = [str(item).strip() for item in raw_cfg if isinstance(item, str) and str(item).strip()]
+            if any("\x00" in p or "\r" in p or "\n" in p for p in parts):
+                return []
+            return parts
+        raw = str(raw_cfg or "").strip()
+    if not raw:
+        return []
+    if raw.startswith("["):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return []
+        if not isinstance(parsed, list):
+            return []
+        parts = [str(item).strip() for item in parsed if isinstance(item, str) and str(item).strip()]
+        if any("\x00" in p or "\r" in p or "\n" in p for p in parts):
+            return []
+        return parts
+    try:
+        tokens = shlex.split(raw, posix=(os.name != "nt"))
+    except ValueError:
+        return []
+    cleaned: list[str] = []
+    for tok in tokens:
+        t = tok.strip()
+        if len(t) >= 2 and ((t[0] == '"' and t[-1] == '"') or (t[0] == "'" and t[-1] == "'")):
+            t = t[1:-1]
+        if not t or "\x00" in t or "\r" in t or "\n" in t:
+            continue
+        cleaned.append(t)
+    return cleaned
+
+
+def _voice_stt_timeout(env_name: str, default: float = 45.0) -> float:
+    raw = (os.environ.get(env_name) or "").strip()
+    try:
+        val = float(raw) if raw else default
+    except ValueError:
+        val = default
+    return max(5.0, min(120.0, val))
+
+
+def _build_stt_multipart(
+    audio_bytes: bytes,
+    *,
+    mime_type: str,
+    ext: str,
+    model: str,
+    language: str,
+) -> tuple[bytes, str]:
+    boundary = "----ModotVoiceBoundary" + uuid.uuid4().hex
+    parts: list[bytes] = []
+
+    def _add_field(name: str, value: str) -> None:
+        parts.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+                f"{value}\r\n"
+            ).encode("utf-8")
+        )
+
+    _add_field("model", model)
+    _add_field("response_format", "json")
+    if language:
+        _add_field("language", language)
+
+    safe_ext = ext if re.fullmatch(r"\.[a-z0-9]{1,8}", ext) else ".webm"
+    parts.append(
+        (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="dictation{safe_ext}"\r\n'
+            f"Content-Type: {mime_type}\r\n\r\n"
+        ).encode("utf-8")
+        + audio_bytes
+        + b"\r\n"
+    )
+    parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+def _transcribe_via_openai_compat(
+    audio_bytes: bytes,
+    *,
+    mime_type: str,
+    ext: str,
+    language: str,
+    cfg: dict,
+) -> tuple[int, dict, bool]:
+    """Send audio to an OpenAI-compatible /audio/transcriptions endpoint.
+
+    Returns (http_status, payload_dict, endpoint_unsupported_flag).
+    """
+    started = time.monotonic()
+    base = str(cfg.get("base_url") or "").strip().rstrip("/")
+    for suffix in ("/chat/completions", "/responses", "/messages"):
+        if base.endswith(suffix):
+            base = base[:-len(suffix)].rstrip("/")
+            break
+    endpoint = base if base.endswith("/audio/transcriptions") else (base + "/audio/transcriptions")
+    api_key = str(cfg.get("api_key") or "").strip()
+    model = str(cfg.get("model") or "whisper-1").strip() or "whisper-1"
+
+    body_bytes, content_type = _build_stt_multipart(
+        audio_bytes,
+        mime_type=mime_type,
+        ext=ext,
+        model=model,
+        language=language,
+    )
+    headers = {
+        "Content-Type": content_type,
+        "Accept": "application/json",
+        "User-Agent": "Modot-Voice/1",
+    }
+    if api_key:
+        headers["Authorization"] = "Bearer " + api_key
+
+    req = urllib.request.Request(endpoint, data=body_bytes, headers=headers, method="POST")
+    timeout_sec = _voice_stt_timeout("HARNESS_STT_TIMEOUT", 45.0)
+    host = (urllib.parse.urlsplit(endpoint).hostname or "").lower()
+    opener = (
+        urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        if host in ("127.0.0.1", "localhost", "::1")
+        else urllib.request.build_opener()
+    )
+    try:
+        with opener.open(req, timeout=timeout_sec) as resp:
+            raw = resp.read(2 * 1024 * 1024)
+            decoded = raw.decode("utf-8", "replace").strip()
+    except urllib.error.HTTPError as err:
+        try:
+            err_raw = err.read(2048).decode("utf-8", "replace").strip()
+        except Exception:
+            err_raw = ""
+        err_safe = _redact_secret_text(err_raw[:300], api_key)
+        unsupported = int(err.code) in (404, 405, 501)
+        if int(err.code) in (401, 403):
+            return 502, {
+                "ok": False,
+                "code": "stt_auth_failed",
+                "errorCode": "stt_auth_failed",
+                "error": "语音识别服务鉴权失败，请检查 STT API Key 配置。",
+                "errorEn": "Speech-to-text authentication failed. Check your STT API key.",
+                "upstreamStatus": int(err.code),
+            }, False
+        return 502, {
+            "ok": False,
+            "code": "stt_upstream_error",
+            "errorCode": "stt_upstream_error",
+            "error": f"语音识别服务返回错误（HTTP {err.code}）" + (f"：{err_safe}" if err_safe else ""),
+            "errorEn": f"Speech-to-text provider returned HTTP {err.code}.",
+            "upstreamStatus": int(err.code),
+        }, unsupported
+    except (TimeoutError, socket.timeout):
+        return 504, {
+            "ok": False,
+            "code": "stt_timeout",
+            "errorCode": "stt_timeout",
+            "error": "语音识别请求超时，请稍后重试。",
+            "errorEn": "Speech-to-text request timed out. Please try again.",
+        }, False
+    except (urllib.error.URLError, OSError) as err:
+        reason = _redact_secret_text(str(getattr(err, "reason", err))[:240], api_key)
+        return 502, {
+            "ok": False,
+            "code": "stt_network_error",
+            "errorCode": "stt_network_error",
+            "error": f"无法连接语音识别服务：{reason}",
+            "errorEn": f"Could not reach speech-to-text provider: {reason}",
+        }, False
+
+    text = ""
+    detected_lang = language
+    if decoded.startswith("{"):
+        try:
+            parsed = json.loads(decoded)
+            if isinstance(parsed, dict):
+                text = str(parsed.get("text") or parsed.get("transcript") or "").strip()
+                if isinstance(parsed.get("language"), str) and parsed["language"].strip():
+                    detected_lang = parsed["language"].strip()
+        except ValueError:
+            text = decoded
+    else:
+        text = decoded
+
+    return 200, {
+        "ok": True,
+        "text": text,
+        "provider": "openai_compatible",
+        "model": model,
+        "language": detected_lang,
+        "durationMs": int((time.monotonic() - started) * 1000),
+    }, False
+
+
+def _transcribe_via_local_cmd(
+    audio_bytes: bytes,
+    *,
+    ext: str,
+    language: str,
+    cmd_argv: list[str],
+) -> tuple[int, dict]:
+    started = time.monotonic()
+    safe_ext = ext if re.fullmatch(r"\.[a-z0-9]{1,8}", ext) else ".webm"
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(prefix="modot-voice-", suffix=safe_ext, delete=False) as tf:
+            tf.write(audio_bytes)
+            tmp_path = Path(tf.name)
+        argv: list[str] = []
+        replaced_file = False
+        for tok in cmd_argv:
+            item = tok
+            if "{file}" in item or "{input}" in item:
+                item = item.replace("{file}", str(tmp_path)).replace("{input}", str(tmp_path))
+                replaced_file = True
+            if "{language}" in item:
+                item = item.replace("{language}", language)
+            argv.append(item)
+        if not replaced_file:
+            argv.append(str(tmp_path))
+
+        run_kwargs: dict = {
+            "shell": False,
+            "capture_output": True,
+            "timeout": _voice_stt_timeout("HARNESS_LOCAL_STT_TIMEOUT", 45.0),
+            "env": {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"},
+        }
+        if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+            run_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+
+        proc = subprocess.run(argv, **run_kwargs)
+    except subprocess.TimeoutExpired:
+        return 504, {
+            "ok": False,
+            "code": "local_stt_timeout",
+            "errorCode": "local_stt_timeout",
+            "error": "本地语音识别命令超时。",
+            "errorEn": "Local speech-to-text command timed out.",
+        }
+    except OSError as err:
+        return 502, {
+            "ok": False,
+            "code": "local_stt_unavailable",
+            "errorCode": "local_stt_unavailable",
+            "error": f"本地语音识别命令无法启动：{_redact_secret_text(str(err)[:200])}",
+            "errorEn": "Local speech-to-text command could not be started.",
+        }
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    stdout_txt = (proc.stdout or b"").decode("utf-8", "replace").strip()
+    stderr_txt = (proc.stderr or b"").decode("utf-8", "replace").strip()
+    if proc.returncode != 0:
+        detail = _redact_secret_text(stderr_txt[:240] or stdout_txt[:240])
+        return 502, {
+            "ok": False,
+            "code": "local_stt_failed",
+            "errorCode": "local_stt_failed",
+            "error": f"本地语音识别执行失败（exit {proc.returncode}）" + (f"：{detail}" if detail else ""),
+            "errorEn": f"Local speech-to-text failed (exit {proc.returncode}).",
+        }
+
+    text = stdout_txt
+    detected_lang = language
+    if stdout_txt.startswith("{"):
+        try:
+            parsed = json.loads(stdout_txt)
+            if isinstance(parsed, dict):
+                text = str(parsed.get("text") or parsed.get("transcript") or "").strip()
+                if isinstance(parsed.get("language"), str) and parsed["language"].strip():
+                    detected_lang = parsed["language"].strip()
+        except ValueError:
+            text = stdout_txt
+
+    return 200, {
+        "ok": True,
+        "text": text,
+        "provider": "local_stt",
+        "model": Path(cmd_argv[0]).name if cmd_argv else "local",
+        "language": detected_lang,
+        "durationMs": int((time.monotonic() - started) * 1000),
+    }
+
+
+def _voice_transcribe_bytes(
+    audio_bytes: bytes,
+    *,
+    mime_type: str,
+    language: str,
+) -> tuple[int, dict]:
+    if not audio_bytes:
+        return 400, {
+            "ok": False,
+            "code": "empty_audio",
+            "errorCode": "empty_audio",
+            "error": "未收到有效音频数据。",
+            "errorEn": "No audio data received.",
+        }
+    if len(audio_bytes) > VOICE_AUDIO_MAX_BYTES:
+        return 413, {
+            "ok": False,
+            "code": "audio_too_large",
+            "errorCode": "audio_too_large",
+            "error": "音频体积超过 16 MiB 上限。",
+            "errorEn": "Audio payload exceeds the 16 MiB limit.",
+        }
+
+    clean_mime, ext = _voice_mime_to_ext(mime_type)
+    clean_lang = _sanitize_voice_language(language)
+    provider_cfg = _resolve_voice_stt_provider()
+    local_cmd = _resolve_local_stt_cmd()
+
+    if isinstance(provider_cfg, dict) and provider_cfg.get("invalid"):
+        return 400, {
+            "ok": False,
+            "code": "invalid_stt_config",
+            "errorCode": "invalid_stt_config",
+            "error": str(provider_cfg.get("error") or "STT 服务地址配置无效"),
+            "errorEn": "Invalid STT provider base URL configuration.",
+        }
+
+    # Priority 1a: Explicit STT provider always runs first.
+    if provider_cfg and provider_cfg.get("explicit"):
+        code, payload, _ = _transcribe_via_openai_compat(
+            audio_bytes,
+            mime_type=clean_mime,
+            ext=ext,
+            language=clean_lang,
+            cfg=provider_cfg,
+        )
+        return code, payload
+
+    # Priority 2 when user explicitly configured local STT command and no explicit cloud STT.
+    if local_cmd:
+        return _transcribe_via_local_cmd(
+            audio_bytes,
+            ext=ext,
+            language=clean_lang,
+            cmd_argv=local_cmd,
+        )
+
+    # Priority 1b: Reuse configured OpenAI-compatible main model provider.
+    if provider_cfg:
+        code, payload, unsupported = _transcribe_via_openai_compat(
+            audio_bytes,
+            mime_type=clean_mime,
+            ext=ext,
+            language=clean_lang,
+            cfg=provider_cfg,
+        )
+        if unsupported:
+            return 503, {
+                "ok": False,
+                "code": "stt_provider_not_configured",
+                "errorCode": "stt_provider_not_configured",
+                "error": "当前默认模型端点不支持 /audio/transcriptions，请配置 HARNESS_STT_BASE_URL / HARNESS_STT_API_KEY 或 HARNESS_LOCAL_STT_CMD。",
+                "errorEn": "The active model endpoint does not support /audio/transcriptions. Configure HARNESS_STT_BASE_URL / HARNESS_STT_API_KEY or HARNESS_LOCAL_STT_CMD.",
+            }
+        return code, payload
+
+    return 503, {
+        "ok": False,
+        "code": "stt_provider_not_configured",
+        "errorCode": "stt_provider_not_configured",
+        "error": "未配置语音识别（STT）服务。请配置兼容 OpenAI /audio/transcriptions 的模型接口（HARNESS_STT_BASE_URL / HARNESS_STT_API_KEY）或本地转写命令（HARNESS_LOCAL_STT_CMD）。",
+        "errorEn": "Voice transcription (STT) is not configured. Configure an OpenAI-compatible /audio/transcriptions endpoint (HARNESS_STT_BASE_URL / HARNESS_STT_API_KEY) or a local STT command (HARNESS_LOCAL_STT_CMD).",
+    }
+
+
+def _onboarding_file() -> Path:
+    return P.data_root() / "onboarding.json"
+
+
+def _read_onboarding_record() -> dict:
+    raw = _read_json(_onboarding_file(), {})
+    return raw if isinstance(raw, dict) else {}
+
+
+def _build_onboarding_status(*, refresh: bool = False) -> dict:
+    record = _read_onboarding_record()
+    conversation_count = 0
+    try:
+        from loop import workbench as _WB
+        reg = _WB.registry()
+        threads = reg.get("threads") if isinstance(reg, dict) else {}
+        if isinstance(threads, dict):
+            conversation_count = sum(
+                1
+                for row in threads.values()
+                if isinstance(row, dict) and not row.get("subtaskOf")
+            )
+    except Exception:
+        conversation_count = 0
+
+    raw_engines: list[dict] = []
+    try:
+        from loop import cli_engines as _CE
+        summary = _CE.list_all_engines_summary(include_quota=False, force=bool(refresh))
+        if isinstance(summary, dict) and isinstance(summary.get("engines"), list):
+            raw_engines = [row for row in summary["engines"] if isinstance(row, dict)]
+    except Exception:
+        raw_engines = []
+
+    normalized_engines: list[dict] = []
+    for row in raw_engines:
+        installed = bool(row.get("installed"))
+        auth = row.get("authStatus") if isinstance(row.get("authStatus"), dict) else None
+        authenticated = bool(auth["authenticated"]) if auth and "authenticated" in auth else None
+        if installed and authenticated is True:
+            eng_status = "ready"
+        elif installed and authenticated is False:
+            eng_status = "needs_login"
+        elif installed:
+            eng_status = "installed"
+        else:
+            eng_status = "not_installed"
+        models_out = []
+        for m in (row.get("models") or [])[:12]:
+            if isinstance(m, dict) and m.get("id"):
+                models_out.append({
+                    "id": str(m.get("id") or ""),
+                    "label": str(m.get("label") or m.get("id") or ""),
+                })
+        normalized_engines.append({
+            "id": str(row.get("id") or ""),
+            "name": str(row.get("name") or row.get("id") or ""),
+            "vendor": str(row.get("vendor") or ""),
+            "shortBadge": str(row.get("shortBadge") or ""),
+            "tier": int(row.get("tier") or 3),
+            "installed": installed,
+            "enabled": bool(row.get("enabled", True)),
+            "authenticated": authenticated,
+            "authDetail": str((auth or {}).get("detail") or "") if auth else "",
+            "status": eng_status,
+            "version": str(row.get("version") or ""),
+            "defaultModel": str(row.get("defaultModel") or ""),
+            "defaultEffort": str(row.get("defaultEffort") or ""),
+            "installHint": str(row.get("installHint") or ""),
+            "docsUrl": str(row.get("docsUrl") or ""),
+            "models": models_out,
+        })
+
+    _status_rank = {"ready": 0, "needs_login": 1, "installed": 2, "not_installed": 3}
+    normalized_engines.sort(key=lambda item: (_status_rank.get(item["status"], 9), item["tier"], item["id"]))
+
+    perm_mode = "ask"
+    perm_rev = 1
+    try:
+        from loop import permissions as _PERM
+        prof = _PERM.default_profile()
+        perm_mode = str(prof.get("mode") or "ask")
+        perm_rev = int(prof.get("revision") or 1)
+    except Exception:
+        pass
+
+    has_api_model = False
+    main_api_model = ""
+    try:
+        from loop import models as _MD
+        mpub = _MD.public()
+        eff_main = (mpub.get("effective") or {}).get("main") or {}
+        main_api_model = str(eff_main.get("model") or "")
+        has_api_model = bool(main_api_model and eff_main.get("source") != "none")
+    except Exception:
+        pass
+
+    saved_engine = record.get("selectedEngine")
+    if saved_engine:
+        default_engine = saved_engine
+    else:
+        first_ready = next((e for e in normalized_engines if e["status"] == "ready"), None)
+        first_installed = next((e for e in normalized_engines if e["installed"]), None)
+        if first_ready:
+            default_engine = {
+                "kind": "cli",
+                "engine": first_ready["id"],
+                "model": first_ready["defaultModel"],
+                "effort": first_ready["defaultEffort"],
+            }
+        elif has_api_model:
+            default_engine = {"kind": "api", "engine": "modot", "model": main_api_model}
+        elif first_installed:
+            default_engine = {
+                "kind": "cli",
+                "engine": first_installed["id"],
+                "model": first_installed["defaultModel"],
+                "effort": first_installed["defaultEffort"],
+            }
+        else:
+            default_engine = {"kind": "api", "engine": "modot", "model": main_api_model}
+
+    completed = record.get("completed") is True
+    skipped = record.get("skipped") is True
+    should_show = (not completed) and (not skipped) and (conversation_count == 0)
+
+    return {
+        "ok": True,
+        "shouldShow": should_show,
+        "completed": completed,
+        "skipped": skipped,
+        "completedAt": record.get("completedAt"),
+        "selectedEngine": saved_engine,
+        "selectedPermissionMode": record.get("selectedPermissionMode"),
+        "conversationCount": conversation_count,
+        "defaultEngine": default_engine,
+        "permissionMode": perm_mode,
+        "permissionRevision": perm_rev,
+        "hasApiModel": has_api_model,
+        "mainApiModel": main_api_model,
+        "engines": normalized_engines,
+        "installedCount": sum(1 for e in normalized_engines if e["installed"]),
+        "readyCount": sum(1 for e in normalized_engines if e["status"] == "ready"),
+        "needsLoginCount": sum(1 for e in normalized_engines if e["status"] == "needs_login"),
+        "starterTasks": list(ONBOARDING_STARTER_TASKS),
+    }
+
+
+def _normalize_onboarding_engine(raw: object) -> dict | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, str):
+        val = raw.strip().lower()
+        if not val:
+            return None
+        if val in ("api", "modot"):
+            return {"kind": "api", "engine": "modot"}
+        return {"kind": "cli", "engine": val}
+    if isinstance(raw, dict):
+        kind = str(raw.get("kind") or "").strip().lower()
+        engine = str(raw.get("engine") or "").strip().lower()
+        if kind not in ("cli", "api"):
+            kind = "api" if engine in ("", "api", "modot") else "cli"
+        out: dict[str, str] = {"kind": kind, "engine": engine or ("modot" if kind == "api" else "")}
+        if isinstance(raw.get("model"), str) and raw["model"].strip():
+            out["model"] = raw["model"].strip()
+        if isinstance(raw.get("effort"), str) and raw["effort"].strip():
+            out["effort"] = raw["effort"].strip()
+        return out if out["engine"] else None
+    return None
+
+
+def _save_onboarding_complete(body: dict) -> tuple[int, dict]:
+    if not isinstance(body, dict):
+        return 400, {"ok": False, "code": "invalid_request", "errorCode": "invalid_request", "error": "请求体必须是 JSON 对象"}
+
+    skipped = body.get("skipped") is True
+    completed = body.get("completed") is True if "completed" in body else (not skipped)
+    selected_engine = _normalize_onboarding_engine(body.get("selectedEngine"))
+
+    raw_perm = body.get("selectedPermissionMode")
+    selected_perm: str | None = None
+    if raw_perm is not None and raw_perm != "":
+        perm_str = str(raw_perm).strip().lower()
+        if perm_str not in ("ask", "auto", "full"):
+            return 400, {
+                "ok": False,
+                "code": "invalid_permission",
+                "errorCode": "invalid_permission",
+                "error": "权限档位必须是 ask、auto 或 full。",
+            }
+        selected_perm = perm_str
+
+    eff_perm_mode = "ask"
+    eff_perm_rev = 1
+    try:
+        from loop import permissions as _PERM, workbench as _WB
+        cur_prof = _PERM.default_profile()
+        eff_perm_mode = str(cur_prof.get("mode") or "ask")
+        eff_perm_rev = int(cur_prof.get("revision") or 1)
+        if selected_perm and not skipped and selected_perm != eff_perm_mode:
+            updated = _PERM.change_preset(
+                {
+                    "mode": selected_perm,
+                    "expectedRevision": eff_perm_rev,
+                    "confirm": body.get("confirmFullAccess") is True,
+                }
+            )
+            eff_perm_mode = str(updated.get("mode") or selected_perm)
+            eff_perm_rev = int(updated.get("revision") or eff_perm_rev)
+    except Exception as exc:
+        status = int(getattr(exc, "status", 500) or 500)
+        code = str(getattr(exc, "code", "permission_error") or "permission_error")
+        msg = str(getattr(exc, "message", str(exc)) or "权限更新失败")
+        if 400 <= status < 500:
+            return status, {"ok": False, "code": code, "errorCode": code, "error": msg}
+
+    record = {
+        "completed": completed,
+        "skipped": skipped,
+        "completedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "selectedEngine": selected_engine,
+        "selectedPermissionMode": selected_perm or eff_perm_mode,
+    }
+    try:
+        atomic_json(_onboarding_file(), record)
+    except OSError as exc:
+        return 500, {
+            "ok": False,
+            "code": "onboarding_write_failed",
+            "errorCode": "onboarding_write_failed",
+            "error": f"无法保存引导状态：{exc}",
+        }
+
+    return 200, {
+        "ok": True,
+        "shouldShow": False,
+        **record,
+        "permissionMode": eff_perm_mode,
+        "permissionRevision": eff_perm_rev,
+    }
 
 
 def _read_json(p, default=None):
@@ -2072,6 +2840,8 @@ class H(BaseHTTPRequestHandler):
             return self._get_event_callbacks()
         if path.startswith("/api/v2/events/callbacks/"):
             return self._get_event_callback_one(path)
+        if path == ONBOARDING_STATUS_ROUTE:
+            return self._get_onboarding_status(q)
         hc_match = re.fullmatch(r"/api/v2/conversations/threads/([^/]+)/host-context", path)
         if hc_match:
             return self._get_host_context(hc_match.group(1))
@@ -2455,6 +3225,14 @@ class H(BaseHTTPRequestHandler):
         if not self._authed():
             self.close_connection = True
             return self._deny()
+        if path == VOICE_TRANSCRIBE_ROUTE:
+            if _is_shutting_down(getattr(self, "server", None)):
+                self.close_connection = True
+                return self._json(
+                    {"ok": False, "code": "server_shutting_down", "error": "服务正在关闭，未接受新任务"},
+                    503,
+                )
+            return self._post_voice_transcribe(urllib.parse.parse_qs(u.query))
         body, error_response = self._read_post_body(path)
         if body is None:
             return error_response
@@ -2496,6 +3274,8 @@ class H(BaseHTTPRequestHandler):
 
         if path == "/api/v2/events/callbacks":
             return self._post_event_callback(body)
+        if path in (ONBOARDING_COMPLETE_ROUTE, ONBOARDING_STATUS_ROUTE):
+            return self._post_onboarding_complete(body)
 
         legacy_stop = path.startswith("/api/sessions/") and path.endswith("/stop")
         if legacy_stop:
@@ -3006,6 +3786,182 @@ class H(BaseHTTPRequestHandler):
                 exc.status,
             )
         return self._json({"ok": True, **slot}, 200)
+
+    def _read_bounded_raw_body(self, max_bytes: int, too_large_message: str) -> tuple[bytes | None, object]:
+        if self.headers.get("Transfer-Encoding"):
+            self.close_connection = True
+            return None, self._json(
+                {"ok": False, "code": "unsupported_transfer_encoding", "errorCode": "unsupported_transfer_encoding", "error": "Transfer-Encoding is not supported"},
+                400,
+            )
+        lengths = self.headers.get_all("Content-Length", [])
+        try:
+            if len(lengths) > 1:
+                raise ValueError("duplicate Content-Length")
+            n = int(lengths[0]) if lengths else 0
+            if n < 0:
+                raise ValueError("negative Content-Length")
+        except ValueError:
+            self.close_connection = True
+            return None, self._json(
+                {"ok": False, "code": "invalid_content_length", "errorCode": "invalid_content_length", "error": "Invalid Content-Length"},
+                400,
+            )
+        if n > max_bytes:
+            self.close_connection = True
+            return None, self._json(
+                {"ok": False, "code": "audio_too_large", "errorCode": "audio_too_large", "error": too_large_message},
+                413,
+            )
+        previous_timeout = self.connection.gettimeout()
+        try:
+            self.connection.settimeout(20)
+            raw = self.rfile.read(n) if n else b""
+            if len(raw) != n:
+                raise ValueError("incomplete request body")
+        except (TimeoutError, OSError):
+            self.close_connection = True
+            return None, self._json(
+                {"ok": False, "code": "request_timeout", "errorCode": "request_timeout", "error": "Request body read timed out"},
+                408,
+            )
+        except ValueError:
+            self.close_connection = True
+            return None, self._json(
+                {"ok": False, "code": "invalid_request", "errorCode": "invalid_request", "error": "Incomplete request body"},
+                400,
+            )
+        finally:
+            self.connection.settimeout(previous_timeout)
+        return raw, None
+
+    def _post_voice_transcribe(self, q):
+        content_type = (self.headers.get("Content-Type") or "application/json").strip()
+        ct_lower = content_type.split(";", 1)[0].strip().lower()
+        language = (q.get("language") or [self.headers.get("X-Audio-Language") or ""])[0]
+        mime_type = self.headers.get("X-Audio-Mime-Type") or "audio/webm"
+        audio_bytes = b""
+
+        if ct_lower == "application/json" or ct_lower == "":
+            raw, err_resp = self._read_bounded_raw_body(
+                VOICE_TRANSCRIBE_JSON_LIMIT,
+                "音频体积超过 16 MiB 上限。",
+            )
+            if raw is None:
+                return err_resp
+            try:
+                body = json.loads(raw.decode("utf-8")) if raw.strip() else {}
+                if not isinstance(body, dict):
+                    raise ValueError("JSON object required")
+            except (ValueError, UnicodeError):
+                return self._json(
+                    {"ok": False, "code": "invalid_request", "errorCode": "invalid_request", "error": "请求体必须是合法 JSON 对象。"},
+                    400,
+                )
+            b64_raw = body.get("audioBase64")
+            if not isinstance(b64_raw, str) or not b64_raw.strip():
+                return self._json(
+                    {"ok": False, "code": "missing_audio", "errorCode": "missing_audio", "error": "缺少 audioBase64 音频字段。"},
+                    400,
+                )
+            b64_clean = b64_raw.strip()
+            if b64_clean.startswith("data:"):
+                header, sep, payload_part = b64_clean.partition(",")
+                if not sep or ";base64" not in header.lower():
+                    return self._json(
+                        {"ok": False, "code": "invalid_audio_base64", "errorCode": "invalid_audio_base64", "error": "无效的音频 data URL。"},
+                        400,
+                    )
+                if not body.get("mimeType"):
+                    mime_match = header[5:].split(";", 1)[0].strip()
+                    if mime_match:
+                        mime_type = mime_match
+                b64_clean = payload_part.strip()
+            b64_compact = re.sub(r"\s+", "", b64_clean)
+            if not b64_compact:
+                return self._json(
+                    {"ok": False, "code": "empty_audio", "errorCode": "empty_audio", "error": "未收到有效音频数据。"},
+                    400,
+                )
+            # Fast bound check before decoding huge base64 strings
+            if len(b64_compact) > 4 * ((VOICE_AUDIO_MAX_BYTES + 2) // 3) + 16:
+                return self._json(
+                    {"ok": False, "code": "audio_too_large", "errorCode": "audio_too_large", "error": "音频体积超过 16 MiB 上限。"},
+                    413,
+                )
+            try:
+                audio_bytes = base64.b64decode(b64_compact, validate=True)
+            except Exception:
+                return self._json(
+                    {"ok": False, "code": "invalid_audio_base64", "errorCode": "invalid_audio_base64", "error": "音频 Base64 编码无效。"},
+                    400,
+                )
+            if isinstance(body.get("mimeType"), str) and body["mimeType"].strip():
+                mime_type = body["mimeType"].strip()
+            if isinstance(body.get("language"), str) and body["language"].strip():
+                language = body["language"].strip()
+        elif ct_lower == "multipart/form-data":
+            raw, err_resp = self._read_bounded_raw_body(
+                VOICE_TRANSCRIBE_MULTIPART_LIMIT,
+                "音频体积超过 16 MiB 上限。",
+            )
+            if raw is None:
+                return err_resp
+            try:
+                msg = email.parser.BytesParser().parsebytes(
+                    f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8") + raw
+                )
+                if not msg.is_multipart():
+                    raise ValueError("not multipart")
+                for part in msg.walk():
+                    if part.is_multipart():
+                        continue
+                    field_name = (part.get_param("name", header="content-disposition") or "").strip().lower()
+                    payload = part.get_payload(decode=True) or b""
+                    if field_name in ("file", "audio"):
+                        audio_bytes = payload
+                        part_ct = part.get_content_type()
+                        if part_ct and part_ct != "text/plain":
+                            mime_type = part_ct
+                    elif field_name == "language":
+                        language = payload.decode("utf-8", "replace").strip()
+                    elif field_name in ("mimetype", "mime_type"):
+                        mime_type = payload.decode("utf-8", "replace").strip() or mime_type
+            except Exception:
+                return self._json(
+                    {"ok": False, "code": "invalid_multipart", "errorCode": "invalid_multipart", "error": "无法解析 multipart 音频请求。"},
+                    400,
+                )
+        elif ct_lower.startswith("audio/") or ct_lower in ("video/webm", "application/octet-stream"):
+            raw, err_resp = self._read_bounded_raw_body(
+                VOICE_AUDIO_MAX_BYTES,
+                "音频体积超过 16 MiB 上限。",
+            )
+            if raw is None:
+                return err_resp
+            audio_bytes = raw
+            if ct_lower != "application/octet-stream":
+                mime_type = content_type
+        else:
+            return self._json(
+                {"ok": False, "code": "unsupported_media_type", "errorCode": "unsupported_media_type", "error": "不支持的音频请求 Content-Type。"},
+                415,
+            )
+
+        code, result = _voice_transcribe_bytes(
+            audio_bytes,
+            mime_type=mime_type,
+            language=language,
+        )
+        return self._json(result, code)
+
+    def _get_onboarding_status(self, q):
+        refresh = (q.get("refresh") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+        return self._json(_build_onboarding_status(refresh=refresh), 200)
+
+    def _post_onboarding_complete(self, body):
+        code, result = _save_onboarding_complete(body)
+        return self._json(result, code)
 
     def _emit_post_lifecycle_event(self, path, body, code, result):
         if code != 200:

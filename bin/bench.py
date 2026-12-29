@@ -296,10 +296,254 @@ def run_one(case: dict) -> dict:
             "human_applied": [a for a, ok, _ in applied if ok]}
 
 
+def _write_text_file(path_str: str, content: str) -> None:
+    p = Path(path_str)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(content, encoding="utf-8", newline="\n")
+
+
+def _ensure_repo_on_path() -> None:
+    root_str = str(ROOT)
+    if root_str not in sys.path:
+        sys.path.insert(0, root_str)
+
+
+def _run_agent_continuous_cli(a: argparse.Namespace) -> int:
+    _ensure_repo_on_path()
+    from bench.agent_eval import (
+        LiveModeConfirmationError,
+        analyze_trend,
+        append_trend_record,
+        compare_agent_reports,
+        load_trend_records,
+        render_agent_markdown,
+        run_agent_eval,
+    )
+
+    if a.mode == "live" and not a.confirm_live:
+        print(
+            "ERROR: --mode live requires explicit --confirm-live confirmation to prevent unintended API spend.",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        report = run_agent_eval(
+            mode=a.mode,
+            confirm_live=bool(a.confirm_live),
+            compaction_strategy=a.compaction_strategy,
+            categories=a.category or None,
+            task_ids=a.task_id or None,
+        )
+    except LiveModeConfirmationError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    trend_summary = None
+    if a.trend_file:
+        append_trend_record(report, a.trend_file)
+        trend_summary = analyze_trend(load_trend_records(a.trend_file))
+
+    comparison = None
+    if a.compare:
+        baseline_raw = json.loads(Path(a.compare).read_text(encoding="utf-8"))
+        comparison = compare_agent_reports(baseline_raw, report)
+        if a.compare_out:
+            _write_text_file(
+                a.compare_out,
+                json.dumps(comparison, ensure_ascii=False, indent=2) + "\n",
+            )
+
+    if a.json_out:
+        _write_text_file(a.json_out, report.to_json())
+    if a.md_out:
+        _write_text_file(
+            a.md_out,
+            render_agent_markdown(report, comparison=comparison, trend_summary=trend_summary),
+        )
+
+    if not a.quiet:
+        s = report.summary
+        print(
+            f"[agent-continuous] mode={report.mode} compaction={report.compaction_strategy} "
+            f"passed={s['passed']}/{s['total']} ({s['pass_rate'] * 100:.1f}%) "
+            f"avg_score={s['avg_score']:.4f} p50={s['p50_latency_ms']:.1f}ms "
+            f"tokens={s['total_tokens']} cost=${s['total_cost_usd']:.6f}"
+        )
+        for cat, cs in report.by_category.items():
+            print(
+                f"  - {cat}: {cs['passed']}/{cs['total']} ({cs['pass_rate'] * 100:.1f}%) "
+                f"avg_score={cs['avg_score']:.4f}"
+            )
+        if comparison is not None:
+            print(
+                f"  compare: has_regression={comparison['has_regression']} "
+                f"pass_rate_delta={comparison['deltas']['pass_rate']:+.4f} "
+                f"avg_score_delta={comparison['deltas']['avg_score']:+.4f}"
+            )
+
+    if a.fail_on_regression and comparison is not None and comparison.get("has_regression"):
+        return 1
+    return 0
+
+
+def _run_engine_matrix_cli(a: argparse.Namespace) -> int:
+    _ensure_repo_on_path()
+    from bench.agent_eval import LiveModeConfirmationError
+    from bench.engine_matrix import (
+        compare_matrix_reports,
+        render_matrix_markdown,
+        run_engine_matrix,
+    )
+
+    if a.mode == "live" and not a.confirm_live:
+        print(
+            "ERROR: --mode live requires explicit --confirm-live confirmation to prevent unintended CLI/API spend.",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        report = run_engine_matrix(
+            mode=a.mode,
+            confirm_live=bool(a.confirm_live),
+            engines=a.engines or None,
+            include_native=bool(a.include_native),
+            categories=a.category or None,
+            task_ids=a.task_id or None,
+            compaction_strategy=a.compaction_strategy,
+        )
+    except LiveModeConfirmationError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if a.trend_file:
+        trend_path = Path(a.trend_file)
+        trend_path.parent.mkdir(parents=True, exist_ok=True)
+        entry = {
+            "schema_version": report.schema_version,
+            "timestamp": report.timestamp,
+            "suite": report.suite,
+            "mode": report.mode,
+            "engineCount": report.engineCount,
+            "summary": report.summary,
+            "recommendations": {
+                tier: rec.get("engineId") for tier, rec in report.recommendations.items()
+            },
+        }
+        with trend_path.open("a", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+    comparison = None
+    if a.compare:
+        baseline_raw = json.loads(Path(a.compare).read_text(encoding="utf-8"))
+        comparison = compare_matrix_reports(baseline_raw, report)
+        if a.compare_out:
+            _write_text_file(
+                a.compare_out,
+                json.dumps(comparison, ensure_ascii=False, indent=2) + "\n",
+            )
+
+    if a.json_out:
+        _write_text_file(a.json_out, report.to_json())
+    if a.md_out:
+        _write_text_file(a.md_out, render_matrix_markdown(report, comparison=comparison))
+
+    if not a.quiet:
+        print(
+            f"[engine-matrix] mode={report.mode} engines={report.engineCount} "
+            f"tasks={len(report.canonicalTaskIds)} avg_pass_rate={report.summary['avgPassRate'] * 100:.1f}%"
+        )
+        for row in report.engines:
+            print(
+                f"  - {row.engineId:10s} {row.passed:2d}/{row.tasksRun:<2d} "
+                f"({row.passRate * 100:5.1f}%) avg={row.avgLatencyMs:6.1f}ms "
+                f"tokens={row.totalTokens:7d} cost=${row.estimatedCostUsd:.6f}"
+            )
+        recs = report.recommendations
+        if recs:
+            summary_rec = " | ".join(
+                f"{tier}={recs[tier]['engineId']}" for tier in ("fast", "balanced", "deep") if tier in recs
+            )
+            print(f"  recommendations: {summary_rec}")
+
+    if a.fail_on_regression and comparison is not None and comparison.get("has_regression"):
+        return 1
+    return 0
+
+
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="跑一套伪任务，出成绩单")
-    ap.add_argument("--only", default="", help="只跑某个任务名")
+    ap = argparse.ArgumentParser(description="跑一套伪任务、Agent 持续评测（M3-4）或 12 引擎横向矩阵（M3-5）")
+    ap.add_argument(
+        "--suite",
+        choices=("legacy", "agent-continuous", "engine-matrix"),
+        default="legacy",
+        help="评测套件：legacy（默认 T1-T6）、agent-continuous（M3-4）、engine-matrix（M3-5）",
+    )
+    ap.add_argument("--only", default="", help="只跑某个任务名（legacy 套件）")
+    ap.add_argument(
+        "--mode",
+        choices=("mock", "live"),
+        default="mock",
+        help="执行模式：离线确定性 mock（默认，0 费用）或 live（必须配合 --confirm-live）",
+    )
+    ap.add_argument(
+        "--confirm-live",
+        action="store_true",
+        help="运行 --mode live 所需的显式确认开关，防止 CI 误耗付费额度",
+    )
+    ap.add_argument(
+        "--compaction-strategy",
+        choices=("default", "degraded"),
+        default="default",
+        help="上下文压缩策略：default（Modot 真实压缩）或 degraded（退化头尾截断消融基线）",
+    )
+    ap.add_argument(
+        "--category",
+        action="append",
+        default=[],
+        help="按类别筛选（可重复或逗号分隔）",
+    )
+    ap.add_argument(
+        "--task-id",
+        action="append",
+        default=[],
+        help="按任务 ID 筛选（可重复或逗号分隔）",
+    )
+    ap.add_argument(
+        "--engines",
+        action="append",
+        default=[],
+        help="engine-matrix 引擎筛选（默认运行全部 12 个已注册 CLI 引擎）",
+    )
+    ap.add_argument(
+        "--include-native",
+        action="store_true",
+        help="engine-matrix 中额外纳入 Modot native 基线引擎",
+    )
+    ap.add_argument("--json-out", default="", help="写入结构化 JSON 报告路径")
+    ap.add_argument("--md-out", default="", help="写入可读 Markdown 报告路径")
+    ap.add_argument("--trend-file", default="", help="追加写入趋势记录 JSONL 路径")
+    ap.add_argument("--compare", default="", help="与历史基线 JSON 对比回归")
+    ap.add_argument("--compare-out", default="", help="可选：写出对比差异 JSON 路径")
+    ap.add_argument(
+        "--fail-on-regression",
+        action="store_true",
+        help="当 --compare 检测到回归时返回退出码 1",
+    )
+    ap.add_argument("--quiet", action="store_true", help="精简标准输出")
     a = ap.parse_args(argv)
+
+    if a.suite == "agent-continuous":
+        return _run_agent_continuous_cli(a)
+    if a.suite == "engine-matrix":
+        return _run_engine_matrix_cli(a)
 
     cases = [c for c in CASES if not a.only or c["name"] == a.only]
     if not cases:

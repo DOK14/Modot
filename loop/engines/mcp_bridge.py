@@ -9,9 +9,10 @@ import os
 from pathlib import Path
 import shutil
 import sys
+import threading
 import time
 import uuid
-from typing import Any
+from typing import Any, Callable
 
 from .. import modot_mcp_server as MODOT_MCP
 from .. import workbench as W
@@ -20,6 +21,245 @@ from .common import (
     ENGINE_IDS, _MCP_SESSION_TOKENS, _MCP_TOKENS_LOCK,
     _all_roster_presets, enabled_mcp_groups, load_config,
 )
+
+build_mcp_visual_summary = MODOT_MCP.build_mcp_visual_summary
+
+_MCP_CANCEL_LOCK = threading.Lock()
+_MCP_ACTIVE_CANCELS: dict[str, dict[str, Any]] = {}
+_MCP_CANCELLED_TOKENS: dict[str, tuple[float, str]] = {}
+_MCP_CANCEL_TTL_SEC = 60.0
+
+_MCP_DESKTOP_BUDGET_LOCK = threading.Lock()
+_MCP_DESKTOP_BUDGETS: dict[tuple[str, str], MODOT_MCP.McpDesktopSessionBudget] = {}
+_MAX_MCP_DESKTOP_BUDGETS = 64
+
+
+def _prune_cancelled_tokens_locked() -> None:
+    now = time.monotonic()
+    stale = [k for k, (ts, _r) in _MCP_CANCELLED_TOKENS.items() if now - ts > _MCP_CANCEL_TTL_SEC]
+    for k in stale:
+        _MCP_CANCELLED_TOKENS.pop(k, None)
+    while len(_MCP_CANCELLED_TOKENS) > 512:
+        _MCP_CANCELLED_TOKENS.pop(next(iter(_MCP_CANCELLED_TOKENS)), None)
+
+
+def register_mcp_cancel_event(
+    cancel_token: str = "",
+    *,
+    conversation_id: str = "",
+    run_id: str = "",
+) -> tuple[str, threading.Event, str]:
+    """为在途 MCP 工具调用注册可中断事件（兼容提前到达的取消信号）。"""
+    tok = str(cancel_token or "").strip() or f"mcpc_{uuid.uuid4().hex[:16]}"
+    ev = threading.Event()
+    reason = ""
+    with _MCP_CANCEL_LOCK:
+        _prune_cancelled_tokens_locked()
+        prev = _MCP_CANCELLED_TOKENS.get(tok)
+        if prev is not None:
+            reason = prev[1]
+            ev.set()
+        _MCP_ACTIVE_CANCELS[tok] = {
+            "event": ev,
+            "conversationId": str(conversation_id or ""),
+            "runId": str(run_id or ""),
+            "reason": reason,
+            "createdAt": time.monotonic(),
+        }
+    return tok, ev, reason
+
+
+def cancel_mcp_call(
+    cancel_token: str = "",
+    *,
+    conversation_id: str = "",
+    run_id: str = "",
+    reason: str = "cancelled",
+) -> int:
+    """按 cancelToken 或 (conversationId, runId) 立即中断在途 MCP 工具调用。"""
+    tok = str(cancel_token or "").strip()
+    cid = str(conversation_id or "").strip()
+    rid = str(run_id or "").strip()
+    rsn = str(reason or "cancelled")[:160]
+    hit = 0
+    with _MCP_CANCEL_LOCK:
+        _prune_cancelled_tokens_locked()
+        if tok:
+            _MCP_CANCELLED_TOKENS[tok] = (time.monotonic(), rsn)
+            entry = _MCP_ACTIVE_CANCELS.get(tok)
+            if entry is not None:
+                entry["reason"] = rsn
+                entry["event"].set()
+                hit += 1
+        elif cid:
+            for entry in _MCP_ACTIVE_CANCELS.values():
+                if entry.get("conversationId") != cid:
+                    continue
+                if rid and entry.get("runId") and entry.get("runId") != rid:
+                    continue
+                entry["reason"] = rsn
+                entry["event"].set()
+                hit += 1
+    return hit
+
+
+def unregister_mcp_cancel_event(cancel_token: str) -> None:
+    if not cancel_token:
+        return
+    with _MCP_CANCEL_LOCK:
+        _MCP_ACTIVE_CANCELS.pop(cancel_token, None)
+
+
+def _get_mcp_desktop_budget(
+    conv_id: str,
+    run_id: str,
+    *,
+    max_per_call_images: int | None = None,
+    max_session_images: int | None = None,
+    max_turn_image_b64: int | None = None,
+) -> MODOT_MCP.McpDesktopSessionBudget:
+    key = (str(conv_id or ""), str(run_id or "default"))
+    with _MCP_DESKTOP_BUDGET_LOCK:
+        budget = _MCP_DESKTOP_BUDGETS.get(key)
+        if budget is None:
+            budget = MODOT_MCP.McpDesktopSessionBudget(
+                max_per_call_images=max_per_call_images,
+                max_session_images=max_session_images,
+                max_turn_image_b64=max_turn_image_b64,
+            )
+            _MCP_DESKTOP_BUDGETS[key] = budget
+            while len(_MCP_DESKTOP_BUDGETS) > _MAX_MCP_DESKTOP_BUDGETS:
+                _MCP_DESKTOP_BUDGETS.pop(next(iter(_MCP_DESKTOP_BUDGETS)), None)
+        else:
+            if max_per_call_images is not None:
+                budget.max_per_call_images = max(0, int(max_per_call_images))
+            if max_session_images is not None:
+                budget.max_session_images = max(0, int(max_session_images))
+            if max_turn_image_b64 is not None:
+                budget.max_turn_image_b64 = max(0, int(max_turn_image_b64))
+        return budget
+
+
+def reset_mcp_desktop_budget(conversation_id: str = "", run_id: str = "") -> None:
+    """清理指定会话/轮次（或全部）的 MCP 桌面截图与观测配额计数。"""
+    cid = str(conversation_id or "").strip()
+    rid = str(run_id or "").strip()
+    with _MCP_DESKTOP_BUDGET_LOCK:
+        if not cid:
+            _MCP_DESKTOP_BUDGETS.clear()
+            return
+        drop = [
+            k for k in _MCP_DESKTOP_BUDGETS
+            if k[0] == cid and (not rid or k[1] == rid)
+        ]
+        for k in drop:
+            _MCP_DESKTOP_BUDGETS.pop(k, None)
+
+
+def _is_text_only_mcp_caller(auth_ctx: dict[str, Any], body: dict[str, Any]) -> bool:
+    for src in (body, auth_ctx):
+        if not isinstance(src, dict):
+            continue
+        if src.get("textOnly") is True:
+            return True
+        if src.get("visionCapable") is False or src.get("supportsVision") is False:
+            return True
+        if src.get("visionCapable") is True or src.get("supportsVision") is True:
+            return False
+    return MODOT_MCP._env_is_text_only()
+
+
+def _make_desktop_stop_fn(
+    auth_ctx: dict[str, Any],
+    body: dict[str, Any],
+    conv_id: str,
+    resolved_run_id: str,
+    directory: Path,
+    sv: Any,
+    validate_live: Callable[[], None],
+    cancel_event: threading.Event,
+    outer_stop: Callable[[], bool] | None,
+) -> tuple[Callable[[], bool], Callable[[], str]]:
+    """构造面向 MCP 桌面工具的实时停止钩子（聚合取消事件、父轮 StopWatch、令牌吊销、进程退出与超时）。"""
+    from .. import control as CTRL
+
+    watch = CTRL.StopWatch(CTRL.path(directory))
+    is_external = bool(auth_ctx.get("external"))
+    has_live_token = bool(str(auth_ctx.get("token") or "").strip() or auth_ctx.get("createdAt") is not None)
+    initial_rt_active = False
+    if not is_external and not has_live_token:
+        try:
+            initial_rt_active = bool(W.RT.status(directory).get("active"))
+        except Exception:
+            initial_rt_active = False
+
+    body_cancel_ev = body.get("cancelEvent") if isinstance(body.get("cancelEvent"), threading.Event) else None
+    auth_stop_fn = auth_ctx.get("stopFn") if callable(auth_ctx.get("stopFn")) else None
+    deadline: float | None = None
+    raw_timeout_ms = body.get("timeoutMs")
+    if raw_timeout_ms is not None:
+        try:
+            t_ms = float(raw_timeout_ms)
+            if t_ms > 0:
+                deadline = time.monotonic() + max(0.05, t_ms / 1000.0)
+        except (TypeError, ValueError):
+            deadline = None
+
+    state = {"stopped": False, "reason": "", "last_live_check": 0.0}
+
+    def _trip(why: str) -> bool:
+        if not state["stopped"]:
+            state["stopped"] = True
+            state["reason"] = why or "stopped"
+        return True
+
+    def should_stop() -> bool:
+        if state["stopped"]:
+            return True
+        if cancel_event.is_set():
+            return _trip("mcp_request_cancelled")
+        if body_cancel_ev is not None and body_cancel_ev.is_set():
+            return _trip("mcp_request_cancelled")
+        if outer_stop is not None:
+            try:
+                if outer_stop():
+                    return _trip("caller_stopped")
+            except Exception:
+                pass
+        if auth_stop_fn is not None:
+            try:
+                if auth_stop_fn():
+                    return _trip("turn_stopped")
+            except Exception:
+                pass
+        if deadline is not None and time.monotonic() >= deadline:
+            return _trip("mcp_request_timeout")
+        if watch.immediate():
+            return _trip(watch.why() or "parent_turn_stopped")
+
+        now = time.monotonic()
+        if (now - state["last_live_check"]) >= 0.025:
+            state["last_live_check"] = now
+            proc = getattr(sv, "PROCS", {}).get(conv_id) if sv is not None else None
+            if proc is not None and hasattr(proc, "poll") and proc.poll() is not None:
+                return _trip("parent_process_exited")
+            if has_live_token:
+                try:
+                    validate_live()
+                except Exception as exc:
+                    return _trip(str(getattr(exc, "message", exc) or "expired_run"))
+            elif initial_rt_active and not is_external:
+                try:
+                    st = W.RT.status(directory)
+                    if not st.get("active"):
+                        return _trip("parent_run_inactive")
+                    if resolved_run_id and st.get("run_id") and st.get("run_id") != resolved_run_id:
+                        return _trip("parent_run_rotated")
+                except Exception:
+                    pass
+        return False
+
+    return should_stop, (lambda: str(state["reason"] or "stopped"))
 
 
 def _ce():
@@ -542,9 +782,28 @@ def dispatch_mcp_call(auth_ctx: dict[str, Any], body: dict[str, Any], sv) -> dic
 
     if tool_name == "_internal_clear_focus" and not auth_ctx.get("external"):
         from .. import desktop_tools
+        if conv_id:
+            cancel_mcp_call(conversation_id=conv_id, run_id=run_id, reason="turn_ended")
+            reset_mcp_desktop_budget(conversation_id=conv_id, run_id=run_id)
         d = sv._resolve_sid(conv_id) if (sv and conv_id) else None
-        desktop_tools.clear_focus(Path(d) if d else None)
+        desktop_tools.clear_focus(Path(d) if d else None, close_elevated=True)
         return {"ok": True, "cleared": True}
+
+    if tool_name == "_internal_cancel_call":
+        c_tok = str(body.get("cancelToken") or args.get("cancelToken") or "").strip()
+        c_reason = str(body.get("reason") or args.get("reason") or "cancelled").strip()
+        if c_tok:
+            with _MCP_CANCEL_LOCK:
+                active_entry = _MCP_ACTIVE_CANCELS.get(c_tok)
+                owner_cid = str(active_entry.get("conversationId") or "") if active_entry else ""
+            if owner_cid and conv_id and owner_cid != conv_id:
+                return {"ok": False, "code": "forbidden", "error": "无权取消其他会话的 MCP 调用", "httpStatus": 403}
+            count = cancel_mcp_call(cancel_token=c_tok, reason=c_reason)
+            return {"ok": True, "cancelled": count > 0, "count": count, "cancelToken": c_tok}
+        if conv_id and not auth_ctx.get("external"):
+            count = cancel_mcp_call(conversation_id=conv_id, run_id=run_id, reason=c_reason)
+            return {"ok": True, "cancelled": count > 0, "count": count}
+        return {"ok": False, "code": "invalid_arguments", "error": "请提供 cancelToken 或活动会话 ID"}
 
     spec = next((t for t in MODOT_MCP.TOOL_CATALOG if t["name"] == tool_name), None)
     if spec is None:
@@ -836,32 +1095,129 @@ def dispatch_mcp_call(auth_ctx: dict[str, Any], body: dict[str, Any], sv) -> dic
 
         if tool_name.startswith("desktop_"):
             from .. import desktop_tools
-            from ..tools import Registry
+            from ..tools import Registry, current_stop, set_stop
             from ..session import Session
             d = sv._resolve_sid(conv_id) if sv else None
             if not d:
                 return {"ok": False, "code": "session_not_found", "error": "会话目录不存在"}
-            reg = Registry()
-            sess = Session(Path(d))
-            desktop_tools.install(sess, Path(d), reg)
-            tool_obj = reg.get(tool_name)
-            if tool_obj is None:
-                return {"ok": False, "code": "tool_unavailable", "error": f"桌面工具 {tool_name} 不可用"}
-            call_args = dict(args)
-            if tool_name == "desktop_act":
-                act_l = str(call_args.get("action") or "").lower()
-                if act_l == "set_value" and not call_args.get("value") and call_args.get("text"):
-                    call_args["value"] = call_args["text"]
-                # 统一把 drag 的 from_x/from_y/to_x/to_y 或 x/y 归并到 desktop_act 原生参数 from_xy / to_xy
-                fx, fy = call_args.pop("from_x", None), call_args.pop("from_y", None)
-                tx, ty = call_args.pop("to_x", None), call_args.pop("to_y", None)
-                if "from_xy" not in call_args and fx is not None and fy is not None:
-                    call_args["from_xy"] = [int(fx), int(fy)]
-                elif act_l == "drag" and "from_xy" not in call_args and call_args.get("x") is not None and call_args.get("y") is not None:
-                    call_args["from_xy"] = [int(call_args["x"]), int(call_args["y"])]
-                if "to_xy" not in call_args and tx is not None and ty is not None:
-                    call_args["to_xy"] = [int(tx), int(ty)]
-            return tool_obj.fn(**call_args)
+            d_path = Path(d)
+            outer_stop = current_stop()
+            c_tok, cancel_ev, _init_reason = register_mcp_cancel_event(
+                str(body.get("cancelToken") or ""),
+                conversation_id=conv_id,
+                run_id=resolved_run_id,
+            )
+            should_stop, stop_reason = _make_desktop_stop_fn(
+                auth_ctx,
+                body,
+                conv_id,
+                resolved_run_id,
+                d_path,
+                sv,
+                validate_live,
+                cancel_ev,
+                outer_stop,
+            )
+            prev_stop = set_stop(should_stop)
+            try:
+                if should_stop():
+                    try:
+                        desktop_tools.clear_focus(d_path, close_elevated=True)
+                    except Exception:
+                        pass
+                    return {
+                        "ok": False,
+                        "code": "stopped",
+                        "status": "stopped",
+                        "stopped": True,
+                        "error": f"桌面操作已中止：{stop_reason()}",
+                    }
+                reg = Registry()
+                sess = Session(d_path)
+                sess.run_id = call_ctx["runId"]
+                desktop_tools.install(sess, d_path, reg, stop_fn=should_stop)
+                tool_obj = reg.get(tool_name)
+                if tool_obj is None:
+                    return {"ok": False, "code": "tool_unavailable", "error": f"桌面工具 {tool_name} 不可用"}
+                call_args = dict(args)
+                if tool_name == "desktop_act":
+                    act_l = str(call_args.get("action") or "").lower()
+                    if act_l == "set_value" and not call_args.get("value") and call_args.get("text"):
+                        call_args["value"] = call_args["text"]
+                    # 统一把 drag 的 from_x/from_y/to_x/to_y 或 x/y 归并到 desktop_act 原生参数 from_xy / to_xy
+                    fx, fy = call_args.pop("from_x", None), call_args.pop("from_y", None)
+                    tx, ty = call_args.pop("to_x", None), call_args.pop("to_y", None)
+                    if "from_xy" not in call_args and fx is not None and fy is not None:
+                        call_args["from_xy"] = [int(fx), int(fy)]
+                    elif act_l == "drag" and "from_xy" not in call_args and call_args.get("x") is not None and call_args.get("y") is not None:
+                        call_args["from_xy"] = [int(call_args["x"]), int(call_args["y"])]
+                    if "to_xy" not in call_args and tx is not None and ty is not None:
+                        call_args["to_xy"] = [int(tx), int(ty)]
+                try:
+                    raw_out = tool_obj.fn(**call_args)
+                except W.Problem as prob:
+                    if should_stop() or prob.code in {"expired_run", "approval_revoked"}:
+                        try:
+                            desktop_tools.clear_focus(d_path, close_elevated=True)
+                        except Exception:
+                            pass
+                        return {
+                            "ok": False,
+                            "code": prob.code,
+                            "status": "stopped",
+                            "stopped": True,
+                            "error": prob.message,
+                            "httpStatus": prob.status,
+                        }
+                    raise
+
+                out = dict(raw_out) if isinstance(raw_out, dict) else {"ok": True, "result": raw_out}
+                aborted = bool(
+                    out.get("stopped")
+                    or str(out.get("status") or "").lower() in {"stopped", "cancelled"}
+                    or (should_stop() and not out.get("ok"))
+                )
+                if aborted:
+                    try:
+                        desktop_tools.clear_focus(d_path, close_elevated=True)
+                    except Exception:
+                        pass
+                    out["ok"] = False
+                    out["stopped"] = True
+                    out.setdefault("status", "stopped")
+                    out.setdefault("code", "stopped")
+                    out.setdefault("error", f"桌面操作已中止：{stop_reason()}")
+                elif should_stop():
+                    # 工具在停止信号到达边缘完成：仍立即清理焦点框与临时提权助手，杜绝孤儿会话
+                    try:
+                        desktop_tools.clear_focus(d_path, close_elevated=True)
+                    except Exception:
+                        pass
+
+                budget = _get_mcp_desktop_budget(
+                    conv_id,
+                    resolved_run_id,
+                    max_per_call_images=body.get("maxPerCallImages"),
+                    max_session_images=body.get("maxSessionImages"),
+                    max_turn_image_b64=body.get("maxTurnImageB64"),
+                )
+                text_only = _is_text_only_mcp_caller(auth_ctx, body)
+                out = MODOT_MCP._prune_desktop_uia_ocr(out, budget=budget)
+                out, _unused_blocks = MODOT_MCP._sanitize_and_extract_mcp_images(
+                    out,
+                    budget=budget,
+                    text_only=text_only,
+                    tool_name=tool_name,
+                    keep_inline_data_urls=True,
+                )
+                if isinstance(out, dict):
+                    summary = MODOT_MCP.build_mcp_visual_summary(out, tool_name=tool_name)
+                    if summary:
+                        out["visualSummary"] = summary
+                return out
+            finally:
+                set_stop(prev_stop)
+                unregister_mcp_cancel_event(c_tok)
 
         if tool_name == "modot_inspect_plugin_tools":
             from .. import host_mcp, plugin_runtime, plugins
