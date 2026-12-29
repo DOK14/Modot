@@ -54,8 +54,8 @@ jobs:
       - name: Check git whitespace hygiene
         run: git diff --check
 
-      - name: Run protocol, privacy, and release verification gates
-        run: python tools/ci_check.py --protocol --privacy --release-verify --json-out ci-artifacts/protocol-privacy-${{ matrix.os }}.json
+      - name: Run protocol, privacy, line-limits, and release verification gates
+        run: python tools/ci_check.py --protocol --privacy --line-limits --release-verify --json-out ci-artifacts/protocol-privacy-${{ matrix.os }}.json
 
       - name: Upload gate report
         if: always()

@@ -4,9 +4,12 @@
 from __future__ import annotations
 
 import base64
+import ctypes
 import hashlib
 import os
+from pathlib import Path
 import re
+import sys
 from typing import Any
 
 DEFAULT_MAX_IMAGE_EDGE = 1568
@@ -740,3 +743,237 @@ def _trim_empty_query_targets(targets: list[dict], query: str = "") -> tuple[lis
             trimmed = True
         out.append(item)
     return out, trimmed
+
+
+def _parse_win_hwnd(target_id: str) -> int | None:
+    raw = str(target_id or "").strip()
+    if not raw.lower().startswith("win:"):
+        return None
+    tail = raw.split(":", 1)[1].strip()
+    try:
+        val = int(tail, 16)
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
+def _normalize_window_meta_entry(raw: dict | None, target_id: str) -> dict:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict = {}
+    if raw.get("title"):
+        out["title"] = str(raw["title"])
+    exe = raw.get("processExe") or raw.get("exe") or ""
+    if exe:
+        out["exe"] = str(exe)
+    app_name = raw.get("appName") or (Path(str(exe)).name if exe else "")
+    if app_name:
+        out["appName"] = str(app_name)
+    if raw.get("pid") is not None and str(raw.get("pid")).strip() != "":
+        out["pid"] = raw["pid"]
+    hwnd_val = raw.get("hwnd")
+    if hwnd_val is None:
+        hwnd_val = _parse_win_hwnd(target_id)
+    if hwnd_val is not None:
+        out["hwnd"] = hwnd_val
+    ct = raw.get("windowCreatedAt")
+    if ct is None:
+        ct = raw.get("createTime")
+    if ct is None:
+        ct = raw.get("processCreateTime")
+    if ct is not None and str(ct).strip() != "":
+        out["windowCreatedAt"] = ct
+    win_w = int(raw.get("windowWidth") or 0)
+    win_h = int(raw.get("windowHeight") or 0)
+    if win_w <= 0 or win_h <= 0:
+        for cand in (raw.get("windowBounds"), raw.get("bounds"), raw.get("rect"), raw.get("viewport")):
+            cw, ch = _extract_wh(cand)
+            if cw > 0 and ch > 0:
+                win_w = win_w or cw
+                win_h = win_h or ch
+                break
+    if win_w > 0:
+        out["windowWidth"] = win_w
+    if win_h > 0:
+        out["windowHeight"] = win_h
+    return out
+
+
+def _extract_capture_scale_meta(res: dict | None, *, capture_mode: str = "") -> dict:
+    """从 Windows/Mac 观测结果提取统一截图缩放元数据（兼容 image 嵌套与顶层字段，不丢弃 Mac pointsPerPixel）。"""
+    if not isinstance(res, dict):
+        return {}
+    img = res.get("image") if isinstance(res.get("image"), dict) else None
+    win_w = int(res.get("windowWidth") or 0)
+    win_h = int(res.get("windowHeight") or 0)
+    if (win_w <= 0 or win_h <= 0) and img is not None:
+        win_w = win_w or int(img.get("windowWidth") or 0)
+        win_h = win_h or int(img.get("windowHeight") or 0)
+    if win_w <= 0 or win_h <= 0:
+        for cand in (res.get("windowBounds"), res.get("bounds"), res.get("viewport"), res.get("rect")):
+            cw, ch = _extract_wh(cand)
+            if cw > 0 and ch > 0:
+                win_w = win_w or cw
+                win_h = win_h or ch
+                break
+
+    img_w = int((img.get("imageWidth") or img.get("width") or 0) if img is not None else (res.get("imageWidth") or 0))
+    img_h = int((img.get("imageHeight") or img.get("height") or 0) if img is not None else (res.get("imageHeight") or 0))
+    raw_scale = res.get("imageScale")
+    if raw_scale is None and img is not None:
+        raw_scale = img.get("imageScale")
+    raw_ppp = res.get("pointsPerPixel")
+    if raw_ppp is None and img is not None:
+        raw_ppp = img.get("pointsPerPixel")
+
+    img_scale: float | None = None
+    pts_per_px: float | None = None
+    try:
+        if raw_scale is not None and float(raw_scale) > 0:
+            img_scale = float(raw_scale)
+    except (TypeError, ValueError):
+        img_scale = None
+    try:
+        if raw_ppp is not None and float(raw_ppp) > 0:
+            pts_per_px = float(raw_ppp)
+    except (TypeError, ValueError):
+        pts_per_px = None
+
+    if img_scale is None and pts_per_px is not None:
+        img_scale = 1.0 / pts_per_px
+    elif pts_per_px is None and img_scale is not None:
+        pts_per_px = 1.0 / img_scale
+    elif img_scale is None and pts_per_px is None and img_w > 0 and win_w > 0 and capture_mode != "region":
+        img_scale = float(img_w) / float(win_w)
+        pts_per_px = float(win_w) / float(img_w)
+
+    out: dict = {}
+    if win_w > 0:
+        out["windowWidth"] = win_w
+    if win_h > 0:
+        out["windowHeight"] = win_h
+    if img_w > 0:
+        out["imageWidth"] = img_w
+    if img_h > 0:
+        out["imageHeight"] = img_h
+    if img_scale is not None:
+        out["imageScale"] = img_scale
+    if pts_per_px is not None:
+        out["pointsPerPixel"] = pts_per_px
+    if img is not None:
+        if img.get("mime"):
+            out["mime"] = str(img["mime"])
+        if img.get("format"):
+            out["format"] = str(img["format"])
+    return out
+
+
+def _probe_win32_window_identity(hwnd: int) -> dict:
+    """Windows 轻量进程内窗口身份探测（<0.1ms，不走 UIA 遍历、不写快照）：返回 title/pid/exe/appName/hwnd/windowCreatedAt。"""
+    if sys.platform != "win32" or not hwnd or int(hwnd) <= 0:
+        return {}
+    try:
+        import ctypes.wintypes as wt
+
+        u32 = ctypes.windll.user32
+        k32 = ctypes.windll.kernel32
+        h = wt.HWND(int(hwnd))
+        if not u32.IsWindow(h):
+            return {}
+        title = ""
+        n = int(u32.GetWindowTextLengthW(h) or 0)
+        if n > 0:
+            buf = ctypes.create_unicode_buffer(min(n + 2, 1024))
+            u32.GetWindowTextW(h, buf, len(buf))
+            title = buf.value or ""
+        pid_v = wt.DWORD(0)
+        u32.GetWindowThreadProcessId(h, ctypes.byref(pid_v))
+        pid = int(pid_v.value or 0)
+        exe = ""
+        created_at: int | None = None
+        if pid > 0:
+            k32.OpenProcess.restype = wt.HANDLE
+            hproc = k32.OpenProcess(0x1000, False, wt.DWORD(pid))
+            if hproc:
+                try:
+                    exe_len = wt.DWORD(1024)
+                    exe_buf = ctypes.create_unicode_buffer(1024)
+                    if k32.QueryFullProcessImageNameW(hproc, 0, exe_buf, ctypes.byref(exe_len)):
+                        exe = exe_buf.value or ""
+                    ft_c, ft_e, ft_k, ft_u = wt.FILETIME(), wt.FILETIME(), wt.FILETIME(), wt.FILETIME()
+                    if k32.GetProcessTimes(hproc, ctypes.byref(ft_c), ctypes.byref(ft_e), ctypes.byref(ft_k), ctypes.byref(ft_u)):
+                        ct_val = (int(ft_c.dwHighDateTime) << 32) | int(ft_c.dwLowDateTime)
+                        if ct_val > 0:
+                            created_at = ct_val
+                finally:
+                    k32.CloseHandle(hproc)
+        app_name = Path(exe).name if exe else ""
+        out: dict = {"hwnd": int(hwnd)}
+        if title:
+            out["title"] = title
+        if pid > 0:
+            out["pid"] = pid
+        if exe:
+            out["exe"] = exe
+            out["processExe"] = exe
+        if app_name:
+            out["appName"] = app_name
+        if created_at is not None:
+            out["windowCreatedAt"] = created_at
+        return out
+    except Exception:
+        return {}
+
+
+def build_capture_payload(
+    orig_png: bytes,
+    *,
+    w_rect: list[int],
+    out_w: int,
+    out_h: int,
+    crop_x: int,
+    crop_y: int,
+    is_region: bool,
+    capture_method: str,
+    zoom_scale: float | None,
+    max_long_edge: int | None,
+    image_format: str | None,
+    include_raw_png: bool,
+    normalize_fn,
+    frame_hash_fn,
+    upscale_fn,
+) -> dict:
+    """规范化截图并构建 `_capture_single_window_png` 统一回执。"""
+    w, h = int(w_rect[2]), int(w_rect[3])
+    frame_hash = frame_hash_fn(orig_png)
+    norm = normalize_fn(
+        orig_png, window_width=w, window_height=h, orig_width=out_w, orig_height=out_h,
+        max_long_edge=max_long_edge, image_format=image_format, zoom_scale=zoom_scale, is_region=is_region,
+    )
+    if (
+        zoom_scale is not None and float(zoom_scale) > 1.05
+        and norm["imageWidth"] == out_w and norm["imageHeight"] == out_h and norm["mime"] == "image/png"
+    ):
+        up_png, up_scale, up_w, up_h = upscale_fn(orig_png, float(zoom_scale))
+        if up_w > 0 and up_h > 0 and up_w != out_w:
+            ref_w = float(out_w if is_region else w)
+            norm.update(
+                imageWidth=up_w, imageHeight=up_h, appliedScale=float(up_scale),
+                imageScale=float(up_w) / ref_w, pointsPerPixel=ref_w / float(up_w),
+                bytes=len(up_png), hash=hashlib.sha256(up_png).hexdigest(),
+                data_url="data:image/png;base64," + base64.b64encode(up_png).decode("ascii"),
+            )
+    payload = dict(
+        ok=True, width=norm["imageWidth"], height=norm["imageHeight"],
+        imageWidth=norm["imageWidth"], imageHeight=norm["imageHeight"],
+        windowWidth=w, windowHeight=h, origWidth=out_w, origHeight=out_h,
+        imageScale=norm["imageScale"], pointsPerPixel=norm["pointsPerPixel"],
+        appliedScale=round(norm["appliedScale"], 4), cropOrigin=[crop_x, crop_y],
+        windowBounds=dict(x=w_rect[0], y=w_rect[1], w=w, h=h), frameHash=frame_hash,
+        bytes=norm["bytes"], origPngBytes=len(orig_png), hash=norm["hash"],
+        mime=norm["mime"], format=norm["format"], ext=norm["ext"],
+        captureMethod=capture_method, data_url=norm["data_url"],
+    )
+    if include_raw_png:
+        payload["_orig_png"] = orig_png
+    return payload

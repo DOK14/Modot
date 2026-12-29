@@ -44,6 +44,123 @@ class OcrActionsMixin:
             return col
         return "full"
 
+    @staticmethod
+    def _ocr_resilience_meta(ocr_res: dict | None) -> dict:
+        if not isinstance(ocr_res, dict):
+            return {}
+        meta: dict = {}
+        if ocr_res.get("ocrDegraded") or ocr_res.get("uiaTextFallback"):
+            meta["ocrDegraded"] = True
+        if ocr_res.get("ocrPolicyBlocked"):
+            meta["ocrPolicyBlocked"] = True
+        if ocr_res.get("ocrFallbackChannel"):
+            meta["ocrFallbackChannel"] = str(ocr_res["ocrFallbackChannel"])
+        if ocr_res.get("ocrNotice"):
+            meta["ocrNotice"] = str(ocr_res["ocrNotice"])
+        if ocr_res.get("uiaTextFallback"):
+            meta["uiaTextFallback"] = True
+            meta["textLocateSource"] = "uia_text_fallback"
+        engines = ocr_res.get("ocrEnginesUsed")
+        if isinstance(engines, list) and engines:
+            meta["ocrEnginesUsed"] = list(engines)
+        return meta
+
+    def _collect_uia_fallback_lines(self, hwnd: int, *, snapshot_version: str = "") -> list[dict]:
+        """当本地 OCR 因策略拦截或不可用降级时，从实时 UIA 树或最新快照提取可见控件文字与窗口相对边界框。"""
+        w_rect = _dh()._window_rect(hwnd)
+        wx, wy, ww, wh = int(w_rect[0]), int(w_rect[1]), int(w_rect[2]), int(w_rect[3])
+        controls: list[dict] = []
+
+        obs_fn = getattr(self, "observe_window", None)
+        if callable(obs_fn):
+            snaps = getattr(self, "_snapshots", None)
+            prev_keys = set(snaps.keys()) if isinstance(snaps, dict) else set()
+            prev_seq = getattr(self, "_snap_seq", 0)
+            obs = None
+            try:
+                obs = obs_fn(hwnd=hwnd, capture="none", ocr="off", max_nodes=240, compact=False)
+            except TypeError:
+                try:
+                    obs = obs_fn(hwnd=hwnd, capture="none", ocr="off")
+                except Exception:
+                    obs = None
+            except Exception:
+                obs = None
+            finally:
+                if isinstance(snaps, dict):
+                    for k in list(snaps.keys()):
+                        if k not in prev_keys:
+                            snaps.pop(k, None)
+                    if hasattr(self, "_snap_seq"):
+                        self._snap_seq = prev_seq
+            if isinstance(obs, dict) and obs.get("ok") and isinstance(obs.get("controls"), list):
+                controls = [c for c in obs["controls"] if isinstance(c, dict)]
+
+        if not controls:
+            snaps = getattr(self, "_snapshots", None)
+            if isinstance(snaps, dict):
+                snap = snaps.get(snapshot_version) if (snapshot_version and snapshot_version in snaps) else None
+                if snap is not None and snap.get("hwnd") != int(hwnd):
+                    snap = None
+                if snap is None:
+                    for item in reversed(list(snaps.values())):
+                        if isinstance(item, dict) and item.get("hwnd") == int(hwnd) and item.get("controls"):
+                            snap = item
+                            break
+                if isinstance(snap, dict) and isinstance(snap.get("controls"), dict):
+                    controls = [c for c in snap["controls"].values() if isinstance(c, dict)]
+
+        skip_roles = {"Window", "Document", "ScrollBar", "TitleBar", "MenuBar", "StatusBar"}
+        lines_out: list[dict] = []
+        for idx, ctrl in enumerate(controls):
+            if ctrl.get("offscreen"):
+                continue
+            role = str(ctrl.get("role") or "")
+            if role in skip_roles:
+                continue
+            rb = ctrl.get("relBounds")
+            if isinstance(rb, (list, tuple)) and len(rb) == 4:
+                rx, ry, rw, rh = [int(v) for v in rb]
+            else:
+                cb = ctrl.get("bounds")
+                if not isinstance(cb, (list, tuple)) or len(cb) != 4:
+                    continue
+                rx, ry, rw, rh = int(cb[0]) - wx, int(cb[1]) - wy, int(cb[2]), int(cb[3])
+            if rw <= 0 or rh <= 0:
+                continue
+            if ww > 0 and wh > 0:
+                if rx + rw <= 0 or ry + rh <= 0 or rx >= ww or ry >= wh:
+                    continue
+                rx_c = max(0, rx)
+                ry_c = max(0, ry)
+                rw_c = min(ww - rx_c, rx + rw - rx_c)
+                rh_c = min(wh - ry_c, ry + rh - ry_c)
+                if rw_c <= 0 or rh_c <= 0:
+                    continue
+                rx, ry, rw, rh = rx_c, ry_c, rw_c, rh_c
+            seen_keys: set[str] = set()
+            eid = str(ctrl.get("elementId") or f"u{idx}")
+            for f_idx, raw_t in enumerate((ctrl.get("name"), ctrl.get("label"), ctrl.get("value"))):
+                cleaned = _OCR.clean_display_text(str(raw_t or ""))
+                if not cleaned:
+                    continue
+                nk = _OCR.normalize_match_key(cleaned)
+                if not nk or nk in seen_keys:
+                    continue
+                seen_keys.add(nk)
+                lines_out.append({
+                    "id": f"uia_{eid}_{f_idx}",
+                    "text": cleaned,
+                    "bounds": [rx, ry, rw, rh],
+                    "center": [rx + rw // 2, ry + rh // 2],
+                    "words": [{"text": cleaned, "bounds": [rx, ry, rw, rh]}],
+                    "source": "uia_text_fallback",
+                    "elementId": eid,
+                    "role": role,
+                })
+        lines_out.sort(key=lambda ln: (ln["bounds"][1] // 8, ln["bounds"][0]))
+        return lines_out
+
     # -------- 7. 按当前画面实时文字定位点击（自绘软件防偏移/防错点） --------
     def act_click_text(
         self,
@@ -117,8 +234,46 @@ class OcrActionsMixin:
             )
             ocr_i = self._ocr.recognize_png(orig_i, offset_xy=crop_origin, scale=ocr_scale)
             if not ocr_i.get("ok"):
-                return dict(ok=False, errorCode="ocr_unavailable", inputOccupied=False,
-                            error=f"本地 OCR 不可用：{ocr_i.get('error')}"), None, cap_i, orig_i, ocr_i
+                if ocr_i.get("ocrTimeout") or ocr_i.get("ocrCancelled"):
+                    return dict(
+                        ok=False,
+                        errorCode=str(ocr_i.get("errorCode") or ("cancelled" if ocr_i.get("ocrCancelled") else "ocr_read_timeout")),
+                        inputOccupied=False,
+                        **({"ocrTimeout": True} if ocr_i.get("ocrTimeout") else {}),
+                        **({"ocrRestarted": True} if ocr_i.get("ocrRestarted") else {}),
+                        **({"ocrRestartCount": int(ocr_i["ocrRestartCount"])} if ocr_i.get("ocrRestartCount") is not None else {}),
+                        error=str(ocr_i.get("error") or "本地 OCR 读取超时，已仅重启 OCR 进程。"),
+                    ), None, cap_i, orig_i, ocr_i
+                degraded_notice = str(
+                    ocr_i.get("ocrNotice")
+                    or (
+                        getattr(_OCR, "OCR_POLICY_DEGRADED_NOTICE", "系统策略限制了 PowerShell OCR，已自动降级为 UIA 控件文字识别模式。")
+                        if ocr_i.get("ocrPolicyBlocked")
+                        else "本地 OCR 不可用，已自动降级为 UIA 控件文字识别模式。"
+                    )
+                )
+                uia_lines = self._collect_uia_fallback_lines(hwnd, snapshot_version=snapshot_version)
+                ocr_eff = dict(
+                    ok=bool(uia_lines),
+                    elapsedMs=0,
+                    lines=uia_lines,
+                    ocrDegraded=True,
+                    ocrPolicyBlocked=bool(ocr_i.get("ocrPolicyBlocked")),
+                    ocrFallbackChannel=str(ocr_i.get("ocrFallbackChannel") or "uia_only"),
+                    ocrNotice=degraded_notice,
+                    uiaTextFallback=True,
+                )
+                if not uia_lines:
+                    return dict(
+                        ok=False,
+                        errorCode=("ocr_policy_blocked" if ocr_i.get("ocrPolicyBlocked") else "ocr_unavailable"),
+                        inputOccupied=False,
+                        uiaFallbackAttempted=True,
+                        **self._ocr_resilience_meta(ocr_eff),
+                        error=f"本地 OCR 不可用：{ocr_i.get('error')}",
+                    ), None, cap_i, orig_i, ocr_eff
+                ocr_i = ocr_eff
+            res_meta_i = self._ocr_resilience_meta(ocr_i)
             lines_i = ocr_i.get("lines") or []
             hits_i = _OCR.match_ocr_targets(lines_i, query, region_bounds=region_bounds, exact=exact)
             if not hits_i:
@@ -130,6 +285,7 @@ class OcrActionsMixin:
                     ocrElapsedMs=ocr_i.get("elapsedMs", 0),
                     visibleSample=[ln["text"] for ln in lines_i[:20]],
                     **({"closestCandidates": closest} if closest else {}),
+                    **res_meta_i,
                     error=f"当前实时画面未找到文字「{query}」，未执行点击。可改用画面中 OCR 实际识别到的短词（见 closestCandidates/visibleSample）。",
                 ), None, cap_i, orig_i, ocr_i
             if occurrence is None:
@@ -147,6 +303,7 @@ class OcrActionsMixin:
                                 dict(index=i, text=h["text"], matchedText=h["matchedText"], bounds=h["bounds"], center=h["center"])
                                 for i, h in enumerate(hits_i[:8])
                             ],
+                            **res_meta_i,
                             error=f"当前画面找到多处「{query}」，请通过 region_bounds 或 occurrence（从 0 开始）明确指定目标。",
                         ), None, cap_i, orig_i, ocr_i
                 chosen_i = hits_i[0]
@@ -162,6 +319,7 @@ class OcrActionsMixin:
                             dict(index=i, text=h["text"], matchedText=h["matchedText"], bounds=h["bounds"], center=h["center"])
                             for i, h in enumerate(hits_i[:8])
                         ],
+                        **res_meta_i,
                         error=f"occurrence={idx_i} 超出范围，当前画面共找到 {len(hits_i)} 处「{query}」。",
                     ), None, cap_i, orig_i, ocr_i
                 chosen_i = hits_i[idx_i]
@@ -432,6 +590,7 @@ class OcrActionsMixin:
                             pointerXY=[w_rect[0] + cx, w_rect[1] + cy],
                             windowBounds=dict(x=w_rect[0], y=w_rect[1], w=w_rect[2], h=w_rect[3]),
                             ocrElapsedMs=ocr_res.get("elapsedMs", 0),
+                            **self._ocr_resilience_meta(ocr_res),
                             **verify_meta,
                             error=(
                                 f"已对「{query}」所在位置执行点击，但目标窗口画面未发生任何变化"
@@ -473,6 +632,7 @@ class OcrActionsMixin:
                 pointerXY=[w_rect[0] + cx, w_rect[1] + cy],
                 windowBounds=dict(x=w_rect[0], y=w_rect[1], w=w_rect[2], h=w_rect[3]),
                 ocrElapsedMs=ocr_res.get("elapsedMs", 0),
+                **self._ocr_resilience_meta(ocr_res),
                 **verify_meta,
             )
             if cooperative:
@@ -826,8 +986,16 @@ class OcrActionsMixin:
                 ocr_res = precomputed_ocr if precomputed_ocr is not None else self._ocr.recognize_png(orig_png, offset_xy=crop_origin, scale=ocr_scale)
                 if not ocr_res.get("ok"):
                     if not page_texts:
-                        return dict(ok=False, errorCode="ocr_unavailable", inputOccupied=False,
-                                    error=f"分页读取 OCR 失败：{ocr_res.get('error')}")
+                        err_code = str(ocr_res.get("errorCode") or ("ocr_policy_blocked" if ocr_res.get("ocrPolicyBlocked") else "ocr_unavailable"))
+                        return dict(
+                            ok=False,
+                            errorCode=err_code,
+                            inputOccupied=False,
+                            **({"ocrTimeout": True} if ocr_res.get("ocrTimeout") else {}),
+                            **({"ocrRestarted": True} if ocr_res.get("ocrRestarted") else {}),
+                            **self._ocr_resilience_meta(ocr_res),
+                            error=f"分页读取 OCR 失败：{ocr_res.get('error')}",
+                        )
                     break
                 ocr_lines_page = ocr_res.get("lines") or []
                 # 首步翻页后根据实际 OCR 行纵向位移自适应校准步长，避免微信这类自绘列表一滚只挪 1 行

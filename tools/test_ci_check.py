@@ -427,6 +427,12 @@ class TestCiCheckNegativeAndPositive(unittest.TestCase):
             self.assertEqual(oses, ["windows", "macos"])
             top_env = parsed.get("env") or {}
             self.assertEqual(str(top_env.get("CI_TIME_SCALE")), "1.5")
+            pp_steps = jobs["protocol-and-privacy"].get("steps") or []
+            pp_run = next((s for s in pp_steps if "ci_check.py" in str(s.get("run", ""))), None)
+            self.assertIsNotNone(pp_run)
+            pp_cmd = str(pp_run.get("run", ""))
+            for flag in ("--protocol", "--privacy", "--line-limits", "--release-verify"):
+                self.assertIn(flag, pp_cmd)
             py_steps = jobs["python-tests"].get("steps") or []
             run_step = next((s for s in py_steps if "ci_check.py --tests" in str(s.get("run", ""))), None)
             self.assertIsNotNone(run_step)
@@ -435,6 +441,28 @@ class TestCiCheckNegativeAndPositive(unittest.TestCase):
             upload_step = next((s for s in py_steps if str(s.get("uses", "")).startswith("actions/upload-artifact@v4")), None)
             self.assertIsNotNone(upload_step)
             self.assertEqual(str(upload_step.get("if", "")), "always()")
+        else:
+            self.assertIn("workflow_dispatch:", text)
+            self.assertNotIn("\n  push:", text)
+            self.assertNotIn("\n  pull_request:", text)
+            self.assertIn("--line-limits", text)
+
+        # Verify real baseline manifest schema, sorted POSIX paths, and <=1500 line cap on CI scripts.
+        baseline_path = REPO_ROOT / "tools" / "line_limit_baseline.json"
+        self.assertTrue(baseline_path.is_file(), "Missing tools/line_limit_baseline.json")
+        baseline_data = json.loads(baseline_path.read_text(encoding="utf-8"))
+        self.assertEqual(baseline_data.get("schemaVersion"), 1)
+        self.assertEqual(baseline_data.get("maxLines"), 1500)
+        gf = baseline_data.get("grandfathered")
+        self.assertIsInstance(gf, dict)
+        self.assertEqual(list(gf.keys()), sorted(gf.keys()))
+        for rel_key, line_cap in gf.items():
+            self.assertNotIn("\\", rel_key)
+            self.assertFalse(rel_key.startswith("/"))
+            self.assertIsInstance(line_cap, int)
+            self.assertGreater(line_cap, 1500)
+        self.assertLessEqual(len((REPO_ROOT / "tools" / "ci_check.py").read_bytes().splitlines()), 1500)
+        self.assertLessEqual(len((REPO_ROOT / "tools" / "test_ci_check.py").read_bytes().splitlines()), 1500)
 
         # Confirm our own newly created CI files pass --privacy with zero violations.
         with tempfile.TemporaryDirectory(prefix="ci-self-priv-") as td:
@@ -443,6 +471,7 @@ class TestCiCheckNegativeAndPositive(unittest.TestCase):
             for rel in (
                 "tools/ci_check.py",
                 "tools/test_ci_check.py",
+                "tools/line_limit_baseline.json",
                 ".github/workflows/ci.yml",
             ):
                 dst = root / rel
@@ -451,7 +480,7 @@ class TestCiCheckNegativeAndPositive(unittest.TestCase):
             _git_add_all(root)
             res = ci_check.check_privacy(root)
             self.assertTrue(res["ok"], res)
-            self.assertEqual(res["filesScanned"], 3)
+            self.assertEqual(res["filesScanned"], 4)
             self.assertEqual(res["violations"], [])
 
     # ------------------------------------------------------------------
@@ -564,6 +593,143 @@ class TestCiCheckNegativeAndPositive(unittest.TestCase):
                 env = ci_check._make_subprocess_env(REPO_ROOT)
                 sb = env.get("HARNESS_SANDBOX_PYTHON_ROOT", "")
                 self.assertTrue(sb and (Path(sb) / "python.exe").is_file() and (Path(sb) / "Lib" / "os.py").is_file(), sb)
+
+    # ------------------------------------------------------------------
+    # Test 8: M3-6 line-limit ratchet gate, negative mutations & exclusions
+    # ------------------------------------------------------------------
+    def test_line_limits_ratchet_new_file_legacy_growth_shrink_and_exclusions(self) -> None:
+        def _write_lines(path: Path, count: int) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x = 1\n" * count, encoding="utf-8", newline="\n")
+
+        with tempfile.TemporaryDirectory(prefix="ci-lines-") as td:
+            root = Path(td)
+            _init_git_repo(root)
+
+            # Seed clean source file, grandfathered legacy file (1800L), and excluded big files.
+            _write_lines(root / "loop" / "clean.py", 120)
+            _write_lines(root / "loop" / "legacy.py", 1800)
+            _write_lines(root / "desktop" / "renderer-v2" / "src" / "generated.ts", 2200)
+            _write_lines(root / "desktop" / "renderer-v2" / "node_modules" / "pkg" / "index.js", 2100)
+            _write_lines(root / "desktop" / "renderer-v2" / "dist" / "bundle.js", 2100)
+            _write_lines(root / "tests" / "fixtures" / "large_fixture.py", 1900)
+            _write_lines(root / ".scratch" / "temp_notes.py", 1900)
+
+            baseline_file = root / "tools" / "line_limit_baseline.json"
+            baseline_file.parent.mkdir(parents=True, exist_ok=True)
+            baseline_file.write_text(
+                json.dumps({
+                    "schemaVersion": 1,
+                    "maxLines": 1500,
+                    "grandfathered": {
+                        "bin/modot-mac-desktop.swift": 2100,
+                        "loop/legacy.py": 1800,
+                    },
+                }, indent=2) + "\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            _git_add_all(root)
+
+            # 8a. Baseline passes: excluded files ignored, Mac-only missing baseline key ignored.
+            out_ok = root / "line_ok.json"
+            ok_proc = _run_ci_cli("--repo-root", str(root), "--line-limits", "--json-out", str(out_ok))
+            self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
+            self.assertIn("[PASS] line_limits", ok_proc.stdout)
+            ok_data = json.loads(out_ok.read_text(encoding="utf-8"))
+            self.assertTrue(ok_data["ok"])
+            lg = ok_data["gates"]["line_limits"]
+            self.assertEqual(lg["maxLines"], 1500)
+            self.assertEqual(lg["scannedFiles"], 2)
+            self.assertEqual(lg["grandfatheredCount"], 2)
+            self.assertEqual(lg["violations"], [])
+            self.assertEqual(lg["shrinkOpportunities"], [])
+
+            # 8b. New untracked AND tracked 1,501-line source file must FAIL with new_file_exceeds_limit.
+            new_big = root / "loop" / "new_bloated.py"
+            _write_lines(new_big, 1501)
+            out_new = root / "line_new.json"
+            untracked_proc = _run_ci_cli("--repo-root", str(root), "--line-limits", "--json-out", str(out_new))
+            self.assertNotEqual(untracked_proc.returncode, 0)
+            self.assertIn("[FAIL] line_limits", untracked_proc.stdout)
+            self.assertIn("loop/new_bloated.py", untracked_proc.stdout)
+            self.assertIn("1501", untracked_proc.stdout)
+            new_data = json.loads(out_new.read_text(encoding="utf-8"))
+            self.assertFalse(new_data["ok"])
+            v_new = new_data["gates"]["line_limits"]["violations"]
+            self.assertEqual(len(v_new), 1)
+            self.assertEqual(v_new[0]["file"], "loop/new_bloated.py")
+            self.assertEqual(v_new[0]["rule"], "new_file_exceeds_limit")
+            self.assertEqual(v_new[0]["lines"], 1501)
+            self.assertEqual(v_new[0]["limit"], 1500)
+
+            _git_add_all(root)
+            tracked_big_proc = _run_ci_cli("--repo-root", str(root), "--line-limits")
+            self.assertNotEqual(tracked_big_proc.returncode, 0)
+            self.assertIn("new_file_exceeds_limit", tracked_big_proc.stdout)
+
+            # Trim new file back to exact 1,500 lines -> passes cleanly.
+            _write_lines(new_big, 1500)
+            at_cap_proc = _run_ci_cli("--repo-root", str(root), "--line-limits")
+            self.assertEqual(at_cap_proc.returncode, 0, at_cap_proc.stdout + at_cap_proc.stderr)
+
+            # 8c. Grandfathered legacy file grows 1,800 -> 1,801 lines -> FAIL with legacy_file_grew.
+            _write_lines(root / "loop" / "legacy.py", 1801)
+            out_grow = root / "line_grow.json"
+            grow_proc = _run_ci_cli("--repo-root", str(root), "--line-limits", "--json-out", str(out_grow))
+            self.assertNotEqual(grow_proc.returncode, 0)
+            self.assertIn("[FAIL] line_limits", grow_proc.stdout)
+            self.assertIn("legacy_file_grew", grow_proc.stdout)
+            self.assertIn("1800 -> 1801 (+1)", grow_proc.stdout)
+            grow_data = json.loads(out_grow.read_text(encoding="utf-8"))
+            v_grow = grow_data["gates"]["line_limits"]["violations"]
+            self.assertEqual(len(v_grow), 1)
+            self.assertEqual(v_grow[0]["file"], "loop/legacy.py")
+            self.assertEqual(v_grow[0]["rule"], "legacy_file_grew")
+            self.assertEqual(v_grow[0]["baseline"], 1800)
+            self.assertEqual(v_grow[0]["lines"], 1801)
+            self.assertEqual(v_grow[0]["delta"], 1)
+
+            # 8d. Grandfathered legacy file shrinks 1,800 -> 1,750 -> PASS + report shrinkOpportunities.
+            _write_lines(root / "loop" / "legacy.py", 1750)
+            out_shrink = root / "line_shrink.json"
+            shrink_proc = _run_ci_cli("--repo-root", str(root), "--line-limits", "--json-out", str(out_shrink))
+            self.assertEqual(shrink_proc.returncode, 0, shrink_proc.stdout + shrink_proc.stderr)
+            self.assertIn("shrink opportunity: loop/legacy.py: 1800 -> 1750 (-50)", shrink_proc.stdout)
+            shrink_data = json.loads(out_shrink.read_text(encoding="utf-8"))
+            opps = shrink_data["gates"]["line_limits"]["shrinkOpportunities"]
+            self.assertEqual(len(opps), 1)
+            self.assertEqual(opps[0]["file"], "loop/legacy.py")
+            self.assertEqual(opps[0]["baseline"], 1800)
+            self.assertEqual(opps[0]["lines"], 1750)
+            self.assertEqual(opps[0]["saved"], 50)
+            self.assertFalse(opps[0]["canGraduate"])
+
+            # 8e. --update-line-baseline ratchets legacy.py down to 1,750 and preserves Mac-only entry.
+            upd_proc = _run_ci_cli("--repo-root", str(root), "--update-line-baseline")
+            self.assertEqual(upd_proc.returncode, 0, upd_proc.stdout + upd_proc.stderr)
+            updated_bl = json.loads(baseline_file.read_text(encoding="utf-8"))
+            self.assertEqual(updated_bl["grandfathered"], {
+                "bin/modot-mac-desktop.swift": 2100,
+                "loop/legacy.py": 1750,
+            })
+
+            # Shrinking below 1,500 reports canGraduate=True and --update-line-baseline removes it.
+            _write_lines(root / "loop" / "legacy.py", 1490)
+            grad_check = ci_check.check_line_limits(root)
+            self.assertTrue(grad_check["ok"])
+            self.assertTrue(grad_check["shrinkOpportunities"][0]["canGraduate"])
+            upd2 = _run_ci_cli("--repo-root", str(root), "--update-line-baseline")
+            self.assertEqual(upd2.returncode, 0, upd2.stdout + upd2.stderr)
+            updated_bl2 = json.loads(baseline_file.read_text(encoding="utf-8"))
+            self.assertEqual(updated_bl2["grandfathered"], {"bin/modot-mac-desktop.swift": 2100})
+
+            # 8f. Explicit missing baseline fails non-zero; invalid --max-lines exits code 2.
+            missing_bl = _run_ci_cli("--repo-root", str(root), "--line-limits", "--line-baseline", "tools/does_not_exist.json")
+            self.assertNotEqual(missing_bl.returncode, 0)
+            self.assertIn("Line limit baseline not found", missing_bl.stdout)
+            bad_max = _run_ci_cli("--repo-root", str(root), "--line-limits", "--max-lines", "0")
+            self.assertEqual(bad_max.returncode, 2)
 
 
 if __name__ == "__main__":
