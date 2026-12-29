@@ -136,6 +136,11 @@ declare global {
         artifactId: string;
         versionId: string;
       }) => Promise<ArrayBuffer>;
+      requestMicrophoneAccess?: () => Promise<{
+        status: "granted" | "denied" | "restricted" | "prompt" | "unavailable";
+        granted: boolean;
+        platform?: string;
+      }>;
     };
   }
 }
@@ -563,4 +568,116 @@ export function loadJSON<T>(key: string, fallback: T): T {
   } catch {
     return fallback;
   }
+}
+
+export type VoiceTranscribeRequest = {
+  audioBase64: string;
+  mimeType: string;
+  language?: string;
+};
+
+export type VoiceTranscribeResponse = {
+  ok: boolean;
+  text: string;
+  provider?: string;
+  model?: string;
+  language?: string;
+  durationMs?: number;
+};
+
+export async function transcribeVoice(
+  payload: VoiceTranscribeRequest,
+): Promise<VoiceTranscribeResponse> {
+  return api<VoiceTranscribeResponse>("/api/v2/voice/transcribe", payload, true);
+}
+
+export type OnboardingEngineStatus = {
+  id: string;
+  name: string;
+  vendor?: string;
+  shortBadge?: string;
+  tier?: number;
+  installed: boolean;
+  enabled: boolean;
+  authenticated: boolean | null;
+  authDetail?: string;
+  status: "ready" | "needs_login" | "installed" | "not_installed";
+  version?: string;
+  defaultModel?: string;
+  defaultEffort?: string;
+  installHint?: string;
+  docsUrl?: string;
+  models?: Array<{ id: string; label: string }>;
+};
+
+export type OnboardingEngineChoice = {
+  kind: "cli" | "api";
+  engine: string;
+  model?: string;
+  effort?: string;
+};
+
+export type OnboardingStarterTask = {
+  id: string;
+  titleZh: string;
+  titleEn: string;
+  summaryZh: string;
+  summaryEn: string;
+  promptZh: string;
+  promptEn: string;
+};
+
+export type OnboardingStatusResponse = {
+  ok: boolean;
+  shouldShow: boolean;
+  completed: boolean;
+  skipped: boolean;
+  completedAt: string | null;
+  selectedEngine: OnboardingEngineChoice | null;
+  selectedPermissionMode: "ask" | "auto" | "full" | null;
+  conversationCount: number;
+  defaultEngine: OnboardingEngineChoice;
+  permissionMode: "ask" | "auto" | "full";
+  permissionRevision: number;
+  hasApiModel: boolean;
+  mainApiModel: string;
+  engines: OnboardingEngineStatus[];
+  installedCount: number;
+  readyCount: number;
+  needsLoginCount: number;
+  starterTasks: OnboardingStarterTask[];
+};
+
+export type OnboardingCompleteRequest = {
+  completed?: boolean;
+  skipped?: boolean;
+  selectedEngine?: OnboardingEngineChoice | null;
+  selectedPermissionMode?: "ask" | "auto" | "full";
+  confirmFullAccess?: boolean;
+};
+
+export type OnboardingCompleteResponse = {
+  ok: boolean;
+  shouldShow: boolean;
+  completed: boolean;
+  skipped: boolean;
+  completedAt: string | null;
+  selectedEngine: OnboardingEngineChoice | null;
+  selectedPermissionMode: "ask" | "auto" | "full" | null;
+  permissionMode: "ask" | "auto" | "full";
+  permissionRevision: number;
+};
+
+export async function fetchOnboardingStatus(
+  refresh = false,
+): Promise<OnboardingStatusResponse> {
+  return api<OnboardingStatusResponse>(
+    refresh ? "/api/v2/onboarding/status?refresh=1" : "/api/v2/onboarding/status",
+  );
+}
+
+export async function completeOnboarding(
+  payload: OnboardingCompleteRequest,
+): Promise<OnboardingCompleteResponse> {
+  return api<OnboardingCompleteResponse>("/api/v2/onboarding/complete", payload, true);
 }

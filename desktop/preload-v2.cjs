@@ -96,5 +96,7 @@ contextBridge.exposeInMainWorld(
       ipcRenderer.invoke("workbench:export-output", selection),
     artifactVideo: (selection) =>
       ipcRenderer.invoke("workbench:artifact-video", selection),
+    requestMicrophoneAccess: () =>
+      ipcRenderer.invoke("workbench:request-microphone-access"),
   }),
 );

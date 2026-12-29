@@ -2,7 +2,7 @@
 // 资源授权和版本判断仍由后端提供，代理请求时由主进程附加鉴权令牌。
 // 主要引用方包括 `main.js`。
 
-const { ipcMain, dialog, shell, app } = require("electron");
+const { ipcMain, dialog, shell, app, systemPreferences } = require("electron");
 const os = require("node:os");
 const path = require("node:path");
 const { fileURLToPath } = require("node:url");
@@ -201,13 +201,23 @@ module.exports = function install({
         };
     }
     const data = method === "POST" ? JSON.stringify(body || {}) : "";
-    // Only the skill archive route carries base64, with the same 30 MiB raw limit as the importer.
+    // Skill archives carry up to 30 MiB raw base64; voice transcription carries up to 16 MiB raw base64.
     const skillImport = method === "POST" && route === "/api/v2/skills/install";
+    const voiceTranscribe = method === "POST" && pathname === "/api/v2/voice/transcribe";
     const skillProbe = method === "GET" && /^\/api\/v2\/external-tools\/[^/]+\/probe$/.test(route);
     const atlasRead = method === "GET" && /^\/api\/v2\/conversations\/threads\/[^/]+\/atlas-preview$/.test(pathname);
-    const cliEngineRoute = pathname === "/api/v2/cli-engines" || pathname.startsWith("/api/v2/cli-engines/");
-    if (Buffer.byteLength(data) > (skillImport ? 40 * 1024 * 1024 + 4096 : 3 * 1024 * 1024)) {
+    const cliEngineRoute =
+      pathname === "/api/v2/cli-engines" ||
+      pathname.startsWith("/api/v2/cli-engines/") ||
+      pathname === "/api/v2/onboarding/status";
+    const maxBodyBytes = skillImport
+      ? 40 * 1024 * 1024 + 4096
+      : voiceTranscribe
+        ? 22 * 1024 * 1024 + 65536
+        : 3 * 1024 * 1024;
+    if (Buffer.byteLength(data) > maxBodyBytes) {
       if (skillImport) return {status:413, body:{ok:false, error:"技能压缩包超过 30 MiB"}};
+      if (voiceTranscribe) return {status:413, body:{ok:false, code:"audio_too_large", errorCode:"audio_too_large", error:"录音体积超过 16 MiB 上限"}};
       throw Error("Request too large");
     }
     return new Promise((resolve, reject) => {
@@ -221,7 +231,7 @@ module.exports = function install({
           method,
           timeout: method==='POST' && /\/project-work\/(drafts|rollbacks|outputs)\/[0-9a-f]{32}$/.test(route) ? 0
             : method==='POST' && body?.action==='install' && /^\/api\/v2\/plugins\/applications\/code-workroom\/languages\/(cpp|rust|python)$/.test(route)
-            ? 15*60*1000 : skillImport || skillProbe || atlasRead ? 60000 : (cliEngineRoute || /\/api\/v2\/plugins\/[^/]+\/(tools|connections\/[^/]+\/(oauth|github-account))$/.test(pathname)) ? 45000 : 20000,
+            ? 15*60*1000 : skillImport || voiceTranscribe || skillProbe || atlasRead ? 60000 : (cliEngineRoute || /\/api\/v2\/plugins\/[^/]+\/(tools|connections\/[^/]+\/(oauth|github-account))$/.test(pathname)) ? 45000 : 20000,
           headers: {
             "X-Harness-Token": readToken(),
             "X-Harness-Client-Version": "2",
@@ -838,6 +848,28 @@ module.exports = function install({
     const url=new URL(value);
     if(url.username||url.password||url.hash||!(url.protocol==='https:'||(url.protocol==='http:'&&['127.0.0.1','localhost','[::1]'].includes(url.hostname))))throw Error('Invalid sign-in URL');
     return shell.openExternal(url.href);
+  });
+  // 麦克风采集权限查询与 macOS 系统授权弹窗，仅放行本地 Modot 主渲染器。
+  ipcMain.handle('workbench:request-microphone-access', async event => {
+    origin(event);
+    if (process.platform === 'darwin' && typeof systemPreferences?.getMediaAccessStatus === 'function') {
+      try {
+        const current = systemPreferences.getMediaAccessStatus('microphone');
+        if (current === 'granted') {
+          return { status: 'granted', granted: true, platform: process.platform };
+        }
+        if (current === 'denied' || current === 'restricted') {
+          return { status: current, granted: false, platform: process.platform };
+        }
+        if (typeof systemPreferences.askForMediaAccess === 'function') {
+          const granted = await systemPreferences.askForMediaAccess('microphone');
+          return { status: granted ? 'granted' : 'denied', granted: Boolean(granted), platform: process.platform };
+        }
+      } catch {
+        return { status: 'denied', granted: false, platform: process.platform };
+      }
+    }
+    return { status: 'prompt', granted: true, platform: process.platform };
   });
   return {
     request,

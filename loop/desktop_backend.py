@@ -1429,6 +1429,72 @@ class MacHostDesktopBackend(DesktopBackend):
             res["capabilities"] = self.capabilities_from_permissions(res["permissions"])
         return res
 
+    @staticmethod
+    def _normalize_window_meta(item: dict) -> dict:
+        """保留并对齐 macOS 单窗显示缩放与 Space/全屏/最小化元数据，不裁剪原生字段。"""
+        if not isinstance(item, dict):
+            return item
+        if "isMinimized" in item and "minimized" not in item:
+            item["minimized"] = bool(item["isMinimized"])
+        elif "minimized" in item and "isMinimized" not in item:
+            item["isMinimized"] = bool(item["minimized"])
+        return item
+
+    @classmethod
+    def _normalize_act_result(cls, res: dict) -> dict:
+        """保留并补齐 macOS 协作让路/刹车中断与窗口状态字段，不裁剪原生字段。"""
+        if not isinstance(res, dict):
+            return res
+        cls._normalize_window_meta(res)
+        err_code = str(res.get("errorCode") or "")
+        if err_code == "user_reclaimed_mouse" and "yieldReason" not in res:
+            res["yieldReason"] = "user_reclaimed_mouse"
+        elif err_code == "user_pressed_esc" and "abortReason" not in res:
+            res["abortReason"] = "user_pressed_esc"
+        elif err_code == "user_busy_timeout" and "yieldReason" not in res:
+            res["yieldReason"] = "user_busy_timeout"
+        if res.get("yieldReason") or res.get("abortReason") or err_code in {
+            "user_reclaimed_mouse",
+            "user_pressed_esc",
+            "user_busy_timeout",
+        }:
+            res.setdefault("interrupted", True)
+            res.setdefault("reclaimedByUser", True)
+        return res
+
+    @staticmethod
+    def _build_cooperative_params(kwargs: dict, *, coop_on: bool) -> dict:
+        """构造传递给 Swift MacCooperativeBrake 的协作空闲检测与物理刹车选项。"""
+        if "respect_user_idle" in kwargs and kwargs["respect_user_idle"] is not None:
+            respect_idle = bool(kwargs["respect_user_idle"])
+        elif "check_active_user_input" in kwargs and kwargs["check_active_user_input"] is not None:
+            respect_idle = bool(kwargs["check_active_user_input"])
+        else:
+            respect_idle = bool(coop_on)
+        enable_brake = (
+            bool(kwargs["enable_physical_brake"])
+            if ("enable_physical_brake" in kwargs and kwargs["enable_physical_brake"] is not None)
+            else bool(coop_on)
+        )
+        out: dict = {
+            "cooperative": bool(coop_on),
+            "respect_user_idle": respect_idle,
+            "enable_physical_brake": enable_brake,
+        }
+        mouse_idle = kwargs.get("mouse_idle_ms")
+        if mouse_idle is None:
+            mouse_idle = kwargs.get("idle_wait_ms")
+        if mouse_idle is not None:
+            out["mouse_idle_ms"] = int(mouse_idle)
+        key_idle = kwargs.get("key_idle_ms")
+        if key_idle is None:
+            key_idle = kwargs.get("typing_idle_ms")
+        if key_idle is not None:
+            out["key_idle_ms"] = int(key_idle)
+        if kwargs.get("max_wait_ms") is not None:
+            out["max_wait_ms"] = int(kwargs["max_wait_ms"])
+        return out
+
     def list_targets_with_status(self, query: str = "", include_minimized: bool = True) -> tuple[list[dict], dict]:
         if not self.available():
             return [], dict(status="unavailable", error="非 macOS 平台")
@@ -1439,7 +1505,7 @@ class MacHostDesktopBackend(DesktopBackend):
         )
         if not res.get("ok"):
             return [], dict(status="error", error=str(res.get("error") or "枚举 macOS 窗口失败"))
-        items = list(res.get("targets") or [])
+        items = [self._normalize_window_meta(item) for item in list(res.get("targets") or [])]
         perms = res.get("permissions") or {}
         caps = self.capabilities_from_permissions(perms)
         ax_ok = bool(perms.get("accessibility"))
@@ -1604,7 +1670,7 @@ class MacHostDesktopBackend(DesktopBackend):
             {"pid": pid, "windowNumber": win_num, "max_width": int(max_width or 784)},
             timeout=6.0,
         )
-        return res
+        return self._normalize_window_meta(res)
 
     def get_window_rect(self, target_id: str, *, should_stop=None) -> dict:
         """轻量查询 macOS 窗口尺寸与外框（不遍历 AX 控件树、不写入快照缓存）。"""
@@ -1621,6 +1687,7 @@ class MacHostDesktopBackend(DesktopBackend):
         if isinstance(res, dict):
             res.setdefault("targetId", target_id)
             res.setdefault("executionBackend", self.name)
+            self._normalize_window_meta(res)
             if res.get("ok"):
                 rect = res.get("rect")
                 bounds = res.get("bounds")
@@ -1685,11 +1752,22 @@ class MacHostDesktopBackend(DesktopBackend):
             if isinstance(res, dict) and res.get("ok"):
                 img = res.get("image") if isinstance(res.get("image"), dict) else None
                 if img is not None:
-                    for k in ("imageWidth", "imageHeight", "windowWidth", "windowHeight", "imageScale", "pointsPerPixel", "mime", "format"):
+                    for k in (
+                        "imageWidth",
+                        "imageHeight",
+                        "windowWidth",
+                        "windowHeight",
+                        "imageScale",
+                        "pointsPerPixel",
+                        "displayBackingScale",
+                        "mime",
+                        "format",
+                    ):
                         if k in img and k not in res:
                             res[k] = img[k]
                         elif k in res and k not in img:
                             img[k] = res[k]
+                self._normalize_window_meta(res)
             return self._note_ocr_warmed(res)
 
     def act(self, target_id: str, **kwargs) -> dict:
@@ -1699,6 +1777,7 @@ class MacHostDesktopBackend(DesktopBackend):
             return dict(ok=False, errorCode="invalid_target", error=str(exc))
         action_l = str(kwargs.get("action") or "").strip().lower()
         coop_on = bool(kwargs.get("cooperative", True))
+        coop_params = self._build_cooperative_params(kwargs, coop_on=coop_on)
         should_stop = kwargs.get("should_stop")
         explicit_timeout = kwargs.get("timeout")
         with self._pid_lock(pid):
@@ -1727,12 +1806,13 @@ class MacHostDesktopBackend(DesktopBackend):
                     "restore_cursor": bool(kwargs.get("restore_cursor", True)),
                     "restore_focus": bool(kwargs.get("restore_focus", coop_on)),
                     "verify_visual_change": bool(kwargs.get("verify_visual_change", True)),
+                    **coop_params,
                 }
                 res, transport = self._call_native("act_click_text", params, timeout=timeout_sec, should_stop=should_stop)
                 if transport == "cli_subprocess" and not res.get("ok") and self._should_retry_sck_capture(res) and not (should_stop and should_stop()):
                     self._helper.kill()
                     res = self._helper.call("act_click_text", params, timeout=timeout_sec, should_stop=should_stop)
-                return self._note_ocr_warmed(res)
+                return self._normalize_act_result(self._note_ocr_warmed(res))
             if action_l in {"scroll_read", "scroll_until"}:
                 timeout_sec = float(explicit_timeout) if explicit_timeout is not None else (90.0 if not self._ocr_warmed else 50.0)
                 params = {
@@ -1748,7 +1828,7 @@ class MacHostDesktopBackend(DesktopBackend):
                 if transport == "cli_subprocess" and not res.get("ok") and self._should_retry_sck_capture(res) and not (should_stop and should_stop()):
                     self._helper.kill()
                     res = self._helper.call("act_scroll_read", params, timeout=timeout_sec, should_stop=should_stop)
-                return self._note_ocr_warmed(res)
+                return self._normalize_act_result(self._note_ocr_warmed(res))
             if kwargs.get("input_steps"):
                 res, _ = self._call_native(
                     "act_input",
@@ -1761,11 +1841,12 @@ class MacHostDesktopBackend(DesktopBackend):
                         "restore_cursor": bool(kwargs.get("restore_cursor", True)),
                         "restore_focus": bool(kwargs.get("restore_focus", coop_on)),
                         "force_foreground": bool(kwargs.get("force_foreground", False)),
+                        **coop_params,
                     },
                     timeout=float(kwargs.get("timeout") or 45.0),
                     should_stop=should_stop,
                 )
-                return res
+                return self._normalize_act_result(res)
             res, _ = self._call_native(
                 "act_ax",
                 {
@@ -1781,7 +1862,7 @@ class MacHostDesktopBackend(DesktopBackend):
                 timeout=float(kwargs.get("timeout") or 15.0),
                 should_stop=should_stop,
             )
-            return res
+            return self._normalize_act_result(res)
 
     def focus(self, target_id: str, payload: dict) -> dict:
         if not self.available():
@@ -1791,12 +1872,18 @@ class MacHostDesktopBackend(DesktopBackend):
                 pid, win_num = self.parse_target(target_id)
             except ValueError:
                 return dict(ok=True, skipped=True)
+            params: dict = {"pid": pid, "windowNumber": win_num, "raise": True}
+            if "respect_user_idle" in payload and payload["respect_user_idle"] is not None:
+                params["respect_user_idle"] = bool(payload["respect_user_idle"])
+            for k in ("mouse_idle_ms", "idle_wait_ms", "key_idle_ms", "typing_idle_ms", "max_wait_ms"):
+                if payload.get(k) is not None:
+                    params[k] = int(payload[k])
             res, _ = self._call_native(
                 "focus",
-                {"pid": pid, "windowNumber": win_num, "raise": True},
-                timeout=3.0,
+                params,
+                timeout=8.0 if params.get("respect_user_idle") else 3.0,
             )
-            return res
+            return self._normalize_act_result(res)
         return dict(ok=True, skipped=True)
 
     def close(self) -> None:

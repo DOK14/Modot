@@ -88,7 +88,127 @@ final class PidQueuePool {
 let writer = StdoutWriter()
 let snapshots = SnapshotStore()
 let pidQueues = PidQueuePool()
-var defaultBackingScale: Double = 2.0
+let kAXFullScreenAttribute: String = "AXFullScreen"
+
+// MARK: - Per-Display Backing Scale & Geometry Helpers
+
+struct DisplayScreenSnapshot {
+    let frame: CGRect
+    let visibleFrame: CGRect
+    let cgFrame: CGRect
+    let backingScale: CGFloat
+}
+
+struct DisplaySnapshots {
+    let primaryHeight: CGFloat
+    let mainScale: CGFloat
+    let screens: [DisplayScreenSnapshot]
+}
+
+func captureDisplaySnapshots() -> DisplaySnapshots {
+    return runOnMainSync { () -> DisplaySnapshots in
+        let all = NSScreen.screens
+        let ph: CGFloat = all.first?.frame.height ?? 900.0
+        let rawMainScale: CGFloat = NSScreen.main?.backingScaleFactor ?? all.first?.backingScaleFactor ?? 2.0
+        let safeMainScale: CGFloat = rawMainScale > 0 ? rawMainScale : 2.0
+        let list: [DisplayScreenSnapshot] = all.map { (scr: NSScreen) -> DisplayScreenSnapshot in
+            let f = scr.frame
+            let cgY = ph - f.origin.y - f.size.height
+            let cgRect = CGRect(x: f.origin.x, y: cgY, width: f.size.width, height: f.size.height)
+            let sc: CGFloat = scr.backingScaleFactor > 0 ? scr.backingScaleFactor : safeMainScale
+            return DisplayScreenSnapshot(frame: f, visibleFrame: scr.visibleFrame, cgFrame: cgRect, backingScale: sc)
+        }
+        return DisplaySnapshots(primaryHeight: ph, mainScale: safeMainScale, screens: list)
+    }
+}
+
+func resolveDisplaySnapshot(
+    forWindowBounds cgBounds: CGRect,
+    primaryHeight: CGFloat,
+    screens: [DisplayScreenSnapshot]
+) -> DisplayScreenSnapshot? {
+    guard !screens.isEmpty else { return nil }
+    let w = max(CGFloat(1.0), cgBounds.size.width)
+    let h = max(CGFloat(1.0), cgBounds.size.height)
+    let appKitRect = CGRect(
+        x: cgBounds.origin.x,
+        y: primaryHeight - cgBounds.origin.y - h,
+        width: w,
+        height: h
+    )
+    var best: DisplayScreenSnapshot? = nil
+    var bestArea: CGFloat = 0.0
+    for scr in screens {
+        let inter = scr.frame.intersection(appKitRect)
+        if !inter.isNull && !inter.isEmpty {
+            let area = inter.size.width * inter.size.height
+            if area > bestArea {
+                bestArea = area
+                best = scr
+            }
+        }
+    }
+    if let matched = best {
+        return matched
+    }
+    let centerPt = CGPoint(x: appKitRect.midX, y: appKitRect.midY)
+    if let centerHit = screens.first(where: { $0.frame.contains(centerPt) }) {
+        return centerHit
+    }
+    return nil
+}
+
+func backingScaleFactor(forWindowBounds cgBounds: CGRect) -> CGFloat {
+    let snap = captureDisplaySnapshots()
+    if let matched = resolveDisplaySnapshot(forWindowBounds: cgBounds, primaryHeight: snap.primaryHeight, screens: snap.screens) {
+        return matched.backingScale
+    }
+    return snap.mainScale
+}
+
+func backingScaleFactor(forBounds bounds: [Int]) -> CGFloat {
+    guard bounds.count >= 4 else {
+        let snap = captureDisplaySnapshots()
+        return snap.mainScale
+    }
+    let rect = CGRect(
+        x: CGFloat(bounds[0]),
+        y: CGFloat(bounds[1]),
+        width: CGFloat(max(1, bounds[2])),
+        height: CGFloat(max(1, bounds[3]))
+    )
+    return backingScaleFactor(forWindowBounds: rect)
+}
+
+func boundsMatchesDisplayFullScreen(_ cgRect: CGRect, screens: [DisplayScreenSnapshot]) -> Bool {
+    for scr in screens {
+        let df = scr.cgFrame
+        let dx = abs(cgRect.origin.x - df.origin.x)
+        let dw = abs(cgRect.size.width - df.size.width)
+        let dy = cgRect.origin.y - df.origin.y
+        let dh = abs(cgRect.size.height - df.size.height)
+        let exactMatch = (dx <= 8.0 && abs(dy) <= 8.0 && dw <= 8.0 && dh <= 8.0)
+        // Native macOS full-screen on notched displays may start just below the camera housing (~32-44pt) and reach display bottom.
+        let notchMatch = (dx <= 8.0 && dw <= 8.0 && dy >= -4.0 && dy <= 48.0 && abs((cgRect.origin.y + cgRect.size.height) - (df.origin.y + df.size.height)) <= 8.0)
+        if exactMatch || notchMatch {
+            return true
+        }
+    }
+    return false
+}
+
+func lookupWindowBoundsCG(_ windowNumber: UInt32) -> CGRect? {
+    let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(windowNumber)) as? [[String: Any]]) ?? [[String: Any]]()
+    guard let first = info.first,
+          let boundsDict = first[kCGWindowBounds as String] as? [String: Any] else {
+        return nil
+    }
+    var cgRect = CGRect.zero
+    guard CGRectMakeWithDictionaryRepresentation(boundsDict as CFDictionary, &cgRect) else {
+        return nil
+    }
+    return cgRect
+}
 
 // MARK: - Permissions & Code Signature Introspection
 
@@ -325,13 +445,84 @@ struct WindowInfoRow {
     let title: String
     let bounds: [Int]
     let state: String
+    let isMinimized: Bool
+    let isFullScreen: Bool
+    let onOtherSpace: Bool
+    let displayBackingScale: Double
+}
+
+struct AXWindowStateEntry {
+    let frame: [Int]?
+    let title: String
+    let isMinimized: Bool
+    let isFullScreen: Bool
+}
+
+struct AXPidWindowStateCache {
+    let queriedOk: Bool
+    let entries: [AXWindowStateEntry]
+}
+
+func fetchAXWindowStates(for pid: pid_t) -> AXPidWindowStateCache {
+    let appEl = AXUIElementCreateApplication(pid)
+    _ = AXUIElementSetMessagingTimeout(appEl, 0.25)
+    var val: CFTypeRef?
+    let err = AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &val)
+    guard err == .success, let axWins = val as? [AXUIElement] else {
+        return AXPidWindowStateCache(queriedOk: false, entries: [AXWindowStateEntry]())
+    }
+    var entries: [AXWindowStateEntry] = []
+    entries.reserveCapacity(axWins.count)
+    for w in axWins {
+        _ = AXUIElementSetMessagingTimeout(w, 0.15)
+        let f = axFrame(w)
+        let t = axString(w, kAXTitleAttribute as String).trimmingCharacters(in: .whitespacesAndNewlines)
+        let minFlag = axBool(w, kAXMinimizedAttribute as String, defaultVal: false)
+        let fsFlag = axBool(w, kAXFullScreenAttribute, defaultVal: false)
+        entries.append(AXWindowStateEntry(frame: f, title: t, isMinimized: minFlag, isFullScreen: fsFlag))
+    }
+    return AXPidWindowStateCache(queriedOk: true, entries: entries)
+}
+
+func matchAXWindowState(
+    entries: [AXWindowStateEntry],
+    bounds: [Int],
+    title: String
+) -> AXWindowStateEntry? {
+    guard !entries.isEmpty, bounds.count >= 4 else { return nil }
+    var bestEntry: AXWindowStateEntry? = nil
+    var bestScore = Int.max
+    for entry in entries {
+        var score = Int.max
+        let titleMatches = !title.isEmpty && !entry.title.isEmpty && entry.title == title
+        if let f = entry.frame, f.count >= 4 {
+            let posDiff = abs(f[0] - bounds[0]) + abs(f[1] - bounds[1])
+            let sizeDiff = abs(f[2] - bounds[2]) + abs(f[3] - bounds[3])
+            if posDiff <= 28 && sizeDiff <= 28 {
+                score = posDiff + sizeDiff * 2 - (titleMatches ? 120 : 0)
+            } else if titleMatches && sizeDiff <= 48 {
+                score = 200 + sizeDiff * 2
+            } else if entry.isMinimized && sizeDiff <= 16 && (titleMatches || title.isEmpty || entry.title.isEmpty) {
+                score = 350 + sizeDiff * 2
+            }
+        } else if titleMatches {
+            score = 400
+        }
+        if score < bestScore {
+            bestScore = score
+            bestEntry = entry
+        }
+    }
+    return bestEntry
 }
 
 func enumerateWindows(query: String = "", includeMinimized: Bool = true) -> [WindowInfoRow] {
     let selfPid = ProcessInfo.processInfo.processIdentifier
     let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+    let displaySnap = captureDisplaySnapshots()
+    let axTrusted = AXIsProcessTrusted()
 
-    let onScreenRaw = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
+    let onScreenRaw = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? [[String: Any]]()
     var onScreenIds = Set<UInt32>()
     var frontWindowId: UInt32? = nil
     for item in onScreenRaw {
@@ -344,10 +535,11 @@ func enumerateWindows(query: String = "", includeMinimized: Bool = true) -> [Win
         }
     }
 
-    let allRaw = (CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
+    let allRaw = (CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? [[String: Any]]()
     let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     var rows: [WindowInfoRow] = []
     var seen = Set<UInt32>()
+    var axCacheByPid: [pid_t: AXPidWindowStateCache] = [:]
 
     for item in allRaw {
         let layer = (item[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
@@ -375,17 +567,7 @@ func enumerateWindows(query: String = "", includeMinimized: Bool = true) -> [Win
         if w < 40 || h < 40 { continue }
         let x = Int(cgRect.origin.x.rounded())
         let y = Int(cgRect.origin.y.rounded())
-
-        let onScreen = onScreenIds.contains(num)
-        if !onScreen && !includeMinimized { continue }
-        let state: String
-        if onScreen && num == frontWindowId {
-            state = "visible"
-        } else if onScreen {
-            state = "visible_background"
-        } else {
-            state = "minimized"
-        }
+        let boundsArr = [x, y, w, h]
 
         let appName: String
         if let loc = running.localizedName, !loc.isEmpty {
@@ -403,10 +585,84 @@ func enumerateWindows(query: String = "", includeMinimized: Bool = true) -> [Win
             if !hay.contains(q) { continue }
         }
 
+        let cgIsOnscreenVal = (item[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue
+        let isOnscreen = cgIsOnscreenVal ?? onScreenIds.contains(num)
+        let matchesDisplayFS = boundsMatchesDisplayFullScreen(cgRect, screens: displaySnap.screens)
+
+        var isMinimized = false
+        var isFullScreen = false
+
+        if axTrusted {
+            let pidKey = pid_t(pidVal)
+            let pidCache: AXPidWindowStateCache
+            if let existing = axCacheByPid[pidKey] {
+                pidCache = existing
+            } else {
+                let fetched = fetchAXWindowStates(for: pidKey)
+                axCacheByPid[pidKey] = fetched
+                pidCache = fetched
+            }
+            if pidCache.queriedOk {
+                if let axMatch = matchAXWindowState(entries: pidCache.entries, bounds: boundsArr, title: title) {
+                    isMinimized = axMatch.isMinimized
+                    isFullScreen = axMatch.isFullScreen || (!isOnscreen && !isMinimized && matchesDisplayFS)
+                } else if !isOnscreen {
+                    // When AX is trusted and kAXWindowsAttribute succeeded, minimized windows are present in AX,
+                    // whereas windows on other Spaces / native Full-Screen Spaces are absent from the current Space's AX list.
+                    isMinimized = false
+                    isFullScreen = matchesDisplayFS
+                } else {
+                    isMinimized = false
+                    isFullScreen = false
+                }
+            } else {
+                // AX IPC failed for this PID; fall back safely without mislabeling fullscreen Spaces as minimized.
+                isFullScreen = !isOnscreen && matchesDisplayFS
+                isMinimized = !isOnscreen && !matchesDisplayFS
+            }
+        } else {
+            // AX unavailable: only treat as minimized when truly offscreen and not fullscreen-sized.
+            isFullScreen = !isOnscreen && matchesDisplayFS
+            isMinimized = !isOnscreen && !matchesDisplayFS
+        }
+
+        let onOtherSpace = !isOnscreen && !isMinimized
+        if isMinimized && !includeMinimized { continue }
+
+        let state: String
+        if isMinimized {
+            state = "minimized"
+        } else if onOtherSpace {
+            state = isFullScreen ? "fullscreen_other_space" : "other_space"
+        } else if isFullScreen && num == frontWindowId {
+            state = "fullscreen"
+        } else if isOnscreen && num == frontWindowId {
+            state = "visible"
+        } else {
+            state = "visible_background"
+        }
+
+        let matchedDisplay = resolveDisplaySnapshot(
+            forWindowBounds: cgRect,
+            primaryHeight: displaySnap.primaryHeight,
+            screens: displaySnap.screens
+        )
+        let displayScale = Double(matchedDisplay?.backingScale ?? displaySnap.mainScale)
+
         seen.insert(num)
         rows.append(WindowInfoRow(
-            pid: pidVal, windowNumber: num, appName: appName, bundleId: bundleId,
-            processExe: exePath, title: title, bounds: [x, y, w, h], state: state
+            pid: pidVal,
+            windowNumber: num,
+            appName: appName,
+            bundleId: bundleId,
+            processExe: exePath,
+            title: title,
+            bounds: boundsArr,
+            state: state,
+            isMinimized: isMinimized,
+            isFullScreen: isFullScreen,
+            onOtherSpace: onOtherSpace,
+            displayBackingScale: displayScale
         ))
     }
     return rows
@@ -441,6 +697,11 @@ func handleListTargets(_ params: [String: Any]) -> [String: Any] {
             "bundleId": row.bundleId,
             "title": row.title,
             "state": row.state,
+            "minimized": row.isMinimized,
+            "isMinimized": row.isMinimized,
+            "isFullScreen": row.isFullScreen,
+            "onOtherSpace": row.onOtherSpace,
+            "displayBackingScale": row.displayBackingScale,
             "bounds": row.bounds,
         ]
         if !row.processExe.isEmpty {
@@ -823,7 +1084,9 @@ func flattenOpaqueRGB(_ img: CGImage) -> CGImage {
 }
 
 func overlayVisibilityForState(_ state: String) -> String {
-    if state == "visible_background" { return "occluded" }
+    if state == "visible_background" || state == "other_space" || state == "fullscreen_other_space" {
+        return "occluded"
+    }
     if state == "minimized" { return "minimized" }
     return "visible"
 }
@@ -894,7 +1157,7 @@ func resolveImageFormat(_ params: [String: Any]) -> String {
     return "jpeg"
 }
 
-func captureWindowViaScreencaptureCLI(windowNumber: UInt32, maxWidth: Int = 0) -> (CGImage?, String?) {
+func captureWindowViaScreencaptureCLI(windowNumber: UInt32, maxWidth: Int = 0, windowBounds: [Int]? = nil) -> (CGImage?, String?) {
     let tmpPath = (NSTemporaryDirectory() as NSString).appendingPathComponent("modot-win-\(windowNumber)-\(UUID().uuidString).png")
     defer { try? FileManager.default.removeItem(atPath: tmpPath) }
 
@@ -932,7 +1195,22 @@ func captureWindowViaScreencaptureCLI(windowNumber: UInt32, maxWidth: Int = 0) -
           let rawImg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
         return (nil, "screencapture_cli_decode_failed")
     }
-    return (scaleCGImage(rawImg, maxWidth: maxWidth), nil)
+    // Enforce per-display backing scale cap so mixed-DPI setups (e.g. 2x Retina + 1x external) never over-sample 1x windows.
+    var effectiveMaxW = maxWidth
+    let refRect: CGRect?
+    if let b = windowBounds, b.count >= 4, b[2] > 0, b[3] > 0 {
+        refRect = CGRect(x: CGFloat(b[0]), y: CGFloat(b[1]), width: CGFloat(b[2]), height: CGFloat(b[3]))
+    } else {
+        refRect = lookupWindowBoundsCG(windowNumber)
+    }
+    if let rect = refRect, rect.size.width > 0 {
+        let displayScale = Double(backingScaleFactor(forWindowBounds: rect))
+        let expectedPixelW = max(1, Int((Double(rect.size.width) * displayScale).rounded()))
+        if rawImg.width > expectedPixelW + 4 {
+            effectiveMaxW = (effectiveMaxW > 0) ? min(effectiveMaxW, expectedPixelW) : expectedPixelW
+        }
+    }
+    return (scaleCGImage(rawImg, maxWidth: effectiveMaxW), nil)
 }
 
 func captureWindowViaSelfSubprocess(windowNumber: UInt32, maxWidth: Int = 0) -> (CGImage?, String?) {
@@ -1000,9 +1278,9 @@ func captureWindowViaScreenCaptureKit(windowNumber: UInt32, maxWidth: Int = 0, t
         let cfg = SCStreamConfiguration()
         let srcW = max(1.0, Double(scWin.frame.width))
         let srcH = max(1.0, Double(scWin.frame.height))
-        let scale = defaultBackingScale
-        var targetW = Int((srcW * scale).rounded())
-        var targetH = Int((srcH * scale).rounded())
+        let scale = Double(backingScaleFactor(forWindowBounds: scWin.frame))
+        var targetW = max(1, Int((srcW * scale).rounded()))
+        var targetH = max(1, Int((srcH * scale).rounded()))
         if maxWidth > 0 && targetW > maxWidth {
             let ratio = Double(maxWidth) / Double(targetW)
             targetW = maxWidth
@@ -1071,6 +1349,9 @@ final class WindowStreamSlot {
     let stream: SCStream
     let output: WindowStreamOutput
     let sampleQueue: DispatchQueue
+    let backingScale: Double
+    let frameWidth: Int
+    let frameHeight: Int
     let lock = NSLock()
     var latestImage: CGImage? = nil
     var latestStats: ImageStats? = nil
@@ -1081,11 +1362,22 @@ final class WindowStreamSlot {
     var frameSeq: Int = 0
     var waiters: [DispatchSemaphore] = []
 
-    init(windowNumber: UInt32, stream: SCStream, output: WindowStreamOutput, sampleQueue: DispatchQueue) {
+    init(
+        windowNumber: UInt32,
+        stream: SCStream,
+        output: WindowStreamOutput,
+        sampleQueue: DispatchQueue,
+        backingScale: Double,
+        frameWidth: Int,
+        frameHeight: Int
+    ) {
         self.windowNumber = windowNumber
         self.stream = stream
         self.output = output
         self.sampleQueue = sampleQueue
+        self.backingScale = backingScale
+        self.frameWidth = frameWidth
+        self.frameHeight = frameHeight
     }
 
     func publishFrame(_ img: CGImage) {
@@ -1195,17 +1487,36 @@ final class WindowStreamManager {
         return evicted
     }
 
-    private func ensureStream(windowNumber: UInt32, timeoutSeconds: TimeInterval) -> (WindowStreamSlot?, String?) {
+    private func isSlotGeometryCompatible(_ slot: WindowStreamSlot, windowBounds: [Int]?, expectedScale: Double?) -> Bool {
+        if let curScale = expectedScale, abs(curScale - slot.backingScale) > 0.05 {
+            return false
+        }
+        guard let b = windowBounds, b.count >= 4, b[2] > 0, b[3] > 0 else { return true }
+        if abs(b[2] - slot.frameWidth) > 8 || abs(b[3] - slot.frameHeight) > 8 { return false }
+        return true
+    }
+
+    private func ensureStream(windowNumber: UInt32, timeoutSeconds: TimeInterval, windowBounds: [Int]? = nil) -> (WindowStreamSlot?, String?) {
+        // Resolve per-display backing scale BEFORE acquiring lock/startLock to avoid AB-BA deadlock with main-thread stopAll().
+        let expectedScale: Double?
+        if let b = windowBounds, b.count >= 4, b[2] > 0, b[3] > 0 {
+            expectedScale = Double(backingScaleFactor(forBounds: b))
+        } else {
+            expectedScale = nil
+        }
+
         lock.lock()
-        let evicted = pruneIdleLocked()
+        var evicted = pruneIdleLocked()
         if let existing = slots[windowNumber] {
             let (_, _, _, _, isStopped, _) = existing.snapshot()
-            if !isStopped {
+            if !isStopped && isSlotGeometryCompatible(existing, windowBounds: windowBounds, expectedScale: expectedScale) {
                 lock.unlock()
                 for s in evicted { s.stream.stopCapture { _ in } }
                 return (existing, nil)
             }
-            slots.removeValue(forKey: windowNumber)
+            if let removed = slots.removeValue(forKey: windowNumber) {
+                evicted.append(removed)
+            }
         }
         lock.unlock()
         for s in evicted {
@@ -1218,15 +1529,18 @@ final class WindowStreamManager {
         defer { startLock.unlock() }
 
         lock.lock()
+        var staleSlots: [WindowStreamSlot] = []
         if let existing = slots[windowNumber] {
             let (_, _, _, _, isStopped, _) = existing.snapshot()
-            if !isStopped {
+            if !isStopped && isSlotGeometryCompatible(existing, windowBounds: windowBounds, expectedScale: expectedScale) {
                 lock.unlock()
                 return (existing, nil)
             }
-            slots.removeValue(forKey: windowNumber)
+            if let removed = slots.removeValue(forKey: windowNumber) {
+                staleSlots.append(removed)
+            }
         }
-        var overflow: [WindowStreamSlot] = []
+        var overflow: [WindowStreamSlot] = staleSlots
         while slots.count >= maxActiveStreams {
             var oldestWid: UInt32? = nil
             var oldestAt = Date.distantFuture
@@ -1275,7 +1589,7 @@ final class WindowStreamManager {
         let cfg = SCStreamConfiguration()
         let srcW = max(1.0, Double(scWin.frame.width))
         let srcH = max(1.0, Double(scWin.frame.height))
-        let scale = defaultBackingScale
+        let scale = Double(backingScaleFactor(forWindowBounds: scWin.frame))
         cfg.width = max(16, Int((srcW * scale).rounded()))
         cfg.height = max(16, Int((srcH * scale).rounded()))
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: 4)
@@ -1304,7 +1618,15 @@ final class WindowStreamManager {
             return (nil, "sc_stream_add_output_failed: \(error.localizedDescription)")
         }
 
-        let slot = WindowStreamSlot(windowNumber: windowNumber, stream: stream, output: output, sampleQueue: sampleQueue)
+        let slot = WindowStreamSlot(
+            windowNumber: windowNumber,
+            stream: stream,
+            output: output,
+            sampleQueue: sampleQueue,
+            backingScale: scale,
+            frameWidth: Int(srcW.rounded()),
+            frameHeight: Int(srcH.rounded())
+        )
         weakSlot = slot
 
         let startSem = DispatchSemaphore(value: 0)
@@ -1334,9 +1656,10 @@ final class WindowStreamManager {
         maxWidth: Int,
         preferFresh: Bool,
         minCapturedAt: Date? = nil,
-        timeoutSeconds: TimeInterval
+        timeoutSeconds: TimeInterval,
+        windowBounds: [Int]? = nil
     ) -> (CGImage?, String?, ImageStats?) {
-        let (slotOpt, err) = ensureStream(windowNumber: windowNumber, timeoutSeconds: timeoutSeconds)
+        let (slotOpt, err) = ensureStream(windowNumber: windowNumber, timeoutSeconds: timeoutSeconds, windowBounds: windowBounds)
         guard let slot = slotOpt else {
             return (nil, err, nil)
         }
@@ -1391,7 +1714,8 @@ func captureWindowCGImage(
     timeoutSeconds: TimeInterval = 4.0,
     nonBlocking: Bool = false,
     allowRecentCache: Bool = false,
-    minCapturedAt: Date? = nil
+    minCapturedAt: Date? = nil,
+    windowBounds: [Int]? = nil
 ) -> (CGImage?, String?, String, ImageStats?) {
     guard CGPreflightScreenCaptureAccess() else {
         return (nil, "screen_recording_permission_required", "none", nil)
@@ -1403,7 +1727,8 @@ func captureWindowCGImage(
         maxWidth: maxWidth,
         preferFresh: !allowRecentCache,
         minCapturedAt: minCapturedAt,
-        timeoutSeconds: timeoutSeconds
+        timeoutSeconds: timeoutSeconds,
+        windowBounds: windowBounds
     )
     if let img = streamImg, let st = streamStats, !st.isBlank {
         captureFallback.saveFrame(windowNumber: windowNumber, maxWidth: maxWidth, image: img, engine: "sc_stream_live", stats: st)
@@ -1429,7 +1754,7 @@ func captureWindowCGImage(
     }
 
     func tryCli() -> (CGImage?, String?, ImageStats?) {
-        let (img, err) = captureWindowViaScreencaptureCLI(windowNumber: windowNumber, maxWidth: maxWidth)
+        let (img, err) = captureWindowViaScreencaptureCLI(windowNumber: windowNumber, maxWidth: maxWidth, windowBounds: windowBounds)
         guard let cg = img else { return (nil, err, nil) }
         return (cg, nil, analyzeImageStats(cg))
     }
@@ -1681,7 +2006,8 @@ func handleCaptureFrame(_ params: [String: Any]) -> [String: Any] {
         maxWidth: maxWidth,
         timeoutSeconds: 3.0,
         nonBlocking: true,
-        allowRecentCache: true
+        allowRecentCache: true,
+        windowBounds: row.bounds
     )
     if capErr == "capture_busy" {
         return [
@@ -1755,10 +2081,15 @@ func handleCaptureFrame(_ params: [String: Any]) -> [String: Any] {
         "windowHeight": winH,
         "imageScale": imgScale,
         "pointsPerPixel": ptsPerPx,
+        "displayBackingScale": row.displayBackingScale,
         "dataUrl": dataUrl,
         "captureEngine": capEngine,
         "title": row.title,
         "windowState": row.state,
+        "minimized": row.isMinimized,
+        "isMinimized": row.isMinimized,
+        "isFullScreen": row.isFullScreen,
+        "onOtherSpace": row.onOtherSpace,
         "overlayVisibility": overlayVisibilityForState(row.state),
         "windowBounds": row.bounds,
     ]
@@ -1787,6 +2118,11 @@ func handleGetWindowRect(_ params: [String: Any]) -> [String: Any] {
         "ok": true,
         "targetId": "mac:\(pid):\(windowNumber)",
         "windowState": row.state,
+        "minimized": row.isMinimized,
+        "isMinimized": row.isMinimized,
+        "isFullScreen": row.isFullScreen,
+        "onOtherSpace": row.onOtherSpace,
+        "displayBackingScale": row.displayBackingScale,
         "rect": b,
         "bounds": wb,
         "windowBounds": wb,
@@ -1852,6 +2188,11 @@ func handleObserveWindow(_ params: [String: Any]) -> [String: Any] {
         "appName": row.appName,
         "bundleId": row.bundleId,
         "windowState": row.state,
+        "minimized": row.isMinimized,
+        "isMinimized": row.isMinimized,
+        "isFullScreen": row.isFullScreen,
+        "onOtherSpace": row.onOtherSpace,
+        "displayBackingScale": row.displayBackingScale,
         "overlayVisibility": overlayVisibilityForState(row.state),
         "bounds": row.bounds,
         "windowBounds": windowBoundsDict(row.bounds),
@@ -1885,7 +2226,12 @@ func handleObserveWindow(_ params: [String: Any]) -> [String: Any] {
     let wantsCapture = (capture == "window" || capture == "region")
     let wantsOcr = (ocrMode == "always") || (ocrMode == "auto" && (wantsCapture || controls.count < 6))
     if wantsCapture || wantsOcr {
-        let (cgImg, capErr, capEngine, imgStats) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: 0, timeoutSeconds: 4.0)
+        let (cgImg, capErr, capEngine, imgStats) = captureWindowCGImage(
+            windowNumber: windowNumber,
+            maxWidth: 0,
+            timeoutSeconds: 4.0,
+            windowBounds: row.bounds
+        )
         if let fullImg = cgImg {
             result["captureEngine"] = capEngine
             if let st = imgStats { result["imageStats"] = st.asDict() }
@@ -1955,6 +2301,7 @@ func handleObserveWindow(_ params: [String: Any]) -> [String: Any] {
                         "windowHeight": winH,
                         "imageScale": imgScale,
                         "pointsPerPixel": ptsPerPx,
+                        "displayBackingScale": row.displayBackingScale,
                         "data_url": "data:\(mime);base64,\(b64)",
                         "source": srcDict,
                     ]
@@ -1965,6 +2312,7 @@ func handleObserveWindow(_ params: [String: Any]) -> [String: Any] {
                     result["windowHeight"] = winH
                     result["imageScale"] = imgScale
                     result["pointsPerPixel"] = ptsPerPx
+                    result["displayBackingScale"] = row.displayBackingScale
                     result["mime"] = mime
                     result["format"] = fmtUpper
                 }
@@ -2061,21 +2409,170 @@ func thumbnailGray64(_ img: CGImage) -> [UInt8]? {
     return ok ? buf : nil
 }
 
-func imagesVisuallyDifferent(_ a: CGImage?, _ b: CGImage?) -> Bool {
-    guard let imgA = a, let imgB = b,
-          let bufA = thumbnailGray64(imgA), let bufB = thumbnailGray64(imgB),
-          bufA.count == bufB.count, !bufA.isEmpty else {
+func thumbnailRGBA64(_ img: CGImage) -> [UInt8]? {
+    let w = 64
+    let h = 64
+    var buf = [UInt8](repeating: 0, count: w * h * 4)
+    let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    let ok = buf.withUnsafeMutableBytes { raw -> Bool in
+        guard let ptr = raw.baseAddress,
+              let ctx = CGContext(
+                  data: ptr, width: w, height: h,
+                  bitsPerComponent: 8, bytesPerRow: w * 4,
+                  space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else { return false }
+        ctx.interpolationQuality = .low
+        ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
         return true
     }
-    var changedPixels = 0
-    var sumDiff = 0
-    for i in 0..<bufA.count {
-        let d = abs(Int(bufA[i]) - Int(bufB[i]))
-        sumDiff += d
-        if d >= 10 { changedPixels += 1 }
+    return ok ? buf : nil
+}
+
+struct VisualDiffMetrics {
+    let different: Bool
+    let changedPixels: Int
+    let strongChangedPixels: Int
+    let totalPixels: Int
+    let bboxWidth: Int
+    let bboxHeight: Int
+    let isCaretStrip: Bool
+}
+
+func analyzeVisualDiff(_ a: CGImage?, _ b: CGImage?) -> VisualDiffMetrics {
+    let w = 64
+    let h = 64
+    let totalPixels = w * h
+    guard let imgA = a, let imgB = b else {
+        return VisualDiffMetrics(different: true, changedPixels: totalPixels, strongChangedPixels: totalPixels, totalPixels: totalPixels, bboxWidth: w, bboxHeight: h, isCaretStrip: false)
     }
-    let avgDiff = Double(sumDiff) / Double(bufA.count)
-    return changedPixels >= 4 || avgDiff >= 0.6
+
+    let perPixelThreshold = 18
+    let strongPixelThreshold = 36
+    let minChangedPixels = max(16, Int(Double(totalPixels) * 0.004))
+
+    var changedPixels = 0
+    var strongChangedPixels = 0
+    var minX = w
+    var maxX = -1
+    var minY = h
+    var maxY = -1
+
+    if let rgbaA = thumbnailRGBA64(imgA), let rgbaB = thumbnailRGBA64(imgB),
+       rgbaA.count == totalPixels * 4, rgbaB.count == totalPixels * 4 {
+        for y in 0..<h {
+            for x in 0..<w {
+                let base = (y * w + x) * 4
+                let rA = Int(rgbaA[base])
+                let gA = Int(rgbaA[base + 1])
+                let bA = Int(rgbaA[base + 2])
+                let rB = Int(rgbaB[base])
+                let gB = Int(rgbaB[base + 1])
+                let bB = Int(rgbaB[base + 2])
+                let dR = abs(rA - rB)
+                let dG = abs(gA - gB)
+                let dB = abs(bA - bB)
+                let lumaA = (rA * 77 + gA * 150 + bA * 29) >> 8
+                let lumaB = (rB * 77 + gB * 150 + bB * 29) >> 8
+                let dLuma = abs(lumaA - lumaB)
+                let delta = max(dLuma, max(dR, max(dG, dB)))
+                if delta >= perPixelThreshold {
+                    changedPixels += 1
+                    if delta >= strongPixelThreshold {
+                        strongChangedPixels += 1
+                    }
+                    if x < minX { minX = x }
+                    if x > maxX { maxX = x }
+                    if y < minY { minY = y }
+                    if y > maxY { maxY = y }
+                }
+            }
+        }
+    } else if let grayA = thumbnailGray64(imgA), let grayB = thumbnailGray64(imgB),
+              grayA.count == totalPixels, grayB.count == totalPixels {
+        for y in 0..<h {
+            for x in 0..<w {
+                let idx = y * w + x
+                let delta = abs(Int(grayA[idx]) - Int(grayB[idx]))
+                if delta >= perPixelThreshold {
+                    changedPixels += 1
+                    if delta >= strongPixelThreshold {
+                        strongChangedPixels += 1
+                    }
+                    if x < minX { minX = x }
+                    if x > maxX { maxX = x }
+                    if y < minY { minY = y }
+                    if y > maxY { maxY = y }
+                }
+            }
+        }
+    } else {
+        return VisualDiffMetrics(different: true, changedPixels: totalPixels, strongChangedPixels: totalPixels, totalPixels: totalPixels, bboxWidth: w, bboxHeight: h, isCaretStrip: false)
+    }
+
+    guard changedPixels > 0, maxX >= minX, maxY >= minY else {
+        return VisualDiffMetrics(different: false, changedPixels: 0, strongChangedPixels: 0, totalPixels: totalPixels, bboxWidth: 0, bboxHeight: 0, isCaretStrip: false)
+    }
+
+    let bboxW = maxX - minX + 1
+    let bboxH = maxY - minY + 1
+    // Filter tiny 2x14 (or 14x2) blinking text caret strips so blinking cursors never trigger false screenChanged=true.
+    let isCaretStrip = (bboxW <= 2 && bboxH <= 14) || (bboxH <= 2 && bboxW <= 14)
+    if isCaretStrip {
+        return VisualDiffMetrics(different: false, changedPixels: changedPixels, strongChangedPixels: strongChangedPixels, totalPixels: totalPixels, bboxWidth: bboxW, bboxHeight: bboxH, isCaretStrip: true)
+    }
+
+    let meetsGlobalThreshold = (changedPixels >= minChangedPixels)
+    let bboxArea = max(1, bboxW * bboxH)
+    let density = Double(changedPixels) / Double(bboxArea)
+    // Allow genuine concentrated localized UI changes (e.g. small checkbox/radio toggle) outside a 2x14 caret strip.
+    let concentratedLocalized = (bboxW >= 3 && bboxH >= 3 && bboxW <= 12 && bboxH <= 12 && strongChangedPixels >= 8 && density >= 0.45)
+
+    return VisualDiffMetrics(
+        different: meetsGlobalThreshold || concentratedLocalized,
+        changedPixels: changedPixels,
+        strongChangedPixels: strongChangedPixels,
+        totalPixels: totalPixels,
+        bboxWidth: bboxW,
+        bboxHeight: bboxH,
+        isCaretStrip: false
+    )
+}
+
+func imagesVisuallyDifferent(_ a: CGImage?, _ b: CGImage?) -> Bool {
+    return analyzeVisualDiff(a, b).different
+}
+
+func imagesVisuallyDifferentDebounced(
+    windowNumber: UInt32,
+    baseline: CGImage,
+    initialAfter: CGImage?,
+    windowBounds: [Int]? = nil,
+    settleMs: Int = 60
+) -> Bool {
+    guard let firstAfter = initialAfter else { return true }
+    let firstDiff = analyzeVisualDiff(baseline, firstAfter)
+    if !firstDiff.different {
+        return false
+    }
+    let ms = max(20, min(200, settleMs))
+    let settleStart = Date()
+    usleep(useconds_t(ms * 1000))
+    // Large unmistakable UI change (>= 96 changed pixels) settles in-place without an extra capture round-trip.
+    if firstDiff.changedPixels >= 96 {
+        return true
+    }
+    let (settledImg, _, _, _) = captureWindowCGImage(
+        windowNumber: windowNumber,
+        maxWidth: 0,
+        timeoutSeconds: 1.5,
+        minCapturedAt: settleStart,
+        windowBounds: windowBounds
+    )
+    if let secondAfter = settledImg {
+        return analyzeVisualDiff(baseline, secondAfter).different
+    }
+    return firstDiff.different
 }
 
 // MARK: - M4.2 Keycode Map & Event Delivery (Tier 2 CGEventPostToPid + Tier 3 Cooperative Foreground)
@@ -2169,7 +2666,339 @@ func deliverCGEvent(_ event: CGEvent, pid: pid_t, foreground: Bool) {
     }
 }
 
-func sendKeyPress(pid: pid_t, keyCode: CGKeyCode, flags: CGEventFlags, foreground: Bool) {
+struct MacIdleWaitResult {
+    let idle: Bool
+    let waitedMs: Int
+    let interrupted: Bool
+    let abortReason: String?
+    let busyReason: String?
+}
+
+struct MacBrakeInterrupt {
+    let yieldReason: String?
+    let abortReason: String?
+    let errorCode: String
+
+    var isMouseReclaim: Bool {
+        return errorCode == "user_reclaimed_mouse" || yieldReason == "user_reclaimed_mouse"
+    }
+
+    func asErrorDict(
+        completedStepIndex: Int? = nil,
+        totalSteps: Int? = nil,
+        broughtForeground: Bool = false,
+        cursorRestored: Bool = false,
+        focusRestored: Bool = false,
+        waitedIdleMs: Int? = nil
+    ) -> [String: Any] {
+        var dict: [String: Any] = [
+            "ok": false,
+            "interrupted": true,
+            "reclaimedByUser": true,
+            "errorCode": errorCode,
+            "deliveryMode": "cooperative_foreground",
+            "inputOccupied": true,
+            "focusStolenByApp": broughtForeground,
+            "cursorRestored": cursorRestored,
+            "focusRestored": focusRestored,
+        ]
+        if let yr = yieldReason { dict["yieldReason"] = yr }
+        if let ar = abortReason { dict["abortReason"] = ar }
+        if let idx = completedStepIndex { dict["completedStepIndex"] = idx }
+        if let tot = totalSteps { dict["totalSteps"] = tot }
+        if let w = waitedIdleMs, w > 0 { dict["waitedIdleMs"] = w }
+        if errorCode == "user_pressed_esc" {
+            dict["error"] = "检测到用户按下 Esc，已立即中止前台输入并恢复现场。"
+        } else {
+            dict["error"] = "检测到用户移动或操作鼠标，已立即让出前台输入并归还控制权。"
+        }
+        return dict
+    }
+}
+
+final class MacCooperativeBrake {
+    static let mouseEventTypes: [CGEventType] = [
+        .mouseMoved, .leftMouseDown, .rightMouseDown, .leftMouseDragged, .rightMouseDragged, .scrollWheel,
+    ]
+    static let keyEventTypes: [CGEventType] = [
+        .keyDown, .flagsChanged,
+    ]
+    static let escKeyCode: CGKeyCode = 53
+
+    private let lock = NSLock()
+    private let monitorQueue = DispatchQueue(label: "org.modot.macdesktop.coopbrake", qos: .userInteractive)
+    private var timer: DispatchSourceTimer? = nil
+    private var running: Bool = false
+    private var startedAt: Date = Date()
+
+    private var interrupt: MacBrakeInterrupt? = nil
+    private var expectedCursor: CGPoint? = nil
+    private var lastKnownCursor: CGPoint? = nil
+    private var inFlightSyntheticMouse: Int = 0
+    private var lastSyntheticMouseAt: Date = Date.distantPast
+    private var inFlightSyntheticKey: Int = 0
+    private var lastSyntheticKeyAt: Date = Date.distantPast
+    private var syntheticEscActive: Bool = false
+    private var lastSyntheticEscAt: Date = Date.distantPast
+
+    private let cursorThresholdPx: Double = 6.0
+    private let syntheticGraceSec: TimeInterval = 0.085
+
+    deinit {
+        stop()
+    }
+
+    static func minSecondsSinceLastEvent(_ types: [CGEventType]) -> Double {
+        var minSec = Double.greatestFiniteMagnitude
+        for evType in types {
+            let s = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: evType)
+            if s.isFinite && s >= 0.0 && s < minSec {
+                minSec = s
+            }
+        }
+        return minSec
+    }
+
+    static func waitForUserIdle(mouseIdleMs: Int = 450, keyIdleMs: Int = 950, maxWaitMs: Int = 6000) -> MacIdleWaitResult {
+        let mIdleSec = Double(max(0, mouseIdleMs)) / 1000.0
+        let kIdleSec = Double(max(0, keyIdleMs)) / 1000.0
+        let limitMs = max(0, min(30_000, maxWaitMs))
+        let t0 = Date()
+
+        while true {
+            let elapsedMs = Int(Date().timeIntervalSince(t0) * 1000.0)
+            if CGEventSource.keyState(.combinedSessionState, key: 53) {
+                return MacIdleWaitResult(
+                    idle: false,
+                    waitedMs: elapsedMs,
+                    interrupted: true,
+                    abortReason: "user_pressed_esc",
+                    busyReason: "user_pressed_esc"
+                )
+            }
+            let mouseBtnDown = CGEventSource.buttonState(.combinedSessionState, button: .left)
+                || CGEventSource.buttonState(.combinedSessionState, button: .right)
+            let mouseSec = minSecondsSinceLastEvent(mouseEventTypes)
+            let keySec = minSecondsSinceLastEvent(keyEventTypes)
+            let mouseIdle = !mouseBtnDown && (mouseSec >= mIdleSec)
+            let keyIdle = (keySec >= kIdleSec)
+            if mouseIdle && keyIdle {
+                return MacIdleWaitResult(
+                    idle: true,
+                    waitedMs: elapsedMs,
+                    interrupted: false,
+                    abortReason: nil,
+                    busyReason: nil
+                )
+            }
+            if elapsedMs >= limitMs {
+                let reason = !mouseIdle ? "user_active_mouse" : "user_active_keyboard"
+                return MacIdleWaitResult(
+                    idle: false,
+                    waitedMs: elapsedMs,
+                    interrupted: false,
+                    abortReason: nil,
+                    busyReason: reason
+                )
+            }
+            usleep(25_000)
+        }
+    }
+
+    func start() {
+        let initialLoc = CGEvent(source: nil)?.location
+        lock.lock()
+        if running {
+            lock.unlock()
+            return
+        }
+        running = true
+        startedAt = Date()
+        interrupt = nil
+        lastKnownCursor = initialLoc
+        expectedCursor = initialLoc
+        inFlightSyntheticMouse = 0
+        lastSyntheticMouseAt = Date.distantPast
+        inFlightSyntheticKey = 0
+        lastSyntheticKeyAt = Date.distantPast
+        syntheticEscActive = false
+        lastSyntheticEscAt = Date.distantPast
+
+        let t = DispatchSource.makeTimerSource(queue: monitorQueue)
+        t.schedule(deadline: .now() + .milliseconds(20), repeating: .milliseconds(20), leeway: .milliseconds(5))
+        t.setEventHandler { [weak self] in
+            self?.pollOnce()
+        }
+        timer = t
+        lock.unlock()
+        t.resume()
+    }
+
+    func stop() {
+        lock.lock()
+        running = false
+        let t = timer
+        timer = nil
+        lock.unlock()
+        t?.cancel()
+    }
+
+    var isInterrupted: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return interrupt != nil
+    }
+
+    func currentInterrupt() -> MacBrakeInterrupt? {
+        lock.lock()
+        defer { lock.unlock() }
+        return interrupt
+    }
+
+    func checkNow() -> MacBrakeInterrupt? {
+        if let existing = currentInterrupt() {
+            return existing
+        }
+        pollOnce()
+        return currentInterrupt()
+    }
+
+    func beginSyntheticMouse(expectedLocation: CGPoint?) {
+        lock.lock()
+        inFlightSyntheticMouse += 1
+        lastSyntheticMouseAt = Date()
+        if let pt = expectedLocation {
+            expectedCursor = pt
+            lastKnownCursor = pt
+        }
+        lock.unlock()
+    }
+
+    func endSyntheticMouse(expectedLocation: CGPoint?) {
+        let liveLoc = expectedLocation ?? CGEvent(source: nil)?.location
+        lock.lock()
+        inFlightSyntheticMouse = max(0, inFlightSyntheticMouse - 1)
+        lastSyntheticMouseAt = Date()
+        if let pt = liveLoc {
+            expectedCursor = pt
+            lastKnownCursor = pt
+        }
+        lock.unlock()
+    }
+
+    func beginSyntheticKey(keyCode: CGKeyCode) {
+        let now = Date()
+        lock.lock()
+        inFlightSyntheticKey += 1
+        lastSyntheticKeyAt = now
+        if keyCode == MacCooperativeBrake.escKeyCode {
+            syntheticEscActive = true
+            lastSyntheticEscAt = now
+        }
+        lock.unlock()
+    }
+
+    func endSyntheticKey(keyCode: CGKeyCode) {
+        let now = Date()
+        lock.lock()
+        inFlightSyntheticKey = max(0, inFlightSyntheticKey - 1)
+        lastSyntheticKeyAt = now
+        if keyCode == MacCooperativeBrake.escKeyCode {
+            syntheticEscActive = false
+            lastSyntheticEscAt = now
+        }
+        lock.unlock()
+    }
+
+    private func triggerInterrupt(yieldReason: String?, abortReason: String?, errorCode: String) {
+        lock.lock()
+        if interrupt == nil {
+            interrupt = MacBrakeInterrupt(yieldReason: yieldReason, abortReason: abortReason, errorCode: errorCode)
+        }
+        lock.unlock()
+    }
+
+    private func pollOnce() {
+        let now = Date()
+        lock.lock()
+        if !running || interrupt != nil {
+            lock.unlock()
+            return
+        }
+        let mouseInFlight = (inFlightSyntheticMouse > 0)
+        let hasSyntheticMouse = (lastSyntheticMouseAt != Date.distantPast)
+        let mouseAge = hasSyntheticMouse ? now.timeIntervalSince(lastSyntheticMouseAt) : now.timeIntervalSince(startedAt)
+        let escSuppressed = syntheticEscActive || (lastSyntheticEscAt != Date.distantPast && now.timeIntervalSince(lastSyntheticEscAt) < 0.12)
+        let refCursor = expectedCursor ?? lastKnownCursor
+        let sinceStart = now.timeIntervalSince(startedAt)
+        lock.unlock()
+
+        // 1. Live Esc key state check (highest priority -> immediate abort).
+        if !escSuppressed && CGEventSource.keyState(.combinedSessionState, key: 53) {
+            triggerInterrupt(yieldReason: nil, abortReason: "user_pressed_esc", errorCode: "user_pressed_esc")
+            return
+        }
+
+        // 2. Cursor movement delta & CoreGraphics mouse event timestamp check (filtering our own synthetic timestamps).
+        let curLoc = CGEvent(source: nil)?.location
+        let mouseSec = MacCooperativeBrake.minSecondsSinceLastEvent(MacCooperativeBrake.mouseEventTypes)
+        let outsideMouseWindow = !mouseInFlight && (!hasSyntheticMouse || mouseAge >= syntheticGraceSec)
+
+        if outsideMouseWindow {
+            if let cur = curLoc, let ref = refCursor {
+                let dist = hypot(Double(cur.x - ref.x), Double(cur.y - ref.y))
+                if dist >= cursorThresholdPx {
+                    triggerInterrupt(yieldReason: "user_reclaimed_mouse", abortReason: nil, errorCode: "user_reclaimed_mouse")
+                    return
+                }
+            }
+            let refSince = hasSyntheticMouse ? mouseAge : sinceStart
+            let margin = hasSyntheticMouse ? 0.015 : 0.005
+            if mouseSec < 0.060 && (mouseSec + margin) < refSince {
+                triggerInterrupt(yieldReason: "user_reclaimed_mouse", abortReason: nil, errorCode: "user_reclaimed_mouse")
+                return
+            }
+        } else if let cur = curLoc, let ref = refCursor {
+            let dist = hypot(Double(cur.x - ref.x), Double(cur.y - ref.y))
+            if dist >= 48.0 && mouseAge > 0.025 {
+                triggerInterrupt(yieldReason: "user_reclaimed_mouse", abortReason: nil, errorCode: "user_reclaimed_mouse")
+                return
+            }
+        }
+    }
+}
+
+func idleWaitErrorResponse(
+    _ idleRes: MacIdleWaitResult,
+    completedStepIndex: Int = 0,
+    totalSteps: Int? = nil
+) -> [String: Any] {
+    var dict: [String: Any] = [
+        "ok": false,
+        "interrupted": true,
+        "reclaimedByUser": true,
+        "deliveryMode": "cooperative_foreground",
+        "inputOccupied": false,
+        "focusStolenByApp": false,
+        "waitedIdleMs": idleRes.waitedMs,
+        "completedStepIndex": completedStepIndex,
+    ]
+    if let tot = totalSteps { dict["totalSteps"] = tot }
+    if idleRes.interrupted, let ar = idleRes.abortReason {
+        dict["abortReason"] = ar
+        dict["errorCode"] = ar
+        dict["error"] = "等待空闲期间检测到用户按下 Esc，已立即中止前台操作。"
+    } else {
+        dict["yieldReason"] = "user_busy_timeout"
+        dict["errorCode"] = "user_busy_timeout"
+        if let br = idleRes.busyReason { dict["busyReason"] = br }
+        dict["error"] = "检测到用户正在活跃操作键鼠，等待空闲超时（\(idleRes.waitedMs)ms），已放弃抢占前台焦点。"
+    }
+    return dict
+}
+
+func sendKeyPress(pid: pid_t, keyCode: CGKeyCode, flags: CGEventFlags, foreground: Bool, brake: MacCooperativeBrake? = nil) {
+    if foreground, let b = brake, b.checkNow() != nil { return }
     let src = CGEventSource(stateID: .privateState)
     guard let down = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true),
           let up = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: false) else {
@@ -2177,21 +3006,25 @@ func sendKeyPress(pid: pid_t, keyCode: CGKeyCode, flags: CGEventFlags, foregroun
     }
     down.flags = flags
     up.flags = flags
+    if foreground { brake?.beginSyntheticKey(keyCode: keyCode) }
     deliverCGEvent(down, pid: pid, foreground: foreground)
     usleep(14_000)
     deliverCGEvent(up, pid: pid, foreground: foreground)
+    if foreground { brake?.endSyntheticKey(keyCode: keyCode) }
     usleep(8_000)
 }
 
-func sendUnicodeText(pid: pid_t, text: String, foreground: Bool) {
+func sendUnicodeText(pid: pid_t, text: String, foreground: Bool, brake: MacCooperativeBrake? = nil) {
     let src = CGEventSource(stateID: .privateState)
     let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
     let lines = normalized.components(separatedBy: "\n")
     for (lineIdx, segment) in lines.enumerated() {
+        if foreground, let b = brake, b.checkNow() != nil { return }
         if !segment.isEmpty {
             let units: [UniChar] = Array(segment.utf16)
             var idx = 0
             while idx < units.count {
+                if foreground, let b = brake, b.checkNow() != nil { return }
                 var end = min(idx + 16, units.count)
                 // Guard UTF-16 high surrogate (0xD800...0xDBFF) at chunk boundary so emoji & rare CJK pairs are never split.
                 if end < units.count && end > idx + 1 {
@@ -2210,9 +3043,11 @@ func sendUnicodeText(pid: pid_t, text: String, foreground: Bool) {
                         up.flags = []
                         down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: base)
                         up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: base)
+                        if foreground { brake?.beginSyntheticKey(keyCode: CGKeyCode(0xFF)) }
                         deliverCGEvent(down, pid: pid, foreground: foreground)
                         usleep(10_000)
                         deliverCGEvent(up, pid: pid, foreground: foreground)
+                        if foreground { brake?.endSyntheticKey(keyCode: CGKeyCode(0xFF)) }
                         usleep(6_000)
                     }
                 }
@@ -2221,7 +3056,8 @@ func sendUnicodeText(pid: pid_t, text: String, foreground: Bool) {
         }
         // Anti-mis-send: NEVER convert '\n' to bare Return (keyCode 36 without Shift); use Shift+Return so chat drafts never send!
         if lineIdx + 1 < lines.count {
-            sendKeyPress(pid: pid, keyCode: 36, flags: [.maskShift], foreground: foreground)
+            if foreground, let b = brake, b.checkNow() != nil { return }
+            sendKeyPress(pid: pid, keyCode: 36, flags: [.maskShift], foreground: foreground, brake: brake)
         }
     }
 }
@@ -2299,7 +3135,10 @@ func shouldUseClipboardPaste(_ text: String, inputMethod: String) -> Bool {
     return false
 }
 
-func pasteTextViaClipboard(pid: pid_t, text: String, foreground: Bool) -> PasteClipboardResult {
+func pasteTextViaClipboard(pid: pid_t, text: String, foreground: Bool, brake: MacCooperativeBrake? = nil) -> PasteClipboardResult {
+    if foreground, let b = brake, b.checkNow() != nil {
+        return PasteClipboardResult(ok: false, restored: true, restoreSkipped: nil, error: "interrupted_before_paste")
+    }
     clipboardLock.lock()
     defer { clipboardLock.unlock() }
 
@@ -2324,10 +3163,27 @@ func pasteTextViaClipboard(pid: pid_t, text: String, foreground: Bool) -> PasteC
         return PasteClipboardResult(ok: false, restored: true, restoreSkipped: nil, error: "clipboard_write_failed")
     }
 
+    if foreground, let b = brake, b.checkNow() != nil {
+        if pb.changeCount == writtenCount {
+            restorePasteboard(pb, backup: backup)
+        }
+        return PasteClipboardResult(ok: false, restored: true, restoreSkipped: nil, error: "interrupted_before_paste")
+    }
+
     // Send Cmd+V (keyCode 9 = 'v').
-    sendKeyPress(pid: pid, keyCode: 9, flags: [.maskCommand], foreground: foreground)
-    let settleUs: useconds_t = (text.count >= 500) ? 180_000 : 150_000
-    usleep(settleUs)
+    sendKeyPress(pid: pid, keyCode: 9, flags: [.maskCommand], foreground: foreground, brake: brake)
+    let settleMs = (text.count >= 500) ? 180 : 150
+    if foreground, let b = brake {
+        var remaining = settleMs
+        while remaining > 0 {
+            if b.checkNow() != nil { break }
+            let chunk = min(20, remaining)
+            usleep(useconds_t(chunk * 1000))
+            remaining -= chunk
+        }
+    } else {
+        usleep(useconds_t(settleMs * 1000))
+    }
 
     // Only restore original pasteboard contents if changeCount still matches our write so user copies aren't clobbered.
     if pb.changeCount == writtenCount {
@@ -2472,62 +3328,91 @@ func tagBackgroundMouseWindow(_ event: CGEvent, windowNumber: UInt32, foreground
     }
 }
 
-func sendMouseMove(pid: pid_t, pt: CGPoint, foreground: Bool, windowNumber: UInt32 = 0) {
+func sendMouseMove(pid: pid_t, pt: CGPoint, foreground: Bool, windowNumber: UInt32 = 0, brake: MacCooperativeBrake? = nil) {
+    if foreground, let b = brake, b.checkNow() != nil { return }
     let src = CGEventSource(stateID: .privateState)
     if let ev = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
         tagBackgroundMouseWindow(ev, windowNumber: windowNumber, foreground: foreground)
+        if foreground { brake?.beginSyntheticMouse(expectedLocation: pt) }
         deliverCGEvent(ev, pid: pid, foreground: foreground)
+        if foreground { brake?.endSyntheticMouse(expectedLocation: pt) }
     }
 }
 
-func sendMouseClick(pid: pid_t, pt: CGPoint, right: Bool, clicks: Int, foreground: Bool, windowNumber: UInt32 = 0) {
+func sendMouseClick(pid: pid_t, pt: CGPoint, right: Bool, clicks: Int, foreground: Bool, windowNumber: UInt32 = 0, brake: MacCooperativeBrake? = nil) {
+    if foreground, let b = brake, b.checkNow() != nil { return }
     let src = CGEventSource(stateID: .privateState)
     let downType: CGEventType = right ? .rightMouseDown : .leftMouseDown
     let upType: CGEventType = right ? .rightMouseUp : .leftMouseUp
     let button: CGMouseButton = right ? .right : .left
-    sendMouseMove(pid: pid, pt: pt, foreground: foreground, windowNumber: windowNumber)
+    sendMouseMove(pid: pid, pt: pt, foreground: foreground, windowNumber: windowNumber, brake: brake)
+    if foreground, let b = brake, b.checkNow() != nil { return }
     usleep(12_000)
     for clickIdx in 1...max(1, clicks) {
+        if foreground, let b = brake, b.checkNow() != nil { return }
         if let down = CGEvent(mouseEventSource: src, mouseType: downType, mouseCursorPosition: pt, mouseButton: button),
            let up = CGEvent(mouseEventSource: src, mouseType: upType, mouseCursorPosition: pt, mouseButton: button) {
             down.setIntegerValueField(.mouseEventClickState, value: Int64(clickIdx))
             up.setIntegerValueField(.mouseEventClickState, value: Int64(clickIdx))
             tagBackgroundMouseWindow(down, windowNumber: windowNumber, foreground: foreground)
             tagBackgroundMouseWindow(up, windowNumber: windowNumber, foreground: foreground)
+            if foreground { brake?.beginSyntheticMouse(expectedLocation: pt) }
             deliverCGEvent(down, pid: pid, foreground: foreground)
             usleep(18_000)
             deliverCGEvent(up, pid: pid, foreground: foreground)
-            if clickIdx < clicks { usleep(35_000) }
+            if foreground { brake?.endSyntheticMouse(expectedLocation: pt) }
+            if clickIdx < clicks {
+                if foreground, let b = brake, b.checkNow() != nil { return }
+                usleep(35_000)
+            }
         }
     }
 }
 
-func sendMouseDrag(pid: pid_t, from: CGPoint, to: CGPoint, segments: Int, foreground: Bool, windowNumber: UInt32 = 0) {
+func sendMouseDrag(pid: pid_t, from: CGPoint, to: CGPoint, segments: Int, foreground: Bool, windowNumber: UInt32 = 0, brake: MacCooperativeBrake? = nil) {
+    if foreground, let b = brake, b.checkNow() != nil { return }
     let src = CGEventSource(stateID: .privateState)
     let segs = max(4, min(24, segments))
-    sendMouseMove(pid: pid, pt: from, foreground: foreground, windowNumber: windowNumber)
+    sendMouseMove(pid: pid, pt: from, foreground: foreground, windowNumber: windowNumber, brake: brake)
+    if foreground, let b = brake, b.checkNow() != nil { return }
     usleep(12_000)
+    if foreground, let b = brake, b.checkNow() != nil { return }
+    var lastPt = from
+    var mouseDownSent = false
     if let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: from, mouseButton: .left) {
         tagBackgroundMouseWindow(down, windowNumber: windowNumber, foreground: foreground)
+        if foreground { brake?.beginSyntheticMouse(expectedLocation: from) }
         deliverCGEvent(down, pid: pid, foreground: foreground)
+        if foreground { brake?.endSyntheticMouse(expectedLocation: from) }
+        mouseDownSent = true
     }
     usleep(16_000)
     for i in 1...segs {
+        if foreground, let b = brake, b.checkNow() != nil { break }
         let t = CGFloat(i) / CGFloat(segs)
         let pt = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
+        lastPt = pt
         if let drag = CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: pt, mouseButton: .left) {
             tagBackgroundMouseWindow(drag, windowNumber: windowNumber, foreground: foreground)
+            if foreground { brake?.beginSyntheticMouse(expectedLocation: pt) }
             deliverCGEvent(drag, pid: pid, foreground: foreground)
+            if foreground { brake?.endSyntheticMouse(expectedLocation: pt) }
         }
         usleep(14_000)
     }
-    if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: to, mouseButton: .left) {
-        tagBackgroundMouseWindow(up, windowNumber: windowNumber, foreground: foreground)
-        deliverCGEvent(up, pid: pid, foreground: foreground)
+    if mouseDownSent {
+        let upPt = (foreground && (brake?.isInterrupted ?? false)) ? (CGEvent(source: nil)?.location ?? lastPt) : lastPt
+        if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: upPt, mouseButton: .left) {
+            tagBackgroundMouseWindow(up, windowNumber: windowNumber, foreground: foreground)
+            if foreground { brake?.beginSyntheticMouse(expectedLocation: upPt) }
+            deliverCGEvent(up, pid: pid, foreground: foreground)
+            if foreground { brake?.endSyntheticMouse(expectedLocation: upPt) }
+        }
     }
 }
 
-func sendScrollWheel(pid: pid_t, pt: CGPoint, delta: Int, foreground: Bool, windowNumber: UInt32 = 0) {
+func sendScrollWheel(pid: pid_t, pt: CGPoint, delta: Int, foreground: Bool, windowNumber: UInt32 = 0, brake: MacCooperativeBrake? = nil) {
+    if foreground, let b = brake, b.checkNow() != nil { return }
     let src = CGEventSource(stateID: .privateState)
     let lines: Int32
     if delta == 0 {
@@ -2537,12 +3422,16 @@ func sendScrollWheel(pid: pid_t, pt: CGPoint, delta: Int, foreground: Bool, wind
     } else {
         lines = delta > 0 ? 1 : -1
     }
-    sendMouseMove(pid: pid, pt: pt, foreground: foreground, windowNumber: windowNumber)
+    sendMouseMove(pid: pid, pt: pt, foreground: foreground, windowNumber: windowNumber, brake: brake)
+    if foreground, let b = brake, b.checkNow() != nil { return }
     usleep(16_000)
+    if foreground, let b = brake, b.checkNow() != nil { return }
     if let ev = CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 1, wheel1: lines, wheel2: 0, wheel3: 0) {
         ev.location = pt
         tagBackgroundMouseWindow(ev, windowNumber: windowNumber, foreground: foreground)
+        if foreground { brake?.beginSyntheticMouse(expectedLocation: pt) }
         deliverCGEvent(ev, pid: pid, foreground: foreground)
+        if foreground { brake?.endSyntheticMouse(expectedLocation: pt) }
     }
 }
 
@@ -2554,16 +3443,20 @@ struct CooperativeContext {
     let restoreFocus: Bool
     let targetPid: pid_t
 
-    func restore() -> (Bool, Bool) {
+    func restore(skipCursorWarp: Bool = false) -> (Bool, Bool) {
         var cursorRestored = false
         var focusRestored = false
-        if restoreCursor, let pt = prevCursor {
+        // When user physically reclaimed the mouse, never warp their cursor backward (zero tug-of-war).
+        if restoreCursor && !skipCursorWarp, let pt = prevCursor {
             _ = CGWarpMouseCursorPosition(pt)
             cursorRestored = true
         }
         if broughtForeground && restoreFocus, let prev = prevApp, prev.processIdentifier != targetPid {
-            usleep(60_000)
-            focusRestored = prev.activate(options: [])
+            let curFront = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+            if curFront == targetPid || curFront <= 0 {
+                usleep(60_000)
+                focusRestored = prev.activate(options: [])
+            }
         }
         return (cursorRestored, focusRestored)
     }
@@ -3052,6 +3945,7 @@ struct InputStepsResult {
     let lastPtr: [Int]?
     let errorObj: [String: Any]?
     let extra: [String: Any]
+    let brakeInterrupt: MacBrakeInterrupt?
 }
 
 func stepsRequireKeyboard(_ steps: [[String: Any]]) -> Bool {
@@ -3070,7 +3964,8 @@ func executeInputSteps(
     steps: [[String: Any]],
     relativeToWindow: Bool,
     foreground: Bool,
-    snapshotVersion: String = ""
+    snapshotVersion: String = "",
+    brake: MacCooperativeBrake? = nil
 ) -> InputStepsResult {
     let originX = relativeToWindow ? Double(row.bounds[0]) : 0.0
     let originY = relativeToWindow ? Double(row.bounds[1]) : 0.0
@@ -3079,23 +3974,33 @@ func executeInputSteps(
     var extra: [String: Any] = [:]
 
     for (idx, step) in steps.enumerated() {
+        if foreground, let b = brake, let hit = b.checkNow() {
+            return InputStepsResult(
+                ok: false,
+                completed: completed,
+                lastPtr: lastPtr,
+                errorObj: hit.asErrorDict(completedStepIndex: completed, totalSteps: steps.count),
+                extra: extra,
+                brakeInterrupt: hit
+            )
+        }
         let kind = ((step["action"] as? String) ?? (step["type"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch kind {
         case "move":
             guard let x = paramInt(step, "x"), let y = paramInt(step, "y") else {
-                return InputStepsResult(ok: false, completed: completed, lastPtr: lastPtr, errorObj: ["ok": false, "errorCode": "invalid_step", "completedStepIndex": idx, "error": "move 缺少坐标 x/y"], extra: extra)
+                return InputStepsResult(ok: false, completed: completed, lastPtr: lastPtr, errorObj: ["ok": false, "errorCode": "invalid_step", "completedStepIndex": idx, "error": "move 缺少坐标 x/y"], extra: extra, brakeInterrupt: nil)
             }
             let pt = CGPoint(x: originX + Double(x), y: originY + Double(y))
-            sendMouseMove(pid: pid, pt: pt, foreground: foreground, windowNumber: row.windowNumber)
+            sendMouseMove(pid: pid, pt: pt, foreground: foreground, windowNumber: row.windowNumber, brake: brake)
             lastPtr = [Int(pt.x.rounded()), Int(pt.y.rounded())]
         case "click", "click_at", "double_click", "right_click":
             guard let x = paramInt(step, "x"), let y = paramInt(step, "y") else {
-                return InputStepsResult(ok: false, completed: completed, lastPtr: lastPtr, errorObj: ["ok": false, "errorCode": "invalid_step", "completedStepIndex": idx, "error": "\(kind) 缺少坐标 x/y"], extra: extra)
+                return InputStepsResult(ok: false, completed: completed, lastPtr: lastPtr, errorObj: ["ok": false, "errorCode": "invalid_step", "completedStepIndex": idx, "error": "\(kind) 缺少坐标 x/y"], extra: extra, brakeInterrupt: nil)
             }
             let pt = CGPoint(x: originX + Double(x), y: originY + Double(y))
             let isRight = (kind == "right_click")
             let clicks = (kind == "double_click") ? 2 : 1
-            sendMouseClick(pid: pid, pt: pt, right: isRight, clicks: clicks, foreground: foreground, windowNumber: row.windowNumber)
+            sendMouseClick(pid: pid, pt: pt, right: isRight, clicks: clicks, foreground: foreground, windowNumber: row.windowNumber, brake: brake)
             lastPtr = [Int(pt.x.rounded()), Int(pt.y.rounded())]
         case "drag":
             let fromArr = paramIntArray(step, "from")
@@ -3105,26 +4010,29 @@ func executeInputSteps(
             let tx = paramInt(step, "to_x") ?? (toArr?.count == 2 ? toArr![0] : nil)
             let ty = paramInt(step, "to_y") ?? (toArr?.count == 2 ? toArr![1] : nil)
             guard let x1 = fx, let y1 = fy, let x2 = tx, let y2 = ty else {
-                return InputStepsResult(ok: false, completed: completed, lastPtr: lastPtr, errorObj: ["ok": false, "errorCode": "invalid_step", "completedStepIndex": idx, "error": "drag 缺少起点或终点坐标"], extra: extra)
+                return InputStepsResult(ok: false, completed: completed, lastPtr: lastPtr, errorObj: ["ok": false, "errorCode": "invalid_step", "completedStepIndex": idx, "error": "drag 缺少起点或终点坐标"], extra: extra, brakeInterrupt: nil)
             }
             let p1 = CGPoint(x: originX + Double(x1), y: originY + Double(y1))
             let p2 = CGPoint(x: originX + Double(x2), y: originY + Double(y2))
             let segs = paramInt(step, "steps") ?? 8
-            sendMouseDrag(pid: pid, from: p1, to: p2, segments: segs, foreground: foreground, windowNumber: row.windowNumber)
+            sendMouseDrag(pid: pid, from: p1, to: p2, segments: segs, foreground: foreground, windowNumber: row.windowNumber, brake: brake)
             lastPtr = [Int(p2.x.rounded()), Int(p2.y.rounded())]
         case "scroll_at":
             let x = paramInt(step, "x") ?? (row.bounds[2] / 2)
             let y = paramInt(step, "y") ?? (row.bounds[3] / 2)
             let delta = paramInt(step, "delta") ?? -120
             let pt = CGPoint(x: originX + Double(x), y: originY + Double(y))
-            sendScrollWheel(pid: pid, pt: pt, delta: delta, foreground: foreground, windowNumber: row.windowNumber)
+            sendScrollWheel(pid: pid, pt: pt, delta: delta, foreground: foreground, windowNumber: row.windowNumber, brake: brake)
             lastPtr = [Int(pt.x.rounded()), Int(pt.y.rounded())]
         case "type_text", "paste_text":
             if isSecureInputActive() {
-                return InputStepsResult(ok: false, completed: completed, lastPtr: lastPtr, errorObj: secureInputErrorResponse(completedStepIndex: idx, totalSteps: steps.count), extra: extra)
+                return InputStepsResult(ok: false, completed: completed, lastPtr: lastPtr, errorObj: secureInputErrorResponse(completedStepIndex: idx, totalSteps: steps.count), extra: extra, brakeInterrupt: nil)
             }
             if paramBool(step, "select_all", defaultVal: false) {
-                sendKeyPress(pid: pid, keyCode: 0, flags: [.maskCommand], foreground: foreground)
+                sendKeyPress(pid: pid, keyCode: 0, flags: [.maskCommand], foreground: foreground, brake: brake)
+                if foreground, let b = brake, let hit = b.checkNow() {
+                    return InputStepsResult(ok: false, completed: completed, lastPtr: lastPtr, errorObj: hit.asErrorDict(completedStepIndex: completed, totalSteps: steps.count), extra: extra, brakeInterrupt: hit)
+                }
                 usleep(35_000)
             }
             let txt = (step["text"] as? String) ?? ""
@@ -3133,7 +4041,10 @@ func executeInputSteps(
                 : (((step["input_method"] as? String) ?? "auto").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
             if !txt.isEmpty {
                 if shouldUseClipboardPaste(txt, inputMethod: inputMethod) {
-                    let pasteRes = pasteTextViaClipboard(pid: pid, text: txt, foreground: foreground)
+                    let pasteRes = pasteTextViaClipboard(pid: pid, text: txt, foreground: foreground, brake: brake)
+                    if foreground, let b = brake, let hit = b.checkNow() {
+                        return InputStepsResult(ok: false, completed: completed, lastPtr: lastPtr, errorObj: hit.asErrorDict(completedStepIndex: completed, totalSteps: steps.count), extra: extra, brakeInterrupt: hit)
+                    }
                     if pasteRes.ok {
                         extra["inputMethodUsed"] = "paste"
                         extra["clipboardRestored"] = pasteRes.restored
@@ -3147,13 +4058,13 @@ func executeInputSteps(
                             "completedStepIndex": idx,
                             "totalSteps": steps.count,
                             "error": "剪贴板粘贴失败（\(pasteRes.error ?? "unknown")），未执行后续步骤。",
-                        ], extra: extra)
+                        ], extra: extra, brakeInterrupt: nil)
                     } else {
-                        sendUnicodeText(pid: pid, text: txt, foreground: foreground)
+                        sendUnicodeText(pid: pid, text: txt, foreground: foreground, brake: brake)
                         extra["inputMethodUsed"] = "keys"
                     }
                 } else {
-                    sendUnicodeText(pid: pid, text: txt, foreground: foreground)
+                    sendUnicodeText(pid: pid, text: txt, foreground: foreground, brake: brake)
                     extra["inputMethodUsed"] = "keys"
                 }
             }
@@ -3183,7 +4094,7 @@ func executeInputSteps(
                     errRes["reason"] = "stale_snapshot"
                     errRes["staleSnapshot"] = true
                 }
-                return InputStepsResult(ok: false, completed: completed, lastPtr: lastPtr, errorObj: errRes, extra: extra)
+                return InputStepsResult(ok: false, completed: completed, lastPtr: lastPtr, errorObj: errRes, extra: extra, brakeInterrupt: nil)
             }
             guard let actualTxt = rb.text else {
                 return InputStepsResult(ok: false, completed: completed, lastPtr: lastPtr, errorObj: [
@@ -3198,7 +4109,7 @@ func executeInputSteps(
                     "completedStepIndex": idx,
                     "totalSteps": steps.count,
                     "error": "未能通过 Accessibility 非破坏性读回输入框内容，已拦截后续动作避免误发。",
-                ], extra: extra)
+                ], extra: extra, brakeInterrupt: nil)
             }
             let actNorm = normalizeLineEndings(actualTxt)
             let expNorm = normalizeLineEndings(expectedTxt)
@@ -3216,7 +4127,7 @@ func executeInputSteps(
                     "completedStepIndex": idx,
                     "totalSteps": steps.count,
                     "error": "发送前 AX 读回核对不一致（期望「\(String(expectedTxt.prefix(60)))」，实际「\(String(actualTxt.prefix(60)))」），已拦截后续动作避免误发。",
-                ], extra: extra)
+                ], extra: extra, brakeInterrupt: nil)
             }
             extra["inputVerified"] = true
             extra["actualText"] = actualTxt
@@ -3224,23 +4135,43 @@ func executeInputSteps(
             extra["readbackMethod"] = methodName
         case "keypress", "press_key", "hotkey":
             if isSecureInputActive() {
-                return InputStepsResult(ok: false, completed: completed, lastPtr: lastPtr, errorObj: secureInputErrorResponse(completedStepIndex: idx, totalSteps: steps.count), extra: extra)
+                return InputStepsResult(ok: false, completed: completed, lastPtr: lastPtr, errorObj: secureInputErrorResponse(completedStepIndex: idx, totalSteps: steps.count), extra: extra, brakeInterrupt: nil)
             }
             let rawKey = (step["key"] as? String) ?? (step["keys"] as? String) ?? ""
             let rawCtrl = paramBool(step, "raw_ctrl", defaultVal: false)
             guard let (code, flags) = parseKeyCombo(rawKey, rawCtrl: rawCtrl) else {
-                return InputStepsResult(ok: false, completed: completed, lastPtr: lastPtr, errorObj: ["ok": false, "errorCode": "unknown_key", "completedStepIndex": idx, "error": "未识别按键：\(rawKey)"], extra: extra)
+                return InputStepsResult(ok: false, completed: completed, lastPtr: lastPtr, errorObj: ["ok": false, "errorCode": "unknown_key", "completedStepIndex": idx, "error": "未识别按键：\(rawKey)"], extra: extra, brakeInterrupt: nil)
             }
-            sendKeyPress(pid: pid, keyCode: code, flags: flags, foreground: foreground)
+            sendKeyPress(pid: pid, keyCode: code, flags: flags, foreground: foreground, brake: brake)
         case "wait_ms":
             let ms = max(0, min(5000, paramInt(step, "ms") ?? 100))
-            usleep(useconds_t(ms * 1000))
+            if foreground, let b = brake {
+                var remaining = ms
+                while remaining > 0 {
+                    if b.checkNow() != nil { break }
+                    let chunk = min(20, remaining)
+                    usleep(useconds_t(chunk * 1000))
+                    remaining -= chunk
+                }
+            } else {
+                usleep(useconds_t(ms * 1000))
+            }
         default:
-            return InputStepsResult(ok: false, completed: completed, lastPtr: lastPtr, errorObj: ["ok": false, "errorCode": "unsupported_input_step", "completedStepIndex": idx, "error": "不支持的键鼠动作：\(kind)"], extra: extra)
+            return InputStepsResult(ok: false, completed: completed, lastPtr: lastPtr, errorObj: ["ok": false, "errorCode": "unsupported_input_step", "completedStepIndex": idx, "error": "不支持的键鼠动作：\(kind)"], extra: extra, brakeInterrupt: nil)
+        }
+        if foreground, let b = brake, let hit = b.checkNow() {
+            return InputStepsResult(
+                ok: false,
+                completed: completed,
+                lastPtr: lastPtr,
+                errorObj: hit.asErrorDict(completedStepIndex: completed, totalSteps: steps.count),
+                extra: extra,
+                brakeInterrupt: hit
+            )
         }
         completed = idx + 1
     }
-    return InputStepsResult(ok: true, completed: completed, lastPtr: lastPtr, errorObj: nil, extra: extra)
+    return InputStepsResult(ok: true, completed: completed, lastPtr: lastPtr, errorObj: nil, extra: extra, brakeInterrupt: nil)
 }
 
 func handleActInput(_ params: [String: Any]) -> [String: Any] {
@@ -3298,6 +4229,11 @@ func handleActInput(_ params: [String: Any]) -> [String: Any] {
     let restoreCursor = paramBool(params, "restore_cursor", defaultVal: true)
     let restoreFocus = paramBool(params, "restore_focus", defaultVal: true)
     let forceForeground = paramBool(params, "force_foreground", defaultVal: false)
+    let respectUserIdle = paramBool(params, "respect_user_idle", defaultVal: true)
+    let enablePhysicalBrake = paramBool(params, "enable_physical_brake", defaultVal: true)
+    let mouseIdleMs = paramInt(params, "mouse_idle_ms") ?? paramInt(params, "idle_wait_ms") ?? 450
+    let keyIdleMs = paramInt(params, "key_idle_ms") ?? paramInt(params, "typing_idle_ms") ?? 950
+    let maxWaitMs = paramInt(params, "max_wait_ms") ?? 6000
 
     // Non-focus-stealing Tier 1B for single left click_at: if a pressable AX control sits at that coordinate,
     // trigger pure-background AXPress instead of mouse CGEvent (works even on 100% occluded windows).
@@ -3350,8 +4286,29 @@ func handleActInput(_ params: [String: Any]) -> [String: Any] {
 
     // Default to Tier 2 pure-background CGEventPostToPid; only use Tier 3 foreground if explicitly requested.
     var coopCtx: CooperativeContext? = nil
+    var coopBrake: MacCooperativeBrake? = nil
+    var waitedIdleMs = 0
     if forceForeground {
+        if respectUserIdle {
+            let idleRes = MacCooperativeBrake.waitForUserIdle(
+                mouseIdleMs: mouseIdleMs,
+                keyIdleMs: keyIdleMs,
+                maxWaitMs: maxWaitMs
+            )
+            waitedIdleMs = idleRes.waitedMs
+            if !idleRes.idle {
+                return idleWaitErrorResponse(idleRes, completedStepIndex: 0, totalSteps: steps.count)
+            }
+        }
         coopCtx = beginCooperativeForeground(pid: pid, row: row, restoreCursor: restoreCursor, restoreFocus: restoreFocus)
+        if enablePhysicalBrake {
+            let brake = MacCooperativeBrake()
+            brake.start()
+            coopBrake = brake
+        }
+    }
+    defer {
+        coopBrake?.stop()
     }
 
     let stepRes = executeInputSteps(
@@ -3360,18 +4317,36 @@ func handleActInput(_ params: [String: Any]) -> [String: Any] {
         steps: steps,
         relativeToWindow: relToWin,
         foreground: forceForeground,
-        snapshotVersion: snapVer
+        snapshotVersion: snapVer,
+        brake: coopBrake
     )
+
+    let brakeHit = stepRes.brakeInterrupt ?? coopBrake?.currentInterrupt()
+    coopBrake?.stop()
 
     var cursorRestored = false
     var focusRestored = false
     if let ctx = coopCtx {
-        (cursorRestored, focusRestored) = ctx.restore()
+        let skipWarp = brakeHit?.isMouseReclaim ?? false
+        (cursorRestored, focusRestored) = ctx.restore(skipCursorWarp: skipWarp)
+    }
+
+    if let hit = brakeHit {
+        return hit.asErrorDict(
+            completedStepIndex: stepRes.completed,
+            totalSteps: steps.count,
+            broughtForeground: coopCtx?.broughtForeground ?? false,
+            cursorRestored: cursorRestored,
+            focusRestored: focusRestored,
+            waitedIdleMs: waitedIdleMs
+        )
     }
 
     if !stepRes.ok, var err = stepRes.errorObj {
         err["inputOccupied"] = forceForeground
         err["focusStolenByApp"] = coopCtx?.broughtForeground ?? false
+        if cursorRestored { err["cursorRestored"] = true }
+        if focusRestored { err["focusRestored"] = true }
         return err
     }
 
@@ -3394,6 +4369,7 @@ func handleActInput(_ params: [String: Any]) -> [String: Any] {
     if let p = stepRes.lastPtr { res["pointerXY"] = p }
     if cursorRestored { res["cursorRestored"] = true }
     if focusRestored { res["focusRestored"] = true }
+    if waitedIdleMs > 0 { res["waitedIdleMs"] = waitedIdleMs }
     return res
 }
 
@@ -3487,6 +4463,11 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
     let verifyVisual = paramBool(params, "verify_visual_change", defaultVal: true)
     let restoreCursor = paramBool(params, "restore_cursor", defaultVal: true)
     let restoreFocus = paramBool(params, "restore_focus", defaultVal: true)
+    let respectUserIdle = paramBool(params, "respect_user_idle", defaultVal: true)
+    let enablePhysicalBrake = paramBool(params, "enable_physical_brake", defaultVal: true)
+    let mouseIdleMs = paramInt(params, "mouse_idle_ms") ?? paramInt(params, "idle_wait_ms") ?? 450
+    let keyIdleMs = paramInt(params, "key_idle_ms") ?? paramInt(params, "typing_idle_ms") ?? 950
+    let maxWaitMs = paramInt(params, "max_wait_ms") ?? 6000
     let preferVisualOnly = paramBool(params, "prefer_visual_only", defaultVal: false)
     let hasTextInput = !textToType.isEmpty || pressEnter || selectAll
 
@@ -3555,7 +4536,12 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
 
     let tOcr = Date()
     let normRegion: [Int]? = (regionBounds?.count == 4) ? normalizeRegionBounds(regionBounds!, winBounds: row.bounds) : nil
-    let (fullImgOpt, capErr, capEngine, imgStats) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: 0, timeoutSeconds: 4.0)
+    let (fullImgOpt, capErr, capEngine, imgStats) = captureWindowCGImage(
+        windowNumber: windowNumber,
+        maxWidth: 0,
+        timeoutSeconds: 4.0,
+        windowBounds: row.bounds
+    )
     guard let fullImg = fullImgOpt else {
         let errStr = capErr ?? "capture_failed"
         let code = errStr.hasPrefix("screen_capture_timeout") ? "screen_capture_timeout" : (errStr == "capture_blank_frame" ? "capture_blank_frame" : errStr)
@@ -3719,10 +4705,17 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
                         windowNumber: windowNumber,
                         maxWidth: 0,
                         timeoutSeconds: 2.5,
-                        minCapturedAt: axActionAt
+                        minCapturedAt: axActionAt,
+                        windowBounds: row.bounds
                     )
                     if afterAxImg != nil {
-                        screenChangedAx = imagesVisuallyDifferent(fullImg, afterAxImg)
+                        screenChangedAx = imagesVisuallyDifferentDebounced(
+                            windowNumber: windowNumber,
+                            baseline: fullImg,
+                            initialAfter: afterAxImg,
+                            windowBounds: row.bounds,
+                            settleMs: 60
+                        )
                     }
                 }
                 return [
@@ -3772,10 +4765,15 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
     _ = executeInputSteps(pid: pid, row: row, steps: clickOnlySteps, relativeToWindow: true, foreground: false)
 
     var coopCtx: CooperativeContext? = nil
+    var coopBrake: MacCooperativeBrake? = nil
+    defer {
+        coopBrake?.stop()
+    }
     var usedForeground = false
     var broughtFg = false
     var cursorRestored = false
     var focusRestored = false
+    var waitedIdleMs = 0
     var screenChanged = true
     var afterClickImg: CGImage? = nil
 
@@ -3786,10 +4784,17 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
                 windowNumber: windowNumber,
                 maxWidth: 0,
                 timeoutSeconds: 4.0,
-                minCapturedAt: bgClickAt
+                minCapturedAt: bgClickAt,
+                windowBounds: row.bounds
             )
             afterClickImg = capImg
-            screenChanged = imagesVisuallyDifferent(fullImg, capImg)
+            screenChanged = imagesVisuallyDifferentDebounced(
+                windowNumber: windowNumber,
+                baseline: fullImg,
+                initialAfter: capImg,
+                windowBounds: row.bounds,
+                settleMs: 60
+            )
         }
         var focusConfirmed = false
         if hasTextInput && AXIsProcessTrusted() {
@@ -3805,22 +4810,78 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
         if !clickAccepted {
             if autoForeground {
                 // Explicit opt-in only: caller explicitly passed auto_foreground=true.
+                if respectUserIdle {
+                    let idleRes = MacCooperativeBrake.waitForUserIdle(
+                        mouseIdleMs: mouseIdleMs,
+                        keyIdleMs: keyIdleMs,
+                        maxWaitMs: maxWaitMs
+                    )
+                    waitedIdleMs = idleRes.waitedMs
+                    if !idleRes.idle {
+                        return idleWaitErrorResponse(idleRes, completedStepIndex: 0)
+                    }
+                }
                 let ctx = beginCooperativeForeground(pid: pid, row: row, restoreCursor: restoreCursor, restoreFocus: restoreFocus)
                 coopCtx = ctx
                 usedForeground = true
                 broughtFg = ctx.broughtForeground
+                if enablePhysicalBrake {
+                    let brake = MacCooperativeBrake()
+                    brake.start()
+                    coopBrake = brake
+                }
                 let fgClickAt = Date()
-                _ = executeInputSteps(pid: pid, row: row, steps: clickOnlySteps, relativeToWindow: true, foreground: true)
+                let fgClickRes = executeInputSteps(
+                    pid: pid,
+                    row: row,
+                    steps: clickOnlySteps,
+                    relativeToWindow: true,
+                    foreground: true,
+                    brake: coopBrake
+                )
+                if let hit = fgClickRes.brakeInterrupt ?? coopBrake?.currentInterrupt() {
+                    coopBrake?.stop()
+                    let (cr, fr) = ctx.restore(skipCursorWarp: hit.isMouseReclaim)
+                    var intRes = hit.asErrorDict(
+                        completedStepIndex: fgClickRes.completed,
+                        broughtForeground: broughtFg,
+                        cursorRestored: cr,
+                        focusRestored: fr,
+                        waitedIdleMs: waitedIdleMs
+                    )
+                    intRes["pressedEnter"] = false
+                    return intRes
+                }
                 usleep(120_000)
+                if let hit = coopBrake?.checkNow() {
+                    coopBrake?.stop()
+                    let (cr, fr) = ctx.restore(skipCursorWarp: hit.isMouseReclaim)
+                    var intRes = hit.asErrorDict(
+                        completedStepIndex: fgClickRes.completed,
+                        broughtForeground: broughtFg,
+                        cursorRestored: cr,
+                        focusRestored: fr,
+                        waitedIdleMs: waitedIdleMs
+                    )
+                    intRes["pressedEnter"] = false
+                    return intRes
+                }
                 if verifyVisual {
                     let (fgImg, _, _, _) = captureWindowCGImage(
                         windowNumber: windowNumber,
                         maxWidth: 0,
                         timeoutSeconds: 4.0,
-                        minCapturedAt: fgClickAt
+                        minCapturedAt: fgClickAt,
+                        windowBounds: row.bounds
                     )
                     afterClickImg = fgImg
-                    screenChanged = imagesVisuallyDifferent(fullImg, fgImg)
+                    screenChanged = imagesVisuallyDifferentDebounced(
+                        windowNumber: windowNumber,
+                        baseline: fullImg,
+                        initialAfter: fgImg,
+                        windowBounds: row.bounds,
+                        settleMs: 60
+                    )
                 }
             } else {
                 // Strict non-focus-stealing policy: reject IMMEDIATELY BEFORE typing or pressing Enter!
@@ -3859,8 +4920,10 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
 
     if hasTextInput {
         if isSecureInputActive() {
+            let skipWarp = coopBrake?.currentInterrupt()?.isMouseReclaim ?? false
+            coopBrake?.stop()
             if let ctx = coopCtx {
-                _ = ctx.restore()
+                _ = ctx.restore(skipCursorWarp: skipWarp)
             }
             return secureInputErrorResponse()
         }
@@ -3878,12 +4941,33 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
             row: row,
             steps: typeSteps,
             relativeToWindow: true,
-            foreground: usedForeground
+            foreground: usedForeground,
+            brake: coopBrake
         )
         for (k, v) in typeRes.extra { inputExtra[k] = v }
-        if !typeRes.ok {
+        if let hit = typeRes.brakeInterrupt ?? (usedForeground ? coopBrake?.currentInterrupt() : nil) {
+            coopBrake?.stop()
+            var cr = false
+            var fr = false
             if let ctx = coopCtx {
-                _ = ctx.restore()
+                (cr, fr) = ctx.restore(skipCursorWarp: hit.isMouseReclaim)
+            }
+            var intRes = hit.asErrorDict(
+                completedStepIndex: typeRes.completed,
+                totalSteps: typeSteps.count,
+                broughtForeground: broughtFg,
+                cursorRestored: cr,
+                focusRestored: fr,
+                waitedIdleMs: waitedIdleMs
+            )
+            intRes["pressedEnter"] = false
+            return intRes
+        }
+        if !typeRes.ok {
+            let skipWarp = coopBrake?.currentInterrupt()?.isMouseReclaim ?? false
+            coopBrake?.stop()
+            if let ctx = coopCtx {
+                _ = ctx.restore(skipCursorWarp: skipWarp)
             }
             if var err = typeRes.errorObj {
                 err["inputOccupied"] = usedForeground
@@ -3911,8 +4995,10 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
                 snapshotVersion: ""
             )
             if let errCode = rb.errorCode {
+                let skipWarp = coopBrake?.currentInterrupt()?.isMouseReclaim ?? false
+                coopBrake?.stop()
                 if let ctx = coopCtx {
-                    _ = ctx.restore()
+                    _ = ctx.restore(skipCursorWarp: skipWarp)
                 }
                 return [
                     "ok": false,
@@ -3932,8 +5018,10 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
                 let expNorm = normalizeLineEndings(textToType)
                 let methodName = rb.method ?? "ax_value"
                 if actNorm != expNorm {
+                    let skipWarp = coopBrake?.currentInterrupt()?.isMouseReclaim ?? false
+                    coopBrake?.stop()
                     if let ctx = coopCtx {
-                        _ = ctx.restore()
+                        _ = ctx.restore(skipCursorWarp: skipWarp)
                     }
                     return [
                         "ok": false,
@@ -3963,12 +5051,21 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
                     windowNumber: windowNumber,
                     maxWidth: 0,
                     timeoutSeconds: 3.0,
-                    minCapturedAt: typeAt
+                    minCapturedAt: typeAt,
+                    windowBounds: row.bounds
                 )
                 let baseBeforeType = afterClickImg ?? fullImg
-                if !imagesVisuallyDifferent(baseBeforeType, afterTypeImg) {
+                if !imagesVisuallyDifferentDebounced(
+                    windowNumber: windowNumber,
+                    baseline: baseBeforeType,
+                    initialAfter: afterTypeImg,
+                    windowBounds: row.bounds,
+                    settleMs: 60
+                ) {
+                    let skipWarp = coopBrake?.currentInterrupt()?.isMouseReclaim ?? false
+                    coopBrake?.stop()
                     if let ctx = coopCtx {
-                        _ = ctx.restore()
+                        _ = ctx.restore(skipCursorWarp: skipWarp)
                     }
                     return [
                         "ok": false,
@@ -3993,20 +5090,53 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
         }
 
         if pressEnter {
-            if isSecureInputActive() {
+            if usedForeground, let hit = coopBrake?.checkNow() {
+                coopBrake?.stop()
+                var cr = false
+                var fr = false
                 if let ctx = coopCtx {
-                    _ = ctx.restore()
+                    (cr, fr) = ctx.restore(skipCursorWarp: hit.isMouseReclaim)
+                }
+                var intRes = hit.asErrorDict(
+                    broughtForeground: broughtFg,
+                    cursorRestored: cr,
+                    focusRestored: fr,
+                    waitedIdleMs: waitedIdleMs
+                )
+                intRes["pressedEnter"] = false
+                return intRes
+            }
+            if isSecureInputActive() {
+                let skipWarp = coopBrake?.currentInterrupt()?.isMouseReclaim ?? false
+                coopBrake?.stop()
+                if let ctx = coopCtx {
+                    _ = ctx.restore(skipCursorWarp: skipWarp)
                 }
                 return secureInputErrorResponse()
             }
-            sendKeyPress(pid: pid, keyCode: 36, flags: [], foreground: usedForeground)
+            sendKeyPress(pid: pid, keyCode: 36, flags: [], foreground: usedForeground, brake: coopBrake)
             didPressEnter = true
         }
     }
 
+    let finalBrakeHit = usedForeground ? coopBrake?.currentInterrupt() : nil
+    coopBrake?.stop()
     if let ctx = coopCtx {
-        usleep(100_000)
-        (cursorRestored, focusRestored) = ctx.restore()
+        if finalBrakeHit == nil {
+            usleep(100_000)
+        }
+        let skipWarp = finalBrakeHit?.isMouseReclaim ?? false
+        (cursorRestored, focusRestored) = ctx.restore(skipCursorWarp: skipWarp)
+    }
+    if let hit = finalBrakeHit {
+        var intRes = hit.asErrorDict(
+            broughtForeground: broughtFg,
+            cursorRestored: cursorRestored,
+            focusRestored: focusRestored,
+            waitedIdleMs: waitedIdleMs
+        )
+        intRes["pressedEnter"] = didPressEnter
+        return intRes
     }
 
     var res: [String: Any] = [
@@ -4036,6 +5166,7 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
     for (k, v) in inputExtra { res[k] = v }
     if cursorRestored { res["cursorRestored"] = true }
     if focusRestored { res["focusRestored"] = true }
+    if waitedIdleMs > 0 { res["waitedIdleMs"] = waitedIdleMs }
     if !textToType.isEmpty { res["typedText"] = textToType }
     if didPressEnter { res["pressedEnter"] = true }
     if selectAll { res["selectedAll"] = true }
@@ -4088,7 +5219,12 @@ func handleActScrollRead(_ params: [String: Any]) -> [String: Any] {
     var reachedBoundary = false
 
     for pageIdx in 0..<pages {
-        let (fullImgOpt, capErr, _, _) = captureWindowCGImage(windowNumber: windowNumber, maxWidth: 0, timeoutSeconds: 4.0)
+        let (fullImgOpt, capErr, _, _) = captureWindowCGImage(
+            windowNumber: windowNumber,
+            maxWidth: 0,
+            timeoutSeconds: 4.0,
+            windowBounds: row.bounds
+        )
         guard let fullImg = fullImgOpt else {
             if pagesRead == 0 {
                 return ["ok": false, "errorCode": capErr ?? "capture_failed", "inputOccupied": false, "focusStolenByApp": false, "error": "无法抓取窗口画面：\(capErr ?? "unknown")"]
@@ -4319,8 +5455,8 @@ func handleManageWindow(_ params: [String: Any]) -> [String: Any] {
         }
     case "restore":
         let wasMinimized = axBool(winEl, kAXMinimizedAttribute as String, defaultVal: false)
-        if axBool(winEl, "AXFullScreen", defaultVal: false) {
-            _ = AXUIElementSetAttributeValue(winEl, "AXFullScreen" as CFString, kCFBooleanFalse)
+        if axBool(winEl, kAXFullScreenAttribute, defaultVal: false) {
+            _ = AXUIElementSetAttributeValue(winEl, kAXFullScreenAttribute as CFString, kCFBooleanFalse)
             usleep(80_000)
         }
         let unminErr = AXUIElementSetAttributeValue(winEl, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
@@ -4392,6 +5528,15 @@ func handleFocus(_ params: [String: Any]) -> [String: Any] {
        let pidVal = paramInt(params, "pid"),
        let winNum = paramInt(params, "windowNumber"),
        let row = findWindowRow(pid: pid_t(pidVal), windowNumber: UInt32(winNum)) {
+        if paramBool(params, "respect_user_idle", defaultVal: false) {
+            let mouseIdleMs = paramInt(params, "mouse_idle_ms") ?? paramInt(params, "idle_wait_ms") ?? 450
+            let keyIdleMs = paramInt(params, "key_idle_ms") ?? paramInt(params, "typing_idle_ms") ?? 950
+            let maxWaitMs = paramInt(params, "max_wait_ms") ?? 6000
+            let idleRes = MacCooperativeBrake.waitForUserIdle(mouseIdleMs: mouseIdleMs, keyIdleMs: keyIdleMs, maxWaitMs: maxWaitMs)
+            if !idleRes.idle {
+                return idleWaitErrorResponse(idleRes)
+            }
+        }
         let pid = pid_t(pidVal)
         let activated = NSRunningApplication(processIdentifier: pid)?.activate(options: []) ?? false
         if let winEl = resolveAXWindow(pid: pid, row: row) {
@@ -5127,7 +6272,8 @@ final class NativeMonitorPanelManager {
             maxWidth: maxWidth,
             timeoutSeconds: 3.0,
             nonBlocking: true,
-            allowRecentCache: true
+            allowRecentCache: true,
+            windowBounds: row.bounds
         )
         if capErr == "capture_busy" {
             return ["ok": false, "busy": true, "errorCode": "capture_busy"]
@@ -5167,6 +6313,11 @@ final class NativeMonitorPanelManager {
             out["height"] = img.height
             out["title"] = row.title
             out["windowState"] = row.state
+            out["minimized"] = row.isMinimized
+            out["isMinimized"] = row.isMinimized
+            out["isFullScreen"] = row.isFullScreen
+            out["onOtherSpace"] = row.onOtherSpace
+            out["displayBackingScale"] = row.displayBackingScale
             out["overlayVisibility"] = overlayVisibilityForState(row.state)
             out["windowBounds"] = row.bounds
             return out
@@ -5312,9 +6463,6 @@ public typealias ModotMacCallback = @convention(c) (UnsafeMutableRawPointer?, Un
 
 @_cdecl("modot_mac_desktop_init")
 public func modot_mac_desktop_init() {
-    if Thread.isMainThread, let s = NSScreen.main?.backingScaleFactor, s > 0 {
-        defaultBackingScale = Double(s)
-    }
     DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0) {
         warmVisionOCRAsync()
     }
@@ -5393,9 +6541,6 @@ func runServer() {
     // sources required by ScreenCaptureKit / replayd and live NSWorkspace frontmostApplication updates.
     let app = NSApplication.shared
     _ = app.setActivationPolicy(.prohibited)
-    if let s = NSScreen.main?.backingScaleFactor, s > 0 {
-        defaultBackingScale = Double(s)
-    }
     DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0) {
         warmVisionOCRAsync()
     }
@@ -5434,9 +6579,6 @@ func runMacDesktopCLI() {
         let outPath = CommandLine.arguments[idx + 3]
         let app = NSApplication.shared
         _ = app.setActivationPolicy(.prohibited)
-        if let s = NSScreen.main?.backingScaleFactor, s > 0 {
-            defaultBackingScale = Double(s)
-        }
         DispatchQueue.global(qos: .userInitiated).async {
             let (cgImg, err) = captureWindowViaScreenCaptureKit(windowNumber: winNum, maxWidth: maxW, timeoutSeconds: 4.5)
             if let img = cgImg, let (pngData, _) = encodeImage(img, jpegQuality: nil) {

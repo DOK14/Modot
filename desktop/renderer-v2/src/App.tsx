@@ -694,6 +694,18 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
       icon: "palette",
       onSelect: () => { window.location.hash = "#/design-gallery"; },
     },
+    {
+      id: "onboarding:open",
+      group: t("快捷操作"),
+      label: t("打开首启引导"),
+      keywords: "onboarding wizard guide setup cli 首启 引导 向导",
+      icon: "sparkles",
+      onSelect: () => {
+        if (switchSurface("agent")) {
+          window.dispatchEvent(new CustomEvent("modot-open-onboarding"));
+        }
+      },
+    },
   ];
   const navigation=<ApplicationNavigation surface={surface} theme={theme} settingsOpen={!!settingsPage}
     atlasBusy={!!atlasSidecarActivity.data?.active} atlasStatusMessage={atlasSidecarActivity.data?.message || ""}
@@ -737,7 +749,10 @@ function ApplicationShell({conversationId,onSelection,onConversationDeleted}:{co
               {menuButton("history","对话历史",()=>dispatchChrome("history"),panelDisabled||!conversationId)}
               {navEntries.map(([app,name])=>menuButton(app,name,()=>switchSurface(app)))}
             </>}
-            {id==="help"&&(Object.keys(helpPages) as (keyof typeof helpPages)[]).map(page=>menuButton(page,helpPages[page],()=>setHelp(page)))}
+            {id==="help"&&<>
+              {menuButton("onboarding","快速上手引导",()=>{ if (switchSurface("agent")) window.dispatchEvent(new CustomEvent("modot-open-onboarding")); })}
+              {(Object.keys(helpPages) as (keyof typeof helpPages)[]).map(page=>menuButton(page,helpPages[page],()=>setHelp(page)))}
+            </>}
           </div>}
         </div>)}</nav>
         <button

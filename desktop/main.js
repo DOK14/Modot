@@ -3,7 +3,7 @@
 // lifecycle-v2.cjs 管理窗口和托盘。隐藏或重载窗口会继续使用同一个后端。
 
 require('./stdio-guard.cjs')()
-const { app, BrowserWindow, shell, Menu } = require('electron')
+const { app, BrowserWindow, shell, Menu, session, systemPreferences } = require('electron')
 const { spawn, execFileSync } = require('child_process')
 const os = require('os')
 const path = require('path')
@@ -602,8 +602,94 @@ function createWindow() {
   })
 }
 
+function isLocalModotRendererUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl) return false
+  try {
+    const u = new URL(rawUrl)
+    if (u.protocol !== 'file:' || u.host) return false
+    const target = require('url').fileURLToPath(u)
+    const expected = path.join(__dirname, 'renderer-v2', 'dist', 'index.html')
+    return process.platform === 'win32'
+      ? path.resolve(target).toLowerCase() === path.resolve(expected).toLowerCase()
+      : path.resolve(target) === path.resolve(expected)
+  } catch {
+    return false
+  }
+}
+
+function isAudioMediaPermission(permission, details) {
+  if (permission === 'audioCapture') return true
+  if (permission !== 'media') return false
+  if (Array.isArray(details?.mediaTypes)) {
+    return details.mediaTypes.length > 0 && details.mediaTypes.every(t => t === 'audio')
+  }
+  if (typeof details?.mediaType === 'string' && details.mediaType) {
+    return details.mediaType === 'audio'
+  }
+  return false
+}
+
+function isAllowedLocalUiPermission(permission) {
+  return permission === 'clipboard-sanitized-write'
+    || permission === 'clipboard-read'
+    || permission === 'fullscreen'
+}
+
+function installMediaPermissionHandlers() {
+  const defaultSession = session?.defaultSession
+  if (!defaultSession) return
+  defaultSession.setPermissionCheckHandler((webContents, permission, _requestingOrigin, details) => {
+    if (!win || win.isDestroyed() || webContents !== win.webContents) return false
+    if (details?.isMainFrame === false) return false
+    const reqUrl = details?.requestingUrl || (typeof webContents?.getURL === 'function' ? webContents.getURL() : '')
+    if (!isLocalModotRendererUrl(reqUrl)) return false
+    if (isAllowedLocalUiPermission(permission)) return true
+    if (!isAudioMediaPermission(permission, details)) return false
+    if (process.platform === 'darwin' && typeof systemPreferences?.getMediaAccessStatus === 'function') {
+      try {
+        const status = systemPreferences.getMediaAccessStatus('microphone')
+        if (status === 'denied' || status === 'restricted') return false
+      } catch {
+        return false
+      }
+    }
+    return true
+  })
+  defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
+    if (!win || win.isDestroyed() || webContents !== win.webContents) {
+      callback(false)
+      return
+    }
+    if (details?.isMainFrame === false) {
+      callback(false)
+      return
+    }
+    const reqUrl = details?.requestingUrl || (typeof webContents?.getURL === 'function' ? webContents.getURL() : '')
+    if (!isLocalModotRendererUrl(reqUrl)) {
+      callback(false)
+      return
+    }
+    if (isAllowedLocalUiPermission(permission)) {
+      callback(true)
+      return
+    }
+    if (!isAudioMediaPermission(permission, details)) {
+      callback(false)
+      return
+    }
+    if (process.platform === 'darwin' && typeof systemPreferences?.askForMediaAccess === 'function') {
+      Promise.resolve(systemPreferences.askForMediaAccess('microphone'))
+        .then(granted => callback(Boolean(granted)))
+        .catch(() => callback(false))
+      return
+    }
+    callback(true)
+  })
+}
+
 app.whenReady().then(() => {
   ensureMacRegularDock()
+  installMediaPermissionHandlers()
   appUpdater.scheduleStartupCheck()
   if (compiledCore && (!process.env.HARNESS_DATA || !process.env.HARNESS_USER_DATA)) {
     bootError = '编译后端测试需要单独指定数据目录与 Electron 配置目录。'

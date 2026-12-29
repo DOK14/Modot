@@ -25,7 +25,7 @@ import { ConversationWorkflowSettings, type ConversationWorkflowPane } from "./C
 import { AgentOverviewPane, RelatedChatPane, SideStartPage, SideTabs, SideToolbar, SourcesPane, WorkspaceSidePane, sideLabels, useSubtaskOverview, type SearchSource, type SideTab, type WebSource } from "./ConversationSideTabs";
 import { ConversationWorkspace } from "./ConversationWorkspace";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, APIError, clearPendingReceipt, followupIds, loadJSON, queryString, saveJSON, reconcileReceipts, trackFollowup, type ReconciledReceipt } from "./client";
+import { api, APIError, clearPendingReceipt, completeOnboarding, fetchOnboardingStatus, followupIds, loadJSON, queryString, saveJSON, reconcileReceipts, trackFollowup, type OnboardingCompleteRequest, type ReconciledReceipt } from "./client";
 import { useToast } from "./ui";
 import { useThreadReader } from "./useThreadReader";
 import { clearTimelineSessionCache, ConversationTimeline, type PendingUserMessage } from "./ConversationTimeline";
@@ -68,7 +68,9 @@ import type {
   ExecutionConfig,
   Delegation,
 } from "./generated";
-import { engineBadgeMeta, setConversationEngine, toggleConversationTakeover } from "./cliEnginesApi";
+import { engineBadgeMeta, launchCliOfficialAuth, scheduleCliAuthRefreshOnFocus, setConversationEngine, toggleConversationTakeover } from "./cliEnginesApi";
+import { VoiceDictationButton, mergeDictationTranscript } from "./VoiceDictationButton";
+import { FirstRunOnboardingModal } from "./FirstRunOnboardingModal";
 import {NewFolderProject} from './NewFolderProject';
 import { NewConversationHome } from "./NewConversationSetup";
 import { WorkroomChangeLinks, type WorkroomFileTarget } from "./WorkroomChangeLink";
@@ -981,6 +983,70 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   }, []);
   const [newChatEngine, setNewChatEngine] = useState<EngineBinding | null>(null);
   const [takeoverBusy, setTakeoverBusy] = useState(false);
+  const [manualOnboardingOpen, setManualOnboardingOpen] = useState(false);
+  const [onboardingDismissedThisSession, setOnboardingDismissedThisSession] = useState(false);
+  const [onboardingRefreshing, setOnboardingRefreshing] = useState(false);
+  const [pendingOnboardingSend, setPendingOnboardingSend] = useState(0);
+  const onboardingStatus = useQuery({
+    queryKey: ["onboarding-status"],
+    queryFn: () => fetchOnboardingStatus(false),
+    staleTime: 60_000,
+    retry: false,
+    refetchOnWindowFocus: false,
+  });
+  useEffect(() => {
+    const onOpenGuide = () => {
+      setManualOnboardingOpen(true);
+      void queryClient.invalidateQueries({ queryKey: ["onboarding-status"] });
+    };
+    window.addEventListener("modot-open-onboarding", onOpenGuide);
+    return () => window.removeEventListener("modot-open-onboarding", onOpenGuide);
+  }, [queryClient]);
+  const onboardingOpen = manualOnboardingOpen || (
+    !onboardingDismissedThisSession &&
+    !settingsVisible &&
+    chatActive &&
+    onboardingStatus.data?.shouldShow === true
+  );
+  const refreshOnboarding = useCallback(async () => {
+    setOnboardingRefreshing(true);
+    try {
+      const fresh = await fetchOnboardingStatus(true);
+      queryClient.setQueryData(["onboarding-status"], fresh);
+      void queryClient.invalidateQueries({ queryKey: ["cli-engines"] });
+    } finally {
+      setOnboardingRefreshing(false);
+    }
+  }, [queryClient]);
+  const handleLoginOnboardingEngine = useCallback(async (engineId: string) => {
+    scheduleCliAuthRefreshOnFocus(engineId, queryClient);
+    const res = await launchCliOfficialAuth(engineId, "login");
+    return res;
+  }, [queryClient]);
+  const applyVoiceTranscript = useCallback((
+    owner: string,
+    targetRef: { current: HTMLTextAreaElement | null },
+    transcript: string,
+  ) => {
+    const el = targetRef.current;
+    const range = el && typeof el.selectionStart === "number" && typeof el.selectionEnd === "number"
+      ? { start: el.selectionStart, end: el.selectionEnd }
+      : null;
+    let nextCaret = 0;
+    bumpDraftEditRevision(owner);
+    setDrafts(old => {
+      const merged = mergeDictationTranscript(old[owner] ?? "", transcript, range);
+      nextCaret = merged.caret;
+      return { ...old, [owner]: merged.text };
+    });
+    if (errors[owner]) setError("", owner);
+    requestAnimationFrame(() => {
+      const field = targetRef.current;
+      if (!field) return;
+      field.focus();
+      try { field.setSelectionRange(nextCaret, nextCaret); } catch {}
+    });
+  }, [errors]);
   const activeEngineIsCli = selected ? thread?.engineBinding?.kind === "cli" : newChatEngine?.kind === "cli";
   const nativeModelUnavailable = modelControl.pendingMessage || (models.isPending ? t("正在读取模型设置…")
     : models.error || models.data?.error ? t("模型设置读取失败，请在模型入口核对。") : "");
@@ -999,6 +1065,67 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       discardAttachmentSelection,
       engineBinding: newChatEngine,
     });
+  useEffect(() => {
+    if (!pendingOnboardingSend || selected) return;
+    setPendingOnboardingSend(0);
+    void confirmNewChat(true);
+  }, [pendingOnboardingSend, selected, newChatEngine]);
+  async function handleCompleteOnboarding(
+    payload: OnboardingCompleteRequest,
+    launch?: { prompt: string; autoSend: boolean },
+  ) {
+    await completeOnboarding(payload);
+    if (payload.selectedEngine?.kind === "cli" && payload.selectedEngine.engine) {
+      setNewChatEngine({
+        kind: "cli",
+        engine: payload.selectedEngine.engine,
+        ...(payload.selectedEngine.model ? { model: payload.selectedEngine.model } : {}),
+        ...(payload.selectedEngine.effort ? { effort: payload.selectedEngine.effort } : {}),
+      });
+    } else if (payload.selectedEngine?.kind === "api") {
+      setNewChatEngine(null);
+    }
+    if (payload.selectedPermissionMode && !selected) {
+      destination.save(inputOwner, { ...setup, permissionMode: payload.selectedPermissionMode });
+    }
+    setManualOnboardingOpen(false);
+    setOnboardingDismissedThisSession(true);
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["onboarding-status"] }),
+      queryClient.invalidateQueries({ queryKey: ["permission-profile"] }),
+      queryClient.invalidateQueries({ queryKey: ["cli-engines"] }),
+    ]);
+    if (launch?.prompt) {
+      if (launch.autoSend) {
+        if (selected) showNewChatSetup(null);
+        const targetOwner = selected ? "" : inputOwner;
+        bumpDraftEditRevision(targetOwner);
+        setDrafts(old => ({ ...old, [targetOwner]: launch.prompt }));
+        setPendingOnboardingSend(n => n + 1);
+      } else {
+        const targetOwner = inputOwner;
+        bumpDraftEditRevision(targetOwner);
+        setDrafts(old => ({ ...old, [targetOwner]: launch.prompt }));
+        requestAnimationFrame(() => {
+          const field = selected ? composerInput.current : newChatComposerInput.current;
+          if (!field) return;
+          field.focus();
+          const end = field.value.length;
+          try { field.setSelectionRange(end, end); } catch {}
+        });
+      }
+    }
+  }
+  async function handleSkipOnboarding() {
+    setManualOnboardingOpen(false);
+    setOnboardingDismissedThisSession(true);
+    if (onboardingStatus.data?.shouldShow) {
+      try {
+        await completeOnboarding({ completed: false, skipped: true });
+        await queryClient.invalidateQueries({ queryKey: ["onboarding-status"] });
+      } catch {}
+    }
+  }
   // 统一核对会话是否可发送、运行收尾和资料范围。
   const draftAttachmentCount = selected
     ? selectedAttachmentIds.length + (newChatFiles[selected]?.length ?? 0)
@@ -2545,6 +2672,16 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
         icon: "settings",
         onRun: () => openSettings(),
       },
+      {
+        name: "onboarding",
+        description: t("打开首次启动设置与上手向导"),
+        keywords: "onboarding guide wizard setup cli 首启 引导 向导",
+        icon: "sparkles",
+        onRun: () => {
+          setManualOnboardingOpen(true);
+          void queryClient.invalidateQueries({ queryKey: ["onboarding-status"] });
+        },
+      },
     );
     return list;
   }, [
@@ -2650,6 +2787,16 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       keywords: "settings preferences config 设置 偏好",
       icon: "settings",
       onRun: () => openSettings(),
+    },
+    {
+      name: "onboarding",
+      description: t("打开首次启动设置与上手向导"),
+      keywords: "onboarding guide wizard setup cli 首启 引导 向导",
+      icon: "sparkles",
+      onRun: () => {
+        setManualOnboardingOpen(true);
+        void queryClient.invalidateQueries({ queryKey: ["onboarding-status"] });
+      },
     },
   ], [
     t, newChatBlockedReason, setup.projectId, setup.attempt, inputOwner, busy,
@@ -2927,6 +3074,11 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
           <option value="interrupt_now">{t("立即打断重审")}</option>
           <option value="queued">{t("等本轮结束再发送")}</option>
         </select>}
+        <VoiceDictationButton
+          disabled={!draftOwner || !!thread?.subtaskOf || !!thread?.archived}
+          language={locale === "en" ? "en" : "zh"}
+          onTranscript={text => applyVoiceTranscript(selected, composerInput, text)}
+        />
         {composerPrimaryMode === "stop" ? (
           <button
             type="button"
@@ -3081,6 +3233,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
             composerInputRef={newChatComposerInput}
             composerComposingRef={newChatComposing}
             permissions={permissionControl} model={<ComposerModel control={modelControl} onSettings={openSettings} onOpenCliSettings={() => openSettingsAt("engines")} engineBinding={newChatEngine} onEngineBindingChange={binding => setNewChatEngine(binding)} sessionBudget={newExecution.contextLimit ?? 0} budgetDisabled={busy || !!setup.attempt} onResetSessionBudget={() => saveContextLimit(0)}/>}
+            voiceControl={<VoiceDictationButton disabled={busy || !!setup.attempt} language={locale === "en" ? "en" : "zh"} onTranscript={text => applyVoiceTranscript(inputOwner, newChatComposerInput, text)} />}
             onChange={destination.update}
             onText={text=>{bumpDraftEditRevision(inputOwner);setDrafts(old=>({...old,[inputOwner]:text}));if(errors[inputOwner])setError("",inputOwner);}} onConfirm={sendFirst=>void handleConfirmNewChat(sendFirst)}
             onReturn={setupRoute.returnTo && sidebarThreads.some(row=>row.id===setupRoute.returnTo) ? ()=>{
@@ -3450,6 +3603,15 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
           }
         />
       )}
+    <FirstRunOnboardingModal
+      open={onboardingOpen}
+      status={onboardingStatus.data ?? null}
+      refreshing={onboardingRefreshing}
+      onRefresh={refreshOnboarding}
+      onLoginEngine={handleLoginOnboardingEngine}
+      onComplete={handleCompleteOnboarding}
+      onSkip={handleSkipOnboarding}
+    />
   </ConversationLayout></div>
     <div className="application-surface scheduled-page" data-surface="schedules" hidden={!schedulesActive} inert={settingsVisible}>
       <ScheduledTasks active={schedulesActive&&!settingsVisible} planRequest={scheduleRequest}
