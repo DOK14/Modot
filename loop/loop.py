@@ -831,6 +831,13 @@ def run(task: str, provider, registry, verify, *,
                 "先跑最小复现检查再跑相关回归；额外诊断或宽测调用前标 purpose=exploration，真实验收用 acceptance（已失败的验收不降级为探索）。"
                 "环境或外部依赖受阻时保留证据并收口，不循环重复、不在检查里 stash；收尾按当前版本 verification 回执说明覆盖范围。"
             ), 1000)
+    has_desktop_tools = bool(
+        registry is not None
+        and any(registry.get(name) is not None for name in ("desktop_observe", "desktop_act", "desktop_list_targets"))
+    )
+    if has_desktop_tools or (audit_enabled and system):
+        from .desktop_cu.screen_guard import UNTRUSTED_SCREEN_SYSTEM_RULE
+        fragments.add('untrusted-screen-guard', "\n" + UNTRUSTED_SCREEN_SYSTEM_RULE, 950)
     system = fragments.render()
     msgs = []
     if resume_msgs:
@@ -2161,7 +2168,18 @@ def run(task: str, provider, registry, verify, *,
             if receipt_image and receipt_image.get("data_url"):
                 from .image_evidence import model_message
 
-                message = model_message(receipt_image, job["action_id"], _run_id)
+                img_payload = receipt_image
+                if isinstance(out, dict) and isinstance(receipt_image, dict):
+                    need_suspect = bool(out.get("injectionSuspect")) and not receipt_image.get("injectionSuspect")
+                    need_nonce = bool(out.get("screenDataNonce")) and not receipt_image.get("screenDataNonce")
+                    if need_suspect or need_nonce:
+                        img_payload = dict(receipt_image)
+                        if need_nonce:
+                            img_payload["screenDataNonce"] = out["screenDataNonce"]
+                        if need_suspect:
+                            img_payload["injectionSuspect"] = True
+                            img_payload["injectionReasons"] = list(out.get("injectionReasons") or [])
+                message = model_message(img_payload, job["action_id"], _run_id)
                 if frame_result is not None:
                     frame_info = job["args"].get("video") or {}
                     message.image_action["video"] = dict(

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 from copy import copy
+import ctypes
 import hashlib
 import json
 import os
@@ -58,9 +59,315 @@ DESKTOP_TOOL_NAMES = frozenset({
 from .desktop_cu.visual_grid import (
     _EMAIL_IN_TITLE_RE, _REDACTED_SENSITIVE_TITLE, _SENSITIVE_WINDOW_HINTS,
     _extract_wh, _is_sensitive_window, _trim_empty_query_targets,
-    compute_diff_crop, overlay_coordinate_grid, resolve_normalized_xy,
+    compute_diff_crop, is_high_risk_control_label, is_im_or_messaging_app,
+    is_sensitive_app_or_title, overlay_coordinate_grid, resolve_normalized_xy,
     resolve_zoom_crop_bounds,
 )
+
+# ─────────────────────────── 会话级窗口/控件原始元数据缓存（防提示注入篡改与 HWND 复用） ───────────────────────────
+
+_SESSION_META_LOCK = threading.Lock()
+_SESSION_WINDOW_META: dict[str, dict[str, dict]] = {}
+_SESSION_ELEMENT_META: dict[str, dict[tuple[str, str, str], dict]] = {}
+_SESSION_LATEST_SNAP: dict[str, dict[str, str]] = {}
+_MAX_CACHED_SESSIONS = 64
+_MAX_CACHED_WINDOWS_PER_SESSION = 256
+_MAX_CACHED_ELEMENTS_PER_SESSION = 1024
+
+
+def _clear_session_desktop_cache(session_id: str | None = None) -> None:
+    with _SESSION_META_LOCK:
+        if session_id is None:
+            _SESSION_WINDOW_META.clear()
+            _SESSION_ELEMENT_META.clear()
+            _SESSION_LATEST_SNAP.clear()
+        else:
+            _SESSION_WINDOW_META.pop(session_id, None)
+            _SESSION_ELEMENT_META.pop(session_id, None)
+            _SESSION_LATEST_SNAP.pop(session_id, None)
+
+
+def _parse_win_hwnd(target_id: str) -> int | None:
+    raw = str(target_id or "").strip()
+    if not raw.lower().startswith("win:"):
+        return None
+    tail = raw.split(":", 1)[1].strip()
+    try:
+        val = int(tail, 16)
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
+def _probe_win32_window_identity(hwnd: int) -> dict:
+    """Windows 轻量进程内窗口身份探测（<0.1ms，不走 UIA 遍历、不写快照）：返回 title/pid/exe/appName/hwnd/windowCreatedAt。"""
+    if sys.platform != "win32" or not hwnd or int(hwnd) <= 0:
+        return {}
+    try:
+        import ctypes.wintypes as wt
+
+        u32 = ctypes.windll.user32
+        k32 = ctypes.windll.kernel32
+        h = wt.HWND(int(hwnd))
+        if not u32.IsWindow(h):
+            return {}
+        title = ""
+        n = int(u32.GetWindowTextLengthW(h) or 0)
+        if n > 0:
+            buf = ctypes.create_unicode_buffer(min(n + 2, 1024))
+            u32.GetWindowTextW(h, buf, len(buf))
+            title = buf.value or ""
+        pid_v = wt.DWORD(0)
+        u32.GetWindowThreadProcessId(h, ctypes.byref(pid_v))
+        pid = int(pid_v.value or 0)
+        exe = ""
+        created_at: int | None = None
+        if pid > 0:
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            k32.OpenProcess.restype = wt.HANDLE
+            hproc = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, wt.DWORD(pid))
+            if hproc:
+                try:
+                    exe_len = wt.DWORD(1024)
+                    exe_buf = ctypes.create_unicode_buffer(1024)
+                    if k32.QueryFullProcessImageNameW(hproc, 0, exe_buf, ctypes.byref(exe_len)):
+                        exe = exe_buf.value or ""
+                    ft_create = wt.FILETIME()
+                    ft_exit = wt.FILETIME()
+                    ft_kernel = wt.FILETIME()
+                    ft_user = wt.FILETIME()
+                    if k32.GetProcessTimes(
+                        hproc,
+                        ctypes.byref(ft_create),
+                        ctypes.byref(ft_exit),
+                        ctypes.byref(ft_kernel),
+                        ctypes.byref(ft_user),
+                    ):
+                        ct_val = (int(ft_create.dwHighDateTime) << 32) | int(ft_create.dwLowDateTime)
+                        if ct_val > 0:
+                            created_at = ct_val
+                finally:
+                    k32.CloseHandle(hproc)
+        app_name = Path(exe).name if exe else ""
+        out: dict = {"hwnd": int(hwnd)}
+        if title:
+            out["title"] = title
+        if pid > 0:
+            out["pid"] = pid
+        if exe:
+            out["exe"] = exe
+            out["processExe"] = exe
+        if app_name:
+            out["appName"] = app_name
+        if created_at is not None:
+            out["windowCreatedAt"] = created_at
+        return out
+    except Exception:
+        return {}
+
+
+def _normalize_window_meta_entry(raw: dict | None, target_id: str) -> dict:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict = {}
+    if raw.get("title"):
+        out["title"] = str(raw["title"])
+    exe = raw.get("processExe") or raw.get("exe") or ""
+    if exe:
+        out["exe"] = str(exe)
+    app_name = raw.get("appName") or (Path(str(exe)).name if exe else "")
+    if app_name:
+        out["appName"] = str(app_name)
+    if raw.get("pid") is not None and str(raw.get("pid")).strip() != "":
+        out["pid"] = raw["pid"]
+    hwnd_val = raw.get("hwnd")
+    if hwnd_val is None:
+        hwnd_val = _parse_win_hwnd(target_id)
+    if hwnd_val is not None:
+        out["hwnd"] = hwnd_val
+    ct = raw.get("windowCreatedAt")
+    if ct is None:
+        ct = raw.get("createTime")
+    if ct is None:
+        ct = raw.get("processCreateTime")
+    if ct is not None and str(ct).strip() != "":
+        out["windowCreatedAt"] = ct
+    return out
+
+
+def _cache_window_meta(session_id: str, target_id: str, raw: dict | None, *, replace_on_identity_change: bool = True) -> dict:
+    entry = _normalize_window_meta_entry(raw, target_id)
+    with _SESSION_META_LOCK:
+        if len(_SESSION_WINDOW_META) >= _MAX_CACHED_SESSIONS and session_id not in _SESSION_WINDOW_META:
+            _SESSION_WINDOW_META.pop(next(iter(_SESSION_WINDOW_META)), None)
+        sess_map = _SESSION_WINDOW_META.setdefault(session_id, {})
+        prev = dict(sess_map.get(target_id) or {})
+        identity_changed = False
+        if replace_on_identity_change and prev and entry:
+            if entry.get("pid") is not None and prev.get("pid") is not None and str(entry["pid"]) != str(prev["pid"]):
+                identity_changed = True
+            elif (
+                entry.get("windowCreatedAt") is not None
+                and prev.get("windowCreatedAt") is not None
+                and str(entry["windowCreatedAt"]) != str(prev["windowCreatedAt"])
+            ):
+                identity_changed = True
+            elif entry.get("exe") and prev.get("exe"):
+                prev_e = str(prev["exe"]).replace("\\", "/").lower()
+                new_e = str(entry["exe"]).replace("\\", "/").lower()
+                if prev_e != new_e and Path(prev_e).name != Path(new_e).name:
+                    identity_changed = True
+        merged = dict(entry) if identity_changed else dict(prev)
+        if not identity_changed:
+            for k, v in entry.items():
+                if v is not None and v != "":
+                    # 保留已解析的完整路径 exe，不被短 appName 降级覆盖
+                    if k == "exe" and prev.get("exe") and "/" not in str(v).replace("\\", "/") and "/" in str(prev["exe"]).replace("\\", "/"):
+                        continue
+                    merged[k] = v
+        if merged:
+            merged["updatedAt"] = time.time()
+            sess_map[target_id] = merged
+            while len(sess_map) > _MAX_CACHED_WINDOWS_PER_SESSION:
+                sess_map.pop(next(iter(sess_map)), None)
+        return dict(merged)
+
+
+def _get_cached_window_meta(session_id: str, target_id: str) -> dict:
+    with _SESSION_META_LOCK:
+        return dict((_SESSION_WINDOW_META.get(session_id) or {}).get(target_id) or {})
+
+
+def _cache_observed_elements(session_id: str, target_id: str, snapshot_version: str, res: dict) -> None:
+    if not isinstance(res, dict):
+        return
+    snap = str(snapshot_version or "")
+    raw_items: list[dict] = []
+    for key in ("controls", "elements"):
+        seq = res.get(key)
+        if isinstance(seq, list):
+            raw_items.extend(x for x in seq if isinstance(x, dict))
+    if not raw_items:
+        return
+    with _SESSION_META_LOCK:
+        if len(_SESSION_ELEMENT_META) >= _MAX_CACHED_SESSIONS and session_id not in _SESSION_ELEMENT_META:
+            _SESSION_ELEMENT_META.pop(next(iter(_SESSION_ELEMENT_META)), None)
+        elem_map = _SESSION_ELEMENT_META.setdefault(session_id, {})
+        for ctrl in raw_items:
+            eid = str(ctrl.get("elementId") or ctrl.get("id") or "").strip()
+            if not eid:
+                continue
+            meta = {
+                "name": str(ctrl.get("name") or ""),
+                "controlType": str(ctrl.get("controlType") or ctrl.get("role") or ""),
+                "role": str(ctrl.get("role") or ctrl.get("controlType") or ""),
+                "aid": str(ctrl.get("aid") or ""),
+                "value": str(ctrl.get("value") or "")[:200],
+            }
+            elem_map[(target_id, snap, eid)] = meta
+        while len(elem_map) > _MAX_CACHED_ELEMENTS_PER_SESSION:
+            elem_map.pop(next(iter(elem_map)), None)
+        if snap:
+            if len(_SESSION_LATEST_SNAP) >= _MAX_CACHED_SESSIONS and session_id not in _SESSION_LATEST_SNAP:
+                _SESSION_LATEST_SNAP.pop(next(iter(_SESSION_LATEST_SNAP)), None)
+            _SESSION_LATEST_SNAP.setdefault(session_id, {})[target_id] = snap
+
+
+def _lookup_cached_element(session_id: str, target_id: str, snapshot_version: str, element_id: str) -> dict:
+    eid = str(element_id or "").strip()
+    if not eid:
+        return {}
+    snap = str(snapshot_version or "").strip()
+    with _SESSION_META_LOCK:
+        elem_map = _SESSION_ELEMENT_META.get(session_id) or {}
+        if snap and (target_id, snap, eid) in elem_map:
+            return dict(elem_map[(target_id, snap, eid)])
+        latest = (_SESSION_LATEST_SNAP.get(session_id) or {}).get(target_id, "")
+        if not snap and latest and (target_id, latest, eid) in elem_map:
+            return dict(elem_map[(target_id, latest, eid)])
+        if (target_id, "", eid) in elem_map:
+            return dict(elem_map[(target_id, "", eid)])
+    return {}
+
+
+def _resolve_window_meta(session_id: str, backend, target_id: str, *, allow_list_probe: bool = True) -> dict:
+    """结合实时轻量窗口探测与会话缓存，返回最新的窗口元数据（并在 HWND 被新进程复用时自动淘汰旧缓存）。"""
+    live: dict = {}
+    if backend is not None and hasattr(backend, "get_window_identity"):
+        try:
+            got = backend.get_window_identity(target_id)
+            if isinstance(got, dict) and got:
+                live = got
+        except Exception:
+            live = {}
+    elif target_id.lower().startswith("win:") and isinstance(backend, DB.HostDesktopBackend):
+        hwnd_v = _parse_win_hwnd(target_id)
+        if hwnd_v is not None:
+            live = _probe_win32_window_identity(hwnd_v)
+    elif (
+        allow_list_probe
+        and backend is not None
+        and not isinstance(backend, (DB.HostDesktopBackend, DB.MacHostDesktopBackend, DB.BuiltinBrowserCdpBackend))
+        and hasattr(backend, "list_targets")
+        and getattr(type(backend), "list_targets", None) is not DB.DesktopBackend.list_targets
+    ):
+        try:
+            items = backend.list_targets()
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict) and item.get("targetId") == target_id:
+                        live = item
+                        break
+        except Exception:
+            live = {}
+
+    if live:
+        return _cache_window_meta(session_id, target_id, live, replace_on_identity_change=True)
+    cached = _get_cached_window_meta(session_id, target_id)
+    if cached:
+        return cached
+    hwnd_v = _parse_win_hwnd(target_id)
+    return {"hwnd": hwnd_v} if hwnd_v is not None else {}
+
+
+def _build_session_scope_target(target_id: str, backend, win_meta: dict) -> str:
+    """为宿主机桌面窗口构造绑定 `(exe, pid, hwnd, windowCreatedAt)` 的稳定授权键。"""
+    exe = str(win_meta.get("exe") or win_meta.get("processExe") or win_meta.get("appName") or "")
+    pid = win_meta.get("pid")
+    hwnd = win_meta.get("hwnd")
+    ct = win_meta.get("windowCreatedAt")
+    is_host_like = (not bool(getattr(backend, "isolated_input", False))) or str(target_id or "").lower().startswith(("win:", "mac:"))
+    if is_host_like or exe or (pid is not None) or (ct is not None):
+        return PERM.desktop_window_grant_target(
+            target_id,
+            exe=exe,
+            pid=pid,
+            hwnd=hwnd,
+            window_create_time=ct,
+        )
+    return str(target_id or "")
+
+
+def _apply_screen_guard(res: dict) -> dict:
+    """观测出口统一接入 screen_guard：包裹不可信屏幕内容并在命中疑似注入时为当前轮次打标。"""
+    if not isinstance(res, dict):
+        return res
+    try:
+        from .desktop_cu.screen_guard import wrap_observe_result
+    except ImportError:
+        return res
+    wrapped, inj = wrap_observe_result(res)
+    if isinstance(inj, dict) and inj.get("suspect"):
+        reasons = list(inj.get("reasons") or [])
+        PERM.mark_turn_injection_suspect(reasons)
+        img_after = wrapped.get("image") if isinstance(wrapped.get("image"), dict) else None
+        if isinstance(img_after, dict):
+            src = img_after.get("source")
+            if isinstance(src, dict):
+                src["injectionSuspect"] = True
+                if reasons:
+                    src["injectionReasons"] = reasons[:8]
+    return wrapped
 from .desktop_cu.wait_monitor import (
     _FOCUS_TARGET_LOCK, _LAST_FOCUS_BY_SESSION, _MONITOR_FRAME_CACHE,
     _MONITOR_FRAME_LOCK, _MONITOR_PREVIEW_SAVE_TS, _check_wait_condition,
@@ -354,6 +661,10 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                     items = backend.list_targets(query=query)
             backend_caps.append(cap_row)
             targets.extend(items)
+        # 在空查询脱敏前缓存全部目标的原始窗口身份元数据（含敏感窗口真实标题与 exe/pid/hwnd），供后续观测与操作鉴权使用
+        for raw_item in targets:
+            if isinstance(raw_item, dict) and raw_item.get("targetId"):
+                _cache_window_meta(sid, str(raw_item["targetId"]), raw_item, replace_on_identity_change=True)
         targets, privacy_trimmed = _trim_empty_query_targets(targets, query=query)
         # 跨后端（如两个同名内置浏览器标签或桌面窗口）统一补齐 ambiguityGroup，便于模型与前端消歧（跳过脱敏占位标题）
         title_counts: dict[str, int] = {}
@@ -419,6 +730,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
         if highlight_label:
             res["highlightLabel"] = highlight_label
         if res.get("ok") and res.get("targetId"):
+            _cache_window_meta(sid, str(res["targetId"]), res, replace_on_identity_change=True)
             res["focusVisual"] = _update_focus(
                 session.dir,
                 backend,
@@ -441,9 +753,37 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
             return dict(ok=False, errorCode="unknown_target", error=f"无法识别目标标识：{target_id}，请先调用 desktop_list_targets。")
         if capture not in {"none", "region", "window"}:
             return dict(ok=False, errorCode="invalid_capture", error="capture 仅支持 none、region 或 window（禁止整屏截屏）。")
+
+        win_meta = _resolve_window_meta(sid, backend, target_id)
+        pre_title = str(win_meta.get("title") or "")
+        pre_exe = str(win_meta.get("exe") or win_meta.get("processExe") or win_meta.get("appName") or "")
+        pre_app = str(win_meta.get("appName") or "")
+        pre_sensitive = is_sensitive_app_or_title(pre_title, pre_exe) or (
+            bool(pre_app) and is_sensitive_app_or_title(pre_title, pre_app)
+        )
+        scope_target = _build_session_scope_target(target_id, backend, win_meta)
+        obs_action = dict(
+            kind="desktop-read",
+            tool="desktop_observe",
+            target=target_id,
+            capture=capture,
+            sensitiveWindow=bool(pre_sensitive),
+        )
+        if pre_title:
+            obs_action["targetTitle"] = pre_title[:160]
+        if pre_app or pre_exe:
+            obs_action["targetApp"] = (pre_app or pre_exe)[:120]
         PERM.authorize(
-            dict(kind="desktop-read", tool="desktop_observe", target=target_id, capture=capture),
-            session_scope=dict(kind="desktop-read", target=target_id, label=f"观测目标 {target_id}"),
+            obs_action,
+            session_scope=dict(
+                kind="desktop-read-sensitive" if pre_sensitive else "desktop-read",
+                target=scope_target,
+                label=(
+                    f"允许本会话观测敏感窗口 {pre_title or target_id}"
+                    if pre_sensitive
+                    else f"观测目标 {target_id}"
+                ),
+            ),
         )
         if auto_restore and hasattr(backend, "restore_window"):
             try:
@@ -480,9 +820,47 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
             should_stop=_call_stop,
         )
         if res.get("ok"):
+            updated_meta = _cache_window_meta(sid, target_id, res, replace_on_identity_change=True)
+            raw_title = str(res.get("title") or updated_meta.get("title") or pre_title or "")
+            raw_exe = str(
+                res.get("processExe")
+                or res.get("exe")
+                or updated_meta.get("exe")
+                or res.get("appName")
+                or updated_meta.get("appName")
+                or pre_exe
+                or ""
+            )
+            raw_app = str(res.get("appName") or updated_meta.get("appName") or pre_app or "")
+            post_sensitive = is_sensitive_app_or_title(raw_title, raw_exe) or (
+                bool(raw_app) and is_sensitive_app_or_title(raw_title, raw_app)
+            )
+            if post_sensitive and not pre_sensitive:
+                post_scope_target = _build_session_scope_target(target_id, backend, updated_meta)
+                PERM.authorize(
+                    dict(
+                        kind="desktop-read",
+                        tool="desktop_observe",
+                        target=target_id,
+                        capture=eff_capture,
+                        sensitiveWindow=True,
+                        **({"targetTitle": raw_title[:160]} if raw_title else {}),
+                        **({"targetApp": (raw_app or raw_exe)[:120]} if (raw_app or raw_exe) else {}),
+                    ),
+                    session_scope=dict(
+                        kind="desktop-read-sensitive",
+                        target=post_scope_target,
+                        label=f"允许本会话观测敏感窗口 {raw_title or target_id}",
+                    ),
+                )
+
+            # 在 screen_guard 包裹前缓存原始未包裹的控件元数据，确保 desktop_act 能准确识别真实控件名称
+            _cache_observed_elements(sid, target_id, str(res.get("snapshotVersion") or ""), res)
+
             res["desktopObserve"] = True
-            if _is_sensitive_window(res.get("title", "")):
-                res["sensitiveWindowWarning"] = "检测到疑似系统安全或密码管理窗口，请注意隐私边界。"
+            if pre_sensitive or post_sensitive:
+                res["sensitiveWindow"] = True
+                res["sensitiveWindowWarning"] = "检测到疑似银行、支付、密码管理、证券或系统安全敏感窗口，请注意隐私边界。"
             img = res.get("image") if isinstance(res.get("image"), dict) else None
             if (coordinate_grid or zoom_norm_bounds is not None) and img and img.get("data_url"):
                 img["data_url"] = overlay_coordinate_grid(img["data_url"], step=100, norm_bounds=zoom_norm_bounds)
@@ -513,13 +891,14 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 target_id,
                 stage="observing",
                 label="正在查看",
-                title=res.get("title") or target_id,
+                title=raw_title or target_id,
                 target_bounds=res.get("bounds"),
                 viewport=res.get("viewport"),
                 window_state=str(res.get("windowState") or ""),
                 image_data_url=(None if keep_existing_full else (img.get("data_url") if img else None)),
                 skip_backend_call=(backend.name in {"host_desktop", "mac_host_desktop"}),
             )
+            res = _apply_screen_guard(res)
         elif res.get("errorCode") == "window_minimized":
             res["focusVisual"] = _update_focus(
                 session.dir,
@@ -561,11 +940,37 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
             return dict(ok=False, errorCode="unknown_target", error=f"无法识别目标标识：{target_id}")
 
         action_l = str(action or "").strip().lower()
+        win_meta = _resolve_window_meta(sid, backend, target_id)
+        target_title = str(win_meta.get("title") or "")
+        target_exe = str(win_meta.get("exe") or win_meta.get("processExe") or win_meta.get("appName") or "")
+        target_app = str(win_meta.get("appName") or (Path(target_exe).name if target_exe else "") or "")
+        is_sensitive_win = is_sensitive_app_or_title(target_title, target_exe) or (
+            bool(target_app) and is_sensitive_app_or_title(target_title, target_app)
+        )
+        is_im_app = is_im_or_messaging_app(target_title, target_exe) or (
+            bool(target_app) and is_im_or_messaging_app(target_title, target_app)
+        )
+        scope_target = _build_session_scope_target(target_id, backend, win_meta)
+
         # 最小化窗口主动还原（不侵占键鼠输入，适用于用户明确要求操作处于最小化态的微信/桌面窗口）
         if action_l == "restore":
             PERM.authorize(
-                dict(kind="desktop-act", tool="desktop_act", action="restore", target=target_id, label=highlight_label or f"还原最小化窗口 {target_id}"),
-                session_scope=dict(kind="desktop-act", target=target_id, label=f"本会话允许还原并操作 {target_id}"),
+                dict(
+                    kind="desktop-act",
+                    tool="desktop_act",
+                    action="restore",
+                    target=target_id,
+                    isolatedInput=bool(backend.isolated_input),
+                    sensitiveWindow=bool(is_sensitive_win),
+                    label=highlight_label or f"还原最小化窗口 {target_title or target_id}",
+                    **({"targetTitle": target_title[:160]} if target_title else {}),
+                    **({"targetApp": target_app[:120]} if target_app else {}),
+                ),
+                session_scope=dict(
+                    kind="desktop-act-sensitive" if is_sensitive_win else "desktop-act",
+                    target=scope_target,
+                    label=f"本会话允许还原并操作 {target_title or target_id}",
+                ),
             )
             if hasattr(backend, "restore_window"):
                 return backend.restore_window(target_id, should_stop=_call_stop)
@@ -622,8 +1027,20 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
         # Skydive 风格「无侵入屏幕引导标注」：只画高亮框与引导气泡指路，绝不抢焦点/键鼠、零误触风险
         if action_l == "annotate":
             PERM.authorize(
-                dict(kind="desktop-read", tool="desktop_act", action="annotate", target=target_id),
-                session_scope=dict(kind="desktop-read", target=target_id, label=f"在 {target_id} 上展示无侵入引导标注"),
+                dict(
+                    kind="desktop-read",
+                    tool="desktop_act",
+                    action="annotate",
+                    target=target_id,
+                    sensitiveWindow=bool(is_sensitive_win),
+                    **({"targetTitle": target_title[:160]} if target_title else {}),
+                    **({"targetApp": target_app[:120]} if target_app else {}),
+                ),
+                session_scope=dict(
+                    kind="desktop-read-sensitive" if is_sensitive_win else "desktop-read",
+                    target=scope_target,
+                    label=f"在 {target_title or target_id} 上展示无侵入引导标注",
+                ),
             )
             if duration_ms is not None and int(duration_ms) <= 0:
                 try:
@@ -776,6 +1193,38 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
         is_visual_host_action = action_l in VISUAL_HOST_ACTIONS
         uses_host_input = (not backend.isolated_input) and (bool(steps) or is_visual_host_action)
 
+        # 结合原始观测缓存与调用参数识别目标控件名称与高风险交互（发送/删除/支付/提交/确认等）
+        cached_ctrl = _lookup_cached_element(sid, target_id, snapshot_version, element_id)
+        raw_ctrl_name = str(cached_ctrl.get("name") or "").strip()
+        ctrl_aid = str(cached_ctrl.get("aid") or aid or "").strip()
+        eff_ctrl_name = raw_ctrl_name or str(name or "").strip() or (
+            str(text or "").strip() if is_visual_host_action else ""
+        ) or str(menu_item or "").strip()
+
+        is_high_risk_ctrl = False
+        check_labels = [raw_ctrl_name, str(name or "").strip(), ctrl_aid, str(aid or "").strip(), str(menu_item or "").strip()]
+        if is_visual_host_action:
+            check_labels.extend([str(text or "").strip(), str(anchor_text or "").strip()])
+        is_set_val = (action_l == "set_value")
+        if action_l in {"invoke", "set_value", "select", "toggle", "click_text", "double_click_text", "right_click_text"} or bool(steps):
+            if any(
+                is_high_risk_control_label(lbl, is_im_app=is_im_app, is_set_value=is_set_val)
+                for lbl in check_labels
+                if lbl
+            ):
+                is_high_risk_ctrl = True
+        has_enter_step = bool(
+            steps
+            and any(
+                isinstance(st, dict)
+                and str(st.get("action") or st.get("type") or "").strip().lower() in {"keypress", "press_key", "hotkey"}
+                and str(st.get("key") or st.get("keys") or "").strip().lower() in {"enter", "return", "ctrl+enter", "cmd+enter"}
+                for st in steps
+            )
+        )
+        if (effective_press_enter or has_enter_step) and (is_im_app or action_l in {"invoke", "set_value", "select", "toggle", "click_text"}):
+            is_high_risk_ctrl = True
+
         # 沙箱草稿 1A 规则核验（在外部窗口写盘前生效）
         disk_notice = None
         if may_write_disk:
@@ -790,16 +1239,32 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                     kind="desktop-host-input",
                     tool="desktop_act",
                     target=target_id,
+                    action=action_l or "input_steps",
                     label=highlight_label or f"接管主桌面键鼠执行 {len(steps or [])} 步动作",
                     stepCount=len(steps or []),
+                    sensitiveWindow=bool(is_sensitive_win),
+                    highRiskControl=bool(is_high_risk_ctrl),
+                    **({"controlName": eff_ctrl_name[:120]} if eff_ctrl_name else {}),
+                    **({"targetApp": target_app[:120]} if target_app else {}),
+                    **({"targetTitle": target_title[:160]} if target_title else {}),
+                    **({"isImApp": True} if is_im_app else {}),
                 ),
                 session_scope=dict(
-                    kind="desktop-host-input",
-                    target=target_id,
-                    label=f"本会话允许对 {target_id} 使用真实鼠标键盘（移动鼠标或按 Esc 随时立即收回）",
+                    kind="desktop-host-input-sensitive" if is_sensitive_win else "desktop-host-input",
+                    target=scope_target,
+                    label=(
+                        f"本会话允许对敏感窗口 {target_title or target_id} 使用真实鼠标键盘"
+                        if is_sensitive_win
+                        else f"本会话允许对 {target_title or target_id} 使用真实鼠标键盘（移动鼠标或按 Esc 随时立即收回）"
+                    ),
                 ),
             )
         else:
+            act_scope_kind = (
+                "desktop-act-sensitive"
+                if is_sensitive_win
+                else ("desktop-act-high-risk" if (not backend.isolated_input and is_high_risk_ctrl) else "desktop-act")
+            )
             PERM.authorize(
                 dict(
                     kind="desktop-act",
@@ -807,14 +1272,28 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                     target=target_id,
                     action=action_l or "input_steps",
                     isolatedInput=bool(backend.isolated_input),
-                    label=highlight_label or action_l,
+                    label=highlight_label or eff_ctrl_name or action_l,
                     mayWriteDisk=bool(may_write_disk),
                     destination=save_destination or "",
+                    sensitiveWindow=bool(is_sensitive_win),
+                    highRiskControl=bool(is_high_risk_ctrl),
+                    **({"controlName": eff_ctrl_name[:120]} if eff_ctrl_name else {}),
+                    **({"targetApp": target_app[:120]} if target_app else {}),
+                    **({"targetTitle": target_title[:160]} if target_title else {}),
+                    **({"isImApp": True} if is_im_app else {}),
                 ),
                 session_scope=dict(
-                    kind="desktop-act",
-                    target=target_id,
-                    label=f"本会话允许对 {target_id} 执行非侵入控件/内置浏览器操作",
+                    kind=act_scope_kind,
+                    target=scope_target,
+                    label=(
+                        f"本会话允许对敏感窗口 {target_title or target_id} 执行操作"
+                        if is_sensitive_win
+                        else (
+                            f"本会话允许对 {target_title or target_id} 执行高风险控件操作"
+                            if (not backend.isolated_input and is_high_risk_ctrl)
+                            else f"本会话允许对 {target_title or target_id} 执行非侵入控件/内置浏览器操作"
+                        )
+                    ),
                 ),
             )
 
@@ -977,7 +1456,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                             res["image"] = post_img
                             post_img_data_url = post_img.get("data_url")
                             _maybe_transcribe_for_text_model(session, res, _call_stop)
-                        res["postObservation"] = {
+                        res["postObservation"] = _apply_screen_guard({
                             k: post_obs[k]
                             for k in (
                                 "snapshotVersion", "title", "windowState", "bounds",
@@ -985,7 +1464,16 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                                 "contentText", "pageText", "unexpandedItems", "visualOnlyNotice",
                             )
                             if k in post_obs and post_obs[k] is not None
-                        }
+                        })
+                        if (
+                            isinstance(res.get("postObservation"), dict)
+                            and res["postObservation"].get("injectionSuspect")
+                            and isinstance(res.get("image"), dict)
+                            and isinstance(res["image"].get("source"), dict)
+                        ):
+                            res["image"]["source"]["injectionSuspect"] = True
+                            if res["postObservation"].get("injectionReasons"):
+                                res["image"]["source"]["injectionReasons"] = list(res["postObservation"]["injectionReasons"])[:8]
                 except Exception:
                     pass
             done_stage = str(res.get("focusStage") or ("verified" if res.get("valueMatched") is True else "acted"))
@@ -1032,6 +1520,11 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
         if draft_only and isinstance(res, dict) and res.get("ok"):
             res["draftOnly"] = True
             res["draftNotice"] = "草稿已写入输入框并核对完成（未按回车发送）；请先向用户展示草稿确认后再决定是否发送。"
+        if isinstance(res, dict) and res.get("ok") and (
+            action_l in {"scroll_read", "scroll_until"}
+            or any(res.get(k) for k in ("stitchedText", "ocrText", "ocrLines"))
+        ):
+            res = _apply_screen_guard(res)
         return res
 
     # 4. desktop_wait
@@ -1113,6 +1606,10 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                     permissions=perms.get("permissions") or {},
                     error="macOS 不使用 Windows UAC 提权；请在「系统设置 → 隐私与安全性」中为 Modot 勾选「辅助功能」与「屏幕录制」权限（若刚重新构建 Modot.app，需取消勾选后重新勾选）。",
                 )
+            uac_backend = DB.resolve_backend(target_id)
+            uac_meta = _resolve_window_meta(sid, uac_backend, target_id, allow_list_probe=False)
+            uac_title = str(uac_meta.get("title") or "")
+            uac_app = str(uac_meta.get("appName") or uac_meta.get("exe") or "")
             PERM.authorize(
                 dict(
                     kind="desktop-elevated-uac",
@@ -1120,6 +1617,8 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                     target=target_id,
                     reason=str(reason or "")[:300],
                     note="将调用 Windows 原生 UAC 临时拉起高权限桌面操作助手，仅作用于本轮任务，结束即退出。",
+                    **({"targetTitle": uac_title[:160]} if uac_title else {}),
+                    **({"targetApp": uac_app[:120]} if uac_app else {}),
                 ),
                 human_only=True,
             )

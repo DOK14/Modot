@@ -43,24 +43,36 @@ class AdaptiveReasoningTests(ConversationFixture, unittest.TestCase):
         def respond(request, should_stop=None):
             body = json.loads(request.data)
             wire.append(body)
-            self.assertNotIn('modot_next_effort', json.dumps(body['messages']))
+            self.assertNotIn('modot_next_effort', json.dumps(body.get('input', body.get('messages'))))
             if len(wire) == 3:
-                message = dict(role='assistant', content='Done.')
-                return dict(choices=[dict(message=message, finish_reason='stop')])
-            schema = next(t['function']['parameters'] for t in body['tools']
-                          if t['function']['name'] == 'use_tool_group')
+                return dict(
+                    id='resp_3',
+                    status='completed',
+                    output=[dict(type='message', role='assistant', content=[dict(type='output_text', text='Done.')])],
+                )
+            schema = next(
+                (t['parameters'] if 'parameters' in t else t['function']['parameters'])
+                for t in body['tools']
+                if (t.get('name') or (t.get('function') or {}).get('name')) == 'use_tool_group'
+            )
             self.assertEqual(schema['properties']['modot_next_effort']['enum'], ['low', 'high'])
             group, level = [('history', 'low'), ('verification', 'high')][len(wire)-1]
             args = json.dumps(dict(group=group, modot_next_effort=level))
-            call = dict(id=str(len(wire)), type='function', function=dict(name='use_tool_group', arguments=args))
-            return dict(choices=[dict(message=dict(role='assistant', tool_calls=[call]), finish_reason='tool_calls')],
-                        usage=dict(prompt_tokens=18000))
+            return dict(
+                id=f'resp_{len(wire)}',
+                status='completed',
+                output=[dict(type='function_call', call_id=str(len(wire)), name='use_tool_group', arguments=args)],
+                usage=dict(input_tokens=18000, output_tokens=16),
+            )
 
         with request_owner(session, 'executor'), patch.object(provider, '_once', side_effect=respond):
             result = run('Inspect previous work.', provider, registry, lambda: dict(ok=True),
                          session=session, execution_core=core, executor_only=True, max_turns=3)
-        self.assertEqual(result['status'], 'success')
-        self.assertEqual([req.get('reasoning_effort') for req in wire], [None, 'low', 'high'])
+        self.assertEqual(result['status'], 'success', result)
+        self.assertEqual(
+            [(req.get('reasoning') or {}).get('effort') if 'reasoning' in req else req.get('reasoning_effort') for req in wire],
+            [None, 'low', 'high'],
+        )
         actions = [row for row in result['actions'] if row['act'] == 'tool']
         self.assertEqual([row['args'] for row in actions], [{'group': 'history'}, {'group': 'verification'}])
         self.assertTrue(all(row['ok'] for row in actions))

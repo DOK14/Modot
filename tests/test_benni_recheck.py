@@ -40,7 +40,7 @@ def say(t):
 def notes_of(w):
     out = []
     for e in w.sess.got:
-        if e.get("act") == "benni":
+        if e.get("act") == "check":
             out += e.get("items") or []
     return out
 

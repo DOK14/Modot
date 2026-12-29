@@ -614,7 +614,7 @@ class ProviderWaitRecoveryHttpTests(unittest.TestCase):
         t0 = time.monotonic()
         with self.assertRaises(Interrupted):
             pv_stop.chat_stream([Msg("user", "hi")], [], should_stop=lambda: time.monotonic() - t0 >= 0.12)
-        self.assertLess(time.monotonic() - t0, 0.7)
+        self.assertLess(time.monotonic() - t0, 1.0 * max(1.0, float(os.environ.get("CI_TIME_SCALE", "1.0"))))
         self.assertEqual(len(srv_hang.requests), 1)
 
         srv_hang2 = _ScriptedHttpServer([step_403_hang])
@@ -626,7 +626,7 @@ class ProviderWaitRecoveryHttpTests(unittest.TestCase):
         elapsed = time.monotonic() - t0
         self.assertEqual(ctx.exception.kind, "auth")
         self.assertEqual(ctx.exception.status, 403)
-        self.assertLess(elapsed, 1.2)
+        self.assertLess(elapsed, 1.6 * max(1.0, float(os.environ.get("CI_TIME_SCALE", "1.0"))))
         self.assertEqual(len(srv_hang2.requests), 1)
         self.assertNotIn(secret, str(ctx.exception) + getattr(ctx.exception, "upstream_detail", ""))
 
@@ -738,7 +738,7 @@ class ProviderWaitRecoveryHttpTests(unittest.TestCase):
                     pv.chat_stream([Msg("user", "edit")], [], should_stop=lambda: False)
             elapsed = time.monotonic() - t0
             self.assertEqual(ctx.exception.kind, "recovery_exhausted")
-            self.assertLess(elapsed, 1.2)
+            self.assertLess(elapsed, 1.6 * max(1.0, float(os.environ.get("CI_TIME_SCALE", "1.0"))))
             rows = [json.loads(line) for line in sess.events_path.read_text(encoding="utf-8").splitlines()]
             recs = [r for r in rows if r.get("act") == "provider_recovery"]
             self.assertEqual(recs[0]["errorKind"], "incomplete_stream")

@@ -289,7 +289,7 @@ class SubtaskTests(ConversationFixture, unittest.TestCase):
             ),
         )
         S._worker(parent["id"], task["id"], self.sv)
-        self.assertEqual(S.load(parent["id"], task["id"])["state"], "blocked")
+        self.assertEqual(S.load(parent["id"], task["id"])["state"], "cancelled")
         self.assertTrue(W.read(budget)["allocations"][task["id"]]["terminal"])
 
     def test_oversized_record_keeps_readable_previous_version(self):

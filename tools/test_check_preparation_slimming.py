@@ -1,5 +1,6 @@
 """Actual isolated check boundaries; no paid model, no child agents."""
 import json
+import os
 import time
 from contextlib import contextmanager
 import unittest
@@ -67,7 +68,27 @@ class CheckPreparation(ExecutorReuse):
         self.assertTrue(two.get('ok'),two)
         self.assertFalse(two['process']['timingsMs']['sourceDirectReused'])
 
+    def _settle_git_watch(self):
+        """Warm initial Git index bookkeeping and let Windows NTFS/watcher metadata settle before counting hits."""
+        for dirpath, dirnames, filenames in os.walk(self.code):
+            for name in (*dirnames, *filenames):
+                try:
+                    os.stat(os.path.join(dirpath, name))
+                except OSError:
+                    pass
+        W.git_status(self.ws)
+        W.git_observation.workspace_token(self.ws)
+        prev = DG.generation(self.ws['path'])
+        for _ in range(10):
+            time.sleep(0.03)
+            cur = DG.generation(self.ws['path'])
+            if cur == prev:
+                W.git_observation.workspace_token(self.ws)
+                return
+            prev = cur
+
     def test_reused_observation_invalidates_for_source_index_and_watch_loss(self):
+        self._settle_git_watch()
         with W.git_observation.operation() as cost:
             first=W.git_status(self.ws)
             # A cold Git read may itself refresh repository bookkeeping. Such
@@ -510,6 +531,7 @@ class CheckPreparation(ExecutorReuse):
         self.assertFalse(second.get('reused',False))
 
     def test_check_observes_source_at_two_boundaries_not_every_validation(self):
+        self._settle_git_watch()
         calls=[]
         original=W.git
         def git(ws,args,**kwargs):

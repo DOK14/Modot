@@ -44,11 +44,13 @@ class PreviewToolVisibilityTests(ConversationFixture, unittest.TestCase):
         self.assertEqual(schemas.keys() & PREVIEW_TOOLS, expected)
         self.assertIsNotNone(registry.get("start_application"))
 
-        application_help = choose.description.split("applications=", 1)[1].split("subtasks=", 1)[0]
-        self.assertIn("查看", application_help)
-        self.assertIn("停止", application_help)
-        if "start_application" not in expected:
-            self.assertIn("受限档无法启动", application_help)
+        application_help = choose.description.split("applications=", 1)[1].split("；", 1)[0]
+        if "start_application" in expected:
+            self.assertIn("启停", application_help)
+        else:
+            self.assertIn("查看", application_help)
+            self.assertIn("停止", application_help)
+            self.assertNotIn("启停", application_help)
         return schemas, application_help
 
     def test_request_approval_keeps_only_existing_preview_actions_visible(self):
@@ -63,8 +65,7 @@ class PreviewToolVisibilityTests(ConversationFixture, unittest.TestCase):
         self.assertTrue(repository["protected"])
 
         schemas, application_help = self.select_preview_tools("full", "danger-full-access", PREVIEW_TOOLS)
-        self.assertIn("启动", application_help)
-        self.assertIn("完全访问", application_help)
+        self.assertIn("启停", application_help)
         self.assertNotIn("功能分支", application_help)
         start_description = schemas["start_application"]["description"]
         self.assertIn("功能分支", start_description)

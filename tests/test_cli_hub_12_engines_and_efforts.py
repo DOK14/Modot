@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -153,16 +154,35 @@ class CliHub12EnginesAndEffortsTests(unittest.TestCase):
         self.assertIn("--effort", argv)
         self.assertIn("minimal", argv)
 
-        fake_help = "  --model <model>  Currently supported: (hy4std, glm-5.4, deepseek-v4-pro)"
-        with mock.patch("loop.engines.workbuddy._run_quick_cmd", return_value=(0, fake_help, "")):
-            models = wb.list_models("codebuddy.cmd")
-        ids = {m["id"] for m in models}
-        self.assertTrue({"hy4std", "glm-5.4", "deepseek-v4-pro"}.issubset(ids))
+        # WorkBuddy 严禁探测阶段拉起 `codebuddy --help` / `auth status`（防触发 AuthRefresh 吊销 token），
+        # 仅合并内置模型清单与本地 ~/.codebuddy/models.json，并基于本地状态/环境变量判定登录态。
+        with tempfile.TemporaryDirectory(prefix="modot-wb-home-") as fake_home:
+            cb_dir = Path(fake_home) / ".codebuddy"
+            cb_dir.mkdir(parents=True)
+            (cb_dir / "models.json").write_text(
+                json.dumps({
+                    "models": [
+                        {"id": "hy4std", "name": "Hunyuan 4 Std"},
+                        {"id": "glm-5.4", "name": "GLM 5.4", "reasoning": {"supportedEfforts": ["minimal", "high"]}},
+                        {"id": "deepseek-v4-pro", "name": "DeepSeek V4 Pro"},
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            with mock.patch.object(Path, "home", return_value=Path(fake_home)), \
+                 mock.patch("loop.engines.common._run_quick_cmd", side_effect=AssertionError("must not invoke subprocess")):
+                models = wb.list_models("codebuddy.cmd")
+            ids = {m["id"] for m in models}
+            self.assertTrue({"hy4std", "glm-5.4", "deepseek-v4-pro"}.issubset(ids))
 
-        # CodeBuddy CLI has no `auth status` subcommand; check_auth_status must NOT invoke any subprocess/LLM call.
-        self.assertIn("CodeBuddy", CE._ENGINE_META["workbuddy"]["name"])
-        with mock.patch("loop.engines.workbuddy._run_quick_cmd", side_effect=AssertionError("must not call codebuddy auth status")):
-            self.assertIsNone(wb.check_auth_status("codebuddy.cmd"))
+            self.assertIn("CodeBuddy", CE._ENGINE_META["workbuddy"]["name"])
+            with mock.patch.dict(os.environ, {"CODEBUDDY_API_KEY": "", "CODEBUDDY_AUTH_TOKEN": ""}, clear=False), \
+                 mock.patch("loop.engines.workbuddy._workbuddy_auth_file_path", return_value=Path(fake_home) / "missing.info"), \
+                 mock.patch("loop.engines.common._run_quick_cmd", side_effect=AssertionError("must not call codebuddy auth status")):
+                st = wb.check_auth_status("codebuddy.cmd")
+            self.assertIsInstance(st, dict)
+            self.assertFalse(st["authenticated"])
+            self.assertEqual(st["source"], "workbuddy_local_state")
 
     def test_06_tier1_claude_cursor_gemini_copilot_adapters(self) -> None:
         with tempfile.TemporaryDirectory(prefix="modot-tier1-") as td:

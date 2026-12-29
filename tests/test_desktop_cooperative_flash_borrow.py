@@ -17,6 +17,7 @@ if str(ROOT) not in sys.path:
 from loop import desktop_coop as COOP
 from loop import desktop_helper as DH
 from loop import desktop_tools as DT
+from loop.desktop_cu import win32_core as WC
 
 
 class _FakeClock:
@@ -227,8 +228,11 @@ class CooperativeHelperResumeTests(unittest.TestCase):
         self.enterContext(patch.object(DH, "_window_title", return_value="微信"))
         self.enterContext(patch.object(DH, "_window_rect", return_value=[0, 0, 800, 600]))
         self.user = self.enterContext(patch.object(DH, "_user32"))
+        # desktop_helper 拆分到 loop/desktop_cu/win32_core 后，同步替换 win32_core._user32 避免遮挡检测穿透到真实宿主机桌面
+        self.enterContext(patch.object(WC, "_user32", self.user))
         self.user.IsWindow.return_value = 1
         self.user.IsIconic.return_value = 0
+        self.user.GetWindow.return_value = 0
         self.user.GetAsyncKeyState.return_value = 0
         self.user.GetSystemMetrics.return_value = 1200
         self.user.CallNextHookEx.return_value = 0
@@ -381,25 +385,29 @@ class CooperativeHelperResumeTests(unittest.TestCase):
 
     def test_scroll_read_prefers_background_wheel_when_frame_changes(self):
         """后台 WM_MOUSEWHEEL 让画面真滚动时，全程 0 次 SendInput、inputOccupied=False。"""
-        hashes = ["1" * 64, "2" * 64, "2" * 64, "3" * 64, "3" * 64]
+        # 帧序列与各帧对应的 OCR 文本：p0(1) -> bg探针(2) -> p1(2) -> p2(3)，确保 probe_ocr 与分页 OCR 语义一致
+        frames = [
+            ("1" * 64, b"frame_1"),
+            ("2" * 64, b"frame_2"),
+            ("2" * 64, b"frame_2"),
+            ("3" * 64, b"frame_3"),
+            ("3" * 64, b"frame_3"),
+        ]
         cap_idx = {"n": 0}
 
         def next_cap(*_a, **_kw):
-            h = hashes[min(cap_idx["n"], len(hashes) - 1)]
+            h, raw = frames[min(cap_idx["n"], len(frames) - 1)]
             cap_idx["n"] += 1
-            return dict(ok=True, frameHash=h, cropOrigin=[0, 0], windowBounds=dict(x=0, y=0, w=800, h=600), _orig_png=b"p")
+            return dict(ok=True, frameHash=h, cropOrigin=[0, 0], windowBounds=dict(x=0, y=0, w=800, h=600), _orig_png=raw)
 
-        pages = [
-            [{"text": "消息3"}, {"text": "消息4"}],
-            [{"text": "消息1"}, {"text": "消息2"}, {"text": "消息3"}],
-            [{"text": "消息1"}, {"text": "消息2"}, {"text": "消息3"}],
-        ]
-        ocr_idx = {"n": 0}
+        ocr_by_frame = {
+            b"frame_1": [{"text": "消息3"}, {"text": "消息4"}],
+            b"frame_2": [{"text": "消息1"}, {"text": "消息2"}, {"text": "消息3"}],
+            b"frame_3": [{"text": "消息0"}, {"text": "消息1"}, {"text": "消息2"}],
+        }
 
-        def next_ocr(*_a, **_kw):
-            p = pages[min(ocr_idx["n"], len(pages) - 1)]
-            ocr_idx["n"] += 1
-            return dict(ok=True, lines=p)
+        def next_ocr(png_bytes, *_a, **_kw):
+            return dict(ok=True, lines=ocr_by_frame.get(png_bytes, []))
 
         self.engine._ocr = type("FakeOcr", (), {"recognize_png": staticmethod(next_ocr)})()
         with patch.object(self.engine, "_capture_single_window_png", side_effect=next_cap), \
@@ -418,6 +426,7 @@ class CooperativeHelperResumeTests(unittest.TestCase):
             self.assertFalse(res["inputOccupied"])
             self.assertEqual(mock_act_input.call_count, 0)
             self.assertGreaterEqual(len(self.u32_coop.wheel_posts), 2)
+            self.assertIn("消息0", res["stitchedText"])
             self.assertIn("消息1", res["stitchedText"])
 
     def test_scroll_read_falls_back_to_flash_borrow_when_bg_wheel_ignored(self):
@@ -841,15 +850,19 @@ class CooperativeHelperResumeTests(unittest.TestCase):
             self.assertTrue(r1["screenChanged"])
             self.assertEqual(mock_act.call_count, 0)
 
-        # 第二次：切到空群聊（同一区域/方向且画面完全不变）-> 不再回退 flash_borrow 借鼠标，直接后台判触顶并诚实标注 scrollNoEffect
+        # 第二次：切到空群聊（同一区域/方向且画面完全不变）-> 不再回退 flash_borrow 借鼠标，
+        # 仅尝试 background_wheel 并记住 skip 原因，同时遵守「未真翻页时不宣称 reachedBoundary/scrollMethod 成功」诚实不变量
         self.engine._ocr = type("FakeOcr", (), {"recognize_png": staticmethod(lambda *_a, **_kw: dict(ok=True, lines=[]))})()
         with patch.object(self.engine, "_capture_single_window_png", return_value=dict(ok=True, frameHash="9" * 64, cropOrigin=[0, 0], windowBounds=dict(x=0, y=0, w=800, h=600), _orig_png=b"p")), \
              patch.object(self.engine, "act_input") as mock_act2:
             r2 = self.engine.act_scroll_read(hwnd=101, direction="up", pages=2, settle_ms=80, cooperative=True, try_background_wheel=True, notice_ms=0)
             self.assertTrue(r2["ok"], r2)
-            self.assertEqual(r2["scrollMethod"], "background_wheel")
+            self.assertEqual(r2["scrollMethod"], "none")
+            self.assertEqual(r2["attemptedScrollMethods"], ["background_wheel"])
+            self.assertEqual(r2["fallbackSkippedReason"], "known_bg_wheel_no_change")
+            self.assertEqual(r2["stopReason"], "scroll_no_effect")
             self.assertFalse(r2["inputOccupied"])
-            self.assertTrue(r2["reachedBoundary"])
+            self.assertFalse(r2["reachedBoundary"])
             self.assertFalse(r2["screenChanged"])
             self.assertTrue(r2["scrollNoEffect"])
             self.assertEqual(mock_act2.call_count, 0)
@@ -897,7 +910,7 @@ class CooperativeHelperResumeTests(unittest.TestCase):
             captured_steps[0],
             [
                 {"action": "click_at", "x": 60, "y": 41},
-                {"action": "wait_ms", "ms": 80},
+                {"action": "wait_ms", "ms": 120},
                 {"action": "keypress", "key": "ctrl+a"},
                 {"action": "type_text", "text": "萨雷"},
                 {"action": "keypress", "key": "enter"},

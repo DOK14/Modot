@@ -157,7 +157,11 @@ class AtlasChangeMapTests(unittest.TestCase):
     def test_shared_first_screen_and_native_pages_keep_the_same_delta(self):
         graph = self.swap()
         store = SharedProjects(self.cache)
+        # Non-Git directories are excluded from the shared repository library by default.
+        self.assertIsNone(store.publish(self.root, graph, host="Modot"))
+        (self.root / ".git").mkdir(exist_ok=True)
         entry = store.publish(self.root, graph, host="Modot")
+        self.assertIsNotNone(entry)
         light = store.read_overview(entry["id"])["graph"]
         self.assertNotIn("symbols", light)
         payload = preview._encode(preview._redact_graph(light))

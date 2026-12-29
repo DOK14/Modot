@@ -62,7 +62,8 @@ class BudgetAndSummary(unittest.TestCase):
             raise urllib.error.HTTPError(req.full_url,400,'context too long',{},io.BytesIO(json.dumps(data).encode()))
         with request_owner(self.session,'executor'),patch.object(self.provider,'_once',side_effect=once):
             with self.assertRaises(Exception):C.prepare(self.provider,self.source())
-        self.assertGreater(len(wire),1);self.assertLessEqual(len(wire),4)
+        # Bounded retries across both primary compaction (<=4) and history-group retirement fallback (<=4).
+        self.assertGreater(len(wire),1);self.assertLessEqual(len(wire),8)
         self.assertEqual(len({C.fingerprint(b)for b in wire}),len(wire))
         self.assertFalse(V.summary_path(self.session).exists())
 

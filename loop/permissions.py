@@ -303,6 +303,79 @@ def database():
             db.close()
 
 
+_FULL_HOST_INPUT_ACK_SCOPE = {"kind": "desktop-host-input-full-ack", "target": "*"}
+
+
+def desktop_window_grant_target(
+    target_id: str,
+    *,
+    exe: str = "",
+    pid: int | str | None = None,
+    hwnd: int | str | None = None,
+    window_create_time: int | float | str | None = None,
+) -> str:
+    """构造防 HWND 复用的稳定桌面窗口授权键：`win-id:exe=<norm_exe>|pid=<pid>|hwnd=<hwnd>|ct=<create_time>`。
+
+    - 对带进程/句柄元信息的宿主机窗口或 `win:` 目标，强制绑定 `(exe, pid, hwnd, window_create_time)` 四元组，
+      任一字段变化（如旧窗口关闭后新进程复用相同 HWND）都会生成不同授权键，杜绝跨进程/跨窗口静默继承授权；
+    - 对内置浏览器标签（`tab:...`）或无进程元信息的非 `win:` 目标，保持原目标标识兼容。
+    """
+    raw_tid = str(target_id or "").strip()
+    norm_exe = str(exe or "").strip().replace("\\", "/").lower()
+    norm_pid = ""
+    if pid is not None and str(pid).strip() != "":
+        try:
+            norm_pid = str(int(pid))
+        except (TypeError, ValueError):
+            norm_pid = str(pid).strip().lower()
+    norm_ct = ""
+    if window_create_time is not None and str(window_create_time).strip() != "":
+        if isinstance(window_create_time, float):
+            if window_create_time.is_integer():
+                norm_ct = str(int(window_create_time))
+            else:
+                norm_ct = f"{window_create_time:.6f}".rstrip("0").rstrip(".")
+        else:
+            norm_ct = str(window_create_time).strip().lower()
+    norm_hwnd = ""
+    if hwnd is not None and str(hwnd).strip() != "":
+        try:
+            norm_hwnd = str(int(hwnd))
+        except (TypeError, ValueError):
+            s_hw = str(hwnd).strip().lower()
+            try:
+                norm_hwnd = str(int(s_hw, 16))
+            except ValueError:
+                norm_hwnd = s_hw
+    elif raw_tid.lower().startswith("win:"):
+        tail = raw_tid.split(":", 1)[1].strip()
+        try:
+            norm_hwnd = str(int(tail, 16))
+        except ValueError:
+            norm_hwnd = tail.lower()
+
+    if raw_tid.lower().startswith("win:") or norm_exe or norm_pid or norm_hwnd or norm_ct:
+        if not norm_hwnd:
+            norm_hwnd = raw_tid.lower()
+        return f"win-id:exe={norm_exe}|pid={norm_pid}|hwnd={norm_hwnd}|ct={norm_ct}"
+    return raw_tid.lower()
+
+
+def _resolve_scope_target(scope):
+    if not isinstance(scope, dict):
+        return None
+    win_id = scope.get("windowIdentity")
+    if isinstance(win_id, dict):
+        return desktop_window_grant_target(
+            str(scope.get("target") or ""),
+            exe=str(win_id.get("exe") or win_id.get("processExe") or win_id.get("appName") or ""),
+            pid=win_id.get("pid"),
+            hwnd=win_id.get("hwnd"),
+            window_create_time=win_id.get("windowCreatedAt") if win_id.get("windowCreatedAt") is not None else win_id.get("createTime"),
+        )
+    return scope.get("target")
+
+
 def _normalize_grant_target(kind, target):
     if not isinstance(kind, str) or not isinstance(target, str) or not target.strip():
         return None
@@ -319,7 +392,7 @@ def add_session_grant(session, scope):
     if not session or not isinstance(scope, dict):
         return None
     kind = scope.get("kind")
-    norm = _normalize_grant_target(kind, scope.get("target"))
+    norm = _normalize_grant_target(kind, _resolve_scope_target(scope))
     if not norm:
         return None
     gid = hashlib.sha256(f"{session}\0{kind}\0{norm}".encode("utf-8")).hexdigest()[:32]
@@ -336,7 +409,7 @@ def has_session_grant(session, scope):
     if not session or not isinstance(scope, dict):
         return False
     kind = scope.get("kind")
-    norm = _normalize_grant_target(kind, scope.get("target"))
+    norm = _normalize_grant_target(kind, _resolve_scope_target(scope))
     if not norm:
         return False
     kinds = (kind, "local-dir-write") if kind == "local-dir-read" else (kind,)
@@ -432,6 +505,90 @@ def current():
     if not owner or not owner.get("runId") or not owner.get("sessionId"):
         return None
     return freeze(owner["runId"], owner["sessionId"])
+
+
+def mark_turn_injection_suspect(reasons=None) -> bool:
+    """将当前活跃轮次（run）标记为疑似遭遇屏幕提示词注入，并去重持久化触发原因。无活跃 run 时安全返回 False。"""
+    run = current()
+    if not isinstance(run, dict):
+        return False
+    norm_reasons: list[str] = []
+    if isinstance(reasons, str):
+        s = reasons.strip()
+        if s:
+            norm_reasons.append(s[:200])
+    elif isinstance(reasons, (list, tuple, set)):
+        for item in reasons:
+            s = str(item or "").strip()
+            if s:
+                norm_reasons.append(s[:200])
+    run_id = run.get("runId")
+    if run_id:
+        try:
+            with database() as db:
+                found = db.execute("SELECT data FROM runs WHERE id=?", (run_id,)).fetchone()
+                if found:
+                    state = json.loads(found[0])
+                    existing = list(state.get("injectionReasons") or [])
+                    for r in norm_reasons:
+                        if r not in existing:
+                            existing.append(r)
+                    state["injectionSuspect"] = True
+                    state["injectionReasons"] = existing[:20]
+                    db.execute("UPDATE runs SET data=? WHERE id=?", (json.dumps(state), run_id))
+                    run["injectionSuspect"] = True
+                    run["injectionReasons"] = list(state["injectionReasons"])
+                    return True
+        except Exception:
+            pass
+    existing = list(run.get("injectionReasons") or [])
+    for r in norm_reasons:
+        if r not in existing:
+            existing.append(r)
+    run["injectionSuspect"] = True
+    run["injectionReasons"] = existing[:20]
+    return True
+
+
+def is_turn_injection_suspect() -> bool:
+    """查询当前活跃轮次是否已被标记为疑似屏幕提示词注入。"""
+    return bool((current() or {}).get("injectionSuspect"))
+
+
+def _is_high_risk_under_injection(action) -> bool:
+    """判定在疑似屏幕提示词注入轮次中必须强制转人工（`human_only=True`）的高风险动作类别。"""
+    if not isinstance(action, dict):
+        return True
+    kind = str(action.get("kind") or "")
+    if kind == "desktop-read":
+        return bool(action.get("sensitiveWindow"))
+    if kind == "desktop-act":
+        act_name = str(action.get("action") or "").strip().lower()
+        return bool(
+            (not action.get("isolatedInput"))
+            or action.get("mayWriteDisk")
+            or action.get("highRiskControl")
+            or action.get("sensitiveWindow")
+            or act_name in {"open_page", "navigate"}
+            or action.get("tool") == "desktop_open_page"
+        )
+    if kind in {
+        "desktop-host-input",
+        "desktop-elevated-uac",
+        "desktop-inplace-save",
+        "host-shell",
+        "local-write",
+        "local-edit",
+        "cli-tool-approval",
+        "project-download",
+        "repository-import",
+    }:
+        return True
+    if kind == "remote-plugin":
+        return not bool(action.get("readonly"))
+    if kind.startswith("plugin-") or kind.startswith("generate-"):
+        return True
+    return False
 
 
 def launch_intent(directory, text):
@@ -906,15 +1063,37 @@ def rule_review(action):
             hit = baseline.hit("write" if write_like else "read", val)
             if hit:
                 return dict(decision="deny", reason=f"触及安全底线（{hit.get('why', '受保护路径')}），拒绝执行")
-    # 2. 低风险只读与标签页查看类动作：毫秒级放行
-    if kind in {"open-local-file", "local-read", "local-search", "desktop-read"}:
+    # 2. 低风险只读与标签页查看类动作：毫秒级放行（敏感窗口观测/截图必须交人工确认）
+    if kind == "desktop-read":
+        if action.get("sensitiveWindow"):
+            target_label = str(action.get("targetTitle") or action.get("targetApp") or action.get("target") or "敏感窗口")
+            return dict(
+                decision="human",
+                reason=f"检测到敏感窗口（{target_label}，如银行/支付/密码管理/证券/安全界面），观测或截图前须人工确认",
+            )
+        return dict(decision="allow", reason="规则引擎：非敏感桌面只读查看直接放行")
+    if kind in {"open-local-file", "local-read", "local-search"}:
         return dict(decision="allow", reason="规则引擎：非底线只读查看直接放行")
     # 2b. 桌面与内置浏览器双线规则（不新增第 4 档权限）：
-    #     - 独立键鼠通道（内置浏览器 CDP / 隔离桌面后端）与非侵入 UIA 常规交互直接放行；
+    #     - 外部写盘、敏感窗口交互及外部窗口高风险控件（发送/删除/支付/提交/确认等）交人工确认；
+    #     - 其余独立键鼠通道（内置浏览器 CDP / 隔离桌面后端）与普通非侵入 UIA 常规交互直接放行；
     #     - 占用主桌面真实键鼠、按需 UAC 提权与外部原位写盘统一交由用户确认（支持本会话持续允许）。
     if kind == "desktop-act":
         if action.get("mayWriteDisk"):
             return dict(decision="human", reason="外部应用写盘操作需要用户确认（支持本会话允许）")
+        if action.get("sensitiveWindow"):
+            target_label = str(action.get("targetTitle") or action.get("targetApp") or action.get("target") or "敏感窗口")
+            return dict(
+                decision="human",
+                reason=f"目标属于敏感窗口（{target_label}），操作前必须由用户人工确认",
+            )
+        if not action.get("isolatedInput") and action.get("highRiskControl"):
+            ctrl = str(action.get("controlName") or action.get("label") or action.get("action") or "高风险控件")
+            app_lbl = str(action.get("targetApp") or action.get("targetTitle") or action.get("target") or "外部窗口")
+            return dict(
+                decision="human",
+                reason=f"外部窗口（{app_lbl}）的高风险控件操作「{ctrl}」（可能触发发送/删除/支付/提交/确认等不可逆后果），请人工确认",
+            )
         if action.get("isolatedInput"):
             return dict(decision="allow", reason="规则引擎：独立键鼠通道（不抢主桌面）直接放行")
         return dict(decision="allow", reason="规则引擎：非侵入语义控件操作直接放行")
@@ -1052,11 +1231,38 @@ def authorize(action, *, human_only=False, validate_live=lambda: None, session_s
     active = profile(run["sessionId"])
     mode = _ceiling(run, active)
     validate_live()
-    encoded = json.dumps(action, sort_keys=True, ensure_ascii=False, allow_nan=False)
+    eff_action = dict(action) if isinstance(action, dict) else action
+    turn_inj = bool(run.get("injectionSuspect")) or (isinstance(eff_action, dict) and bool(eff_action.get("injectionSuspect")))
+    injection_escalated = turn_inj and _is_high_risk_under_injection(eff_action)
+    inj_reasons: list[str] = []
+    if injection_escalated:
+        human_only = True
+        for r in list(run.get("injectionReasons") or []) + (list(eff_action.get("injectionReasons") or []) if isinstance(eff_action, dict) else []):
+            s = str(r or "").strip()
+            if s and s not in inj_reasons:
+                inj_reasons.append(s)
+        if isinstance(eff_action, dict):
+            eff_action["injectionSuspect"] = True
+            if inj_reasons:
+                eff_action["injectionReasons"] = inj_reasons[:10]
+
+    # M1-4：即使处于 full 档，本会话首次接管主桌面真实键鼠（desktop-host-input）前也必须经人工确认一次。
+    full_host_input_needs_ack = (
+        mode == "full"
+        and not human_only
+        and isinstance(eff_action, dict)
+        and eff_action.get("kind") == "desktop-host-input"
+        and not has_session_grant(run["sessionId"], _FULL_HOST_INPUT_ACK_SCOPE)
+        and not (session_scope and has_session_grant(run["sessionId"], session_scope))
+    )
+    if full_host_input_needs_ack and isinstance(eff_action, dict):
+        eff_action["fullModeFirstTakeover"] = True
+
+    encoded = json.dumps(eff_action, sort_keys=True, ensure_ascii=False, allow_nan=False)
     # 即使在 full 档也拦截高置信度真实凭据（sk-、AKIA、私钥等），但不再因 >64KiB 参数或普通代码变量名误报 403。
     if leaks.has_high_confidence_secret(encoded):
         raise W.Problem("security_payload", "动作参数含疑似高置信度凭据，未执行", 403)
-    if mode == "full" and not human_only:
+    if mode == "full" and not human_only and not full_host_input_needs_ack:
         return None
     # 检查当前会话是否已由用户授予对应的临时白名单
     if not human_only and session_scope and has_session_grant(run["sessionId"], session_scope):
@@ -1066,7 +1272,7 @@ def authorize(action, *, human_only=False, validate_live=lambda: None, session_s
             runId=run["runId"],
             sessionId=run["sessionId"],
             actionId=(current_call() or {}).get("actionId"),
-            action=redact(action),
+            action=redact(eff_action),
             sessionScope=session_scope,
             fingerprint=hashlib.sha256(encoded.encode()).hexdigest(),
             revision=active["revision"],
@@ -1092,7 +1298,7 @@ def authorize(action, *, human_only=False, validate_live=lambda: None, session_s
     pre_rule_decision = None
     # 「帮我批准」下毫秒级确定性规则引擎直接放行的低风险只读/开发测试操作，不消耗 60 次审查/弹窗额度。
     if mode == "auto" and not human_only and not use_llm:
-        pre_rule_decision = rule_review(action)
+        pre_rule_decision = rule_review(eff_action)
         if pre_rule_decision["decision"] == "allow":
             grant_id = uuid.uuid4().hex
             granted_row = dict(
@@ -1100,7 +1306,7 @@ def authorize(action, *, human_only=False, validate_live=lambda: None, session_s
                 runId=run["runId"],
                 sessionId=run["sessionId"],
                 actionId=(current_call() or {}).get("actionId"),
-                action=redact(action),
+                action=redact(eff_action),
                 fingerprint=hashlib.sha256(encoded.encode()).hexdigest(),
                 revision=active["revision"],
                 mode=mode,
@@ -1124,23 +1330,33 @@ def authorize(action, *, human_only=False, validate_live=lambda: None, session_s
 
     # B15：外部安全模型载荷校验必须先于扣减审查额度与写库登记，防止被拒动作白扣额度并永久残留在 reviewing。
     if mode == "auto" and not human_only and use_llm:
-        if len(encoded.encode()) > 65536 or leaks.redact(encoded)[1] or redact(action) != action:
+        if len(encoded.encode()) > 65536 or leaks.redact(encoded)[1] or redact(eff_action) != eff_action:
             raise W.Problem("security_payload", "动作参数过大或含疑似凭据，未外发给外部安全审查模型", 403)
+
+    if injection_escalated:
+        inj_detail = f"（命中：{'；'.join(inj_reasons[:3])}）" if inj_reasons else ""
+        initial_reason = f"本轮屏幕观测疑似包含提示词注入{inj_detail}，高风险操作已强制转人工确认（绕过自动放行、会话白名单与完全访问权限）"
+    elif full_host_input_needs_ack:
+        initial_reason = "完全访问权限下首次接管主桌面真实鼠标键盘，请确认一次（批准后本会话后续键鼠操作将按完全访问权限执行，随时动鼠标或按 Esc 收回）"
+    else:
+        initial_reason = "等待批准"
 
     row = dict(
         id=uuid.uuid4().hex,
         runId=run["runId"],
         sessionId=run["sessionId"],
         actionId=(current_call() or {}).get("actionId"),
-        action=redact(action),
+        action=redact(eff_action),
         fingerprint=hashlib.sha256(encoded.encode()).hexdigest(),
         revision=active["revision"],
         mode=mode,
         createdAt=time.time(),
         expiresAt=time.time() + TTL,
         state="reviewing" if mode == "auto" and not human_only else "pending",
-        reason="等待批准",
+        reason=initial_reason,
         reviewer="human",
+        **({"injectionEscalated": True} if injection_escalated else {}),
+        **({"fullHostInputFirstAck": True} if full_host_input_needs_ack else {}),
     )
     if isinstance(session_scope, dict) and session_scope.get("kind") and session_scope.get("target"):
         row["sessionScope"] = {
@@ -1156,7 +1372,7 @@ def authorize(action, *, human_only=False, validate_live=lambda: None, session_s
 
     if mode == "auto" and not human_only:
         try:
-            result = _review(action, run) if use_llm else (pre_rule_decision or rule_review(action))
+            result = _review(eff_action, run) if use_llm else (pre_rule_decision or rule_review(eff_action))
             reviewer_name = "safety-agent" if use_llm else "rule-engine"
             row.update(
                 state={"allow": "approved", "deny": "denied", "human": "pending"}[result["decision"]],
@@ -1178,8 +1394,15 @@ def authorize(action, *, human_only=False, validate_live=lambda: None, session_s
         now_prof = profile(row["sessionId"])
         now_mode = _ceiling(run, now_prof)
         # 用户在等待审批期间主动把权限调高（如切到「完全访问权限」）时，直接放行而不是杀死整轮！
+        # （例外：desktop-host-input 尚未完成本会话首次接管确认时，不得借由切到 full 绕过首次人工确认）
+        can_live_raise_full = not (
+            isinstance(eff_action, dict)
+            and eff_action.get("kind") == "desktop-host-input"
+            and not has_session_grant(run["sessionId"], _FULL_HOST_INPUT_ACK_SCOPE)
+            and not (session_scope and has_session_grant(run["sessionId"], session_scope))
+        )
         if live and not (stop and stop()) and not human_only and RANK[now_mode] > RANK[mode]:
-            if now_mode == "full":
+            if now_mode == "full" and can_live_raise_full:
                 with database() as db:
                     state = json.loads(db.execute("SELECT data FROM runs WHERE id=?", (run["runId"],)).fetchone()[0])
                     if state.get("denials"):
@@ -1196,7 +1419,7 @@ def authorize(action, *, human_only=False, validate_live=lambda: None, session_s
                     _put(db, row)
                 return row["id"]
             if now_mode == "auto":
-                decision = rule_review(action)
+                decision = rule_review(eff_action)
                 if decision["decision"] == "allow":
                     with database() as db:
                         state = json.loads(db.execute("SELECT data FROM runs WHERE id=?", (run["runId"],)).fetchone()[0])
@@ -1224,7 +1447,7 @@ def authorize(action, *, human_only=False, validate_live=lambda: None, session_s
             if expire(row):
                 _put(db, row)
             if row["state"] == "approved":
-                if hashlib.sha256(json.dumps(action, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()).hexdigest() != row["fingerprint"]:
+                if hashlib.sha256(json.dumps(eff_action, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()).hexdigest() != row["fingerprint"]:
                     raise W.Problem("approval_changed", "待批准动作已变化，未执行", 409)
                 state = json.loads(db.execute("SELECT data FROM runs WHERE id=?", (run["runId"],)).fetchone()[0])
                 if state.get("denials"):
@@ -1232,6 +1455,13 @@ def authorize(action, *, human_only=False, validate_live=lambda: None, session_s
                     db.execute("UPDATE runs SET data=? WHERE id=?", (json.dumps(state), run["runId"]))
                 row.update(state="consumed", consumedAt=time.time())
                 _put(db, row)
+                if full_host_input_needs_ack and not injection_escalated:
+                    ack_norm = _normalize_grant_target(_FULL_HOST_INPUT_ACK_SCOPE["kind"], _FULL_HOST_INPUT_ACK_SCOPE["target"])
+                    ack_gid = hashlib.sha256(f"{run['sessionId']}\0{_FULL_HOST_INPUT_ACK_SCOPE['kind']}\0{ack_norm}".encode("utf-8")).hexdigest()[:32]
+                    db.execute(
+                        "INSERT OR REPLACE INTO session_grants(id, session, kind, target, created_at) VALUES(?,?,?,?,?)",
+                        (ack_gid, run["sessionId"], _FULL_HOST_INPUT_ACK_SCOPE["kind"], ack_norm, time.time()),
+                    )
                 return row["id"]
             if row["state"] in {"denied", "revoked", "expired"}:
                 if row["state"] == "expired":
@@ -1422,16 +1652,30 @@ def decide(request_id, body):
             elif decision == "allow_session":
                 row.update(state="approved", reviewer="human", reason="用户允许本会话此类操作")
                 scope = row.get("sessionScope")
-                if isinstance(scope, dict):
-                    norm = _normalize_grant_target(scope.get("kind"), scope.get("target"))
+                if isinstance(scope, dict) and not row.get("injectionEscalated"):
+                    norm = _normalize_grant_target(scope.get("kind"), _resolve_scope_target(scope))
                     if norm:
                         gid = hashlib.sha256(f"{row['sessionId']}\0{scope['kind']}\0{norm}".encode("utf-8")).hexdigest()[:32]
                         db.execute(
                             "INSERT OR REPLACE INTO session_grants(id, session, kind, target, created_at) VALUES(?,?,?,?,?)",
                             (gid, row["sessionId"], scope["kind"], norm, time.time()),
                         )
+                if action_kind == "desktop-host-input" and row.get("mode") == "full" and not row.get("injectionEscalated"):
+                    ack_norm = _normalize_grant_target(_FULL_HOST_INPUT_ACK_SCOPE["kind"], _FULL_HOST_INPUT_ACK_SCOPE["target"])
+                    ack_gid = hashlib.sha256(f"{row['sessionId']}\0{_FULL_HOST_INPUT_ACK_SCOPE['kind']}\0{ack_norm}".encode("utf-8")).hexdigest()[:32]
+                    db.execute(
+                        "INSERT OR REPLACE INTO session_grants(id, session, kind, target, created_at) VALUES(?,?,?,?,?)",
+                        (ack_gid, row["sessionId"], _FULL_HOST_INPUT_ACK_SCOPE["kind"], ack_norm, time.time()),
+                    )
             else:
                 row.update(state="approved", reviewer="human", reason="用户批准一次")
+                if action_kind == "desktop-host-input" and row.get("mode") == "full" and not row.get("injectionEscalated"):
+                    ack_norm = _normalize_grant_target(_FULL_HOST_INPUT_ACK_SCOPE["kind"], _FULL_HOST_INPUT_ACK_SCOPE["target"])
+                    ack_gid = hashlib.sha256(f"{row['sessionId']}\0{_FULL_HOST_INPUT_ACK_SCOPE['kind']}\0{ack_norm}".encode("utf-8")).hexdigest()[:32]
+                    db.execute(
+                        "INSERT OR REPLACE INTO session_grants(id, session, kind, target, created_at) VALUES(?,?,?,?,?)",
+                        (ack_gid, row["sessionId"], _FULL_HOST_INPUT_ACK_SCOPE["kind"], ack_norm, time.time()),
+                    )
                 human_overrides = {}
                 if action_kind == "scheduled-task-create":
                     if has_model_override:

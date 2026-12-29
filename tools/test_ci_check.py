@@ -405,15 +405,36 @@ class TestCiCheckNegativeAndPositive(unittest.TestCase):
             self.assertIsInstance(parsed, dict)
             triggers = parsed.get("on") or parsed.get(True)
             self.assertIsInstance(triggers, dict)
-            for key in ("push", "pull_request", "workflow_dispatch"):
-                self.assertIn(key, triggers)
+            self.assertNotIn("push", triggers, "ci.yml must NOT auto-trigger on push (protects private-repo Actions quota)")
+            self.assertNotIn("pull_request", triggers, "ci.yml must NOT auto-trigger on pull_request")
+            self.assertEqual(list(triggers.keys()), ["workflow_dispatch"])
+            wd_inputs = (triggers.get("workflow_dispatch") or {}).get("inputs") or {}
+            runner_mode = wd_inputs.get("runner_mode") or {}
+            self.assertEqual(runner_mode.get("default"), "self-hosted")
+            self.assertEqual(runner_mode.get("type"), "choice")
+            self.assertEqual(runner_mode.get("options"), ["self-hosted", "github-hosted"])
             jobs = parsed.get("jobs") or {}
             for job_name in ("protocol-and-privacy", "frontend", "python-tests"):
                 self.assertIn(job_name, jobs)
+            for job_name, job_cfg in jobs.items():
+                self.assertEqual(job_cfg.get("timeout-minutes"), 20, f"job {job_name} must set timeout-minutes: 20")
+                runs_on = str(job_cfg.get("runs-on") or "")
+                self.assertIn("self-hosted", runs_on, f"job {job_name} must default to self-hosted runners")
+                self.assertIn("inputs.runner_mode == 'github-hosted'", runs_on, f"job {job_name} must gate github-hosted behind opt-in")
             shards = jobs["python-tests"]["strategy"]["matrix"]["shard"]
             self.assertEqual(shards, ["1/3", "2/3", "3/3"])
             oses = jobs["python-tests"]["strategy"]["matrix"]["os"]
             self.assertEqual(oses, ["windows", "macos"])
+            top_env = parsed.get("env") or {}
+            self.assertEqual(str(top_env.get("CI_TIME_SCALE")), "1.5")
+            py_steps = jobs["python-tests"].get("steps") or []
+            run_step = next((s for s in py_steps if "ci_check.py --tests" in str(s.get("run", ""))), None)
+            self.assertIsNotNone(run_step)
+            self.assertIn("--slow-threshold", str(run_step.get("run", "")))
+            self.assertIn("--json-out", str(run_step.get("run", "")))
+            upload_step = next((s for s in py_steps if str(s.get("uses", "")).startswith("actions/upload-artifact@v4")), None)
+            self.assertIsNotNone(upload_step)
+            self.assertEqual(str(upload_step.get("if", "")), "always()")
 
         # Confirm our own newly created CI files pass --privacy with zero violations.
         with tempfile.TemporaryDirectory(prefix="ci-self-priv-") as td:
@@ -474,6 +495,75 @@ class TestCiCheckNegativeAndPositive(unittest.TestCase):
             self.assertIn("bundle.js.map", res["leakedFiles"])
             self.assertIn("__pycache__/", res["leakedFiles"])
             self.assertIn("__pycache__/mod.pyc", res["leakedFiles"])
+
+    # ------------------------------------------------------------------
+    # Test 7: --slow-threshold flags slow tests in stdout & JSON + percentiles
+    # ------------------------------------------------------------------
+    def test_slow_threshold_flagging_and_percentile_stats(self) -> None:
+        # 7a. Direct compute_duration_stats check for p50/p95/p99 and slowTests ordering.
+        synthetic_records = [
+            {"id": f"suite.t_{i:02d}", "status": "pass", "durationSec": float(i)}
+            for i in range(1, 21)
+        ]
+        stats = ci_check.compute_duration_stats(synthetic_records, top_n=5, slow_threshold=18.0)
+        self.assertEqual(stats["count"], 20)
+        self.assertEqual(stats["slowThresholdSec"], 18.0)
+        self.assertEqual(stats["slowTestCount"], 3)
+        self.assertEqual([s["id"] for s in stats["slowTests"]], ["suite.t_20", "suite.t_19", "suite.t_18"])
+        self.assertAlmostEqual(stats["p50Sec"], 10.5, places=3)
+        self.assertGreaterEqual(stats["p95Sec"], 19.0)
+        self.assertGreaterEqual(stats["p99Sec"], stats["p95Sec"])
+
+        # Disabled threshold (<=0) produces empty slowTests.
+        stats_disabled = ci_check.compute_duration_stats(synthetic_records, top_n=5, slow_threshold=0.0)
+        self.assertEqual(stats_disabled["slowTestCount"], 0)
+        self.assertEqual(stats_disabled["slowTests"], [])
+
+        # 7b. End-to-end CLI check with --slow-threshold in an isolated TemporaryDirectory.
+        with tempfile.TemporaryDirectory(prefix="ci-slow-") as td:
+            root = Path(td)
+            (root / "tests").mkdir()
+            (root / "tests" / "test_timing_sample.py").write_text(
+                "import time, unittest\n"
+                "class TimingSample(unittest.TestCase):\n"
+                "    def test_fast(self):\n"
+                "        self.assertTrue(True)\n"
+                "    def test_slow(self):\n"
+                "        time.sleep(0.12)\n"
+                "        self.assertTrue(True)\n",
+                encoding="utf-8",
+            )
+            out_json = root / "slow_report.json"
+            proc = _run_ci_cli(
+                "--repo-root", str(root),
+                "--tests",
+                "--shard", "1/1",
+                "--durations", "5",
+                "--slow-threshold", "0.06",
+                "--json-out", str(out_json),
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("SLOW TESTS (>= 0.06s): 1 test(s):", proc.stdout)
+            self.assertIn("[SLOW]", proc.stdout)
+            self.assertIn("test_slow", proc.stdout)
+
+            data = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertTrue(data["ok"])
+            tgate = data["gates"]["tests"]
+            durs = tgate["durations"]
+            self.assertEqual(durs["slowThresholdSec"], 0.06)
+            self.assertEqual(durs["slowTestCount"], 1)
+            self.assertEqual(len(durs["slowTests"]), 1)
+            self.assertEqual(durs["slowTests"], tgate["slowTests"])
+            self.assertTrue(durs["slowTests"][0]["id"].endswith(".test_slow"))
+            self.assertGreaterEqual(durs["slowTests"][0]["durationSec"], 0.06)
+            for key in ("p50Sec", "p95Sec", "p99Sec"):
+                self.assertIn(key, durs)
+                self.assertGreaterEqual(durs[key], 0.0)
+            if sys.platform == "win32":
+                env = ci_check._make_subprocess_env(REPO_ROOT)
+                sb = env.get("HARNESS_SANDBOX_PYTHON_ROOT", "")
+                self.assertTrue(sb and (Path(sb) / "python.exe").is_file() and (Path(sb) / "Lib" / "os.py").is_file(), sb)
 
 
 if __name__ == "__main__":

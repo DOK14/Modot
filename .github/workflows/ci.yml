@@ -1,20 +1,16 @@
 name: CI Gate
 
 on:
-  push:
-  pull_request:
   workflow_dispatch:
     inputs:
-      windows_runner:
-        description: "Windows runner label (empty = vars.CI_RUNNER_WINDOWS or windows-latest)"
+      runner_mode:
+        description: "Runner pool (default: self-hosted; github-hosted is explicit opt-in only)"
         required: false
-        default: ""
-        type: string
-      macos_runner:
-        description: "macOS runner label (empty = vars.CI_RUNNER_MACOS or macos-latest)"
-        required: false
-        default: ""
-        type: string
+        default: "self-hosted"
+        type: choice
+        options:
+          - self-hosted
+          - github-hosted
 
 permissions:
   contents: read
@@ -27,6 +23,7 @@ env:
   GIT_CONFIG_COUNT: "0"
   PYTHONUTF8: "1"
   PYTHONDONTWRITEBYTECODE: "1"
+  CI_TIME_SCALE: "1.5"
 
 jobs:
   protocol-and-privacy:
@@ -35,7 +32,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows, macos]
-    runs-on: ${{ matrix.os == 'windows' && (inputs.windows_runner || vars.CI_RUNNER_WINDOWS || 'windows-latest') || (inputs.macos_runner || vars.CI_RUNNER_MACOS || 'macos-latest') }}
+    runs-on: ${{ fromJSON(matrix.os == 'windows' && (inputs.runner_mode == 'github-hosted' && '"windows-latest"' || '["self-hosted", "windows"]') || (inputs.runner_mode == 'github-hosted' && '"macos-latest"' || '["self-hosted", "macos"]')) }}
     timeout-minutes: 20
     steps:
       - name: Checkout repository
@@ -74,7 +71,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows, macos]
-    runs-on: ${{ matrix.os == 'windows' && (inputs.windows_runner || vars.CI_RUNNER_WINDOWS || 'windows-latest') || (inputs.macos_runner || vars.CI_RUNNER_MACOS || 'macos-latest') }}
+    runs-on: ${{ fromJSON(matrix.os == 'windows' && (inputs.runner_mode == 'github-hosted' && '"windows-latest"' || '["self-hosted", "windows"]') || (inputs.runner_mode == 'github-hosted' && '"macos-latest"' || '["self-hosted", "macos"]')) }}
     timeout-minutes: 20
     steps:
       - name: Checkout repository
@@ -113,8 +110,8 @@ jobs:
       matrix:
         os: [windows, macos]
         shard: ["1/3", "2/3", "3/3"]
-    runs-on: ${{ matrix.os == 'windows' && (inputs.windows_runner || vars.CI_RUNNER_WINDOWS || 'windows-latest') || (inputs.macos_runner || vars.CI_RUNNER_MACOS || 'macos-latest') }}
-    timeout-minutes: 45
+    runs-on: ${{ fromJSON(matrix.os == 'windows' && (inputs.runner_mode == 'github-hosted' && '"windows-latest"' || '["self-hosted", "windows"]') || (inputs.runner_mode == 'github-hosted' && '"macos-latest"' || '["self-hosted", "macos"]')) }}
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -134,7 +131,7 @@ jobs:
         run: python -c "import os; slug = os.environ['SHARD'].replace('/', '-'); open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8').write(f'slug={slug}\n')"
 
       - name: Run sharded Python tests with P95 durations
-        run: python tools/ci_check.py --tests --shard "${{ matrix.shard }}" --durations 15 --json-out "ci-artifacts/python-tests-${{ matrix.os }}-${{ steps.meta.outputs.slug }}.json"
+        run: python tools/ci_check.py --tests --shard "${{ matrix.shard }}" --durations 20 --slow-threshold 10.0 --json-out "ci-artifacts/python-tests-${{ matrix.os }}-${{ steps.meta.outputs.slug }}.json"
 
       - name: Upload sharded test report
         if: always()

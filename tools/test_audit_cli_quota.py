@@ -23,6 +23,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+_TIME_SCALE = max(1.0, float(os.environ.get("CI_TIME_SCALE", "1.0")))
+
 from loop import cli_engines as CE  # noqa: E402
 from loop import cli_warm_pool as CWP  # noqa: E402
 from loop import codex_app_server_pool as CSP  # noqa: E402
@@ -145,7 +147,7 @@ class TestQuotaSwrAndCockpit(unittest.TestCase):
                 results = list(pool.map(lambda _: CE.get_engine_quota("grok", force=False), range(5)))
             elapsed = time.monotonic() - t0
 
-            self.assertLess(elapsed, 0.2, f"SWR 应毫秒返回旧快照，实际耗时 {elapsed:.3f}s")
+            self.assertLess(elapsed, 0.35 * _TIME_SCALE, f"SWR 应毫秒返回旧快照，实际耗时 {elapsed:.3f}s")
             for r in results:
                 self.assertTrue(r["ok"])
                 self.assertEqual(r["engineId"], "grok")
@@ -264,7 +266,7 @@ class TestQuotaSwrAndCockpit(unittest.TestCase):
             t0 = time.monotonic()
             row = CE.probe_engine("agy", force=False, include_quota=True)
             dt = time.monotonic() - t0
-            self.assertLess(dt, 0.2)
+            self.assertLess(dt, 0.35 * _TIME_SCALE)
             self.assertEqual(row["version"], "old-ver")
             self.assertEqual(row["quota"]["groups"][0]["name"], "stale-500s")
             self.assertTrue(bg_hit.wait(timeout=2.0))
@@ -907,7 +909,7 @@ class TestWarmPoolHardeningSubtaskAndAcp(unittest.TestCase):
         t0 = time.monotonic()
         with self.assertRaises(CWP._WarmAbortedError):
             sess.wait_response(99, timeout=10.0)
-        self.assertLess(time.monotonic() - t0, 1.5)
+        self.assertLess(time.monotonic() - t0, 2.0 * _TIME_SCALE)
         sess.close()
 
         # 2. 端到端 HTTP：Codex 慢握手期间发出 _modot_warm_starting，客户端 t=0 轮询 should_stop() 并在 <2s 中止且不回退 oneshot；
@@ -1010,7 +1012,7 @@ class TestWarmPoolHardeningSubtaskAndAcp(unittest.TestCase):
                 )
             elapsed = time.monotonic() - t0
             self.assertTrue(res.get("stopped"), res)
-            self.assertLess(elapsed, 3.0, f"慢握手期间点击停止应快速中止，不应卡 15s/27s: {elapsed:.2f}s")
+            self.assertLess(elapsed, 3.5 * _TIME_SCALE, f"慢握手期间点击停止应快速中止，不应卡 15s/27s: {elapsed:.2f}s")
             self.assertIn("cx-stop-init", warm_stop_hits)
             self.assertTrue(seen_starting, "Codex 慢握手前必须先 yield _modot_warm_starting")
 

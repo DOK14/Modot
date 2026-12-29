@@ -34,10 +34,15 @@ class SharedCheckoutTests(ConversationFixture, unittest.TestCase):
         store = SharedProjects()
         engine = AtlasEngine(root, store.cache_root, ScanLimits(8192, 30))
         graph = build_graph(engine.snapshot_sources({}), engine.scan(), run_id="shared")
-        entry = store.publish(root, graph, host="Codex")
+        # Non-Git >260-char checkouts are excluded from the default Git-only shared catalog,
+        # but explicit require_git=False snapshots remain directly openable by ID via io_path.
+        self.assertIsNone(store.publish(root, graph, host="Codex"))
+        entry = store.publish(root, graph, host="Codex", require_git=False)
+        self.assertIsNotNone(entry)
+        self.assertEqual(store.list_projects(git_only=False), [entry])
         api = "/api/v2/atlas/shared-projects"
         status, catalog = W.handle("GET", api, {}, {}, self.sv)
-        self.assertEqual((status, catalog["projects"]), (200, [entry]))
+        self.assertEqual((status, catalog["projects"]), (200, []))
         status, opened = W.handle("POST", api + "/" + entry["id"] + "/open", {}, {"confirm": True}, self.sv)
         self.assertEqual(status, 200, opened)
         self.assertEqual(opened["path"], str(root))

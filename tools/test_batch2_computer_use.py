@@ -573,7 +573,8 @@ class TestActInputFocusGuardAndScrollAt(unittest.TestCase):
             )
 
         self.assertTrue(res["ok"])
-        self.assertEqual(wheel_deltas, [240, 240, 120])
+        self.assertEqual(wheel_deltas, [120, 120, 120, 120, 120])
+        self.assertEqual(sum(wheel_deltas), 600)
 
 
 class TestEmptyQueryPrivacyTrimmingAndPreload(unittest.TestCase):

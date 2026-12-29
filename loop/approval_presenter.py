@@ -661,6 +661,177 @@ def _present_plugin_lifecycle(action: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _apply_injection_warning(hv: dict[str, Any], action: dict[str, Any]) -> dict[str, Any]:
+    """当本轮命中疑似屏幕提示词注入时，统一强化风险等级与提示原因。"""
+    if not action.get("injectionSuspect"):
+        return hv
+    hv = dict(hv)
+    reasons = list(hv.get("riskReasons") or [])
+    inj_banner = "本轮屏幕观测内容疑似包含提示词注入指令，已强制转人工确认（不可由自动档、会话白名单或完全访问权限放行）"
+    if not any("提示词注入" in r for r in reasons):
+        reasons.insert(0, inj_banner)
+    inj_reasons = [str(r).strip() for r in (action.get("injectionReasons") or []) if str(r).strip()]
+    if inj_reasons:
+        detail = f"注入告警命中：{'；'.join(inj_reasons[:3])}"
+        if detail not in reasons:
+            reasons.append(detail)
+    hv["riskReasons"] = reasons
+    hv["riskLevel"] = "critical"
+    hv["riskBadge"] = _badge_for("critical", False)
+    hv["reversible"] = False
+    return hv
+
+
+def _present_desktop_action(action: dict[str, Any], *, row: dict[str, Any] | None = None) -> dict[str, Any]:
+    """为桌面操控类审批生成清晰中文标题、目标应用/窗口/控件与确定性风险原因。"""
+    kind = str(action.get("kind") or "")
+    target_id = str(action.get("target") or "").strip()
+    target_app = str(action.get("targetApp") or "").strip()
+    target_title = str(action.get("targetTitle") or "").strip()
+    control_name = str(action.get("controlName") or "").strip()
+    act_name = str(action.get("action") or "").strip()
+    capture = str(action.get("capture") or "").strip()
+    destination = str(action.get("destination") or "").strip()
+    sensitive = bool(action.get("sensitiveWindow"))
+    high_risk_ctrl = bool(action.get("highRiskControl"))
+    is_im = bool(action.get("isImApp"))
+    full_first = bool(action.get("fullModeFirstTakeover"))
+    inj_suspect = bool(action.get("injectionSuspect"))
+    may_write_disk = bool(action.get("mayWriteDisk"))
+    step_count = action.get("stepCount")
+
+    targets: list[dict[str, str]] = []
+    if target_app:
+        targets.append({"label": "目标应用", "value": _truncate(target_app, 120), "emphasis": "danger" if sensitive else "normal"})
+    if target_title:
+        targets.append({"label": "目标窗口", "value": _truncate(target_title, 160), "emphasis": "danger" if sensitive else "normal"})
+    if control_name:
+        targets.append({"label": "目标控件", "value": _truncate(control_name, 120), "emphasis": "danger" if (high_risk_ctrl or sensitive) else "normal"})
+    if act_name:
+        targets.append({"label": "操作动作", "value": _truncate(act_name, 80), "emphasis": "normal"})
+    if destination:
+        targets.append({
+            "label": "目标路径",
+            "value": _truncate(destination, 180),
+            "emphasis": "danger" if (may_write_disk or kind == "desktop-inplace-save") else "normal",
+        })
+    if target_id:
+        targets.append({"label": "窗口标识", "value": _truncate(target_id, 120), "emphasis": "normal"})
+
+    target_disp = _truncate(target_title or target_app or target_id or "目标窗口", 40)
+    app_disp = _truncate(target_app or target_title or target_id or "外部窗口", 32)
+    ctrl_disp = _truncate(control_name or act_name or "高风险控件", 32)
+
+    ai_note = ""
+    if kind == "desktop-read":
+        if sensitive:
+            risk_level = "high"
+            cap_suffix = "并截图" if capture in {"window", "region"} else ""
+            headline = f"查看敏感窗口{cap_suffix}：{target_disp}"
+            summary = "目标窗口疑似涉及银行、支付、密码管理、证券或系统安全界面，读取控件树或截图前需要你人工确认。"
+            reasons = ["检测到敏感窗口（银行/支付/密码库/证券/安全界面），防止隐私信息泄露"]
+            if capture in {"window", "region"}:
+                reasons.append("本次观测包含单窗或局部截图，画面内容将进入当前对话上下文")
+            reversible = True
+        else:
+            risk_level = "low"
+            headline = f"读取桌面窗口信息：{target_disp}"
+            summary = str((row or {}).get("reason") or "读取目标窗口的控件结构或画面信息，不改动窗口内容。")
+            reasons = [str((row or {}).get("reason") or "当前权限档位要求确认桌面读取操作")]
+            reversible = True
+    elif kind == "desktop-act":
+        if inj_suspect:
+            risk_level = "critical"
+            headline = f"疑似提示词注入：确认桌面操作「{ctrl_disp}」"
+            summary = "本轮观测到的屏幕内容疑似包含提示词注入指令，已强制拦截自动放行；请核对目标窗口与控件后再决定是否继续。"
+            reasons = ["本轮屏幕观测内容触发疑似提示词注入告警，已强制升级为人工确认"]
+            if sensitive:
+                reasons.append("目标属于敏感窗口（银行/支付/密码库/证券/安全界面）")
+            if high_risk_ctrl:
+                reasons.append(f"目标控件「{ctrl_disp}」属于高风险动作（发送/删除/支付/提交/确认等）")
+            reversible = False
+        elif sensitive:
+            risk_level = "high"
+            ctrl_suffix = f"（{ctrl_disp}）" if control_name else ""
+            headline = f"操作敏感窗口：{target_disp}{ctrl_suffix}"
+            summary = "将在疑似银行、支付、密码管理、证券或系统安全窗口中执行操作，可能造成隐私暴露或不可逆变更。"
+            reasons = ["目标属于敏感窗口，禁止自动档静默执行"]
+            if high_risk_ctrl:
+                reasons.append(f"目标控件「{ctrl_disp}」属于高风险动作（发送/删除/支付/提交/确认等）")
+            reversible = False
+        elif high_risk_ctrl:
+            risk_level = "high"
+            headline = f"高风险控件操作：{app_disp} · 「{ctrl_disp}」"
+            summary = f"将在外部窗口「{app_disp}」中触发「{ctrl_disp}」，可能产生对外发送消息、删除数据、支付或提交等不可逆后果。"
+            reasons = [f"检测到外部窗口高风险控件「{ctrl_disp}」（发送/删除/支付/提交/确认类动作）"]
+            if is_im:
+                reasons.append("目标为即时通讯或邮件应用，确认后可能直接对外发送或变更消息")
+            reversible = False
+        elif may_write_disk:
+            risk_level = "high"
+            headline = f"外部应用写盘操作：{target_disp}"
+            summary = "该操作会导致外部桌面应用保存或覆写本地文件，外部写入无法由 Modot 自动撤销。"
+            reasons = ["涉及外部桌面应用写盘操作，需要人工确认"]
+            reversible = False
+        else:
+            risk_level = "medium"
+            headline = f"操作桌面窗口：{target_disp}"
+            summary = str((row or {}).get("reason") or "将对目标桌面窗口或内置浏览器执行界面操作。")
+            reasons = [str((row or {}).get("reason") or "当前权限策略要求确认该桌面操作")]
+            reversible = False
+    elif kind == "desktop-host-input":
+        risk_level = "critical" if (inj_suspect or sensitive) else "high"
+        if full_first:
+            headline = f"首次接管主桌面鼠标键盘确认（完全访问权限）：{target_disp}"
+            summary = (
+                "当前处于「完全访问权限」，为防止无人值守误操控本机键鼠，本会话首次接管真实鼠标键盘必须由你亲自确认一次；"
+                "批准后可继续执行，操作期间随时移动鼠标或按 Esc 立即收回控制权。"
+            )
+            reasons = ["完全访问权限下首次接管主桌面真实鼠标键盘，须显式确认一次"]
+        else:
+            step_txt = f" {int(step_count)} 步" if isinstance(step_count, int) and step_count > 0 else ""
+            headline = f"接管主桌面鼠标键盘：{target_disp}"
+            summary = f"将临时接管你的真实鼠标与键盘对「{target_disp}」执行{step_txt}操作（移动鼠标或按 Esc 随时立即收回控制权）。"
+            reasons = ["将向主桌面发送真实鼠标键盘输入（SendInput）"]
+        if sensitive:
+            reasons.append("目标属于敏感窗口（银行/支付/密码库/证券/安全界面）")
+        if high_risk_ctrl:
+            reasons.append(f"涉及高风险控件或确认动作「{ctrl_disp}」")
+        if is_im:
+            reasons.append("目标为即时通讯或邮件应用，请注意核对发送或确认动作")
+        reversible = False
+    elif kind == "desktop-elevated-uac":
+        risk_level = "critical"
+        headline = "通过 Windows UAC 临时管理员提权"
+        summary = "将通过 Windows 原生 UAC 拉起本轮专用的高权限桌面助手，仅用于目标管理员窗口，本轮结束即自动退出关闭。"
+        reasons = ["涉及管理员（UAC）高完整性权限提权，属于硬底线确认项，永不自动放行"]
+        raw_reason = str(action.get("reason") or "").strip()
+        if raw_reason:
+            ai_note = raw_reason
+        reversible = False
+    else:
+        # desktop-inplace-save
+        risk_level = "critical"
+        headline = "外部应用直写覆盖项目原件"
+        summary = "已开启「沙箱草稿」，但外部桌面应用无法写入草稿层；继续执行将直接改写真实磁盘原件且不可回滚。"
+        reasons = ["已开启沙箱草稿，外部应用原位保存将穿透草稿层且无法由 Modot 回滚"]
+        reversible = False
+
+    hv = {
+        "riskLevel": risk_level,
+        "riskBadge": _badge_for(risk_level, reversible),
+        "headline": headline,
+        "summary": summary,
+        "riskReasons": reasons,
+        "targets": targets,
+        "reversible": reversible,
+        **({"aiNote": ai_note} if ai_note else {}),
+        "rawLabel": "查看原始桌面授权参数 (JSON)",
+        "rawContent": json.dumps(action, ensure_ascii=False, indent=2),
+    }
+    return _apply_injection_warning(hv, action)
+
+
 def present_action(action: dict[str, Any] | None, *, row: dict[str, Any] | None = None) -> dict[str, Any]:
     """为任意审批 `action` 生成结构化、防注入的 `humanView`。"""
     if not isinstance(action, dict):
@@ -678,6 +849,9 @@ def present_action(action: dict[str, Any] | None, *, row: dict[str, Any] | None 
 
     kind = str(action.get("kind") or "")
 
+    if kind in {"desktop-read", "desktop-act", "desktop-host-input", "desktop-elevated-uac", "desktop-inplace-save"}:
+        return _present_desktop_action(action, row=row)
+
     if kind == "host-shell":
         argv = action.get("argv") if isinstance(action.get("argv"), list) else []
         cmd_text = " ".join(str(x) for x in argv).strip()
@@ -687,7 +861,7 @@ def present_action(action: dict[str, Any] | None, *, row: dict[str, Any] | None 
         info = analyze_shell_command(cmd_text, argv=argv, cwd=cwd, outside_hint=outside_hint)
         # 仅在系统/调用方附带非默认说明时放到独立的 aiNote，不替代确定性判断
         ai_note = raw_reason if raw_reason and raw_reason != "运行本机终端命令" else ""
-        return {
+        return _apply_injection_warning({
             "riskLevel": info["riskLevel"],
             "riskBadge": info["riskBadge"],
             "headline": info["headline"],
@@ -698,7 +872,7 @@ def present_action(action: dict[str, Any] | None, *, row: dict[str, Any] | None 
             **({"aiNote": ai_note} if ai_note else {}),
             "rawLabel": "查看原始终端命令",
             "rawContent": cmd_text or json.dumps(action, ensure_ascii=False, indent=2),
-        }
+        }, action)
 
     if kind == "cli-tool-approval":
         engine_label = str(action.get("engineLabel") or action.get("engine") or "外部 CLI").strip()
@@ -712,7 +886,7 @@ def present_action(action: dict[str, Any] | None, *, row: dict[str, Any] | None 
         if cmd_text:
             info = analyze_shell_command(cmd_text, cwd=cwd, extra_paths=[target_path] if target_path else ())
             targets = [{"label": "外部引擎", "value": f"{engine_label}{f' · {tool_name}' if tool_name else ''}", "emphasis": "normal"}] + info["targets"]
-            return {
+            return _apply_injection_warning({
                 "riskLevel": info["riskLevel"],
                 "riskBadge": info["riskBadge"],
                 "headline": f"{engine_label}：{info['headline']}",
@@ -723,7 +897,7 @@ def present_action(action: dict[str, Any] | None, *, row: dict[str, Any] | None 
                 **({"aiNote": ai_reason} if ai_reason else {}),
                 "rawLabel": "查看原始终端命令",
                 "rawContent": cmd_text,
-            }
+            }, action)
 
         is_file_change = tool_kind == "file_change"
         outside = _is_path_outside_cwd(target_path, cwd) if target_path else False
@@ -742,7 +916,7 @@ def present_action(action: dict[str, Any] | None, *, row: dict[str, Any] | None 
             targets.append({"label": "目标路径", "value": target_path, "emphasis": "danger" if outside else "normal"})
         if cwd:
             targets.append({"label": "工作目录", "value": cwd, "emphasis": "normal"})
-        return {
+        return _apply_injection_warning({
             "riskLevel": risk_level,
             "riskBadge": _badge_for(risk_level, False if is_file_change else True),
             "headline": headline,
@@ -753,16 +927,16 @@ def present_action(action: dict[str, Any] | None, *, row: dict[str, Any] | None 
             **({"aiNote": ai_reason} if ai_reason else {}),
             "rawLabel": "查看原始工具调用参数 (JSON)",
             "rawContent": json.dumps(action, ensure_ascii=False, indent=2),
-        }
+        }, action)
 
     if kind == "remote-plugin":
-        return _present_remote_plugin(action)
+        return _apply_injection_warning(_present_remote_plugin(action), action)
 
     if kind == "export-artifact":
-        return _present_export_artifact(action)
+        return _apply_injection_warning(_present_export_artifact(action), action)
 
     if kind in {"plugin-install", "plugin-install-local", "plugin-enable"}:
-        return _present_plugin_lifecycle(action)
+        return _apply_injection_warning(_present_plugin_lifecycle(action), action)
 
     # 其余已有前端定制卡片的类型：也提供简洁一致的 humanSummary / 兜底 humanView，方便审批记录列表展示
     simple_titles = {
@@ -794,7 +968,7 @@ def present_action(action: dict[str, Any] | None, *, row: dict[str, Any] | None 
     for field, lbl in (("path", "目标路径"), ("directory", "目标目录"), ("destination", "目标位置"), ("url", "外部网址"), ("target", "操作目标")):
         if isinstance(action.get(field), str) and action[field].strip():
             targets.append({"label": lbl, "value": _truncate(action[field], 180), "emphasis": "normal"})
-    return {
+    return _apply_injection_warning({
         "riskLevel": level,
         "riskBadge": _badge_for(level, level == "low"),
         "headline": title,
@@ -804,7 +978,7 @@ def present_action(action: dict[str, Any] | None, *, row: dict[str, Any] | None 
         "reversible": level == "low",
         "rawLabel": "查看原始技术参数 (JSON)",
         "rawContent": json.dumps(action, ensure_ascii=False, indent=2),
-    }
+    }, action)
 
 
 def summarize_action(action: dict[str, Any] | None, *, row: dict[str, Any] | None = None) -> dict[str, str]:

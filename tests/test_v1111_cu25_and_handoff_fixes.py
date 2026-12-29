@@ -210,16 +210,17 @@ class TestV1111DualTrackFixes(unittest.TestCase):
         from loop import permissions as PERM
         from loop import shared_conversations as SC
         from loop import workbench as W
+        from loop.engines import mcp_bridge as MB
 
-        captured_read: dict = {}
+        captured_self: dict = {}
 
-        def _fake_read(reader_id, **kw):
-            captured_read["reader_id"] = reader_id
-            captured_read.update(kw)
-            return {"conversationId": kw.get("conversation_id"), "messages": [{"role": "assistant", "text": "ok"}]}
+        def _fake_self_read(conv_id, args, sv):
+            captured_self["conv_id"] = conv_id
+            captured_self["args"] = dict(args)
+            return {"ok": True, "conversationId": conv_id, "messages": [{"role": "assistant", "text": "ok"}]}
 
         with mock.patch.object(PERM, "effective_mode", return_value="full"), \
-             mock.patch.object(SC, "read", side_effect=_fake_read), \
+             mock.patch.object(MB, "_read_self_dialogue", side_effect=_fake_self_read), \
              mock.patch.object(SC, "list_threads", return_value={"scope": "project", "conversations": []}), \
              mock.patch.object(W, "registry", return_value={"threads": {"conv-self-99": {"id": "conv-self-99", "title": "我的会话"}}}):
             ctx = {"conversationId": "conv-self-99", "groups": ["supervision"], "permissionMode": "full"}
@@ -234,8 +235,8 @@ class TestV1111DualTrackFixes(unittest.TestCase):
                 sv=None,
             )
 
-        self.assertTrue(r_self["ok"])
-        self.assertEqual(captured_read["conversation_id"], "conv-self-99")
+        self.assertTrue(r_self["ok"], r_self)
+        self.assertEqual(captured_self["conv_id"], "conv-self-99")
         self.assertEqual(r_list["currentConversationId"], "conv-self-99")
         self.assertEqual(len(r_list["conversations"]), 1)
         self.assertTrue(r_list["conversations"][0]["isCurrent"])

@@ -539,7 +539,11 @@ class SecondReviewAcceptance20261212Tests(unittest.TestCase):
                     self.wfile.write(("data: " + json.dumps(tc_chunk, ensure_ascii=False) + "\n\n").encode("utf-8"))
                     self.wfile.write(b"data: [DONE]\n\n")
                     return
-                reply_text = f"[[task:{state['choice']}]]\n{state['answer']}"
+                reply_text = (
+                    state["answer"]
+                    if mode == "hot"
+                    else f"[[task:{state['choice']}]]\n{state['answer']}"
+                )
                 self.send_response(200)
                 if payload.get("stream"):
                     self.send_header("Content-Type", "text/event-stream")
@@ -661,18 +665,52 @@ class SecondReviewAcceptance20261212Tests(unittest.TestCase):
                 time.sleep(0.08)
             self.fail(f"会话 {sid} 未在超时内结束运行: last={last_info}")
 
+        def send_hot_linear(tid, previous, text, reply, *, expect_handoff: bool):
+            state.update(mode="hot", answer=reply)
+            before = len(provider_requests)
+            status, result = api("POST", f"/api/v2/conversations/threads/{tid}/send", {"text": text})
+            self.assertEqual(status, 200, result)
+            saved = wait_idle(tid, {"success"}, previous_run=previous["run_id"])
+            # 线性热续接：单次模型调用，完整保留前文对话与工具现场（不走额外的归属分类调用）。
+            self.assertEqual(len(provider_requests) - before, 1)
+            messages = provider_requests[before]["messages"]
+            users = [str(m.get("content")) for m in messages if m.get("role") == "user"]
+            tool_msgs = [str(m.get("content")) for m in messages if m.get("role") == "tool"]
+            self.assertTrue(any(c.startswith("[goal]") and orig_goal in c for c in users), users)
+            self.assertTrue(any("calc.py" in c for c in tool_msgs), tool_msgs)
+            self.assertTrue(any(text in c for c in users), users)
+            handoff_count = sum(1 for c in users if "中断后重开" in c)
+            # interrupt.json 在首次热续接时消费归档，历史中仅出现一次，不会在后续轮次重复注入。
+            self.assertEqual(handoff_count, 1, users)
+            if expect_handoff:
+                self.assertIn("中断后重开", users[-1], users)
+            else:
+                self.assertNotIn("中断后重开", users[-1], users)
+            self.assertEqual(saved["taskInput"]["id"], previous["taskInput"]["id"])
+            self.assertEqual(saved["taskInput"]["kind"], "amend")
+            self.assertEqual(saved["taskInput"]["messageStart"], 0)
+            self.assertEqual(
+                [(m.get("role"), m.get("content"), m.get("tool_calls")) for m in saved["msgs"][:len(previous["msgs"])]],
+                [(m.get("role"), m.get("content"), m.get("tool_calls")) for m in previous["msgs"]],
+            )
+            self.assertEqual(saved["final"], reply)
+            self.assertEqual(saved["effectiveRequirements"]["taskId"], saved["taskInput"]["id"])
+            return saved
+
         def send_selected(tid, previous, text, choice, reply, candidate_goals):
             state.update(mode="select", choice=choice, answer=reply)
             before = len(provider_requests)
             status, result = api("POST", f"/api/v2/conversations/threads/{tid}/send", {"text": text})
             self.assertEqual(status, 200, result)
             saved = wait_idle(tid, {"success"}, previous_run=previous["run_id"])
-            # 模型在首个正常回复里选任务；纯文本答复不能额外请求一次用于判断归属。
+            # 权限撤回后降级为 scope-isolated TaskSelection：单次模型调用选任务，不泄漏已撤权工具现场。
             self.assertEqual(len(provider_requests) - before, 1)
             messages = provider_requests[before]["messages"]
             system = "\n".join(str(m.get("content")) for m in messages if m.get("role") == "system")
             users = [m["content"] for m in messages if m.get("role") == "user"]
+            tool_msgs = [str(m.get("content")) for m in messages if m.get("role") == "tool"]
             self.assertIn("[[task:aside]]", system)
+            self.assertEqual(tool_msgs, [], "已撤权资源的历史工具输出不能泄漏到隔离续跑")
             for goal in candidate_goals:
                 self.assertIn(goal, system)
                 self.assertFalse(any(c.startswith("[goal]") and goal in c for c in users))
@@ -680,7 +718,10 @@ class SecondReviewAcceptance20261212Tests(unittest.TestCase):
             self.assertTrue(any(text in c and not c.startswith("[model-context:") for c in users))
             self.assertEqual(saved["taskInput"]["selection"], choice)
             self.assertEqual(saved["taskInput"]["messageStart"], len(previous["msgs"]))
-            self.assertEqual(saved["msgs"][:len(previous["msgs"])], previous["msgs"])
+            self.assertEqual(
+                [(m.get("role"), m.get("content"), m.get("tool_calls")) for m in saved["msgs"][:len(previous["msgs"])]],
+                [(m.get("role"), m.get("content"), m.get("tool_calls")) for m in previous["msgs"]],
+            )
             self.assertEqual(saved["final"], reply)
             self.assertNotIn("[[task:", json.dumps(saved["msgs"], ensure_ascii=False))
             self.assertEqual(saved["effectiveRequirements"]["taskId"], saved["taskInput"]["id"])
@@ -694,14 +735,15 @@ class SecondReviewAcceptance20261212Tests(unittest.TestCase):
         self.assertEqual(st_perm, 200, perm_b)
 
         orig_goal = "请排查 calc.py 并把减法修成加法，先不要改测试"
-        for phrase, expect_resume in (
-            ("接着做！", True),
-            ("继续刚才的任务", True),
-            ("继续之前的任务。", True),
-            ("新任务：列出当前分支状态", False),
-            ("新任务：分两次写一篇童话，先写第一章。", False),
+        # 1. 权限未变动时走 v1.1.4 线性热续接（hot-linear）：完整保留原目标、工具现场与一次性中断交接。
+        for phrase in (
+            "接着做！",
+            "继续刚才的任务",
+            "继续之前的任务。",
+            "新任务：列出当前分支状态",
+            "新任务：分两次写一篇童话，先写第一章。",
         ):
-            with self.subTest(phrase=phrase):
+            with self.subTest(mode="hot-linear", phrase=phrase):
                 st_c, thread = api("POST", "/api/v2/conversations/threads", {"title": f"b2-{phrase}"})
                 self.assertEqual(st_c, 200, thread)
                 tid = thread["id"]
@@ -710,7 +752,7 @@ class SecondReviewAcceptance20261212Tests(unittest.TestCase):
                 })
                 self.assertEqual(st_sc, 200, sc_body)
 
-                # 1. 发送原任务并真实停止 -> paused
+                # 发送原任务并真实停止 -> paused
                 turn1_hit.clear()
                 turn1_release.clear()
                 state["mode"] = "pause"
@@ -723,42 +765,50 @@ class SecondReviewAcceptance20261212Tests(unittest.TestCase):
                 after_orig = wait_idle(tid, {"paused", "stopped"})
                 orig_ti = after_orig["taskInput"]
                 orig_id = orig_ti["id"]
-                orig_run_id = after_orig["run_id"]
                 self.assertEqual(orig_ti["messageStart"], 0)
 
-                after_ping = send_selected(tid, after_orig, "还在吗", "aside", "在的。", [orig_goal])
-                ping_id = after_ping["taskInput"]["id"]
-                self.assertNotEqual(ping_id, orig_id)
-                self.assertEqual(after_ping["dialogueTasks"]["active"], orig_id)
-
-                after_follow = send_selected(tid, after_ping, phrase, "resume:1" if expect_resume else "new",
-                                             "已收到并按任务继续执行。" if expect_resume else "第一部分完成。", [orig_goal])
-                follow_ti = after_follow["taskInput"]
+                after_ping = send_hot_linear(tid, after_orig, "还在吗", "在的。", expect_handoff=True)
+                self.assertEqual(after_ping["taskInput"]["id"], orig_id)
+                after_follow = send_hot_linear(
+                    tid, after_ping, phrase, "已收到并按任务继续执行。", expect_handoff=False
+                )
+                self.assertEqual(after_follow["taskInput"]["id"], orig_id)
                 eff = after_follow["effectiveRequirements"]
-                if expect_resume:
-                    self.assertEqual(follow_ti["id"], orig_id, after_follow)
-                    self.assertEqual(follow_ti.get("resumedUnfinishedFrom"), orig_run_id, follow_ti)
-                    self.assertEqual(eff["entries"], after_orig["effectiveRequirements"]["entries"], eff)
-                    self.assertTrue(eff["entries"][0]["text"].startswith(orig_goal), eff)
-                    self.assertNotIn("还在吗", eff["entries"][0]["text"])
-                else:
-                    self.assertNotIn(follow_ti["id"], (orig_id, ping_id))
-                    self.assertEqual(follow_ti["kind"], "new")
-                    self.assertEqual(eff["entries"][0]["text"], phrase)
-                    self.assertEqual(after_follow["dialogueTasks"]["active"], follow_ti["id"])
+                self.assertTrue(eff["entries"][0]["text"].startswith(orig_goal), eff)
+                self.assertEqual(eff["entries"][-1]["text"], phrase, eff)
 
-                if "童话" in phrase:
-                    # 写作没调用工具，仍然是独立任务。只有明确选回旧任务，才继续之前的代码工作。
-                    chapter = send_selected(tid, after_follow, "继续，写童话的第二章。", "resume:1",
-                                            "第二章，白兔回家了。", [phrase, orig_goal])
-                    self.assertEqual(chapter["taskInput"]["id"], follow_ti["id"])
-                    self.assertEqual(chapter["effectiveRequirements"]["entries"], eff["entries"])
-                    back = send_selected(tid, chapter, "回到修计算器的事情。", "resume:2",
-                                         "继续排查原来的计算逻辑。", [phrase, orig_goal])
-                    self.assertEqual(back["taskInput"]["id"], orig_id)
-                    self.assertEqual(back["taskInput"]["resumedUnfinishedFrom"], orig_run_id)
-                    self.assertEqual(back["effectiveRequirements"]["entries"],
-                                     after_orig["effectiveRequirements"]["entries"])
+        # 2. 读权限被撤回（lost_reads=True）时，真实 HTTP+CLI 降级为 scope-isolated TaskSelection，防止已撤权工具现场泄漏。
+        with self.subTest(mode="scope-isolated"):
+            st_c, thread = api("POST", "/api/v2/conversations/threads", {"title": "b2-scope-isolated"})
+            self.assertEqual(st_c, 200, thread)
+            tid = thread["id"]
+            st_sc, sc_body = api("POST", f"/api/v2/conversations/threads/{tid}/scope", {
+                "projectId": proj["id"], "resourceIds": [res["id"]],
+            })
+            self.assertEqual(st_sc, 200, sc_body)
+
+            turn1_hit.clear()
+            turn1_release.clear()
+            state["mode"] = "pause"
+            st_1, r1 = api("POST", f"/api/v2/conversations/threads/{tid}/send", {"text": orig_goal})
+            self.assertEqual(st_1, 200, r1)
+            self.assertTrue(turn1_hit.wait(timeout=15), "首轮模型请求未到达")
+            st_stop, r_stop = api("POST", f"/api/sessions/{tid}/stop", {})
+            self.assertEqual(st_stop, 200, r_stop)
+            turn1_release.set()
+            after_orig = wait_idle(tid, {"paused", "stopped"})
+            orig_id = after_orig["taskInput"]["id"]
+
+            # 撤回该会话对代码资源的读作用域 -> 触发 lost_reads -> TaskSelection 隔离续跑
+            st_rev, rev_body = api("POST", f"/api/v2/conversations/threads/{tid}/scope", {
+                "projectId": proj["id"], "resourceIds": [],
+            })
+            self.assertEqual(st_rev, 200, rev_body)
+
+            after_ping = send_selected(tid, after_orig, "还在吗", "aside", "在的。", [orig_goal])
+            ping_id = after_ping["taskInput"]["id"]
+            self.assertNotEqual(ping_id, orig_id)
+            self.assertEqual(after_ping["dialogueTasks"]["active"], orig_id)
 
     # ── B6 · 零差异时真实暂存改掉再改回 + 固执收尾替身重复「已写回」 ────
     def test_b06_native_entry_zero_diff_strips_false_writeback_claim_and_keeps_explanation(self):
@@ -916,19 +966,24 @@ class SecondReviewAcceptance20261212Tests(unittest.TestCase):
             self.assertTrue(server_mod._save_pending(d_q, "interrupt", {"text": "插话一", "after_turn": True, "interrupt_model": False}, append=True))
             self.assertTrue(server_mod._save_pending(d_q, "interrupt", {"text": "插话二", "after_turn": True, "interrupt_model": False}, append=True))
             dispatched = []
-            p1 = SimpleNamespace(pid=51001, poll=lambda: None)
-            p2 = SimpleNamespace(pid=51002, poll=lambda: None)
+            procs = iter([
+                SimpleNamespace(pid=51001, poll=lambda: None),
+                SimpleNamespace(pid=51002, poll=lambda: None),
+            ])
+            active_proc = [None]
             def fake_dispatch(_d, rec):
                 dispatched.append((rec["kind"], rec["request"]["text"]))
+                active_proc[0] = next(procs)
                 atomic_json(_d / server_mod.PENDING_RESULT, {"ok": True, "code": 200, "out": {"ok": True}})
                 return 200, {"ok": True}
 
-            with patch.object(server_mod, "_active_proc", side_effect=[None, p1, None, p2]), \
+            with patch.object(server_mod, "_active_proc", side_effect=lambda _d: active_proc[0]), \
                     patch.object(server_mod, "_dispatch_pending", side_effect=fake_dispatch), \
                     patch.object(server_mod.RT, "read", side_effect=[{"run_id": "r-1"}, {"run_id": "r-2"}]), \
                     patch.object(server_mod, "_queue_after"):
                 server_mod._run_pending(d_q)
                 ctrl_after_1 = json.loads(CTRL.path(d_q).read_text(encoding="utf-8"))
+                active_proc[0] = None
                 server_mod._run_pending(d_q)
             self.assertEqual(dispatched, [("interrupt", "插话一"), ("interrupt", "插话二")])
             self.assertTrue(ctrl_after_1["after_turn"])

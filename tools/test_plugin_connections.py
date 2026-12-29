@@ -157,9 +157,10 @@ class Connections(fixtures.ConversationFixture,unittest.TestCase):
     def allow_owned_network_review(self):
         ident = self.thread["id"]
         self.addCleanup(reset_call, set_call(dict(sessionId=ident, runId="a"*32, actionId="b"*32, tool="find_plugin_repositories")))
-        review = patch.object(P, "_review", return_value=dict(decision="allow", reason="owned network fixture"))
-        review.start()
-        self.addCleanup(review.stop)
+        for fn_name in ("rule_review", "_review"):
+            review = patch.object(P, fn_name, return_value=dict(decision="allow", reason="owned network fixture"))
+            review.start()
+            self.addCleanup(review.stop)
         P.change_preset(dict(mode="auto",expectedRevision=P.profile(ident)["revision"]), ident)
 
     def test_agent_finds_live_authorized_repositories_across_pages(self):

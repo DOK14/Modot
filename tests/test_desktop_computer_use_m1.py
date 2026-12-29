@@ -680,14 +680,18 @@ class DesktopComputerUseM1Tests(unittest.TestCase):
         self.assertEqual(ids2, [])
 
         # 4. event_meta 脱敏与同名目标消歧提取（不含 base64 截图本体）
-        m_list = DT.event_meta("desktop_list_targets", {}, dict(
+        # 仅按明确非空 query 检索命中同名目标时暴露 ambiguousTargets；空 query 全局盘点不误弹消歧卡
+        dup_list_res = dict(
             ok=True,
             targetCount=2,
             targets=[
                 dict(targetId="win:a1", title="季度报表 - 编辑器", app="sheet.exe", pid=101, backend="host_desktop", isolatedInput=False, unsaved=True, ambiguityGroup="dup_sheet"),
                 dict(targetId="win:a2", title="季度报表 - 编辑器", app="sheet.exe", pid=202, backend="host_desktop", isolatedInput=False, unsaved=False, ambiguityGroup="dup_sheet"),
             ],
-        ))
+        )
+        m_list_empty = DT.event_meta("desktop_list_targets", {}, dup_list_res)
+        self.assertNotIn("ambiguousTargets", m_list_empty)
+        m_list = DT.event_meta("desktop_list_targets", {"query": "季度报表"}, dup_list_res)
         self.assertEqual(len(m_list["ambiguousTargets"]), 2)
         m_obs = DT.event_meta("desktop_observe", dict(target_id="win:a1", capture="region"), dict(
             ok=True, targetId="win:a1", title="季度报表", controlCount=12, captureMode="region",
@@ -721,10 +725,11 @@ class DesktopComputerUseM1Tests(unittest.TestCase):
         self.assertIn("desktop", getattr(core, "budget_groups", {}))
         instr = core.instruction()
         self.assertIn('use_tool_group(group="desktop")', instr)
-        self.assertIn("desktop_list_targets", instr)
         chosen = reg.get("use_tool_group")(dict(group="desktop"))
         self.assertTrue(chosen["ok"])
         self.assertEqual(chosen["group"], "desktop")
+        self.assertIn("desktop_list_targets", chosen.get("guide", ""))
+        self.assertIn("desktop_list_targets", core.instruction())
         self.assertIn("desktop_act", chosen["tools"])
         self.assertIn("desktop_open_page", chosen["tools"])
         self.assertTrue(any(b["name"] == self.iso.name and b["isolatedInput"] for b in chosen["backends"]))
@@ -739,8 +744,8 @@ class DesktopComputerUseM1Tests(unittest.TestCase):
                 return_value=([], dict(status="empty", tabCount=0)),
              ), patch.object(
                 DB.host_backend(),
-                "list_targets",
-                return_value=[dict(
+                "list_targets_with_status",
+                return_value=([dict(
                     targetId="win:1234",
                     kind="window",
                     backend="host_desktop",
@@ -751,7 +756,7 @@ class DesktopComputerUseM1Tests(unittest.TestCase):
                     title="Gmail - Google Chrome",
                     appName="chrome.exe",
                     state="visible_background",
-                )],
+                )], dict(status="ready", totalWindowCount=1)),
              ):
             r_empty = self.registry.get("desktop_list_targets")(dict())
             self.assertTrue(r_empty["ok"])
@@ -767,7 +772,7 @@ class DesktopComputerUseM1Tests(unittest.TestCase):
                 DB.browser_backend(),
                 "list_targets_with_status",
                 return_value=([], dict(status="bridge_unavailable", error="内置浏览器桥接未响应")),
-             ), patch.object(DB.host_backend(), "list_targets", return_value=[]):
+             ), patch.object(DB.host_backend(), "list_targets_with_status", return_value=([], dict(status="ready", totalWindowCount=0))):
             r_err = self.registry.get("desktop_list_targets")(dict())
             self.assertEqual(r_err["builtinBrowserStatus"], "bridge_unavailable")
             self.assertFalse(r_err["canOpenBuiltinPage"])
@@ -962,7 +967,7 @@ class DesktopKeyboardTargetTests(unittest.TestCase):
         for step in [dict(action="type_text", text="8"), dict(action="keypress", key="enter")]:
             with self.subTest(step=step):
                 result = self.act(step)
-                self.assert_stopped(result, "target_focus_lost")
+                self.assert_stopped(result, "target_not_focused")
                 self.user.SendInput.assert_not_called()
 
     def test_focus_switch_stops_text_before_next_character(self):
