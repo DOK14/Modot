@@ -2608,6 +2608,17 @@ def _plan_git_workspace_rollback(
         rel: True for rel in collisions
         if (before_dirty[rel].get("exists") if rel in before_dirty else head_entry(rel))
     }
+    # A new file created and case-only renamed in the same turn can appear under
+    # both spellings in candidates. Collapse confirmed same-file aliases to the
+    # actual on-disk spelling so Phase 1 unlinks it once instead of failing the
+    # second alias with changed_mid_exec:path_deleted.
+    dropped_new_aliases = _drop_duplicate_new_case_aliases(
+        root,
+        [[rel for rel in group if rel not in before_names] for group in groups.values() if len(group) > 1],
+    )
+    if dropped_new_aliases:
+        candidates -= dropped_new_aliases
+        collisions -= dropped_new_aliases
     aliases = _case_aliases(root, before_names, dict.fromkeys(collisions - before_names.keys()))
     for rel in sorted(candidates - set(aliases.values())):
         if _should_ignore_rel(root, rel, is_git=True):
@@ -2899,6 +2910,68 @@ def _plan_git_workspace_rollback(
         "partial": partial,
         "plannedBackup": {"root": str(root), "entries": planned_entries},
     }
+
+
+def _has_exact_disk_spelling(root: Path, rel: str) -> bool:
+    cur = root
+    for part in Path(rel).parts:
+        try:
+            if part not in os.listdir(io_path(cur)):
+                return False
+        except OSError:
+            return False
+        cur = cur / part
+    return True
+
+
+def _same_volume_case_alias(root: Path, a: str, b: str) -> bool:
+    """True only when two case-colliding paths resolve to one single directory entry."""
+    if a == b or a.casefold() != b.casefold():
+        return False
+    try:
+        if not os.path.samefile(io_path(root / a), io_path(root / b)):
+            return False
+    except OSError:
+        return False
+    parts_a = Path(a).parts
+    parts_b = Path(b).parts
+    if len(parts_a) != len(parts_b):
+        return False
+    for idx, (pa, pb) in enumerate(zip(parts_a, parts_b)):
+        if pa != pb:
+            try:
+                names = set(os.listdir(io_path(root.joinpath(*parts_a[:idx]))))
+            except OSError:
+                return False
+            if pa in names and pb in names:
+                return False
+    return True
+
+
+def _drop_duplicate_new_case_aliases(root: Path, new_groups: list[list[str]]) -> set[str]:
+    """Collapse case-only aliases of the same newly created file to its on-disk spelling."""
+    dropped: set[str] = set()
+    for group in new_groups:
+        if len(group) < 2:
+            continue
+        safe = [rel for rel in sorted(group) if _safe_target_path(root, rel) is not None]
+        visited: set[str] = set()
+        for rel in safe:
+            if rel in visited:
+                continue
+            cluster = [rel]
+            visited.add(rel)
+            for other in safe:
+                if other not in visited and _same_volume_case_alias(root, rel, other):
+                    cluster.append(other)
+                    visited.add(other)
+            if len(cluster) < 2:
+                continue
+            keeper = next((c for c in cluster if _has_exact_disk_spelling(root, c)), cluster[0])
+            for c in cluster:
+                if c != keeper:
+                    dropped.add(c)
+    return dropped
 
 
 def _case_aliases(root: Path, before: dict, current: dict) -> dict[str, str]:

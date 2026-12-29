@@ -9,6 +9,7 @@ import ctypes.wintypes as wt
 import hashlib
 import os
 import re
+import secrets
 import sys
 import time
 
@@ -508,6 +509,38 @@ class UiaObserveMixin:
             dataUrl=f"data:{mime};base64," + base64.b64encode(encoded_bytes).decode("ascii"),
         )
 
+    # -------- 3b. 轻量窗口矩形探测（不遍历 UIA、不写快照缓存、不弹 HUD） --------
+    def get_window_rect(self, *, hwnd: int) -> dict:
+        if not IS_WINDOWS:
+            return dict(ok=False, errorCode="unsupported_os", error="仅支持 Windows")
+        if not hwnd or not _dh()._user32.IsWindow(hwnd):
+            return dict(ok=False, errorCode="window_closed", error="目标窗口已关闭")
+        fg = int(_dh()._user32.GetForegroundWindow() or 0)
+        state = _window_state(hwnd, fg)
+        if state == "minimized":
+            return dict(
+                ok=False,
+                errorCode="window_minimized",
+                windowState="minimized",
+                targetId=f"win:{hwnd:x}",
+                error="目标窗口已最小化",
+            )
+        w_rect = _dh()._window_rect(hwnd)
+        x, y, w, h = int(w_rect[0]), int(w_rect[1]), int(w_rect[2]), int(w_rect[3])
+        if w <= 0 or h <= 0:
+            return dict(ok=False, errorCode="empty_window_size", error="目标窗口尺寸为空")
+        bounds_dict = dict(x=x, y=y, w=w, h=h)
+        return dict(
+            ok=True,
+            targetId=f"win:{hwnd:x}",
+            windowState=state,
+            rect=[x, y, w, h],
+            bounds=bounds_dict,
+            windowBounds=bounds_dict,
+            width=w,
+            height=h,
+        )
+
     # -------- 4. 观测窗口 --------
     def observe_window(self, *, hwnd: int, capture: str = "none", crop_bounds=None,
                        element_id: str | None = None, max_nodes: int = 160,
@@ -672,8 +705,12 @@ class UiaObserveMixin:
         content_text_complete = bool(content_text_full) and (not trunc_reasons)
         content_text_source = "uia_document_tree" if document_found else "uia_window_controls"
 
-        self._snap_seq += 1
-        snap_ver = f"sv_{self._snap_seq:04d}"
+        boot_id = getattr(self, "_snap_boot_id", None)
+        if not boot_id:
+            boot_id = secrets.token_hex(4)
+            self._snap_boot_id = boot_id
+        self._snap_seq = int(getattr(self, "_snap_seq", 0)) + 1
+        snap_ver = f"sv_{boot_id}_{int(hwnd)}_{self._snap_seq}"
 
         image = None
         capture_error = None
@@ -761,7 +798,7 @@ class UiaObserveMixin:
         )
 
         self._snapshots[snap_ver] = dict(
-            hwnd=hwnd,
+            hwnd=int(hwnd),
             controls={c["elementId"]: c for c in controls},
             windowBounds=list(w_rect),
             windowSize=[w_rect[2], w_rect[3]],
@@ -769,9 +806,8 @@ class UiaObserveMixin:
             ocrLines=ocr_lines,
             capturedAt=time.monotonic(),
         )
-        if len(self._snapshots) > 24:
-            oldest = sorted(self._snapshots.keys())[0]
-            self._snapshots.pop(oldest, None)
+        while len(self._snapshots) > 24:
+            self._snapshots.pop(next(iter(self._snapshots)), None)
 
         def _export_control(ctrl: dict) -> dict:
             out_c = {k: v for k, v in ctrl.items() if k not in {"runtimeId", "sourceHwnd"}}
@@ -851,17 +887,40 @@ class UiaObserveMixin:
                 error="目标窗口以管理员权限运行，当前普通权限助手受 Windows UIPI 隔离限制；经用户同意后可通过原生 UAC 拉起临时高权限助手。",
             )
 
-        self._show_background_hud(hwnd, "后台操作中", ttl_sec=6.0)
+        def _stale_err(msg: str) -> dict:
+            return dict(
+                ok=False,
+                errorCode="stale_snapshot",
+                reason="stale_snapshot",
+                staleSnapshot=True,
+                inputOccupied=False,
+                error=msg,
+            )
 
+        snaps = getattr(self, "_snapshots", None) or {}
+        snap_ver_clean = str(snapshot_version or "").strip()
+        el_id_clean = str(element_id or "").strip()
         snap_el = None
-        if snapshot_version and element_id:
-            snap_el = (self._snapshots.get(snapshot_version) or {}).get("controls", {}).get(element_id)
-        if not snap_el and element_id:
-            # 兜底在最近快照里查同 elementId
-            for snap in reversed(list(self._snapshots.values())):
-                if snap.get("hwnd") == hwnd and element_id in snap.get("controls", {}):
-                    snap_el = snap["controls"][element_id]
-                    break
+
+        if el_id_clean:
+            if not snap_ver_clean:
+                return _stale_err("缺少 snapshot_version，拒绝按旧 element_id 回落到最新快照；请先重新调用 desktop_observe。")
+            snap = snaps.get(snap_ver_clean)
+            if not isinstance(snap, dict):
+                return _stale_err(f"快照版本 {snap_ver_clean} 已失效或已从缓存淘汰（或助手已重启），请先重新调用 desktop_observe。")
+            if int(snap.get("hwnd") or 0) != int(hwnd):
+                return _stale_err(f"快照版本 {snap_ver_clean} 与当前目标窗口不匹配，请先重新调用 desktop_observe。")
+            snap_el = (snap.get("controls") or {}).get(el_id_clean)
+            if not isinstance(snap_el, dict):
+                return _stale_err(f"控件 {el_id_clean} 不属于快照 {snap_ver_clean}，请先重新调用 desktop_observe。")
+        elif snap_ver_clean:
+            snap = snaps.get(snap_ver_clean)
+            if not isinstance(snap, dict):
+                return _stale_err(f"快照版本 {snap_ver_clean} 已失效或已从缓存淘汰（或助手已重启），请先重新调用 desktop_observe。")
+            if int(snap.get("hwnd") or 0) != int(hwnd):
+                return _stale_err(f"快照版本 {snap_ver_clean} 与当前目标窗口不匹配，请先重新调用 desktop_observe。")
+
+        self._show_background_hud(hwnd, "后台操作中", ttl_sec=6.0)
 
         search_hwnds: list[int] = []
         snap_src = int((snap_el or {}).get("sourceHwnd") or 0)

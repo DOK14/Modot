@@ -2523,10 +2523,15 @@ def run(task: str, provider, registry, verify, *,
         # 有些异常发生在进入轮次前，按原路径决定是否读取 turn。
         return _done(failure_status, turn if use_current_turn else 0, why=str(error))
     finally:
-        # 无论本轮正常结束、暂停、报错还是被停止，都立即清除残留的 Modot 模拟焦点标记。
+        # 无论本轮正常结束、暂停、报错还是被停止，都立即清除残留的 Modot 模拟焦点标记并收口本轮临时 UAC 提权助手。
         try:
             from . import desktop_tools as _DT_CLEAN
             _DT_CLEAN.clear_focus(getattr(session, "dir", None))
+        except Exception:
+            pass
+        try:
+            from . import desktop_backend as _DB_CLEAN
+            _DB_CLEAN.close_elevated()
         except Exception:
             pass
         if _run_permission_token is not None:

@@ -62,6 +62,26 @@ async function main() {
     "react/jsx-runtime": runtime,
     "react-markdown": Markdown,
     "remark-gfm": gfm,
+    "./client": {
+      api: () => Promise.reject(new Error("Unexpected api call in render test")),
+      APIError: class APIError extends Error {
+        constructor(message, code = "") {
+          super(message);
+          this.code = code;
+        }
+      },
+    },
+    "./CopyActionButton": { CopyActionButton: () => null },
+    "./UiLanguage": { useUiLanguage: () => ({ locale: "zh-CN", t: (msg) => msg }) },
+    "./mediaStream": {
+      isStreamableVideoPath: () => false,
+      requestLinkedVideoTicket: () => Promise.reject(new Error("Unexpected video ticket request in render test")),
+    },
+    "./MarkdownBlock": {
+      MarkdownBlock: ({ source }) => React.createElement("div", { "data-markdown-block": true }, source),
+    },
+    "./UiIcon": { UiIcon: ({ name }) => React.createElement("span", { "data-icon": name }) },
+    "./VideoPlayer": { VideoPlayer: () => null },
     "./streamingMarkdown": stream,
     "./draftFade": load("draftFade.ts", {}),
     "./resourceOpeners": openers,
@@ -71,7 +91,11 @@ async function main() {
     }),
     "./MessageArtifact": { MessageArtifact: ({ label }) => React.createElement("span", null, label) },
     "./MermaidDiagram": { MermaidDiagram: ({ source }) => React.createElement("div", null, source) },
-    "./ResourceLinks": { ResourceLinkOwner: React.createContext(undefined), useResourceLinks: () => actions },
+    "./ResourceLinks": {
+      fileQuery: () => "",
+      ResourceLinkOwner: React.createContext(undefined),
+      useResourceLinks: () => actions,
+    },
     "./FileTypeIcon": { FileTypeIcon: ({ path: p }) => React.createElement("i", { "data-file": p }) },
     "./AnswerCitation": { AnswerCitationLink: ({ id }) => React.createElement("button", { "data-citation": id }) },
     "./CodeBlock": { CodeBlock: ({ text }) => React.createElement("pre", null, text) },

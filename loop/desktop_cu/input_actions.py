@@ -12,9 +12,11 @@ import time
 from .overlays import _Win32CoopHud, _Win32FocusOverlay
 from .win32_core import *
 from .win32_core import (
-    _COOP, _CURSOR, _OCR, _VISUAL_ONLY_NOTICE, _choose_ocr_scale,
+    _COOP, _CURSOR, _OCR, _RICH_EDIT_CLASSES, _VISUAL_ONLY_NOTICE, _bstr_to_str,
+    _choose_ocr_scale, _clipboard_get_text, _clipboard_set_text, _com_release,
     _find_chromium_render_hwnd, _is_chromium_window, _kernel32,
-    _point_belongs_to_hwnd, _should_use_paste, _utf16_code_units, _window_state,
+    _point_belongs_to_hwnd, _read_back_value, _should_use_paste,
+    _utf16_code_units, _vtbl_call, _window_class, _window_class_u32, _window_state,
 )
 
 def _dh():
@@ -35,6 +37,262 @@ class InputActionsMixin:
             coop = _COOP.CooperativeInputController()
             self._coop = coop
         return coop
+
+    def _resolve_target_hwnd(self, hwnd: int | None) -> int:
+        if hwnd:
+            return int(hwnd)
+        try:
+            fg = _dh()._user32.GetForegroundWindow()
+            if isinstance(fg, int) and not isinstance(fg, bool) and fg > 0:
+                return int(fg)
+        except Exception:
+            pass
+        return 0
+
+    def _class_getter_override(self):
+        dh_cls = getattr(_dh(), "_window_class", _window_class)
+        return dh_cls if dh_cls is not _window_class else None
+
+    def _is_terminal_target(self, hwnd: int | None) -> tuple[bool, str]:
+        eff_hwnd = self._resolve_target_hwnd(hwnd)
+        if not eff_hwnd:
+            return False, ""
+        return is_terminal_window(
+            eff_hwnd,
+            user32=_dh()._user32,
+            class_getter=self._class_getter_override(),
+        )
+
+    def _uia_element_belongs_to_hwnd(self, el_ptr: int, hwnd: int) -> bool:
+        """核验 UIA 焦点元素确实归属于目标窗口，防止误读其他窗口或测试环境下读到宿主真实焦点。"""
+        if not el_ptr or not hwnd:
+            return False
+        dh = _dh()
+        u32 = dh._user32
+        vcall = dh._vtbl_call
+        try:
+            target_pid = wt.DWORD(0)
+            u32.GetWindowThreadProcessId(hwnd, ctypes.byref(target_pid))
+            if int(target_pid.value or 0) <= 0:
+                return False
+            el_pid = ctypes.c_int(0)
+            hr_pid = vcall(el_ptr, 20, ctypes.c_long, [ctypes.POINTER(ctypes.c_int)], ctypes.byref(el_pid))
+            if hr_pid != 0 or int(el_pid.value or 0) != int(target_pid.value):
+                return False
+            el_hwnd = wt.HWND()
+            hr_h = vcall(el_ptr, 36, ctypes.c_long, [ctypes.POINTER(wt.HWND)], ctypes.byref(el_hwnd))
+            if hr_h == 0 and el_hwnd.value:
+                eh = int(el_hwnd.value)
+                if eh == int(hwnd):
+                    return True
+                is_c = u32.IsChild(hwnd, eh)
+                if isinstance(is_c, int) and not isinstance(is_c, bool) and is_c:
+                    return True
+                root_h = u32.GetAncestor(eh, GA_ROOT)
+                if isinstance(root_h, int) and not isinstance(root_h, bool) and int(root_h) == int(hwnd):
+                    return True
+                return False
+            return True
+        except Exception:
+            return False
+
+    def _strip_richedit_cr(self, hwnd: int | None, el_ptr: int, actual: str) -> str:
+        if not hwnd or not el_ptr or not actual.endswith("\r"):
+            return actual
+        dh = _dh()
+        u32 = dh._user32
+        try:
+            el_hwnd = wt.HWND()
+            hr = dh._vtbl_call(el_ptr, 36, ctypes.c_long, [ctypes.POINTER(wt.HWND)], ctypes.byref(el_hwnd))
+            if hr != 0 or not el_hwnd.value:
+                return actual
+            eh = int(el_hwnd.value)
+            cls_getter = self._class_getter_override()
+            if cls_getter is not None:
+                cls_l = str(cls_getter(eh) or "").strip().casefold()
+            else:
+                buf = ctypes.create_unicode_buffer(128)
+                u32.GetClassNameW(eh, buf, len(buf))
+                cls_l = buf.value.strip().casefold()
+            if cls_l in _RICH_EDIT_CLASSES:
+                mode_res = ctypes.c_size_t(0)
+                ok_mode = u32.SendMessageTimeoutW(
+                    eh, EM_GETTEXTMODE, 0, 0, SMTO_ABORTIFHUNG, 150, ctypes.byref(mode_res),
+                )
+                if isinstance(ok_mode, int) and not isinstance(ok_mode, bool) and ok_mode and (int(mode_res.value) & TM_RICHTEXT):
+                    return actual.removesuffix("\r")
+        except Exception:
+            pass
+        return actual
+
+    def _read_uia_element_text(
+        self,
+        el_ptr: int,
+        expected: str,
+        *,
+        hwnd: int | None,
+        is_chromium: bool,
+    ) -> tuple[str | None, str]:
+        """优先尝试 UIA ValuePattern，再尝试 UIA TextPattern 读回控件文本。"""
+        if not el_ptr or not IS_WINDOWS:
+            return None, ""
+        dh = _dh()
+        vcall = dh._vtbl_call
+        b2s = getattr(dh, "_bstr_to_str", _bstr_to_str)
+        rel = dh._com_release
+
+        # 1. ValuePattern
+        try:
+            pat_ptr = ctypes.c_void_p()
+            hr_v = vcall(
+                el_ptr,
+                14,
+                ctypes.c_long,
+                [ctypes.c_int, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p)],
+                UIA_VALUE_PATTERN_ID,
+                ctypes.byref(IID_VALUE),
+                ctypes.byref(pat_ptr),
+            )
+            if hr_v == 0 and pat_ptr.value:
+                try:
+                    val = _read_back_value(
+                        pat_ptr.value,
+                        expected,
+                        chromium=is_chromium,
+                        vtbl_call=vcall,
+                        bstr_to_str=b2s,
+                    )
+                finally:
+                    rel(pat_ptr)
+                if val is not None:
+                    return self._strip_richedit_cr(hwnd, el_ptr, val), "uia_value"
+        except Exception:
+            pass
+
+        # 2. TextPattern (DocumentRange.GetText)
+        try:
+            tpat_ptr = ctypes.c_void_p()
+            hr_t = vcall(
+                el_ptr,
+                14,
+                ctypes.c_long,
+                [ctypes.c_int, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p)],
+                UIA_TEXT_PATTERN_ID,
+                ctypes.byref(IID_TEXT),
+                ctypes.byref(tpat_ptr),
+            )
+            if hr_t == 0 and tpat_ptr.value:
+                try:
+                    max_chars = min(262144, max(65536, len(expected) * 2 + 4096))
+                    txt_val = read_back_text_pattern(
+                        tpat_ptr.value,
+                        expected,
+                        chromium=is_chromium,
+                        max_chars=max_chars,
+                        vtbl_call=vcall,
+                        bstr_to_str=b2s,
+                        com_release=rel,
+                    )
+                finally:
+                    rel(tpat_ptr)
+                if txt_val is not None:
+                    return self._strip_richedit_cr(hwnd, el_ptr, txt_val), "uia_text"
+        except Exception:
+            pass
+
+        return None, ""
+
+    def _read_input_text_non_destructive(
+        self,
+        hwnd: int | None,
+        expected: str,
+        *,
+        element_id: str = "",
+        snapshot_version: str = "",
+    ) -> tuple[str | None, str]:
+        """非破坏性输入读回：依次尝试 UIA ValuePattern -> UIA TextPattern -> Win32 WM_GETTEXT，绝不碰剪贴板与快捷键。"""
+        if not IS_WINDOWS:
+            return None, ""
+        dh = _dh()
+        eff_hwnd = self._resolve_target_hwnd(hwnd)
+        cls_getter = self._class_getter_override()
+        win_cls = _window_class_u32(eff_hwnd, user32=dh._user32, class_getter=cls_getter) if eff_hwnd else ""
+        is_chromium = bool(eff_hwnd and _is_chromium_window(win_cls, ""))
+        uia_ptr = int(getattr(self, "_uia_ptr", 0) or 0)
+
+        # 1. 若步骤携带 element_id 且同时具备非空 snapshot_version 且 hwnd 严格匹配，才按快照引用定位（禁止回落最新快照）
+        if uia_ptr and element_id and snapshot_version and eff_hwnd and hasattr(self, "_find_element_by_ref"):
+            snaps = getattr(self, "_snapshots", None) or {}
+            snap = snaps.get(snapshot_version)
+            snap_el = None
+            if isinstance(snap, dict) and int(snap.get("hwnd") or 0) == int(eff_hwnd):
+                snap_el = (snap.get("controls") or {}).get(element_id)
+            if isinstance(snap_el, dict):
+                root_ptr = ctypes.c_void_p()
+                try:
+                    hr_r = dh._vtbl_call(
+                        uia_ptr, 6, ctypes.c_long,
+                        [wt.HWND, ctypes.POINTER(ctypes.c_void_p)],
+                        int(snap_el.get("sourceHwnd") or eff_hwnd), ctypes.byref(root_ptr),
+                    )
+                    if hr_r == 0 and root_ptr.value:
+                        target_ptr = 0
+                        try:
+                            target_ptr = self._find_element_by_ref(
+                                root_ptr.value,
+                                runtime_id=snap_el.get("runtimeId"),
+                                aid=snap_el.get("aid", ""),
+                                name=snap_el.get("name", ""),
+                                role=snap_el.get("role", ""),
+                            )
+                            if target_ptr:
+                                txt, method = self._read_uia_element_text(
+                                    target_ptr, expected, hwnd=eff_hwnd, is_chromium=is_chromium,
+                                )
+                                if txt is not None:
+                                    return txt, method
+                        finally:
+                            if target_ptr:
+                                dh._com_release(target_ptr)
+                            dh._com_release(root_ptr)
+                except Exception:
+                    if root_ptr.value:
+                        dh._com_release(root_ptr)
+
+        # 2. UIA GetFocusedElement (slot 8) + 窗口归属核验
+        if uia_ptr:
+            focused_ptr = ctypes.c_void_p()
+            try:
+                hr_f = dh._vtbl_call(
+                    uia_ptr, 8, ctypes.c_long,
+                    [ctypes.POINTER(ctypes.c_void_p)],
+                    ctypes.byref(focused_ptr),
+                )
+                if hr_f == 0 and focused_ptr.value:
+                    try:
+                        if not eff_hwnd or self._uia_element_belongs_to_hwnd(focused_ptr.value, eff_hwnd):
+                            txt, method = self._read_uia_element_text(
+                                focused_ptr.value, expected, hwnd=eff_hwnd, is_chromium=is_chromium,
+                            )
+                            if txt is not None:
+                                return txt, method
+                    finally:
+                        dh._com_release(focused_ptr)
+            except Exception:
+                if focused_ptr.value:
+                    dh._com_release(focused_ptr)
+
+        # 3. 标准 Win32 Edit / RichEdit 控件 WM_GETTEXT 读回
+        if eff_hwnd:
+            edit_txt = read_edit_control_text(
+                eff_hwnd,
+                user32=dh._user32,
+                class_getter=cls_getter,
+            )
+            if edit_txt is not None:
+                return edit_txt, "wm_gettext"
+
+        return None, ""
 
     def _show_background_hud(self, hwnd: int | None, verb: str = "后台操作中", *, title: str = "", ttl_sec: float = 6.0) -> None:
         hud = getattr(self, "_hud", None)
@@ -1039,18 +1297,70 @@ class InputActionsMixin:
                         method = "paste" if kind == "paste_text" else str(step.get("input_method") or "auto").strip().lower()
                         used_paste = False
                         if txt and _should_use_paste(txt, method):
-                            orig_clip = _dh()._clipboard_get_text()
-                            if _dh()._clipboard_set_text(txt):
+                            dh = _dh()
+                            u32 = dh._user32
+                            k32 = getattr(dh, "_kernel32", _kernel32)
+                            use_legacy_clip = (
+                                getattr(dh, "_clipboard_get_text", _clipboard_get_text) is not _clipboard_get_text
+                                or getattr(dh, "_clipboard_set_text", _clipboard_set_text) is not _clipboard_set_text
+                            )
+                            orig_clip: str | None = None
+                            orig_snap: dict | None = None
+                            if use_legacy_clip:
+                                orig_clip = dh._clipboard_get_text()
+                                set_ok = bool(dh._clipboard_set_text(txt))
+                            else:
+                                orig_snap = clipboard_backup(user32=u32, kernel32=k32)
+                                set_ok = _clipboard_set_text(txt, user32=u32, kernel32=k32, private=True)
+                            if set_ok:
+                                written_seq = None if use_legacy_clip else clipboard_sequence_number(user32=u32)
+                                paste_sent = False
+                                external_changed = False
                                 try:
                                     if _send_chord([VK_MAP["ctrl"], VK_MAP["v"]], hold_sec=0.018):
-                                        abort_ev.wait(0.06)
-                                        used_paste = True
-                                        extra_result["inputMethodUsed"] = "paste"
+                                        paste_sent = True
+                                        win_cls_p = _window_class_u32(hwnd, user32=u32, class_getter=self._class_getter_override()) if hwnd else ""
+                                        is_chr = bool(hwnd and _is_chromium_window(win_cls_p, ""))
+                                        min_wait = (
+                                            CLIPBOARD_PASTE_LONG_SETTLE_SEC
+                                            if (is_chr or len(txt) >= 500)
+                                            else CLIPBOARD_PASTE_MIN_SETTLE_SEC
+                                        )
+                                        wait_info = clipboard_wait_after_paste(
+                                            written_seq,
+                                            user32=u32,
+                                            abort_ev=abort_ev,
+                                            min_wait_sec=min_wait,
+                                        )
+                                        external_changed = bool(wait_info.get("externalChange"))
+                                        if not abort_ev.is_set():
+                                            used_paste = True
+                                            extra_result["inputMethodUsed"] = "paste"
                                     elif abort_ev.is_set():
                                         partial_text_sent = True
                                 finally:
-                                    if orig_clip is not None:
-                                        _dh()._clipboard_set_text(orig_clip)
+                                    if use_legacy_clip:
+                                        if orig_clip is not None:
+                                            dh._clipboard_set_text(orig_clip)
+                                    elif orig_snap is not None:
+                                        if external_changed:
+                                            extra_result["clipboardRestoreSkipped"] = "clipboard_changed_externally"
+                                        else:
+                                            if not paste_sent:
+                                                clipboard_wait_after_paste(
+                                                    written_seq,
+                                                    user32=u32,
+                                                    min_wait_sec=0.0,
+                                                    max_wait_sec=0.25,
+                                                )
+                                            rest_res = clipboard_restore(
+                                                orig_snap,
+                                                user32=u32,
+                                                kernel32=k32,
+                                                expected_seq=written_seq,
+                                            )
+                                            if rest_res.get("abortedReason") == "clipboard_changed_externally":
+                                                extra_result["clipboardRestoreSkipped"] = "clipboard_changed_externally"
                         if not used_paste and not abort_ev.is_set():
                             sent_chars = 0
                             for ch in txt:
@@ -1081,75 +1391,181 @@ class InputActionsMixin:
                         if not _ensure_target_focused_for_keyboard():
                             break
                         expected_txt = str(step.get("expected") if step.get("expected") is not None else (step.get("text") or ""))
-                        sentinel = f"__MODOT_VERIFY_{uuid.uuid4().hex[:12]}__"
-                        orig_clip = _dh()._clipboard_get_text()
-                        actual_txt: str | None = None
-                        try:
-                            if not _dh()._clipboard_set_text(sentinel):
+                        exp_norm = expected_txt.replace("\r\n", "\n").replace("\r", "\n")
+                        is_term, term_cls = self._is_terminal_target(hwnd)
+
+                        # 优先走非破坏性读回（UIA ValuePattern -> UIA TextPattern -> 标准 Edit WM_GETTEXT）
+                        non_dest_txt, readback_method = self._read_input_text_non_destructive(
+                            hwnd,
+                            expected_txt,
+                            element_id=str(step.get("element_id") or ""),
+                            snapshot_version=snapshot_version,
+                        )
+                        if abort_ev.is_set():
+                            break
+                        if non_dest_txt is not None:
+                            act_norm = non_dest_txt.replace("\r\n", "\n").replace("\r", "\n")
+                            matched = (act_norm == exp_norm)
+                            if not matched and is_term and readback_method == "uia_text" and exp_norm.strip():
+                                matched = act_norm.rstrip().endswith(exp_norm.rstrip())
+                            if not matched:
                                 invalid_step_err = dict(
                                     ok=False,
                                     status="input_verification_failed",
                                     errorCode="input_verification_failed",
                                     inputVerified=False,
-                                    verificationReason="clipboard_unavailable",
+                                    verificationReason="text_mismatch",
+                                    readbackMethod=readback_method,
                                     expectedText=expected_txt,
+                                    actualText=non_dest_txt,
                                     completedStepIndex=completed,
                                     totalSteps=len(effective_steps),
-                                    error="发送前无法打开剪贴板做输入框读回核对，已拦截回车避免误发。",
+                                    error=(
+                                        f"发送前读回核对不一致（期望「{expected_txt[:60]}」，实际「{non_dest_txt[:60]}」），"
+                                        "已拦截回车避免发出串字或夹带旧草稿的消息。"
+                                    ),
                                 )
                                 break
-                            if not _send_chord([VK_MAP["ctrl"], VK_MAP["a"]], hold_sec=0.015):
-                                break
-                            abort_ev.wait(0.045)
-                            if abort_ev.is_set():
-                                break
-                            if not _send_chord([VK_MAP["ctrl"], VK_MAP["c"]], hold_sec=0.015):
-                                break
-                            abort_ev.wait(0.075)
-                            if abort_ev.is_set():
-                                break
-                            actual_txt = _dh()._clipboard_get_text()
-                        finally:
-                            if orig_clip is not None:
-                                _dh()._clipboard_set_text(orig_clip)
-                        if abort_ev.is_set():
-                            break
-                        exp_norm = expected_txt.replace("\r\n", "\n").replace("\r", "\n")
-                        if actual_txt is None or actual_txt == sentinel:
+                            extra_result["inputVerified"] = True
+                            extra_result["readbackMethod"] = readback_method
+                        elif is_term:
+                            # 终端/控制台窗口严格禁止 Ctrl+A / Ctrl+C 剪贴板读回（Ctrl+C 会发送 SIGINT 中断进程！）
                             invalid_step_err = dict(
                                 ok=False,
-                                status="input_verification_failed",
-                                errorCode="input_verification_failed",
+                                status="clipboard_readback_skipped_terminal",
+                                errorCode="clipboard_readback_skipped_terminal",
                                 inputVerified=False,
-                                verificationReason="focus_or_copy_failed",
+                                verificationSkipped=True,
+                                clipboardReadbackSkipped=True,
+                                readbackMethod="skipped_terminal",
+                                verificationReason="terminal_clipboard_readback_skipped",
+                                terminalWindowClass=term_cls,
                                 expectedText=expected_txt,
                                 actualText=None,
                                 completedStepIndex=completed,
                                 totalSteps=len(effective_steps),
-                                error="发送前读回输入框失败（复制结果未变化，输入框可能未获得焦点），已拦截回车避免误发。",
-                            )
-                            break
-                        act_norm = actual_txt.replace("\r\n", "\n").replace("\r", "\n")
-                        if act_norm != exp_norm:
-                            invalid_step_err = dict(
-                                ok=False,
-                                status="input_verification_failed",
-                                errorCode="input_verification_failed",
-                                inputVerified=False,
-                                verificationReason="text_mismatch",
-                                expectedText=expected_txt,
-                                actualText=actual_txt,
-                                completedStepIndex=completed,
-                                totalSteps=len(effective_steps),
                                 error=(
-                                    f"发送前读回核对不一致（期望「{expected_txt[:60]}」，实际「{actual_txt[:60]}」），"
-                                    "已拦截回车避免发出串字或夹带旧草稿的消息。"
+                                    f"目标窗口为终端/控制台类（{term_cls}）且 UIA/原生文本读回不可用；"
+                                    "已严格禁止发送 Ctrl+A/Ctrl+C 剪贴板读回以避免误发 SIGINT 中断进程。"
                                 ),
                             )
                             break
-                        # 核对一致后按右方向键取消全选并将光标移到末尾，避免后续回车覆盖选中文本
-                        _send_chord([VK_MAP["right"]], hold_sec=0.01)
-                        extra_result["inputVerified"] = True
+                        else:
+                            # 非终端且无 UIA/WM_GETTEXT 时才回退到全格式备份的剪贴板读回
+                            dh = _dh()
+                            u32 = dh._user32
+                            k32 = getattr(dh, "_kernel32", _kernel32)
+                            use_legacy_clip = (
+                                getattr(dh, "_clipboard_get_text", _clipboard_get_text) is not _clipboard_get_text
+                                or getattr(dh, "_clipboard_set_text", _clipboard_set_text) is not _clipboard_set_text
+                            )
+                            sentinel = f"__MODOT_VERIFY_{uuid.uuid4().hex[:12]}__"
+                            orig_clip_v: str | None = None
+                            orig_snap_v: dict | None = None
+                            expected_restore_seq: int | None = None
+                            actual_txt: str | None = None
+                            try:
+                                if use_legacy_clip:
+                                    orig_clip_v = dh._clipboard_get_text()
+                                    set_sent_ok = bool(dh._clipboard_set_text(sentinel))
+                                else:
+                                    orig_snap_v = clipboard_backup(user32=u32, kernel32=k32)
+                                    set_sent_ok = _clipboard_set_text(sentinel, user32=u32, kernel32=k32, private=True)
+                                    if set_sent_ok:
+                                        expected_restore_seq = clipboard_sequence_number(user32=u32)
+                                if not set_sent_ok:
+                                    invalid_step_err = dict(
+                                        ok=False,
+                                        status="input_verification_failed",
+                                        errorCode="input_verification_failed",
+                                        inputVerified=False,
+                                        verificationReason="clipboard_unavailable",
+                                        expectedText=expected_txt,
+                                        completedStepIndex=completed,
+                                        totalSteps=len(effective_steps),
+                                        error="发送前无法打开剪贴板做输入框读回核对，已拦截回车避免误发。",
+                                    )
+                                    break
+                                if not _send_chord([VK_MAP["ctrl"], VK_MAP["a"]], hold_sec=0.015):
+                                    break
+                                abort_ev.wait(0.045)
+                                if abort_ev.is_set():
+                                    break
+                                if not _send_chord([VK_MAP["ctrl"], VK_MAP["c"]], hold_sec=0.015):
+                                    break
+                                if not use_legacy_clip and expected_restore_seq is not None:
+                                    copy_deadline = time.monotonic() + 0.14
+                                    while not abort_ev.is_set():
+                                        cur_seq_c = clipboard_sequence_number(user32=u32)
+                                        if cur_seq_c is not None and cur_seq_c != expected_restore_seq and not clipboard_open_window(u32):
+                                            break
+                                        if time.monotonic() >= copy_deadline:
+                                            break
+                                        abort_ev.wait(0.015)
+                                else:
+                                    abort_ev.wait(0.075)
+                                if abort_ev.is_set():
+                                    break
+                                if use_legacy_clip:
+                                    actual_txt = dh._clipboard_get_text()
+                                else:
+                                    actual_txt = _clipboard_get_text(user32=u32, kernel32=k32)
+                                    post_copy_seq = clipboard_sequence_number(user32=u32)
+                                    if post_copy_seq is not None:
+                                        expected_restore_seq = post_copy_seq
+                            finally:
+                                if use_legacy_clip:
+                                    if orig_clip_v is not None:
+                                        dh._clipboard_set_text(orig_clip_v)
+                                elif orig_snap_v is not None:
+                                    rest_v = clipboard_restore(
+                                        orig_snap_v,
+                                        user32=u32,
+                                        kernel32=k32,
+                                        expected_seq=expected_restore_seq,
+                                    )
+                                    if rest_v.get("abortedReason") == "clipboard_changed_externally":
+                                        extra_result["clipboardRestoreSkipped"] = "clipboard_changed_externally"
+                            if abort_ev.is_set():
+                                break
+                            if actual_txt is None or actual_txt == sentinel:
+                                invalid_step_err = dict(
+                                    ok=False,
+                                    status="input_verification_failed",
+                                    errorCode="input_verification_failed",
+                                    inputVerified=False,
+                                    verificationReason="focus_or_copy_failed",
+                                    readbackMethod="clipboard",
+                                    expectedText=expected_txt,
+                                    actualText=None,
+                                    completedStepIndex=completed,
+                                    totalSteps=len(effective_steps),
+                                    error="发送前读回输入框失败（复制结果未变化，输入框可能未获得焦点），已拦截回车避免误发。",
+                                )
+                                break
+                            act_norm = actual_txt.replace("\r\n", "\n").replace("\r", "\n")
+                            if act_norm != exp_norm:
+                                invalid_step_err = dict(
+                                    ok=False,
+                                    status="input_verification_failed",
+                                    errorCode="input_verification_failed",
+                                    inputVerified=False,
+                                    verificationReason="text_mismatch",
+                                    readbackMethod="clipboard",
+                                    expectedText=expected_txt,
+                                    actualText=actual_txt,
+                                    completedStepIndex=completed,
+                                    totalSteps=len(effective_steps),
+                                    error=(
+                                        f"发送前读回核对不一致（期望「{expected_txt[:60]}」，实际「{actual_txt[:60]}」），"
+                                        "已拦截回车避免发出串字或夹带旧草稿的消息。"
+                                    ),
+                                )
+                                break
+                            # 核对一致后按右方向键取消全选并将光标移到末尾，避免后续回车覆盖选中文本
+                            _send_chord([VK_MAP["right"]], hold_sec=0.01)
+                            extra_result["inputVerified"] = True
+                            extra_result["readbackMethod"] = "clipboard"
                     elif kind == "click_menu_item":
                         target_item = str(step.get("text") or step.get("menu_item") or "").strip()
                         raw_before = step.get("before_popups")

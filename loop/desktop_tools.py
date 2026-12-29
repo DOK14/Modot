@@ -67,9 +67,20 @@ from .desktop_cu.wait_monitor import (
     _coop_status_path, _focus_dir, _format_desktop_action_label, _load_focus,
     _load_wait, _merge_coop_focus, _save_focus, _save_wait, _spawn_wait_monitor,
     _update_focus, _wait_dir, _wait_record_path, awaited_desktop_operations,
-    clear_focus, handoff_state, reconcile_completed_waits, resume_wait, stop_wait,
+    clear_focus as _clear_focus_overlay, handoff_state,
+    reconcile_completed_waits, resume_wait, stop_wait,
 )
 from .desktop_cu.routes import event_meta, route
+
+
+def clear_focus(session_dir: Path | None = None, *, close_elevated: bool = True) -> None:
+    """接管、停止、切换或轮次结束时立即清除全部模拟焦点，并收口本轮临时 UAC 提权助手。"""
+    _clear_focus_overlay(session_dir)
+    if close_elevated:
+        try:
+            DB.close_elevated()
+        except Exception:
+            pass
 
 def _path_inside_project(session_id: str, dest_path: str, fallback_root: Path | None = None) -> bool:
     """判断外部保存目标路径是否落在当前会话关联的真实项目目录内。"""
@@ -257,6 +268,45 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
         tls_stop = current_stop()
         return bool((tls_stop and tls_stop()) or (stop_fn and stop_fn()))
 
+    def _probe_target_wh(backend, target_id: str) -> tuple[int, int]:
+        fc_z = _load_focus(session.dir) or {}
+        if fc_z.get("targetId") == target_id:
+            for cand in (fc_z.get("viewport"), fc_z.get("targetBounds"), fc_z.get("bounds")):
+                w0, h0 = _extract_wh(cand)
+                if w0 > 0 and h0 > 0:
+                    return w0, h0
+        if hasattr(backend, "get_window_rect"):
+            try:
+                try:
+                    rect_res = backend.get_window_rect(target_id, should_stop=_call_stop)
+                except TypeError:
+                    rect_res = backend.get_window_rect(target_id)
+                if isinstance(rect_res, dict) and rect_res.get("ok"):
+                    for cand in (
+                        rect_res,
+                        rect_res.get("bounds"),
+                        rect_res.get("windowBounds"),
+                        rect_res.get("rect"),
+                        rect_res.get("viewport"),
+                    ):
+                        w0, h0 = _extract_wh(cand)
+                        if w0 > 0 and h0 > 0:
+                            return w0, h0
+                if isinstance(rect_res, dict) and rect_res.get("errorCode") not in {"unsupported_method", "unknown_method"}:
+                    return 0, 0
+            except Exception:
+                return 0, 0
+        try:
+            probe_z = backend.observe(target_id, capture="none", max_nodes=10, should_stop=_call_stop)
+            if isinstance(probe_z, dict):
+                for cand in (probe_z.get("viewport"), probe_z.get("bounds"), probe_z.get("windowBounds")):
+                    w0, h0 = _extract_wh(cand)
+                    if w0 > 0 and h0 > 0:
+                        return w0, h0
+        except Exception:
+            pass
+        return 0, 0
+
     # 1. desktop_list_targets
     def desktop_list_targets(query: str = "", include_browser_tabs: bool = True, include_minimized: bool = True):
         PERM.authorize(
@@ -402,22 +452,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 pass
 
         def _obs_target_wh() -> tuple[int, int]:
-            fc_z = _load_focus(session.dir) or {}
-            if fc_z.get("targetId") == target_id:
-                for cand in (fc_z.get("viewport"), fc_z.get("targetBounds"), fc_z.get("bounds")):
-                    w0, h0 = _extract_wh(cand)
-                    if w0 > 0 and h0 > 0:
-                        return w0, h0
-            try:
-                probe_z = backend.observe(target_id, capture="none", max_nodes=10, should_stop=_call_stop)
-                if isinstance(probe_z, dict):
-                    for cand in (probe_z.get("viewport"), probe_z.get("bounds"), probe_z.get("windowBounds")):
-                        w0, h0 = _extract_wh(cand)
-                        if w0 > 0 and h0 > 0:
-                            return w0, h0
-            except Exception:
-                pass
-            return 0, 0
+            return _probe_target_wh(backend, target_id)
 
         zoom_norm_bounds = None
         eff_capture = capture
@@ -566,22 +601,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
 
         # Computer Use 2.0/2.5 归一化坐标 (0-1000) 解析：同时兼容 dict({w,h}/{width,height}) 与 list([x,y,w,h])
         def _target_size_wh() -> tuple[int, int]:
-            fc = _load_focus(session.dir) or {}
-            if fc.get("targetId") == target_id:
-                for cand in (fc.get("viewport"), fc.get("targetBounds"), fc.get("bounds")):
-                    w0, h0 = _extract_wh(cand)
-                    if w0 > 0 and h0 > 0:
-                        return w0, h0
-            try:
-                probe_o = backend.observe(target_id, capture="none", max_nodes=10, should_stop=_call_stop)
-                if isinstance(probe_o, dict):
-                    for cand in (probe_o.get("viewport"), probe_o.get("bounds"), probe_o.get("windowBounds")):
-                        w0, h0 = _extract_wh(cand)
-                        if w0 > 0 and h0 > 0:
-                            return w0, h0
-            except Exception:
-                pass
-            return 0, 0
+            return _probe_target_wh(backend, target_id)
 
         if (x is None or y is None) and norm_x is not None and norm_y is not None:
             tw, th = _target_size_wh()
@@ -610,7 +630,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                     backend.focus(target_id, {"clear": True})
                 except Exception:
                     pass
-                clear_focus(session.dir)
+                clear_focus(session.dir, close_elevated=False)
                 return dict(ok=True, status="annotation_cleared", action="annotate", cleared=True, inputOccupied=False, isolatedInput=True)
             ttl_sec = max(1.0, min(60.0, float(duration_ms or 8000) / 1000.0))
             guide_label = str(highlight_label or text or "请关注这里").strip()[:120]
@@ -912,11 +932,33 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                             **({"note": "动作执行后窗口画面未发生变化（未上传截图以节省 Token）。"} if not diff_res.get("changed") else {}),
                         }
                         if diff_res.get("changed") and diff_res.get("data_url"):
+                            diff_url = str(diff_res["data_url"])
+                            diff_bytes = 0
+                            diff_hash = ""
+                            if ";base64," in diff_url:
+                                try:
+                                    raw_diff = base64.b64decode(diff_url.split(";base64,", 1)[1])
+                                    diff_bytes = len(raw_diff)
+                                    diff_hash = hashlib.sha256(raw_diff).hexdigest()
+                                except Exception:
+                                    pass
+                            diff_title = str(res.get("title") or target_id or "window")[:40]
                             res["image"] = {
-                                "data_url": diff_res["data_url"],
+                                "name": f"{diff_title}_diff.png",
+                                "bytes": diff_bytes,
+                                "hash": diff_hash,
+                                "mime": "image/png",
+                                "format": "PNG",
+                                "data_url": diff_url,
                                 "width": diff_res.get("width"),
                                 "height": diff_res.get("height"),
                                 "diffCropped": True,
+                                "source": {
+                                    "kind": "desktop-capture",
+                                    "targetId": target_id,
+                                    "captureMode": "diff",
+                                    "diffBounds": diff_res.get("diffBounds"),
+                                },
                             }
                             post_img_data_url = post_diff_frame_url
                             _maybe_transcribe_for_text_model(session, res, _call_stop)
@@ -1081,7 +1123,13 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 ),
                 human_only=True,
             )
-            res = DB.host_backend().enable_elevated(should_stop=_call_stop)
+            call_ctx = current_call() or {}
+            res = DB.host_backend().enable_elevated(
+                target_id=target_id,
+                session_id=str(call_ctx.get("sessionId") or sid),
+                run_id=str(call_ctx.get("runId") or getattr(session, "run_id", "") or ""),
+                should_stop=_call_stop,
+            )
             return dict(
                 ok=bool(res.get("ok")),
                 mode="elevated_uac",

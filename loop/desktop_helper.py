@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import secrets
 import sys
 import threading
 import time
@@ -56,6 +57,7 @@ class DesktopHelperEngine(UiaObserveMixin, InputActionsMixin, OcrActionsMixin):
         self._walker_ptr = 0
         self._snapshots: dict[str, dict] = {}
         self._snap_seq = 0
+        self._snap_boot_id = secrets.token_hex(4)
         self._overlay = _Win32FocusOverlay()
         self._hud = _Win32CoopHud()
         self._cursor = _CURSOR.ModotSystemCursor()
@@ -121,6 +123,8 @@ class DesktopHelperEngine(UiaObserveMixin, InputActionsMixin, OcrActionsMixin):
                 hwnd=int(params["hwnd"]),
                 max_width=int(params.get("max_width") or 784),
             )
+        if method == "get_window_rect":
+            return self.get_window_rect(hwnd=int(params["hwnd"]))
         if method == "observe_window":
             return self.observe_window(
                 hwnd=int(params["hwnd"]),

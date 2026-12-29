@@ -857,16 +857,14 @@ def _resolve_cli_text_output(
         non_empty = [s for s in segments if isinstance(s, dict) and str(s.get("text") or "").strip()]
         if not non_empty:
             return ""
+        if stopped:
+            # 无 ID 的停止状态帧（含连续多条不同停止提示）不能作为上一条增量正文的完整替代。
+            while len(non_empty) > 1 and non_empty[-1].get("completed") and non_empty[-1].get("unconfirmed_replacement"):
+                non_empty.pop()
         last = non_empty[-1]
         last_txt = str(last.get("text") or "").strip()
         if last.get("completed"):
-            if stopped and last.get("unconfirmed_replacement") and len(non_empty) > 1:
-                # 无 ID 的停止状态帧不能作为上一条增量正文的完整替代。
-                non_empty.pop()
-                last = non_empty[-1]
-                last_txt = str(last["text"]).strip()
-            else:
-                return last_txt
+            return last_txt
         completed_prev = [
             str(s.get("text") or "").strip()
             for s in non_empty[:-1]
@@ -1836,10 +1834,23 @@ class _CliTurnState:
             and not last_seg.get("completed")
         )
         pending_delta = pending_legacy and last_seg.get("mode") == "delta"
+        unconfirmed_base = last_seg if pending_delta else None
+        if unconfirmed_base is None and last_seg is not None and last_seg.get("unconfirmed_replacement"):
+            for prev_seg in reversed(self.message_segments[:-1]):
+                if prev_seg.get("unconfirmed_replacement"):
+                    continue
+                if (
+                    not prev_seg.get("explicit_id")
+                    and not prev_seg.get("completed")
+                    and prev_seg.get("mode") == "delta"
+                ):
+                    unconfirmed_base = prev_seg
+                break
+        trailing_unconfirmed_delta = unconfirmed_base is not None
 
-        # 2) 无 ID 的轮次汇总。若前面仍在无 ID 流式输出，和 assistant 终稿一起
-        # 交给下方的 final 分支，避免进程退出前的停止提示抹掉增量正文。
-        if stage == "turn_result" and not (mode == "final" and pending_delta):
+        # 2) 无 ID 的轮次汇总。若前面仍在无 ID 流式输出（或紧跟未确认的停止提示），
+        # 和 assistant 终稿一起交给下方的 final 分支，避免进程退出前的停止提示抹掉增量正文。
+        if stage == "turn_result" and not (mode == "final" and trailing_unconfirmed_delta):
             self._saw_step_since_last_msg = False
             non_empty = [s for s in self.message_segments if str(s.get("text") or "").strip()]
             if non_empty:
@@ -1936,7 +1947,10 @@ class _CliTurnState:
         self._saw_step_since_last_msg = False
         # 无 ID 的 final 可能是停止提示。工具步能分段，completed 只能证明
         # 这一帧结束。除非终稿包含已有增量，须等本轮停止状态定下来再选正文。
-        unconfirmed_replacement = pending_delta and not txt.strip().startswith(last_seg["text"].strip())
+        unconfirmed_replacement = (
+            unconfirmed_base is not None
+            and not txt.strip().startswith(str(unconfirmed_base.get("text") or "").strip())
+        )
         if can_finalize and not unconfirmed_replacement:
             last_seg["text"] = txt
             last_seg["mode"] = "final"
@@ -1945,7 +1959,7 @@ class _CliTurnState:
             if stage:
                 last_seg["stage"] = stage
         else:
-            if last_seg is not None and last_seg.get("completed") and str(last_seg.get("text") or "") == txt:
+            if last_seg is not None and last_seg.get("completed") and str(last_seg.get("text") or "").strip() == txt.strip():
                 return True
             self._legacy_seg_counter += 1
             self.message_segments.append({
@@ -1982,13 +1996,20 @@ class _CliTurnState:
     def export_messages(self, *, stopped: bool | None = None) -> list[dict[str, Any]]:
         """导出有序消息段。未给出停止状态时保留原段，便于排查。"""
         out: list[dict[str, Any]] = []
-        for s in self.message_segments:
+        trailing_unconfirmed_start = len(self.message_segments)
+        if stopped:
+            while (
+                trailing_unconfirmed_start > 0
+                and self.message_segments[trailing_unconfirmed_start - 1].get("unconfirmed_replacement")
+            ):
+                trailing_unconfirmed_start -= 1
+        for idx, s in enumerate(self.message_segments):
             txt = str(s.get("text") or "").strip()
             if not txt:
                 continue
-            # 正常修订仍只导出明确终稿。停止时保留有歧义的最后一对原段。
+            # 正常修订仍只导出明确终稿。停止时保留有歧义的末尾增量及后续停止提示原段。
             if (out and s.get("replaces_previous") and stopped is not None
-                    and not (stopped and s is self.message_segments[-1])):
+                    and not (stopped and idx >= trailing_unconfirmed_start)):
                 out.pop()
             row: dict[str, Any] = {
                 "text": txt,

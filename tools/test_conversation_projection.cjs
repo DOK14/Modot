@@ -392,14 +392,66 @@ const manifestCss = fs.readFileSync(path.join(cssDir, 'conversation-base.css'), 
 const bundledCss = manifestCss.replace(/@import\s+["']([^"']+)["'];/g, (_, rel) =>
   fs.readFileSync(path.join(cssDir, rel), 'utf8'));
 const conversationCss = require('../desktop/renderer-v2/node_modules/postcss').parse(bundledCss);
+function splitTopLevelSelectors(selectorText) {
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < selectorText.length; i++) {
+    const ch = selectorText[i];
+    if (ch === '(' || ch === '[') depth++;
+    else if (ch === ')' || ch === ']') depth--;
+    else if (ch === ',' && depth === 0) {
+      parts.push(selectorText.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  parts.push(selectorText.slice(start).trim());
+  return parts;
+}
+function isBalancedPrefixWrap(selector, prefix) {
+  if (!selector.startsWith(prefix) || !selector.endsWith(')')) return false;
+  let depth = 0;
+  for (let i = prefix.length - 1; i < selector.length; i++) {
+    if (selector[i] === '(') depth++;
+    else if (selector[i] === ')') {
+      depth--;
+      if (depth === 0 && i !== selector.length - 1) return false;
+    }
+  }
+  return depth === 0;
+}
+function isZeroSpecScopedWhere(selector) {
+  if (!isBalancedPrefixWrap(selector, ':where(')) return false;
+  const inner = selector.slice(':where('.length, -1).trim();
+  const branches = splitTopLevelSelectors(inner);
+  return branches.length > 0 && branches.every(branch => /^\.legacy-conversation(?:\s|[.:\[#>])/.test(branch));
+}
 const selectors = [];
+let standardScopedCount = 0;
+let zeroSpecScopedCount = 0;
 conversationCss.walkRules(rule => {
   for (let parent = rule.parent; parent; parent = parent.parent)
     if (parent.type === 'atrule' && /keyframes$/i.test(parent.name)) return;
-  assert.match(rule.selector, /^:where\(\.legacy-conversation\):is\(/);
-  assert.ok(rule.selector.includes(', :where(.legacy-conversation) :is('));
+  const parts = splitTopLevelSelectors(rule.selector.trim());
+  if (parts.every(isZeroSpecScopedWhere)) {
+    zeroSpecScopedCount++;
+  } else {
+    assert.match(rule.selector, /^:where\(\.legacy-conversation\):is\(/);
+    assert.ok(rule.selector.includes(', :where(.legacy-conversation) :is('));
+    for (const part of parts) {
+      assert.ok(
+        isBalancedPrefixWrap(part, ':where(.legacy-conversation):is(') ||
+          isBalancedPrefixWrap(part, ':where(.legacy-conversation) :is('),
+        `Unscoped conversation selector: ${part}`,
+      );
+    }
+    standardScopedCount++;
+  }
   selectors.push(rule.selector);
 });
+assert.ok(standardScopedCount > 0 && zeroSpecScopedCount > 0);
+assert.equal(isZeroSpecScopedWhere(':where(.legacy-conversation .msg .body > code, .leaked)'), false);
+assert.equal(isBalancedPrefixWrap(':where(.legacy-conversation):is(.a), .leaked', ':where(.legacy-conversation):is('), false);
 for (const selector of ['.shell', '#feed', '.composer']) {
   assert.ok(selectors.some(value => value.includes(selector)));
 }

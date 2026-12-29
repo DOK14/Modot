@@ -1271,8 +1271,8 @@ class StreamJsonWarmPool:
         groups = sorted({str(g).strip() for g in (mcp_groups or ()) if str(g).strip()})
         extras = [CE._canonical_cwd(d) for d in (extra_read_dirs or ()) if str(d or "").strip()]
         fingerprint = (exe, cwd_str, eff_model, eff_effort, pm, tuple(groups), tuple(extras))
-        if self.engine_id == "agy" and groups:
-            fingerprint += (mcp_endpoint,)
+        if groups:
+            fingerprint += (str(mcp_endpoint or "").strip(),)
 
         conv_lock = self._conv_lock(cid)
         conv_lock.acquire()

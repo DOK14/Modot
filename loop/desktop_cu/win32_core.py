@@ -47,8 +47,11 @@ DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
 GW_HWNDPREV = 3
 GW_OWNER = 4
 GWL_STYLE = -16
+ES_PASSWORD = 0x0020
 ES_READONLY = 0x0800
 WM_SETTEXT = 0x000C
+WM_GETTEXT = 0x000D
+WM_GETTEXTLENGTH = 0x000E
 EM_GETTEXTMODE = 0x0400 + 90
 TM_RICHTEXT = 2
 BM_SETSTATE = 0x00F3
@@ -74,8 +77,100 @@ WS_EX_TRANSPARENT = 0x00000020
 WS_EX_LAYERED = 0x00080000
 WS_EX_NOACTIVATE = 0x08000000
 WS_POPUP = 0x80000000
+CF_TEXT = 1
+CF_BITMAP = 2
+CF_METAFILEPICT = 3
+CF_SYLK = 4
+CF_DIF = 5
+CF_TIFF = 6
+CF_OEMTEXT = 7
+CF_DIB = 8
+CF_PALETTE = 9
+CF_PENDATA = 10
+CF_RIFF = 11
+CF_WAVE = 12
 CF_UNICODETEXT = 13
+CF_ENHMETAFILE = 14
+CF_HDROP = 15
+CF_LOCALE = 16
+CF_DIBV5 = 17
+CF_OWNERDISPLAY = 0x0080
+CF_DSPTEXT = 0x0081
+CF_DSPBITMAP = 0x0082
+CF_DSPMETAFILEPICT = 0x0083
+CF_DSPENHMETAFILE = 0x008E
+CF_PRIVATEFIRST = 0x0200
+CF_PRIVATELAST = 0x02FF
+CF_GDIOBJFIRST = 0x0300
+CF_GDIOBJLAST = 0x03FF
 GMEM_MOVEABLE = 0x0002
+
+CLIPBOARD_MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024
+CLIPBOARD_PRIVACY_FORMAT_EXCLUDE_MONITOR = "ExcludeClipboardContentFromMonitorProcessing"
+CLIPBOARD_PRIVACY_FORMAT_HISTORY = "CanIncludeInClipboardHistory"
+CLIPBOARD_PRIVACY_FORMAT_CLOUD = "CanUploadToCloudClipboard"
+CLIPBOARD_PASTE_MIN_SETTLE_SEC = 0.12
+CLIPBOARD_PASTE_LONG_SETTLE_SEC = 0.18
+CLIPBOARD_PASTE_MAX_WAIT_SEC = 0.60
+CLIPBOARD_PASTE_POLL_SEC = 0.02
+
+_CLIPBOARD_NON_HGLOBAL_FORMATS = frozenset({
+    CF_BITMAP,
+    CF_METAFILEPICT,
+    CF_PALETTE,
+    CF_ENHMETAFILE,
+    CF_OWNERDISPLAY,
+    CF_DSPBITMAP,
+    CF_DSPMETAFILEPICT,
+    CF_DSPENHMETAFILE,
+})
+
+TERMINAL_WINDOW_CLASSES = frozenset({
+    "consolewindowclass",
+    "cascadia_hosting_window_class",
+    "windowsterminal",
+    "mintty",
+    "putty",
+    "virtualconsoleclass",
+    "virtualconsoleclassghost",
+    "conemu",
+    "conemu64",
+    "alacritty",
+    "org.wezfurlong.wezterm",
+    "wezterm",
+    "hyper",
+    "kitty",
+    "mobaxterm",
+    "console_2_main",
+})
+
+_TERMINAL_CLASS_PREFIXES = (
+    "cascadia_hosting_window",
+    "virtualconsoleclass",
+    "conemu",
+    "org.wezfurlong.wezterm",
+    "mintty",
+    "alacritty",
+    "putty",
+)
+
+STANDARD_EDIT_CLASSES = frozenset({
+    "edit",
+    "richedit",
+    "richedit20a",
+    "richedit20w",
+    "richedit50w",
+    "richeditd2dpt",
+    "msftedit",
+})
+_RICH_EDIT_CLASSES = frozenset({
+    "richedit",
+    "richedit20a",
+    "richedit20w",
+    "richedit50w",
+    "richeditd2dpt",
+    "msftedit",
+})
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
 LWA_COLORKEY = 0x00000001
 LWA_ALPHA = 0x00000002
@@ -92,6 +187,7 @@ UIA_VALUE_PATTERN_ID = 10002
 UIA_SCROLL_PATTERN_ID = 10004
 UIA_EXPAND_COLLAPSE_PATTERN_ID = 10005
 UIA_SELECTION_ITEM_PATTERN_ID = 10010
+UIA_TEXT_PATTERN_ID = 10014
 UIA_TOGGLE_PATTERN_ID = 10015
 
 # UIA ControlType IDs -> 人类可读角色名
@@ -167,6 +263,8 @@ if IS_WINDOWS:
     IID_TOGGLE = _guid("94CF8058-9B8D-4AB9-8BFD-4CD0A33C8C70")
     IID_EXPAND_COLLAPSE = _guid("619BE086-1F4E-4EE4-BAFA-210128738730")
     IID_SCROLL = _guid("88F4D42A-E881-459D-A77C-73BBBB7E02DC")
+    IID_TEXT = _guid("32EBA289-3583-42C9-9C59-3B6D9A1E9B6A")
+    IID_TEXT_RANGE = _guid("A543CC6A-F4AE-494B-8239-C814481187A8")
 
     class BITMAPINFOHEADER(ctypes.Structure):
         _fields_ = [
@@ -214,6 +312,19 @@ if IS_WINDOWS:
 
     class TOKEN_ELEVATION(ctypes.Structure):
         _fields_ = [("TokenIsElevated", wt.DWORD)]
+
+    class GUITHREADINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wt.DWORD),
+            ("flags", wt.DWORD),
+            ("hwndActive", wt.HWND),
+            ("hwndFocus", wt.HWND),
+            ("hwndCapture", wt.HWND),
+            ("hwndMenuOwner", wt.HWND),
+            ("hwndMoveSize", wt.HWND),
+            ("hwndCaret", wt.HWND),
+            ("rcCaret", wt.RECT),
+        ]
 
     _user32 = ctypes.windll.user32
     _gdi32 = ctypes.windll.gdi32
@@ -306,8 +417,20 @@ if IS_WINDOWS:
     _user32.GetClipboardData.restype = wt.HANDLE
     _user32.SetClipboardData.argtypes = [wt.UINT, wt.HANDLE]
     _user32.SetClipboardData.restype = wt.HANDLE
+    _user32.EnumClipboardFormats.argtypes = [wt.UINT]
+    _user32.EnumClipboardFormats.restype = wt.UINT
+    _user32.RegisterClipboardFormatW.argtypes = [wt.LPCWSTR]
+    _user32.RegisterClipboardFormatW.restype = wt.UINT
+    _user32.GetClipboardSequenceNumber.argtypes = []
+    _user32.GetClipboardSequenceNumber.restype = wt.DWORD
+    _user32.GetOpenClipboardWindow.argtypes = []
+    _user32.GetOpenClipboardWindow.restype = wt.HWND
+    _user32.GetGUIThreadInfo.argtypes = [wt.DWORD, ctypes.POINTER(GUITHREADINFO)]
+    _user32.GetGUIThreadInfo.restype = wt.BOOL
     _kernel32.GlobalAlloc.argtypes = [wt.UINT, ctypes.c_size_t]
     _kernel32.GlobalAlloc.restype = wt.HGLOBAL
+    _kernel32.GlobalSize.argtypes = [wt.HGLOBAL]
+    _kernel32.GlobalSize.restype = ctypes.c_size_t
     _kernel32.GlobalLock.argtypes = [wt.HGLOBAL]
     _kernel32.GlobalLock.restype = ctypes.c_void_p
     _kernel32.GlobalUnlock.argtypes = [wt.HGLOBAL]
@@ -466,18 +589,219 @@ def _verify_rich_edit(control: int, actual: str, expected: str) -> tuple[str, bo
     return actual, actual == expected.replace("\r\n", "\r").replace("\n", "\r")
 
 
-def _read_back_value(pattern: int, expected: str, *, chromium: bool) -> str | None:
+def _read_back_value(
+    pattern: int,
+    expected: str,
+    *,
+    chromium: bool,
+    vtbl_call=None,
+    bstr_to_str=None,
+) -> str | None:
     """Chromium 先接受填写，稍后才更新辅助功能树。只重读原控件，不重发填写。"""
+    vcall = vtbl_call if vtbl_call is not None else _vtbl_call
+    b2s = bstr_to_str if bstr_to_str is not None else _bstr_to_str
     deadline = time.monotonic() + (1.0 if chromium else 0)
     while True:
         vb = ctypes.c_void_p()
-        hr = _vtbl_call(pattern, 4, ctypes.c_long, [ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(vb))
+        hr = vcall(pattern, 4, ctypes.c_long, [ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(vb))
         if hr != 0:
             return None
-        actual = _bstr_to_str(vb.value)
+        actual = b2s(vb.value)
         if actual == expected or time.monotonic() >= deadline:
             return actual
         time.sleep(0.02)
+
+
+def read_back_text_pattern(
+    text_pattern: int,
+    expected: str,
+    *,
+    chromium: bool = False,
+    max_chars: int = 65536,
+    vtbl_call=None,
+    bstr_to_str=None,
+    com_release=None,
+) -> str | None:
+    """通过 IUIAutomationTextPattern::DocumentRange::GetText 非破坏性读回文本。"""
+    vcall = vtbl_call if vtbl_call is not None else _vtbl_call
+    b2s = bstr_to_str if bstr_to_str is not None else _bstr_to_str
+    rel = com_release if com_release is not None else _com_release
+    deadline = time.monotonic() + (0.4 if chromium else 0.0)
+    exp_norm = str(expected or "").replace("\r\n", "\n").replace("\r", "\n")
+    while True:
+        rng_ptr = ctypes.c_void_p()
+        hr = vcall(text_pattern, 7, ctypes.c_long, [ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(rng_ptr))
+        if hr != 0 or not rng_ptr.value:
+            return None
+        try:
+            vb = ctypes.c_void_p()
+            hr_t = vcall(
+                rng_ptr.value,
+                12,
+                ctypes.c_long,
+                [ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)],
+                int(max_chars),
+                ctypes.byref(vb),
+            )
+            if hr_t != 0:
+                return None
+            actual = b2s(vb.value)
+        finally:
+            rel(rng_ptr)
+        act_norm = actual.replace("\r\n", "\n").replace("\r", "\n")
+        if act_norm == exp_norm or time.monotonic() >= deadline:
+            return actual
+        time.sleep(0.02)
+
+
+def _window_class_u32(hwnd: int, user32=None, *, class_getter=None) -> str:
+    if not hwnd:
+        return ""
+    if class_getter is not None:
+        try:
+            return str(class_getter(hwnd) or "")
+        except Exception:
+            return ""
+    if not IS_WINDOWS and user32 is None:
+        return ""
+    u32 = user32 if user32 is not None else _user32
+    try:
+        buf = ctypes.create_unicode_buffer(256)
+        u32.GetClassNameW(hwnd, buf, len(buf))
+        return buf.value
+    except Exception:
+        return ""
+
+
+def _focused_child_hwnd(hwnd: int, user32=None) -> int:
+    """查询目标窗口所在线程的焦点子窗口句柄（无需 AttachThreadInput）。"""
+    if not hwnd or (not IS_WINDOWS and user32 is None):
+        return 0
+    u32 = user32 if user32 is not None else _user32
+    try:
+        pid = wt.DWORD(0)
+        tid = u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not isinstance(tid, int) or isinstance(tid, bool) or tid <= 0:
+            return 0
+        gti = GUITHREADINFO()
+        gti.cbSize = ctypes.sizeof(GUITHREADINFO)
+        ok = u32.GetGUIThreadInfo(tid, ctypes.byref(gti))
+        if not isinstance(ok, int) or isinstance(ok, bool) or not ok:
+            return 0
+        focus_h = int(gti.hwndFocus or 0)
+        if not focus_h:
+            return 0
+        if focus_h == int(hwnd):
+            return focus_h
+        is_child = u32.IsChild(hwnd, focus_h)
+        if isinstance(is_child, int) and not isinstance(is_child, bool) and is_child:
+            return focus_h
+        root_h = u32.GetAncestor(focus_h, GA_ROOT)
+        if isinstance(root_h, int) and not isinstance(root_h, bool) and int(root_h) == int(hwnd):
+            return focus_h
+        return 0
+    except Exception:
+        return 0
+
+
+def is_terminal_class(class_name: str) -> bool:
+    """判断窗口类名（不区分大小写）是否属于终端/控制台窗口。"""
+    cls_l = str(class_name or "").strip().casefold()
+    if not cls_l:
+        return False
+    if cls_l in TERMINAL_WINDOW_CLASSES:
+        return True
+    return any(cls_l.startswith(pfx) for pfx in _TERMINAL_CLASS_PREFIXES)
+
+
+def is_terminal_window(hwnd: int, user32=None, *, class_getter=None) -> tuple[bool, str]:
+    """检查目标窗口、顶层根窗口及线程焦点子窗口是否为终端/控制台类窗口。"""
+    if not hwnd:
+        return False, ""
+    u32 = user32 if user32 is not None else (_user32 if IS_WINDOWS else None)
+    candidates: list[int] = [int(hwnd)]
+    if u32 is not None:
+        try:
+            root_raw = u32.GetAncestor(hwnd, GA_ROOT)
+            if isinstance(root_raw, int) and not isinstance(root_raw, bool) and root_raw > 0 and int(root_raw) not in candidates:
+                candidates.append(int(root_raw))
+        except Exception:
+            pass
+        focus_h = _focused_child_hwnd(hwnd, user32=u32)
+        if focus_h and focus_h not in candidates:
+            candidates.append(focus_h)
+
+    primary_cls = ""
+    for idx, cand in enumerate(candidates):
+        cls = _window_class_u32(cand, user32=u32, class_getter=class_getter)
+        if idx == 0:
+            primary_cls = cls
+        if is_terminal_class(cls):
+            return True, cls
+    return False, primary_cls
+
+
+def read_edit_control_text(hwnd: int, user32=None, *, class_getter=None) -> str | None:
+    """对标准 Win32 Edit/RichEdit 焦点控件用 WM_GETTEXT 安全读回（不触碰剪贴板与按键）。"""
+    if not hwnd or (not IS_WINDOWS and user32 is None):
+        return None
+    u32 = user32 if user32 is not None else _user32
+    candidates: list[int] = []
+    focus_h = _focused_child_hwnd(hwnd, user32=u32)
+    if focus_h:
+        candidates.append(focus_h)
+    if int(hwnd) not in candidates:
+        candidates.append(int(hwnd))
+
+    ctrl = 0
+    ctrl_cls_l = ""
+    for cand in candidates:
+        cls_l = _window_class_u32(cand, user32=u32, class_getter=class_getter).strip().casefold()
+        if cls_l in STANDARD_EDIT_CLASSES:
+            ctrl = cand
+            ctrl_cls_l = cls_l
+            break
+    if not ctrl:
+        return None
+
+    try:
+        style = u32.GetWindowLongW(ctrl, GWL_STYLE)
+        if isinstance(style, int) and not isinstance(style, bool) and (style & ES_PASSWORD):
+            return None
+    except Exception:
+        pass
+
+    try:
+        res_len = ctypes.c_size_t(0)
+        ok_len = u32.SendMessageTimeoutW(
+            ctrl, WM_GETTEXTLENGTH, 0, 0, SMTO_ABORTIFHUNG, 250, ctypes.byref(res_len),
+        )
+        if not isinstance(ok_len, int) or isinstance(ok_len, bool) or not ok_len:
+            return None
+        char_len = min(262144, max(0, int(res_len.value)))
+        if char_len == 0:
+            return ""
+        buf = ctypes.create_unicode_buffer(char_len + 2)
+        res_copy = ctypes.c_size_t(0)
+        ok_txt = u32.SendMessageTimeoutW(
+            ctrl, WM_GETTEXT, char_len + 1, ctypes.addressof(buf), SMTO_ABORTIFHUNG, 250, ctypes.byref(res_copy),
+        )
+        if not isinstance(ok_txt, int) or isinstance(ok_txt, bool) or not ok_txt:
+            return None
+        text = buf.value
+        if ctrl_cls_l in _RICH_EDIT_CLASSES and text.endswith("\r"):
+            try:
+                mode_res = ctypes.c_size_t(0)
+                ok_mode = u32.SendMessageTimeoutW(
+                    ctrl, EM_GETTEXTMODE, 0, 0, SMTO_ABORTIFHUNG, 150, ctypes.byref(mode_res),
+                )
+                if isinstance(ok_mode, int) and not isinstance(ok_mode, bool) and ok_mode and (int(mode_res.value) & TM_RICHTEXT):
+                    text = text.removesuffix("\r")
+            except Exception:
+                pass
+        return text
+    except Exception:
+        return None
 
 
 def _window_rect(hwnd: int) -> list[int]:
@@ -558,9 +882,345 @@ def _clipboard_open_retry(user32, retries: int = 5, delay: float = 0.015) -> boo
     return False
 
 
+def is_hglobal_clipboard_format(fmt: int) -> bool:
+    """判断剪贴板格式是否使用可安全 GlobalSize/GlobalLock 复制的 HGLOBAL 内存句柄。"""
+    if not isinstance(fmt, int) or isinstance(fmt, bool) or fmt <= 0:
+        return False
+    if fmt in _CLIPBOARD_NON_HGLOBAL_FORMATS:
+        return False
+    if CF_PRIVATEFIRST <= fmt <= CF_PRIVATELAST:
+        return False
+    if CF_GDIOBJFIRST <= fmt <= CF_GDIOBJLAST:
+        return False
+    return True
+
+
+def clipboard_sequence_number(user32=None) -> int | None:
+    """读取 Windows 剪贴板序列号（不可用或为未配置 Mock 时返回 None）。"""
+    if not IS_WINDOWS and user32 is None:
+        return None
+    u32 = user32 if user32 is not None else _user32
+    fn = getattr(u32, "GetClipboardSequenceNumber", None)
+    if fn is None:
+        return None
+    try:
+        seq = fn()
+        if isinstance(seq, int) and not isinstance(seq, bool):
+            return int(seq)
+    except Exception:
+        pass
+    return None
+
+
+def clipboard_open_window(user32=None) -> int:
+    """返回当前持有剪贴板打开锁的窗口句柄（空闲或不可用返回 0）。"""
+    if not IS_WINDOWS and user32 is None:
+        return 0
+    u32 = user32 if user32 is not None else _user32
+    fn = getattr(u32, "GetOpenClipboardWindow", None)
+    if fn is None:
+        return 0
+    try:
+        owner = fn()
+        if isinstance(owner, int) and not isinstance(owner, bool):
+            return int(owner)
+    except Exception:
+        pass
+    return 0
+
+
+def _register_clipboard_format(u32, name: str) -> int:
+    fn = getattr(u32, "RegisterClipboardFormatW", None)
+    if fn is None:
+        return 0
+    try:
+        fmt = fn(name)
+        if isinstance(fmt, int) and not isinstance(fmt, bool) and fmt > 0:
+            return int(fmt)
+    except Exception:
+        pass
+    return 0
+
+
+def _clipboard_write_hglobal(u32, k32, fmt: int, raw: bytes) -> bool:
+    """分配 GMEM_MOVEABLE 块、写入原始字节并交由 SetClipboardData 接管所有权。"""
+    size = len(raw)
+    alloc_size = max(1, size)
+    hmem = k32.GlobalAlloc(GMEM_MOVEABLE, alloc_size)
+    if not hmem:
+        return False
+    ptr = k32.GlobalLock(hmem)
+    if not ptr:
+        k32.GlobalFree(hmem)
+        return False
+    try:
+        if size > 0:
+            ctypes.memmove(ptr, raw, size)
+        else:
+            ctypes.memset(ptr, 0, 1)
+    finally:
+        k32.GlobalUnlock(hmem)
+    if not u32.SetClipboardData(int(fmt), hmem):
+        k32.GlobalFree(hmem)
+        return False
+    return True
+
+
+def _clipboard_write_privacy_markers(u32, k32) -> dict[str, int]:
+    """在剪贴板已打开时写入 Windows 隐私标记，防止粘贴内容进入剪贴板历史、云同步或第三方监听。"""
+    written: dict[str, int] = {}
+    dword_zero = struct.pack("<I", 0)
+    for fmt_name, payload in (
+        (CLIPBOARD_PRIVACY_FORMAT_EXCLUDE_MONITOR, dword_zero),
+        (CLIPBOARD_PRIVACY_FORMAT_HISTORY, dword_zero),
+        (CLIPBOARD_PRIVACY_FORMAT_CLOUD, dword_zero),
+    ):
+        fmt_id = _register_clipboard_format(u32, fmt_name)
+        if fmt_id and _clipboard_write_hglobal(u32, k32, fmt_id, payload):
+            written[fmt_name] = fmt_id
+    return written
+
+
+def clipboard_backup(
+    user32=None,
+    kernel32=None,
+    *,
+    max_bytes: int = CLIPBOARD_MAX_SNAPSHOT_BYTES,
+    retries: int = 5,
+    delay: float = 0.015,
+) -> dict | None:
+    """全格式备份 Windows 剪贴板中的全部 HGLOBAL 格式（Unicode/ANSI/DIB/DIBV5/HDROP/RTF/HTML/自定义格式）。
+
+    安全跳过非 HGLOBAL/GDI 句柄（CF_BITMAP/CF_ENHMETAFILE/CF_PALETTE/CF_METAFILEPICT 等）
+    及延迟渲染失败或空句柄，并按 `max_bytes`（默认 32 MiB）限制快照内存上限避免 OOM。
+    """
+    if not IS_WINDOWS and user32 is None:
+        return None
+    u32 = user32 if user32 is not None else _user32
+    k32 = kernel32 if kernel32 is not None else _kernel32
+    cap = max(0, int(max_bytes))
+    if not _clipboard_open_retry(u32, retries=retries, delay=delay):
+        return None
+    formats: list[tuple[int, bytes]] = []
+    skipped: list[int] = []
+    total_bytes = 0
+    truncated = False
+    try:
+        seq = clipboard_sequence_number(u32)
+        seen: set[int] = set()
+        fmt = 0
+        for _ in range(256):
+            try:
+                nxt = u32.EnumClipboardFormats(fmt)
+            except Exception:
+                break
+            if not isinstance(nxt, int) or isinstance(nxt, bool) or nxt <= 0:
+                break
+            fmt = int(nxt)
+            if fmt in seen:
+                break
+            seen.add(fmt)
+            if not is_hglobal_clipboard_format(fmt):
+                skipped.append(fmt)
+                continue
+            try:
+                handle = u32.GetClipboardData(fmt)
+            except Exception:
+                skipped.append(fmt)
+                continue
+            if not handle:
+                skipped.append(fmt)
+                continue
+            try:
+                size = k32.GlobalSize(handle)
+            except Exception:
+                skipped.append(fmt)
+                continue
+            if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+                skipped.append(fmt)
+                continue
+            if size > cap or (total_bytes + size) > cap:
+                truncated = True
+                skipped.append(fmt)
+                continue
+            ptr = None
+            try:
+                ptr = k32.GlobalLock(handle)
+                if not ptr:
+                    skipped.append(fmt)
+                    continue
+                data = ctypes.string_at(ptr, size)
+            except Exception:
+                skipped.append(fmt)
+                continue
+            finally:
+                if ptr:
+                    try:
+                        k32.GlobalUnlock(handle)
+                    except Exception:
+                        pass
+            formats.append((fmt, data))
+            total_bytes += len(data)
+        return {
+            "formats": formats,
+            "totalBytes": total_bytes,
+            "skippedFormats": skipped,
+            "truncated": truncated,
+            "sequenceNumber": seq,
+        }
+    except Exception:
+        return None
+    finally:
+        try:
+            u32.CloseClipboard()
+        except Exception:
+            pass
+
+
+def clipboard_restore(
+    snapshot: dict | None,
+    user32=None,
+    kernel32=None,
+    *,
+    expected_seq: int | None = None,
+    retries: int = 10,
+    delay: float = 0.025,
+) -> dict:
+    """将 `clipboard_backup` 捕获的全部格式原样还原到 Windows 剪贴板。
+
+    若传入 `expected_seq` 且当前剪贴板序列号已变化（说明用户或其他应用刚复制了新内容），
+    则立即放弃还原，绝不覆盖外部新内容。
+    """
+    if (not IS_WINDOWS and user32 is None) or not isinstance(snapshot, dict):
+        return dict(ok=False, restored=False, abortedReason="invalid_snapshot", restoredCount=0, failedFormats=[])
+    u32 = user32 if user32 is not None else _user32
+    k32 = kernel32 if kernel32 is not None else _kernel32
+
+    if expected_seq is not None:
+        cur_seq = clipboard_sequence_number(u32)
+        if cur_seq is not None and cur_seq != expected_seq:
+            return dict(
+                ok=True,
+                restored=False,
+                abortedReason="clipboard_changed_externally",
+                restoredCount=0,
+                failedFormats=[],
+                expectedSequence=expected_seq,
+                currentSequence=cur_seq,
+            )
+
+    if not _clipboard_open_retry(u32, retries=retries, delay=delay):
+        return dict(ok=False, restored=False, abortedReason="clipboard_open_failed", restoredCount=0, failedFormats=[])
+
+    try:
+        if expected_seq is not None:
+            cur_seq = clipboard_sequence_number(u32)
+            if cur_seq is not None and cur_seq != expected_seq:
+                return dict(
+                    ok=True,
+                    restored=False,
+                    abortedReason="clipboard_changed_externally",
+                    restoredCount=0,
+                    failedFormats=[],
+                    expectedSequence=expected_seq,
+                    currentSequence=cur_seq,
+                )
+
+        if not u32.EmptyClipboard():
+            return dict(ok=False, restored=False, abortedReason="empty_clipboard_failed", restoredCount=0, failedFormats=[])
+
+        formats = snapshot.get("formats") or []
+        restored_count = 0
+        failed_formats: list[int] = []
+        for fmt, raw in formats:
+            if not isinstance(raw, (bytes, bytearray)):
+                failed_formats.append(int(fmt))
+                continue
+            if _clipboard_write_hglobal(u32, k32, int(fmt), bytes(raw)):
+                restored_count += 1
+            else:
+                failed_formats.append(int(fmt))
+        return dict(
+            ok=(len(failed_formats) == 0),
+            restored=True,
+            abortedReason="",
+            restoredCount=restored_count,
+            failedFormats=failed_formats,
+        )
+    except Exception:
+        return dict(ok=False, restored=False, abortedReason="restore_exception", restoredCount=0, failedFormats=[])
+    finally:
+        try:
+            u32.CloseClipboard()
+        except Exception:
+            pass
+
+
+def clipboard_wait_after_paste(
+    written_seq: int | None,
+    *,
+    user32=None,
+    abort_ev: threading.Event | None = None,
+    min_wait_sec: float = CLIPBOARD_PASTE_MIN_SETTLE_SEC,
+    max_wait_sec: float = CLIPBOARD_PASTE_MAX_WAIT_SEC,
+    poll_sec: float = CLIPBOARD_PASTE_POLL_SEC,
+) -> dict:
+    """在发送 Ctrl+V 后安全等待目标应用读取完毕再还原剪贴板，同时监听剪贴板锁与外部变更。"""
+    u32 = user32 if user32 is not None else (_user32 if IS_WINDOWS else None)
+    t0 = time.monotonic()
+    min_w = max(0.0, float(min_wait_sec))
+    max_w = max(min_w, float(max_wait_sec))
+    min_deadline = t0 + min_w
+    max_deadline = t0 + max_w
+    step = max(0.005, float(poll_sec))
+    saw_lock = False
+    external_change = False
+    aborted = False
+
+    def _sleep(sec: float) -> bool:
+        if sec <= 0:
+            return bool(abort_ev is not None and abort_ev.is_set())
+        if abort_ev is not None:
+            return bool(abort_ev.wait(sec))
+        time.sleep(sec)
+        return False
+
+    while True:
+        if abort_ev is not None and abort_ev.is_set():
+            aborted = True
+            break
+        if written_seq is not None and u32 is not None:
+            cur_seq = clipboard_sequence_number(u32)
+            if cur_seq is not None and cur_seq != written_seq:
+                external_change = True
+                break
+        owner = clipboard_open_window(u32) if u32 is not None else 0
+        now = time.monotonic()
+        if owner:
+            saw_lock = True
+            if now >= max_deadline:
+                break
+            if _sleep(min(step, max_deadline - now)):
+                aborted = True
+                break
+            continue
+        if now >= min_deadline:
+            break
+        if _sleep(min(step, min_deadline - now)):
+            aborted = True
+            break
+
+    return {
+        "elapsedMs": int(round((time.monotonic() - t0) * 1000)),
+        "sawClipboardLock": saw_lock,
+        "externalChange": external_change,
+        "aborted": aborted,
+    }
+
+
 def _clipboard_get_text(user32=None, kernel32=None) -> str | None:
     """安全读取 Windows 剪贴板中的 Unicode 文本（读取失败或非文本返回 None）。"""
-    if not IS_WINDOWS:
+    if not IS_WINDOWS and user32 is None:
         return None
     u32 = user32 if user32 is not None else _user32
     k32 = kernel32 if kernel32 is not None else _kernel32
@@ -588,9 +1248,9 @@ def _clipboard_get_text(user32=None, kernel32=None) -> str | None:
             pass
 
 
-def _clipboard_set_text(text: str, user32=None, kernel32=None) -> bool:
-    """将 Unicode 文本写入 Windows 剪贴板（UTF-16LE 含代理对，失败时自动释放全局内存）。"""
-    if not IS_WINDOWS:
+def _clipboard_set_text(text: str, user32=None, kernel32=None, *, private: bool = True) -> bool:
+    """将 Unicode 文本写入 Windows 剪贴板（UTF-16LE 含代理对，默认附带隐私标记防进历史/云同步）。"""
+    if not IS_WINDOWS and user32 is None:
         return False
     u32 = user32 if user32 is not None else _user32
     k32 = kernel32 if kernel32 is not None else _kernel32
@@ -600,20 +1260,10 @@ def _clipboard_set_text(text: str, user32=None, kernel32=None) -> bool:
     try:
         if not u32.EmptyClipboard():
             return False
-        hmem = k32.GlobalAlloc(GMEM_MOVEABLE, len(raw))
-        if not hmem:
+        if not _clipboard_write_hglobal(u32, k32, CF_UNICODETEXT, raw):
             return False
-        ptr = k32.GlobalLock(hmem)
-        if not ptr:
-            k32.GlobalFree(hmem)
-            return False
-        try:
-            ctypes.memmove(ptr, raw, len(raw))
-        finally:
-            k32.GlobalUnlock(hmem)
-        if not u32.SetClipboardData(CF_UNICODETEXT, hmem):
-            k32.GlobalFree(hmem)
-            return False
+        if private:
+            _clipboard_write_privacy_markers(u32, k32)
         return True
     except Exception:
         return False
@@ -622,6 +1272,10 @@ def _clipboard_set_text(text: str, user32=None, kernel32=None) -> bool:
             u32.CloseClipboard()
         except Exception:
             pass
+
+
+clipboard_get_text = _clipboard_get_text
+clipboard_set_text = _clipboard_set_text
 
 
 def _visible_same_pid_popups(hwnd: int) -> list[int]:

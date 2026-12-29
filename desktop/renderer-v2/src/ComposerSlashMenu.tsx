@@ -125,6 +125,8 @@ export function useComposerSlash({
   onErrorRef.current = onError;
   const onNoticeRef = useRef(onNotice);
   onNoticeRef.current = onNotice;
+  const canSendReasonRef = useRef(canSendReason);
+  canSendReasonRef.current = canSendReason;
 
   const requestGenRef = useRef(0);
   const activeRequestGenRef = useRef(0);
@@ -526,7 +528,7 @@ export function useComposerSlash({
     sourceText: string,
   ) {
     if (activeRequestKindRef.current === "command" || activeRequestKindRef.current === "submission") return;
-    const blocked = canSendReason?.();
+    const blocked = canSendReasonRef.current?.();
     if (blocked) {
       onErrorRef.current(blocked);
       return;
@@ -554,6 +556,11 @@ export function useComposerSlash({
         getExternalDraftRevision() !== capturedExternalRev ||
         internalTextRevRef.current !== capturedInternalRev
       ) {
+        return;
+      }
+      const blockedAfterExpand = canSendReasonRef.current?.();
+      if (blockedAfterExpand) {
+        onErrorRef.current(blockedAfterExpand);
         return;
       }
       const expandedText = expanded.text.trim();

@@ -40,6 +40,7 @@ struct WindowSnapshot {
 
 final class SnapshotStore {
     private let lock = NSLock()
+    private let bootRand: String = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8)).lowercased()
     private var seq: Int = 0
     private var order: [String] = []
     private var items: [String: WindowSnapshot] = [:]
@@ -49,11 +50,11 @@ final class SnapshotStore {
         lock.lock()
         defer { lock.unlock() }
         seq += 1
-        let ver = String(format: "mac_%04d", seq)
+        let ver = "sv_\(bootRand)_\(windowNumber)_\(seq)"
         items[ver] = WindowSnapshot(version: ver, pid: pid, windowNumber: windowNumber,
                                     bounds: bounds, elements: elements, roles: roles)
         order.append(ver)
-        while order.count > 16 {
+        while order.count > 24 {
             let old = order.removeFirst()
             items.removeValue(forKey: old)
         }
@@ -64,17 +65,6 @@ final class SnapshotStore {
         lock.lock()
         defer { lock.unlock() }
         return items[version]
-    }
-
-    func latest(pid: pid_t, windowNumber: UInt32) -> WindowSnapshot? {
-        lock.lock()
-        defer { lock.unlock() }
-        for ver in order.reversed() {
-            if let snap = items[ver], snap.pid == pid && snap.windowNumber == windowNumber {
-                return snap
-            }
-        }
-        return nil
     }
 }
 
@@ -1696,6 +1686,36 @@ func handleCaptureFrame(_ params: [String: Any]) -> [String: Any] {
     return res
 }
 
+func handleGetWindowRect(_ params: [String: Any]) -> [String: Any] {
+    guard let pidVal = paramInt(params, "pid"), pidVal > 0,
+          let winNum = paramInt(params, "windowNumber"), winNum > 0 else {
+        return ["ok": false, "errorCode": "invalid_target", "error": "缺少目标窗口标识"]
+    }
+    let pid = pid_t(pidVal)
+    let windowNumber = UInt32(winNum)
+    guard let row = findWindowRow(pid: pid, windowNumber: windowNumber) else {
+        return ["ok": false, "errorCode": "window_closed", "error": "目标窗口已关闭"]
+    }
+    let b = row.bounds
+    let w = b[2]
+    let h = b[3]
+    if w <= 0 || h <= 0 {
+        return ["ok": false, "errorCode": "empty_window_size", "error": "目标窗口尺寸为空"]
+    }
+    let wb = windowBoundsDict(b)
+    return [
+        "ok": true,
+        "targetId": "mac:\(pid):\(windowNumber)",
+        "windowState": row.state,
+        "rect": b,
+        "bounds": wb,
+        "windowBounds": wb,
+        "viewport": ["width": w, "height": h, "w": w, "h": h],
+        "width": w,
+        "height": h,
+    ]
+}
+
 func handleObserveWindow(_ params: [String: Any]) -> [String: Any] {
     guard let pidVal = paramInt(params, "pid"), let winNum = paramInt(params, "windowNumber") else {
         return ["ok": false, "errorCode": "invalid_target", "error": "缺少目标窗口标识"]
@@ -2381,8 +2401,8 @@ func handleActAX(_ params: [String: Any]) -> [String: Any] {
     let pid = pid_t(pidVal)
     let windowNumber = UInt32(winNum)
     let action = ((params["action"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    let snapVer = (params["snapshot_version"] as? String) ?? ""
-    let elementId = (params["element_id"] as? String) ?? ""
+    let snapVer = ((params["snapshot_version"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let elementId = ((params["element_id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     let aid = (params["aid"] as? String) ?? ""
     let name = (params["name"] as? String) ?? ""
     let value = (params["value"] as? String) ?? ""
@@ -2391,15 +2411,38 @@ func handleActAX(_ params: [String: Any]) -> [String: Any] {
         return ["ok": false, "errorCode": "window_closed", "inputOccupied": false, "focusStolenByApp": false, "error": "目标窗口已关闭"]
     }
 
+    func staleSnapshotError(_ msg: String) -> [String: Any] {
+        return [
+            "ok": false,
+            "errorCode": "stale_snapshot",
+            "reason": "stale_snapshot",
+            "staleSnapshot": true,
+            "inputOccupied": false,
+            "focusStolenByApp": false,
+            "error": msg,
+        ]
+    }
+
     var targetEl: AXUIElement? = nil
     var cachedRole = ""
     if !elementId.isEmpty {
-        if !snapVer.isEmpty, let snap = snapshots.get(snapVer), snap.pid == pid && snap.windowNumber == windowNumber {
-            targetEl = snap.elements[elementId]
-            cachedRole = snap.roles[elementId] ?? ""
-        } else if let snap = snapshots.latest(pid: pid, windowNumber: windowNumber) {
-            targetEl = snap.elements[elementId]
-            cachedRole = snap.roles[elementId] ?? ""
+        if snapVer.isEmpty {
+            return staleSnapshotError("缺少 snapshot_version，拒绝按旧 element_id 回落到最新快照；请先重新调用 desktop_observe。")
+        }
+        guard let snap = snapshots.get(snapVer) else {
+            return staleSnapshotError("快照版本 \(snapVer) 已失效或已从缓存淘汰（或助手已重启），请先重新调用 desktop_observe。")
+        }
+        guard snap.pid == pid && snap.windowNumber == windowNumber else {
+            return staleSnapshotError("快照版本 \(snapVer) 与当前目标窗口不匹配，请先重新调用 desktop_observe。")
+        }
+        guard let el = snap.elements[elementId] else {
+            return staleSnapshotError("控件 \(elementId) 不属于快照 \(snapVer)，请先重新调用 desktop_observe。")
+        }
+        targetEl = el
+        cachedRole = snap.roles[elementId] ?? ""
+    } else if !snapVer.isEmpty {
+        guard let snap = snapshots.get(snapVer), snap.pid == pid && snap.windowNumber == windowNumber else {
+            return staleSnapshotError("快照版本 \(snapVer) 已失效或与当前目标窗口不匹配，请先重新调用 desktop_observe。")
         }
     }
     if targetEl == nil && (!aid.isEmpty || !name.isEmpty) {
@@ -2700,12 +2743,24 @@ func handleActInput(_ params: [String: Any]) -> [String: Any] {
         return ["ok": false, "errorCode": "window_closed", "inputOccupied": false, "focusStolenByApp": false, "error": "目标窗口已关闭"]
     }
 
-    let snapVer = (params["snapshot_version"] as? String) ?? ""
-    if !snapVer.isEmpty, let snap = snapshots.get(snapVer) {
+    let snapVer = ((params["snapshot_version"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if !snapVer.isEmpty {
+        guard let snap = snapshots.get(snapVer), snap.pid == pid && snap.windowNumber == windowNumber else {
+            return [
+                "ok": false,
+                "errorCode": "stale_snapshot",
+                "reason": "stale_snapshot",
+                "staleSnapshot": true,
+                "inputOccupied": false,
+                "focusStolenByApp": false,
+                "error": "快照版本 \(snapVer) 已失效或与当前目标窗口不匹配，请先重新调用 desktop_observe。",
+            ]
+        }
         if abs(snap.bounds[2] - row.bounds[2]) > 24 || abs(snap.bounds[3] - row.bounds[3]) > 24 {
             return [
                 "ok": false,
                 "errorCode": "stale_snapshot",
+                "reason": "stale_snapshot",
                 "staleSnapshot": true,
                 "inputOccupied": false,
                 "focusStolenByApp": false,
@@ -4275,6 +4330,8 @@ func dispatchRequest(method: String, params: [String: Any]) -> [String: Any] {
         return openPermissionSettings(kind: (params["kind"] as? String) ?? "accessibility")
     case "list_targets":
         return handleListTargets(params)
+    case "get_window_rect":
+        return handleGetWindowRect(params)
     case "observe_window":
         return handleObserveWindow(params)
     case "capture_frame":
@@ -4315,6 +4372,7 @@ func queueForRequest(method: String, params: [String: Any]) -> DispatchQueue {
     let targetPid: pid_t? = paramInt(params, "pid").map { pid_t($0) }
     let isGeneral = (
         method == "capture_frame" ||
+        method == "get_window_rect" ||
         method == "stop_stream" ||
         method == "list_targets" ||
         method == "permissions" ||
