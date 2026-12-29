@@ -1,0 +1,18 @@
+{
+  "engine": "workbuddy",
+  "name": "08_unknown_error",
+  "description": "Unrecognized WorkBuddy error payload must classify as unknown (non-retryable)",
+  "cliVersion": "codebuddy 1.4.2",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"system\", \"subtype\": \"init\", \"session_id\": \"wb-sess-unk\"}",
+    "{\"type\": \"result\", \"subtype\": \"error_during_execution\", \"is_error\": true, \"errors\": [\"WB-UNKNOWN-909: unrecognized protocol opcode 0xFE\"]}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "unknown",
+    "retryable": false,
+    "sessionId": "wb-sess-unk"
+  }
+}

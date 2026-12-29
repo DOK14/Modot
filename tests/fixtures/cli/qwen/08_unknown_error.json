@@ -1,0 +1,18 @@
+{
+  "engine": "qwen",
+  "name": "08_unknown_error",
+  "description": "Unrecognized Qwen error format must classify as unknown (non-retryable)",
+  "cliVersion": "qwen-code 0.9.1",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"init\", \"session_id\": \"qw-sess-unk\"}",
+    "{\"type\": \"error\", \"message\": \"QWEN-MYSTERY-707: unknown extension marker\"}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "unknown",
+    "retryable": false,
+    "sessionId": "qw-sess-unk"
+  }
+}

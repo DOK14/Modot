@@ -1,0 +1,27 @@
+{
+  "engine": "grok",
+  "name": "01_success_stream",
+  "description": "Grok stream-json with thought delta, nested tool_call, partial/final assistant text, usage, and end",
+  "cliVersion": "grok 2.0.25",
+  "exitCode": 0,
+  "stdoutLines": [
+    "{\"type\": \"system\", \"session_id\": \"grok-sess-001\"}",
+    "{\"type\": \"thought\", \"subtype\": \"delta\", \"delta\": \"Checking test suite.\"}",
+    "{\"type\": \"tool_call\", \"subtype\": \"started\", \"call_id\": \"gc-1\", \"tool_call\": {\"readToolCall\": {\"args\": {\"path\": \"src/main.py\"}}}}",
+    "{\"type\": \"tool_call\", \"subtype\": \"completed\", \"call_id\": \"gc-1\", \"tool_call\": {\"readToolCall\": {\"args\": {\"path\": \"src/main.py\"}, \"result\": {\"success\": {\"content\": \"print('ok')\"}}}}}",
+    "{\"type\": \"assistant\", \"timestamp_ms\": 1700000001, \"message\": {\"content\": [{\"type\": \"text\", \"text\": \"Verified unit tests pass.\"}]}}",
+    "{\"type\": \"assistant\", \"timestamp_ms\": 1700000002, \"message\": {\"content\": [{\"type\": \"text\", \"text\": \"Verified unit tests pass.\"}]}}",
+    "{\"type\": \"usage\", \"inputTokens\": 500, \"outputTokens\": 24, \"cacheReadTokens\": 100}",
+    "{\"type\": \"end\", \"result\": \"Verified unit tests pass.\"}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": true,
+    "failureCategory": null,
+    "retryable": false,
+    "sessionId": "grok-sess-001",
+    "textExact": "Verified unit tests pass.",
+    "minSteps": 2,
+    "hasUsage": true
+  }
+}

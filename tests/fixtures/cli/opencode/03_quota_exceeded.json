@@ -1,0 +1,18 @@
+{
+  "engine": "opencode",
+  "name": "03_quota_exceeded",
+  "description": "OpenCode upstream insufficient_quota",
+  "cliVersion": "opencode 0.15.2",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"step_start\", \"sessionID\": \"oc-sess-quota\"}",
+    "{\"type\": \"error\", \"error\": {\"message\": \"insufficient_quota: credit balance is too low\"}}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "quota",
+    "retryable": false,
+    "sessionId": "oc-sess-quota"
+  }
+}

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import inspect
 import json
 import os
 from pathlib import Path
@@ -26,21 +27,26 @@ from .engines.acp_base import (
     AcpStdioClient, acp_list_sessions, normalize_acp_cwd, translate_acp_notification,
 )
 from .engines.common import (
-    CliEngineAdapter, ENGINE_IDS, IS_WINDOWS, _ASYNC_BACKGROUND_TOOLS,
+    COMMON_FAILURE_RULES, CliEngineAdapter, ENGINE_IDS, FAILURE_CATEGORIES,
+    FAILURE_CATEGORY_RETRYABLE, FailureCategory, FailureClassification,
+    FailureRule, IS_WINDOWS, _ASYNC_BACKGROUND_TOOLS,
     _CREATE_NEW_CONSOLE, _CREATE_NO_WINDOW, _DEFAULT_MODELS, _EFFORT_OPTIONS,
     _ENGINE_META, _MCP_SESSION_TOKENS, _MCP_TOKENS_LOCK, _PROBE_CACHE,
     _PROBE_CACHE_LOCK, _PROBE_STALE_MAX_SEC, _PROBE_TTL_SEC, _QUOTA_CACHE,
     _QUOTA_CACHE_LOCK, _QUOTA_STALE_MAX_SEC, _QUOTA_TTL_SEC,
+    _VERSION_PROBE_CACHE, _VERSION_PROBE_CACHE_LOCK,
+    _VERSION_PROBE_MAX_TIMEOUT_SEC, _VERSION_PROBE_TTL_SEC,
     _WAIT_CAPABLE_TOOLS, _all_roster_presets, _builtin_roster_presets,
     _candidate_executables, _canonical_cwd, _classify_tool_kind,
     _default_config, _dir_in_path, _format_reset_countdown, _human_tool_title,
     _is_async_background_tool, _is_wait_capable_tool, _modot_pythonpath,
     _norm_dir, _normalize_tool_name, _run_quick_cmd, _short_shell_label,
     _toml_str, _unwrap_nested_tool_call, _wrap_windows_argv,
-    authorize_mcp_token, config_path, configure_user_path, detect_executable,
-    enabled_mcp_groups, ensure_subprocess_env, ir_attention, ir_message,
+    authorize_mcp_token, compare_cli_versions, config_path,
+    configure_user_path, detect_executable, enabled_mcp_groups,
+    ensure_subprocess_env, format_cli_version, ir_attention, ir_message,
     ir_session, ir_step, ir_thought, ir_usage, issue_run_mcp_token,
-    load_config, read_user_path, register_mcp_session_token,
+    load_config, parse_cli_version, read_user_path, register_mcp_session_token,
     revoke_mcp_session_token, revoke_run_mcp_token, save_config,
     update_mcp_token_run_id,
 )
@@ -86,6 +92,18 @@ class GenericCliAdapter(CliEngineAdapter):
     def __init__(self, spec: dict[str, Any]) -> None:
         self.engine_id = str(spec.get("id") or "custom")
         self.spec = dict(spec)
+        if isinstance(spec.get("versionArgs"), list) and spec["versionArgs"]:
+            self.VERSION_ARGS = tuple(str(a) for a in spec["versionArgs"])
+        raw_min = spec.get("minVersion")
+        if isinstance(raw_min, (list, tuple)) and raw_min:
+            try:
+                self.MIN_CLI_VERSION = tuple(int(x) for x in raw_min)
+            except (TypeError, ValueError):
+                pass
+        elif isinstance(raw_min, str) and raw_min.strip():
+            parsed_min = parse_cli_version(raw_min)
+            if parsed_min is not None:
+                self.MIN_CLI_VERSION = parsed_min
 
     def build_command(
         self,
@@ -462,9 +480,242 @@ def _schedule_probe_refresh(
     return True
 
 
-def invalidate_engine_probe_cache(engine_id: str = "") -> None:
-    """清理指定（或全部）外部 CLI 引擎的探测缓存与后台刷新失败冷却，确保登录/登出/401 失效后 UI 立即刷新。"""
+def clear_cli_version_cache(engine_id: str = "") -> None:
+    """清理指定（或全部）外部 CLI 的版本探测缓存。"""
     eid = str(engine_id or "").strip().lower()
+    with _VERSION_PROBE_CACHE_LOCK:
+        if not eid:
+            _VERSION_PROBE_CACHE.clear()
+            return
+        for k in [key for key in _VERSION_PROBE_CACHE if key[0] == eid]:
+            _VERSION_PROBE_CACHE.pop(k, None)
+
+
+def get_cached_cli_version(engine_id: str, binary_path: str = "") -> dict[str, Any] | None:
+    """非阻塞读取已缓存的外部 CLI 版本探测结果；未命中或过期返回 None，绝不拉起子进程。"""
+    eid = str(engine_id or "").strip().lower()
+    exe = str(binary_path or "").strip()
+    now = time.monotonic()
+    with _VERSION_PROBE_CACHE_LOCK:
+        hit = _VERSION_PROBE_CACHE.get((eid, exe, 0))
+        if hit and (now - hit[0]) < _VERSION_PROBE_TTL_SEC:
+            return dict(hit[1])
+        if not exe:
+            for (k_eid, _k_exe, k_rid), (ts, val) in _VERSION_PROBE_CACHE.items():
+                if k_eid == eid and k_rid == 0 and (now - ts) < _VERSION_PROBE_TTL_SEC:
+                    return dict(val)
+    return None
+
+
+def _invoke_version_runner(
+    runner: Callable[..., Any] | None,
+    argv: list[str],
+    *,
+    exe_path: str,
+    timeout: float,
+) -> tuple[int, str, str]:
+    if runner is None:
+        return _run_quick_cmd(argv, exe_path=exe_path, timeout=timeout)
+    try:
+        sig = inspect.signature(runner)
+        params = sig.parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        kwargs: dict[str, Any] = {}
+        if has_var_kw or "exe_path" in params:
+            kwargs["exe_path"] = exe_path
+        if has_var_kw or "timeout" in params:
+            kwargs["timeout"] = timeout
+        res = runner(argv, **kwargs)
+    except (TypeError, ValueError):
+        res = runner(argv)
+    if isinstance(res, tuple) and len(res) >= 3:
+        return int(res[0]), str(res[1] or ""), str(res[2] or "")
+    if isinstance(res, str):
+        return 0, res, ""
+    return -1, "", f"unexpected version runner response: {type(res).__name__}"
+
+
+def probe_cli_version(
+    engine_id: str,
+    binary_path: str = "",
+    *,
+    runner: Callable[..., Any] | None = None,
+    timeout: float = _VERSION_PROBE_MAX_TIMEOUT_SEC,
+    force: bool = False,
+    adapter: CliEngineAdapter | None = None,
+) -> dict[str, Any]:
+    """带缓存与硬超时上限（<= 3s）的外部 CLI 版本探测，永不阻塞启动或因异常/超时崩溃。"""
+    eid = str(engine_id or "").strip().lower()
+    eff_timeout = max(0.1, min(_VERSION_PROBE_MAX_TIMEOUT_SEC, float(timeout)))
+    adp = adapter
+    if adp is None:
+        try:
+            adp = get_adapter(eid)
+        except Exception:
+            adp = CliEngineAdapter()
+    raw_min = getattr(adp, "MIN_CLI_VERSION", (0, 1, 0))
+    min_ver: tuple[int, ...] = tuple(int(x) for x in raw_min) if raw_min else (0, 1, 0)
+    ver_args_raw = getattr(adp, "VERSION_ARGS", ("--version",))
+    ver_args = tuple(str(a) for a in ver_args_raw) if ver_args_raw else ("--version",)
+
+    exe = str(binary_path or "").strip()
+    if not exe and runner is None:
+        cfg = load_config()
+        ecfg = (cfg.get("engines") or {}).get(eid) or {}
+        exe, _ = detect_executable(eid, configured_path=str(ecfg.get("executablePath") or ""))
+
+    if not exe and runner is None:
+        return {
+            "engineId": eid,
+            "rawVersion": "",
+            "parsedVersion": None,
+            "minVersion": min_ver,
+            "supported": False,
+            "failureCategory": None,
+            "retryable": False,
+            "probeError": "cli_not_installed",
+        }
+
+    runner_key = id(runner) if runner is not None else 0
+    cache_key = (eid, exe, runner_key)
+    now = time.monotonic()
+    if not force:
+        with _VERSION_PROBE_CACHE_LOCK:
+            hit = _VERSION_PROBE_CACHE.get(cache_key)
+            if hit and (now - hit[0]) < _VERSION_PROBE_TTL_SEC:
+                return dict(hit[1])
+
+    argv = _wrap_windows_argv([exe or eid, *ver_args])
+    try:
+        rc, out, err = _invoke_version_runner(runner, argv, exe_path=exe, timeout=eff_timeout)
+    except (subprocess.TimeoutExpired, TimeoutError):
+        res_to: dict[str, Any] = {
+            "engineId": eid,
+            "rawVersion": "",
+            "parsedVersion": None,
+            "minVersion": min_ver,
+            "supported": True,
+            "failureCategory": None,
+            "retryable": False,
+            "probeError": f"version_probe_timeout ({eff_timeout:.1f}s)",
+        }
+        with _VERSION_PROBE_CACHE_LOCK:
+            _VERSION_PROBE_CACHE[cache_key] = (time.monotonic(), dict(res_to))
+        return res_to
+    except Exception as exc:
+        res_exc: dict[str, Any] = {
+            "engineId": eid,
+            "rawVersion": "",
+            "parsedVersion": None,
+            "minVersion": min_ver,
+            "supported": True,
+            "failureCategory": None,
+            "retryable": False,
+            "probeError": f"version_probe_error: {exc}",
+        }
+        with _VERSION_PROBE_CACHE_LOCK:
+            _VERSION_PROBE_CACHE[cache_key] = (time.monotonic(), dict(res_exc))
+        return res_exc
+
+    combined_out = (out or err or "").strip()
+    lines = [ln.strip() for ln in combined_out.splitlines() if ln.strip()]
+    raw_ver = lines[0][:80] if (rc == 0 and lines) else ""
+    err_low = str(err or "").strip().lower()
+
+    if rc != 0:
+        if "timed out" in err_low or "timeout" in err_low:
+            res_fail: dict[str, Any] = {
+                "engineId": eid,
+                "rawVersion": "",
+                "parsedVersion": None,
+                "minVersion": min_ver,
+                "supported": True,
+                "failureCategory": None,
+                "retryable": False,
+                "probeError": f"version_probe_timeout: {str(err or '').strip()[:120]}",
+            }
+        else:
+            classify_fn = getattr(adp, "classify_failure", None)
+            fc = classify_fn(rc, out, err) if callable(classify_fn) else None
+            if fc is not None and fc.category == FailureCategory.VERSION_UNSUPPORTED:
+                res_fail = {
+                    "engineId": eid,
+                    "rawVersion": lines[0][:80] if lines else "",
+                    "parsedVersion": None,
+                    "minVersion": min_ver,
+                    "supported": False,
+                    "failureCategory": FailureCategory.VERSION_UNSUPPORTED.value,
+                    "retryable": False,
+                    "probeError": fc.reason or f"unsupported_version_exit_{rc}",
+                }
+            else:
+                res_fail = {
+                    "engineId": eid,
+                    "rawVersion": "",
+                    "parsedVersion": None,
+                    "minVersion": min_ver,
+                    "supported": True,
+                    "failureCategory": None,
+                    "retryable": False,
+                    "probeError": f"exit_{rc}: {(err or out or 'version command failed').strip()[:120]}",
+                }
+        with _VERSION_PROBE_CACHE_LOCK:
+            _VERSION_PROBE_CACHE[cache_key] = (time.monotonic(), dict(res_fail))
+        return res_fail
+
+    parser_fn = getattr(adp, "parse_cli_version", parse_cli_version)
+    parsed_ver = parser_fn(combined_out) if callable(parser_fn) else parse_cli_version(combined_out)
+    if parsed_ver is None:
+        res_unparsed: dict[str, Any] = {
+            "engineId": eid,
+            "rawVersion": raw_ver,
+            "parsedVersion": None,
+            "minVersion": min_ver,
+            "supported": True,
+            "failureCategory": None,
+            "retryable": False,
+            "probeError": "unparseable_version",
+        }
+        with _VERSION_PROBE_CACHE_LOCK:
+            _VERSION_PROBE_CACHE[cache_key] = (time.monotonic(), dict(res_unparsed))
+        return res_unparsed
+
+    if compare_cli_versions(parsed_ver, min_ver) >= 0:
+        res_ok: dict[str, Any] = {
+            "engineId": eid,
+            "rawVersion": raw_ver,
+            "parsedVersion": parsed_ver,
+            "minVersion": min_ver,
+            "supported": True,
+            "failureCategory": None,
+            "retryable": False,
+            "probeError": None,
+        }
+        with _VERSION_PROBE_CACHE_LOCK:
+            _VERSION_PROBE_CACHE[cache_key] = (time.monotonic(), dict(res_ok))
+        return res_ok
+
+    min_s = format_cli_version(min_ver)
+    got_s = format_cli_version(parsed_ver)
+    res_old: dict[str, Any] = {
+        "engineId": eid,
+        "rawVersion": raw_ver,
+        "parsedVersion": parsed_ver,
+        "minVersion": min_ver,
+        "supported": False,
+        "failureCategory": FailureCategory.VERSION_UNSUPPORTED.value,
+        "retryable": False,
+        "probeError": f"{eid} CLI 版本 {got_s} 低于最低支持版本 {min_s}，请升级到受支持版本。",
+    }
+    with _VERSION_PROBE_CACHE_LOCK:
+        _VERSION_PROBE_CACHE[cache_key] = (time.monotonic(), dict(res_old))
+    return res_old
+
+
+def invalidate_engine_probe_cache(engine_id: str = "") -> None:
+    """清理指定（或全部）外部 CLI 引擎的探测缓存、版本缓存与后台刷新失败冷却，确保登录/登出/401 失效后 UI 立即刷新。"""
+    eid = str(engine_id or "").strip().lower()
+    clear_cli_version_cache(eid)
     with _BG_REFRESH_LOCK:
         if not eid:
             _PROBE_REFRESH_FAIL_AT.clear()
@@ -544,21 +795,24 @@ def probe_engine(engine_id: str, *, force: bool = False, include_quota: bool = F
         adapter = get_adapter(eid, cfg)
 
         version = ""
+        version_info: dict[str, Any] | None = None
         models: list[dict[str, str]] = list(_DEFAULT_MODELS.get(eid, []))
         auth_status: dict[str, Any] | None = None
         quota: dict[str, Any] | None = None
         local_sessions_count = 0
 
         if installed:
-            def _get_ver() -> str:
-                rc, out, err = _run_quick_cmd(_wrap_windows_argv([exe, "--version"]), exe_path=exe, timeout=8.0)
-                text = (out or err or "").strip().splitlines()
-                return text[0].strip()[:80] if (rc == 0 and text) else ""
-
             # 同引擎内各探测子命令严格串行执行（版本 → 鉴权态 → 模型 → 本地会话 → 额度）：
             # 若 CLI 在鉴权探测时触发 OAuth Token 刷新，必须先完整落盘再执行后续子命令，
             # 彻底避免同一 CLI 并发撞一次性轮换 Refresh Token 导致会话被服务端吊销。
-            version = _get_ver()
+            version_info = probe_cli_version(
+                eid,
+                binary_path=exe,
+                timeout=_VERSION_PROBE_MAX_TIMEOUT_SEC,
+                force=force,
+                adapter=adapter,
+            )
+            version = str(version_info.get("rawVersion") or "")
             auth_status = adapter.check_auth_status(exe)
             models = adapter.list_models(exe)
             if meta.get("supportsLocalSessions"):
@@ -583,6 +837,25 @@ def probe_engine(engine_id: str, *, force: bool = False, include_quota: bool = F
             "inProcessPath": in_proc_path,
             "inUserPath": in_user_path,
             "version": version,
+            **(
+                {
+                    "versionInfo": version_info,
+                    "versionSupported": bool(version_info.get("supported", True)),
+                }
+                if version_info is not None
+                else {}
+            ),
+            **(
+                {
+                    "versionWarning": str(version_info.get("probeError") or ""),
+                    "failureCategory": FailureCategory.VERSION_UNSUPPORTED.value,
+                }
+                if (
+                    version_info is not None
+                    and version_info.get("failureCategory") == FailureCategory.VERSION_UNSUPPORTED.value
+                )
+                else {}
+            ),
             "models": models,
             "localSessionsCount": local_sessions_count,
             "authNotice": "账号登录态由官方 CLI 自行管理；Modot 不读取或保存任何订阅 Token。",
@@ -1193,81 +1466,115 @@ class _CliLivenessTracker:
         return False, ""
 
 
-_NON_RETRYABLE_ERROR_HINTS = (
-    "monthly spending cap",
-    "spending cap",
-    "insufficient_quota",
-    "exceeded your current quota",
-    "billing",
-    "unauthorized",
-    "invalid api key",
-    "invalid_api_key",
-    "authentication",
-    "permission denied",
-    "denied_actions",
-    "被拒绝执行动作",
-    "尚未登录",
-    "not logged in",
-    "401 ",
-    "403 ",
-)
-
-_TRANSIENT_ERROR_HINTS = (
-    "503",
-    "unavailable",
-    "no capacity",
-    "overloaded",
-    "502",
-    "504",
-    "bad gateway",
-    "gateway timeout",
-    "429",
-    "rate limit",
-    "too many requests",
-    "resource_exhausted",
-    "connection reset",
-    "connection aborted",
-    "remote end closed",
-    "broken pipe",
-    "stream interrupted",
-    "econnreset",
-    "etimedout",
-    "timed out",
-    "internal server error",
-    "500 ",
-    "service temporarily",
-)
-
-
-def classify_cli_transient_failure(res: dict[str, Any] | None) -> tuple[bool, str]:
-    """判断一次外部 CLI 失败是否属于可安全退避续跑的瞬态故障（上游 503/429/断流，或带 sessionId 的空闲超时）。"""
-    if not isinstance(res, dict) or res.get("ok") or res.get("stopped"):
-        return False, ""
+def classify_cli_failure(res: dict[str, Any] | None) -> FailureClassification:
+    """将一次外部 CLI 失败结果委托给对应适配器声明式规则分类为标准 `FailureClassification`。"""
+    if not isinstance(res, dict) or res.get("ok"):
+        return FailureClassification(
+            category=FailureCategory.UNKNOWN,
+            retryable=False,
+            reason="",
+            rule_id="not_a_failure",
+        )
+    eid = str(res.get("engine") or res.get("engineId") or "").strip().lower()
     code = str(res.get("code") or "").strip().lower()
+    if res.get("stopped") or code == "interrupted":
+        return FailureClassification(
+            category=FailureCategory.UNKNOWN,
+            retryable=False,
+            reason="外部 CLI 已被用户或上层停止",
+            rule_id="turn_interrupted",
+            engine_id=eid,
+        )
+    if code == FailureCategory.VERSION_UNSUPPORTED.value:
+        return FailureClassification(
+            category=FailureCategory.VERSION_UNSUPPORTED,
+            retryable=False,
+            reason=str(res.get("error") or "外部 CLI 版本不受支持"),
+            rule_id="turn_version_unsupported",
+            engine_id=eid,
+        )
     if res.get("unverified") or code in {
         "cli_not_installed",
-        "interrupted",
         "warm_result_unverified",
         "delivery_uncertain",
         "acp_set_model_failed",
         "incomplete_stream",
     }:
-        return False, ""
-    err_low = str(res.get("error") or "").strip().lower()
-    if any(h in err_low for h in _NON_RETRYABLE_ERROR_HINTS):
-        return False, ""
+        return FailureClassification(
+            category=FailureCategory.UNKNOWN,
+            retryable=False,
+            reason=str(res.get("error") or f"不可安全重试的轮次状态（{code or 'unverified'}）"),
+            rule_id=f"turn_non_retryable_{code or 'unverified'}",
+            engine_id=eid,
+        )
+
+    adapter: CliEngineAdapter = _ADAPTER_CLASSES[eid]() if eid in _ADAPTER_CLASSES else CliEngineAdapter()
+    err_text = str(res.get("error") or "").strip()
+
     if code == "timeout":
+        if err_text:
+            pre_fc = adapter.classify_failure(exit_code=res.get("exitCode"), stdout="", stderr=err_text, events=None)
+            if pre_fc.category in {
+                FailureCategory.VERSION_UNSUPPORTED,
+                FailureCategory.AUTH_EXPIRED,
+                FailureCategory.QUOTA,
+                FailureCategory.CRASH,
+            }:
+                return pre_fc
         tk = str(res.get("timeoutKind") or "idle").strip().lower()
         if tk in {"wall", "wait"}:
-            return False, ""
+            return FailureClassification(
+                category=FailureCategory.UNKNOWN,
+                retryable=False,
+                reason=f"外部 CLI {tk} 超时不可自动重试",
+                rule_id=f"turn_timeout_{tk}",
+                engine_id=eid,
+            )
         # 仅在已拿到外部 sessionId 时自动续接，避免无状态重复执行破坏性首轮指令
         if str(res.get("externalSessionId") or "").strip():
-            return True, "外部 CLI 空闲超时中断（保留原会话可续接）"
+            return FailureClassification(
+                category=FailureCategory.TRANSIENT,
+                retryable=True,
+                reason="外部 CLI 空闲超时中断（保留原会话可续接）",
+                rule_id="turn_idle_timeout_resumable",
+                engine_id=eid,
+            )
+        return FailureClassification(
+            category=FailureCategory.UNKNOWN,
+            retryable=False,
+            reason="无外部会话 ID 的空闲超时不可自动重发",
+            rule_id="turn_idle_timeout_no_session",
+            engine_id=eid,
+        )
+
+    explicit_cat = str(res.get("failureCategory") or "").strip().lower()
+    if explicit_cat in FAILURE_CATEGORIES:
+        cat_enum = FailureCategory(explicit_cat)
+        explicit_retry = bool(res.get("retryable")) if "retryable" in res else FAILURE_CATEGORY_RETRYABLE[cat_enum]
+        return FailureClassification(
+            category=cat_enum,
+            retryable=explicit_retry,
+            reason=str(res.get("failureReason") or err_text or ""),
+            rule_id="result_explicit_classification",
+            engine_id=eid,
+        )
+
+    return adapter.classify_failure(
+        exit_code=res.get("exitCode"),
+        stdout="",
+        stderr=err_text,
+        events=None,
+    )
+
+
+def classify_cli_transient_failure(res: dict[str, Any] | None) -> tuple[bool, str]:
+    """判断一次外部 CLI 失败是否属于可安全退避续跑的瞬态/限流故障（由适配器声明式规则驱动）。"""
+    if not isinstance(res, dict) or res.get("ok") or res.get("stopped"):
         return False, ""
-    for hint in _TRANSIENT_ERROR_HINTS:
-        if hint in err_low:
-            return True, f"上游瞬态波动（{hint.strip()}）"
-    return False, ""
+    fc = classify_cli_failure(res)
+    if not fc.retryable:
+        return False, ""
+    return True, fc.reason or f"上游瞬态波动（{fc.category.value}）"
 
 
 def _parse_terminal_result(engine_id: str, raw_line: str) -> tuple[bool, bool]:
@@ -1452,6 +1759,7 @@ class _CliTurnState:
         self._saw_step_since_last_msg: bool = False
         self.errors: list[str] = []
         self.seen_errors: set[str] = set()
+        self.failure_events: list[dict[str, Any]] = []
         self.has_step_prompt: bool = False
         self.step_count: int = 0
         self.active_wait_steps: set[str] = set()
@@ -1907,6 +2215,8 @@ class _CliTurnState:
             elif etype == "step":
                 self._saw_step_since_last_msg = True
                 self.step_count += 1
+                if ev.get("ok") is False and len(self.failure_events) < 100:
+                    self.failure_events.append(ev)
                 st_val = str(ev.get("state") or "").strip().lower()
                 tname_ev = str(ev.get("tool") or "").strip()
                 sid_ev = str(ev.get("stepId") or "").strip()
@@ -1953,13 +2263,16 @@ class _CliTurnState:
                             self.has_async_background = True
                             if self.wait_step_count == 0:
                                 self.wait_step_count += 1
-            elif etype == "attention" and ev.get("level") == "error":
-                etxt = str(ev.get("text") or "").strip()
-                if etxt:
-                    if etxt in self.seen_errors:
-                        continue
-                    self.seen_errors.add(etxt)
-                    self.errors.append(etxt)
+            elif etype == "attention":
+                if len(self.failure_events) < 100:
+                    self.failure_events.append(ev)
+                if ev.get("level") == "error":
+                    etxt = str(ev.get("text") or "").strip()
+                    if etxt:
+                        if etxt in self.seen_errors:
+                            continue
+                        self.seen_errors.add(etxt)
+                        self.errors.append(etxt)
             if self.on_ir is not None and not suppress_ir:
                 try:
                     self.on_ir(ev)
@@ -2748,11 +3061,28 @@ def run_cli_turn(
         return {
             "ok": False,
             "code": "cli_not_installed",
+            "failureCategory": FailureCategory.UNKNOWN.value,
+            "retryable": False,
             "error": f"本机尚未检测到 {eid} 可执行文件，请在「设置 → 外部 CLI 引擎」安装或指定路径。",
         }
 
     cwd_str = _canonical_cwd(cwd)
     adapter = get_adapter(eid, cfg)
+    cached_ver = get_cached_cli_version(eid, exe)
+    if (
+        cached_ver is not None
+        and cached_ver.get("supported") is False
+        and cached_ver.get("failureCategory") == FailureCategory.VERSION_UNSUPPORTED.value
+    ):
+        return {
+            "ok": False,
+            "code": FailureCategory.VERSION_UNSUPPORTED.value,
+            "failureCategory": FailureCategory.VERSION_UNSUPPORTED.value,
+            "retryable": False,
+            "engine": eid,
+            "versionInfo": cached_ver,
+            "error": str(cached_ver.get("probeError") or f"{eid} CLI 版本过低不受支持，请升级后再使用。"),
+        }
     eff_model = (model or "").strip() or str(ecfg.get("defaultModel") or "").strip()
     if eid == "codex" and eff_model in {"gpt-5.4", "gpt-5.3-codex", "gpt-5-codex", "o3"}:
         # 避免历史默认或旧绑定残留 ChatGPT 账号不支持的占位模型名
@@ -3223,6 +3553,8 @@ def run_cli_turn(
             "ok": False,
             "stopped": True,
             "code": "interrupted",
+            "failureCategory": FailureCategory.UNKNOWN.value,
+            "retryable": False,
             "engine": eid,
             "model": reported_model,
             **model_meta_fields,
@@ -3247,6 +3579,8 @@ def run_cli_turn(
             "ok": False,
             "stopped": False,
             "code": "acp_set_model_failed",
+            "failureCategory": FailureCategory.UNKNOWN.value,
+            "retryable": False,
             "exitCode": rc,
             "engine": eid,
             "model": reported_model,
@@ -3271,10 +3605,14 @@ def run_cli_turn(
             to_err = f"外部 CLI 在等待子会话或审批期间已超过 {max(1, int(round(wait_limit / 60.0)))} 分钟无新进展，已安全暂停。"
         else:
             to_err = f"外部 CLI 连续 {int(round(idle_limit))} 秒无输出活动，已超时并安全终止。"
+        to_retryable = (timeout_kind not in {"wall", "wait"}) and bool(str(state.external_session_id or "").strip())
+        to_cat = FailureCategory.TRANSIENT.value if to_retryable else FailureCategory.UNKNOWN.value
         return {
             "ok": False,
             "code": "timeout",
             "timeoutKind": timeout_kind or "idle",
+            "failureCategory": to_cat,
+            "retryable": to_retryable,
             "engine": eid,
             "model": reported_model,
             **model_meta_fields,
@@ -3304,6 +3642,8 @@ def run_cli_turn(
             "stopped": False,
             "unverified": True,
             "code": "warm_result_unverified",
+            "failureCategory": FailureCategory.UNKNOWN.value,
+            "retryable": False,
             "dispatchId": warm_dispatch_id or eff_dispatch_id,
             "engine": eid,
             "model": reported_model,
@@ -3327,6 +3667,8 @@ def run_cli_turn(
         if headless_perm_err not in state.seen_errors:
             state.seen_errors.add(headless_perm_err)
             state.errors.append(headless_perm_err)
+            if len(state.failure_events) < 100:
+                state.failure_events.append(ir_attention(headless_perm_err, level="error"))
             if on_ir is not None:
                 try:
                     on_ir(ir_attention(headless_perm_err, level="error"))
@@ -3335,15 +3677,38 @@ def run_cli_turn(
     ok = (rc == 0) and (not incomplete_msg) and not (state.errors and not text_out)
     err_code = "incomplete_stream" if (incomplete_msg and not ok) else ""
     err_msg = ""
+    failure_meta_fields: dict[str, Any] = {}
     if not ok:
         if incomplete_msg and rc == 0 and not state.errors and not headless_perm_err:
             err_msg = f"{eid} CLI 输出流在最新一条消息完成前中断，已保留已完成内容与未完成尾部片段。"
+            fc = FailureClassification(
+                category=FailureCategory.UNKNOWN,
+                retryable=False,
+                reason=err_msg,
+                rule_id="incomplete_stream",
+                engine_id=eid,
+            )
         else:
             err_msg = (
                 "; ".join(state.errors)
                 or headless_perm_err
                 or ("\n".join(stderr_lines[-8:]) if stderr_lines else f"{eid} CLI 返回非零退出码 {rc}")
             )
+            fc = adapter.classify_failure(
+                exit_code=rc,
+                stdout=(text_out if (rc != 0 and not state.errors and not stderr_lines) else ""),
+                stderr="\n".join(stderr_lines),
+                events=state.failure_events,
+            )
+            if fc.category == FailureCategory.VERSION_UNSUPPORTED and not err_code:
+                err_code = FailureCategory.VERSION_UNSUPPORTED.value
+        failure_meta_fields = {
+            "failureCategory": fc.category.value,
+            "retryable": bool(fc.retryable),
+            **({"failureReason": fc.reason} if fc.reason else {}),
+        }
+        metrics["failureCategory"] = fc.category.value
+        metrics["retryable"] = bool(fc.retryable)
         if eid == "workbuddy" and is_workbuddy_auth_error_text(err_msg + "\n" + text_out):
             record_workbuddy_auth_failure(err_msg)
             invalidate_engine_probe_cache("workbuddy")
@@ -3353,6 +3718,7 @@ def run_cli_turn(
         "ok": ok,
         "exitCode": rc,
         **({"code": err_code} if err_code else {}),
+        **failure_meta_fields,
         "engine": eid,
         "model": reported_model,
         **model_meta_fields,

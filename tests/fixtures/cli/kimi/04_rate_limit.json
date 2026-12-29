@@ -1,0 +1,18 @@
+{
+  "engine": "kimi",
+  "name": "04_rate_limit",
+  "description": "Kimi 429 rate_limit_reached_error",
+  "cliVersion": "kimi, version 0.18.0",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"init\", \"session_id\": \"km-sess-429\"}",
+    "{\"type\": \"error\", \"message\": \"429 rate_limit_reached_error: RPM limit exceeded\"}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "rate_limit",
+    "retryable": true,
+    "sessionId": "km-sess-429"
+  }
+}

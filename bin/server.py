@@ -51,8 +51,10 @@ import json
 import logging
 import os
 import re
+import select
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -102,6 +104,7 @@ from loop import event_index as EI
 from loop import runtime as RT
 from loop import isolate as ISO
 from loop import operations as OPS
+from loop import outbound_events as OE
 from loop import win_efficiency
 from loop.core_runtime import command as core_command
 from loop.filelock import atomic_json, FileLock, read_text
@@ -330,6 +333,35 @@ def _schedule_atlas_writeback(directory, process):
         logging.getLogger(__name__).warning("Atlas writeback dispatch failed (%s)", type(error).__name__)
 
 
+def _emit_outbound_event(event_type: str, *, session_id=None, run_id=None, payload=None) -> None:
+    """Best-effort publication to the outbound event bus; never disrupts primary API paths."""
+    try:
+        OE.publish(event_type, session_id=session_id, run_id=run_id, payload=payload)
+    except Exception:
+        pass
+
+
+def _peer_disconnected(sock) -> bool:
+    """Non-blocking check for whether an HTTP SSE client has closed its TCP connection."""
+    if sock is None:
+        return False
+    try:
+        readable, _, errored = select.select([sock], [], [sock], 0.0)
+    except (OSError, ValueError, TypeError):
+        return False
+    if errored:
+        return True
+    if not readable:
+        return False
+    try:
+        peek = sock.recv(1, socket.MSG_PEEK)
+        return peek == b""
+    except (BlockingIOError, TimeoutError):
+        return False
+    except OSError:
+        return True
+
+
 class WorkbenchHTTPServer(ThreadingHTTPServer):
     # Buffer simultaneous renderer connections while the server accepts them.
     request_queue_size = 64
@@ -341,6 +373,11 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
             return
         self._next_process_reap = now + 0.5
         _DESKTOP_EFFICIENCY.refresh(_desktop_work_active)
+        try:
+            if OE.get_event_bus().has_consumers():
+                OE.poll_pending_approvals(P.data_root())
+        except Exception:
+            pass
         if not PROCS:
             return
         from loop import agent_gateway, conversation_record, workbench
@@ -352,6 +389,26 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
         try:
             for ident, process in list(PROCS.items()):
                 if process.poll() is not None:
+                    run_snap = RT.read(RUNS / ident)
+                    rc = process.returncode
+                    run_state = str(run_snap.get("state") or "")
+                    run_outcome = str(run_snap.get("outcome") or "")
+                    is_failed = (
+                        run_state == "failed"
+                        or run_outcome in ("error", "failed")
+                        or (rc not in (0, None) and run_state not in ("completed", "interrupted", "waiting_approval"))
+                    )
+                    _emit_outbound_event(
+                        "run.failed" if is_failed else "run.completed",
+                        session_id=ident,
+                        run_id=run_snap.get("run_id"),
+                        payload={
+                            "pid": process.pid,
+                            "exitCode": rc,
+                            "state": run_state or ("failed" if is_failed else "completed"),
+                            "outcome": run_outcome or None,
+                        },
+                    )
                     agent_gateway.retire(ident, pid=process.pid)
                     try:
                         from loop import cli_engines as _ce
@@ -831,7 +888,13 @@ def _start_unlocked(task: str, min_reads=None, min_chars=None, max_turns=None,
         p = spawn(args, cwd=str(APP), log=log_path, env=_env)
         PROCS[sid] = p
         _track_owned_proc(sid, p)
-    RT.register(RUNS / sid, p.pid, policy=policy)
+    reg = RT.register(RUNS / sid, p.pid, policy=policy)
+    _emit_outbound_event(
+        "run.started",
+        session_id=sid,
+        run_id=reg.get("run_id"),
+        payload={"pid": p.pid, "policy": policy, "source": "start"},
+    )
     return 200, {"session": sid, "dir": str(d), "pid": p.pid}
 
 
@@ -1439,6 +1502,12 @@ def _spawn_conversation(d, args, policy, launch_intent, *, stdin=None):
         raise
     agent_gateway.bind(d.name, process)
     run_id = RT.register(d, process.pid, policy=policy)["run_id"]
+    _emit_outbound_event(
+        "run.started",
+        session_id=d.name,
+        run_id=run_id,
+        payload={"pid": process.pid, "policy": policy, "source": "conversation"},
+    )
     if (launch_intent or {}).get("HARNESS_TRACK_CONVERSATION") == "1":
         from loop import conversation_recovery, workbench
         thread = workbench.registry()["threads"].get(d.name, {})
@@ -1758,8 +1827,8 @@ class H(BaseHTTPRequestHandler):
         #   这里保留 `*` 只是为了让 file:// 的界面读得到响应体。
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Headers",
-                         "Content-Type, X-Harness-Token, Authorization, X-Request-ID, X-Harness-Client-Version, Range")
-        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, DELETE, OPTIONS")
+                         "Content-Type, X-Harness-Token, Authorization, X-Request-ID, X-Harness-Client-Version, Range, Last-Event-ID")
+        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, DELETE, OPTIONS")
 
     def _key(self) -> str:
         """请求里带的钥匙。支持两种写法（curl 用前者更省事）。"""
@@ -1862,12 +1931,38 @@ class H(BaseHTTPRequestHandler):
         if _is_shutting_down(getattr(self, "server", None)):
             self.close_connection = True
             return self._json({"ok": False, "code": "server_shutting_down", "error": "服务正在关闭，未接受新请求"}, 503)
+        if path == "/api/v2/events/callbacks" or path.startswith("/api/v2/events/callbacks/"):
+            return self._delete_event_callback(path, q)
+        hc_match = re.fullmatch(r"/api/v2/conversations/threads/([^/]+)/host-context", path)
+        if hc_match:
+            return self._delete_host_context(hc_match.group(1))
         if path == "/api/v2/host/mcp-servers" or path.startswith("/api/v2/host/mcp-servers/"):
             from loop import workbench
             code, result = workbench.handle("DELETE", path, q, {}, sys.modules[__name__])
             return self._json(result, code)
         if path.startswith("/api/"):
             return self._json({"error": "不支持该路径的 DELETE 请求"}, 405)
+        return self._json({"error": "没有这个接口"}, 404)
+
+    def do_PUT(self):
+        self._operation_id = None
+        self._human_action_id = None
+        u = urllib.parse.urlparse(self.path)
+        path = u.path.rstrip("/")
+        if not self._authed():
+            self.close_connection = True
+            return self._deny()
+        if _is_shutting_down(getattr(self, "server", None)):
+            self.close_connection = True
+            return self._json({"ok": False, "code": "server_shutting_down", "error": "服务正在关闭，未接受新请求"}, 503)
+        hc_match = re.fullmatch(r"/api/v2/conversations/threads/([^/]+)/host-context", path)
+        if hc_match:
+            body, error_response = self._read_json_body(path, allow_list=True)
+            if body is None:
+                return error_response
+            return self._put_host_context(hc_match.group(1), body)
+        if path.startswith("/api/"):
+            return self._json({"error": "不支持该路径的 PUT 请求"}, 405)
         return self._json({"error": "没有这个接口"}, 404)
 
     def _inject_media_stream_url(self, code: int, result):
@@ -1970,6 +2065,16 @@ class H(BaseHTTPRequestHandler):
         if not (path == "/api/health" and "full" not in q):
             if not self._authed():
                 return self._deny()
+
+        if path == "/api/v2/events/stream":
+            return self._get_outbound_event_stream(q)
+        if path == "/api/v2/events/callbacks":
+            return self._get_event_callbacks()
+        if path.startswith("/api/v2/events/callbacks/"):
+            return self._get_event_callback_one(path)
+        hc_match = re.fullmatch(r"/api/v2/conversations/threads/([^/]+)/host-context", path)
+        if hc_match:
+            return self._get_host_context(hc_match.group(1))
 
         managed_skills = path == "/api/v2/skills" or path.startswith("/api/v2/skills/")
         managed_tools = path == "/api/v2/external-tools" or path.startswith("/api/v2/external-tools/")
@@ -2389,6 +2494,9 @@ class H(BaseHTTPRequestHandler):
             _DESKTOP_EFFICIENCY.visibility(background, revision, _desktop_work_active)
             return self._json({"ok": True})
 
+        if path == "/api/v2/events/callbacks":
+            return self._post_event_callback(body)
+
         legacy_stop = path.startswith("/api/sessions/") and path.endswith("/stop")
         if legacy_stop:
             try:
@@ -2648,6 +2756,7 @@ class H(BaseHTTPRequestHandler):
             result = self._inject_media_stream_url(code, result)
             if code == 200:
                 self._maybe_revoke_media_stream(path, body)
+                self._emit_post_lifecycle_event(path, body, code, result)
                 if isinstance(result, dict) and result.get("serverShuttingDown"):
                     self.close_connection = True
             return self._json(result, code)
@@ -2710,6 +2819,10 @@ class H(BaseHTTPRequestHandler):
 
     def _read_post_body(self, path):
         """Read a JSON object or send the error and return its response."""
+        return self._read_json_body(path, allow_list=False)
+
+    def _read_json_body(self, path, *, allow_list: bool = False):
+        """Read a bounded JSON object (or array when allow_list=True) with socket read timeout."""
         if self.headers.get("Transfer-Encoding"):
             self.close_connection = True
             return None, self._json({"error": "Transfer-Encoding is not supported"}, 400)
@@ -2735,7 +2848,7 @@ class H(BaseHTTPRequestHandler):
             if len(raw) != n:
                 raise ValueError("incomplete request body")
             body = json.loads(raw.decode("utf-8")) if raw.strip() else {}
-            if not isinstance(body, dict):
+            if not isinstance(body, (dict, list) if allow_list else dict):
                 raise ValueError("JSON object required")
         except (TimeoutError, OSError):
             self.close_connection = True
@@ -2746,6 +2859,201 @@ class H(BaseHTTPRequestHandler):
         finally:
             self.connection.settimeout(previous_timeout)
         return body, None
+
+    def _get_outbound_event_stream(self, q):
+        if _is_shutting_down(getattr(self, "server", None)):
+            self.close_connection = True
+            return self._json({"ok": False, "code": "server_shutting_down", "error": "服务正在关闭，未接受新连接"}, 503)
+        header_last_id = (self.headers.get("Last-Event-ID") or "").strip()
+        query_last_id = (q.get("lastEventId") or [""])[0].strip()
+        raw_last_id = header_last_id if header_last_id else (query_last_id if query_last_id else None)
+        session_id = (q.get("sessionId") or [""])[0].strip() or None
+        raw_types = q.get("types")
+        keepalive_sec = OE.DEFAULT_SSE_KEEPALIVE_SEC
+        raw_ka = (q.get("keepalive") or [""])[0].strip()
+        if raw_ka:
+            try:
+                keepalive_sec = max(0.1, min(60.0, float(raw_ka)))
+            except ValueError:
+                return self._json({"ok": False, "code": "invalid_keepalive", "error": "keepalive 必须是数字"}, 400)
+        try:
+            sub = OE.get_event_bus().subscribe(
+                last_event_id=raw_last_id,
+                session_id=session_id,
+                types=raw_types,
+            )
+        except OE.OutboundEventError as exc:
+            return self._json(
+                {"ok": False, "code": exc.code, "errorCode": exc.code, "error": exc.message},
+                exc.status,
+            )
+        with sub:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.send_header("X-Accel-Buffering", "no")
+            self._cors()
+            self.end_headers()
+            self.close_connection = True
+            try:
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                return None
+            next_keepalive = time.monotonic() + keepalive_sec
+            try:
+                while True:
+                    if _is_shutting_down(getattr(self, "server", None)):
+                        break
+                    now = time.monotonic()
+                    wait_slice = min(0.1, max(0.01, next_keepalive - now))
+                    kind, ev = sub.next(timeout=wait_slice)
+                    if kind == "event" and ev is not None:
+                        self.wfile.write(OE.format_sse_event(ev))
+                        self.wfile.flush()
+                        next_keepalive = time.monotonic() + keepalive_sec
+                        continue
+                    if kind == "closed":
+                        break
+                    if _is_shutting_down(getattr(self, "server", None)):
+                        break
+                    if _peer_disconnected(getattr(self, "connection", None)):
+                        break
+                    try:
+                        OE.poll_pending_approvals(P.data_root())
+                    except Exception:
+                        pass
+                    if time.monotonic() >= next_keepalive:
+                        self.wfile.write(OE.format_sse_keepalive())
+                        self.wfile.flush()
+                        next_keepalive = time.monotonic() + keepalive_sec
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+        return None
+
+    def _get_event_callbacks(self):
+        return self._json({"ok": True, "callbacks": OE.list_callbacks()}, 200)
+
+    def _get_event_callback_one(self, path):
+        cid = urllib.parse.unquote(path[len("/api/v2/events/callbacks/"):].strip("/"))
+        if not cid or "/" in cid:
+            return self._json({"ok": False, "code": "not_found", "error": "没有这个回调接口"}, 404)
+        cb = OE.get_event_bus().get_callback(cid)
+        if cb is None:
+            return self._json({"ok": False, "code": "not_found", "error": "未找到该事件回调"}, 404)
+        return self._json({"ok": True, "callback": cb}, 200)
+
+    def _post_event_callback(self, body):
+        url = body.get("url") if "url" in body else body.get("callbackUrl")
+        try:
+            cb = OE.register_callback(
+                url,
+                types=body.get("types"),
+                session_id=body.get("sessionId"),
+                secret=body.get("secret"),
+                callback_id=body.get("id"),
+            )
+        except OE.OutboundEventError as exc:
+            return self._json(
+                {"ok": False, "code": exc.code, "errorCode": exc.code, "error": exc.message},
+                exc.status,
+            )
+        return self._json({"ok": True, "callback": cb}, 201)
+
+    def _delete_event_callback(self, path, q):
+        if path == "/api/v2/events/callbacks":
+            cid = (q.get("id") or [""])[0].strip()
+        else:
+            cid = urllib.parse.unquote(path[len("/api/v2/events/callbacks/"):].strip("/"))
+        if not cid or "/" in cid:
+            return self._json(
+                {"ok": False, "code": "invalid_callback", "errorCode": "invalid_callback", "error": "缺少有效的回调 ID"},
+                400,
+            )
+        if not OE.delete_callback(cid):
+            return self._json({"ok": False, "code": "not_found", "error": "未找到该事件回调"}, 404)
+        return self._json({"ok": True, "deleted": True, "id": cid}, 200)
+
+    def _get_host_context(self, raw_sid):
+        sid = urllib.parse.unquote(raw_sid)
+        try:
+            slot = OE.get_host_context(sid, data_root=P.data_root())
+        except OE.OutboundEventError as exc:
+            return self._json(
+                {"ok": False, "code": exc.code, "errorCode": exc.code, "error": exc.message},
+                exc.status,
+            )
+        return self._json({"ok": True, **slot}, 200)
+
+    def _put_host_context(self, raw_sid, body):
+        sid = urllib.parse.unquote(raw_sid)
+        try:
+            slot = OE.set_host_context(sid, body, data_root=P.data_root(), emit_event=True)
+        except OE.OutboundEventError as exc:
+            return self._json(
+                {"ok": False, "code": exc.code, "errorCode": exc.code, "error": exc.message},
+                exc.status,
+            )
+        return self._json({"ok": True, **slot}, 200)
+
+    def _delete_host_context(self, raw_sid):
+        sid = urllib.parse.unquote(raw_sid)
+        try:
+            slot = OE.clear_host_context(sid, data_root=P.data_root(), emit_event=True)
+        except OE.OutboundEventError as exc:
+            return self._json(
+                {"ok": False, "code": exc.code, "errorCode": exc.code, "error": exc.message},
+                exc.status,
+            )
+        return self._json({"ok": True, **slot}, 200)
+
+    def _emit_post_lifecycle_event(self, path, body, code, result):
+        if code != 200:
+            return
+        try:
+            perm_m = re.fullmatch(r"/api/v2/permissions/(?:requests/([^/]+)/decide|([^/]+))", path)
+            if perm_m and isinstance(body, dict) and body.get("decision"):
+                req_id = urllib.parse.unquote(perm_m.group(1) or perm_m.group(2))
+                row = {}
+                try:
+                    from loop import permissions as _perm_ev
+                    with _perm_ev.database() as db:
+                        found = db.execute("SELECT data FROM requests WHERE id=?", (req_id,)).fetchone()
+                        if found:
+                            row = json.loads(found[0])
+                except Exception:
+                    row = {}
+                OE.mark_approval_seen(req_id)
+                _emit_outbound_event(
+                    "approval.decided",
+                    session_id=row.get("sessionId"),
+                    run_id=row.get("runId"),
+                    payload={
+                        "requestId": req_id,
+                        "decision": body.get("decision"),
+                        "state": row.get("state") or body.get("decision"),
+                        "reviewer": row.get("reviewer") or "human",
+                    },
+                )
+                return
+            art_m = re.fullmatch(r"/api/v2/conversations/threads/([^/]+)/artifacts", path)
+            if art_m and isinstance(result, dict) and result.get("id"):
+                ver = result.get("version") if isinstance(result.get("version"), dict) else {}
+                src = ver.get("source") if isinstance(ver.get("source"), dict) else {}
+                _emit_outbound_event(
+                    "artifact.created",
+                    session_id=urllib.parse.unquote(art_m.group(1)),
+                    run_id=src.get("runId"),
+                    payload={
+                        "artifactId": result.get("id"),
+                        "title": result.get("title"),
+                        "versionId": ver.get("id"),
+                        "mime": ver.get("mime"),
+                        "bytes": ver.get("bytes"),
+                    },
+                )
+        except Exception:
+            pass
 
     def _get_operation_receipt(self, path):
         ident = path.rsplit("/", 1)[-1]
@@ -3206,6 +3514,12 @@ class H(BaseHTTPRequestHandler):
                 else:
                     code, out = _continue(d, text, ctx=body.get("ctx"), user_input=False)
                     r["resume"] = out if code == 200 else {"error": out}
+        if r.get("ok"):
+            _emit_outbound_event(
+                "approval.decided",
+                session_id=sid or None,
+                payload={"act": act, "sig": sig, "mode": r.get("mode"), "source": "legacy_grant"},
+            )
         # ★ 这一行被我在 2026-10-28 重排那段时误删过一次，后果是
         #   `/api/grants` 的请求一路落到文件末尾的「没有这个接口」（404）——
         #   而界面把它读成"没批成"，端到端探针也当场红了。
@@ -3450,7 +3764,11 @@ def _mark_shutting_down(srv: WorkbenchHTTPServer | None = None) -> bool:
         if target is None:
             return False
         target._shutting_down = True
-        return True
+    try:
+        OE.get_event_bus().close_subscribers()
+    except Exception:
+        pass
+    return True
 
 
 def _mark_owned_cleanup_done(srv: WorkbenchHTTPServer | None = None) -> None:
@@ -3500,6 +3818,11 @@ def _request_shutdown(delay: float = 0.05) -> bool:
             return True
         _SHUTDOWN_REQUESTED_SERVER = srv
         should_call_shutdown = _SERVER_SERVE_STATE == "serving"
+
+    try:
+        OE.get_event_bus().close_subscribers()
+    except Exception:
+        pass
 
     if not should_call_shutdown:
         return True
@@ -4092,6 +4415,10 @@ def _shutdown_server_resources(
         from loop import cli_warm_pool as _cwp_exit
 
         _cwp_exit.shutdown_all()
+    except Exception:
+        pass
+    try:
+        OE.get_event_bus().shutdown(timeout=1.5)
     except Exception:
         pass
 

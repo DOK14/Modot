@@ -24,12 +24,25 @@ import os
 from pathlib import Path
 import struct
 import sys
+import threading
 import time
 import zlib
 
 IS_WINDOWS = sys.platform == "win32"
 
 WM_MOUSEWHEEL = 0x020A
+WM_QUIT = 0x0012
+WM_USER = 0x0400
+WM_BRAKE_HEARTBEAT = WM_USER + 0x7B
+WM_MOUSEMOVE = 0x0200
+WM_LBUTTONDOWN = 0x0201
+WM_RBUTTONDOWN = 0x0204
+WM_MBUTTONDOWN = 0x0207
+WM_KEYDOWN = 0x0100
+WM_SYSKEYDOWN = 0x0104
+WH_KEYBOARD_LL = 13
+WH_MOUSE_LL = 14
+THREAD_PRIORITY_ABOVE_NORMAL = 1
 PW_RENDERFULLCONTENT = 0x00000002
 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
 
@@ -53,7 +66,21 @@ DEFAULT_MAX_YIELDS = 5
 SELF_INPUT_TICK_WINDOW_MS = 90
 RELEASED_BANNER_TTL_SEC = 4.5
 
+# 刹车监控参数（M2-4）
+BRAKE_MODE_HOOK = "hook"
+BRAKE_MODE_FALLBACK_POLLING = "fallback_polling"
+BRAKE_POLL_INTERVAL_SEC = 0.020
+BRAKE_HEARTBEAT_INTERVAL_SEC = 0.060
+BRAKE_HEARTBEAT_TIMEOUT_SEC = 0.200
+BRAKE_ECHO_TIMEOUT_SEC = 0.120
+BRAKE_CURSOR_DELTA_PX = 4
+BRAKE_DEGRADED_WARNING = (
+    "低级键鼠钩子不可用或已失效，已自动降级为 20ms 高频轮询刹车"
+    "（移动鼠标或按 Esc 仍可随时中止）。"
+)
+
 _ACTIVE_VKS = (0x01, 0x02, 0x04, 0x10, 0x11, 0x12)  # LBUTTON, RBUTTON, MBUTTON, SHIFT, CTRL, ALT
+_MOUSE_BUTTON_VKS = (0x01, 0x02, 0x04)
 _VK_ESCAPE = 0x1B
 
 
@@ -91,6 +118,24 @@ if IS_WINDOWS:
 
     class BITMAPINFO(ctypes.Structure):
         _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", wt.DWORD * 3)]
+
+    class MSLLHOOKSTRUCT(ctypes.Structure):
+        _fields_ = [
+            ("pt", wt.POINT),
+            ("mouseData", wt.DWORD),
+            ("flags", wt.DWORD),
+            ("time", wt.DWORD),
+            ("dwExtraInfo", ctypes.c_size_t),
+        ]
+
+    class KBDLLHOOKSTRUCT(ctypes.Structure):
+        _fields_ = [
+            ("vkCode", wt.DWORD),
+            ("scanCode", wt.DWORD),
+            ("flags", wt.DWORD),
+            ("time", wt.DWORD),
+            ("dwExtraInfo", ctypes.c_size_t),
+        ]
 
     _user32 = ctypes.windll.user32
     _gdi32 = ctypes.windll.gdi32
@@ -145,6 +190,21 @@ if IS_WINDOWS:
     _user32.ChildWindowFromPointEx.restype = wt.HWND
     _user32.GetCursorPos.argtypes = [ctypes.POINTER(wt.POINT)]
     _user32.GetCursorPos.restype = wt.BOOL
+    _user32.SetWindowsHookExW.restype = wt.HHOOK
+    _user32.CallNextHookEx.argtypes = [wt.HHOOK, ctypes.c_int, wt.WPARAM, wt.LPARAM]
+    _user32.CallNextHookEx.restype = ctypes.c_ssize_t
+    _user32.UnhookWindowsHookEx.argtypes = [wt.HHOOK]
+    _user32.UnhookWindowsHookEx.restype = wt.BOOL
+    _user32.GetMessageW.argtypes = [ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT]
+    _user32.GetMessageW.restype = wt.BOOL
+    _user32.PeekMessageW.argtypes = [ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT, wt.UINT]
+    _user32.PeekMessageW.restype = wt.BOOL
+    _user32.TranslateMessage.argtypes = [ctypes.POINTER(wt.MSG)]
+    _user32.TranslateMessage.restype = wt.BOOL
+    _user32.DispatchMessageW.argtypes = [ctypes.POINTER(wt.MSG)]
+    _user32.DispatchMessageW.restype = ctypes.c_ssize_t
+    _user32.PostThreadMessageW.argtypes = [wt.DWORD, wt.UINT, wt.WPARAM, wt.LPARAM]
+    _user32.PostThreadMessageW.restype = wt.BOOL
     _gdi32.CreateCompatibleDC.argtypes = [wt.HDC]
     _gdi32.CreateCompatibleDC.restype = wt.HDC
     _gdi32.CreateCompatibleBitmap.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int]
@@ -159,6 +219,9 @@ if IS_WINDOWS:
     _gdi32.DeleteDC.restype = wt.BOOL
     _kernel32.GetTickCount.restype = wt.DWORD
     _kernel32.GetCurrentThreadId.restype = wt.DWORD
+    _kernel32.GetCurrentThread.restype = wt.HANDLE
+    _kernel32.SetThreadPriority.argtypes = [wt.HANDLE, ctypes.c_int]
+    _kernel32.SetThreadPriority.restype = wt.BOOL
 
 _DPI_INIT = False
 
@@ -473,6 +536,631 @@ def restore_foreground_window(prev_hwnd: int, target_hwnd: int | None, *, user32
     return activate_window_briefly(int(prev_hwnd), user32=u32, kernel32=kernel32)
 
 
+class PhysicalBrakeMonitor:
+    """高可靠物理刹车监控器：专用轻量低级钩子线程 + 周期存活看门狗 + 20ms 高频轮询自动降级。
+
+    特性：
+        - 专用轻量线程运行低级钩子消息泵，回调内零日志/零 IO/零锁/零重型对象，仅比对
+          dwExtraInfo/事件类型/VK_ESCAPE 并置标，避免触发 Windows LowLevelHooksTimeout 被静默摘钩；
+        - 伴生看门狗每 20ms 检查钩子消息泵心跳（WM_BRAKE_HEARTBEAT）、合成事件回显，以及
+          GetLastInputInfo / 光标位移 / GetAsyncKeyState(VK_ESCAPE) 交叉复核；
+        - 装钩失败、心跳超时、线程异常退出或静默摘钩时，立刻降级为 20ms 高频轮询模式
+          （brakeMode="fallback_polling", hookHealthy=False）并输出 brakeDegradedWarning。
+    """
+
+    def __init__(
+        self,
+        *,
+        input_tag: int,
+        on_abort,
+        on_degrade=None,
+        user32=None,
+        kernel32=None,
+        clock=None,
+        poll_interval_sec: float = BRAKE_POLL_INTERVAL_SEC,
+        heartbeat_interval_sec: float = BRAKE_HEARTBEAT_INTERVAL_SEC,
+        heartbeat_timeout_sec: float = BRAKE_HEARTBEAT_TIMEOUT_SEC,
+        echo_timeout_sec: float = BRAKE_ECHO_TIMEOUT_SEC,
+        cursor_delta_px: int = BRAKE_CURSOR_DELTA_PX,
+        self_tick_window_ms: int = SELF_INPUT_TICK_WINDOW_MS,
+        enable_hooks: bool = True,
+    ) -> None:
+        self._input_tag = int(input_tag)
+        self._on_abort = on_abort
+        self._on_degrade = on_degrade
+        self._user32 = user32 if user32 is not None else (_user32 if IS_WINDOWS else None)
+        self._kernel32 = kernel32 if kernel32 is not None else (_kernel32 if IS_WINDOWS else None)
+        self._clock = clock or time.monotonic
+        self._poll_interval_sec = max(0.005, float(poll_interval_sec))
+        self._heartbeat_interval_sec = max(0.015, float(heartbeat_interval_sec))
+        self._heartbeat_timeout_sec = max(0.040, float(heartbeat_timeout_sec))
+        self._echo_timeout_sec = max(0.030, float(echo_timeout_sec))
+        self._cursor_delta_px = max(1, int(cursor_delta_px))
+        self._self_tick_window_ms = max(10, int(self_tick_window_ms))
+        self._enable_hooks = bool(enable_hooks)
+
+        self._state_lock = threading.Lock()
+        self._stop_ev = threading.Event()
+        self._hook_ready = threading.Event()
+
+        # 钩子热路径无锁单槽状态盒
+        self._aborted_flag: list[bool] = [False]
+        self._hook_reason_box: list[str] = [""]
+        self._mouse_echo_box: list[int] = [0]
+        self._kb_echo_box: list[int] = [0]
+        self._mouse_ext_box: list[int] = [0]
+        self._kb_ext_box: list[int] = [0]
+
+        self._brake_mode: str = BRAKE_MODE_HOOK
+        self._hook_healthy: bool = True
+        self._degraded_reason: str = ""
+        self._brake_degraded_warning: str = ""
+        self._abort_reason: str = ""
+        self._abort_source: str = ""
+        self._abort_detected_at: float = 0.0
+
+        self._hook_thread: threading.Thread | None = None
+        self._watchdog_thread: threading.Thread | None = None
+        self._hook_tid: int = 0
+        self._hooks_installed: bool = False
+        self._pump_exit_reason: str = ""
+
+        self._started_at: float = 0.0
+        self._heartbeat_seq: int = 0
+        self._heartbeat_ack_count: int = 0
+        self._last_heartbeat_sent_mono: float = 0.0
+        self._last_heartbeat_ack_mono: float = 0.0
+
+        # 合成输入基线与静默摘钩交叉检测状态
+        self._in_flight_synthetic: int = 0
+        self._last_synthetic_mono: float = 0.0
+        self._last_synthetic_tick: int | None = None
+        self._synthetic_tick_consumed: bool = True
+        self._last_known_tick: int | None = None
+        self._last_known_cursor: tuple[int, int] | None = None
+        self._expected_cursor: tuple[int, int] | None = None
+        self._mouse_sent_mono: float = 0.0
+        self._mouse_pending_echo_since: float = 0.0
+        self._mouse_echo_baseline: int = 0
+        self._kb_pending_echo_since: float = 0.0
+        self._kb_echo_baseline: int = 0
+
+        self._self_esc_held: bool = False
+        self._self_esc_released_at: float = -10.0
+        self._self_mouse_btn_held: bool = False
+        self._self_mouse_btn_released_at: float = -10.0
+
+        self._pending_unhook_reason: str = ""
+        self._pending_unhook_since: float = 0.0
+        self._pending_unhook_ext_count: int = 0
+        self._watchdog_ticks: int = 0
+
+    def _status_unlocked(self) -> dict:
+        out = {
+            "brakeMode": self._brake_mode,
+            "hookHealthy": bool(self._hook_healthy),
+            "degradedReason": self._degraded_reason,
+            "brakeDegradedWarning": self._brake_degraded_warning,
+        }
+        reason = self._abort_reason or self._hook_reason_box[0]
+        source = self._abort_source or (BRAKE_MODE_HOOK if self._hook_reason_box[0] else "")
+        if reason:
+            out["abortReason"] = reason
+            out["abortSource"] = source
+        return out
+
+    def status(self) -> dict:
+        with self._state_lock:
+            return self._status_unlocked()
+
+    @property
+    def brake_mode(self) -> str:
+        return self._brake_mode
+
+    @property
+    def hook_healthy(self) -> bool:
+        return self._hook_healthy
+
+    @property
+    def brake_degraded_warning(self) -> str:
+        return self._brake_degraded_warning
+
+    def _read_cursor(self) -> tuple[int, int] | None:
+        u32 = self._user32
+        if u32 is None:
+            return None
+        try:
+            pt = wt.POINT()
+            ok = u32.GetCursorPos(ctypes.byref(pt))
+            if isinstance(ok, int) and not isinstance(ok, bool) and ok:
+                return (int(pt.x), int(pt.y))
+        except Exception:
+            pass
+        return None
+
+    def _read_last_input_tick(self) -> int | None:
+        u32 = self._user32
+        if u32 is None or not IS_WINDOWS:
+            return None
+        try:
+            fn = getattr(u32, "GetLastInputInfo", None)
+            if fn is None:
+                return None
+            lii = LASTINPUTINFO()
+            lii.cbSize = ctypes.sizeof(LASTINPUTINFO)
+            ok = fn(ctypes.byref(lii))
+            if isinstance(ok, int) and not isinstance(ok, bool) and ok:
+                dw = int(lii.dwTime)
+                if dw > 0:
+                    return dw
+        except Exception:
+            pass
+        return None
+
+    def _read_tick_count(self) -> int | None:
+        k32 = self._kernel32
+        if k32 is None:
+            return None
+        try:
+            t = k32.GetTickCount()
+            if isinstance(t, int) and not isinstance(t, bool):
+                return int(t) & 0xFFFFFFFF
+        except Exception:
+            pass
+        return None
+
+    def _is_vk_down(self, vk: int) -> bool:
+        u32 = self._user32
+        if u32 is None:
+            return False
+        try:
+            st = u32.GetAsyncKeyState(int(vk))
+            return bool(isinstance(st, int) and not isinstance(st, bool) and (st & 0x8000))
+        except Exception:
+            return False
+
+    def _has_user_mouse_button_down(self, now: float) -> bool:
+        if self._self_mouse_btn_held or (now - self._self_mouse_btn_released_at) <= 0.08:
+            return False
+        for vk in _MOUSE_BUTTON_VKS:
+            if self._is_vk_down(vk):
+                return True
+        return False
+
+    def _trigger_abort(self, reason: str, source: str) -> None:
+        if self._aborted_flag[0]:
+            return
+        with self._state_lock:
+            if self._aborted_flag[0]:
+                return
+            self._aborted_flag[0] = True
+            self._abort_reason = str(reason)
+            self._abort_source = str(source)
+            self._abort_detected_at = float(self._clock())
+        try:
+            self._on_abort(reason)
+        except Exception:
+            pass
+
+    def _degrade(self, reason: str) -> None:
+        if not self._hook_healthy:
+            return
+        snapshot = None
+        with self._state_lock:
+            if not self._hook_healthy:
+                return
+            self._hook_healthy = False
+            self._brake_mode = BRAKE_MODE_FALLBACK_POLLING
+            self._degraded_reason = str(reason or "hook_unhealthy")
+            self._brake_degraded_warning = BRAKE_DEGRADED_WARNING
+            snapshot = self._status_unlocked()
+        if self._on_degrade is not None and snapshot is not None:
+            try:
+                self._on_degrade(snapshot)
+            except Exception:
+                pass
+
+    def begin_synthetic_input(
+        self,
+        kind: str,
+        *,
+        expected_cursor: tuple[int, int] | None = None,
+        vk: int = 0,
+        key_up: bool = False,
+        mouse_button_down: bool = False,
+        mouse_button_up: bool = False,
+    ) -> None:
+        now = float(self._clock())
+        self._in_flight_synthetic += 1
+        self._last_synthetic_mono = now
+        self._last_synthetic_tick = self._read_tick_count()
+        self._synthetic_tick_consumed = False
+        if kind == "mouse":
+            if expected_cursor is not None:
+                self._expected_cursor = (int(expected_cursor[0]), int(expected_cursor[1]))
+            if mouse_button_down:
+                self._self_mouse_btn_held = True
+            self._mouse_sent_mono = now
+            if self._hook_healthy and self._mouse_pending_echo_since <= 0.0:
+                self._mouse_echo_baseline = self._mouse_echo_box[0]
+                self._mouse_pending_echo_since = now
+        elif kind == "keyboard":
+            if int(vk) == _VK_ESCAPE and not key_up:
+                self._self_esc_held = True
+            if self._hook_healthy and self._kb_pending_echo_since <= 0.0:
+                self._kb_echo_baseline = self._kb_echo_box[0]
+                self._kb_pending_echo_since = now
+
+    def end_synthetic_input(
+        self,
+        kind: str,
+        *,
+        sent_ok: bool = True,
+        expected_cursor: tuple[int, int] | None = None,
+        vk: int = 0,
+        key_up: bool = False,
+        mouse_button_down: bool = False,
+        mouse_button_up: bool = False,
+    ) -> None:
+        now = float(self._clock())
+        self._last_synthetic_mono = now
+        self._last_synthetic_tick = self._read_tick_count()
+        if kind == "mouse":
+            if mouse_button_up:
+                self._self_mouse_btn_held = False
+                self._self_mouse_btn_released_at = now
+            cur = self._read_cursor()
+            if cur is not None:
+                self._last_known_cursor = cur
+            if not sent_ok:
+                self._mouse_pending_echo_since = 0.0
+        elif kind == "keyboard":
+            if int(vk) == _VK_ESCAPE and key_up:
+                self._self_esc_held = False
+                self._self_esc_released_at = now
+            if not sent_ok:
+                self._kb_pending_echo_since = 0.0
+        cur_tick = self._read_last_input_tick()
+        if cur_tick is not None:
+            self._last_known_tick = cur_tick
+            self._synthetic_tick_consumed = True
+        self._in_flight_synthetic = max(0, self._in_flight_synthetic - 1)
+
+    def _hook_pump_loop(self) -> None:
+        u32 = self._user32
+        k32 = self._kernel32
+        if not IS_WINDOWS or u32 is None or k32 is None:
+            self._hooks_installed = False
+            self._hook_ready.set()
+            return
+        try:
+            tid = k32.GetCurrentThreadId()
+            self._hook_tid = int(tid) if isinstance(tid, int) and not isinstance(tid, bool) else 0
+        except Exception:
+            self._hook_tid = 0
+        try:
+            set_prio = getattr(k32, "SetThreadPriority", None)
+            get_thr = getattr(k32, "GetCurrentThread", None)
+            if set_prio is not None and get_thr is not None:
+                h_thr = get_thr()
+                if isinstance(h_thr, int) and not isinstance(h_thr, bool) and h_thr:
+                    set_prio(h_thr, THREAD_PRIORITY_ABOVE_NORMAL)
+        except Exception:
+            pass
+        # 预先建立当前线程消息队列，避免 watchdog 首次 PostThreadMessageW 命中竞态失败
+        try:
+            peek_fn = getattr(u32, "PeekMessageW", None)
+            if peek_fn is not None:
+                init_msg = wt.MSG()
+                peek_fn(ctypes.byref(init_msg), None, 0, 0, 0)
+        except Exception:
+            pass
+
+        cast = ctypes.cast
+        ms_ptr_t = ctypes.POINTER(MSLLHOOKSTRUCT)
+        kb_ptr_t = ctypes.POINTER(KBDLLHOOKSTRUCT)
+        call_next = u32.CallNextHookEx
+        tag = self._input_tag
+        wm_move = WM_MOUSEMOVE
+        wm_l = WM_LBUTTONDOWN
+        wm_r = WM_RBUTTONDOWN
+        wm_m = WM_MBUTTONDOWN
+        wm_kd = WM_KEYDOWN
+        wm_skd = WM_SYSKEYDOWN
+        vk_esc = _VK_ESCAPE
+        aborted_flag = self._aborted_flag
+        hook_reason = self._hook_reason_box
+        mouse_echo = self._mouse_echo_box
+        kb_echo = self._kb_echo_box
+        mouse_ext = self._mouse_ext_box
+        kb_ext = self._kb_ext_box
+        on_abort = self._on_abort
+
+        # 钩子热路径完全无锁/无日志/无 IO：仅做字段比对与单槽置标，防止触发 LowLevelHooksTimeout
+        def _mouse_cb(nCode, wParam, lParam):
+            if nCode >= 0 and lParam:
+                st = cast(lParam, ms_ptr_t).contents
+                if st.dwExtraInfo == tag:
+                    mouse_echo[0] += 1
+                else:
+                    mouse_ext[0] += 1
+                    if not aborted_flag[0]:
+                        if wParam == wm_move:
+                            aborted_flag[0] = True
+                            hook_reason[0] = "physical_mouse_move"
+                            on_abort("physical_mouse_move")
+                        elif wParam == wm_l or wParam == wm_r or wParam == wm_m:
+                            aborted_flag[0] = True
+                            hook_reason[0] = "physical_mouse_click"
+                            on_abort("physical_mouse_click")
+            return call_next(None, nCode, wParam, lParam)
+
+        def _kb_cb(nCode, wParam, lParam):
+            if nCode >= 0 and lParam:
+                st = cast(lParam, kb_ptr_t).contents
+                if st.dwExtraInfo == tag:
+                    kb_echo[0] += 1
+                else:
+                    kb_ext[0] += 1
+                    if not aborted_flag[0] and (wParam == wm_kd or wParam == wm_skd):
+                        reason = "physical_key_esc" if st.vkCode == vk_esc else "physical_key_press"
+                        aborted_flag[0] = True
+                        hook_reason[0] = reason
+                        on_abort(reason)
+            return call_next(None, nCode, wParam, lParam)
+
+        HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wt.WPARAM, wt.LPARAM)
+        m_proc = HOOKPROC(_mouse_cb)
+        k_proc = HOOKPROC(_kb_cb)
+        hm = 0
+        hk = 0
+        try:
+            hm = u32.SetWindowsHookExW(WH_MOUSE_LL, m_proc, None, 0) or 0
+            hk = u32.SetWindowsHookExW(WH_KEYBOARD_LL, k_proc, None, 0) or 0
+        except Exception:
+            hm = hm or 0
+            hk = hk or 0
+
+        if not hm or not hk:
+            if hm:
+                try:
+                    u32.UnhookWindowsHookEx(hm)
+                except Exception:
+                    pass
+            if hk:
+                try:
+                    u32.UnhookWindowsHookEx(hk)
+                except Exception:
+                    pass
+            self._hooks_installed = False
+            self._hook_ready.set()
+            return
+
+        self._hooks_installed = True
+        self._last_heartbeat_ack_mono = float(self._clock())
+        self._hook_ready.set()
+
+        msg = wt.MSG()
+        get_msg = u32.GetMessageW
+        trans_msg = u32.TranslateMessage
+        disp_msg = u32.DispatchMessageW
+        clock_fn = self._clock
+        hb_msg = WM_BRAKE_HEARTBEAT
+        try:
+            while not self._stop_ev.is_set():
+                rc = get_msg(ctypes.byref(msg), None, 0, 0)
+                if not isinstance(rc, int) or isinstance(rc, bool):
+                    self._pump_exit_reason = "hook_pump_error"
+                    break
+                if rc < 0:
+                    self._pump_exit_reason = "hook_pump_error"
+                    break
+                if rc == 0:
+                    self._pump_exit_reason = "hook_pump_exited"
+                    break
+                if msg.message == hb_msg:
+                    self._last_heartbeat_ack_mono = float(clock_fn())
+                    self._heartbeat_ack_count += 1
+                    continue
+                trans_msg(ctypes.byref(msg))
+                disp_msg(ctypes.byref(msg))
+        except Exception:
+            self._pump_exit_reason = "hook_pump_error"
+        finally:
+            if hm:
+                try:
+                    u32.UnhookWindowsHookEx(hm)
+                except Exception:
+                    pass
+            if hk:
+                try:
+                    u32.UnhookWindowsHookEx(hk)
+                except Exception:
+                    pass
+            _ = (m_proc, k_proc)
+
+    def _detect_polling_user_input(self, now: float) -> str:
+        """20ms 轮询检测人类物理输入（Esc / 光标位移 / 鼠标按键 / GetLastInputInfo 步进）。"""
+        # 1. Esc 键最高优先级
+        if not self._self_esc_held and (now - self._self_esc_released_at) > 0.08:
+            if self._is_vk_down(_VK_ESCAPE):
+                return "physical_key_esc"
+
+        if self._in_flight_synthetic > 0:
+            return ""
+
+        # 2. 光标位移检测（过滤掉自身刚发出的合成移动落地）
+        cur_pos = self._read_cursor()
+        cursor_moved = False
+        if cur_pos is not None:
+            if self._last_known_cursor is None:
+                self._last_known_cursor = cur_pos
+            else:
+                dx = abs(cur_pos[0] - self._last_known_cursor[0])
+                dy = abs(cur_pos[1] - self._last_known_cursor[1])
+                if dx > self._cursor_delta_px or dy > self._cursor_delta_px:
+                    exp = self._expected_cursor
+                    if (
+                        exp is not None
+                        and (now - self._mouse_sent_mono) <= 0.10
+                        and abs(cur_pos[0] - exp[0]) <= self._cursor_delta_px
+                        and abs(cur_pos[1] - exp[1]) <= self._cursor_delta_px
+                    ):
+                        self._last_known_cursor = cur_pos
+                    else:
+                        cursor_moved = True
+                        return "physical_mouse_move"
+
+        # 3. 鼠标物理按键按下
+        if self._has_user_mouse_button_down(now):
+            return "physical_mouse_click"
+
+        # 4. GetLastInputInfo 时间戳推进（屏蔽自身合成输入窗口内的单次刷新）
+        cur_tick = self._read_last_input_tick()
+        if cur_tick is not None:
+            if self._last_known_tick is None:
+                self._last_known_tick = cur_tick
+            elif cur_tick != self._last_known_tick:
+                in_self_window = (
+                    not self._synthetic_tick_consumed
+                    and (now - self._last_synthetic_mono) <= (self._self_tick_window_ms / 1000.0)
+                )
+                if in_self_window and self._last_synthetic_tick is not None:
+                    fwd = _tick_diff_u32(cur_tick, self._last_synthetic_tick)
+                    bwd = _tick_diff_u32(self._last_synthetic_tick, cur_tick)
+                    in_self_window = (fwd <= self._self_tick_window_ms or bwd <= self._self_tick_window_ms)
+                if in_self_window and not cursor_moved:
+                    self._last_known_tick = cur_tick
+                    self._synthetic_tick_consumed = True
+                else:
+                    self._last_known_tick = cur_tick
+                    return "physical_key_press"
+        return ""
+
+    def _watchdog_poll_once(self) -> None:
+        now = float(self._clock())
+        self._watchdog_ticks += 1
+
+        # 阶段 1：钩子存活监控（泵线程状态 + 心跳 + 合成回显）
+        if self._hook_healthy:
+            if self._pump_exit_reason == "hook_pump_error":
+                self._degrade("hook_pump_error")
+            elif self._watchdog_ticks >= 2 and self._hook_thread is not None and not self._hook_thread.is_alive():
+                self._degrade(self._pump_exit_reason or "hook_pump_exited")
+
+        if self._hook_healthy and self._hook_tid:
+            if (now - self._last_heartbeat_sent_mono) >= self._heartbeat_interval_sec:
+                self._heartbeat_seq += 1
+                self._last_heartbeat_sent_mono = now
+                try:
+                    post_fn = getattr(self._user32, "PostThreadMessageW", None)
+                    if post_fn is not None:
+                        ok_post = post_fn(self._hook_tid, WM_BRAKE_HEARTBEAT, self._heartbeat_seq, 0)
+                        if isinstance(ok_post, int) and not isinstance(ok_post, bool) and not ok_post:
+                            self._degrade("hook_heartbeat_failed")
+                except Exception:
+                    self._degrade("hook_heartbeat_failed")
+            if self._hook_healthy and (now - self._last_heartbeat_ack_mono) > self._heartbeat_timeout_sec:
+                self._degrade("hook_heartbeat_timeout")
+
+        if self._hook_healthy:
+            if self._mouse_pending_echo_since > 0.0:
+                if self._mouse_echo_box[0] > self._mouse_echo_baseline:
+                    self._mouse_pending_echo_since = 0.0
+                elif (now - self._mouse_pending_echo_since) > self._echo_timeout_sec:
+                    self._mouse_pending_echo_since = 0.0
+                    self._degrade("hook_echo_lost")
+            if self._kb_pending_echo_since > 0.0:
+                if self._kb_echo_box[0] > self._kb_echo_baseline:
+                    self._kb_pending_echo_since = 0.0
+                elif (now - self._kb_pending_echo_since) > self._echo_timeout_sec:
+                    self._kb_pending_echo_since = 0.0
+                    self._degrade("hook_echo_lost")
+
+        # 阶段 2：20ms 高频轮询检测（降级后作为主刹车；钩子健康态下作为静默摘钩交叉复核）
+        ext_seen_now = self._mouse_ext_box[0] + self._kb_ext_box[0]
+        polled_reason = self._detect_polling_user_input(now)
+        if polled_reason and not self._aborted_flag[0]:
+            if not self._hook_healthy:
+                self._trigger_abort(polled_reason, BRAKE_MODE_FALLBACK_POLLING)
+                return
+            # 钩子名义健康却未在 1 个轮询周期内触发中断 -> 判定 OS 静默摘钩，立刻降级并中止
+            if not self._pending_unhook_reason:
+                self._pending_unhook_reason = polled_reason
+                self._pending_unhook_since = now
+                self._pending_unhook_ext_count = ext_seen_now
+            elif (now - self._pending_unhook_since) >= self._poll_interval_sec * 0.8:
+                if ext_seen_now > self._pending_unhook_ext_count:
+                    self._pending_unhook_reason = ""
+                else:
+                    self._degrade("hook_silent_unhook")
+                    self._trigger_abort(polled_reason, BRAKE_MODE_FALLBACK_POLLING)
+                    return
+        elif self._pending_unhook_reason and not self._aborted_flag[0]:
+            # 若先前的瞬态 Tick 变化已被捕获（如用户松手后），只要钩子未收到任何外部事件，即确认静默摘钩并中止
+            if ext_seen_now > self._pending_unhook_ext_count:
+                self._pending_unhook_reason = ""
+            elif (now - self._pending_unhook_since) >= self._poll_interval_sec * 0.8:
+                reason = self._pending_unhook_reason
+                self._pending_unhook_reason = ""
+                self._degrade("hook_silent_unhook")
+                self._trigger_abort(reason, BRAKE_MODE_FALLBACK_POLLING)
+
+    def _watchdog_loop(self) -> None:
+        while not self._stop_ev.is_set():
+            if self._aborted_flag[0]:
+                break
+            try:
+                self._watchdog_poll_once()
+            except Exception:
+                pass
+            if self._aborted_flag[0]:
+                break
+            self._stop_ev.wait(self._poll_interval_sec)
+
+    def start(self, *, ready_timeout_sec: float = 0.5) -> dict:
+        self._started_at = float(self._clock())
+        self._last_heartbeat_ack_mono = self._started_at
+        self._last_heartbeat_sent_mono = self._started_at
+        self._last_known_cursor = self._read_cursor()
+        self._last_known_tick = self._read_last_input_tick()
+
+        if self._enable_hooks and self._user32 is not None and self._kernel32 is not None:
+            self._hook_thread = threading.Thread(
+                target=self._hook_pump_loop,
+                name="modot-brake-hook",
+                daemon=True,
+            )
+            self._hook_thread.start()
+            if not self._hook_ready.wait(max(0.05, float(ready_timeout_sec))):
+                self._degrade("hook_init_timeout")
+            elif not self._hooks_installed:
+                self._degrade("hook_install_failed")
+        else:
+            self._degrade("hooks_unavailable")
+
+        self._watchdog_thread = threading.Thread(
+            target=self._watchdog_loop,
+            name="modot-brake-watchdog",
+            daemon=True,
+        )
+        self._watchdog_thread.start()
+        return self.status()
+
+    def stop(self, *, join_timeout_sec: float = 0.5) -> dict:
+        self._stop_ev.set()
+        if self._hook_tid and self._user32 is not None:
+            try:
+                self._user32.PostThreadMessageW(self._hook_tid, WM_QUIT, 0, 0)
+            except Exception:
+                pass
+        if self._watchdog_thread is not None and self._watchdog_thread is not threading.current_thread():
+            self._watchdog_thread.join(timeout=max(0.05, float(join_timeout_sec)))
+        if self._hook_thread is not None and self._hook_thread is not threading.current_thread():
+            self._hook_thread.join(timeout=max(0.05, float(join_timeout_sec)))
+        return self.status()
+
+
 class CooperativeInputController:
     """协作式键鼠调度器：管理自我输入屏蔽、空闲缝隙探测、菜单/拖拽保护与首次预告。"""
 
@@ -484,6 +1172,25 @@ class CooperativeInputController:
         self._last_self_tick: int | None = None
         self._last_self_cursor: tuple[int, int] | None = None
         self._last_borrow_at: float = 0.0
+        self._last_brake_status: dict = {
+            "brakeMode": BRAKE_MODE_HOOK,
+            "hookHealthy": True,
+            "degradedReason": "",
+            "brakeDegradedWarning": "",
+        }
+
+    def record_brake_status(self, status: dict | None) -> None:
+        if not isinstance(status, dict):
+            return
+        self._last_brake_status = {
+            "brakeMode": str(status.get("brakeMode") or BRAKE_MODE_HOOK),
+            "hookHealthy": bool(status.get("hookHealthy", True)),
+            "degradedReason": str(status.get("degradedReason") or ""),
+            "brakeDegradedWarning": str(status.get("brakeDegradedWarning") or ""),
+        }
+
+    def brake_status(self) -> dict:
+        return dict(self._last_brake_status)
 
     def _u32(self):
         return self._user32 if self._user32 is not None else (_user32 if IS_WINDOWS else None)

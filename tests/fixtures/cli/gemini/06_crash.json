@@ -1,0 +1,17 @@
+{
+  "engine": "gemini",
+  "name": "06_crash",
+  "description": "Gemini CLI Node heap OOM crash exit 134",
+  "cliVersion": "0.21.3",
+  "exitCode": 134,
+  "stdoutLines": [],
+  "stderrLines": [
+    "JavaScript heap out of memory",
+    "Aborted (core dumped)"
+  ],
+  "expected": {
+    "ok": false,
+    "failureCategory": "crash",
+    "retryable": false
+  }
+}

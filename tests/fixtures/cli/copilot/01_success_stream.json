@@ -1,0 +1,27 @@
+{
+  "engine": "copilot",
+  "name": "01_success_stream",
+  "description": "GitHub Copilot CLI JSONL session.start, reasoning/message deltas, tool execution, and session.idle usage",
+  "cliVersion": "GitHub Copilot CLI 1.0.5",
+  "exitCode": 0,
+  "stdoutLines": [
+    "{\"type\": \"session.start\", \"sessionId\": \"cop-sess-001\"}",
+    "{\"type\": \"assistant.reasoning_delta\", \"data\": {\"deltaContent\": \"Inspecting module exports.\"}}",
+    "{\"type\": \"tool.execution_start\", \"data\": {\"toolCallId\": \"cp-1\", \"toolName\": \"read_file\", \"arguments\": {\"path\": \"index.ts\"}}}",
+    "{\"type\": \"tool.execution_complete\", \"data\": {\"toolCallId\": \"cp-1\", \"toolName\": \"read_file\", \"success\": true, \"result\": \"export const ok = true;\"}}",
+    "{\"type\": \"assistant.message_delta\", \"data\": {\"messageId\": \"cp-m1\", \"seq\": 1, \"deltaContent\": \"Exports are \"}}",
+    "{\"type\": \"assistant.message_delta\", \"data\": {\"messageId\": \"cp-m1\", \"seq\": 2, \"deltaContent\": \"consistent.\"}}",
+    "{\"type\": \"assistant.message\", \"data\": {\"messageId\": \"cp-m1\", \"content\": \"Exports are consistent.\"}}",
+    "{\"type\": \"session.idle\", \"data\": {\"usage\": {\"inputTokens\": 520, \"outputTokens\": 21, \"cachedTokens\": 80}}}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": true,
+    "failureCategory": null,
+    "retryable": false,
+    "sessionId": "cop-sess-001",
+    "textExact": "Exports are consistent.",
+    "minSteps": 2,
+    "hasUsage": true
+  }
+}

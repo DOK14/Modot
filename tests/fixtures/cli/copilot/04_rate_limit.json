@@ -1,0 +1,18 @@
+{
+  "engine": "copilot",
+  "name": "04_rate_limit",
+  "description": "Copilot CLI HTTP 429 secondary rate limit",
+  "cliVersion": "GitHub Copilot CLI 1.0.5",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"session.start\", \"sessionId\": \"cop-sess-429\"}",
+    "{\"type\": \"error\", \"data\": {\"message\": \"HTTP 429 secondary rate limit exceeded, retry after 30s\"}}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "rate_limit",
+    "retryable": true,
+    "sessionId": "cop-sess-429"
+  }
+}

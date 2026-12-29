@@ -1,0 +1,16 @@
+{
+  "engine": "copilot",
+  "name": "06_crash",
+  "description": "Copilot CLI SIGSEGV exit 139",
+  "cliVersion": "GitHub Copilot CLI 1.0.5",
+  "exitCode": 139,
+  "stdoutLines": [],
+  "stderrLines": [
+    "SIGSEGV: segmentation fault in native addon"
+  ],
+  "expected": {
+    "ok": false,
+    "failureCategory": "crash",
+    "retryable": false
+  }
+}

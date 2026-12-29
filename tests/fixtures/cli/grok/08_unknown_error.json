@@ -1,0 +1,18 @@
+{
+  "engine": "grok",
+  "name": "08_unknown_error",
+  "description": "Unrecognized Grok error payload must classify as unknown (non-retryable)",
+  "cliVersion": "grok 2.0.25",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"system\", \"session_id\": \"grok-sess-unk\"}",
+    "{\"type\": \"error\", \"message\": \"GROK-ODD-512: completely unrecognized payload schema\"}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "unknown",
+    "retryable": false,
+    "sessionId": "grok-sess-unk"
+  }
+}

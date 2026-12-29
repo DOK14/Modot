@@ -1,0 +1,21 @@
+{
+  "engine": "codex",
+  "name": "04_rate_limit",
+  "description": "Codex HTTP 429 rate_limit_exceeded",
+  "cliVersion": "codex-cli 0.42.0",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"thread.started\", \"thread_id\": \"cx-sess-429\"}",
+    "{\"type\": \"turn.failed\", \"error\": {\"message\": \"HTTP 429 Too Many Requests: rate_limit_exceeded, retry after 15s\"}}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "rate_limit",
+    "retryable": true,
+    "sessionId": "cx-sess-429",
+    "errorContains": [
+      "429"
+    ]
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "engine": "workbuddy",
+  "name": "03_quota_exceeded",
+  "description": "WorkBuddy quota exhausted",
+  "cliVersion": "codebuddy 1.4.2",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"system\", \"subtype\": \"init\", \"session_id\": \"wb-sess-quota\"}",
+    "{\"type\": \"result\", \"subtype\": \"error_during_execution\", \"is_error\": true, \"errors\": [\"insufficient_quota: 套餐额度已用尽，请升级套餐或等待重置\"]}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "quota",
+    "retryable": false,
+    "sessionId": "wb-sess-quota",
+    "errorContains": [
+      "insufficient_quota"
+    ]
+  }
+}

@@ -141,6 +141,8 @@ class DesktopHelperEngine(UiaObserveMixin, InputActionsMixin, OcrActionsMixin):
                 obs_kw["max_long_edge"] = int(params["max_long_edge"])
             if params.get("image_format") is not None:
                 obs_kw["image_format"] = str(params["image_format"])
+            if params.get("fresh"):
+                obs_kw["fresh"] = True
             return self.observe_window(**obs_kw)
         if method == "act_uia":
             return self.act_uia(

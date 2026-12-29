@@ -1,0 +1,16 @@
+{
+  "engine": "cursor",
+  "name": "07_version_unsupported",
+  "description": "Outdated Cursor CLI rejecting --approve-mcps",
+  "cliVersion": "cursor-agent 0.0.5",
+  "exitCode": 2,
+  "stdoutLines": [],
+  "stderrLines": [
+    "error: unknown option '--approve-mcps' (cursor-agent version 0.0.5 is unsupported)"
+  ],
+  "expected": {
+    "ok": false,
+    "failureCategory": "version_unsupported",
+    "retryable": false
+  }
+}

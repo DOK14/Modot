@@ -1,0 +1,18 @@
+{
+  "engine": "claude",
+  "name": "05_transient_error",
+  "description": "Claude Code overloaded_error HTTP 529",
+  "cliVersion": "2.1.12 (Claude Code)",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"system\", \"subtype\": \"init\", \"session_id\": \"cl-sess-529\"}",
+    "{\"type\": \"error\", \"message\": \"overloaded_error: HTTP 529 upstream servers temporarily overloaded\"}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "transient",
+    "retryable": true,
+    "sessionId": "cl-sess-529"
+  }
+}

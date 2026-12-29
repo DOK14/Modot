@@ -1,0 +1,25 @@
+{
+  "engine": "qoder",
+  "name": "01_success_stream",
+  "description": "Qoder CLI stream-json init, stream_event deltas, tool_call, and result usage",
+  "cliVersion": "qodercli version 0.8.0",
+  "exitCode": 0,
+  "stdoutLines": [
+    "{\"type\": \"init\", \"session_id\": \"qd-sess-001\"}",
+    "{\"type\": \"stream_event\", \"event\": {\"type\": \"content_block_delta\", \"delta\": {\"type\": \"thinking_delta\", \"thinking\": \"Inspecting routes.\"}}}",
+    "{\"type\": \"tool_call\", \"subtype\": \"started\", \"call_id\": \"qd-1\", \"name\": \"read_file\", \"arguments\": {\"path\": \"routes.py\"}}",
+    "{\"type\": \"tool_call\", \"subtype\": \"completed\", \"call_id\": \"qd-1\", \"name\": \"read_file\", \"output\": \"ROUTES = []\"}",
+    "{\"type\": \"stream_event\", \"event\": {\"type\": \"content_block_delta\", \"delta\": {\"type\": \"text_delta\", \"text\": \"Routes checked.\"}}}",
+    "{\"type\": \"result\", \"result\": \"Routes checked.\", \"usage\": {\"input_tokens\": 260, \"output_tokens\": 12, \"cache_read_input_tokens\": 20}}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": true,
+    "failureCategory": null,
+    "retryable": false,
+    "sessionId": "qd-sess-001",
+    "textExact": "Routes checked.",
+    "minSteps": 2,
+    "hasUsage": true
+  }
+}

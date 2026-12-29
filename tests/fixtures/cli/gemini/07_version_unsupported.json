@@ -1,0 +1,16 @@
+{
+  "engine": "gemini",
+  "name": "07_version_unsupported",
+  "description": "Outdated Gemini CLI rejecting --approval-mode",
+  "cliVersion": "0.0.4",
+  "exitCode": 2,
+  "stdoutLines": [],
+  "stderrLines": [
+    "Unknown argument: --approval-mode (gemini cli version 0.0.4 is unsupported)"
+  ],
+  "expected": {
+    "ok": false,
+    "failureCategory": "version_unsupported",
+    "retryable": false
+  }
+}

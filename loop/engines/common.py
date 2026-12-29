@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import difflib
+from enum import Enum
 import hashlib
 import hmac
 import json
@@ -335,8 +337,12 @@ _PROBE_CACHE_LOCK = threading.Lock()
 _PROBE_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _QUOTA_CACHE_LOCK = threading.Lock()
 _QUOTA_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_VERSION_PROBE_CACHE_LOCK = threading.Lock()
+_VERSION_PROBE_CACHE: dict[tuple[str, str, int], tuple[float, dict[str, Any]]] = {}
 _PROBE_TTL_SEC = 180.0
 _QUOTA_TTL_SEC = 120.0
+_VERSION_PROBE_TTL_SEC = 300.0
+_VERSION_PROBE_MAX_TIMEOUT_SEC = 3.0
 _PROBE_STALE_MAX_SEC = 3600.0
 _QUOTA_STALE_MAX_SEC = 3600.0
 
@@ -1506,10 +1512,516 @@ def _toml_str(val: str) -> str:
     return json.dumps(str(val), ensure_ascii=False)
 
 
+# ─────────────────────────── 声明式失败分类与 CLI 版本探测底座 ───────────────────────────
+
+
+class FailureCategory(str, Enum):
+    """外部 CLI 失败的标准规范分类（严格受控枚举；未知格式永不误判为可重试）。"""
+
+    AUTH_EXPIRED = "auth_expired"
+    QUOTA = "quota"
+    RATE_LIMIT = "rate_limit"
+    TRANSIENT = "transient"
+    CRASH = "crash"
+    VERSION_UNSUPPORTED = "version_unsupported"
+    UNKNOWN = "unknown"
+
+
+FAILURE_CATEGORIES: tuple[str, ...] = tuple(c.value for c in FailureCategory)
+
+FAILURE_CATEGORY_RETRYABLE: dict[FailureCategory, bool] = {
+    FailureCategory.AUTH_EXPIRED: False,
+    FailureCategory.QUOTA: False,
+    FailureCategory.RATE_LIMIT: True,
+    FailureCategory.TRANSIENT: True,
+    FailureCategory.CRASH: False,
+    FailureCategory.VERSION_UNSUPPORTED: False,
+    FailureCategory.UNKNOWN: False,
+}
+
+_CATEGORY_EVAL_ORDER: tuple[FailureCategory, ...] = (
+    FailureCategory.VERSION_UNSUPPORTED,
+    FailureCategory.AUTH_EXPIRED,
+    FailureCategory.QUOTA,
+    FailureCategory.CRASH,
+    FailureCategory.UNKNOWN,
+    FailureCategory.RATE_LIMIT,
+    FailureCategory.TRANSIENT,
+)
+
+CRASH_EXIT_CODES: tuple[int, ...] = (
+    134,          # SIGABRT
+    135,          # SIGBUS
+    136,          # SIGFPE
+    137,          # SIGKILL / OOM killer
+    139,          # SIGSEGV
+    -6,           # POSIX -SIGABRT
+    -7,           # POSIX -SIGBUS
+    -8,           # POSIX -SIGFPE
+    -9,           # POSIX -SIGKILL
+    -11,          # POSIX -SIGSEGV
+    3221225477,   # Windows 0xC0000005 STATUS_ACCESS_VIOLATION (unsigned)
+    -1073741819,  # Windows 0xC0000005 STATUS_ACCESS_VIOLATION (signed)
+    3221225725,   # Windows 0xC00000FD STATUS_STACK_OVERFLOW (unsigned)
+    -1073741571,  # Windows 0xC00000FD STATUS_STACK_OVERFLOW (signed)
+    3221226505,   # Windows 0xC0000409 STATUS_STACK_BUFFER_OVERRUN (unsigned)
+    -1073740791,  # Windows 0xC0000409 STATUS_STACK_BUFFER_OVERRUN (signed)
+)
+
+
+@dataclass(frozen=True)
+class FailureRule:
+    """适配器声明的单条失败匹配规则（正则模式与/或进程退出码）。"""
+
+    rule_id: str
+    category: FailureCategory
+    patterns: tuple[re.Pattern[str], ...] = ()
+    exit_codes: tuple[int, ...] = ()
+    reason: str = ""
+
+
+def failure_rule(
+    rule_id: str,
+    category: FailureCategory,
+    *patterns: str | re.Pattern[str],
+    exit_codes: tuple[int, ...] = (),
+    reason: str = "",
+) -> FailureRule:
+    """编译并构造一条声明式 `FailureRule`。"""
+    compiled: list[re.Pattern[str]] = []
+    for pat in patterns:
+        if isinstance(pat, re.Pattern):
+            compiled.append(pat)
+        elif isinstance(pat, str) and pat:
+            compiled.append(re.compile(pat, re.I))
+    return FailureRule(
+        rule_id=str(rule_id),
+        category=category,
+        patterns=tuple(compiled),
+        exit_codes=tuple(int(c) for c in exit_codes),
+        reason=str(reason or ""),
+    )
+
+
+@dataclass(frozen=True)
+class FailureClassification:
+    """结构化 CLI 失败分类结果。"""
+
+    category: FailureCategory
+    retryable: bool
+    reason: str = ""
+    rule_id: str = ""
+    engine_id: str = ""
+    matched_text: str = ""
+
+    def __post_init__(self) -> None:
+        cat = self.category if isinstance(self.category, FailureCategory) else FailureCategory(str(self.category))
+        object.__setattr__(self, "category", cat)
+        # 安全护栏：不可重试类别（尤其是 unknown / auth_expired / quota / crash / version_unsupported）绝不允许标记为 retryable=True
+        if not FAILURE_CATEGORY_RETRYABLE.get(cat, False):
+            object.__setattr__(self, "retryable", False)
+        else:
+            object.__setattr__(self, "retryable", bool(self.retryable))
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "failureCategory": self.category.value,
+            "retryable": bool(self.retryable),
+            "reason": self.reason,
+        }
+        if self.rule_id:
+            out["ruleId"] = self.rule_id
+        if self.engine_id:
+            out["engineId"] = self.engine_id
+        return out
+
+
+COMMON_FAILURE_RULES: tuple[FailureRule, ...] = (
+    failure_rule(
+        "common_version_unsupported",
+        FailureCategory.VERSION_UNSUPPORTED,
+        r"\bunsupported\s+(?:cli\s+)?version\b",
+        r"\bversion\s+(?:is\s+)?(?:too\s+old|unsupported|deprecated|incompatible|below\s+minimum)\b",
+        r"\b(?:minimum|required)\s+(?:cli\s+)?version\b",
+        r"\b(?:requires?|upgrade\s+to)\s+(?:cli\s+)?(?:version\s+)?v?\d+\.\d+",
+        r"\bcli\s+version\s+v?\d+\.\d+(?:\.\d+)?\s+is\s+(?:below|older|unsupported)",
+        r"\bplease\s+(?:upgrade|update)\s+(?:your\s+)?(?:\w+\s+)?cli\b",
+        r"\b(?:unknown|unrecognized)\s+(?:option|flag)\s+['\"`]?--(?:output-format|include-partial-messages|approval-mode|permission-mode|reasoning-effort|strict-mcp-config|additional-mcp-config|prompt-file|skip-git-repo-check|variant|format)['\"`]?",
+        reason="外部 CLI 版本过低或不兼容当前协议参数",
+    ),
+    failure_rule(
+        "common_auth_expired",
+        FailureCategory.AUTH_EXPIRED,
+        r"(?:^|\b)http[/\s]*401\b",
+        r"(?:^|\b)401\b.{0,48}(?:unauthorized|authentication|auth|token|expired|login|credential)",
+        r"\b(?:status|code)\s*[:=]\s*401\b",
+        r"\bunauthorized\b",
+        r"\binvalid[\s_-]?api[\s_-]?key\b",
+        r"\bauthentication\s+(?:failed|required|error|expired)\b",
+        r"\bauthentication_error\b",
+        r"\b(?:session|token|oauth|credential|login)s?\s+(?:has\s+|have\s+)?(?:expired|revoked|invalid)\b",
+        r"\brefresh\s+token\s+(?:revoked|expired|invalid|reused)\b",
+        r"\bnot\s+logged\s+in\b",
+        r"\bunauthenticated\b",
+        r"\bplease\s+(?:log\s*in|sign\s*in|authenticate|use\s+/login|run\s+[`'\"/]?\w*(?:\s+\w+)*\s+login)\b",
+        r"\bapi_key_invalid\b",
+        r"\bbad\s+credentials\b",
+        r"尚未登录|登录态已过期|凭证已失效|重新授权|重新登录",
+        r"(?:^|\b)(?:http[/\s]*)?403\b.{0,48}(?:forbidden|invalid|token|auth|login|credential|api[\s_-]?key)",
+        reason="外部 CLI 认证已过期或未登录，需要重新登录授权",
+    ),
+    failure_rule(
+        "common_quota_exhausted",
+        FailureCategory.QUOTA,
+        r"\bmonthly\s+spending\s+cap\b",
+        r"\bspending\s+(?:cap|limit)\b",
+        r"\binsufficient[\s_-]?quota\b",
+        r"\bexceeded\s+your\s+current\s+quota\b",
+        r"\bexceeded_current_quota\b",
+        r"\bquota[\s_-]?(?:exceeded|exhausted|depleted|limit\s+reached)\b",
+        r"\bcredit\s+balance\s+is\s+too\s+low\b",
+        r"\b(?:out\s+of|no\s+remaining)\s+(?:credits?|quota)\b",
+        r"\baccount\s+balance\s+is\s+insufficient\b",
+        r"\bbilling\b",
+        r"\b(?:usage|plan|subscription|monthly|weekly|daily|free\s+tier)\s+(?:quota|credit|spending)?\s*(?:limit|cap)\s*(?:reached|exceeded|exhausted)?\b",
+        r"\busage[\s_-]?limit[\s_-]?reached\b",
+        r"\bno\s+active\s+\w+\s+subscription\b",
+        r"额度已用尽|配额已用尽|超出月度消费上限|余额不足",
+        reason="账户额度或账单上限已耗尽（非瞬态限流）",
+    ),
+    failure_rule(
+        "common_crash_signal_exit",
+        FailureCategory.CRASH,
+        exit_codes=CRASH_EXIT_CODES,
+        reason="外部 CLI 进程因致命信号或崩溃退出码异常终止",
+    ),
+    failure_rule(
+        "common_crash_text",
+        FailureCategory.CRASH,
+        r"\bsegmentation\s+fault\b",
+        r"\bsegfault\b",
+        r"\bsigsegv\b",
+        r"\bsigabrt\b",
+        r"\bsigbus\b",
+        r"\bsigkill\b",
+        r"\bcore\s+dumped\b",
+        r"\baccess\s+violation\b",
+        r"\b0xc0000005\b",
+        r"\b0xc00000fd\b",
+        r"\bstack\s+overflow\b",
+        r"\bjavascript\s+heap\s+out\s+of\s+memory\b",
+        r"\bfatal\s+error:\s*(?:ineffective\s+mark-compacts|runtime:|all\s+goroutines|out\s+of\s+memory)",
+        r"\bfatal\s+python\s+error\b",
+        r"\bthread\s+'[^']+'\s+panicked\s+at\b",
+        r"\bpanic:\s*runtime\s+error\b",
+        r"\bbus\s+error\b",
+        r"\babort\s+trap\b",
+        r"\bmemory\s+allocation\s+of\s+\d+\s+bytes\s+failed\b",
+        reason="外部 CLI 发生进程崩溃或内存耗尽（不可重试）",
+    ),
+    failure_rule(
+        "common_permission_denied",
+        FailureCategory.UNKNOWN,
+        r"\bpermission\s+denied\b",
+        r"\bdenied_actions\b",
+        r"被拒绝执行动作",
+        r"headless\s+run\s+cannot\s+ask\s+for\s+approval",
+        r"permission(?:\s+to\s+use\s+\S+)?\s+was\s+denied\s+in\s+non-interactive\s+mode",
+        reason="外部 CLI 因权限策略拒绝执行动作（不可重试）",
+    ),
+    failure_rule(
+        "common_rate_limit",
+        FailureCategory.RATE_LIMIT,
+        r"(?:^|\b)(?:http[/\s]*)?429\b",
+        r"\btoo\s+many\s+requests\b",
+        r"\brate[\s_-]?limit(?:ed|s|[\s_-]?error|[\s_-]?exceeded|[\s_-]?reached)?\b",
+        r"\brequests?\s+per\s+min(?:ute)?\b",
+        r"\btokens?\s+per\s+min(?:ute)?\b",
+        r"\b(?:rpm|tpm)\s+limit\b",
+        r"\bretry[\s_-]?after\b",
+        r"\bthrottl(?:ed|ing)\b",
+        r"\bresource[\s_-]?exhausted\b",
+        r"请求过于频繁|触发限流",
+        reason="上游触发速率限制（429 / rate limit）",
+    ),
+    failure_rule(
+        "common_transient_network_or_5xx",
+        FailureCategory.TRANSIENT,
+        r"(?:^|\b)(?:http[/\s]*)?503\b",
+        r"(?:^|\b)(?:http[/\s]*)?502\b",
+        r"(?:^|\b)(?:http[/\s]*)?504\b",
+        r"(?:^|\b)(?:http[/\s]*)?529\b",
+        r"(?:^|\b)http[/\s]*500\b",
+        r"\bstatus(?:\s*code)?\s*[:=]\s*500\b",
+        r"\b500\s+(?:internal|server|error|upstream)\b",
+        r"\binternal\s+server\s+error\b",
+        r"\bservice\s+(?:temporarily\s+)?unavailable\b",
+        r"\b(?:server|upstream|backend|api|endpoint|capacity)\s+(?:is\s+)?(?:temporarily\s+)?unavailable\b",
+        r"\btemporarily\s+unavailable\b",
+        r"\b(?:status|code)\s*[:=]\s*unavailable\b",
+        r"\bno\s+capacity\b",
+        r"\boverloaded(?:_error)?\b",
+        r"\bbad\s+gateway\b",
+        r"\bgateway\s+timeout\b",
+        r"\bconnection\s+(?:reset|aborted|refused|closed)\b",
+        r"\bconnectionreseterror\b",
+        r"\bremote\s+end\s+closed\b",
+        r"\bbroken\s+pipe\b",
+        r"\bstream\s+(?:interrupted|disconnected|closed)\b",
+        r"\beconnreset\b",
+        r"\beconnrefused\b",
+        r"\betimedout\b",
+        r"\bepipe\b",
+        r"\bsocket\s+hang\s+up\b",
+        r"\bunexpected\s+eof\b",
+        r"\beof\s+(?:occurred|error|while\s+reading|on\s+stream|from\s+upstream)\b",
+        r"(?:^|\n)\s*(?:error\s*:\s*)?eof\s*(?:\n|$)",
+        r"\b(?:read|stream|socket|connection|pipe)\b.{0,24}\beof\b",
+        r"\btimed\s+out\b",
+        r"\bfetch\s+failed\b",
+        r"\btls\s+handshake\s+timeout\b",
+        r"\bupstream\s+connect\s+error\b",
+        reason="上游服务瞬态波动或网络连接中断",
+    ),
+)
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_SEMVER_3_RE = re.compile(r"(?<![\w.])v?(\d+)\.(\d+)\.(\d+)(?:[-+][^\s,;)]+)?(?![\w.])", re.I)
+_SEMVER_2_RE = re.compile(r"(?<![\w.])v?(\d+)\.(\d+)(?:[-+][^\s,;)]+)?(?![\w.])", re.I)
+_RUNTIME_BANNER_PREFIX_RE = re.compile(r"^\s*(?:node|nodejs|npm|pnpm|python|v8|bun|deno)\b", re.I)
+
+
+def parse_cli_version(output: str) -> tuple[int, ...] | None:
+    """从外部 CLI `--version` 输出中提取语义化版本元组（如 `(1, 4, 2)`）；无法解析时返回 `None`。"""
+    cleaned = _ANSI_ESCAPE_RE.sub("", str(output or "")).strip()
+    if not cleaned:
+        return None
+    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    if not lines:
+        return None
+    primary = [ln for ln in lines if not _RUNTIME_BANNER_PREFIX_RE.match(ln)]
+    ordered = primary + [ln for ln in lines if ln not in primary]
+    for ln in ordered:
+        m3 = _SEMVER_3_RE.search(ln)
+        if m3:
+            return (int(m3.group(1)), int(m3.group(2)), int(m3.group(3)))
+    for ln in ordered:
+        m2 = _SEMVER_2_RE.search(ln)
+        if m2:
+            return (int(m2.group(1)), int(m2.group(2)), 0)
+    return None
+
+
+def compare_cli_versions(a: tuple[int, ...], b: tuple[int, ...]) -> int:
+    """比较两个版本元组，返回 -1 / 0 / 1（短元组右侧补 0）。"""
+    width = max(len(a), len(b))
+    pa = tuple(int(x) for x in a) + (0,) * (width - len(a))
+    pb = tuple(int(x) for x in b) + (0,) * (width - len(b))
+    if pa < pb:
+        return -1
+    if pa > pb:
+        return 1
+    return 0
+
+
+def format_cli_version(ver: tuple[int, ...] | None) -> str:
+    if not ver:
+        return ""
+    return ".".join(str(int(x)) for x in ver)
+
+
+def _extract_json_error_strings(obj: dict[str, Any]) -> list[str]:
+    """仅从结构化错误 JSON 帧中抽取报错文本，严禁把正常 assistant 正文混入失败分类语料。"""
+    out: list[str] = []
+    etype = str(obj.get("type") or obj.get("event") or "").strip().lower()
+    subtype = str(obj.get("subtype") or "").strip().lower()
+    status = str(obj.get("status") or "").strip().lower()
+    data = obj.get("data") if isinstance(obj.get("data"), dict) else None
+    res = obj.get("result") if isinstance(obj.get("result"), dict) else None
+
+    def _push(val: Any) -> None:
+        if val is None or val is False:
+            return
+        if isinstance(val, str):
+            s = val.strip()
+            if s:
+                out.append(s)
+        elif isinstance(val, (int, float)) and not isinstance(val, bool):
+            out.append(str(val))
+        elif isinstance(val, dict):
+            for k in ("status", "code", "error_code", "type", "category", "error_subcategory", "error", "message", "details", "reason"):
+                if k in val and val[k] not in (None, "", False):
+                    _push(val[k])
+        elif isinstance(val, list):
+            for item in val[:20]:
+                _push(item)
+
+    res_status = str(res.get("status") or "").strip().upper() if res else ""
+    is_err_frame = (
+        etype in {"error", "turn.failed"}
+        or bool(obj.get("is_error"))
+        or bool(obj.get("error"))
+        or subtype.startswith("error")
+        or status in {"error", "failed"}
+        or (isinstance(obj.get("errors"), list) and bool(obj["errors"]))
+        or (isinstance(obj.get("errors_info"), list) and bool(obj["errors_info"]))
+        or (data is not None and bool(data.get("is_error") or data.get("error")))
+        or (res is not None and bool(res.get("error") or res.get("denied_actions") or (res_status and res_status not in {"SUCCESS", "OK"})))
+    )
+    if not is_err_frame:
+        return out
+
+    for k in ("error", "errors", "errors_info", "message", "code", "error_code"):
+        if k in obj and obj[k]:
+            _push(obj[k])
+    if obj.get("is_error") and isinstance(obj.get("result"), str) and obj["result"].strip():
+        _push(obj["result"])
+    if data is not None:
+        for k in ("error", "message", "code", "error_code"):
+            if k in data and data[k]:
+                _push(data[k])
+    if res is not None:
+        if res.get("error"):
+            _push(res["error"])
+        if res_status and res_status not in {"SUCCESS", "OK"}:
+            _push(res_status)
+        if res.get("denied_actions"):
+            out.append("denied_actions")
+            _push(res["denied_actions"])
+    return out
+
+
+def _extract_failure_corpus(
+    *,
+    stdout: str = "",
+    stderr: str = "",
+    events: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
+    extra_fragments: list[str] | tuple[str, ...] = (),
+) -> str:
+    """从 stderr、错误 IR 事件与错误 JSON 帧中汇总纯净失败语料，隔离正常助手回复文本。"""
+    parts: list[str] = []
+    if stderr and str(stderr).strip():
+        parts.append(str(stderr).strip())
+
+    has_normal_message = False
+    if events:
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            et = str(ev.get("type") or "").strip().lower()
+            if et == "attention":
+                lvl = str(ev.get("level") or "error").strip().lower()
+                if lvl in {"error", "warning"}:
+                    txt = str(ev.get("text") or "").strip()
+                    if txt:
+                        parts.append(txt)
+            elif et == "message" and str(ev.get("text") or "").strip():
+                has_normal_message = True
+
+    if stdout and str(stdout).strip():
+        non_json_lines: list[str] = []
+        for raw in str(stdout).splitlines():
+            s = raw.strip()
+            if not s:
+                continue
+            if s.startswith("{"):
+                try:
+                    obj = json.loads(s)
+                except ValueError:
+                    non_json_lines.append(s)
+                    continue
+                if isinstance(obj, dict):
+                    parts.extend(_extract_json_error_strings(obj))
+            else:
+                non_json_lines.append(s)
+        if non_json_lines and not has_normal_message:
+            parts.extend(non_json_lines)
+
+    for frag in extra_fragments:
+        fs = str(frag or "").strip()
+        if fs:
+            parts.append(fs)
+
+    if not parts and events:
+        for ev in events:
+            if isinstance(ev, dict) and ev.get("type") == "step" and ev.get("ok") is False:
+                det = str(ev.get("detail") or "").strip()
+                if det:
+                    parts.append(det)
+
+    return "\n".join(parts)
+
+
 class CliEngineAdapter:
     """所有外部 CLI 引擎的统一薄适配器基类。"""
 
     engine_id: str = "custom"
+    VERSION_ARGS: tuple[str, ...] = ("--version",)
+    MIN_CLI_VERSION: tuple[int, ...] = (0, 1, 0)
+    FAILURE_RULES: tuple[FailureRule, ...] = ()
+
+    @classmethod
+    def parse_cli_version(cls, output: str) -> tuple[int, ...] | None:
+        return parse_cli_version(output)
+
+    def _extra_failure_fragments(
+        self,
+        *,
+        exit_code: int | None,
+        stdout: str,
+        stderr: str,
+        events: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None,
+    ) -> list[str]:
+        return []
+
+    def classify_failure(
+        self,
+        exit_code: int | None,
+        stdout: str = "",
+        stderr: str = "",
+        events: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
+    ) -> FailureClassification:
+        """按适配器声明式规则 + 公共规范规则对一次 CLI 失败做确定性分类；未知格式一律归为 `unknown (retryable=False)`。"""
+        extra = self._extra_failure_fragments(exit_code=exit_code, stdout=stdout, stderr=stderr, events=events)
+        corpus = _extract_failure_corpus(stdout=stdout, stderr=stderr, events=events, extra_fragments=extra)
+        all_rules = (*self.FAILURE_RULES, *COMMON_FAILURE_RULES)
+        for cat in _CATEGORY_EVAL_ORDER:
+            for rule in all_rules:
+                if rule.category != cat:
+                    continue
+                if exit_code is not None and rule.exit_codes:
+                    try:
+                        if int(exit_code) in rule.exit_codes:
+                            return FailureClassification(
+                                category=cat,
+                                retryable=FAILURE_CATEGORY_RETRYABLE[cat],
+                                reason=rule.reason or f"{cat.value} (exit={exit_code})",
+                                rule_id=rule.rule_id,
+                                engine_id=self.engine_id,
+                                matched_text=f"exit_code={exit_code}",
+                            )
+                    except (TypeError, ValueError):
+                        pass
+                if corpus and rule.patterns:
+                    for pat in rule.patterns:
+                        m = pat.search(corpus)
+                        if m:
+                            return FailureClassification(
+                                category=cat,
+                                retryable=FAILURE_CATEGORY_RETRYABLE[cat],
+                                reason=rule.reason or f"{cat.value}: {m.group(0)[:80]}",
+                                rule_id=rule.rule_id,
+                                engine_id=self.engine_id,
+                                matched_text=m.group(0)[:120],
+                            )
+        return FailureClassification(
+            category=FailureCategory.UNKNOWN,
+            retryable=False,
+            reason="未识别的外部 CLI 错误格式",
+            rule_id="unmatched_unknown",
+            engine_id=self.engine_id,
+            matched_text="",
+        )
 
     def build_command(
         self,

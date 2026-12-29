@@ -1,0 +1,19 @@
+{
+  "engine": "copilot",
+  "name": "05_transient_error",
+  "description": "Copilot CLI 504 Gateway Timeout / ECONNRESET",
+  "cliVersion": "GitHub Copilot CLI 1.0.5",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"session.start\", \"sessionId\": \"cop-sess-504\"}"
+  ],
+  "stderrLines": [
+    "HTTP 504 Gateway Timeout: ECONNRESET on upstream socket"
+  ],
+  "expected": {
+    "ok": false,
+    "failureCategory": "transient",
+    "retryable": true,
+    "sessionId": "cop-sess-504"
+  }
+}

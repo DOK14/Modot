@@ -1,0 +1,18 @@
+{
+  "engine": "copilot",
+  "name": "02_auth_expired",
+  "description": "Copilot CLI 401 Bad credentials / expired GitHub token",
+  "cliVersion": "GitHub Copilot CLI 1.0.5",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"session.start\", \"sessionId\": \"cop-sess-401\"}",
+    "{\"type\": \"error\", \"data\": {\"message\": \"401 Bad credentials: GitHub token has expired, run copilot login\"}}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "auth_expired",
+    "retryable": false,
+    "sessionId": "cop-sess-401"
+  }
+}

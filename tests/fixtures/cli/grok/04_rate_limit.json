@@ -1,0 +1,18 @@
+{
+  "engine": "grok",
+  "name": "04_rate_limit",
+  "description": "Grok HTTP 429 rate_limit_exceeded",
+  "cliVersion": "grok 2.0.25",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"system\", \"session_id\": \"grok-sess-429\"}",
+    "{\"type\": \"error\", \"message\": \"HTTP 429 rate_limit_exceeded: Too Many Requests\"}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "rate_limit",
+    "retryable": true,
+    "sessionId": "grok-sess-429"
+  }
+}

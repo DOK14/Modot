@@ -1,0 +1,16 @@
+{
+  "engine": "codex",
+  "name": "07_version_unsupported",
+  "description": "Outdated Codex CLI rejecting --skip-git-repo-check",
+  "cliVersion": "codex-cli 0.0.4",
+  "exitCode": 2,
+  "stdoutLines": [],
+  "stderrLines": [
+    "error: unrecognized option '--skip-git-repo-check' (codex cli version 0.0.4 is unsupported)"
+  ],
+  "expected": {
+    "ok": false,
+    "failureCategory": "version_unsupported",
+    "retryable": false
+  }
+}

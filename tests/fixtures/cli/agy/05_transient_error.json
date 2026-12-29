@@ -1,0 +1,19 @@
+{
+  "engine": "agy",
+  "name": "05_transient_error",
+  "description": "AGY HTTP 503 No capacity available with unexpected EOF",
+  "cliVersion": "agy 1.4.0",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"event\": \"init\", \"conversation_id\": \"agy-conv-503\"}"
+  ],
+  "stderrLines": [
+    "HTTP 503 No capacity available (unexpected EOF reading upstream stream)"
+  ],
+  "expected": {
+    "ok": false,
+    "failureCategory": "transient",
+    "retryable": true,
+    "sessionId": "agy-conv-503"
+  }
+}

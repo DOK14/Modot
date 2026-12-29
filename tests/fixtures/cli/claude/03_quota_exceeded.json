@@ -1,0 +1,18 @@
+{
+  "engine": "claude",
+  "name": "03_quota_exceeded",
+  "description": "Claude Code billing_error credit balance too low",
+  "cliVersion": "2.1.12 (Claude Code)",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"system\", \"subtype\": \"init\", \"session_id\": \"cl-sess-quota\"}",
+    "{\"type\": \"result\", \"is_error\": true, \"session_id\": \"cl-sess-quota\", \"error\": \"billing_error: Your credit balance is too low to access the API.\"}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "quota",
+    "retryable": false,
+    "sessionId": "cl-sess-quota"
+  }
+}

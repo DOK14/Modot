@@ -1,0 +1,19 @@
+{
+  "engine": "opencode",
+  "name": "05_transient_error",
+  "description": "OpenCode 502 Bad Gateway / unexpected EOF",
+  "cliVersion": "opencode 0.15.2",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"step_start\", \"sessionID\": \"oc-sess-502\"}"
+  ],
+  "stderrLines": [
+    "502 Bad Gateway: connection refused / unexpected EOF"
+  ],
+  "expected": {
+    "ok": false,
+    "failureCategory": "transient",
+    "retryable": true,
+    "sessionId": "oc-sess-502"
+  }
+}

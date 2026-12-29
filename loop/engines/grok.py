@@ -15,10 +15,11 @@ from typing import Any, Callable
 
 from .agy import _agy_workspace_lock, _ensure_git_info_exclude, prepare_workspace_json_overlay
 from .common import (
-    CliEngineAdapter, _DEFAULT_MODELS, _ce_attr, _classify_tool_kind,
+    CRASH_EXIT_CODES, CliEngineAdapter, FailureCategory, FailureRule,
+    _DEFAULT_MODELS, _ce_attr, _classify_tool_kind,
     _format_reset_countdown, _human_tool_title, _norm_dir, _run_quick_cmd,
-    _unwrap_nested_tool_call, _wrap_windows_argv, ir_attention, ir_message,
-    ir_session, ir_step, ir_thought, ir_usage,
+    _unwrap_nested_tool_call, _wrap_windows_argv, failure_rule, ir_attention,
+    ir_message, ir_session, ir_step, ir_thought, ir_usage,
 )
 
 def _prepare_grok_workspace_mcp(
@@ -49,6 +50,58 @@ class GrokAdapter(CliEngineAdapter):
     """xAI 官方 Grok Build CLI（`grok -p --output-format stream-json --include-partial-messages` + `grok usage --json` + `grok whoami --format json`）。"""
 
     engine_id = "grok"
+    VERSION_ARGS: tuple[str, ...] = ("--version",)
+    MIN_CLI_VERSION: tuple[int, ...] = (0, 2, 0)
+    FAILURE_RULES: tuple[FailureRule, ...] = (
+        failure_rule(
+            "grok_version_unsupported",
+            FailureCategory.VERSION_UNSUPPORTED,
+            r"\bunsupported\s+grok\s+(?:cli\s+)?version\b",
+            r"\bunexpected\s+argument\s+['\"`]?(?:--prompt-file|--reasoning-effort|--output-format)['\"`]?",
+            r"\bgrok\s+cli\s+version\s+v?\d+\.\d+(?:\.\d+)?\s+is\s+(?:below|older|unsupported)",
+            reason="Grok Build CLI 版本过低，请升级到最新官方版本",
+        ),
+        failure_rule(
+            "grok_auth_expired",
+            FailureCategory.AUTH_EXPIRED,
+            r"\bgrok\s+login\b",
+            r"\"isAuthenticated\"\s*:\s*false",
+            r"\bxai_api_key\b.{0,40}(?:missing|invalid|expired|not\s+set)",
+            r"(?:^|\b)401\b.{0,40}(?:unauthorized|authentication|invalid)",
+            reason="Grok Build CLI 登录态或 xAI 凭据已失效，请运行 grok login",
+        ),
+        failure_rule(
+            "grok_quota_exhausted",
+            FailureCategory.QUOTA,
+            r"\bmonthly\s+spending\s+cap\b",
+            r"\bxai\s+credit\s+balance\b|\bsupergrok\s+weekly\s+quota\b",
+            r"\binsufficient_quota\b|\bquota\s+(?:exceeded|exhausted)\b",
+            reason="Grok Build 套餐额度或消费上限已耗尽",
+        ),
+        failure_rule(
+            "grok_crash",
+            FailureCategory.CRASH,
+            r"\bthread\s+'[^']+'\s+panicked\s+at\b",
+            r"\bsegmentation\s+fault\b|\bsigsegv\b|\bsigabrt\b",
+            exit_codes=CRASH_EXIT_CODES,
+            reason="Grok Build CLI 进程发生致命崩溃",
+        ),
+        failure_rule(
+            "grok_rate_limit",
+            FailureCategory.RATE_LIMIT,
+            r"(?:^|\b)(?:http[/\s]*)?429\b",
+            r"\brate_limit_exceeded\b|\btoo\s+many\s+requests\b",
+            reason="xAI / Grok 上游触发速率限制（429）",
+        ),
+        failure_rule(
+            "grok_transient",
+            FailureCategory.TRANSIENT,
+            r"(?:^|\b)(?:http[/\s]*)?50[234]\b",
+            r"\bupstream\s+connect\s+error\b|\bservice\s+unavailable\b",
+            r"\beconnreset\b|\bunexpected\s+eof\b",
+            reason="xAI / Grok 上游服务或网络连接瞬态波动",
+        ),
+    )
 
     def __init__(self) -> None:
         self._streamed_thinking = False

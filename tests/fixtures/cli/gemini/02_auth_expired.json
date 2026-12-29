@@ -1,0 +1,18 @@
+{
+  "engine": "gemini",
+  "name": "02_auth_expired",
+  "description": "Gemini CLI UNAUTHENTICATED / API_KEY_INVALID",
+  "cliVersion": "0.21.3",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"init\", \"session_id\": \"gem-sess-401\"}",
+    "{\"type\": \"error\", \"message\": \"401 UNAUTHENTICATED: API_KEY_INVALID or OAuth credentials expired\"}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "auth_expired",
+    "retryable": false,
+    "sessionId": "gem-sess-401"
+  }
+}

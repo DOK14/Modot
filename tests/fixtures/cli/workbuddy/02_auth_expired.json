@@ -1,0 +1,24 @@
+{
+  "engine": "workbuddy",
+  "name": "02_auth_expired",
+  "description": "WorkBuddy HTTP 401 session expired with zero-token assistant frame and errors_info guidance",
+  "cliVersion": "codebuddy 1.4.2",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"system\", \"subtype\": \"init\", \"session_id\": \"wb-sess-401\"}",
+    "{\"type\": \"assistant\", \"session_id\": \"wb-sess-401\", \"message\": {\"role\": \"assistant\", \"stop_reason\": null, \"content\": [{\"type\": \"text\", \"text\": \"401 Unauthorized\"}], \"usage\": {\"input_tokens\": 0, \"output_tokens\": 0}}}",
+    "{\"type\": \"result\", \"subtype\": \"error_during_execution\", \"is_error\": true, \"session_id\": \"wb-sess-401\", \"errors\": [\"401 Authentication required. Please use /login command to sign in to your account\"], \"errors_info\": [{\"status\": 401, \"code\": 401, \"category\": \"auth\", \"details\": \"401 Authentication required\"}]}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "auth_expired",
+    "retryable": false,
+    "sessionId": "wb-sess-401",
+    "textExact": "",
+    "errorContains": [
+      "/logout",
+      "/login"
+    ]
+  }
+}

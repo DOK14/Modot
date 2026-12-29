@@ -11,9 +11,10 @@ import uuid
 from typing import Any, Callable
 
 from .common import (
-    CliEngineAdapter, _DEFAULT_MODELS, _classify_tool_kind, _human_tool_title,
-    _wrap_windows_argv, ir_attention, ir_message, ir_session, ir_step,
-    ir_thought, ir_usage,
+    CRASH_EXIT_CODES, CliEngineAdapter, FailureCategory, FailureRule,
+    _DEFAULT_MODELS, _classify_tool_kind, _human_tool_title,
+    _wrap_windows_argv, failure_rule, ir_attention, ir_message, ir_session,
+    ir_step, ir_thought, ir_usage,
 )
 
 _KIMI_EFFORT_LEVELS = frozenset({"low", "medium", "high", "max"})
@@ -23,6 +24,56 @@ class KimiAdapter(CliEngineAdapter):
     """月之暗面官方 Kimi Code CLI（`kimi`；支持 stream-json、--thinking/--no-thinking、KIMI_MODEL_THINKING_EFFORT 与 --mcp-config-file）。"""
 
     engine_id = "kimi"
+    VERSION_ARGS: tuple[str, ...] = ("--version",)
+    MIN_CLI_VERSION: tuple[int, ...] = (0, 1, 0)
+    FAILURE_RULES: tuple[FailureRule, ...] = (
+        failure_rule(
+            "kimi_version_unsupported",
+            FailureCategory.VERSION_UNSUPPORTED,
+            r"\bunsupported\s+kimi(?:\s+code)?\s+(?:cli\s+)?version\b",
+            r"\bno\s+such\s+option\s*:\s*(?:--output-format|--thinking|--mcp-config-file)\b",
+            r"\bkimi\s+cli\s+version\s+v?\d+\.\d+(?:\.\d+)?\s+is\s+(?:below|older|unsupported)",
+            reason="Kimi Code CLI 版本过低，请升级到最新官方版本",
+        ),
+        failure_rule(
+            "kimi_auth_expired",
+            FailureCategory.AUTH_EXPIRED,
+            r"\bkimi\s+login\b",
+            r"\bmoonshot_api_key\b.{0,40}(?:missing|invalid|expired|not\s+set)",
+            r"\binvalid\s+authentication\b|\b401\b.{0,40}(?:unauthorized|invalid)",
+            reason="Kimi Code CLI 登录态或 Moonshot API Key 已失效，请运行 kimi login",
+        ),
+        failure_rule(
+            "kimi_quota_exhausted",
+            FailureCategory.QUOTA,
+            r"\bexceeded_current_quota\b",
+            r"\baccount\s+balance\s+is\s+insufficient\b|\binsufficient_quota\b",
+            reason="Kimi / Moonshot 账户余额或套餐额度已耗尽",
+        ),
+        failure_rule(
+            "kimi_crash",
+            FailureCategory.CRASH,
+            r"\bfatal\s+python\s+error\b",
+            r"\bsegmentation\s+fault\b|\bsigsegv\b|\bsigabrt\b",
+            exit_codes=CRASH_EXIT_CODES,
+            reason="Kimi Code CLI 进程发生致命崩溃",
+        ),
+        failure_rule(
+            "kimi_rate_limit",
+            FailureCategory.RATE_LIMIT,
+            r"\brate_limit_reached_error\b",
+            r"(?:^|\b)(?:http[/\s]*)?429\b|\btoo\s+many\s+requests\b|\brpm\s+limit\b",
+            reason="Moonshot / Kimi 上游触发速率限制（429）",
+        ),
+        failure_rule(
+            "kimi_transient",
+            FailureCategory.TRANSIENT,
+            r"\bengine_overloaded_error\b",
+            r"(?:^|\b)(?:http[/\s]*)?50[234]\b",
+            r"\beconnreset\b|\bunexpected\s+eof\b|\bservice\s+unavailable\b",
+            reason="Kimi 上游引擎过载或网络连接瞬态波动",
+        ),
+    )
 
     def __init__(self) -> None:
         self._streamed_text = False

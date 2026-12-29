@@ -1,0 +1,21 @@
+{
+  "engine": "codex",
+  "name": "03_quota_exceeded",
+  "description": "Codex insufficient_quota / usage limit exhausted",
+  "cliVersion": "codex-cli 0.42.0",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"thread.started\", \"thread_id\": \"cx-sess-quota\"}",
+    "{\"type\": \"error\", \"message\": \"insufficient_quota: You've hit your usage limit for ChatGPT Plus.\"}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "quota",
+    "retryable": false,
+    "sessionId": "cx-sess-quota",
+    "errorContains": [
+      "insufficient_quota"
+    ]
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "engine": "claude",
+  "name": "04_rate_limit",
+  "description": "Claude Code HTTP 429 rate_limit_error",
+  "cliVersion": "2.1.12 (Claude Code)",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"system\", \"subtype\": \"init\", \"session_id\": \"cl-sess-429\"}",
+    "{\"type\": \"error\", \"message\": \"rate_limit_error: HTTP 429 Too Many Requests, retry after 20s\"}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "rate_limit",
+    "retryable": true,
+    "sessionId": "cl-sess-429"
+  }
+}

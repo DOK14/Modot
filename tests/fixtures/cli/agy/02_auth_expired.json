@@ -1,0 +1,21 @@
+{
+  "engine": "agy",
+  "name": "02_auth_expired",
+  "description": "AGY UNAUTHENTICATED OAuth token expiration",
+  "cliVersion": "agy 1.4.0",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"event\": \"init\", \"conversation_id\": \"agy-conv-401\"}",
+    "{\"event\": \"result\", \"result\": {\"conversation_id\": \"agy-conv-401\", \"status\": \"ERROR\", \"error\": \"UNAUTHENTICATED: OAuth token has expired, please run agy login\"}}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "auth_expired",
+    "retryable": false,
+    "sessionId": "agy-conv-401",
+    "errorContains": [
+      "UNAUTHENTICATED"
+    ]
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "engine": "grok",
+  "name": "05_transient_error",
+  "description": "Grok upstream connect error 503 with ECONNRESET",
+  "cliVersion": "grok 2.0.25",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"system\", \"session_id\": \"grok-sess-503\"}"
+  ],
+  "stderrLines": [
+    "upstream connect error: 503 Service Unavailable (ECONNRESET)"
+  ],
+  "expected": {
+    "ok": false,
+    "failureCategory": "transient",
+    "retryable": true,
+    "sessionId": "grok-sess-503"
+  }
+}

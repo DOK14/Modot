@@ -1,0 +1,18 @@
+{
+  "engine": "opencode",
+  "name": "04_rate_limit",
+  "description": "OpenCode HTTP 429 rate_limit_exceeded",
+  "cliVersion": "opencode 0.15.2",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"step_start\", \"sessionID\": \"oc-sess-429\"}",
+    "{\"type\": \"error\", \"error\": {\"message\": \"HTTP 429 rate_limit_exceeded: Too Many Requests\"}}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "rate_limit",
+    "retryable": true,
+    "sessionId": "oc-sess-429"
+  }
+}

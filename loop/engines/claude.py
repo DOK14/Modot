@@ -10,9 +10,10 @@ import uuid
 from typing import Any, Callable
 
 from .common import (
-    CliEngineAdapter, _DEFAULT_MODELS, _ce_attr, _classify_tool_kind,
-    _human_tool_title, _run_quick_cmd, _wrap_windows_argv, ir_attention,
-    ir_message, ir_session, ir_step, ir_thought, ir_usage,
+    CRASH_EXIT_CODES, CliEngineAdapter, FailureCategory, FailureRule,
+    _DEFAULT_MODELS, _ce_attr, _classify_tool_kind,
+    _human_tool_title, _run_quick_cmd, _wrap_windows_argv, failure_rule,
+    ir_attention, ir_message, ir_session, ir_step, ir_thought, ir_usage,
 )
 
 _CLAUDE_VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
@@ -22,6 +23,60 @@ class ClaudeAdapter(CliEngineAdapter):
     """Anthropic 官方 Claude Code CLI（支持流式思考、--effort、--strict-mcp-config、--resume 与常驻暖池）。"""
 
     engine_id = "claude"
+    VERSION_ARGS: tuple[str, ...] = ("--version",)
+    MIN_CLI_VERSION: tuple[int, ...] = (0, 2, 0)
+    FAILURE_RULES: tuple[FailureRule, ...] = (
+        failure_rule(
+            "claude_version_unsupported",
+            FailureCategory.VERSION_UNSUPPORTED,
+            r"\bunsupported\s+claude(?:\s+code)?\s+(?:cli\s+)?version\b",
+            r"\bunknown\s+option\s+['\"`]?(?:--include-partial-messages|--strict-mcp-config|--effort)['\"`]?",
+            r"\bclaude\s+code\s+version\s+v?\d+\.\d+(?:\.\d+)?\s+is\s+(?:below|older|unsupported)",
+            reason="Claude Code CLI 版本过低，请升级到最新官方版本",
+        ),
+        failure_rule(
+            "claude_auth_expired",
+            FailureCategory.AUTH_EXPIRED,
+            r"\bauthentication_error\b",
+            r"\binvalid\s+(?:x-api-key|api[\s_-]?key)\b",
+            r"\boauth\s+token\s+has\s+expired\b",
+            r"\bclaude\s+auth\s+login\b|\bplease\s+run\s+/login\b",
+            r"(?:^|\b)401\b.{0,40}(?:unauthorized|authentication|invalid)",
+            reason="Claude Code 登录态或 Anthropic API Key 已失效，请重新登录",
+        ),
+        failure_rule(
+            "claude_quota_exhausted",
+            FailureCategory.QUOTA,
+            r"\bcredit\s+balance\s+is\s+too\s+low\b",
+            r"\bbilling_error\b|\bspending\s+limit\b|\busage\s+limit\s+reached\b",
+            reason="Claude Code 账户余额或套餐额度已用尽",
+        ),
+        failure_rule(
+            "claude_crash",
+            FailureCategory.CRASH,
+            r"\bjavascript\s+heap\s+out\s+of\s+memory\b",
+            r"\bfatal\s+error:\s*ineffective\s+mark-compacts\b",
+            r"\bsegmentation\s+fault\b|\bsigsegv\b|\bsigabrt\b",
+            exit_codes=CRASH_EXIT_CODES,
+            reason="Claude Code CLI 进程发生崩溃或内存耗尽",
+        ),
+        failure_rule(
+            "claude_rate_limit",
+            FailureCategory.RATE_LIMIT,
+            r"\brate_limit_error\b",
+            r"(?:^|\b)(?:http[/\s]*)?429\b",
+            r"\bexceed(?:ed)?\s+the\s+rate\s+limit\b|\btoo\s+many\s+requests\b",
+            reason="Anthropic 上游触发速率限制（429 / rate_limit_error）",
+        ),
+        failure_rule(
+            "claude_transient",
+            FailureCategory.TRANSIENT,
+            r"\boverloaded_error\b|\bapi_error\b",
+            r"(?:^|\b)(?:http[/\s]*)?(?:50[234]|529)\b",
+            r"\beconnreset\b|\bunexpected\s+eof\b|\bservice\s+unavailable\b",
+            reason="Anthropic 上游过载或网络连接瞬态波动",
+        ),
+    )
 
     def __init__(self) -> None:
         self._streamed_thinking = False

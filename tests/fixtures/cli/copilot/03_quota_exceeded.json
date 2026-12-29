@@ -1,0 +1,18 @@
+{
+  "engine": "copilot",
+  "name": "03_quota_exceeded",
+  "description": "Copilot CLI premium requests exhausted",
+  "cliVersion": "GitHub Copilot CLI 1.0.5",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"session.start\", \"sessionId\": \"cop-sess-quota\"}",
+    "{\"type\": \"session.idle\", \"data\": {\"is_error\": true, \"error\": \"Premium requests exhausted for current billing period\"}}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "quota",
+    "retryable": false,
+    "sessionId": "cop-sess-quota"
+  }
+}

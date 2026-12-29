@@ -1,0 +1,16 @@
+{
+  "engine": "grok",
+  "name": "07_version_unsupported",
+  "description": "Outdated Grok CLI rejecting --reasoning-effort",
+  "cliVersion": "grok 0.1.1",
+  "exitCode": 2,
+  "stdoutLines": [],
+  "stderrLines": [
+    "error: unexpected argument '--reasoning-effort' found (grok cli version 0.1.1 is unsupported)"
+  ],
+  "expected": {
+    "ok": false,
+    "failureCategory": "version_unsupported",
+    "retryable": false
+  }
+}

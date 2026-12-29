@@ -1,0 +1,16 @@
+{
+  "engine": "qoder",
+  "name": "06_crash",
+  "description": "Qoder CLI SIGSEGV crash exit 139",
+  "cliVersion": "qodercli version 0.8.0",
+  "exitCode": 139,
+  "stdoutLines": [],
+  "stderrLines": [
+    "Segmentation fault (core dumped)"
+  ],
+  "expected": {
+    "ok": false,
+    "failureCategory": "crash",
+    "retryable": false
+  }
+}

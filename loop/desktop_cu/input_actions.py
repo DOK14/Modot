@@ -3,6 +3,7 @@
 """宿主机键鼠输入、人机协作闪借、后台滚轮校验、剪贴板中文防吃字粘贴与断言熔断 Mixin。"""
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import ctypes.wintypes as wt
 import os
@@ -14,10 +15,257 @@ from .win32_core import *
 from .win32_core import (
     _COOP, _CURSOR, _OCR, _RICH_EDIT_CLASSES, _VISUAL_ONLY_NOTICE, _bstr_to_str,
     _choose_ocr_scale, _clipboard_get_text, _clipboard_set_text, _com_release,
-    _find_chromium_render_hwnd, _is_chromium_window, _kernel32,
+    _find_chromium_render_hwnd, _focused_child_hwnd, _is_chromium_window, _kernel32,
     _point_belongs_to_hwnd, _read_back_value, _should_use_paste,
     _utf16_code_units, _vtbl_call, _window_class, _window_class_u32, _window_state,
 )
+
+# ─────────────────────────── M2-5: Win32 IME 感知与临时切英文 ───────────────────────────
+
+WM_IME_CONTROL = 0x0283
+IMC_GETCONVERSIONMODE = 0x0001
+IMC_SETCONVERSIONMODE = 0x0002
+IMC_GETOPENSTATUS = 0x0005
+IMC_SETOPENSTATUS = 0x0006
+
+IME_CMODE_ALPHANUMERIC = 0x0000
+IME_CMODE_NATIVE = 0x0001
+IME_CMODE_KATAKANA = 0x0002
+IME_CMODE_FULLSHAPE = 0x0008
+_IME_CMODE_CJK_MASK = IME_CMODE_NATIVE | IME_CMODE_KATAKANA | IME_CMODE_FULLSHAPE
+IME_CONTROL_TIMEOUT_MS = 120
+
+# 常见 CJK 键盘布局语言 ID（简中/繁中/港/新/澳、日文、韩文）及主语言 ID（LANG_CHINESE=0x04 / LANG_JAPANESE=0x11 / LANG_KOREAN=0x12）
+CJK_KEYBOARD_LANG_IDS = frozenset({0x0804, 0x0404, 0x0C04, 0x1004, 0x1404, 0x0411, 0x0412})
+_CJK_PRIMARY_LANG_IDS = frozenset({0x04, 0x11, 0x12})
+_MODIFIER_VKS = frozenset({0x10, 0x11, 0x12, 0x5B, 0x5C})
+
+_imm32 = None
+if IS_WINDOWS:
+    try:
+        _imm32 = ctypes.windll.imm32
+        _imm32.ImmGetDefaultIMEWnd.argtypes = [wt.HWND]
+        _imm32.ImmGetDefaultIMEWnd.restype = wt.HWND
+    except Exception:
+        _imm32 = None
+    try:
+        _u32_ime = ctypes.windll.user32
+        _u32_ime.GetKeyboardLayout.argtypes = [wt.DWORD]
+        _u32_ime.GetKeyboardLayout.restype = getattr(wt, "HKL", wt.HANDLE)
+    except Exception:
+        pass
+
+
+def _is_cjk_keyboard_layout(hkl: int) -> bool:
+    lang_id = int(hkl) & 0xFFFF
+    if lang_id == 0:
+        return False
+    return (lang_id in CJK_KEYBOARD_LANG_IDS) or ((lang_id & 0x03FF) in _CJK_PRIMARY_LANG_IDS)
+
+
+def _should_temporarily_switch_ime(vks: list[int]) -> bool:
+    """快捷键组合（含修饰键）或单字母/数字 keypress 需临时切英文；纯功能方向键（Enter/Esc/Arrow）跳过。"""
+    if not vks:
+        return False
+    if len(vks) >= 2 and any(int(vk) in _MODIFIER_VKS for vk in vks):
+        return True
+    return any((0x41 <= int(vk) <= 0x5A) or (0x30 <= int(vk) <= 0x39) for vk in vks)
+
+
+def _ime_send_control(
+    u32,
+    ime_hwnd: int,
+    cmd: int,
+    value: int = 0,
+    *,
+    timeout_ms: int = IME_CONTROL_TIMEOUT_MS,
+) -> tuple[bool, int]:
+    """跨进程有界发送 WM_IME_CONTROL（SMTO_ABORTIFHUNG + 超时保护，绝不被假死窗口阻塞）。"""
+    res = ctypes.c_size_t(0)
+    try:
+        ok = u32.SendMessageTimeoutW(
+            int(ime_hwnd),
+            WM_IME_CONTROL,
+            int(cmd),
+            int(value),
+            SMTO_ABORTIFHUNG,
+            max(20, int(timeout_ms)),
+            ctypes.byref(res),
+        )
+    except Exception:
+        return False, 0
+    if not isinstance(ok, int) or isinstance(ok, bool) or not ok:
+        return False, 0
+    return True, int(res.value)
+
+
+def _resolve_ime_hwnd(eff_hwnd: int, *, u32, imm32) -> int:
+    candidates: list[int] = [int(eff_hwnd)]
+    try:
+        focus_h = _focused_child_hwnd(eff_hwnd, user32=u32)
+        if focus_h and int(focus_h) not in candidates:
+            candidates.append(int(focus_h))
+    except Exception:
+        pass
+    for cand in candidates:
+        try:
+            ih = imm32.ImmGetDefaultIMEWnd(int(cand))
+            if isinstance(ih, int) and not isinstance(ih, bool) and ih > 0:
+                return int(ih)
+        except Exception:
+            continue
+    return 0
+
+
+def _query_ime_state(
+    hwnd: int | None,
+    *,
+    user32=None,
+    imm32=None,
+    timeout_ms: int = IME_CONTROL_TIMEOUT_MS,
+) -> dict:
+    """跨进程检测目标窗口当前键盘布局与 IME 开关/转换模式（只读，不修改任何状态）。"""
+    state: dict = {
+        "supported": False,
+        "hwnd": 0,
+        "imeHwnd": 0,
+        "hkl": 0,
+        "cjkLayout": None,
+        "openStatus": None,
+        "conversionMode": None,
+        "active": False,
+    }
+    if not IS_WINDOWS:
+        return state
+    u32 = user32 if user32 is not None else _dh()._user32
+    imm = imm32 if imm32 is not None else getattr(_dh(), "_imm32", _imm32)
+    if u32 is None or imm is None:
+        return state
+    eff_hwnd = int(hwnd or 0)
+    if not eff_hwnd:
+        try:
+            fg = u32.GetForegroundWindow()
+            if isinstance(fg, int) and not isinstance(fg, bool) and fg > 0:
+                eff_hwnd = int(fg)
+        except Exception:
+            eff_hwnd = 0
+    if not eff_hwnd:
+        return state
+    state["supported"] = True
+    state["hwnd"] = eff_hwnd
+
+    # 1. 检测目标窗口线程的键盘布局 HKL（非 CJK 布局如 en-US 0x0409 直接免查 IME）
+    try:
+        pid = wt.DWORD(0)
+        tid = u32.GetWindowThreadProcessId(eff_hwnd, ctypes.byref(pid))
+        if isinstance(tid, int) and not isinstance(tid, bool) and tid > 0:
+            get_kl = getattr(u32, "GetKeyboardLayout", None)
+            if get_kl is not None:
+                hkl = get_kl(tid)
+                if isinstance(hkl, int) and not isinstance(hkl, bool) and hkl > 0:
+                    state["hkl"] = int(hkl)
+                    is_cjk = _is_cjk_keyboard_layout(hkl)
+                    state["cjkLayout"] = is_cjk
+                    if not is_cjk:
+                        return state
+    except Exception:
+        pass
+
+    # 2. 通过 ImmGetDefaultIMEWnd + SendMessageTimeoutW(WM_IME_CONTROL) 跨进程读 IME 状态
+    ime_hwnd = _resolve_ime_hwnd(eff_hwnd, u32=u32, imm32=imm)
+    if not ime_hwnd:
+        return state
+    state["imeHwnd"] = ime_hwnd
+
+    ok_open, open_val = _ime_send_control(u32, ime_hwnd, IMC_GETOPENSTATUS, 0, timeout_ms=timeout_ms)
+    ok_conv, conv_val = _ime_send_control(u32, ime_hwnd, IMC_GETCONVERSIONMODE, 0, timeout_ms=timeout_ms)
+    orig_open = int(open_val) if ok_open else None
+    orig_conv = int(conv_val) if ok_conv else None
+    state["openStatus"] = orig_open
+    state["conversionMode"] = orig_conv
+
+    conv_native = (orig_conv is not None) and bool(orig_conv & _IME_CMODE_CJK_MASK)
+    if orig_open == 0:
+        # IME 已处于关闭/英文状态，即使休眠的 conversionMode 保留旧位也无需切
+        active = False
+    elif orig_open is not None and orig_open != 0:
+        active = True if orig_conv is None else conv_native
+    else:
+        active = conv_native
+    state["active"] = active
+    return state
+
+
+@contextlib.contextmanager
+def _temporary_english_ime(
+    hwnd: int | None,
+    *,
+    user32=None,
+    imm32=None,
+    timeout_ms: int = IME_CONTROL_TIMEOUT_MS,
+):
+    """在发送快捷键或单字母按键前临时将 CJK IME 切为英文态，退出时无条件恢复原状态。"""
+    result = {
+        "supported": False,
+        "cjkLayout": None,
+        "wasActive": False,
+        "switched": False,
+        "restored": False,
+    }
+    if not IS_WINDOWS:
+        yield result
+        return
+    u32 = user32 if user32 is not None else _dh()._user32
+    imm = imm32 if imm32 is not None else getattr(_dh(), "_imm32", _imm32)
+    if u32 is None or imm is None:
+        yield result
+        return
+
+    st = _query_ime_state(hwnd, user32=u32, imm32=imm, timeout_ms=timeout_ms)
+    result["supported"] = bool(st["supported"])
+    result["cjkLayout"] = st["cjkLayout"]
+    if not st["active"] or not st["imeHwnd"]:
+        # 已是英文/关闭态，0 次 IMC_SET* 写调用
+        yield result
+        return
+
+    ime_hwnd = int(st["imeHwnd"])
+    orig_open = st["openStatus"]
+    orig_conv = st["conversionMode"]
+    result["wasActive"] = True
+
+    changed_conv = False
+    changed_open = False
+    try:
+        if orig_conv is not None and (orig_conv & _IME_CMODE_CJK_MASK):
+            english_conv = orig_conv & ~_IME_CMODE_CJK_MASK
+            ok_sc, _ = _ime_send_control(u32, ime_hwnd, IMC_SETCONVERSIONMODE, english_conv, timeout_ms=timeout_ms)
+            if ok_sc:
+                changed_conv = True
+        if orig_open is not None and orig_open != 0:
+            ok_so, _ = _ime_send_control(u32, ime_hwnd, IMC_SETOPENSTATUS, 0, timeout_ms=timeout_ms)
+            if ok_so:
+                changed_open = True
+        result["switched"] = bool(changed_open or changed_conv)
+        yield result
+    finally:
+        restored_open = True
+        restored_conv = True
+        # 先恢复 openStatus，再恢复精确 conversionMode（防止部分输入法重开时重置转换位）
+        if changed_open:
+            try:
+                ok_ro, _ = _ime_send_control(u32, ime_hwnd, IMC_SETOPENSTATUS, int(orig_open), timeout_ms=timeout_ms)
+                restored_open = ok_ro
+            except Exception:
+                restored_open = False
+        if changed_conv:
+            try:
+                ok_rc, _ = _ime_send_control(u32, ime_hwnd, IMC_SETCONVERSIONMODE, int(orig_conv), timeout_ms=timeout_ms)
+                restored_conv = ok_rc
+            except Exception:
+                restored_conv = False
+        if changed_open or changed_conv:
+            result["restored"] = bool(restored_open and restored_conv)
 
 def _dh():
     mod = sys.modules.get("loop.desktop_helper")
@@ -48,6 +296,15 @@ class InputActionsMixin:
         except Exception:
             pass
         return 0
+
+    def _temporary_english_ime(self, hwnd: int | None):
+        eff_hwnd = self._resolve_target_hwnd(hwnd)
+        dh = _dh()
+        return _temporary_english_ime(
+            eff_hwnd,
+            user32=dh._user32,
+            imm32=getattr(dh, "_imm32", _imm32),
+        )
 
     def _class_getter_override(self):
         dh_cls = getattr(_dh(), "_window_class", _window_class)
@@ -323,6 +580,7 @@ class InputActionsMixin:
         relative_to_window: bool = True,
         progress: float | None = None,
         ttl_sec: float | None = None,
+        brake_status: dict | None = None,
     ) -> None:
         owner_map = {
             "notice": "pending",
@@ -340,6 +598,18 @@ class InputActionsMixin:
                     inputOwner=owner_map.get(stage, "user"),
                     targetId=(f"win:{int(hwnd):x}" if hwnd else ""),
                 )
+                eff_brake = brake_status
+                if eff_brake is None:
+                    coop_obj = getattr(self, "_coop", None)
+                    if coop_obj is not None and hasattr(coop_obj, "brake_status"):
+                        st_b = coop_obj.brake_status()
+                        if isinstance(st_b, dict) and not st_b.get("hookHealthy", True):
+                            eff_brake = st_b
+                if isinstance(eff_brake, dict):
+                    payload["brakeMode"] = str(eff_brake.get("brakeMode") or _COOP.BRAKE_MODE_HOOK)
+                    payload["hookHealthy"] = bool(eff_brake.get("hookHealthy", True))
+                    if eff_brake.get("brakeDegradedWarning"):
+                        payload["brakeDegradedWarning"] = str(eff_brake["brakeDegradedWarning"])
                 if progress is not None:
                     payload["progress"] = round(max(0.0, min(1.0, float(progress))), 3)
                 if ttl_sec is not None:
@@ -594,6 +864,9 @@ class InputActionsMixin:
                 pixelChangeRatio=round(pixel_ratio, 5),
                 error="已尝试纯后台滚轮（未动鼠标），但目标窗口画面未发生变化（可能已触顶/触底，或该控件不响应后台滚轮），请勿宣称已翻页。",
             )
+
+        if hwnd and hasattr(self, "invalidate_uia_cache"):
+            self.invalidate_uia_cache(int(hwnd))
 
         bg_supported = getattr(self, "_bg_wheel_supported_keys", None)
         if isinstance(bg_supported, set) and not is_chromium_win:
@@ -1022,12 +1295,36 @@ class InputActionsMixin:
             # 只忽略本次 SendInput 在 dwExtraInfo 中带回的标记。
             input_tag = (uuid.uuid4().int & 0xFFFFFFFF) or 1
             sent_any = False
+            brake_monitor: _COOP.PhysicalBrakeMonitor | None = None
+            brake_status_final: dict | None = None
 
             def stop(reason: str) -> None:
                 nonlocal abort_reason
                 if not abort_ev.is_set():
                     abort_reason = reason
                     abort_ev.set()
+
+            def _on_brake_degraded(st: dict) -> None:
+                coop_rec = coop if coop is not None else getattr(self, "_coop", None)
+                if coop_rec is not None and hasattr(coop_rec, "record_brake_status"):
+                    coop_rec.record_brake_status(st)
+                if cooperative and status_path:
+                    t_s = target_title[:10].strip()
+                    lbl_d = f"{t_s} 前台操作中" if t_s else "前台操作中"
+                    self._emit_coop_status(hwnd, status_path, "borrowing", lbl_d, brake_status=st)
+
+            def _make_brake_meta(st: dict | None) -> dict:
+                if not isinstance(st, dict):
+                    return {}
+                meta: dict = {
+                    "brakeMode": str(st.get("brakeMode") or _COOP.BRAKE_MODE_HOOK),
+                    "hookHealthy": bool(st.get("hookHealthy", True)),
+                }
+                if not meta["hookHealthy"]:
+                    meta["brakeDegradedWarning"] = str(st.get("brakeDegradedWarning") or _COOP.BRAKE_DEGRADED_WARNING)
+                    if st.get("degradedReason"):
+                        meta["brakeDegradedReason"] = str(st["degradedReason"])
+                return meta
 
             def send_mouse(x: int, y: int, flags: int, wheel: int = 0) -> None:
                 nonlocal sent_any
@@ -1043,8 +1340,26 @@ class InputActionsMixin:
                 inp.type = INPUT_MOUSE
                 flags |= MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
                 inp.u.mi = MOUSEINPUT(nx, ny, wheel & 0xFFFFFFFF, flags, 0, input_tag)
+                is_btn_down = bool(flags & (MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_RIGHTDOWN | MOUSEEVENTF_MIDDLEDOWN))
+                is_btn_up = bool(flags & (MOUSEEVENTF_LEFTUP | MOUSEEVENTF_RIGHTUP | MOUSEEVENTF_MIDDLEUP))
+                if brake_monitor is not None:
+                    brake_monitor.begin_synthetic_input(
+                        "mouse",
+                        expected_cursor=(x, y),
+                        mouse_button_down=is_btn_down,
+                        mouse_button_up=is_btn_up,
+                    )
                 sent_any = True
-                if not _dh()._user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT)):
+                ok_send = bool(_dh()._user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT)))
+                if brake_monitor is not None:
+                    brake_monitor.end_synthetic_input(
+                        "mouse",
+                        sent_ok=ok_send,
+                        expected_cursor=(x, y),
+                        mouse_button_down=is_btn_down,
+                        mouse_button_up=is_btn_up,
+                    )
+                if not ok_send:
                     stop("input_failed")
 
             def _ensure_target_focused_for_keyboard() -> bool:
@@ -1080,55 +1395,30 @@ class InputActionsMixin:
                     if hwnd and _dh()._user32.GetForegroundWindow() != hwnd:
                         stop("target_focus_lost")
                         return False
+                if brake_monitor is not None:
+                    brake_monitor.begin_synthetic_input("keyboard", vk=vk, key_up=up)
                 sent_any = True
-                if not _dh()._user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT)):
+                ok_send = bool(_dh()._user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT)))
+                if brake_monitor is not None:
+                    brake_monitor.end_synthetic_input("keyboard", sent_ok=ok_send, vk=vk, key_up=up)
+                if not ok_send:
                     stop("input_failed")
                     return False
                 return True
 
-            hook_thread = None
-            hook_tid = [0]
-            hook_ready = threading.Event()
-
             if enable_physical_brake:
-                def _hook_loop():
-                    hook_tid[0] = _kernel32.GetCurrentThreadId()
-                    HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wt.WPARAM, wt.LPARAM)
-
-                    def _mouse_cb(nCode, wParam, lParam):
-                        if nCode >= 0 and lParam:
-                            st = ctypes.cast(lParam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
-                            if st.dwExtraInfo != input_tag:
-                                if wParam in (WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN):
-                                    stop("physical_mouse_click")
-                                elif wParam == WM_MOUSEMOVE:
-                                    stop("physical_mouse_move")
-                        return _dh()._user32.CallNextHookEx(None, nCode, wParam, lParam)
-
-                    def _kb_cb(nCode, wParam, lParam):
-                        if nCode >= 0 and lParam:
-                            st = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
-                            if st.dwExtraInfo != input_tag and wParam in (WM_KEYDOWN, WM_SYSKEYDOWN):
-                                stop("physical_key_esc" if st.vkCode == 0x1B else "physical_key_press")
-                        return _dh()._user32.CallNextHookEx(None, nCode, wParam, lParam)
-
-                    m_proc = HOOKPROC(_mouse_cb)
-                    k_proc = HOOKPROC(_kb_cb)
-                    hm = _dh()._user32.SetWindowsHookExW(WH_MOUSE_LL, m_proc, None, 0)
-                    hk = _dh()._user32.SetWindowsHookExW(WH_KEYBOARD_LL, k_proc, None, 0)
-                    hook_ready.set()
-                    msg = wt.MSG()
-                    while _dh()._user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-                        _dh()._user32.TranslateMessage(ctypes.byref(msg))
-                        _dh()._user32.DispatchMessageW(ctypes.byref(msg))
-                    if hm:
-                        _dh()._user32.UnhookWindowsHookEx(hm)
-                    if hk:
-                        _dh()._user32.UnhookWindowsHookEx(hk)
-
-                hook_thread = threading.Thread(target=_hook_loop, daemon=True)
-                hook_thread.start()
-                hook_ready.wait(1.0)
+                dh_mod = _dh()
+                brake_monitor = _COOP.PhysicalBrakeMonitor(
+                    input_tag=input_tag,
+                    on_abort=stop,
+                    on_degrade=_on_brake_degraded,
+                    user32=dh_mod._user32,
+                    kernel32=getattr(dh_mod, "_kernel32", _kernel32),
+                )
+                init_brake_st = brake_monitor.start()
+                coop_rec = coop if coop is not None else getattr(self, "_coop", None)
+                if coop_rec is not None and hasattr(coop_rec, "record_brake_status"):
+                    coop_rec.record_brake_status(init_brake_st)
 
             held_vks: list[int] = []
             held_mouse_up: int | None = None
@@ -1170,21 +1460,26 @@ class InputActionsMixin:
 
             def _send_chord(vks_seq: list[int], hold_sec: float = 0.015) -> bool:
                 nonlocal step_mutated
-                pressed: list[int] = []
-                for vk_i in vks_seq:
-                    if not send_key(vk_i):
-                        for rv in reversed(pressed):
+                use_ime_guard = _should_temporarily_switch_ime(vks_seq)
+                ime_ctx = self._temporary_english_ime(hwnd) if use_ime_guard else contextlib.nullcontext()
+                with ime_ctx as ime_info:
+                    if isinstance(ime_info, dict) and ime_info.get("switched"):
+                        extra_result["imeSwitchedForKeys"] = True
+                    pressed: list[int] = []
+                    try:
+                        for vk_i in vks_seq:
+                            if not send_key(vk_i):
+                                return False
+                            step_mutated = True
+                            pressed.append(vk_i)
+                            held_vks.append(vk_i)
+                        abort_ev.wait(hold_sec)
+                    finally:
+                        while pressed:
+                            rv = pressed.pop()
+                            if rv in held_vks:
+                                held_vks.remove(rv)
                             send_key(rv, up=True)
-                        return False
-                    step_mutated = True
-                    pressed.append(vk_i)
-                    held_vks.append(vk_i)
-                abort_ev.wait(hold_sec)
-                while pressed:
-                    rv = pressed.pop()
-                    if rv in held_vks:
-                        held_vks.remove(rv)
-                    send_key(rv, up=True)
                 return not abort_ev.is_set()
 
             try:
@@ -1606,8 +1901,15 @@ class InputActionsMixin:
                                     inp_esc_d.u.ki = KEYBDINPUT(0x1B, 0, 0, 0, input_tag)
                                     inp_esc_u = INPUT(type=INPUT_KEYBOARD)
                                     inp_esc_u.u.ki = KEYBDINPUT(0x1B, 0, KEYEVENTF_KEYUP, 0, input_tag)
-                                    _dh()._user32.SendInput(1, ctypes.byref(inp_esc_d), ctypes.sizeof(INPUT))
-                                    _dh()._user32.SendInput(1, ctypes.byref(inp_esc_u), ctypes.sizeof(INPUT))
+                                    if brake_monitor is not None:
+                                        brake_monitor.begin_synthetic_input("keyboard", vk=0x1B, key_up=False)
+                                    ok_ed = bool(_dh()._user32.SendInput(1, ctypes.byref(inp_esc_d), ctypes.sizeof(INPUT)))
+                                    if brake_monitor is not None:
+                                        brake_monitor.end_synthetic_input("keyboard", sent_ok=ok_ed, vk=0x1B, key_up=False)
+                                        brake_monitor.begin_synthetic_input("keyboard", vk=0x1B, key_up=True)
+                                    ok_eu = bool(_dh()._user32.SendInput(1, ctypes.byref(inp_esc_u), ctypes.sizeof(INPUT)))
+                                    if brake_monitor is not None:
+                                        brake_monitor.end_synthetic_input("keyboard", sent_ok=ok_eu, vk=0x1B, key_up=True)
                                 sample_txt = "、".join(m["text"] for m in menu_items[:10]) or "无"
                                 invalid_step_err = dict(
                                     ok=False,
@@ -1625,8 +1927,15 @@ class InputActionsMixin:
                             inp_esc_d.u.ki = KEYBDINPUT(0x1B, 0, 0, 0, input_tag)
                             inp_esc_u = INPUT(type=INPUT_KEYBOARD)
                             inp_esc_u.u.ki = KEYBDINPUT(0x1B, 0, KEYEVENTF_KEYUP, 0, input_tag)
-                            _dh()._user32.SendInput(1, ctypes.byref(inp_esc_d), ctypes.sizeof(INPUT))
-                            _dh()._user32.SendInput(1, ctypes.byref(inp_esc_u), ctypes.sizeof(INPUT))
+                            if brake_monitor is not None:
+                                brake_monitor.begin_synthetic_input("keyboard", vk=0x1B, key_up=False)
+                            ok_ed = bool(_dh()._user32.SendInput(1, ctypes.byref(inp_esc_d), ctypes.sizeof(INPUT)))
+                            if brake_monitor is not None:
+                                brake_monitor.end_synthetic_input("keyboard", sent_ok=ok_ed, vk=0x1B, key_up=False)
+                                brake_monitor.begin_synthetic_input("keyboard", vk=0x1B, key_up=True)
+                            ok_eu = bool(_dh()._user32.SendInput(1, ctypes.byref(inp_esc_u), ctypes.sizeof(INPUT)))
+                            if brake_monitor is not None:
+                                brake_monitor.end_synthetic_input("keyboard", sent_ok=ok_eu, vk=0x1B, key_up=True)
                     elif kind == "keypress":
                         combo = [tok.strip().lower() for tok in str(step.get("key") or step.get("keys") or "").split("+") if tok.strip()]
                         vks = [VK_MAP[k] for k in combo if k in VK_MAP]
@@ -1636,14 +1945,21 @@ class InputActionsMixin:
                             break
                         if not _ensure_target_focused_for_keyboard():
                             break
-                        for vk in vks:
-                            if not send_key(vk):
-                                break
-                            step_mutated = True
-                            held_vks.append(vk)
-                        abort_ev.wait(0.015 if cooperative else 0.02)
-                        while held_vks:
-                            send_key(held_vks.pop(), up=True)
+                        use_ime_guard = _should_temporarily_switch_ime(vks)
+                        ime_ctx = self._temporary_english_ime(hwnd) if use_ime_guard else contextlib.nullcontext()
+                        with ime_ctx as ime_info:
+                            if isinstance(ime_info, dict) and ime_info.get("switched"):
+                                extra_result["imeSwitchedForKeys"] = True
+                            try:
+                                for vk in vks:
+                                    if not send_key(vk):
+                                        break
+                                    step_mutated = True
+                                    held_vks.append(vk)
+                                abort_ev.wait(0.015 if cooperative else 0.02)
+                            finally:
+                                while held_vks:
+                                    send_key(held_vks.pop(), up=True)
                     elif kind == "wait_ms":
                         ms = max(0, min(5000, int(step.get("ms") or 100)))
                         abort_ev.wait(ms / 1000.0)
@@ -1709,10 +2025,11 @@ class InputActionsMixin:
                     send_mouse(pt.x, pt.y, held_mouse_up)
                 for vk in reversed(held_vks):
                     send_key(vk, up=True)
-                if hook_tid[0]:
-                    _dh()._user32.PostThreadMessageW(hook_tid[0], WM_QUIT, 0, 0)
-                if hook_thread:
-                    hook_thread.join(timeout=0.5)
+                if brake_monitor is not None:
+                    brake_status_final = brake_monitor.stop()
+                    coop_rec = coop if coop is not None else getattr(self, "_coop", None)
+                    if coop_rec is not None and hasattr(coop_rec, "record_brake_status"):
+                        coop_rec.record_brake_status(brake_status_final)
                 total_borrow_ms += int(round((time.monotonic() - borrow_t0) * 1000))
                 # 零拔河原则：用户晃动或点击鼠标打断时，绝不把光标反向拽回旧坐标
                 user_moved_mouse = abort_ev.is_set() and abort_reason in {"physical_mouse_move", "physical_mouse_click"}
@@ -1728,9 +2045,15 @@ class InputActionsMixin:
                         focus_restored_any = True
                 if coop is not None and sent_any and not abort_ev.is_set():
                     coop.mark_synthetic_input_done()
+                if sent_any and hasattr(self, "invalidate_uia_cache"):
+                    self.invalidate_uia_cache(int(hwnd) if hwnd else None)
+
+            brake_meta = _make_brake_meta(brake_status_final)
 
             if invalid_step_err is not None:
                 _clear_coop_state()
+                if brake_meta:
+                    invalid_step_err = dict(invalid_step_err, **brake_meta)
                 return invalid_step_err
 
             if not abort_ev.is_set():
@@ -1749,6 +2072,7 @@ class InputActionsMixin:
                     **({"cooperativeMode": True, "yieldCount": yield_count, "idleWaitMs": total_wait_ms,
                         "borrowDurationMs": total_borrow_ms, "noticed": noticed_any} if cooperative else {}),
                     **({"anchorVerified": anchor_verified} if anchor_verified else {}),
+                    **brake_meta,
                     **extra_result,
                 )
 
@@ -1761,6 +2085,7 @@ class InputActionsMixin:
                     ok=False, status=abort_reason, errorCode=abort_reason,
                     inputOccupied=False, completedStepIndex=completed, totalSteps=len(effective_steps),
                     **({"cooperativeMode": True, "yieldCount": yield_count, "idleWaitMs": total_wait_ms} if cooperative else {}),
+                    **brake_meta,
                     error=(
                         "目标窗口未能获得前台焦点，已中止键盘输入（未发送任何按键），避免误输入到其他应用。"
                         if abort_reason == "target_not_focused"
@@ -1800,6 +2125,8 @@ class InputActionsMixin:
                         **({"cursorRestored": True} if cursor_restored_any else {}),
                         **({"focusRestored": True} if focus_restored_any else {}),
                         **({"anchorVerified": anchor_verified} if anchor_verified else {}),
+                        **brake_meta,
+                        **extra_result,
                     )
                 yield_count += 1
                 required_idle_ms = (
@@ -1825,5 +2152,6 @@ class InputActionsMixin:
                 totalSteps=len(effective_steps),
                 **({"cooperativeMode": True, "yieldCount": yield_count, "idleWaitMs": total_wait_ms,
                     "borrowDurationMs": total_borrow_ms, "noticed": noticed_any} if cooperative else {}),
+                **brake_meta,
                 error="用户已收回键鼠，后续操作已停止。",
             )

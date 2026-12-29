@@ -10,9 +10,10 @@ import uuid
 from typing import Any, Callable
 
 from .common import (
-    CliEngineAdapter, _DEFAULT_MODELS, _classify_tool_kind, _human_tool_title,
-    _wrap_windows_argv, ir_attention, ir_message, ir_session, ir_step,
-    ir_thought, ir_usage,
+    CRASH_EXIT_CODES, CliEngineAdapter, FailureCategory, FailureRule,
+    _DEFAULT_MODELS, _classify_tool_kind, _human_tool_title,
+    _wrap_windows_argv, failure_rule, ir_attention, ir_message, ir_session,
+    ir_step, ir_thought, ir_usage,
 )
 
 _COPILOT_VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
@@ -22,6 +23,56 @@ class CopilotAdapter(CliEngineAdapter):
     """GitHub Copilot 官方独立 CLI（`copilot`；支持 JSONL 流式输出、--reasoning-effort 与 --additional-mcp-config）。"""
 
     engine_id = "copilot"
+    VERSION_ARGS: tuple[str, ...] = ("--version",)
+    MIN_CLI_VERSION: tuple[int, ...] = (0, 1, 0)
+    FAILURE_RULES: tuple[FailureRule, ...] = (
+        failure_rule(
+            "copilot_version_unsupported",
+            FailureCategory.VERSION_UNSUPPORTED,
+            r"\bunsupported\s+(?:github\s+)?copilot\s+(?:cli\s+)?version\b",
+            r"\bunknown\s+(?:option|flag)\s+['\"`]?(?:--reasoning-effort|--additional-mcp-config|--output-format)['\"`]?",
+            r"\bcopilot\s+cli\s+version\s+v?\d+\.\d+(?:\.\d+)?\s+is\s+(?:below|older|unsupported)",
+            reason="GitHub Copilot CLI 版本过低，请升级到最新官方版本",
+        ),
+        failure_rule(
+            "copilot_auth_expired",
+            FailureCategory.AUTH_EXPIRED,
+            r"\bcopilot\s+login\b|\bbad\s+credentials\b",
+            r"\bgithub\s+token\s+(?:has\s+)?expired\b|\bgh_token\b.{0,40}(?:missing|invalid|expired)",
+            r"(?:^|\b)401\b.{0,40}(?:unauthorized|authentication|credentials)",
+            reason="GitHub Copilot CLI 登录态或令牌已过期，请运行 copilot login",
+        ),
+        failure_rule(
+            "copilot_quota_exhausted",
+            FailureCategory.QUOTA,
+            r"\bpremium\s+requests?\s+(?:exhausted|limit\s+reached|exceeded)\b",
+            r"\bno\s+active\s+copilot\s+subscription\b|\bcopilot\s+(?:seat|quota)\s+limit\b",
+            reason="GitHub Copilot 高级请求配额或订阅已耗尽",
+        ),
+        failure_rule(
+            "copilot_crash",
+            FailureCategory.CRASH,
+            r"\bjavascript\s+heap\s+out\s+of\s+memory\b",
+            r"\bsegmentation\s+fault\b|\bsigsegv\b|\bsigabrt\b",
+            exit_codes=CRASH_EXIT_CODES,
+            reason="GitHub Copilot CLI 进程发生异常崩溃",
+        ),
+        failure_rule(
+            "copilot_rate_limit",
+            FailureCategory.RATE_LIMIT,
+            r"\bsecondary\s+rate\s+limit\b",
+            r"(?:^|\b)(?:http[/\s]*)?429\b|\brate\s+limit\s+exceeded\b|\btoo\s+many\s+requests\b",
+            reason="GitHub Copilot 上游触发速率限制（429）",
+        ),
+        failure_rule(
+            "copilot_transient",
+            FailureCategory.TRANSIENT,
+            r"(?:^|\b)(?:http[/\s]*)?50[234]\b",
+            r"\bsocket\s+hang\s+up\b|\bservice\s+unavailable\b",
+            r"\beconnreset\b|\bunexpected\s+eof\b",
+            reason="GitHub Copilot 上游服务或网络连接瞬态波动",
+        ),
+    )
 
     def __init__(self) -> None:
         self._streamed_text = False

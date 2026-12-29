@@ -1,0 +1,18 @@
+{
+  "engine": "cursor",
+  "name": "03_quota_exceeded",
+  "description": "Cursor fast requests exhausted and spending cap",
+  "cliVersion": "cursor-agent 0.14.0",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"system\", \"session_id\": \"cur-sess-quota\"}",
+    "{\"type\": \"result\", \"is_error\": true, \"error\": \"Fast requests exhausted and monthly spending cap reached.\"}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "quota",
+    "retryable": false,
+    "sessionId": "cur-sess-quota"
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "engine": "workbuddy",
+  "name": "01_success_stream",
+  "description": "WorkBuddy stream-json thinking/text deltas, tool_use/tool_result, usage, and success result",
+  "cliVersion": "codebuddy 1.4.2",
+  "exitCode": 0,
+  "stdoutLines": [
+    "{\"type\": \"system\", \"subtype\": \"init\", \"session_id\": \"wb-sess-001\"}",
+    "{\"type\": \"stream_event\", \"event\": {\"type\": \"message_start\", \"message\": {\"id\": \"wb-m1\"}}}",
+    "{\"type\": \"stream_event\", \"event\": {\"type\": \"content_block_delta\", \"delta\": {\"type\": \"thinking_delta\", \"thinking\": \"Reviewing utility function.\"}}}",
+    "{\"type\": \"assistant\", \"message\": {\"id\": \"wb-m1\", \"stop_reason\": \"tool_use\", \"content\": [{\"type\": \"tool_use\", \"id\": \"tu-1\", \"name\": \"read_file\", \"input\": {\"path\": \"src/utils.py\"}}]}}",
+    "{\"type\": \"user\", \"message\": {\"content\": [{\"type\": \"tool_result\", \"tool_use_id\": \"tu-1\", \"content\": \"def helper(): return 1\"}]}}",
+    "{\"type\": \"stream_event\", \"event\": {\"type\": \"message_start\", \"message\": {\"id\": \"wb-m2\"}}}",
+    "{\"type\": \"stream_event\", \"event\": {\"type\": \"content_block_delta\", \"delta\": {\"type\": \"text_delta\", \"text\": \"Refactored helper in src/utils.py.\"}}}",
+    "{\"type\": \"stream_event\", \"event\": {\"type\": \"message_stop\"}}",
+    "{\"type\": \"result\", \"subtype\": \"success\", \"session_id\": \"wb-sess-001\", \"result\": \"Refactored helper in src/utils.py.\", \"usage\": {\"input_tokens\": 600, \"cache_read_input_tokens\": 120, \"output_tokens\": 35}}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": true,
+    "failureCategory": null,
+    "retryable": false,
+    "sessionId": "wb-sess-001",
+    "textExact": "Refactored helper in src/utils.py.",
+    "minSteps": 2,
+    "hasUsage": true
+  }
+}

@@ -9,9 +9,10 @@ from typing import Any, Callable
 
 from .agy import prepare_workspace_json_overlay
 from .common import (
-    CliEngineAdapter, _DEFAULT_MODELS, _classify_tool_kind, _human_tool_title,
-    _wrap_windows_argv, ir_attention, ir_message, ir_session, ir_step,
-    ir_thought, ir_usage,
+    CRASH_EXIT_CODES, CliEngineAdapter, FailureCategory, FailureRule,
+    _DEFAULT_MODELS, _classify_tool_kind, _human_tool_title,
+    _wrap_windows_argv, failure_rule, ir_attention, ir_message, ir_session,
+    ir_step, ir_thought, ir_usage,
 )
 
 
@@ -19,6 +20,55 @@ class QoderAdapter(CliEngineAdapter):
     """阿里官方 Qoder CLI（`qodercli`；支持无头 stream-json、efficient/performance/ultimate 档位、--resume 与 `.mcp.json` 临时 MCP 注入）。"""
 
     engine_id = "qoder"
+    VERSION_ARGS: tuple[str, ...] = ("--version",)
+    MIN_CLI_VERSION: tuple[int, ...] = (0, 1, 0)
+    FAILURE_RULES: tuple[FailureRule, ...] = (
+        failure_rule(
+            "qoder_version_unsupported",
+            FailureCategory.VERSION_UNSUPPORTED,
+            r"\bunsupported\s+qoder(?:cli)?\s+(?:cli\s+)?version\b",
+            r"\bunknown\s+(?:option|flag)\s+['\"`]?(?:--output-format|--yolo|--print)['\"`]?",
+            r"\bqodercli\s+version\s+v?\d+\.\d+(?:\.\d+)?\s+is\s+(?:below|older|unsupported)",
+            reason="Qoder CLI 版本过低，请升级 @qoder-ai/qodercli",
+        ),
+        failure_rule(
+            "qoder_auth_expired",
+            FailureCategory.AUTH_EXPIRED,
+            r"\bqoder(?:cli)?\s+login\b|\bqoder\s+session\s+expired\b",
+            r"(?:^|\b)401\b.{0,40}(?:unauthorized|authentication|expired)",
+            reason="Qoder CLI 登录态已过期，请重新登录 qodercli",
+        ),
+        failure_rule(
+            "qoder_quota_exhausted",
+            FailureCategory.QUOTA,
+            r"\bqoder\s+quota\s+(?:exhausted|exceeded)\b",
+            r"\binsufficient_quota\b|\bplan\s+limit\s+reached\b|\bbilling\b",
+            reason="Qoder CLI 账户配额已耗尽",
+        ),
+        failure_rule(
+            "qoder_crash",
+            FailureCategory.CRASH,
+            r"\bpanic:\s*runtime\s+error\b|\bjavascript\s+heap\s+out\s+of\s+memory\b",
+            r"\bsegmentation\s+fault\b|\bsigsegv\b|\bsigabrt\b",
+            exit_codes=CRASH_EXIT_CODES,
+            reason="Qoder CLI 进程发生致命崩溃",
+        ),
+        failure_rule(
+            "qoder_rate_limit",
+            FailureCategory.RATE_LIMIT,
+            r"(?:^|\b)(?:http[/\s]*)?429\b",
+            r"\btoo\s+many\s+requests\b|\brate\s+limit\s+exceeded\b|\bthrottling\b",
+            reason="Qoder 上游触发速率限制（429）",
+        ),
+        failure_rule(
+            "qoder_transient",
+            FailureCategory.TRANSIENT,
+            r"(?:^|\b)(?:http[/\s]*)?50[234]\b",
+            r"\bservice\s+temporarily\s+unavailable\b",
+            r"\beconnreset\b|\bunexpected\s+eof\b",
+            reason="Qoder 上游服务或网络连接瞬态波动",
+        ),
+    )
 
     def __init__(self) -> None:
         self._streamed_thinking = False

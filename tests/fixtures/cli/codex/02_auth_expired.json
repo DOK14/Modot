@@ -1,0 +1,22 @@
+{
+  "engine": "codex",
+  "name": "02_auth_expired",
+  "description": "Codex 401 token_expired failure requiring codex login",
+  "cliVersion": "codex-cli 0.42.0",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"thread.started\", \"thread_id\": \"cx-sess-401\"}",
+    "{\"type\": \"turn.failed\", \"error\": {\"message\": \"401 Unauthorized: token_expired. Please run codex login.\"}}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "auth_expired",
+    "retryable": false,
+    "sessionId": "cx-sess-401",
+    "errorContains": [
+      "401",
+      "codex login"
+    ]
+  }
+}

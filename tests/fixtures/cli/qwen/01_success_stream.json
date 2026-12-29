@@ -1,0 +1,25 @@
+{
+  "engine": "qwen",
+  "name": "01_success_stream",
+  "description": "Qwen Code CLI stream-json with stream_event deltas, tool_use/tool_result, and result usage",
+  "cliVersion": "qwen-code 0.9.1",
+  "exitCode": 0,
+  "stdoutLines": [
+    "{\"type\": \"init\", \"session_id\": \"qw-sess-001\"}",
+    "{\"type\": \"stream_event\", \"event\": {\"type\": \"content_block_delta\", \"delta\": {\"type\": \"thinking_delta\", \"thinking\": \"Inspecting schema.\"}}}",
+    "{\"type\": \"tool_use\", \"tool_id\": \"qw-t1\", \"tool_name\": \"read_file\", \"parameters\": {\"path\": \"schema.json\"}}",
+    "{\"type\": \"tool_result\", \"tool_id\": \"qw-t1\", \"status\": \"success\", \"output\": \"{\\\"type\\\":\\\"object\\\"}\"}",
+    "{\"type\": \"stream_event\", \"event\": {\"type\": \"content_block_delta\", \"delta\": {\"type\": \"text_delta\", \"text\": \"Schema is valid.\"}}}",
+    "{\"type\": \"result\", \"result\": \"Schema is valid.\", \"usage\": {\"input_tokens\": 310, \"output_tokens\": 16, \"cache_read_input_tokens\": 40}}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": true,
+    "failureCategory": null,
+    "retryable": false,
+    "sessionId": "qw-sess-001",
+    "textExact": "Schema is valid.",
+    "minSteps": 2,
+    "hasUsage": true
+  }
+}

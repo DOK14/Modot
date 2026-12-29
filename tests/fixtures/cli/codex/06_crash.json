@@ -1,0 +1,17 @@
+{
+  "engine": "codex",
+  "name": "06_crash",
+  "description": "Codex Rust panic and SIGSEGV exit 139",
+  "cliVersion": "codex-cli 0.42.0",
+  "exitCode": 139,
+  "stdoutLines": [],
+  "stderrLines": [
+    "thread 'main' panicked at 'index out of bounds'",
+    "Segmentation fault (core dumped)"
+  ],
+  "expected": {
+    "ok": false,
+    "failureCategory": "crash",
+    "retryable": false
+  }
+}

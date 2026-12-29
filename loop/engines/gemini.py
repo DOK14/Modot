@@ -9,9 +9,10 @@ from typing import Any, Callable
 
 from .agy import prepare_workspace_json_overlay
 from .common import (
-    CliEngineAdapter, _DEFAULT_MODELS, _classify_tool_kind, _human_tool_title,
-    _wrap_windows_argv, ir_attention, ir_message, ir_session, ir_step,
-    ir_thought, ir_usage,
+    CRASH_EXIT_CODES, CliEngineAdapter, FailureCategory, FailureRule,
+    _DEFAULT_MODELS, _classify_tool_kind, _human_tool_title,
+    _wrap_windows_argv, failure_rule, ir_attention, ir_message, ir_session,
+    ir_step, ir_thought, ir_usage,
 )
 
 _GEMINI_VALID_EFFORTS = frozenset({"minimal", "low", "medium", "high"})
@@ -21,6 +22,58 @@ class GeminiAdapter(CliEngineAdapter):
     """Google 官方开源 Gemini CLI（`@google/gemini-cli`；支持 stream-json、approval-mode 与临时 thinkingLevel 注入）。"""
 
     engine_id = "gemini"
+    VERSION_ARGS: tuple[str, ...] = ("--version",)
+    MIN_CLI_VERSION: tuple[int, ...] = (0, 1, 0)
+    FAILURE_RULES: tuple[FailureRule, ...] = (
+        failure_rule(
+            "gemini_version_unsupported",
+            FailureCategory.VERSION_UNSUPPORTED,
+            r"\bunsupported\s+gemini\s+(?:cli\s+)?version\b",
+            r"\bunknown\s+(?:option|argument|flag)\s+['\"`]?(?:--approval-mode|--output-format|--include-directories)['\"`]?",
+            r"\bgemini\s+cli\s+version\s+v?\d+\.\d+(?:\.\d+)?\s+is\s+(?:below|older|unsupported)",
+            reason="Gemini CLI 版本过低，请升级 @google/gemini-cli",
+        ),
+        failure_rule(
+            "gemini_auth_expired",
+            FailureCategory.AUTH_EXPIRED,
+            r"\bapi_key_invalid\b",
+            r"\bgemini_api_key\b.{0,40}(?:missing|invalid|expired|not\s+set)",
+            r"\boauth\s+credentials?\s+(?:have\s+)?expired\b|\bunauthenticated\b",
+            r"(?:^|\b)401\b.{0,40}(?:unauthorized|unauthenticated|invalid)",
+            reason="Gemini CLI 认证已失效，请重新完成 Google 登录或更新 GEMINI_API_KEY",
+        ),
+        failure_rule(
+            "gemini_quota_exhausted",
+            FailureCategory.QUOTA,
+            r"\bdaily\s+quota\s+(?:exceeded|exhausted)\b",
+            r"\bfree\s+tier\s+quota\s+(?:exceeded|exhausted)\b",
+            r"\bmonthly\s+spending\s+cap\b|\bbilling\s+account\b",
+            reason="Gemini CLI 免费额度或计费配额已耗尽",
+        ),
+        failure_rule(
+            "gemini_crash",
+            FailureCategory.CRASH,
+            r"\bjavascript\s+heap\s+out\s+of\s+memory\b",
+            r"\bsegmentation\s+fault\b|\bsigsegv\b|\bsigabrt\b",
+            exit_codes=CRASH_EXIT_CODES,
+            reason="Gemini CLI 进程发生崩溃或内存耗尽",
+        ),
+        failure_rule(
+            "gemini_rate_limit",
+            FailureCategory.RATE_LIMIT,
+            r"\bratelimitexceeded\b|\bresource_exhausted\b",
+            r"(?:^|\b)(?:http[/\s]*)?429\b|\btoo\s+many\s+requests\b",
+            reason="Google Gemini API 触发速率限制（429 / RESOURCE_EXHAUSTED）",
+        ),
+        failure_rule(
+            "gemini_transient",
+            FailureCategory.TRANSIENT,
+            r"\bmodel\s+is\s+overloaded\b|\bstatus\s*[:=]\s*unavailable\b",
+            r"(?:^|\b)(?:http[/\s]*)?50[234]\b",
+            r"\beconnreset\b|\bunexpected\s+eof\b|\bservice\s+unavailable\b",
+            reason="Gemini API 服务端过载或网络连接瞬态波动",
+        ),
+    )
 
     def __init__(self) -> None:
         self._streamed_text = False

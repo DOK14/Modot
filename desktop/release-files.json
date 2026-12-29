@@ -250,6 +250,7 @@
     "loop/netpath.py",
     "loop/neutralize.py",
     "loop/operations.py",
+    "loop/outbound_events.py",
     "loop/output_stream.py",
     "loop/paged.py",
     "loop/parallel_budget.py",

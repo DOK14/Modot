@@ -1,0 +1,16 @@
+{
+  "engine": "kimi",
+  "name": "06_crash",
+  "description": "Kimi Fatal Python error segmentation fault exit 139",
+  "cliVersion": "kimi, version 0.18.0",
+  "exitCode": 139,
+  "stdoutLines": [],
+  "stderrLines": [
+    "Fatal Python error: Segmentation fault"
+  ],
+  "expected": {
+    "ok": false,
+    "failureCategory": "crash",
+    "retryable": false
+  }
+}

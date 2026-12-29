@@ -1,0 +1,18 @@
+{
+  "engine": "cursor",
+  "name": "08_unknown_error",
+  "description": "Unrecognized Cursor error payload must classify as unknown (non-retryable)",
+  "cliVersion": "cursor-agent 0.14.0",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"system\", \"session_id\": \"cur-sess-unk\"}",
+    "{\"type\": \"error\", \"message\": \"CURSOR-NOISE-303: unexpected vendor envelope delta\"}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "unknown",
+    "retryable": false,
+    "sessionId": "cur-sess-unk"
+  }
+}
