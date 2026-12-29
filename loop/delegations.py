@@ -15,7 +15,7 @@ import re
 import threading
 import time
 import uuid
-from . import workbench as W, projects, runtime as RT, mandate as MD
+from . import cost, workbench as W, projects, runtime as RT, mandate as MD
 from .filelock import FileLock, atomic_json, read_text
 
 MAX_BYTES = 1024 * 1024
@@ -90,10 +90,17 @@ def require_writable(value):
 def spec_for(ident, spec):
     if not isinstance(spec, dict):
         raise W.Problem("invalid_agreement", "约定须为结构化对象")
-    allowed = {"goal", "boundaries", "criteria", "maxRounds", "modelCalls"}
+    allowed = {"goal", "boundaries", "criteria", "maxRounds", "modelCalls", "budget"}
     if set(spec) - allowed:
         raise W.Problem("invalid_agreement", "约定包含不支持的字段")
     result = {}
+    if "budget" in spec and spec["budget"] is not None:
+        try:
+            normalized_budget = cost.normalize_budget(spec["budget"], strict=True)
+        except ValueError as error:
+            raise W.Problem("invalid_agreement", f"委托预算配置无效：{error}") from error
+        if normalized_budget is not None:
+            result["budget"] = normalized_budget
     for key in ("goal", "boundaries"):
         text = spec.get(key)
         if not isinstance(text, str) or not text.strip() or len(text) > 4000:
@@ -331,6 +338,8 @@ def lock(ident, jid, body):
             scopeRevision=scoped["revision"],
             execution=dict(execution, crew="l0", purpose="execute", delegationId=jid),
         )
+        if checked.get("budget"):
+            contract["budget"] = dict(checked["budget"])
         root = directory(jid)
         atomic_json(
             root / "job.json",
@@ -1125,6 +1134,124 @@ def tool(root, operation, **body):
     raise W.Problem(
         "role_denied", "模型只能提案或登记推进主张，不能锁定、启动、接受或追加预算", 403
     )
+
+
+def _budget_from_delegation_record(value: dict | None, jid: str | None = None) -> dict | None:
+    """从已锁定合同或委托记录读取规范化预算；已锁定版本优先，未锁定时回退待确认版本。"""
+    if isinstance(jid, str) and re.fullmatch("[0-9a-f]{32}", jid):
+        try:
+            contract = W.read(directory(jid) / "contract" / "done.json")
+            if isinstance(contract, dict) and contract.get("budget") is not None:
+                norm = cost.normalize_budget(contract.get("budget"))
+                if norm is not None:
+                    return norm
+        except (W.Problem, OSError, ValueError):
+            pass
+    if not isinstance(value, dict):
+        return None
+    versions = value.get("versions") if isinstance(value.get("versions"), list) else []
+    active_vid = value.get("activeVersion")
+    if active_vid:
+        matched = next((v for v in versions if isinstance(v, dict) and v.get("id") == active_vid), None)
+        if matched and isinstance(matched.get("spec"), dict):
+            return cost.normalize_budget(matched["spec"].get("budget"))
+        return None
+    pending_vid = value.get("pendingVersion")
+    if pending_vid:
+        matched = next((v for v in versions if isinstance(v, dict) and v.get("id") == pending_vid), None)
+        if matched and isinstance(matched.get("spec"), dict):
+            return cost.normalize_budget(matched["spec"].get("budget"))
+    if versions and isinstance(versions[-1], dict) and isinstance(versions[-1].get("spec"), dict):
+        return cost.normalize_budget(versions[-1]["spec"].get("budget"))
+    return None
+
+
+def _load_delegation_safe(jid: str) -> dict | None:
+    if not isinstance(jid, str) or not re.fullmatch("[0-9a-f]{32}", jid):
+        return None
+    try:
+        path = directory(jid) / "delegation.json"
+        if not path.is_file() or path.stat().st_size > MAX_BYTES:
+            return None
+        val = json.loads(read_text(path))
+        return val if isinstance(val, dict) else None
+    except (W.Problem, OSError, ValueError):
+        return None
+
+
+def effective_subagent_budget(session_id: str | None, delegation_id: str | None = None) -> dict | None:
+    """解析子代理 / 委托运行的生效预算，使子会话自动继承并执行父级委托预算；未配置时返回 None。"""
+    if isinstance(delegation_id, str) and delegation_id.strip():
+        jid = delegation_id.strip()
+        rec = _load_delegation_safe(jid)
+        norm = _budget_from_delegation_record(rec, jid)
+        if norm is not None:
+            return norm
+
+    ident = str(session_id or "").strip()
+    if not ident:
+        return None
+
+    try:
+        threads = (W.registry().get("threads") or {})
+    except Exception:
+        threads = {}
+    thread = threads.get(ident) if isinstance(threads, dict) else None
+
+    # 1. 子任务会话：先查子任务记录自身预算，再查子会话 subagentBudget，再继承父会话委托预算。
+    if isinstance(thread, dict) and thread.get("subtaskOf"):
+        sub_info = thread.get("subtaskOf")
+        parent_id = sub_info.get("parentId") if isinstance(sub_info, dict) else (sub_info if isinstance(sub_info, str) else None)
+        task_id = sub_info.get("taskId") if isinstance(sub_info, dict) else None
+        if isinstance(parent_id, str) and parent_id and isinstance(task_id, str) and task_id:
+            try:
+                sub_file = W.home() / "subtasks" / parent_id / (task_id + ".json")
+                if sub_file.is_file():
+                    sub_row = json.loads(read_text(sub_file))
+                    if isinstance(sub_row, dict):
+                        norm = cost.normalize_budget(sub_row.get("budget"))
+                        if norm is not None:
+                            return norm
+                        sub_del = sub_row.get("delegationId")
+                        if isinstance(sub_del, str) and sub_del.strip():
+                            norm = _budget_from_delegation_record(_load_delegation_safe(sub_del.strip()), sub_del.strip())
+                            if norm is not None:
+                                return norm
+            except (OSError, ValueError):
+                pass
+        if thread.get("subagentBudget") is not None:
+            norm = cost.normalize_budget(thread.get("subagentBudget"))
+            if norm is not None:
+                return norm
+        if isinstance(parent_id, str) and parent_id and parent_id != ident:
+            parent_budget = effective_subagent_budget(parent_id)
+            if parent_budget is not None:
+                return parent_budget
+
+    # 2. 会话自身活动委托或显式 subagentBudget。
+    if isinstance(thread, dict):
+        if thread.get("subagentBudget") is not None:
+            norm = cost.normalize_budget(thread.get("subagentBudget"))
+            if norm is not None:
+                return norm
+        active_jid = thread.get("activeDelegation")
+        if isinstance(active_jid, str) and active_jid.strip():
+            norm = _budget_from_delegation_record(_load_delegation_safe(active_jid.strip()), active_jid.strip())
+            if norm is not None:
+                return norm
+
+    # 3. 兜底检查会话目录下的 subagent-budget.json（支持无 registry 的子代理单测/独立运行）。
+    try:
+        candidate = Path(ident)
+        sdir = candidate if (candidate.is_absolute() or "/" in ident or "\\" in ident or candidate.is_dir()) else (W.P.data_root() / "runs" / ident)
+        sb_file = sdir / "subagent-budget.json"
+        if sb_file.is_file():
+            doc = json.loads(read_text(sb_file))
+            raw = doc.get("budget") if isinstance(doc, dict) and "budget" in doc else doc
+            return cost.normalize_budget(raw)
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 # 宿主退出时按控制器记录逐个暂停持续委托。

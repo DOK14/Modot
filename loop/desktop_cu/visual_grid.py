@@ -4,8 +4,14 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import os
 import re
 from typing import Any
+
+DEFAULT_MAX_IMAGE_EDGE = 1568
+DEFAULT_IMAGE_FORMAT = "jpeg"
+DEFAULT_IMAGE_QUALITY = 82
 
 # 硬底线敏感窗口标题特征（密码管理、银行/支付/收银台、证券/券商、加密钱包、税务、SSH/VPN/安全弹窗、隐私窗口），
 # 避免空查询暴露或 auto 档自动放行。
@@ -189,12 +195,235 @@ def overlay_coordinate_grid(
             draw.text((4, max(1, gy - 5)), lbl, fill=text_col)
 
         merged = Image.alpha_composite(base, overlay).convert("RGB")
+        header = raw.split(";base64,", 1)[0].lower()
         buf = io.BytesIO()
-        merged.save(buf, format="PNG", optimize=True)
+        if "image/jpeg" in header or "image/jpg" in header:
+            merged.save(buf, format="JPEG", quality=DEFAULT_IMAGE_QUALITY, optimize=True)
+            out_mime = "image/jpeg"
+        elif "image/webp" in header:
+            try:
+                merged.save(buf, format="WEBP", quality=DEFAULT_IMAGE_QUALITY)
+                out_mime = "image/webp"
+            except Exception:
+                buf = io.BytesIO()
+                merged.save(buf, format="PNG", optimize=True)
+                out_mime = "image/png"
+        else:
+            merged.save(buf, format="PNG", optimize=True)
+            out_mime = "image/png"
         out_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-        return "data:image/png;base64," + out_b64
+        return f"data:{out_mime};base64," + out_b64
     except Exception:
         return raw
+
+
+def resolve_max_image_edge(max_long_edge: int | None = None) -> int:
+    """解析截图长边像素上限：显式参数优先，其次环境变量 `HARNESS_DESKTOP_MAX_IMAGE_EDGE`，默认 1568；0 表示禁用缩放。"""
+    if max_long_edge is not None:
+        try:
+            return max(0, int(max_long_edge))
+        except (TypeError, ValueError):
+            return DEFAULT_MAX_IMAGE_EDGE
+    raw = str(os.environ.get("HARNESS_DESKTOP_MAX_IMAGE_EDGE") or "").strip()
+    if raw:
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            pass
+    return DEFAULT_MAX_IMAGE_EDGE
+
+
+def resolve_image_format(image_format: str | None = None) -> str:
+    """解析规范化截图编码格式：显式参数优先，其次 `HARNESS_DESKTOP_IMAGE_FORMAT`，默认 `jpeg`（支持 jpeg/webp/png）。"""
+    raw = str(image_format if image_format is not None else os.environ.get("HARNESS_DESKTOP_IMAGE_FORMAT") or "").strip().lower()
+    if raw == "jpg":
+        raw = "jpeg"
+    if raw in {"jpeg", "webp", "png"}:
+        return raw
+    return DEFAULT_IMAGE_FORMAT
+
+
+def normalize_screenshot_bytes(
+    raw_png: bytes,
+    *,
+    window_width: int = 0,
+    window_height: int = 0,
+    orig_width: int = 0,
+    orig_height: int = 0,
+    max_long_edge: int | None = None,
+    image_format: str | None = None,
+    quality: int = DEFAULT_IMAGE_QUALITY,
+    zoom_scale: float | None = None,
+    is_region: bool = False,
+) -> dict:
+    """将原始无损 PNG 截图规范化为长边有界（默认 <= 1568）的 JPEG/WebP/PNG，并精确计算坐标换算系数。
+
+    - 保持精确宽高比；`max_long_edge=0` 禁用下采样；
+    - Pillow 或目标编码器不可用时优雅回退为无损 PNG；
+    - 返回 `imageWidth/imageHeight/windowWidth/windowHeight/imageScale/pointsPerPixel/mime/format/bytes/hash/data_url`。
+    """
+    cap_edge = resolve_max_image_edge(max_long_edge)
+    target_fmt = resolve_image_format(image_format)
+    eff_quality = max(20, min(95, int(quality or DEFAULT_IMAGE_QUALITY)))
+    eff_zoom = float(zoom_scale) if (zoom_scale is not None and float(zoom_scale) > 1.05) else 1.0
+
+    src_w = max(0, int(orig_width or 0))
+    src_h = max(0, int(orig_height or 0))
+    out_bytes = raw_png
+    out_w = src_w
+    out_h = src_h
+    out_mime = "image/png"
+    out_fmt = "PNG"
+    out_ext = "png"
+
+    try:
+        import io
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw_png)) as opened:
+            im = opened.copy()
+        src_w, src_h = im.size
+        tgt_w, tgt_h = src_w, src_h
+        if eff_zoom > 1.05:
+            z = min(3.0, eff_zoom)
+            tgt_w = max(1, int(round(src_w * z)))
+            tgt_h = max(1, int(round(src_h * z)))
+        long_edge = max(tgt_w, tgt_h)
+        if cap_edge > 0 and long_edge > cap_edge:
+            ratio = float(cap_edge) / float(long_edge)
+            tgt_w = max(1, int(round(tgt_w * ratio)))
+            tgt_h = max(1, int(round(tgt_h * ratio)))
+
+        if (tgt_w, tgt_h) != (src_w, src_h):
+            resampling = getattr(Image, "Resampling", Image)
+            filt = resampling.LANCZOS if (tgt_w < src_w or tgt_h < src_h) else resampling.BICUBIC
+            im = im.resize((tgt_w, tgt_h), filt)
+        out_w, out_h = im.size
+
+        encoded = False
+        if target_fmt == "jpeg":
+            try:
+                buf = io.BytesIO()
+                im.convert("RGB").save(buf, format="JPEG", quality=eff_quality, optimize=True)
+                out_bytes = buf.getvalue()
+                out_mime, out_fmt, out_ext = "image/jpeg", "JPEG", "jpg"
+                encoded = True
+            except Exception:
+                encoded = False
+        elif target_fmt == "webp":
+            try:
+                buf = io.BytesIO()
+                im.convert("RGB").save(buf, format="WEBP", quality=eff_quality)
+                out_bytes = buf.getvalue()
+                out_mime, out_fmt, out_ext = "image/webp", "WEBP", "webp"
+                encoded = True
+            except Exception:
+                encoded = False
+        if not encoded:
+            buf = io.BytesIO()
+            im.save(buf, format="PNG", optimize=True)
+            out_bytes = buf.getvalue()
+            out_mime, out_fmt, out_ext = "image/png", "PNG", "png"
+    except Exception:
+        out_bytes = raw_png
+        out_w = src_w if src_w > 0 else max(0, int(window_width or 0))
+        out_h = src_h if src_h > 0 else max(0, int(window_height or 0))
+        out_mime, out_fmt, out_ext = "image/png", "PNG", "png"
+
+    win_w = int(window_width) if int(window_width or 0) > 0 else (src_w or out_w)
+    win_h = int(window_height) if int(window_height or 0) > 0 else (src_h or out_h)
+    scale_ref_w = (src_w if (is_region and src_w > 0) else win_w) or out_w or 1
+    image_scale = float(out_w) / float(scale_ref_w) if out_w > 0 else 1.0
+    points_per_pixel = float(scale_ref_w) / float(out_w) if out_w > 0 else 1.0
+    applied_scale = float(out_w) / float(src_w) if (src_w > 0 and out_w > 0) else image_scale
+    digest = hashlib.sha256(out_bytes).hexdigest()
+    return dict(
+        imageWidth=int(out_w),
+        imageHeight=int(out_h),
+        windowWidth=int(win_w),
+        windowHeight=int(win_h),
+        origWidth=int(src_w or out_w),
+        origHeight=int(src_h or out_h),
+        imageScale=float(image_scale),
+        pointsPerPixel=float(points_per_pixel),
+        appliedScale=float(applied_scale),
+        mime=out_mime,
+        format=out_fmt,
+        ext=out_ext,
+        bytes=len(out_bytes),
+        origPngBytes=len(raw_png),
+        hash=digest,
+        data_url=f"data:{out_mime};base64," + base64.b64encode(out_bytes).decode("ascii"),
+    )
+
+
+def remap_image_xy_to_window(
+    x: Any,
+    y: Any,
+    *,
+    image_scale: float | None = None,
+    points_per_pixel: float | None = None,
+    image_width: int = 0,
+    image_height: int = 0,
+    window_width: int = 0,
+    window_height: int = 0,
+) -> tuple[int, int]:
+    """将模型在规范化截图空间读出的像素坐标 `(x, y)` 精确映射回真实窗口坐标并安全钳制。"""
+    fx: float | None = None
+    fy: float | None = None
+    ppp = float(points_per_pixel) if (points_per_pixel is not None and float(points_per_pixel) > 0) else None
+    isc = float(image_scale) if (image_scale is not None and float(image_scale) > 0) else None
+    ref_factor = ppp if ppp is not None else ((1.0 / isc) if isc is not None else None)
+
+    iw = int(image_width or 0)
+    ih = int(image_height or 0)
+    ww = int(window_width or 0)
+    wh = int(window_height or 0)
+    if iw > 0 and ww > 0:
+        cand_x = float(ww) / float(iw)
+        if ref_factor is None or abs(cand_x - ref_factor) <= max(0.02, 0.02 * ref_factor):
+            fx = cand_x
+            fy = (float(wh) / float(ih)) if (ih > 0 and wh > 0) else cand_x
+    if fx is None:
+        fx = ref_factor if ref_factor is not None else 1.0
+    if fy is None:
+        fy = fx
+
+    if abs(fx - 1.0) < 1e-6 and abs(fy - 1.0) < 1e-6:
+        return int(round(float(x))), int(round(float(y)))
+
+    rx = int(round(float(x) * fx))
+    ry = int(round(float(y) * fy))
+    if ww > 0:
+        rx = max(0, min(ww - 1, rx))
+    if wh > 0:
+        ry = max(0, min(wh - 1, ry))
+    return rx, ry
+
+
+def remap_bounds_to_window(
+    bounds: list[int] | tuple[int, int, int, int],
+    *,
+    frame_width: int,
+    frame_height: int,
+    window_width: int,
+    window_height: int,
+) -> list[int]:
+    """将下采样帧（如 1280px 差分帧）里的 `[x, y, w, h]` 精确映射回真实窗口坐标系。"""
+    bx, by, bw, bh = [int(v) for v in bounds[:4]]
+    fw = int(frame_width or 0)
+    fh = int(frame_height or 0)
+    ww = int(window_width or 0)
+    wh = int(window_height or 0)
+    if fw <= 0 or fh <= 0 or ww <= 0 or wh <= 0 or (fw == ww and fh == wh):
+        return [bx, by, bw, bh]
+    sx = float(ww) / float(fw)
+    sy = float(wh) / float(fh)
+    wx0 = max(0, min(ww - 1, int(round(bx * sx))))
+    wy0 = max(0, min(wh - 1, int(round(by * sy))))
+    wx1 = max(wx0 + 1, min(ww, int(round((bx + bw) * sx))))
+    wy1 = max(wy0 + 1, min(wh, int(round((by + bh) * sy))))
+    return [wx0, wy0, wx1 - wx0, wy1 - wy0]
 
 
 def _extract_wh(obj: Any) -> tuple[int, int]:
@@ -282,6 +511,7 @@ def compute_diff_crop(
     min_ratio: float = 0.0004,
     pixel_threshold: int = 14,
     coordinate_grid: bool = True,
+    window_size: tuple[int, int] | list[int] | None = None,
 ) -> dict:
     """Skydive 风格前后帧像素差分裁剪：无变化时不传图（0 视觉 Token），有变化时仅回传变化 ROI 局部图并叠加整窗 0–1000 网格。"""
     b_raw = str(before_data_url or "")
@@ -357,19 +587,42 @@ def compute_diff_crop(
         if coordinate_grid:
             out_url = overlay_coordinate_grid(out_url, norm_bounds=nb)
         saved_pct = round(max(0.0, (1.0 - float(cw * ch) / float(total_px)) * 100.0), 1)
-        return dict(
+        frame_bounds = [x0, y0, cw, ch]
+        out_bounds = list(frame_bounds)
+        win_w, win_h = w, h
+        if isinstance(window_size, (list, tuple)) and len(window_size) >= 2:
+            cand_w, cand_h = int(window_size[0] or 0), int(window_size[1] or 0)
+            if cand_w > 0 and cand_h > 0:
+                win_w, win_h = cand_w, cand_h
+                if win_w != w or win_h != h:
+                    out_bounds = remap_bounds_to_window(
+                        frame_bounds,
+                        frame_width=w,
+                        frame_height=h,
+                        window_width=win_w,
+                        window_height=win_h,
+                    )
+        out = dict(
             ok=True,
             changed=True,
             pixelChangeRatio=round(ratio, 6),
-            diffBounds=[x0, y0, cw, ch],
+            diffBounds=out_bounds,
             diffNormBounds=[int(round(v)) for v in nb],
             width=cw,
             height=ch,
             fullWidth=w,
             fullHeight=h,
+            windowWidth=win_w,
+            windowHeight=win_h,
             savedAreaPercent=saved_pct,
             data_url=out_url,
         )
+        if out_bounds != frame_bounds:
+            out["frameDiffBounds"] = frame_bounds
+            out["frameWidth"] = w
+            out["frameHeight"] = h
+            out["diffScale"] = round(float(w) / float(win_w), 6)
+        return out
     except Exception as exc:
         return dict(ok=False, changed=False, reason=f"diff_error:{exc}")
 

@@ -13,7 +13,7 @@ import time
 import uuid
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from . import operations, permissions, runtime as RT, scheduled_execution, workbench as W
+from . import cost, operations, permissions, runtime as RT, scheduled_execution, workbench as W
 from .filelock import FileLock, atomic_json, read_text
 
 IN_FLIGHT_SQL = "('queued','dispatching','running','waiting','unknown')"
@@ -219,8 +219,84 @@ def _plan_view(plan):
     return plan
 
 
+def _sync_thread_scheduled_budget(conv_id, budget):
+    if not conv_id:
+        return
+    norm = cost.normalize_budget(budget)
+
+    def _apply(reg_data):
+        th = (reg_data.get("threads") or {}).get(conv_id)
+        if not isinstance(th, dict) or not isinstance(th.get("scheduledRun"), dict):
+            return
+        if norm is not None:
+            th["scheduledRun"]["budget"] = dict(norm)
+        else:
+            th["scheduledRun"].pop("budget", None)
+
+    try:
+        W.change_registry(_apply)
+    except Exception:
+        pass
+
+
+def _normalize_plan_budget(raw):
+    if raw is None:
+        return None
+    try:
+        return cost.normalize_budget(raw, strict=True)
+    except ValueError as error:
+        raise W.Problem("invalid_schedule_budget", f"定时任务预算配置无效：{error}") from error
+
+
+def effective_scheduled_budget(session_id, *, run_id=None):
+    """解析指定定时任务会话当前生效的预算（未配置时返回 None，向后兼容不限）。"""
+    ident = str(session_id or "").strip()
+    if not ident:
+        return None
+    plan_id = None
+    try:
+        thread = (W.registry().get("threads") or {}).get(ident)
+        if isinstance(thread, dict):
+            sched_run = thread.get("scheduledRun")
+            if isinstance(sched_run, dict):
+                if sched_run.get("budget") is not None:
+                    norm = cost.normalize_budget(sched_run.get("budget"))
+                    if norm is not None:
+                        return norm
+                plan_id = sched_run.get("planId") or plan_id
+            plan_id = plan_id or thread.get("scheduledPlanId")
+    except Exception:
+        pass
+    if not plan_id or not _db_path().is_file():
+        return None
+    try:
+        with _database() as db:
+            if isinstance(run_id, str) and run_id.strip():
+                rid = run_id.strip()
+                rrow = db.execute(
+                    "SELECT data FROM runs WHERE plan_id=? AND ("
+                    "json_extract(data,'$.activeRunId')=? OR json_extract(data,'$.runId')=? OR id=?"
+                    ") ORDER BY seq DESC LIMIT 1",
+                    (plan_id, rid, rid, rid),
+                ).fetchone()
+                if rrow:
+                    rec = json.loads(rrow[0])
+                    if isinstance(rec, dict):
+                        norm = cost.normalize_budget(rec.get("budget") or (rec.get("plan") or {}).get("budget"))
+                        if norm is not None:
+                            return norm
+            prow = db.execute("SELECT * FROM plans WHERE id=?", (plan_id,)).fetchone()
+            if prow:
+                return cost.normalize_budget(_plan(prow).get("budget"))
+    except (sqlite3.Error, ValueError, OSError):
+        return None
+    return None
+
+
 def _complete_binding(plan, sv):
     scheduled_execution.materialize(plan, sv)
+    if plan.get("budget") is not None:
+        _sync_thread_scheduled_budget(plan.get("conversationId"), plan.get("budget"))
     with _database(write=True) as db:
         ready = _get_plan(db, plan["id"])
         reserved = ready.pop("_binding", None)
@@ -263,6 +339,10 @@ def _configure(db, body, previous=None):
         raise W.Problem("invalid_schedule", "启用状态必须是布尔值")
     target, authority = scheduled_execution.confirm_plan(body.get("target"), body.get("authority"), body.get("confirm"))
     model_pid, model_summary = scheduled_execution.confirm_model(body.get("modelProfileId"))
+    if "budget" in body:
+        budget = _normalize_plan_budget(body.get("budget"))
+    else:
+        budget = cost.normalize_budget(previous.get("budget")) if previous else None
     if previous and previous["target"]["projectId"] != target["projectId"]:
         raise W.Problem("schedule_project_changed", "计划的项目归属固定，请在原项目内选择目录", 409)
     if previous and target.get("checkoutConversationId") and target["checkoutConversationId"] == previous.get("conversationId"):
@@ -283,6 +363,10 @@ def _configure(db, body, previous=None):
         authority=authority, modelProfileId=model_pid, model=model_summary,
         enabled=enabled, nextRunAt=next_run if enabled else None,
     )
+    if budget is not None:
+        plan["budget"] = budget
+    else:
+        plan.pop("budget", None)
     if previous is None:
         plan = scheduled_execution.reserve(plan, body.get("_request_id"))
     return _save_plan(db, plan)
@@ -776,6 +860,9 @@ def _new_run(db, plan, key, source, *, scheduled_at=None, missed_id=None, missed
         dispatchReceiptId=None, dispatchState="queued", state="queued", reasonCode=None, reason=None,
         execution=None,
     )
+    plan_budget = cost.normalize_budget(plan.get("budget"))
+    if plan_budget is not None:
+        record["budget"] = plan_budget
     if event_block:
         record["eventBlock"] = event_block
     if event_meta:
@@ -1210,25 +1297,80 @@ def _compute_run_outcome_summary(directory, record):
     )
 
 
+def _compute_run_budget_summary(directory, record):
+    """Derive optional budgetUsage/budgetExceeded metadata for a scheduled run without altering state or disposition."""
+    if not isinstance(record, dict):
+        return {}
+    plan_budget = cost.normalize_budget(record.get("budget") or (record.get("plan") or {}).get("budget"))
+    run_dir = Path(directory) if directory else None
+    native_ids = {
+        x.strip()
+        for x in (record.get("activeRunId"), record.get("runId"))
+        if isinstance(x, str) and x.strip()
+    }
+    checkpoint = _read_json_dict(run_dir / "session.json") if run_dir is not None else None
+    cp_matches = bool(
+        isinstance(checkpoint, dict)
+        and (not native_ids or checkpoint.get("run_id") in native_ids)
+    )
+    events = cost._events(run_dir) if run_dir is not None and run_dir.is_dir() else []
+    scoped_events = [
+        ev for ev in events
+        if (not native_ids or ev.get("run_id") in native_ids)
+    ]
+    llm_events = [ev for ev in scoped_events if cost._is_llm_event(ev)]
+    event_exceeded = any(
+        ev.get("act") in ("budget_exceeded", "budget_halted") for ev in scoped_events
+    )
+    cp_budget_usage = checkpoint.get("budgetUsage") if cp_matches and isinstance(checkpoint.get("budgetUsage"), dict) else None
+    cp_budget_exceeded = checkpoint.get("budgetExceeded") if cp_matches and type(checkpoint.get("budgetExceeded")) is bool else None
+
+    if llm_events:
+        usage = cost.summarize_usage_cost(llm_events)
+    elif cp_budget_usage is not None:
+        usage = cost.summarize_usage_cost(cp_budget_usage)
+    elif plan_budget is not None or event_exceeded or cp_budget_exceeded is not None:
+        usage = cost.summarize_usage_cost({})
+    else:
+        return {}
+
+    exceeded = bool(
+        cp_budget_exceeded is True
+        or event_exceeded
+        or (plan_budget is not None and cost.evaluate_budgets(usage, scheduled_budget=plan_budget)["exceeded"])
+    )
+    return dict(budgetUsage=usage, budgetExceeded=exceeded)
+
+
 def _enrich_run_record(record, sv=None):
     if not isinstance(record, dict) or record.get("state") not in OUTCOME_TERMINAL_STATES:
         return record
-    if record.get("disposition"):
-        return record
     directory = _conversation_dir(record.get("conversationId"), sv)
-    outcome = _compute_run_outcome_summary(directory, record)
-    if not outcome:
-        return record
-    return dict(record, **outcome)
+    enriched = record
+    if not enriched.get("disposition"):
+        outcome = _compute_run_outcome_summary(directory, enriched)
+        if outcome:
+            enriched = dict(enriched, **outcome)
+    if "budgetUsage" not in enriched or "budgetExceeded" not in enriched:
+        budget_info = _compute_run_budget_summary(directory, enriched)
+        if budget_info:
+            enriched = dict(enriched, **budget_info)
+    return enriched
 
 
 def _execution_state(record, sv, handle):
     directory = sv._resolve_sid(record["conversationId"])
     result = _execution_state_raw(record, sv, handle, directory)
-    if result and result.get("state") in OUTCOME_TERMINAL_STATES and "disposition" not in result:
-        outcome = _compute_run_outcome_summary(directory, dict(record, **result))
-        if outcome:
-            result = dict(result, **outcome)
+    if result and result.get("state") in OUTCOME_TERMINAL_STATES:
+        merged = dict(record, **result)
+        if "disposition" not in result:
+            outcome = _compute_run_outcome_summary(directory, merged)
+            if outcome:
+                result = dict(result, **outcome)
+        if "budgetUsage" not in result or "budgetExceeded" not in result:
+            budget_info = _compute_run_budget_summary(directory, merged)
+            if budget_info:
+                result = dict(result, **budget_info)
     return result
 
 
@@ -1624,6 +1766,12 @@ def _dispatch_record(record, sv, *, register_handle=None, handles=None, lock_wor
         ident, route_path, body, execution = scheduled_execution.prepare(record, current["conversationId"], sv)
     except W.Problem as error:
         return _save_dispatch_transition(record, **_rejected(error.code, error.message))
+    plan_budget = cost.normalize_budget(
+        record.get("budget") or (record.get("plan") or {}).get("budget") or current.get("budget")
+    )
+    if plan_budget is not None:
+        execution = dict(execution, budget=plan_budget)
+    _sync_thread_scheduled_budget(ident, plan_budget)
     record = _save_dispatch_transition(record, conversationId=ident, execution=execution)
     if (
         record.get("state") in TERMINAL_RUN_STATES
@@ -1792,12 +1940,18 @@ class Scheduler:
             self.worker.join(timeout=2)
 
     def _save(self, original, **changes):
-        if changes.get("state") in OUTCOME_TERMINAL_STATES and "disposition" not in changes:
+        if changes.get("state") in OUTCOME_TERMINAL_STATES:
             conv_id = changes.get("conversationId") or original.get("conversationId")
             directory = _conversation_dir(conv_id, self.sv)
-            outcome = _compute_run_outcome_summary(directory, dict(original, **changes))
-            if outcome:
-                changes = dict(changes, **outcome)
+            merged = dict(original, **changes)
+            if "disposition" not in changes:
+                outcome = _compute_run_outcome_summary(directory, merged)
+                if outcome:
+                    changes = dict(changes, **outcome)
+            if "budgetUsage" not in changes or "budgetExceeded" not in changes:
+                budget_info = _compute_run_budget_summary(directory, merged)
+                if budget_info:
+                    changes = dict(changes, **budget_info)
         _save_run_if_unchanged(original, **changes)
 
     def _observe(self, recover):
@@ -2499,6 +2653,10 @@ def route(method, parts, query, body, sv):
                         th = reg_data.get("threads", {}).get(conv_id)
                         if th and th.get("scheduledPlanId") == saved["id"] and isinstance(th.get("scheduledRun"), dict):
                             th["scheduledRun"]["authority"] = dict(saved["authority"])
+                            if saved.get("budget") is not None:
+                                th["scheduledRun"]["budget"] = dict(saved["budget"])
+                            else:
+                                th["scheduledRun"].pop("budget", None)
                     W.change_registry(_sync_authority)
                 return 200, saved
             if method == "POST" and tail == ["enabled"]:
@@ -2694,6 +2852,7 @@ def _plan_summary(data, plan):
             execute=bool((view.get("authority") or {}).get("execute")),
             **({"independent": True} if (view.get("authority") or {}).get("independent") is True else {}),
         ),
+        **({"budget": view["budget"]} if view.get("budget") else {}),
     )
 
 
@@ -2808,6 +2967,8 @@ def _agent_list(ident, args):
                 **({"disposition": r["disposition"]} if r.get("disposition") else {}),
                 **({"dispatchedBatchIds": r["dispatchedBatchIds"]} if r.get("dispatchedBatchIds") is not None else {}),
                 **({"outcomeSummary": r["outcomeSummary"]} if r.get("outcomeSummary") else {}),
+                **({"budgetUsage": r["budgetUsage"]} if isinstance(r.get("budgetUsage"), dict) else {}),
+                **({"budgetExceeded": r["budgetExceeded"]} if type(r.get("budgetExceeded")) is bool else {}),
             )
             for r in (runs or [])
         ]
@@ -2822,7 +2983,7 @@ def _agent_create(ident, args, sv, validate_live):
     allowed = {
         "title", "instructions", "frequency", "time", "date", "weekday", "timezone", "event_topic",
         "enabled", "target_scope", "project_id", "use_current_worktree",
-        "mode", "write", "execute", "model_profile_id",
+        "mode", "write", "execute", "model_profile_id", "budget",
     }
     if not isinstance(args, dict) or not {"title", "instructions", "frequency"} <= args.keys() or (args.keys() - allowed):
         raise W.Problem("invalid_arguments", "create_scheduled_task 需要 title、instructions、frequency（定时类需提供 time），可选 event_topic/date/weekday/timezone/enabled/target_scope/project_id/use_current_worktree/mode/write/execute/model_profile_id")
@@ -2873,6 +3034,7 @@ def _agent_create(ident, args, sv, validate_live):
     if preview_ceiling.get("independent") is True:
         authority_req["independent"] = True
     model_pid, model_summary = _resolve_agent_model_profile(args.get("model_profile_id"))
+    plan_budget = _normalize_plan_budget(args.get("budget")) if "budget" in args else None
     target_label, target_path = _target_display(data, preview_target)
 
     action_payload = dict(
@@ -2894,6 +3056,7 @@ def _agent_create(ident, args, sv, validate_live):
             **({"independent": True} if preview_ceiling.get("independent") is True else {}),
         ),
         instructionsPreview=redact(instructions.strip()[:500]),
+        **({"budget": plan_budget} if plan_budget is not None else {}),
     )
 
     def live_check():
@@ -2944,6 +3107,8 @@ def _agent_create(ident, args, sv, validate_live):
         modelProfileId=effective_model_pid,
         confirm=True,
     )
+    if plan_budget is not None:
+        body["budget"] = plan_budget
     if req_id:
         body["_request_id"] = req_id
     with _database(write=True) as db:

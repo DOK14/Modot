@@ -1079,6 +1079,12 @@ def rule_review(action):
     #     - 其余独立键鼠通道（内置浏览器 CDP / 隔离桌面后端）与普通非侵入 UIA 常规交互直接放行；
     #     - 占用主桌面真实键鼠、按需 UAC 提权与外部原位写盘统一交由用户确认（支持本会话持续允许）。
     if kind == "desktop-act":
+        if str(action.get("action") or "").strip().lower() in {"close", "close_window"}:
+            target_label = str(action.get("targetTitle") or action.get("targetApp") or action.get("target") or "目标窗口")
+            return dict(
+                decision="human",
+                reason=f"关闭窗口（{target_label}）可能导致未保存内容丢失，必须由用户人工确认",
+            )
         if action.get("mayWriteDisk"):
             return dict(decision="human", reason="外部应用写盘操作需要用户确认（支持本会话允许）")
         if action.get("sensitiveWindow"):

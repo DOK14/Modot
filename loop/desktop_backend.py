@@ -55,19 +55,32 @@ class DesktopBackend:
     def focus(self, target_id: str, payload: dict) -> dict:
         return dict(ok=True, skipped=True)
 
+    def manage_window(
+        self,
+        target_id: str,
+        action: str,
+        *,
+        x: int | None = None,
+        y: int | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        should_stop=None,
+    ) -> dict:
+        """统一窗口管理原语（move/resize/maximize/minimize/restore/close），子类按平台实现。"""
+        return dict(
+            ok=False,
+            errorCode="unsupported_window_management",
+            action=str(action or ""),
+            targetId=target_id,
+            executionBackend=self.name,
+            isolatedInput=bool(self.isolated_input),
+            inputOccupied=False,
+            error=f"执行后端 {self.name} 不支持窗口管理操作：{action}",
+        )
+
     def restore_window(self, target_id: str, *, should_stop=None) -> dict:
-        """还原处于最小化状态的宿主机 Windows 窗口（SW_RESTORE），不侵占键鼠。"""
-        try:
-            hwnd = self._parse_hwnd(target_id)
-        except Exception:
-            return dict(ok=False, errorCode="invalid_target", error=f"无效的桌面窗口标识：{target_id}")
-        use_elev = self._elevated.active()
-        res = self._dispatch("restore_window", {"hwnd": hwnd}, use_elevated=use_elev, timeout=6.0, should_stop=should_stop)
-        if isinstance(res, dict):
-            res.setdefault("targetId", target_id)
-            res.setdefault("executionBackend", self.name)
-            res.setdefault("isolatedInput", False)
-        return res
+        """还原处于最小化状态的目标窗口（默认委托 manage_window('restore')）。"""
+        return self.manage_window(target_id, "restore", should_stop=should_stop)
 
     def observe(self, target_id: str, **kwargs) -> dict:
         raise NotImplementedError
@@ -213,19 +226,31 @@ class BuiltinBrowserCdpBackend(IsolatedDesktopBackend):
         self._focus_active = not is_clear
         return self._call("/cdp/focus", {"id": tab_id, **payload}, timeout=3.0)
 
+    def manage_window(
+        self,
+        target_id: str,
+        action: str,
+        *,
+        x: int | None = None,
+        y: int | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        should_stop=None,
+    ) -> dict:
+        """内置浏览器标签页属于应用内视图，不支持宿主机窗口级管理操作。"""
+        return dict(
+            ok=False,
+            errorCode="unsupported_for_builtin_browser",
+            action=str(action or ""),
+            targetId=target_id,
+            executionBackend=self.name,
+            isolatedInput=True,
+            inputOccupied=False,
+            error="Modot 内置浏览器标签页不支持宿主机窗口管理操作（move/resize/maximize/minimize/restore/close）。",
+        )
+
     def restore_window(self, target_id: str, *, should_stop=None) -> dict:
-        """还原处于最小化状态的宿主机 Windows 窗口（SW_RESTORE），不侵占键鼠。"""
-        try:
-            hwnd = self._parse_hwnd(target_id)
-        except Exception:
-            return dict(ok=False, errorCode="invalid_target", error=f"无效的桌面窗口标识：{target_id}")
-        use_elev = self._elevated.active()
-        res = self._dispatch("restore_window", {"hwnd": hwnd}, use_elevated=use_elev, timeout=6.0, should_stop=should_stop)
-        if isinstance(res, dict):
-            res.setdefault("targetId", target_id)
-            res.setdefault("executionBackend", self.name)
-            res.setdefault("isolatedInput", False)
-        return res
+        return self.manage_window(target_id, "restore", should_stop=should_stop)
 
     def observe(self, target_id: str, **kwargs) -> dict:
         tab_id = target_id.split("tab:", 1)[1]
@@ -722,7 +747,9 @@ class HostDesktopBackend(DesktopBackend):
         """枚举宿主机 Windows 窗口并显式透出诊断状态（绝不把助手崩溃/超时静默吞成空列表）。"""
         supported_actions = [
             "click", "click_at", "double_click", "right_click", "move", "drag",
-            "scroll", "scroll_at", "scroll_read", "scroll_until", "restore", "click_text",
+            "scroll", "scroll_at", "scroll_read", "scroll_until", "restore", "restore_window",
+            "move_window", "resize", "resize_window", "maximize", "maximize_window",
+            "minimize", "minimize_window", "close", "close_window", "click_text",
             "double_click_text", "right_click_text", "context_menu", "invoke",
             "toggle", "set_value", "select", "expand", "collapse", "type_text",
             "paste_text", "press_key", "keypress", "hotkey", "wait_ms",
@@ -807,6 +834,40 @@ class HostDesktopBackend(DesktopBackend):
             res.setdefault("executionBackend", self.name)
         return res
 
+    def manage_window(
+        self,
+        target_id: str,
+        action: str,
+        *,
+        x: int | None = None,
+        y: int | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        should_stop=None,
+    ) -> dict:
+        """执行宿主机 Windows 窗口管理原语（move/resize/maximize/minimize/restore/close），不写快照缓存、不侵占键鼠。"""
+        try:
+            hwnd = self._parse_hwnd(target_id)
+        except Exception:
+            return dict(ok=False, errorCode="invalid_target", error=f"无效的桌面窗口标识：{target_id}")
+        use_elev = self._should_use_elevated(hwnd)
+        params: dict = {"hwnd": hwnd, "action": str(action or "").strip().lower()}
+        if x is not None:
+            params["x"] = int(x)
+        if y is not None:
+            params["y"] = int(y)
+        if width is not None:
+            params["width"] = int(width)
+        if height is not None:
+            params["height"] = int(height)
+        res = self._dispatch("manage_window", params, use_elevated=use_elev, timeout=6.0, should_stop=should_stop)
+        if isinstance(res, dict):
+            res.setdefault("targetId", target_id)
+            res.setdefault("executionBackend", self.name)
+            res.setdefault("isolatedInput", False)
+            res.setdefault("inputOccupied", False)
+        return res
+
     def restore_window(self, target_id: str, *, should_stop=None) -> dict:
         """还原处于最小化状态的宿主机 Windows 窗口（SW_RESTORE），不侵占键鼠。"""
         try:
@@ -824,19 +885,24 @@ class HostDesktopBackend(DesktopBackend):
     def observe(self, target_id: str, **kwargs) -> dict:
         hwnd = self._parse_hwnd(target_id)
         use_elev = self._should_use_elevated(hwnd, explicit=bool(kwargs.get("use_elevated")))
+        obs_params: dict = {
+            "hwnd": hwnd,
+            "capture": kwargs.get("capture", "none"),
+            "crop_bounds": kwargs.get("crop_bounds"),
+            "element_id": kwargs.get("element_id"),
+            "max_nodes": int(kwargs.get("max_nodes") or 160),
+            "text_offset": int(kwargs.get("text_offset") or 0),
+            "max_text_chars": int(kwargs.get("max_text_chars") or 6000),
+            "ocr": str(kwargs.get("ocr") or "auto"),
+            "zoom_scale": kwargs.get("zoom_scale"),
+        }
+        if kwargs.get("max_long_edge") is not None:
+            obs_params["max_long_edge"] = int(kwargs["max_long_edge"])
+        if kwargs.get("image_format") is not None:
+            obs_params["image_format"] = str(kwargs["image_format"])
         res = self._dispatch(
             "observe_window",
-            {
-                "hwnd": hwnd,
-                "capture": kwargs.get("capture", "none"),
-                "crop_bounds": kwargs.get("crop_bounds"),
-                "element_id": kwargs.get("element_id"),
-                "max_nodes": int(kwargs.get("max_nodes") or 160),
-                "text_offset": int(kwargs.get("text_offset") or 0),
-                "max_text_chars": int(kwargs.get("max_text_chars") or 6000),
-                "ocr": str(kwargs.get("ocr") or "auto"),
-                "zoom_scale": kwargs.get("zoom_scale"),
-            },
+            obs_params,
             use_elevated=use_elev,
             timeout=float(kwargs.get("timeout") or 15.0),
             should_stop=kwargs.get("should_stop"),
