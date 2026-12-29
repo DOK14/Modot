@@ -769,11 +769,14 @@ async function flushMicrotasks(rounds = 8) {
   }
 }
 
-function createHarness() {
+function createHarness(options = {}) {
   const readCalls = [];
+  const expandCalls = [];
   const refreshCalls = [];
   const localsRefetchCalls = [];
   let pluginInstalled = true;
+  const customCommands = options.customCommands ?? [];
+  const deferExpand = Boolean(options.deferExpand);
 
   const pkgFixture = {
     id: "pkg-demo",
@@ -866,8 +869,13 @@ function createHarness() {
       readCalls.push({ skill, conversationId, resourceId, deferred: d });
       return d.promise;
     },
-    expandSlashCommand(cmd, args) {
-      return Promise.resolve({ text: `EXPANDED:${cmd.name}:${args}` });
+    expandSlashCommand(cmd, args, opts) {
+      if (deferExpand) {
+        const d = deferred();
+        expandCalls.push({ command: cmd, args, options: opts, deferred: d });
+        return d.promise;
+      }
+      return Promise.resolve({ text: `EXPANDED:${cmd.name ?? cmd}:${args}` });
     },
     useInstalledPackages() {
       return {
@@ -891,10 +899,10 @@ function createHarness() {
     },
     useSlashCommands() {
       return {
-        commands: [],
+        commands: customCommands,
         isFetched: true,
         isFetching: false,
-        refetch: () => Promise.resolve({ data: [] }),
+        refetch: () => Promise.resolve({ data: customCommands }),
       };
     },
     useExternalMcpServers() {
@@ -989,6 +997,7 @@ function createHarness() {
 
   return {
     readCalls,
+    expandCalls,
     refreshCalls,
     localsRefetchCalls,
     setPluginInstalled(val) {
@@ -1068,8 +1077,21 @@ const bindSubmit = new Function(
    ${transformSync(homeSource.slice(submitStart, submitEnd), { loader: "tsx" }).code}
    return handleConfirmNewChat;`,
 );
+const newChatSlashStart = homeSource.indexOf("const newChatSlash = useComposerSlash(");
+const newChatSendExpandedStart = homeSource.indexOf("onSendExpanded:", newChatSlashStart);
+const newChatSendExpandedEnd = homeSource.indexOf("onError:", newChatSendExpandedStart);
+assert.ok(newChatSlashStart > 0 && newChatSendExpandedStart > newChatSlashStart && newChatSendExpandedEnd > newChatSendExpandedStart);
+const newChatSendExpandedExpr = homeSource
+  .slice(newChatSendExpandedStart + "onSendExpanded:".length, newChatSendExpandedEnd)
+  .trim()
+  .replace(/,\s*$/, "");
+const bindNewChatOnSendExpanded = new Function(
+  "selectionRef", "inputOwner", "bumpDraftEditRevision", "setDrafts", "confirmNewChat", "getNewChatBlockedReason",
+  `const setupDestinationError = "", firstSendBlocked = "";
+   return (${transformSync(`(${newChatSendExpandedExpr})`, { loader: "tsx" }).code.trim().replace(/;\s*$/, "")});`,
+);
 
-function mountAgentComposerApp(h, initialSelected = "conv-1", directSubmit = false) {
+function mountAgentComposerApp(h, initialSelected = "conv-1", directSubmit = false, options = {}) {
   dom.clearAnimationFrames();
   const queryClient = new ReactQuery.QueryClient();
   const container = dom.document.createElement("div");
@@ -1177,6 +1199,22 @@ function mountAgentComposerApp(h, initialSelected = "conv-1", directSubmit = fal
       onNotice: (msg) => state.notices.push({ owner: selected, msg }),
     });
 
+    const newChatOnSendExpanded = options.useProductionNewChatOnSendExpanded
+      ? bindNewChatOnSendExpanded(
+          selectionRef,
+          inputOwner,
+          bumpDraftEditRevision,
+          setDrafts,
+          () => sendNewChat(),
+          () => state.creationBlocked || "",
+        )
+      : (expandedText) => {
+          if (selectionRef.current) return Promise.resolve(false);
+          bumpDraftEditRevision(inputOwner);
+          state.sentMessages.push({ owner: inputOwner, text: expandedText });
+          return Promise.resolve(true);
+        };
+
     const newChatSlash = h.useComposerSlash({
       owner: "",
       draftTarget: !selected ? inputOwner : "",
@@ -1194,14 +1232,10 @@ function mountAgentComposerApp(h, initialSelected = "conv-1", directSubmit = fal
         setDrafts((old) => ({ ...old, [inputOwner]: value }));
         if (errors[inputOwner]) setError("", inputOwner);
       },
-      onSendExpanded: (expandedText) => {
-        if (selectionRef.current) return Promise.resolve(false);
-        bumpDraftEditRevision(inputOwner);
-        state.sentMessages.push({ owner: inputOwner, text: expandedText });
-        return Promise.resolve(true);
-      },
+      onSendExpanded: newChatOnSendExpanded,
       onError: (msg) => setError(msg, inputOwner),
       onNotice: (msg) => state.notices.push({ owner: inputOwner, msg }),
+      canSendReason: options.omitCanSendReason ? undefined : () => state.creationBlocked || "",
     });
 
     const sendActive = () => {
@@ -2172,12 +2206,109 @@ async function main() {
     }
   });
 
+  // ── 15b. M0-7: Menu-selected custom slash command without argsHint re-checks blocked state ──
+  const noArgCmd = [{ name: "quick", desc: "Quick no-arg custom command", args: "", level: "项目", source: "repo" }];
+  for (const trigger of ["mouse", "enter"]) {
+    await test(`M0-7 menu-selected custom command without argsHint (${trigger}): becomes blocked during async expansion -> keeps draft, 0 sends`, async () => {
+      const h = createHarness({ customCommands: noArgCmd, deferExpand: true });
+      const app = mountAgentComposerApp(h, "", true, { useProductionNewChatOnSendExpanded: true });
+      try {
+        const ta = app.getTextarea();
+        ta.focus();
+        await userTypeInto(ta, "/quick", 6, 6);
+        if (trigger === "mouse") {
+          const opt = app.getSkillOption("quick");
+          assert.ok(opt, "Expected custom command option /quick");
+          await userMouseClickOption(opt);
+        } else {
+          await userKeyDown(ta, { key: "Enter", keyCode: 13 });
+        }
+        assert.equal(h.expandCalls.length, 1);
+        assert.equal(app.state.controls.getNewChatSlash().pending, true);
+
+        // Target becomes blocked while expandSlashCommand is in flight
+        app.state.creationBlocked = "正在创建会话，请稍候。";
+
+        await React.act(async () => {
+          h.expandCalls[0].deferred.resolve({ text: "EXPANDED_QUICK_PROMPT" });
+          await flushMicrotasks();
+          dom.flushAnimationFrames();
+        });
+
+        assert.equal(ta.value, "/quick", "Original draft must be preserved when blocked during async expansion");
+        assert.equal(app.state.controls.readDraft(""), "/quick");
+        assert.deepEqual(app.state.sentMessages, [], "0 sends must occur when blocked during expansion");
+        assert.equal(app.state.controls.getNewChatSlash().pending, false);
+        assert.equal(app.state.errors.length, 1);
+        assert.match(app.state.errors[0].msg, /正在创建会话/);
+      } finally {
+        app.unmount();
+      }
+    });
+  }
+
+  await test("M0-7 defense-in-depth: AgentHome newChatSlash.onSendExpanded re-checks getNewChatBlockedReason even without canSendReason", async () => {
+    const h = createHarness({ customCommands: noArgCmd, deferExpand: true });
+    const app = mountAgentComposerApp(h, "", true, {
+      useProductionNewChatOnSendExpanded: true,
+      omitCanSendReason: true,
+    });
+    try {
+      const ta = app.getTextarea();
+      ta.focus();
+      await userTypeInto(ta, "/quick", 6, 6);
+      const opt = app.getSkillOption("quick");
+      assert.ok(opt);
+      await userMouseClickOption(opt);
+      assert.equal(h.expandCalls.length, 1);
+
+      app.state.creationBlocked = "正在准备项目，请稍候。";
+      await React.act(async () => {
+        h.expandCalls[0].deferred.resolve({ text: "EXPANDED_QUICK_PROMPT" });
+        await flushMicrotasks();
+        dom.flushAnimationFrames();
+      });
+
+      assert.equal(ta.value, "/quick", "newChatSlash.onSendExpanded must not overwrite draft when blocked");
+      assert.equal(app.state.controls.readDraft(""), "/quick");
+      assert.deepEqual(app.state.sentMessages, [], "newChatSlash.onSendExpanded must not send when blocked");
+      assert.equal(app.state.controls.getNewChatSlash().pending, false);
+    } finally {
+      app.unmount();
+    }
+  });
+
+  await test("M0-7 menu-selected custom command without argsHint still expands and sends when unblocked", async () => {
+    const h = createHarness({ customCommands: noArgCmd, deferExpand: true });
+    const app = mountAgentComposerApp(h, "", true, { useProductionNewChatOnSendExpanded: true });
+    try {
+      const ta = app.getTextarea();
+      ta.focus();
+      await userTypeInto(ta, "/quick", 6, 6);
+      await userKeyDown(ta, { key: "Enter", keyCode: 13 });
+      assert.equal(h.expandCalls.length, 1);
+
+      await React.act(async () => {
+        h.expandCalls[0].deferred.resolve({ text: "EXPANDED_QUICK_PROMPT" });
+        await flushMicrotasks();
+        dom.flushAnimationFrames();
+      });
+
+      assert.deepEqual(app.state.sentMessages.map((row) => row.text), ["EXPANDED_QUICK_PROMPT"]);
+      assert.equal(ta.value, "");
+      assert.equal(app.state.errors.length, 0);
+      assert.equal(app.state.controls.getNewChatSlash().pending, false);
+    } finally {
+      app.unmount();
+    }
+  });
+
   // ── 16. Verify AgentHome.tsx production bindings & P1-19 null-safe scheduledWaiting.reason guard ──
   await test("AgentHome.tsx wires draftTarget/draftRevision/readDraftRevision/onNotice, preserves P0 rewind, and guards null scheduledWaiting.reason", async () => {
     const src = fs.readFileSync(path.join(rendererDir, "src/AgentHome.tsx"), "utf8");
     // activeSlash & newChatSlash both pass draftTarget, draftRevision, readDraftRevision, onNotice
     assert.match(src, /const activeSlash = useComposerSlash\(\{[\s\S]*?draftTarget:\s*selected,[\s\S]*?draftRevision:\s*draftEditRevisions\[selected\]\s*\?\?\s*0,[\s\S]*?readDraftRevision:\s*\(\)\s*=>\s*readDraftEditRevision\(selected\),[\s\S]*?onNotice:/);
-    assert.match(src, /const newChatSlash = useComposerSlash\(\{[\s\S]*?draftTarget:\s*!selected\s*\?\s*inputOwner\s*:\s*"",[\s\S]*?draftRevision:\s*!selected\s*\?\s*\(draftEditRevisions\[inputOwner\]\s*\?\?\s*0\)\s*:\s*0,[\s\S]*?readDraftRevision:\s*\(\)\s*=>\s*\(!selected\s*\?\s*readDraftEditRevision\(inputOwner\)\s*:\s*0\),[\s\S]*?onNotice:/);
+    assert.match(src, /const newChatSlash = useComposerSlash\(\{[\s\S]*?draftTarget:\s*!selected\s*\?\s*inputOwner\s*:\s*"",[\s\S]*?draftRevision:\s*!selected\s*\?\s*\(draftEditRevisions\[inputOwner\]\s*\?\?\s*0\)\s*:\s*0,[\s\S]*?readDraftRevision:\s*\(\)\s*=>\s*\(!selected\s*\?\s*readDraftEditRevision\(inputOwner\)\s*:\s*0\),[\s\S]*?onSendExpanded:\s*async\s*\(expandedText\)\s*=>\s*\{[\s\S]*?getNewChatBlockedReason\(\)[\s\S]*?setDrafts\([\s\S]*?onNotice:/);
     // P0 rewind undo banner & restoreDraftToComposer intact
     assert.match(src, /composer-rewind-undo-bar/);
     assert.match(src, /handleUndoRewind/);

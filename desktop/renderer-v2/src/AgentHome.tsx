@@ -2674,6 +2674,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
     },
     onSendExpanded: async (expandedText) => {
       if (selectionRef.current) return false;
+      if (getNewChatBlockedReason() || setupDestinationError || firstSendBlocked) return false;
       const owner = inputOwner;
       bumpDraftEditRevision(owner);
       setDrafts(old => ({ ...old, [owner]: expandedText }));
@@ -2708,7 +2709,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
       if (slashResult.kind === "handled") return;
       if (readDraftEditRevision(owner) !== submittedRevision || composerDrafts.readDraft(owner) !== currentText) return;
       if (slashResult.kind === "expanded") {
-        if (getNewChatBlockedReason()) return;
+        if (getNewChatBlockedReason() || setupDestinationError || firstSendBlocked) return;
         bumpDraftEditRevision(owner);
         setDrafts(old => ({ ...old, [owner]: slashResult.text }));
         await confirmNewChat(true);

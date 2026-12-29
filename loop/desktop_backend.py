@@ -17,9 +17,11 @@ from __future__ import annotations
 
 import atexit
 import ctypes
+import http.client
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -373,18 +375,92 @@ class _ElevatedHelperSession:
         self._port: int | None = None
         self._token: str = ""
         self._port_file: Path | None = None
+        self._bound_session_id: str = ""
+        self._bound_run_id: str = ""
+        self._active_conns: set[http.client.HTTPConnection] = set()
+        self._state_lock = threading.Lock()
         self._lock = threading.Lock()
 
     def active(self) -> bool:
-        return self._port is not None and bool(self._token)
+        with self._state_lock:
+            return self._port is not None and bool(self._token)
 
-    def start_via_uac(self, timeout: float = 20.0, should_stop=None) -> dict:
+    def bind_turn(self, *, session_id: str = "", run_id: str = "") -> None:
+        with self._state_lock:
+            self._bound_session_id = str(session_id or "")
+            self._bound_run_id = str(run_id or "")
+
+    def matches_current_turn(self) -> bool:
+        with self._state_lock:
+            bound_sid = self._bound_session_id
+            bound_run = self._bound_run_id
+        if not bound_sid and not bound_run:
+            return True
+        try:
+            from .tools import current_call
+            cur = current_call() or {}
+        except Exception:
+            return True
+        cur_sid = str(cur.get("sessionId") or "")
+        cur_run = str(cur.get("runId") or "")
+        if bound_sid and cur_sid and cur_sid != bound_sid:
+            return False
+        if bound_run and cur_run and cur_run != bound_run:
+            return False
+        return True
+
+    @staticmethod
+    def _abort_conn(conn: http.client.HTTPConnection | None) -> None:
+        if conn is None:
+            return
+        sock = getattr(conn, "sock", None)
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
+                sock.close()
+            except Exception:
+                pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _send_shutdown(port: int, token: str, *, timeout: float = 0.35) -> None:
+        conn: http.client.HTTPConnection | None = None
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=max(0.05, float(timeout)))
+            conn.request(
+                "POST",
+                "/rpc",
+                body=b'{"method":"shutdown"}',
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Modot-Helper-Token": token,
+                },
+            )
+            resp = conn.getresponse()
+            resp.read()
+        except Exception:
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def start_via_uac(self, timeout: float = 20.0, should_stop=None, *, session_id: str = "", run_id: str = "") -> dict:
         if sys.platform != "win32":
             return dict(ok=False, errorCode="unsupported_os", error="仅 Windows 支持 UAC 提权")
         with self._lock:
             if self.active():
-                ping = self.call("ping", {}, timeout=3.0)
+                ping = self.call("ping", {}, timeout=3.0, should_stop=should_stop)
                 if ping.get("ok"):
+                    self.bind_turn(session_id=session_id, run_id=run_id)
                     return dict(ok=True, elevated=bool(ping.get("selfElevated")))
                 self.close()
 
@@ -405,53 +481,147 @@ class _ElevatedHelperSession:
                     try:
                         meta = json.loads(port_file.read_text(encoding="utf-8"))
                         if meta.get("port"):
-                            self._port = int(meta["port"])
-                            self._token = token
-                            self._port_file = port_file
+                            with self._state_lock:
+                                self._port = int(meta["port"])
+                                self._token = token
+                                self._port_file = port_file
+                                self._bound_session_id = str(session_id or "")
+                                self._bound_run_id = str(run_id or "")
                             return dict(ok=True, pid=meta.get("pid"), elevated=bool(meta.get("elevated")))
                     except (OSError, ValueError):
                         pass
                 time.sleep(0.1)
             return dict(ok=False, errorCode="uac_timeout", error="高权限助手未在规定时间内就绪")
 
-    def call(self, method: str, params: dict | None = None, *, timeout: float = 15.0) -> dict:
-        if not self.active():
+    def call(self, method: str, params: dict | None = None, *, timeout: float = 15.0, should_stop=None) -> dict:
+        if should_stop and should_stop():
+            self.close(shutdown_timeout=0.25)
+            return dict(
+                ok=False,
+                errorCode="cancelled",
+                status="stopped",
+                inputOccupied=False,
+                error="收到停止信号，已立即终止高权限桌面助手请求。",
+            )
+        with self._state_lock:
+            port = self._port
+            token = self._token
+        if port is None or not token:
             return dict(ok=False, errorCode="elevated_not_started", error="高权限助手尚未启动")
-        url = f"http://127.0.0.1:{self._port}/rpc"
-        req = urllib.request.Request(
-            url,
-            data=json.dumps({"method": method, "params": params or {}}, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json; charset=utf-8", "X-Modot-Helper-Token": self._token},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except Exception as exc:
-            self.close()
-            return dict(ok=False, errorCode="elevated_unreachable", error=f"高权限助手通信失败：{exc}")
 
-    def close(self) -> None:
-        if self._port and self._token:
+        payload = json.dumps({"method": method, "params": params or {}}, ensure_ascii=False).encode("utf-8")
+        result_box: list[dict | None] = [None]
+        err_box: list[Exception | None] = [None]
+        conn_box: list[http.client.HTTPConnection | None] = [None]
+        cancel_ev = threading.Event()
+        req_timeout = max(0.2, float(timeout))
+
+        def _io() -> None:
+            conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=req_timeout)
+            with self._state_lock:
+                if cancel_ev.is_set() or self._port != port:
+                    return
+                conn_box[0] = conn
+                self._active_conns.add(conn)
             try:
-                url = f"http://127.0.0.1:{self._port}/rpc"
-                req = urllib.request.Request(
-                    url,
-                    data=b'{"method":"shutdown"}',
-                    headers={"Content-Type": "application/json", "X-Modot-Helper-Token": self._token},
-                    method="POST",
+                conn.connect()
+                with self._state_lock:
+                    if cancel_ev.is_set() or self._port != port:
+                        self._abort_conn(conn)
+                        return
+                conn.request(
+                    "POST",
+                    "/rpc",
+                    body=payload,
+                    headers={
+                        "Content-Type": "application/json; charset=utf-8",
+                        "X-Modot-Helper-Token": token,
+                    },
                 )
-                urllib.request.urlopen(req, timeout=1.5).read()
-            except Exception:
-                pass
-        self._port = None
-        self._token = ""
-        if self._port_file:
+                resp = conn.getresponse()
+                raw = resp.read()
+                if resp.status != 200:
+                    err_box[0] = RuntimeError(f"HTTP {resp.status}")
+                    return
+                parsed = json.loads(raw.decode("utf-8"))
+                result_box[0] = parsed if isinstance(parsed, dict) else {"ok": False, "error": "回执格式无效"}
+            except Exception as exc:
+                err_box[0] = exc
+            finally:
+                with self._state_lock:
+                    self._active_conns.discard(conn)
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        worker = threading.Thread(target=_io, daemon=True)
+        worker.start()
+        deadline = time.monotonic() + req_timeout
+        while worker.is_alive():
+            if should_stop and should_stop():
+                cancel_ev.set()
+                self._abort_conn(conn_box[0])
+                self.close(shutdown_timeout=0.25)
+                self._abort_conn(conn_box[0])
+                worker.join(timeout=0.25)
+                return dict(
+                    ok=False,
+                    errorCode="cancelled",
+                    status="stopped",
+                    inputOccupied=False,
+                    error="收到停止信号，已立即终止高权限桌面助手请求。",
+                )
+            if time.monotonic() > deadline:
+                cancel_ev.set()
+                self._abort_conn(conn_box[0])
+                self.close(shutdown_timeout=0.25)
+                self._abort_conn(conn_box[0])
+                worker.join(timeout=0.25)
+                return dict(
+                    ok=False,
+                    errorCode="elevated_timeout",
+                    status="app_busy",
+                    inputOccupied=False,
+                    error="高权限桌面助手长时间无响应，已安全中止本次请求。",
+                )
+            worker.join(timeout=0.05)
+
+        if err_box[0] is not None:
+            if should_stop and should_stop():
+                self.close(shutdown_timeout=0.25)
+                return dict(
+                    ok=False,
+                    errorCode="cancelled",
+                    status="stopped",
+                    inputOccupied=False,
+                    error="收到停止信号，已立即终止高权限桌面助手请求。",
+                )
+            self.close(shutdown_timeout=0.25)
+            return dict(ok=False, errorCode="elevated_unreachable", error=f"高权限助手通信失败：{err_box[0]}")
+        return result_box[0] or dict(ok=False, errorCode="elevated_empty", error="高权限助手未返回回执")
+
+    def close(self, *, shutdown_timeout: float = 0.35) -> None:
+        with self._state_lock:
+            port = self._port
+            token = self._token
+            port_file = self._port_file
+            conns = list(self._active_conns)
+            self._active_conns.clear()
+            self._port = None
+            self._token = ""
+            self._port_file = None
+            self._bound_session_id = ""
+            self._bound_run_id = ""
+        for conn in conns:
+            self._abort_conn(conn)
+        if port is not None and token:
+            self._send_shutdown(port, token, timeout=shutdown_timeout)
+        if port_file:
             try:
-                self._port_file.unlink()
+                port_file.unlink()
             except OSError:
                 pass
-            self._port_file = None
 
 
 class HostDesktopBackend(DesktopBackend):
@@ -463,6 +633,8 @@ class HostDesktopBackend(DesktopBackend):
     def __init__(self, python_exe: str | None = None) -> None:
         self._helper = _StdioHelperProcess(python_exe=python_exe)
         self._elevated = _ElevatedHelperSession(python_exe=python_exe)
+        self._elev_lock = threading.Lock()
+        self._elevated_hwnds: set[int] = set()
 
     def available(self) -> bool:
         return sys.platform == "win32"
@@ -473,12 +645,77 @@ class HostDesktopBackend(DesktopBackend):
     def _parse_hwnd(self, target_id: str) -> int:
         return int(target_id.split("win:", 1)[1], 16)
 
-    def enable_elevated(self, should_stop=None) -> dict:
-        return self._elevated.start_via_uac(should_stop=should_stop)
+    def _is_hwnd_elevated(self, hwnd: int) -> bool | None:
+        """查询目标窗口所属进程是否运行在高完整性提权状态；无效或不可查时返回 None。"""
+        if sys.platform != "win32" or not hwnd:
+            return None
+        try:
+            import ctypes.wintypes as wt
+            u32 = ctypes.windll.user32
+            if not u32.IsWindow(wt.HWND(int(hwnd))):
+                return None
+            pid = wt.DWORD(0)
+            u32.GetWindowThreadProcessId(wt.HWND(int(hwnd)), ctypes.byref(pid))
+            if not pid.value:
+                return None
+            from .desktop_cu.win32_core import _is_process_elevated
+            return _is_process_elevated(int(pid.value))
+        except Exception:
+            return None
+
+    def mark_elevated_target(self, target_id_or_hwnd: str | int) -> None:
+        try:
+            hwnd = int(target_id_or_hwnd) if isinstance(target_id_or_hwnd, int) else self._parse_hwnd(str(target_id_or_hwnd))
+        except Exception:
+            return
+        if hwnd > 0:
+            with self._elev_lock:
+                self._elevated_hwnds.add(hwnd)
+
+    def _should_use_elevated(self, hwnd: int, *, explicit: bool = False) -> bool:
+        if not self._elevated.active():
+            return False
+        if not self._elevated.matches_current_turn():
+            self.close_elevated()
+            return False
+        if explicit:
+            return True
+        live_elev = self._is_hwnd_elevated(hwnd)
+        if live_elev is True:
+            with self._elev_lock:
+                self._elevated_hwnds.add(int(hwnd))
+            return True
+        if live_elev is False:
+            with self._elev_lock:
+                self._elevated_hwnds.discard(int(hwnd))
+            return False
+        with self._elev_lock:
+            return int(hwnd) in self._elevated_hwnds
+
+    def enable_elevated(self, should_stop=None, *, target_id: str = "", session_id: str = "", run_id: str = "") -> dict:
+        if not session_id or not run_id:
+            try:
+                from .tools import current_call
+                cur = current_call() or {}
+                if not session_id:
+                    session_id = str(cur.get("sessionId") or "")
+                if not run_id:
+                    run_id = str(cur.get("runId") or "")
+            except Exception:
+                pass
+        res = self._elevated.start_via_uac(should_stop=should_stop, session_id=session_id, run_id=run_id)
+        if res.get("ok") and target_id:
+            self.mark_elevated_target(target_id)
+        return res
+
+    def close_elevated(self) -> None:
+        with self._elev_lock:
+            self._elevated_hwnds.clear()
+        self._elevated.close()
 
     def _dispatch(self, method: str, params: dict, *, use_elevated: bool = False, timeout: float = 15.0, should_stop=None) -> dict:
         if use_elevated and self._elevated.active():
-            return self._elevated.call(method, params, timeout=timeout)
+            return self._elevated.call(method, params, timeout=timeout, should_stop=should_stop)
         return self._helper.call(method, params, timeout=timeout, should_stop=should_stop)
 
     def list_targets_with_status(self, query: str = "", include_minimized: bool = True, should_stop=None) -> tuple[list[dict], dict]:
@@ -500,9 +737,16 @@ class HostDesktopBackend(DesktopBackend):
                 supportedActions=supported_actions,
             )
         out = []
-        for item in res.get("targets") or []:
-            item["isolatedInput"] = False
-            out.append(item)
+        with self._elev_lock:
+            for item in res.get("targets") or []:
+                item["isolatedInput"] = False
+                hw = item.get("hwnd")
+                if hw:
+                    if item.get("elevated") is True:
+                        self._elevated_hwnds.add(int(hw))
+                    elif item.get("elevated") is False:
+                        self._elevated_hwnds.discard(int(hw))
+                out.append(item)
         total_visible = int(res.get("totalWindowCount") if res.get("totalWindowCount") is not None else len(out))
         st_name = (
             "ready" if out
@@ -542,7 +786,7 @@ class HostDesktopBackend(DesktopBackend):
         live_res = COOP.capture_window_live_frame(hwnd, max_width=int(max_width or 784))
         if live_res.get("ok") or live_res.get("errorCode") in {"window_closed", "window_minimized"}:
             return live_res
-        if self._elevated.active():
+        if self._should_use_elevated(hwnd):
             return self._elevated.call(
                 "capture_frame",
                 {"hwnd": hwnd, "max_width": int(max_width or 784)},
@@ -550,13 +794,26 @@ class HostDesktopBackend(DesktopBackend):
             )
         return live_res
 
+    def get_window_rect(self, target_id: str, *, should_stop=None) -> dict:
+        """轻量查询宿主机窗口尺寸与外框（不走 UIA 遍历、不写快照缓存）。"""
+        try:
+            hwnd = self._parse_hwnd(target_id)
+        except Exception:
+            return dict(ok=False, errorCode="invalid_target", error=f"无效的桌面窗口标识：{target_id}")
+        use_elev = self._should_use_elevated(hwnd)
+        res = self._dispatch("get_window_rect", {"hwnd": hwnd}, use_elevated=use_elev, timeout=4.0, should_stop=should_stop)
+        if isinstance(res, dict):
+            res.setdefault("targetId", target_id)
+            res.setdefault("executionBackend", self.name)
+        return res
+
     def restore_window(self, target_id: str, *, should_stop=None) -> dict:
         """还原处于最小化状态的宿主机 Windows 窗口（SW_RESTORE），不侵占键鼠。"""
         try:
             hwnd = self._parse_hwnd(target_id)
         except Exception:
             return dict(ok=False, errorCode="invalid_target", error=f"无效的桌面窗口标识：{target_id}")
-        use_elev = self._elevated.active()
+        use_elev = self._should_use_elevated(hwnd)
         res = self._dispatch("restore_window", {"hwnd": hwnd}, use_elevated=use_elev, timeout=6.0, should_stop=should_stop)
         if isinstance(res, dict):
             res.setdefault("targetId", target_id)
@@ -566,8 +823,8 @@ class HostDesktopBackend(DesktopBackend):
 
     def observe(self, target_id: str, **kwargs) -> dict:
         hwnd = self._parse_hwnd(target_id)
-        use_elev = bool(kwargs.get("use_elevated")) or self._elevated.active()
-        return self._dispatch(
+        use_elev = self._should_use_elevated(hwnd, explicit=bool(kwargs.get("use_elevated")))
+        res = self._dispatch(
             "observe_window",
             {
                 "hwnd": hwnd,
@@ -584,10 +841,18 @@ class HostDesktopBackend(DesktopBackend):
             timeout=float(kwargs.get("timeout") or 15.0),
             should_stop=kwargs.get("should_stop"),
         )
+        if isinstance(res, dict):
+            if res.get("elevated") is True or res.get("errorCode") == "elevated_target":
+                with self._elev_lock:
+                    self._elevated_hwnds.add(int(hwnd))
+            elif res.get("ok") and res.get("elevated") is False:
+                with self._elev_lock:
+                    self._elevated_hwnds.discard(int(hwnd))
+        return res
 
     def act(self, target_id: str, **kwargs) -> dict:
         hwnd = self._parse_hwnd(target_id)
-        use_elev = bool(kwargs.get("use_elevated")) or self._elevated.active()
+        use_elev = self._should_use_elevated(hwnd, explicit=bool(kwargs.get("use_elevated")))
         action_l = str(kwargs.get("action") or "").strip().lower()
         coop_on = bool(kwargs.get("cooperative", True))
         coop_extra = {
@@ -695,7 +960,7 @@ class HostDesktopBackend(DesktopBackend):
         )
 
     def close(self) -> None:
-        self._elevated.close()
+        self.close_elevated()
         self._helper.kill()
 
     def shutdown(self) -> None:
@@ -753,6 +1018,17 @@ def clear_all_focus(*, exclude_backend: DesktopBackend | None = None) -> None:
                 backend.focus("", {"clear": True})
         except Exception:
             pass
+
+
+def close_elevated() -> None:
+    """幂等关闭所有后端持有的本轮临时 UAC 提权助手，不杀死普通权限主助手。"""
+    for backend in all_backends():
+        fn = getattr(backend, "close_elevated", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
 
 
 def shutdown_all() -> None:

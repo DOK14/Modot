@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+"""Unit and negative mutation tests for tools/ci_check.py (runs strictly in TemporaryDirectory)."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tools import ci_check
+
+
+def _git_exe() -> str:
+    return ci_check._resolve_git_exe()
+
+
+def _init_git_repo(root: Path) -> None:
+    git = _git_exe()
+    env = ci_check._make_subprocess_env(root)
+    for args in (
+        ["init"],
+        ["config", "user.name", "CI Test"],
+        ["config", "user.email", "ci-test@example.invalid"],
+    ):
+        subprocess.run([git, *args], cwd=str(root), env=env, check=True, capture_output=True)
+
+
+def _git_add_all(root: Path) -> None:
+    git = _git_exe()
+    env = ci_check._make_subprocess_env(root)
+    subprocess.run([git, "add", "-A"], cwd=str(root), env=env, check=True, capture_output=True)
+
+
+def _run_ci_cli(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    env = ci_check._make_subprocess_env(cwd or REPO_ROOT)
+    return subprocess.run(
+        [sys.executable, "-B", str(REPO_ROOT / "tools" / "ci_check.py"), *args],
+        cwd=str(cwd or REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+    )
+
+
+def _build_minimal_release_repo(root: Path, *, include_ts_compiler: bool = False) -> None:
+    """Populate a self-contained minimal backend repo structure matching release-files.json."""
+    (root / "bin").mkdir(parents=True, exist_ok=True)
+    (root / "bin" / "__init__.py").write_text("", encoding="utf-8")
+    (root / "bin" / "server.py").write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "_atlas = str(Path(__file__).resolve().parents[1] / 'atlas-core')\n"
+        "if _atlas not in sys.path:\n"
+        "    sys.path.insert(0, _atlas)\n"
+        "def main():\n"
+        "    return 0\n",
+        encoding="utf-8",
+    )
+
+    (root / "loop").mkdir(parents=True, exist_ok=True)
+    (root / "loop" / "__init__.py").write_text("", encoding="utf-8")
+    backend_files = [
+        "bin/__init__.py",
+        "bin/server.py",
+        "loop/__init__.py",
+    ]
+    for mod in (*ci_check.CORE_VERIFY_LOOP_MODULES, "cli_engines"):
+        (root / "loop" / f"{mod}.py").write_text(f"MODULE_NAME = {mod!r}\n", encoding="utf-8")
+        backend_files.append(f"loop/{mod}.py")
+
+    atlas_pkg = root / "atlas-core" / "atlas_core"
+    atlas_pkg.mkdir(parents=True, exist_ok=True)
+    (atlas_pkg / "__init__.py").write_text("", encoding="utf-8")
+    backend_files.append("atlas-core/atlas_core/__init__.py")
+    for mod in ci_check.ATLAS_CORE_VERIFY_MODULES:
+        (atlas_pkg / f"{mod}.py").write_text(f"ATLAS_MOD = {mod!r}\n", encoding="utf-8")
+        backend_files.append(f"atlas-core/atlas_core/{mod}.py")
+    (atlas_pkg / "ts_extract.cjs").write_text("module.exports = {};\n", encoding="utf-8")
+    backend_files.append("atlas-core/atlas_core/ts_extract.cjs")
+
+    desktop_dir = root / "desktop"
+    (desktop_dir / "scripts").mkdir(parents=True, exist_ok=True)
+    (desktop_dir / "clihub").mkdir(parents=True, exist_ok=True)
+    (desktop_dir / "main.js").write_text("console.log('ok');\n", encoding="utf-8")
+    shutil.copy2(
+        REPO_ROOT / "desktop" / "scripts" / "verify-release-backend.cjs",
+        desktop_dir / "scripts" / "verify-release-backend.cjs",
+    )
+    (desktop_dir / "release-files.json").write_text(
+        json.dumps({"backend": backend_files, "desktop": ["main.js"]}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    (desktop_dir / "clihub" / "product.json").write_text(
+        json.dumps({"extraVerifyModules": ["cli_engines"]}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    if include_ts_compiler:
+        ts_dir = desktop_dir / "renderer-v2" / "node_modules" / "typescript"
+        for rel in ci_check.ATLAS_COMPILER_ASSETS:
+            target = ts_dir / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("// fixture\n", encoding="utf-8")
+
+
+class TestCiCheckNegativeAndPositive(unittest.TestCase):
+    # ------------------------------------------------------------------
+    # Test 1: Negative mutation — broken / drifted protocol check
+    # ------------------------------------------------------------------
+    def test_protocol_check_fails_on_drift_and_passes_when_synced(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ci-proto-") as td:
+            root = Path(td)
+            (root / "tools").mkdir(parents=True)
+            (root / "harness").mkdir(parents=True)
+            expected_file = root / "harness" / "workbench-v2.schema.json"
+            expected_content = '{"version": 2}\n'
+            expected_file.write_text(expected_content, encoding="utf-8")
+
+            # Fake protocol generator that checks freshness of workbench-v2.schema.json.
+            (root / "tools" / "generate_workbench_protocol.py").write_text(
+                "import sys\n"
+                "from pathlib import Path\n"
+                "ROOT = Path(__file__).resolve().parents[1]\n"
+                "EXPECTED = '{\"version\": 2}\\n'\n"
+                "if '--check' in sys.argv:\n"
+                "    target = ROOT / 'harness' / 'workbench-v2.schema.json'\n"
+                "    if not target.exists() or target.read_text(encoding='utf-8') != EXPECTED:\n"
+                "        raise SystemExit('Generated protocol out of date: harness/workbench-v2.schema.json')\n",
+                encoding="utf-8",
+            )
+
+            ok_proc = _run_ci_cli("--repo-root", str(root), "--protocol")
+            self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
+            self.assertIn("[PASS] protocol", ok_proc.stdout)
+
+            # Mutate generated schema so it drifts out of sync -> must fail non-zero.
+            expected_file.write_text('{"version": 999, "drifted": true}\n', encoding="utf-8")
+            bad_proc = _run_ci_cli("--repo-root", str(root), "--protocol")
+            self.assertNotEqual(bad_proc.returncode, 0)
+            self.assertIn("[FAIL] protocol", bad_proc.stdout)
+            self.assertIn("out of date", bad_proc.stdout)
+
+    # ------------------------------------------------------------------
+    # Test 2: Negative mutation — privacy / personal-path / token / private-term
+    # ------------------------------------------------------------------
+    def test_privacy_check_catches_paths_tokens_and_private_terms(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ci-priv-") as td:
+            root = Path(td)
+            _init_git_repo(root)
+            (root / "loop").mkdir(parents=True)
+            (root / "docs").mkdir(parents=True)
+            (root / "tools").mkdir(parents=True)
+
+            # Clean baseline repo must pass.
+            (root / "loop" / "clean.py").write_text("VALUE = 'hello world'\n", encoding="utf-8")
+            (root / "tools" / "test_synthetic.py").write_text(
+                "SAMPLE_PATH = '/" + "Us" + "ers" + "/dev/repo'\n"
+                "SAMPLE_KEY = '" + "sk" + "-fake-local-test-1234567890'\n",
+                encoding="utf-8",
+            )
+            _git_add_all(root)
+
+            clean_proc = _run_ci_cli("--repo-root", str(root), "--privacy")
+            self.assertEqual(clean_proc.returncode, 0, clean_proc.stdout + clean_proc.stderr)
+            self.assertIn("[PASS] privacy", clean_proc.stdout)
+
+            # Inject 4 distinct leaks dynamically (so this test file stays 100% clean).
+            win_leak = "C:\\" + "Us" + "ers" + "\\realperson99\\Documents\\secret.txt"
+            mac_leak = "/" + "Us" + "ers" + "/realperson99/Desktop/notes.txt"
+            sk_leak = "sk" + "-proj-Kx9mPq2vRt8wLz4nYb6cJf3hDs7gVa1e"
+            gh_leak = "gh" + "p_Kx9mPq2vRt8wLz4nYb6cJf3hDs7gVa1e"
+            google_leak = "AI" + "za" + "SyB9xK3mPq2vRt8wLz4nYb6cJf3hDs7gVa1"
+            term_leak = base64.b64decode(b"YnVkZHltaXg=").decode("utf-8")
+
+            (root / "loop" / "leak_paths.py").write_text(
+                f"A = {win_leak!r}\nB = {mac_leak!r}\n",
+                encoding="utf-8",
+            )
+            (root / "docs" / "leak_tokens.md").write_text(
+                f"line1\nkey1 = {sk_leak}\nkey2 = {gh_leak}\nkey3 = {google_leak}\n",
+                encoding="utf-8",
+            )
+            (root / "loop" / "leak_term.py").write_text(
+                f"PRODUCT = {term_leak!r}\n",
+                encoding="utf-8",
+            )
+            _git_add_all(root)
+
+            json_out = root / "privacy-report.json"
+            bad_proc = _run_ci_cli(
+                "--repo-root", str(root),
+                "--privacy",
+                "--json-out", str(json_out),
+            )
+            self.assertNotEqual(bad_proc.returncode, 0)
+            self.assertIn("[FAIL] privacy", bad_proc.stdout)
+            self.assertIn("loop/leak_paths.py:1:", bad_proc.stdout)
+            self.assertIn("loop/leak_paths.py:2:", bad_proc.stdout)
+            self.assertIn("docs/leak_tokens.md:2:", bad_proc.stdout)
+            self.assertIn("docs/leak_tokens.md:3:", bad_proc.stdout)
+            self.assertIn("docs/leak_tokens.md:4:", bad_proc.stdout)
+            self.assertIn("loop/leak_term.py:1:", bad_proc.stdout)
+
+            # Raw secret values must NOT be echoed into stdout or JSON report.
+            self.assertNotIn(sk_leak, bad_proc.stdout)
+            self.assertNotIn(gh_leak, bad_proc.stdout)
+            self.assertNotIn(google_leak, bad_proc.stdout)
+
+            report = json.loads(json_out.read_text(encoding="utf-8"))
+            self.assertFalse(report["ok"])
+            self.assertFalse(report["gates"]["privacy"]["ok"])
+            rules_hit = {v["rule"] for v in report["gates"]["privacy"]["violations"]}
+            self.assertTrue(
+                {"personal_path_win", "personal_path_mac", "secret_sk", "secret_gh", "secret_google", "private_term"}
+                .issubset(rules_hit),
+                rules_hit,
+            )
+
+    # ------------------------------------------------------------------
+    # Test 3: Negative mutation — compiled-dir .py leak & missing backend module
+    # ------------------------------------------------------------------
+    def test_release_verify_fails_on_leaked_py_and_missing_backend_module(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ci-rel-") as td:
+            root = Path(td) / "repo"
+            compiled = Path(td) / "compiled"
+            _build_minimal_release_repo(root, include_ts_compiler=True)
+            compiled.mkdir(parents=True)
+
+            # Create a clean compiled-dir with binary + valid core-manifest.json.
+            bin_name = "harness-core.exe" if sys.platform == "win32" else "harness-core"
+            bin_path = compiled / bin_name
+            bin_bytes = b"MODOT_COMPILED_BINARY_FIXTURE"
+            bin_path.write_bytes(bin_bytes)
+            bin_sha = hashlib.sha256(bin_bytes).hexdigest()
+            (compiled / "harness").mkdir()
+            (compiled / "harness" / "charter.json").write_text("{}\n", encoding="utf-8")
+            (compiled / "core-manifest.json").write_text(
+                json.dumps({
+                    "format": 1,
+                    "binary": bin_name,
+                    "binarySha256": bin_sha,
+                    "entrypoints": ["server"],
+                }),
+                encoding="utf-8",
+            )
+
+            # Clean repo + clean compiled-dir must pass.
+            ok_proc = _run_ci_cli(
+                "--repo-root", str(root),
+                "--release-verify",
+                "--compiled-dir", str(compiled),
+            )
+            self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
+            self.assertIn("[PASS] release_verify", ok_proc.stdout)
+
+            # Mutation A: leak a .py source file into compiled-dir -> must fail non-zero.
+            leaked_py = compiled / "loop" / "secret_source.py"
+            leaked_py.parent.mkdir(parents=True, exist_ok=True)
+            leaked_py.write_text("SECRET = 1\n", encoding="utf-8")
+            leak_proc = _run_ci_cli(
+                "--repo-root", str(root),
+                "--release-verify",
+                "--compiled-dir", str(compiled),
+            )
+            self.assertNotEqual(leak_proc.returncode, 0)
+            self.assertIn("[FAIL] release_verify", leak_proc.stdout)
+            self.assertIn("loop/secret_source.py", leak_proc.stdout)
+
+            # Remove leaked .py, verify SHA mismatch is also caught.
+            leaked_py.unlink()
+            bin_path.write_bytes(b"TAMPERED_BINARY")
+            sha_proc = _run_ci_cli(
+                "--repo-root", str(root),
+                "--release-verify",
+                "--compiled-dir", str(compiled),
+            )
+            self.assertNotEqual(sha_proc.returncode, 0)
+            self.assertIn("binarySha256 mismatch", sha_proc.stdout)
+
+            # Restore binary, then Mutation B: delete a required backend module -> must fail non-zero.
+            bin_path.write_bytes(bin_bytes)
+            (root / "loop" / "turn_rewind.py").unlink()
+            missing_proc = _run_ci_cli(
+                "--repo-root", str(root),
+                "--release-verify",
+            )
+            self.assertNotEqual(missing_proc.returncode, 0)
+            self.assertIn("[FAIL] release_verify", missing_proc.stdout)
+            self.assertIn("loop/turn_rewind.py", missing_proc.stdout)
+
+    # ------------------------------------------------------------------
+    # Test 4: Positive — deterministic shards cover 100% with 0 overlap + JSON P95
+    # ------------------------------------------------------------------
+    def test_sharding_full_coverage_zero_overlap_and_json_p95(self) -> None:
+        # 4a. Verify deterministic partitioning over real repository modules.
+        real_modules = ci_check.discover_test_modules(REPO_ROOT)
+        self.assertGreater(len(real_modules), 50)
+        self.assertNotIn("tools.test_receipt_live", real_modules)
+        self.assertFalse(any(m.split(".")[-1].startswith("verify_") for m in real_modules))
+
+        real_shards = [ci_check.select_shard(real_modules, k, 3) for k in (1, 2, 3)]
+        union_real: list[str] = []
+        for s in real_shards:
+            union_real.extend(s)
+        self.assertEqual(sorted(union_real), sorted(real_modules))
+        self.assertEqual(len(union_real), len(set(union_real)))
+        self.assertEqual(set(real_shards[0]) & set(real_shards[1]), set())
+        self.assertEqual(set(real_shards[1]) & set(real_shards[2]), set())
+        self.assertEqual(set(real_shards[0]) & set(real_shards[2]), set())
+
+        # 4b. End-to-end execution across 3 shards in an isolated TemporaryDirectory.
+        with tempfile.TemporaryDirectory(prefix="ci-shards-") as td:
+            root = Path(td)
+            (root / "tests").mkdir()
+            (root / "tools").mkdir()
+
+            # Add 7 automated test modules across tests/ and tools/ plus 2 excluded manual scripts.
+            expected_modules = []
+            for idx in range(1, 5):
+                mod_file = root / "tools" / f"test_mod_{idx}.py"
+                mod_file.write_text(
+                    "import os, time, unittest\n"
+                    f"class T{idx}(unittest.TestCase):\n"
+                    "    def test_env_and_timing(self):\n"
+                    "        self.assertEqual(os.environ.get('GIT_CONFIG_COUNT'), '0')\n"
+                    "        self.assertEqual(os.environ.get('PYTHONUTF8'), '1')\n"
+                    "        self.assertEqual(os.environ.get('PYTHONDONTWRITEBYTECODE'), '1')\n"
+                    f"        time.sleep({0.005 * idx:.3f})\n",
+                    encoding="utf-8",
+                )
+                expected_modules.append(f"tools.test_mod_{idx}")
+            for idx in range(1, 4):
+                mod_file = root / "tests" / f"test_suite_{idx}.py"
+                mod_file.write_text(
+                    "import unittest\n"
+                    f"class S{idx}(unittest.TestCase):\n"
+                    "    def test_ok(self):\n"
+                    "        self.assertTrue(True)\n",
+                    encoding="utf-8",
+                )
+                expected_modules.append(f"tests.test_suite_{idx}")
+
+            # Manual scripts that MUST be excluded from discovery.
+            (root / "tools" / "verify_hardware_manual.py").write_text("raise RuntimeError('must not run')\n", encoding="utf-8")
+            (root / "tools" / "test_external_live.py").write_text("raise RuntimeError('must not run')\n", encoding="utf-8")
+
+            seen_modules: list[str] = []
+            for k in (1, 2, 3):
+                out_json = root / f"shard_{k}.json"
+                proc = _run_ci_cli(
+                    "--repo-root", str(root),
+                    "--tests",
+                    "--shard", f"{k}/3",
+                    "--durations", "5",
+                    "--json-out", str(out_json),
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("[PASS] tests", proc.stdout)
+                self.assertIn("p95=", proc.stdout)
+
+                data = json.loads(out_json.read_text(encoding="utf-8"))
+                self.assertTrue(data["ok"])
+                tgate = data["gates"]["tests"]
+                self.assertEqual(tgate["shard"], f"{k}/3")
+                self.assertEqual(tgate["totalDiscoveredModules"], len(expected_modules))
+                self.assertGreaterEqual(tgate["durations"]["p95Sec"], 0.0)
+                self.assertGreaterEqual(tgate["durations"]["maxSec"], tgate["durations"]["p95Sec"])
+                self.assertGreater(len(tgate["durations"]["slowest"]), 0)
+                seen_modules.extend(tgate["selectedModules"])
+
+            self.assertEqual(sorted(seen_modules), sorted(expected_modules))
+            self.assertEqual(len(seen_modules), len(set(seen_modules)))
+
+            # Invalid shard specification must exit non-zero (code 2).
+            bad_shard = _run_ci_cli("--repo-root", str(root), "--tests", "--shard", "4/3")
+            self.assertEqual(bad_shard.returncode, 2)
+
+    # ------------------------------------------------------------------
+    # Test 5: Sanitized CI workflow syntax & self-privacy hygiene
+    # ------------------------------------------------------------------
+    def test_github_workflow_yaml_and_self_privacy_hygiene(self) -> None:
+        wf_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+        self.assertTrue(wf_path.is_file(), "Missing .github/workflows/ci.yml")
+        text = wf_path.read_text(encoding="utf-8")
+        try:
+            import yaml  # type: ignore
+        except ImportError:
+            yaml = None
+        if yaml is not None:
+            parsed = yaml.safe_load(text)
+            self.assertIsInstance(parsed, dict)
+            triggers = parsed.get("on") or parsed.get(True)
+            self.assertIsInstance(triggers, dict)
+            for key in ("push", "pull_request", "workflow_dispatch"):
+                self.assertIn(key, triggers)
+            jobs = parsed.get("jobs") or {}
+            for job_name in ("protocol-and-privacy", "frontend", "python-tests"):
+                self.assertIn(job_name, jobs)
+            shards = jobs["python-tests"]["strategy"]["matrix"]["shard"]
+            self.assertEqual(shards, ["1/3", "2/3", "3/3"])
+            oses = jobs["python-tests"]["strategy"]["matrix"]["os"]
+            self.assertEqual(oses, ["windows", "macos"])
+
+        # Confirm our own newly created CI files pass --privacy with zero violations.
+        with tempfile.TemporaryDirectory(prefix="ci-self-priv-") as td:
+            root = Path(td)
+            _init_git_repo(root)
+            for rel in (
+                "tools/ci_check.py",
+                "tools/test_ci_check.py",
+                ".github/workflows/ci.yml",
+            ):
+                dst = root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPO_ROOT / rel, dst)
+            _git_add_all(root)
+            res = ci_check.check_privacy(root)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["filesScanned"], 3)
+            self.assertEqual(res["violations"], [])
+
+    # ------------------------------------------------------------------
+    # Test 6: Negative test for --tests failure reporting & --compiled-dir .pyc/.map
+    # ------------------------------------------------------------------
+    def test_failing_unit_test_and_compiled_map_leak_fail_nonzero(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ci-neg-extra-") as td:
+            root = Path(td) / "repo"
+            (root / "tools").mkdir(parents=True)
+            (root / "tools" / "test_boom.py").write_text(
+                "import unittest\n"
+                "class Boom(unittest.TestCase):\n"
+                "    def test_fail(self):\n"
+                "        self.assertEqual(1, 2)\n",
+                encoding="utf-8",
+            )
+            json_out = Path(td) / "fail_report.json"
+            proc = _run_ci_cli(
+                "--repo-root", str(root),
+                "--tests",
+                "--shard", "1/1",
+                "--durations", "5",
+                "--json-out", str(json_out),
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("[FAIL] tests", proc.stdout)
+            report = json.loads(json_out.read_text(encoding="utf-8"))
+            self.assertFalse(report["ok"])
+            self.assertEqual(report["gates"]["tests"]["failedModules"], ["tools.test_boom"])
+            self.assertEqual(report["gates"]["tests"]["counts"]["fail"], 1)
+
+            # Verify .map / .pyc / __pycache__ leaks in --compiled-dir are caught.
+            compiled = Path(td) / "compiled"
+            compiled.mkdir()
+            (compiled / "harness-core.exe").write_bytes(b"BIN")
+            (compiled / "bundle.js.map").write_text("{}", encoding="utf-8")
+            (compiled / "__pycache__").mkdir()
+            (compiled / "__pycache__" / "mod.pyc").write_bytes(b"PYC")
+            res = ci_check._verify_compiled_dir(compiled)
+            self.assertFalse(res["ok"])
+            self.assertIn("bundle.js.map", res["leakedFiles"])
+            self.assertIn("__pycache__/", res["leakedFiles"])
+            self.assertIn("__pycache__/mod.pyc", res["leakedFiles"])
+
+
+if __name__ == "__main__":
+    unittest.main()
