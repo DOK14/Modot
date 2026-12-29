@@ -949,12 +949,16 @@ class AtlasSidecarTests(ConversationFixture, unittest.TestCase):
             def close(self):
                 self.release.set()
 
+        from types import SimpleNamespace
         stream = StalledStream()
         client = prov.OpenAICompatProvider(base_url="https://example.invalid/v1", api_key="dummy", model="m")
         client.stream_idle_timeout = 0.25
         client._opener = type("O", (), {"open": lambda self, req, timeout: stream})()
+        req = SimpleNamespace()
         with self.assertRaises(prov.ProviderError) as ctx:
-            list(client._iter_lines(object()))
+            for raw_line in client._iter_lines(req):
+                if b'"hi"' in raw_line:
+                    req._stream_progress.mark_progress()
         self.assertEqual(ctx.exception.kind, "incomplete_stream")
 
     def test_live_step_progress_and_global_activity_summary(self):

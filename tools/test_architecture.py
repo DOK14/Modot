@@ -295,9 +295,17 @@ class ArchitectureTests(unittest.TestCase):
             SV._run_pending(sid);SV._run_pending(sid)
             self.assertEqual(dispatch.call_count,1);interrupt.assert_not_called()
             self.assertEqual(operations.get(self.d,'pending-1')['state'],'completed')
+            # Already-terminal 'unknown' receipt must NOT be overwritten by _recover_pending(),
+            # while a 'processing' op with persisted claimed+result files IS recovered to 'completed'.
             operations.finish(self.d,'pending-1',202,{},'unknown')
-            SV._recover_pending()  # result was persisted before receipt update/crash
-            self.assertEqual(operations.get(self.d,'pending-1')['state'],'completed')
+            SV._recover_pending()
+            self.assertEqual(operations.get(self.d,'pending-1')['state'],'unknown')
+            operations.claim(self.d,'pending-1b','/say',{'text':'hello-rec'})
+            self.assertTrue(SV._save_pending(sid,'say',{'text':'hello-rec','_request_id':'pending-1b'}))
+            SV._claim_pending(sid)
+            SV.atomic_json(sid / SV.PENDING_RESULT, {'ok': True, 'code': 200, 'out': {'ok': True}})
+            SV._recover_pending()  # result was persisted while receipt was still processing
+            self.assertEqual(operations.get(self.d,'pending-1b')['state'],'completed')
             operations.claim(self.d,'pending-2','/say',{'text':'next'})
             self.assertTrue(SV._save_pending(sid,'say',{'text':'next','_request_id':'pending-2'}))
             SV._claim_pending(sid)

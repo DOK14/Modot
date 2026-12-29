@@ -160,10 +160,12 @@ class NativeChildTests(ConversationFixture, unittest.TestCase):
                 None, row['goal'], [('task',row['goal'])], None)
             self.assertIs(session.executor_core, entry.core)
             names = {schema['name'] for schema in registry.schemas()}
-            self.assertTrue({'use_tool_group','search_project_code','read_task_requirements','ask_human'} <= names)
+            self.assertTrue({'use_tool_group','search_project_code','ask_human'} <= names)
             self.assertTrue({'edit_project_file','run_project_check','record_working_summary'}.isdisjoint(names))
             token = set_call(dict(sessionId=child['id'],runId=session.run_id,actionId='b'*32,tool='use_tool_group'))
             try:
+                registry.get('use_tool_group')(dict(group='history'))
+                self.assertIn('read_task_requirements', {schema['name'] for schema in registry.schemas()})
                 registry.get('use_tool_group')(dict(group='verification'))
                 self.assertIn('inspect_delivery', {schema['name'] for schema in registry.schemas()})
                 for forbidden in ('create_subtask','prepare_subtask_integration','install_catalog_plugin'):

@@ -21,6 +21,7 @@ class AtlasPluginExportTests(unittest.TestCase):
         project, cache = lab / "project", lab / "cache"
         project.mkdir()
         (project / "app.py").write_text("def greet():\n    return 'hello'\n", encoding="utf-8")
+        subprocess.run([GIT, "init"], cwd=project, check=True, capture_output=True)
 
         def stage(host, *scope):
             out = lab / host

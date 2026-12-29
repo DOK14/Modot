@@ -76,6 +76,12 @@ class HistoryTests(ConversationFixture, unittest.TestCase):
                 dict(seq=2, act="say", role="executor", agent_id="child", text="C child")]
         rows.extend(dict(seq=i, act="agent_thought_chunk", text="C hidden") for i in range(3, 110))
         path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf8")
+        # 107 intermediate thought rows are skipped cleanly inside the 24x200 scan window without empty-page churn.
+        quick = read_dialogue(root, contains="C")
+        self.assertEqual([turn["text"] for turn in quick["turns"]], ["C = GitHub MCP"])
+        # Beyond the 24x200 scan window (4,900 intermediate rows), pagination returns hasMore=True and reaches seq=1.
+        rows.extend(dict(seq=i, act="agent_thought_chunk", text="C hidden") for i in range(110, 4910))
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf8")
         page = read_dialogue(root, contains="C")
         self.assertEqual(page["turns"], [])
         self.assertTrue(page["hasMore"])

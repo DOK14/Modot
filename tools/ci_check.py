@@ -236,11 +236,29 @@ def _resolve_node_exe() -> str | None:
     return shutil.which("node")
 
 
+def _resolve_sandbox_python_root() -> str | None:
+    """Resolve a valid Windows sandbox Python root (with python.exe & Lib/os.py) for isolated check tests."""
+    if sys.platform != "win32":
+        return None
+    seen: set[Path] = set()
+    for candidate in (Path(sys.executable).resolve().parent, Path(sys.base_prefix).resolve()):
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        if (candidate / "python.exe").is_file() and (candidate / "Lib" / "os.py").is_file():
+            return str(candidate)
+    return None
+
+
 def _make_subprocess_env(repo_root: Path | None = None, extra: dict[str, str] | None = None) -> dict[str, str]:
     env = dict(os.environ)
     env["GIT_CONFIG_COUNT"] = "0"
     env["PYTHONUTF8"] = "1"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if not env.get("HARNESS_SANDBOX_PYTHON_ROOT"):
+        sandbox_py = _resolve_sandbox_python_root()
+        if sandbox_py:
+            env["HARNESS_SANDBOX_PYTHON_ROOT"] = sandbox_py
     harness_git = env.get("HARNESS_GIT", "").strip()
     if harness_git and Path(harness_git).is_file():
         git_dir = str(Path(harness_git).resolve().parent)
@@ -498,13 +516,25 @@ def _percentile(sorted_values: list[float], pct: float) -> float:
     return sorted_values[lo] + (sorted_values[hi] - sorted_values[lo]) * frac
 
 
-def compute_duration_stats(records: list[dict[str, Any]], top_n: int = 15) -> dict[str, Any]:
+def compute_duration_stats(
+    records: list[dict[str, Any]],
+    top_n: int = 15,
+    slow_threshold: float = 10.0,
+) -> dict[str, Any]:
     durations = sorted(float(r.get("durationSec", 0.0)) for r in records)
     total = sum(durations)
     slowest = sorted(
         records,
         key=lambda r: (-float(r.get("durationSec", 0.0)), str(r.get("id", ""))),
     )[: max(0, int(top_n))]
+    threshold = float(slow_threshold)
+    if threshold > 0.0:
+        slow_items = sorted(
+            [r for r in records if float(r.get("durationSec", 0.0)) >= threshold],
+            key=lambda r: (-float(r.get("durationSec", 0.0)), str(r.get("id", ""))),
+        )
+    else:
+        slow_items = []
     return {
         "count": len(durations),
         "totalSec": round(total, 4),
@@ -512,6 +542,16 @@ def compute_duration_stats(records: list[dict[str, Any]], top_n: int = 15) -> di
         "p95Sec": round(_percentile(durations, 95.0), 4),
         "p99Sec": round(_percentile(durations, 99.0), 4),
         "maxSec": round(durations[-1] if durations else 0.0, 4),
+        "slowThresholdSec": round(threshold, 4),
+        "slowTestCount": len(slow_items),
+        "slowTests": [
+            {
+                "id": str(item.get("id", "")),
+                "status": str(item.get("status", "")),
+                "durationSec": round(float(item.get("durationSec", 0.0)), 4),
+            }
+            for item in slow_items
+        ],
         "slowest": [
             {
                 "id": str(item.get("id", "")),
@@ -678,6 +718,7 @@ def check_tests(
     shard_spec: str = "1/1",
     durations_top: int = 15,
     module_timeout: float = 300.0,
+    slow_threshold: float = 10.0,
 ) -> dict[str, Any]:
     started = time.perf_counter()
     shard_index, shard_total = parse_shard(shard_spec)
@@ -686,8 +727,14 @@ def check_tests(
 
     env = _make_subprocess_env(repo_root)
     existing_pp = env.get("PYTHONPATH", "")
-    repo_str = str(repo_root.resolve())
-    env["PYTHONPATH"] = repo_str if not existing_pp else (repo_str + os.pathsep + existing_pp)
+    extra_paths = [str(repo_root.resolve())]
+    for sub in ("atlas-core", "atlas-mcp"):
+        sub_dir = (repo_root / sub).resolve()
+        if sub_dir.is_dir():
+            extra_paths.append(str(sub_dir))
+    if existing_pp:
+        extra_paths.append(existing_pp)
+    env["PYTHONPATH"] = os.pathsep.join(extra_paths)
 
     module_results: list[dict[str, Any]] = []
     all_records: list[dict[str, Any]] = []
@@ -719,7 +766,7 @@ def check_tests(
                 "detail": rec.get("detail", ""),
             })
 
-    stats = compute_duration_stats(all_records, top_n=durations_top)
+    stats = compute_duration_stats(all_records, top_n=durations_top, slow_threshold=slow_threshold)
     duration = round(time.perf_counter() - started, 4)
     return {
         "ok": len(failed_modules) == 0,
@@ -730,6 +777,8 @@ def check_tests(
         "failedModules": failed_modules,
         "counts": status_counts,
         "failures": failures,
+        "slowThresholdSec": stats["slowThresholdSec"],
+        "slowTests": stats["slowTests"],
         "durations": stats,
         "modules": module_results,
         "durationSec": duration,
@@ -1194,11 +1243,18 @@ def _print_summary(report: dict[str, Any]) -> None:
                 f"pass={counts.get('pass', 0)} fail={counts.get('fail', 0)} "
                 f"error={counts.get('error', 0)} skip={counts.get('skip', 0)} timeout={counts.get('timeout', 0)}"
             )
+            slow_thr = float(durs.get("slowThresholdSec", 0.0) or 0.0)
+            slow_tests = durs.get("slowTests") or []
+            slow_suffix = f" slow(>={slow_thr:.2f}s)={len(slow_tests)}" if slow_thr > 0.0 else ""
             print(
                 f"  durations: count={durs.get('count', 0)} total={durs.get('totalSec', 0.0):.3f}s "
                 f"p50={durs.get('p50Sec', 0.0):.3f}s p95={durs.get('p95Sec', 0.0):.3f}s "
-                f"p99={durs.get('p99Sec', 0.0):.3f}s max={durs.get('maxSec', 0.0):.3f}s"
+                f"p99={durs.get('p99Sec', 0.0):.3f}s max={durs.get('maxSec', 0.0):.3f}s{slow_suffix}"
             )
+            if slow_tests:
+                print(f"  SLOW TESTS (>= {slow_thr:.2f}s): {len(slow_tests)} test(s):")
+                for item in slow_tests:
+                    print(f"    [SLOW] {item['durationSec']:8.3f}s  [{item['status']}]  {item['id']}")
             slowest = durs.get("slowest") or []
             if slowest:
                 print(f"  slowest {len(slowest)} test(s):")
@@ -1248,6 +1304,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tests", action="store_true", help="Run automated Python test suite")
     parser.add_argument("--shard", default="1/1", help="Shard spec K/N for --tests (e.g. 1/3)")
     parser.add_argument("--durations", type=int, default=15, help="Print slowest M tests and P95 summary")
+    parser.add_argument("--slow-threshold", type=float, default=10.0, help="Flag tests >= N seconds as slow (default: 10.0; <=0 disables)")
     parser.add_argument("--module-timeout", type=float, default=300.0, help="Per-module timeout seconds for --tests")
     parser.add_argument("--frontend", action="store_true", help="Run frontend Node CJS tests and tsc --noEmit")
     parser.add_argument("--release-verify", action="store_true", help="Run release backend manifest/import verifier")
@@ -1300,6 +1357,7 @@ def main(argv: list[str] | None = None) -> int:
             shard_spec=args.shard,
             durations_top=args.durations,
             module_timeout=args.module_timeout,
+            slow_threshold=args.slow_threshold,
         )
 
     overall_ok = all(bool(g.get("ok")) for g in gates.values())

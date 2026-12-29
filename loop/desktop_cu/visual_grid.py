@@ -7,12 +7,105 @@ import base64
 import re
 from typing import Any
 
-# 硬底线敏感窗口标题/进程特征（凭据管理器、密码库、私钥/钱包、隐私窗口），避免空查询暴露或 auto 档自动放行
+# 硬底线敏感窗口标题特征（密码管理、银行/支付/收银台、证券/券商、加密钱包、税务、SSH/VPN/安全弹窗、隐私窗口），
+# 避免空查询暴露或 auto 档自动放行。
 _SENSITIVE_WINDOW_HINTS = (
+    # 密码管理 / 凭据 / 验证器 / 钥匙串
     "credential manager", "凭据管理器", "1password", "bitwarden",
-    "keepass", "lastpass", "windows 安全中心", "user account control",
-    "keychain", "authenticator", "密码管理", "密码库", "metamask",
-    "ledger live", "trezor", "inprivate", "incognito", "无痕浏览", "隐私浏览",
+    "keepass", "keepassxc", "lastpass", "dashlane", "enpass", "nordpass",
+    "roboform", "proton pass", "keychain", "钥匙串", "authenticator", "身份验证器",
+    "authy", "yubico", "yubikey", "密码管理", "密码库", "口令管理", "密码保险箱",
+    "password vault", "hashicorp vault",
+    # 系统安全 / UAC / SSH / VPN / 证书安全弹窗
+    "windows 安全中心", "windows security", "user account control", "用户账户控制",
+    "证书管理", "certmgr", "本地安全策略", "ssh-agent", "passphrase", "pinentry",
+    "smart card", "智能卡", "安全密钥", "security key", "u盾", "网银助手", "安全控件",
+    "openvpn", "wireguard", "cisco anyconnect", "forticlient", "globalprotect",
+    "kleopatra", "pageant", "putty", "xshell", "securecrt", "mobaxterm", "termius",
+    # 银行 / 支付 / 收银台 / 转账
+    "网银", "网上银行", "手机银行", "个人银行", "企业银行", "银行",
+    "工商银行", "建设银行", "农业银行", "中国银行", "招商银行", "交通银行",
+    "邮储银行", "平安银行", "民生银行", "中信银行", "浦发银行", "兴业银行", "光大银行",
+    "支付宝", "微信支付", "云闪付", "收银台", "付款", "支付确认", "确认支付",
+    "转账", "汇款", "信用卡", "账单支付", "结算台", "订单支付",
+    "online banking", "internet banking", "mobile banking", "netbanking",
+    "bank of ", "chase bank", "citibank", "hsbc", "wells fargo", "barclays", "icbc",
+    "alipay", "wechat pay", "paypal", "stripe", "checkout", "payment",
+    "wire transfer", "ach transfer", "venmo", "cash app", "revolut",
+    # 证券 / 券商 / 股票期货交易
+    "证券", "券商", "炒股", "股票交易", "期货交易", "基金交易",
+    "同花顺", "东方财富", "通达信", "大智慧", "富途", "富途牛牛", "老虎证券",
+    "华泰证券", "中信证券", "国泰君安", "招商证券", "广发证券", "银河证券",
+    "海通证券", "中金财富", "平安证券", "银证转账", "委托下单",
+    "brokerage", "securities", "fidelity", "charles schwab", "schwab",
+    "vanguard", "etrade", "e*trade", "interactive brokers", "ibkr",
+    "robinhood", "td ameritrade", "thinkorswim", "webull", "moomoo", "futubull",
+    "tiger trade", "trading terminal",
+    # 加密钱包 / 交易所 / 私钥
+    "metamask", "ledger live", "trezor", "phantom wallet", "coinbase",
+    "binance", "okx", "bybit", "kraken", "bitget", "electrum", "exodus",
+    "trust wallet", "rabby", "imtoken", "tokenpocket", "keplr", "solflare",
+    "币安", "欧易", "火币", "加密钱包", "助记词", "冷钱包", "硬件钱包", "私钥",
+    # 税务 / 财务报税
+    "个人所得税", "自然人电子税务局", "电子税务局", "税务局", "报税",
+    "纳税申报", "发票平台", "金税", "税控", "财务系统", "出纳",
+    "turbotax", "h&r block", "taxact", "irs.gov", "tax filing", "tax return", "e-file",
+    # 隐私 / 无痕浏览
+    "inprivate", "incognito", "无痕浏览", "隐私浏览", "隐私窗口", "private browsing",
+)
+
+# 常见敏感应用可执行文件名（小写，含或不含 .exe 均可匹配）
+_SENSITIVE_EXE_STEMS = frozenset({
+    # 密码管理 / 验证器 / 安全工具
+    "1password", "bitwarden", "keepass", "keepassxc", "lastpass", "dashlane",
+    "enpass", "nordpass", "roboform", "authy", "yubiauth", "credwiz", "consent",
+    "kleopatra", "pinentry", "pinentry-qt", "pinentry-w32", "gpg", "gpg2",
+    # SSH / VPN 客户端
+    "putty", "pageant", "xshell", "securecrt", "mobaxterm", "finalshell", "termius",
+    "openvpn-gui", "openvpn", "wireguard", "vpnui", "forticlient", "pangpa",
+    # 金融 / 证券 / 支付 / 加密钱包 / 税务客户端
+    "alipay", "hexin", "tdxw", "eastmoney", "futunn", "moomoo", "tws", "thinkorswim",
+    "ledger live", "trezor suite", "electrum", "exodus", "etax", "its",
+})
+
+# 即时通讯与邮件应用特征（用于高风险发送/确认动作判定）
+_IM_TITLE_HINTS = (
+    "微信", "wechat", "weixin", "企业微信", "wecom", "wxwork",
+    "钉钉", "dingtalk", "飞书", "lark", "feishu",
+    "腾讯qq", "手机qq", "telegram", "slack", "discord",
+    "whatsapp", "microsoft teams", "outlook", "foxmail", "thunderbird",
+    "网易邮箱", "qq邮箱", "apple mail", "mail",
+)
+_IM_TITLE_WORD_RE = re.compile(r"(?:^|[\s\-_|/\\(\[\u3000])(?:qq|tim|teams|mail)(?:$|[\s\-_|/\\)\]\u3000])", re.IGNORECASE)
+_IM_EXE_STEMS = frozenset({
+    "wechat", "weixin", "wxwork", "wecom", "dingtalk", "feishu", "lark",
+    "qq", "qqnt", "tim", "telegram", "slack", "discord", "whatsapp",
+    "teams", "ms-teams", "outlook", "olk", "hxmail", "foxmail", "thunderbird",
+    "mailmaster", "mail",
+})
+
+# 外部窗口高风险语义控件文本特征（中文子串 + 英文词边界，避免误伤 Display/Ascending/Postpone 等普通标签）
+_HIGH_RISK_CONTROL_ZH = (
+    "发送", "发消息", "删除", "清空", "移除", "销毁",
+    "支付", "付款", "转账", "汇款", "下单", "购买",
+    "提交", "确认", "批准", "同意", "发布", "发表",
+    "覆盖", "注销", "卸载", "授权", "解锁",
+)
+_HIGH_RISK_CONTROL_EN_RE = re.compile(
+    r"\b(?:"
+    r"send|resend|delete|remove|erase|purge|clear\s+all|"
+    r"pay|payment|transfer|checkout|check\s*out|purchase|buy|place\s+order|wire|"
+    r"submit|confirm|approve|publish|post|overwrite|uninstall|authorize|authorise|unlock|"
+    r"destroy|wipe|revoke"
+    r")\b",
+    re.IGNORECASE,
+)
+_IM_EXTRA_CONTROL_ZH = ("回复", "转发", "撤回", "群发", "发红包")
+_IM_EXTRA_CONTROL_EN_RE = re.compile(r"\b(?:reply|forward|recall)\b", re.IGNORECASE)
+_SENSITIVE_INPUT_FIELD_ZH = ("密码", "口令", "支付密码", "交易密码", "验证码", "银行卡", "卡号", "转账金额", "支付金额", "私钥", "助记词")
+_SENSITIVE_INPUT_FIELD_EN_RE = re.compile(
+    r"\b(?:password|passphrase|passwd|pin|cvv|cvc|otp|card\s*number|account\s*number|private\s*key|seed\s*phrase)\b",
+    re.IGNORECASE,
 )
 
 _REDACTED_SENSITIVE_TITLE = "[已隐藏敏感窗口标题]"
@@ -281,9 +374,73 @@ def compute_diff_crop(
         return dict(ok=False, changed=False, reason=f"diff_error:{exc}")
 
 
-def _is_sensitive_window(title: str, app_name: str = "") -> bool:
-    blob = f"{title or ''} {app_name or ''}".lower()
+def _exe_stem(exe: str) -> str:
+    raw = str(exe or "").strip().replace("\\", "/")
+    if not raw:
+        return ""
+    name = raw.rsplit("/", 1)[-1].lower()
+    if name.endswith(".exe") or name.endswith(".app"):
+        name = name[:-4]
+    return name.strip()
+
+
+def is_sensitive_app_or_title(title: str = "", exe: str = "") -> bool:
+    """判定目标窗口标题或进程可执行名是否属于敏感场景（银行/支付/证券/加密钱包/密码管理/税务/SSH/VPN/安全弹窗/隐私窗口）。"""
+    stem = _exe_stem(exe)
+    if stem and stem in _SENSITIVE_EXE_STEMS:
+        return True
+    blob = f"{title or ''} {exe or ''}".lower()
+    if not blob.strip():
+        return False
     return any(hint in blob for hint in _SENSITIVE_WINDOW_HINTS)
+
+
+def _is_sensitive_window(title: str, exe: str = "", *, app_name: str = "") -> bool:
+    """向后兼容的敏感窗口判定入口（兼容位置参数 `exe`/`app_name` 及关键字参数）。"""
+    if is_sensitive_app_or_title(title, exe):
+        return True
+    if app_name and app_name != exe:
+        return is_sensitive_app_or_title(title, app_name)
+    return False
+
+
+def is_im_or_messaging_app(title: str = "", exe: str = "") -> bool:
+    """判定目标窗口是否属于即时通讯或邮件客户端（微信/企业微信/钉钉/飞书/QQ/Telegram/Slack/Discord/WhatsApp/Teams/Outlook/Mail）。"""
+    stem = _exe_stem(exe)
+    if stem and stem in _IM_EXE_STEMS:
+        return True
+    t = str(title or "").strip()
+    if not t:
+        return False
+    low = t.lower()
+    for hint in _IM_TITLE_HINTS:
+        if hint == "mail":
+            continue
+        if hint in low:
+            return True
+    return bool(_IM_TITLE_WORD_RE.search(t))
+
+
+def is_high_risk_control_label(text: str = "", *, is_im_app: bool = False, is_set_value: bool = False) -> bool:
+    """判定外部窗口控件名称/文本是否属于高风险操作（发送/删除/支付/提交/确认/发布/授权等）。"""
+    s = str(text or "").strip()
+    if not s:
+        return False
+    if any(kw in s for kw in _HIGH_RISK_CONTROL_ZH):
+        return True
+    if _HIGH_RISK_CONTROL_EN_RE.search(s):
+        return True
+    if is_im_app:
+        if any(kw in s for kw in _IM_EXTRA_CONTROL_ZH):
+            return True
+        if _IM_EXTRA_CONTROL_EN_RE.search(s):
+            return True
+    if is_set_value:
+        if any(kw in s for kw in _SENSITIVE_INPUT_FIELD_ZH):
+            return True
+        if _SENSITIVE_INPUT_FIELD_EN_RE.search(s):
+            return True
+    return False
 
 
 def _trim_empty_query_targets(targets: list[dict], query: str = "") -> tuple[list[dict], bool]:
@@ -302,7 +459,8 @@ def _trim_empty_query_targets(targets: list[dict], query: str = "") -> tuple[lis
         item = dict(raw)
         title = str(item.get("title") or "")
         app_name = str(item.get("appName") or "")
-        is_sensitive = _is_sensitive_window(title, app_name)
+        process_exe = str(item.get("processExe") or "")
+        is_sensitive = _is_sensitive_window(title, process_exe or app_name, app_name=app_name)
         if is_sensitive:
             item["sensitiveWindow"] = True
         if has_query or item.get("backend") != "host_desktop":

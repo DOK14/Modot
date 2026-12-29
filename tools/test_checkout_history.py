@@ -143,12 +143,12 @@ class CheckoutHistoryTests(ConversationFixture, TestCase):
         self.request(3, projects.snapshot(self.chat))
         self.event(seq=3, at=4, act='say', text='依据附加说明完成')
         self.choose('select', checkoutId=self.origin)
-        _, statements = task_handoff._prior_work(self.directory, 'arithmetic', 'previous', 'current')
+        _, statements, run_models, *_ = task_handoff._prior_work(self.directory, 'arithmetic', 'previous', 'current')
         facts = [dict(seq=1, runId='previous')]
-        before = list(task_handoff._progress(facts, statements, self.directory, self.workspace))
+        before = list(task_handoff._progress(facts, statements, run_models, self.directory, self.workspace))
         self.assertEqual(before, [dict(seq=3, 当时答复='依据附加说明完成'), dict(seq=2, 说明='已核对目录')])
         self.remove(used)
-        after = list(task_handoff._progress(facts, statements, self.directory, self.workspace))
+        after = list(task_handoff._progress(facts, statements, run_models, self.directory, self.workspace))
         self.assertEqual(after, [dict(seq=2, 说明='已核对目录')])
 
     def test_unverified_sources_use_the_request_at_reply_time(self):

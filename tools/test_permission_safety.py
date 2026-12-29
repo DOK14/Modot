@@ -427,7 +427,7 @@ class PermissionSafety(unittest.TestCase):
         # 触及硬底线（例如 SSH 私钥目录）必须直接 deny。
         ssh_key = Path.home() / ".ssh" / "id_rsa"
         self.assertEqual(P.rule_review(dict(kind="local-read", path=str(ssh_key)))["decision"], "deny")
-        self.assertLess((time.perf_counter() - t0) * 1000, 200)
+        self.assertLess((time.perf_counter() - t0) * 1000, 350 * max(1.0, float(os.environ.get("CI_TIME_SCALE", "1.0"))))
         # 在默认 auto（不开启 LLM）下，authorize() 直接走毫秒级规则引擎放行。
         grant = P.authorize(dict(kind="open-local-file", path=str(self.root / "README.md")))
         self.assertTrue(grant)

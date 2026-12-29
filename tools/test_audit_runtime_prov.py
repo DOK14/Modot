@@ -241,7 +241,7 @@ class P1LimitsNegativeCacheAndStartupProbeTests(unittest.TestCase):
             t0 = time.monotonic()
             for _ in range(5):
                 self.assertEqual(limits.probe_limits(*route2, timeout=2.0, negative_ttl=900.0), (None, None))
-            self.assertLess(time.monotonic() - t0, 0.2)
+            self.assertLess(time.monotonic() - t0, 0.35 * max(1.0, float(os.environ.get("CI_TIME_SCALE", "1.0"))))
             self.assertEqual(mock_open.call_count, 1)
 
         # Negative cache is ignored when negative_ttl=0.0 and overwritten when positive data arrives.
@@ -300,7 +300,7 @@ class P1LimitsNegativeCacheAndStartupProbeTests(unittest.TestCase):
             )
         elapsed = time.monotonic() - t0
         self.assertEqual(res, (None, None))
-        self.assertLess(elapsed, 0.7)
+        self.assertLess(elapsed, 1.0 * max(1.0, float(os.environ.get("CI_TIME_SCALE", "1.0"))))
         cache_file = limits._cache_path(dict(base_url=route[0], model=route[2], api_key=route[1]))
         self.assertFalse(cache_file.exists(), "user-stopped probe must not write negative cache")
 

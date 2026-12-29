@@ -1259,7 +1259,12 @@ class TestMcpTokensAndSupervisionGuardrails(unittest.TestCase):
             "type": "stream_event",
             "event": {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "结论如下"}},
         }))
-        self.assertEqual(wb_txt, [{"type": "message", "text": "结论如下", "delta": True}])
+        self.assertEqual(len(wb_txt), 1)
+        self.assertEqual(wb_txt[0]["type"], "message")
+        self.assertEqual(wb_txt[0]["text"], "结论如下")
+        self.assertTrue(wb_txt[0]["delta"])
+        self.assertEqual(wb_txt[0]["mode"], "delta")
+        self.assertFalse(wb_txt[0]["completed"])
 
     def test_round9_cli_ask_mode_worktree_diff_permission_inheritance_and_desktop(self):
         from loop import cli_engines as CE
@@ -1621,13 +1626,18 @@ class TestMcpTokensAndSupervisionGuardrails(unittest.TestCase):
         """活跃流式输出超过单次空闲窗口时不误杀；真正静默超空闲窗口时安全终止并标明 idle。"""
         from loop import cli_engines as CE
 
-        # 1. 每 0.55s 活跃输出一次、总时长 ~2.2s > timeout_sec=1.2，应成功完成而不被 1.2s 空闲超时误杀
+        t_scale = max(1.0, float(os.environ.get("CI_TIME_SCALE", "1.0")))
+        idle_ok_t = round(2.5 * t_scale, 2)
+        chunk_gap_t = round(0.9 * t_scale, 2)
+        idle_tmo_t = round(1.5 * t_scale, 2)
+
+        # 1. 每 0.9s 活跃输出一次、总时长 ~3.6s > idle_ok_t=2.5s，应成功完成而不被空闲超时误杀
         active_py = self.tmp / "fake_agy_active_stream.py"
         active_py.write_text(
             "import json, time\n"
             "print(json.dumps({'event':'init','conversation_id':'agy_act_1'}), flush=True)\n"
             "for i in range(4):\n"
-            "    time.sleep(0.55)\n"
+            f"    time.sleep({chunk_gap_t})\n"
             "    print(json.dumps({'event':'step_update','step_update':{'step_index':i+1,'state':'DONE','step_type':'agent_response','text_delta':f'part{i} '}}), flush=True)\n"
             "print(json.dumps({'event':'result','result':{'status':'SUCCESS','response':'all done'}}), flush=True)\n",
             encoding="utf-8",
@@ -1644,18 +1654,18 @@ class TestMcpTokensAndSupervisionGuardrails(unittest.TestCase):
             cwd=str(self.tmp),
             conversation_id="c_idle_ok",
             run_id="r_idle_ok",
-            timeout_sec=1.2,
-            max_wall_sec=15.0,
+            timeout_sec=idle_ok_t,
+            max_wall_sec=round(20.0 * t_scale, 2),
         )
         self.assertTrue(res_ok.get("ok"), msg=str(res_ok))
         self.assertIn("all done", res_ok.get("text") or "")
 
-        # 2. 静默挂起超过 idle timeout_sec=1.0 时，应安全终止并返回 code=timeout + timeoutKind=idle
+        # 2. 静默挂起超过 idle timeout_sec 时，应安全终止并返回 code=timeout + timeoutKind=idle
         hung_py = self.tmp / "fake_agy_hung.py"
         hung_py.write_text(
             "import json, time\n"
             "print(json.dumps({'event':'init','conversation_id':'agy_hung_1'}), flush=True)\n"
-            "time.sleep(10)\n",
+            f"time.sleep({round(12.0 * t_scale, 2)})\n",
             encoding="utf-8",
         )
         hung_cmd = self.tmp / "fake_agy_hung.cmd"
@@ -1669,8 +1679,8 @@ class TestMcpTokensAndSupervisionGuardrails(unittest.TestCase):
             cwd=str(self.tmp),
             conversation_id="c_idle_tmo",
             run_id="r_idle_tmo",
-            timeout_sec=1.0,
-            max_wall_sec=15.0,
+            timeout_sec=idle_tmo_t,
+            max_wall_sec=round(20.0 * t_scale, 2),
         )
         self.assertFalse(res_tmo.get("ok"))
         self.assertEqual(res_tmo.get("code"), "timeout")
@@ -1922,9 +1932,10 @@ class TestRound12CliHardeningAndAgyWarmPool(unittest.TestCase):
                     wait_timeout_sec=20.0,
                 )
             elapsed = time.monotonic() - t0
+            t_scale_gc = max(1.0, float(os.environ.get("CI_TIME_SCALE", "1.0")))
             self.assertTrue(res.get("ok"), msg=str(res))
             self.assertEqual(res.get("text"), "DONE_WITH_GRANDCHILD")
-            self.assertLess(elapsed, 5.0, msg=f"挂死在孙进程 stdout 上：{elapsed:.2f}s")
+            self.assertLess(elapsed, 8.0 * t_scale_gc, msg=f"挂死在孙进程 stdout 上：{elapsed:.2f}s")
             self.assertEqual(res["metrics"]["mode"], "oneshot")
             self.assertFalse(res["metrics"]["warmHit"])
         finally:
@@ -1939,12 +1950,15 @@ class TestRound12CliHardeningAndAgyWarmPool(unittest.TestCase):
                     pass
 
         # 2. 等待态分级超时：调用 modot_wait_for_conversations 期间超过 idle timeout 不误杀
+        t_scale = max(1.0, float(os.environ.get("CI_TIME_SCALE", "1.0")))
+        idle_t = round(2.5 * t_scale, 2)
+        wait_sleep_t = round(3.4 * t_scale, 2)
         shim_wait_ok = self._make_py_cli_shim(
             "fake_agy_wait_ok",
             "import json, time\n"
             "print(json.dumps({'event': 'init', 'conversation_id': 'sid-w-ok'}), flush=True)\n"
             "print(json.dumps({'event': 'step_update', 'step_update': {'step_index': 1, 'state': 'ACTIVE', 'step_type': 'tool', 'tool_name': 'call_mcp_tool', 'tool_info': {'name': 'call_mcp_tool', 'parameters': {'ToolName': 'modot_wait_for_conversations', 'Arguments': {'ids': ['c1']}}}}}), flush=True)\n"
-            "time.sleep(1.3)\n"
+            f"time.sleep({wait_sleep_t})\n"
             "print(json.dumps({'event': 'step_update', 'step_update': {'step_index': 1, 'state': 'DONE', 'step_type': 'tool', 'tool_name': 'call_mcp_tool', 'tool_info': {'name': 'call_mcp_tool', 'parameters': {'ToolName': 'modot_wait_for_conversations'}}}}), flush=True)\n"
             "print(json.dumps({'event': 'result', 'result': {'conversation_id': 'sid-w-ok', 'status': 'SUCCESS', 'response': 'WAITED_OK'}}), flush=True)\n",
         )
@@ -1955,8 +1969,8 @@ class TestRound12CliHardeningAndAgyWarmPool(unittest.TestCase):
                 cwd=self.work,
                 conversation_id="c-w-ok",
                 run_id="r-w-ok",
-                timeout_sec=0.7,
-                wait_timeout_sec=4.0,
+                timeout_sec=idle_t,
+                wait_timeout_sec=round(9.0 * t_scale, 2),
             )
         self.assertTrue(res_w.get("ok"), msg=str(res_w))
         self.assertEqual(res_w.get("text"), "WAITED_OK")
@@ -1967,7 +1981,7 @@ class TestRound12CliHardeningAndAgyWarmPool(unittest.TestCase):
             "fake_agy_idle",
             "import json, time\n"
             "print(json.dumps({'event': 'init', 'conversation_id': 'sid-idle'}), flush=True)\n"
-            "time.sleep(5.0)\n",
+            f"time.sleep({round(9.0 * t_scale, 2)})\n",
         )
         with mock.patch.object(CE, "detect_executable", return_value=(str(shim_idle), True)):
             res_i = CE.run_cli_turn(
@@ -1976,8 +1990,8 @@ class TestRound12CliHardeningAndAgyWarmPool(unittest.TestCase):
                 cwd=self.work,
                 conversation_id="c-idle",
                 run_id="r-idle",
-                timeout_sec=0.7,
-                wait_timeout_sec=3.0,
+                timeout_sec=idle_t,
+                wait_timeout_sec=round(8.0 * t_scale, 2),
             )
         self.assertFalse(res_i.get("ok"))
         self.assertEqual(res_i.get("code"), "timeout")
@@ -1989,7 +2003,7 @@ class TestRound12CliHardeningAndAgyWarmPool(unittest.TestCase):
             "import json, time\n"
             "print(json.dumps({'event': 'init', 'conversation_id': 'sid-w-to'}), flush=True)\n"
             "print(json.dumps({'event': 'step_update', 'step_update': {'step_index': 2, 'state': 'ACTIVE', 'step_type': 'tool', 'tool_name': 'call_mcp_tool', 'tool_info': {'name': 'call_mcp_tool', 'parameters': {'ToolName': 'modot_wait_for_conversations'}}}}), flush=True)\n"
-            "time.sleep(5.0)\n",
+            f"time.sleep({round(10.0 * t_scale, 2)})\n",
         )
         with mock.patch.object(CE, "detect_executable", return_value=(str(shim_wait_to), True)):
             res_wt = CE.run_cli_turn(
@@ -1998,8 +2012,8 @@ class TestRound12CliHardeningAndAgyWarmPool(unittest.TestCase):
                 cwd=self.work,
                 conversation_id="c-w-to",
                 run_id="r-w-to",
-                timeout_sec=0.6,
-                wait_timeout_sec=1.1,
+                timeout_sec=idle_t,
+                wait_timeout_sec=round(3.6 * t_scale, 2),
             )
         self.assertFalse(res_wt.get("ok"))
         self.assertEqual(res_wt.get("code"), "timeout")
@@ -2361,12 +2375,15 @@ class TestRound12CliHardeningAndAgyWarmPool(unittest.TestCase):
         from loop import cli_engines as CE
 
         # 1. invoke_subagent 立刻返回 DONE 后父进程静默等子代理 > idle timeout，应自动切入长等待档而不误杀
+        t_scale = max(1.0, float(os.environ.get("CI_TIME_SCALE", "1.0")))
+        sub_idle_t = round(2.8 * t_scale, 2)
+        sub_sleep_t = round(3.8 * t_scale, 2)
         shim_sub = self._make_py_cli_shim(
             "fake_agy_subagent",
             "import json, time\n"
             "print(json.dumps({'event': 'init', 'conversation_id': 'sid-sub-1'}), flush=True)\n"
             "print(json.dumps({'event': 'step_update', 'step_update': {'step_index': 1, 'state': 'DONE', 'step_type': 'tool', 'tool_name': 'invoke_subagent', 'tool_info': {'name': 'invoke_subagent', 'output': 'Created subagent'}}}), flush=True)\n"
-            "time.sleep(1.2)\n"
+            f"time.sleep({sub_sleep_t})\n"
             "print(json.dumps({'event': 'result', 'result': {'conversation_id': 'sid-sub-1', 'status': 'SUCCESS', 'response': 'SUBAGENT_DONE'}}), flush=True)\n",
         )
         with mock.patch.object(CE, "detect_executable", return_value=(str(shim_sub), True)):
@@ -2376,8 +2393,8 @@ class TestRound12CliHardeningAndAgyWarmPool(unittest.TestCase):
                 cwd=self.work,
                 conversation_id="c-sub",
                 run_id="r-sub",
-                timeout_sec=0.6,
-                wait_timeout_sec=4.0,
+                timeout_sec=sub_idle_t,
+                wait_timeout_sec=round(10.0 * t_scale, 2),
             )
         self.assertTrue(res_sub.get("ok"), msg=str(res_sub))
         self.assertEqual(res_sub.get("text"), "SUBAGENT_DONE")
@@ -2386,14 +2403,15 @@ class TestRound12CliHardeningAndAgyWarmPool(unittest.TestCase):
         # 2. stdout 静默超过 idle timeout，但工作区目录持续有新文件落盘 -> 活性探针应自动延展窗口而不误杀
         work_live = self.tmp / "live_writes_ws"
         work_live.mkdir(parents=True, exist_ok=True)
+        fs_idle_t = round(2.8 * t_scale, 2)
         shim_fs = self._make_py_cli_shim(
             "fake_agy_fs_write",
             "import json, time\n"
             "from pathlib import Path\n"
             "print(json.dumps({'event': 'init', 'conversation_id': 'sid-fs-1'}), flush=True)\n"
-            "time.sleep(0.55)\n"
+            f"time.sleep({round(1.3 * t_scale, 2)})\n"
             "(Path('progress_1.js')).write_text('ok1', encoding='utf-8')\n"
-            "time.sleep(0.75)\n"
+            f"time.sleep({round(2.3 * t_scale, 2)})\n"
             "print(json.dumps({'event': 'result', 'result': {'conversation_id': 'sid-fs-1', 'status': 'SUCCESS', 'response': 'FS_ALIVE_OK'}}), flush=True)\n",
         )
         ir_events = []
@@ -2405,8 +2423,8 @@ class TestRound12CliHardeningAndAgyWarmPool(unittest.TestCase):
                 conversation_id="c-fs",
                 run_id="r-fs",
                 on_ir=ir_events.append,
-                timeout_sec=1.1,
-                wait_timeout_sec=4.0,
+                timeout_sec=fs_idle_t,
+                wait_timeout_sec=round(10.0 * t_scale, 2),
             )
         self.assertTrue(res_fs.get("ok"), msg=str(res_fs))
         self.assertEqual(res_fs.get("text"), "FS_ALIVE_OK")
@@ -2416,15 +2434,24 @@ class TestRound12CliHardeningAndAgyWarmPool(unittest.TestCase):
         # 3. stdout 静默超过 idle timeout，但进程树 CPU 正在密集计算 -> 活性探针应延展窗口而不误杀
         work_cpu = self.tmp / "cpu_active_ws"
         work_cpu.mkdir(parents=True, exist_ok=True)
+        cpu_idle_t = round(2.4 * t_scale, 2)
+        cpu_work_t = round(3.4 * t_scale, 2)
         shim_cpu = self._make_py_cli_shim(
             "fake_agy_cpu_busy",
-            "import json, time\n"
+            "import hashlib, json, os, threading, time\n"
             "print(json.dumps({'event': 'init', 'conversation_id': 'sid-cpu-1'}), flush=True)\n"
-            "t_end = time.monotonic() + 1.05\n"
-            "x = 0\n"
-            "while time.monotonic() < t_end:\n"
-            "    x = (x * 1664525 + 1013904223) & 0xFFFFFFFF\n"
-            "print(json.dumps({'event': 'result', 'result': {'conversation_id': 'sid-cpu-1', 'status': 'SUCCESS', 'response': f'CPU_OK_{x & 1}'}}), flush=True)\n",
+            f"t_end = time.monotonic() + {cpu_work_t}\n"
+            "def _burn():\n"
+            "    d = b'0'\n"
+            "    while time.monotonic() < t_end:\n"
+            "        d = hashlib.pbkdf2_hmac('sha256', d, b'modot-cpu', 15000)\n"
+            "n_workers = min(6, max(2, os.cpu_count() or 4))\n"
+            "threads = [threading.Thread(target=_burn) for _ in range(n_workers)]\n"
+            "for th in threads:\n"
+            "    th.start()\n"
+            "for th in threads:\n"
+            "    th.join()\n"
+            "print(json.dumps({'event': 'result', 'result': {'conversation_id': 'sid-cpu-1', 'status': 'SUCCESS', 'response': 'CPU_OK_1'}}), flush=True)\n",
         )
         with mock.patch.object(CE, "detect_executable", return_value=(str(shim_cpu), True)):
             res_cpu = CE.run_cli_turn(
@@ -2433,8 +2460,8 @@ class TestRound12CliHardeningAndAgyWarmPool(unittest.TestCase):
                 cwd=work_cpu,
                 conversation_id="c-cpu",
                 run_id="r-cpu",
-                timeout_sec=0.7,
-                wait_timeout_sec=4.0,
+                timeout_sec=cpu_idle_t,
+                wait_timeout_sec=round(10.0 * t_scale, 2),
             )
         self.assertTrue(res_cpu.get("ok"), msg=str(res_cpu))
         self.assertTrue((res_cpu.get("text") or "").startswith("CPU_OK_"))

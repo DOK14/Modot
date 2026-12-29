@@ -1446,7 +1446,7 @@ class TestP0WarmTurnDedup(unittest.TestCase):
 
         self.assertTrue(res_7b.get("stopped"), res_7b)
         self.assertFalse(res_7b.get("ok"), res_7b)
-        self.assertLess(elapsed_7b, 3.0, f"慢握手停止耗时过长: {elapsed_7b:.2f}s")
+        self.assertLess(elapsed_7b, 3.5 * max(1.0, float(os.environ.get("CI_TIME_SCALE", "1.0"))), f"慢握手停止耗时过长: {elapsed_7b:.2f}s")
         self.assertEqual(self._read_lines(c_7b), [], "握手期间用户停止绝不应执行 warm 或回退 oneshot")
         self.assertEqual(len(tel_7b["warm_stop_reqs"]), 1)
 

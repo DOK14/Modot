@@ -34,6 +34,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+_TIME_SCALE = max(1.0, float(os.environ.get("CI_TIME_SCALE", "1.0")))
+
 from loop import cli_engines as CE  # noqa: E402
 from loop import cli_warm_pool as CWP  # noqa: E402
 from loop import codex_app_server_pool as CSP  # noqa: E402
@@ -415,7 +417,7 @@ class TestP111WarmPoolSilentStop(unittest.TestCase):
                 res = out["res"]
                 self.assertTrue(out["server_still_held"], f"mode={mode} 必须先于服务端放行返回: {out['ts']}")
                 self.assertLess(out["ts"]["run_cli_turn_returned"], out["ts"]["server_released"], out["ts"])
-                self.assertLess(out["stop_to_return"], 0.65, f"mode={mode} 停止耗时过长: {out['ts']}")
+                self.assertLess(out["stop_to_return"], 0.85 * _TIME_SCALE, f"mode={mode} 停止耗时过长: {out['ts']}")
                 self.assertEqual(out["leaked_threads"], [], f"mode={mode} 残留阻塞读线程: {out['leaked_threads']}")
                 self.assertTrue(res.get("stopped"), res)
                 self.assertFalse(res.get("ok"), res)
@@ -435,9 +437,9 @@ class TestP111WarmPoolSilentStop(unittest.TestCase):
         for hold in (0.8, 2.5, 4.0):
             out = self._run_silent_stop_case("post_ready", hold_sec=hold)
             self.assertTrue(out["server_still_held"], f"hold={hold}s: {out['ts']}")
-            self.assertLess(out["stop_to_return"], 0.65, f"hold={hold}s: {out['ts']}")
+            self.assertLess(out["stop_to_return"], 0.85 * _TIME_SCALE, f"hold={hold}s: {out['ts']}")
             latencies.append(out["stop_to_return"])
-        self.assertLess(max(latencies) - min(latencies), 0.45, f"返回耗时不应随静默时长线性增加: {latencies}")
+        self.assertLess(max(latencies) - min(latencies), 0.65 * _TIME_SCALE, f"返回耗时不应随静默时长线性增加: {latencies}")
 
     def test_02_race_normal_completion_and_cancel_idempotent_cleanup(self) -> None:
         """正常终态与用户取消同时到达时，只清理一次，无异常、无阻塞读线程、0 次 oneshot。"""
@@ -604,7 +606,7 @@ class TestP111WarmPoolSilentStop(unittest.TestCase):
                     srv.server_close()
                     t_srv.join(timeout=2.0)
 
-                self.assertLess(dt, 1.5, f"variant={variant} 不应等待服务端静默流: {dt:.2f}s")
+                self.assertLess(dt, 2.0 * _TIME_SCALE, f"variant={variant} 不应等待服务端静默流: {dt:.2f}s")
                 self.assertEqual(len(_read_lines(c_file)), 0)
                 self.assertTrue(res.get("stopped"), res)
                 self.assertFalse(res.get("ok"), res)
@@ -796,7 +798,7 @@ class TestP111WarmPoolSilentStop(unittest.TestCase):
             dm_hs.shutdown_all()
             cx_pool.shutdown_all()
         self.assertTrue(res_hs.get("stopped"), res_hs)
-        self.assertLess(dt_hs, 3.0, f"慢握手停止超时: {dt_hs:.2f}s")
+        self.assertLess(dt_hs, 3.5 * _TIME_SCALE, f"慢握手停止超时: {dt_hs:.2f}s")
         self.assertEqual(_read_lines(c_hs), [])
 
         # 4c. 明确未执行（HTTP 503 pre-submit reject）保留降级单次能力

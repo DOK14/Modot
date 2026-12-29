@@ -15,7 +15,10 @@ class ProjectDelivery(ConversationFixture, unittest.TestCase):
     grant = test_agent_code.AgentCodeTests.grant
 
     def execute(self, script, *, limit=0, offline=False, review=False, after_test=None, verifier=None):
+        from loop import permissions as PERM
         folder = self.setup_code()
+        cur_prof = PERM.profile(self.t['id'])
+        PERM.change_preset(dict(sandboxDraft=True, expectedRevision=cur_prof['revision']), session=self.t['id'])
         W.safe_git(self.ws, ['switch', '-C', 'master'])
         target = folder / 'new.txt'
         if script is not None:

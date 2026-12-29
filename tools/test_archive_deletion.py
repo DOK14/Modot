@@ -73,7 +73,8 @@ class ArchiveDeletionTests(ConversationFixture, unittest.TestCase):
         with patch.object(W.RT, "status", return_value={"active": True}):
             self.assertEqual(self.delete(ident)[1].get("code"), "active_run")
         W.change_registry(lambda data: data["threads"][ident].update(scheduledPlanId="plan"))
-        self.assertEqual(self.delete(ident)[1].get("code"), "schedule_history_managed")
+        with patch("loop.scheduled_tasks.plan_exists", return_value=True):
+            self.assertEqual(self.delete(ident)[1].get("code"), "schedule_history_managed")
         self.assertTrue(self.sv._resolve_sid(ident).exists())
 
     def test_reused_elevated_pid_with_access_denied_does_not_block_deletion(self):

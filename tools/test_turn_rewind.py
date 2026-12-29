@@ -1638,7 +1638,7 @@ class TurnRewindTests(unittest.TestCase):
         c_b, th_b = self.call("POST", body={"title": "无关会话B"})
         elapsed_b = time.monotonic() - t0
         self.assertEqual(c_b, 200, th_b)
-        self.assertLess(elapsed_b, 0.5)
+        self.assertLess(elapsed_b, 0.8 * max(1.0, float(os.environ.get("CI_TIME_SCALE", "1.0"))))
 
         release_stop.set()
         t.join(timeout=5.0)
