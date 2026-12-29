@@ -1,0 +1,18 @@
+{
+  "engine": "copilot",
+  "name": "08_unknown_error",
+  "description": "Unrecognized Copilot error format must classify as unknown (non-retryable)",
+  "cliVersion": "GitHub Copilot CLI 1.0.5",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"session.start\", \"sessionId\": \"cop-sess-unk\"}",
+    "{\"type\": \"error\", \"data\": {\"message\": \"COP-STRANGE-4040: unknown internal state machine symbol\"}}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "unknown",
+    "retryable": false,
+    "sessionId": "cop-sess-unk"
+  }
+}

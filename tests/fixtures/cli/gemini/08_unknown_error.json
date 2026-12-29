@@ -1,0 +1,18 @@
+{
+  "engine": "gemini",
+  "name": "08_unknown_error",
+  "description": "Unrecognized Gemini error format must classify as unknown (non-retryable)",
+  "cliVersion": "0.21.3",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"init\", \"session_id\": \"gem-sess-unk\"}",
+    "{\"type\": \"error\", \"message\": \"GEM-MYSTERY-19: unparsed wire token sequence\"}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "unknown",
+    "retryable": false,
+    "sessionId": "gem-sess-unk"
+  }
+}

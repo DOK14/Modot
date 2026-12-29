@@ -1,0 +1,16 @@
+{
+  "engine": "agy",
+  "name": "07_version_unsupported",
+  "description": "Outdated AGY CLI rejecting --no-server",
+  "cliVersion": "agy 0.0.3",
+  "exitCode": 2,
+  "stdoutLines": [],
+  "stderrLines": [
+    "Error: unknown flag '--no-server' (agy cli version 0.0.3 is below minimum)"
+  ],
+  "expected": {
+    "ok": false,
+    "failureCategory": "version_unsupported",
+    "retryable": false
+  }
+}

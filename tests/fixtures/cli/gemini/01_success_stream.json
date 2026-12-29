@@ -1,0 +1,26 @@
+{
+  "engine": "gemini",
+  "name": "01_success_stream",
+  "description": "Gemini CLI stream-json init, thought, tool_use/tool_result, streamed message, and stats result",
+  "cliVersion": "0.21.3",
+  "exitCode": 0,
+  "stdoutLines": [
+    "{\"type\": \"init\", \"session_id\": \"gem-sess-001\"}",
+    "{\"type\": \"thought\", \"delta\": true, \"content\": \"Analyzing config.\"}",
+    "{\"type\": \"tool_use\", \"tool_id\": \"gt-1\", \"tool_name\": \"read_file\", \"parameters\": {\"path\": \"config.json\"}}",
+    "{\"type\": \"tool_result\", \"tool_id\": \"gt-1\", \"status\": \"success\", \"output\": \"{}\"}",
+    "{\"type\": \"message\", \"role\": \"assistant\", \"delta\": true, \"content\": \"Config looks \"}",
+    "{\"type\": \"message\", \"role\": \"assistant\", \"delta\": true, \"content\": \"valid.\"}",
+    "{\"type\": \"result\", \"status\": \"success\", \"stats\": {\"input_tokens\": 350, \"output_tokens\": 18, \"cached\": 50}}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": true,
+    "failureCategory": null,
+    "retryable": false,
+    "sessionId": "gem-sess-001",
+    "textExact": "Config looks valid.",
+    "minSteps": 2,
+    "hasUsage": true
+  }
+}

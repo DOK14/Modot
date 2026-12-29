@@ -902,6 +902,8 @@ class HostDesktopBackend(DesktopBackend):
             obs_params["max_long_edge"] = int(kwargs["max_long_edge"])
         if kwargs.get("image_format") is not None:
             obs_params["image_format"] = str(kwargs["image_format"])
+        if kwargs.get("fresh"):
+            obs_params["fresh"] = True
         res = self._dispatch(
             "observe_window",
             obs_params,

@@ -1,0 +1,18 @@
+{
+  "engine": "kimi",
+  "name": "02_auth_expired",
+  "description": "Kimi CLI 401 invalid authentication",
+  "cliVersion": "kimi, version 0.18.0",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"init\", \"session_id\": \"km-sess-401\"}",
+    "{\"type\": \"error\", \"message\": \"401 Unauthorized: invalid authentication, please run kimi login\"}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "auth_expired",
+    "retryable": false,
+    "sessionId": "km-sess-401"
+  }
+}

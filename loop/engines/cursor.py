@@ -10,10 +10,11 @@ from typing import Any, Callable
 
 from .agy import prepare_workspace_json_overlay
 from .common import (
-    CliEngineAdapter, _DEFAULT_MODELS, _ce_attr, _classify_tool_kind,
+    CRASH_EXIT_CODES, CliEngineAdapter, FailureCategory, FailureRule,
+    _DEFAULT_MODELS, _ce_attr, _classify_tool_kind,
     _human_tool_title, _run_quick_cmd, _unwrap_nested_tool_call,
-    _wrap_windows_argv, ir_attention, ir_message, ir_session, ir_step,
-    ir_thought, ir_usage,
+    _wrap_windows_argv, failure_rule, ir_attention, ir_message, ir_session,
+    ir_step, ir_thought, ir_usage,
 )
 
 
@@ -21,6 +22,56 @@ class CursorAdapter(CliEngineAdapter):
     """Cursor 官方 Agent CLI（`agent` / `cursor-agent`；支持无头 stream-json、.cursor/mcp.json 清理与 --list-models）。"""
 
     engine_id = "cursor"
+    VERSION_ARGS: tuple[str, ...] = ("--version",)
+    MIN_CLI_VERSION: tuple[int, ...] = (0, 1, 0)
+    FAILURE_RULES: tuple[FailureRule, ...] = (
+        failure_rule(
+            "cursor_version_unsupported",
+            FailureCategory.VERSION_UNSUPPORTED,
+            r"\bunsupported\s+cursor(?:\s+agent)?\s+(?:cli\s+)?version\b",
+            r"\bunknown\s+(?:option|flag)\s+['\"`]?(?:--output-format|--approve-mcps|--trust)['\"`]?",
+            r"\bcursor(?:-agent)?\s+version\s+v?\d+\.\d+(?:\.\d+)?\s+is\s+(?:below|older|unsupported)",
+            reason="Cursor Agent CLI 版本过低，请升级官方 Cursor CLI",
+        ),
+        failure_rule(
+            "cursor_auth_expired",
+            FailureCategory.AUTH_EXPIRED,
+            r"\b(?:agent|cursor-agent)\s+login\b",
+            r"\bnot\s+logged\s+in\b|\bsession\s+expired\b",
+            r"(?:^|\b)401\b.{0,40}(?:unauthorized|authentication|expired)",
+            reason="Cursor CLI 登录态已过期，请运行 agent login 重新登录",
+        ),
+        failure_rule(
+            "cursor_quota_exhausted",
+            FailureCategory.QUOTA,
+            r"\bfast\s+requests?\s+(?:exhausted|limit\s+reached)\b",
+            r"\busage\s+limit\s+(?:reached|exceeded)\b|\bspending\s+cap\b|\bplan\s+limit\s+reached\b",
+            reason="Cursor 订阅快速请求或消费上限已耗尽",
+        ),
+        failure_rule(
+            "cursor_crash",
+            FailureCategory.CRASH,
+            r"\bjavascript\s+heap\s+out\s+of\s+memory\b",
+            r"\bsegmentation\s+fault\b|\bsigsegv\b|\bsigabrt\b",
+            exit_codes=CRASH_EXIT_CODES,
+            reason="Cursor CLI 进程发生异常崩溃",
+        ),
+        failure_rule(
+            "cursor_rate_limit",
+            FailureCategory.RATE_LIMIT,
+            r"(?:^|\b)(?:http[/\s]*)?429\b",
+            r"\btoo\s+many\s+requests\b|\brate\s+limit\b",
+            reason="Cursor 上游触发速率限制（429）",
+        ),
+        failure_rule(
+            "cursor_transient",
+            FailureCategory.TRANSIENT,
+            r"(?:^|\b)(?:http[/\s]*)?50[234]\b",
+            r"\bupstream\s+unavailable\b|\bsocket\s+hang\s+up\b",
+            r"\beconnreset\b|\bunexpected\s+eof\b",
+            reason="Cursor 上游服务或网络连接瞬态波动",
+        ),
+    )
 
     def __init__(self) -> None:
         self._streamed_text = False

@@ -1,0 +1,21 @@
+{
+  "engine": "agy",
+  "name": "03_quota_exceeded",
+  "description": "AGY 429 RESOURCE_EXHAUSTED with monthly spending cap must classify as quota (non-retryable)",
+  "cliVersion": "agy 1.4.0",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"event\": \"init\", \"conversation_id\": \"agy-conv-quota\"}",
+    "{\"event\": \"result\", \"result\": {\"conversation_id\": \"agy-conv-quota\", \"status\": \"ERROR\", \"error\": \"429 RESOURCE_EXHAUSTED: Your project has exceeded its monthly spending cap\"}}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "quota",
+    "retryable": false,
+    "sessionId": "agy-conv-quota",
+    "errorContains": [
+      "monthly spending cap"
+    ]
+  }
+}

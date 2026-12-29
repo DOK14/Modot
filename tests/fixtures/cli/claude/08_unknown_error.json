@@ -1,0 +1,18 @@
+{
+  "engine": "claude",
+  "name": "08_unknown_error",
+  "description": "Unrecognized Claude Code error payload must classify as unknown (non-retryable)",
+  "cliVersion": "2.1.12 (Claude Code)",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"system\", \"subtype\": \"init\", \"session_id\": \"cl-sess-unk\"}",
+    "{\"type\": \"result\", \"is_error\": true, \"error\": \"CLAUDE-STRANGE-88: malformed synthetic envelope\"}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "unknown",
+    "retryable": false,
+    "sessionId": "cl-sess-unk"
+  }
+}

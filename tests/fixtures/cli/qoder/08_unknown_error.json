@@ -1,0 +1,18 @@
+{
+  "engine": "qoder",
+  "name": "08_unknown_error",
+  "description": "Unrecognized Qoder error format must classify as unknown (non-retryable)",
+  "cliVersion": "qodercli version 0.8.0",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"init\", \"session_id\": \"qd-sess-unk\"}",
+    "{\"type\": \"error\", \"message\": \"QODER-ODD-919: unmapped experimental framing error\"}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "unknown",
+    "retryable": false,
+    "sessionId": "qd-sess-unk"
+  }
+}

@@ -190,6 +190,68 @@ UIA_SELECTION_ITEM_PATTERN_ID = 10010
 UIA_TEXT_PATTERN_ID = 10014
 UIA_TOGGLE_PATTERN_ID = 10015
 
+# UIA Property IDs（用于 CacheRequest 批量取属性与条件查找）
+UIA_RUNTIME_ID_PROPERTY_ID = 30000
+UIA_BOUNDING_RECTANGLE_PROPERTY_ID = 30001
+UIA_CONTROL_TYPE_PROPERTY_ID = 30003
+UIA_NAME_PROPERTY_ID = 30005
+UIA_IS_ENABLED_PROPERTY_ID = 30010
+UIA_AUTOMATION_ID_PROPERTY_ID = 30011
+UIA_IS_OFFSCREEN_PROPERTY_ID = 30022
+UIA_IS_EXPAND_COLLAPSE_PATTERN_AVAILABLE_PROPERTY_ID = 30028
+UIA_IS_INVOKE_PATTERN_AVAILABLE_PROPERTY_ID = 30031
+UIA_IS_SELECTION_ITEM_PATTERN_AVAILABLE_PROPERTY_ID = 30036
+UIA_IS_SCROLL_PATTERN_AVAILABLE_PROPERTY_ID = 30037
+UIA_IS_TOGGLE_PATTERN_AVAILABLE_PROPERTY_ID = 30041
+UIA_IS_VALUE_PATTERN_AVAILABLE_PROPERTY_ID = 30043
+UIA_VALUE_VALUE_PROPERTY_ID = 30045
+UIA_EXPAND_COLLAPSE_STATE_PROPERTY_ID = 30070
+UIA_SELECTION_ITEM_IS_SELECTED_PROPERTY_ID = 30079
+UIA_TOGGLE_STATE_PROPERTY_ID = 30086
+
+# UIA TreeScope 常量
+UIA_TREESCOPE_ELEMENT = 1
+UIA_TREESCOPE_CHILDREN = 2
+UIA_TREESCOPE_ELEMENT_AND_CHILDREN = 3
+UIA_TREESCOPE_DESCENDANTS = 4
+UIA_TREESCOPE_SUBTREE = 7
+
+# COM VARIANT 类型常量
+VT_EMPTY = 0
+VT_I4 = 3
+VT_BSTR = 8
+VT_BOOL = 11
+VT_ARRAY = 0x2000
+
+UIA_TOGGLE_STATES = {0: "off", 1: "on", 2: "indeterminate"}
+UIA_EXPAND_COLLAPSE_STATES = {0: "collapsed", 1: "expanded", 2: "partially_expanded", 3: "leaf_node"}
+
+UIA_BATCH_PATTERN_AVAIL_PROPS = (
+    ("Invoke", UIA_IS_INVOKE_PATTERN_AVAILABLE_PROPERTY_ID),
+    ("SelectionItem", UIA_IS_SELECTION_ITEM_PATTERN_AVAILABLE_PROPERTY_ID),
+    ("Value", UIA_IS_VALUE_PATTERN_AVAILABLE_PROPERTY_ID),
+    ("Toggle", UIA_IS_TOGGLE_PATTERN_AVAILABLE_PROPERTY_ID),
+    ("ExpandCollapse", UIA_IS_EXPAND_COLLAPSE_PATTERN_AVAILABLE_PROPERTY_ID),
+    ("Scroll", UIA_IS_SCROLL_PATTERN_AVAILABLE_PROPERTY_ID),
+)
+
+UIA_BATCH_CACHE_PROPERTY_IDS = (
+    UIA_RUNTIME_ID_PROPERTY_ID,
+    UIA_BOUNDING_RECTANGLE_PROPERTY_ID,
+    UIA_CONTROL_TYPE_PROPERTY_ID,
+    UIA_NAME_PROPERTY_ID,
+    UIA_IS_ENABLED_PROPERTY_ID,
+    UIA_AUTOMATION_ID_PROPERTY_ID,
+    UIA_IS_OFFSCREEN_PROPERTY_ID,
+    UIA_IS_EXPAND_COLLAPSE_PATTERN_AVAILABLE_PROPERTY_ID,
+    UIA_IS_INVOKE_PATTERN_AVAILABLE_PROPERTY_ID,
+    UIA_IS_SELECTION_ITEM_PATTERN_AVAILABLE_PROPERTY_ID,
+    UIA_IS_SCROLL_PATTERN_AVAILABLE_PROPERTY_ID,
+    UIA_IS_TOGGLE_PATTERN_AVAILABLE_PROPERTY_ID,
+    UIA_IS_VALUE_PATTERN_AVAILABLE_PROPERTY_ID,
+    UIA_VALUE_VALUE_PROPERTY_ID,
+)
+
 # UIA ControlType IDs -> 人类可读角色名
 UIA_CONTROL_TYPES = {
     50000: "Button", 50001: "Calendar", 50002: "CheckBox", 50003: "ComboBox",
@@ -203,6 +265,7 @@ UIA_CONTROL_TYPES = {
     50032: "Window", 50033: "Pane", 50034: "Header", 50035: "HeaderItem",
     50036: "Table", 50037: "TitleBar", 50038: "Separator",
 }
+UIA_ROLE_TO_CONTROL_TYPE = {v: k for k, v in UIA_CONTROL_TYPES.items()}
 
 # SendInput 常量
 INPUT_MOUSE = 0
@@ -326,6 +389,26 @@ if IS_WINDOWS:
             ("rcCaret", wt.RECT),
         ]
 
+    class _VARIANT_UNION(ctypes.Union):
+        _fields_ = [
+            ("boolVal", ctypes.c_short),
+            ("lVal", wt.LONG),
+            ("bstrVal", ctypes.c_void_p),
+            ("parray", ctypes.c_void_p),
+            ("punkVal", ctypes.c_void_p),
+            ("_pad", ctypes.c_void_p * 2),
+        ]
+
+    class VARIANT(ctypes.Structure):
+        _anonymous_ = ("u",)
+        _fields_ = [
+            ("vt", wt.WORD),
+            ("wReserved1", wt.WORD),
+            ("wReserved2", wt.WORD),
+            ("wReserved3", wt.WORD),
+            ("u", _VARIANT_UNION),
+        ]
+
     _user32 = ctypes.windll.user32
     _gdi32 = ctypes.windll.gdi32
     _kernel32 = ctypes.windll.kernel32
@@ -391,6 +474,12 @@ if IS_WINDOWS:
     _oleaut32.SysAllocString.argtypes = [wt.LPCWSTR]
     _oleaut32.SysAllocString.restype = ctypes.c_void_p
     _oleaut32.SysFreeString.argtypes = [ctypes.c_void_p]
+    _oleaut32.VariantClear.argtypes = [ctypes.POINTER(VARIANT)]
+    _oleaut32.VariantClear.restype = ctypes.c_long
+    _oleaut32.SafeArrayCreateVector.argtypes = [wt.WORD, wt.LONG, wt.ULONG]
+    _oleaut32.SafeArrayCreateVector.restype = ctypes.c_void_p
+    _oleaut32.SafeArrayPutElement.argtypes = [ctypes.c_void_p, ctypes.POINTER(wt.LONG), ctypes.c_void_p]
+    _oleaut32.SafeArrayPutElement.restype = ctypes.c_long
     _oleaut32.SafeArrayGetLBound.argtypes = [ctypes.c_void_p, wt.UINT, ctypes.POINTER(wt.LONG)]
     _oleaut32.SafeArrayGetUBound.argtypes = [ctypes.c_void_p, wt.UINT, ctypes.POINTER(wt.LONG)]
     _oleaut32.SafeArrayGetElement.argtypes = [ctypes.c_void_p, ctypes.POINTER(wt.LONG), ctypes.c_void_p]
@@ -468,6 +557,37 @@ def _bstr_to_str(bstr_ptr: int) -> str:
         return ctypes.wstring_at(bstr_ptr)
     finally:
         _oleaut32.SysFreeString(bstr_ptr)
+
+
+def safearray_to_int_list(sa_ptr, *, destroy: bool = False) -> list[int]:
+    """将一维 VT_I4 SAFEARRAY 解码为 Python int 列表（用于 RuntimeId 批量缓存与查询）。"""
+    if not IS_WINDOWS:
+        return []
+    val_ptr = sa_ptr.value if isinstance(sa_ptr, ctypes.c_void_p) else int(sa_ptr or 0)
+    if not val_ptr:
+        return []
+    sa = ctypes.c_void_p(val_ptr)
+    try:
+        lb, ub = wt.LONG(), wt.LONG()
+        if _oleaut32.SafeArrayGetLBound(sa, 1, ctypes.byref(lb)) != 0:
+            return []
+        if _oleaut32.SafeArrayGetUBound(sa, 1, ctypes.byref(ub)) != 0:
+            return []
+        out: list[int] = []
+        for idx in range(lb.value, ub.value + 1):
+            i_idx = wt.LONG(idx)
+            val = ctypes.c_int(0)
+            if _oleaut32.SafeArrayGetElement(sa, ctypes.byref(i_idx), ctypes.byref(val)) == 0:
+                out.append(int(val.value))
+        return out
+    except Exception:
+        return []
+    finally:
+        if destroy:
+            try:
+                _oleaut32.SafeArrayDestroy(sa)
+            except Exception:
+                pass
 
 
 def _encode_bgra_to_png(bgra: bytes, width: int, height: int) -> bytes:
@@ -568,11 +688,12 @@ def _window_class(hwnd: int) -> str:
     return buf.value
 
 
-def _native_control(window: int, element: int) -> tuple[int, str]:
+def _native_control(window: int, element: int, *, vtbl_call=None) -> tuple[int, str]:
     """返回本次定位到的原生控件句柄和类名。网页等虚拟控件没有独立子窗口。"""
+    vcall = vtbl_call if vtbl_call is not None else _vtbl_call
     handle = wt.HWND()
     # IUIAutomationElement::get_CurrentNativeWindowHandle
-    hr = _vtbl_call(element, 36, ctypes.c_long, [ctypes.POINTER(wt.HWND)], ctypes.byref(handle))
+    hr = vcall(element, 36, ctypes.c_long, [ctypes.POINTER(wt.HWND)], ctypes.byref(handle))
     if hr != 0 or not handle.value:
         return 0, ""
     child = handle.value
@@ -1604,3 +1725,224 @@ def _dedupe_and_prune_controls(
     for idx, item in enumerate(kept):
         item["elementId"] = f"el_{idx}"
     return kept, pruned
+
+
+# ─────────────────────────── 紧凑观测行格式化与 OCR 去重（M2-3） ───────────────────────────
+
+_PATTERN_ACTION_VERB_MAP = {
+    "Invoke": "invoke",
+    "SelectionItem": "select",
+    "Value": "set_value",
+    "Toggle": "toggle",
+    "ExpandCollapse": "expand",
+    "Scroll": "scroll",
+    "CanvasCoordinates": "click",
+}
+
+_CLIPPED_LINE_PREFIX = "[贴边可能截断]"
+
+
+def _compact_clean_inline(raw: str, limit: int = 120) -> str:
+    s = re.sub(r"[\r\n\t]+", " ", str(raw or "")).strip()
+    if len(s) > limit:
+        s = s[: max(1, limit - 1)].rstrip() + "…"
+    return s.replace('"', "'")
+
+
+def format_control_compact_line(ctrl: dict, window_origin: tuple[int, int] | None = None) -> str:
+    """将单个 UIA/DOM 控件字典格式化为紧凑单行：`[el_12] Button "发送" 820,640,64,28 invoke`。"""
+    if not isinstance(ctrl, dict):
+        return str(ctrl or "")
+    eid = str(ctrl.get("elementId") or ctrl.get("id") or "").strip()
+    role = str(ctrl.get("role") or ctrl.get("controlType") or "Control").strip() or "Control"
+    name = _compact_clean_inline(ctrl.get("name") or "", limit=120)
+
+    coords = ""
+    rb = ctrl.get("relBounds")
+    if isinstance(rb, (list, tuple)) and len(rb) == 4:
+        coords = f"{int(rb[0])},{int(rb[1])},{int(rb[2])},{int(rb[3])}"
+    else:
+        b = ctrl.get("bounds") or ctrl.get("rect")
+        if isinstance(b, (list, tuple)) and len(b) == 4:
+            bx, by, bw, bh = int(b[0]), int(b[1]), int(b[2]), int(b[3])
+            if window_origin is not None:
+                bx -= int(window_origin[0])
+                by -= int(window_origin[1])
+            coords = f"{bx},{by},{bw},{bh}"
+        elif isinstance(b, dict):
+            bx = int(b.get("x") or 0)
+            by = int(b.get("y") or 0)
+            bw = int(b.get("w") or b.get("width") or 0)
+            bh = int(b.get("h") or b.get("height") or 0)
+            if window_origin is not None:
+                bx -= int(window_origin[0])
+                by -= int(window_origin[1])
+            coords = f"{bx},{by},{bw},{bh}"
+
+    verbs: list[str] = []
+    for pat in ctrl.get("patterns") or []:
+        verb = _PATTERN_ACTION_VERB_MAP.get(str(pat), str(pat).lower())
+        if verb and verb not in verbs:
+            verbs.append(verb)
+
+    parts: list[str] = []
+    if eid:
+        parts.append(f"[{eid}]")
+    parts.append(role)
+    if name:
+        parts.append(f'"{name}"')
+    if coords:
+        parts.append(coords)
+    if verbs:
+        parts.append(",".join(verbs))
+
+    val = _compact_clean_inline(ctrl.get("value") or "", limit=80)
+    if val:
+        parts.append(f'val="{val}"')
+    aid = _compact_clean_inline(ctrl.get("aid") or "", limit=36)
+    if aid and aid != name:
+        parts.append(f"#{aid}")
+    if ctrl.get("enabled") is False:
+        parts.append("disabled")
+    if ctrl.get("offscreen") is True:
+        parts.append("offscreen")
+    if ctrl.get("toggleState") is not None:
+        parts.append(f"toggle={ctrl['toggleState']}")
+    if ctrl.get("expandCollapseState") is not None:
+        parts.append(f"expand={ctrl['expandCollapseState']}")
+    if ctrl.get("isSelected") is True:
+        parts.append("selected")
+    return " ".join(parts)
+
+
+def format_controls_compact(controls: list[dict], window_origin: tuple[int, int] | None = None) -> list[str]:
+    """将控件列表批量格式化为紧凑单行列表。"""
+    return [format_control_compact_line(c, window_origin=window_origin) for c in (controls or []) if isinstance(c, dict)]
+
+
+def format_ocr_line_compact(line: dict | str) -> str:
+    """将单条 OCR 行格式化为紧凑行 `text @ x,y,w,h`（保留贴边截断提示，去除冗余 id/center 字典键）。"""
+    if isinstance(line, str):
+        return line.strip()
+    if not isinstance(line, dict):
+        return str(line or "").strip()
+    text = re.sub(r"[\r\n]+", " ", str(line.get("text") or "")).strip()
+    prefix = f"{_CLIPPED_LINE_PREFIX} " if line.get("clipped") else ""
+    b = line.get("bounds")
+    if isinstance(b, (list, tuple)) and len(b) == 4:
+        coord = f"{int(b[0])},{int(b[1])},{int(b[2])},{int(b[3])}"
+        return f"{prefix}{text} @ {coord}" if text else f"{prefix}@ {coord}"
+    return f"{prefix}{text}".strip()
+
+
+def _strip_ocr_line_decor(raw: str) -> str:
+    s = str(raw or "").strip()
+    if s.startswith(_CLIPPED_LINE_PREFIX):
+        s = s[len(_CLIPPED_LINE_PREFIX):].strip()
+    s = re.sub(r"\s+@\s*-?\d+,-?\d+,-?\d+,-?\d+\s*$", "", s)
+    return s.strip()
+
+
+def is_ocr_text_duplicate_of_lines(ocr_text: str, ocr_lines: list) -> bool:
+    """判断 `ocrText` 是否与 `ocrLines` 完全重复（含截断前缀与贴边前缀），避免同一份 OCR 文本被双倍序列化。"""
+    raw_text = str(ocr_text or "").strip()
+    if not raw_text or not isinstance(ocr_lines, list) or not ocr_lines:
+        return False
+    line_texts: list[str] = []
+    for entry in ocr_lines:
+        if isinstance(entry, dict):
+            t = _strip_ocr_line_decor(entry.get("text") or "")
+        elif isinstance(entry, str):
+            t = _strip_ocr_line_decor(entry)
+        else:
+            t = ""
+        if t:
+            line_texts.append(t)
+    if not line_texts:
+        return False
+
+    line_set = set(line_texts)
+    joined_plain = "\n".join(line_texts)
+    text_lines = [_strip_ocr_line_decor(ln) for ln in raw_text.splitlines() if ln.strip()]
+    if not text_lines:
+        return True
+    if all(ln in line_set for ln in text_lines):
+        return True
+    # 若 ocrText 因 max_text_chars 在最后一行被截断，除末行外其余行全部来自 ocrLines 且末行是某行前缀
+    if len(text_lines) >= 1 and all(ln in line_set for ln in text_lines[:-1]):
+        last = text_lines[-1]
+        if any(lt.startswith(last) for lt in line_texts):
+            return True
+    joined_norm = "\n".join(text_lines)
+    return joined_plain.startswith(joined_norm)
+
+
+def _extract_window_origin(res: dict) -> tuple[int, int] | None:
+    b = res.get("bounds") or res.get("windowBounds")
+    if isinstance(b, dict) and ("x" in b or "y" in b):
+        return (int(b.get("x") or 0), int(b.get("y") or 0))
+    if isinstance(b, (list, tuple)) and len(b) >= 2:
+        return (int(b[0] or 0), int(b[1] or 0))
+    return None
+
+
+def compact_observe_payload(
+    res: dict,
+    *,
+    compact_controls: bool = True,
+    compact_ocr: bool = True,
+) -> dict:
+    """将 `desktop_observe` / `observe_window` 的原始结果压缩为面向模型的低 Token 紧凑表示（不原地修改入参）。
+
+    - 控件树：`controls` 字典数组 -> `controlsCompact` 紧凑单行文本，剔除重复/默认字段（如 enabled=true、offscreen=false、空 aid/value、双份 bounds）；
+    - OCR 去重：当 `ocrText` 与 `ocrLines` 内容重复时移除 `ocrText`，并将 `ocrLines` 压缩为 `text @ x,y,w,h` 字符串列表；
+    - 剥离固定长说明字段（如 `coordinateSystem`），保留 `targetId`/`snapshotVersion`/`controlCount`/`bounds`/`image`/`imageScale` 等全部语义与坐标字段。
+    """
+    if not isinstance(res, dict):
+        return res
+    out = dict(res)
+    origin = _extract_window_origin(out)
+
+    if compact_controls:
+        raw_controls = out.get("controls")
+        raw_elements = out.get("elements")
+        src_list = raw_controls if isinstance(raw_controls, list) else (raw_elements if isinstance(raw_elements, list) else None)
+        if src_list is not None:
+            compact_lines = format_controls_compact(src_list, window_origin=origin)
+            out["controlCount"] = int(out.get("controlCount") if out.get("controlCount") is not None else len(src_list))
+            out["controlsCompact"] = "\n".join(compact_lines)
+            out["compactFormat"] = '[id] Role "Name" x,y,w,h actions (window-relative)'
+            out.pop("controls", None)
+            out.pop("elements", None)
+        # 剔除冗余固定说明与默认布尔字段，显著降低元数据开销
+        out.pop("coordinateSystem", None)
+        if out.get("canObserve") is True:
+            out.pop("canObserve", None)
+        if out.get("canUiaControl") is True:
+            out.pop("canUiaControl", None)
+        if out.get("selfElevated") is False:
+            out.pop("selfElevated", None)
+        if out.get("elevated") is False:
+            out.pop("elevated", None)
+        if out.get("isExternalBrowser") is False:
+            out.pop("isExternalBrowser", None)
+        if out.get("documentFound") is False:
+            out.pop("documentFound", None)
+        if out.get("webContentControlCount") == 0:
+            out.pop("webContentControlCount", None)
+        if out.get("inputIsolation") == "non_intrusive_uia":
+            out.pop("inputIsolation", None)
+
+    if compact_ocr:
+        raw_ocr_lines = out.get("ocrLines")
+        raw_ocr_text = out.get("ocrText")
+        if isinstance(raw_ocr_lines, list) and raw_ocr_lines:
+            if isinstance(raw_ocr_text, str) and raw_ocr_text.strip():
+                if is_ocr_text_duplicate_of_lines(raw_ocr_text, raw_ocr_lines):
+                    out.pop("ocrText", None)
+            out["ocrLines"] = [format_ocr_line_compact(ln) for ln in raw_ocr_lines]
+            out.setdefault("ocrLineCount", len(out["ocrLines"]))
+            if out.get("ocrClippedCount") == 0:
+                out.pop("ocrClippedCount", None)
+
+    return out

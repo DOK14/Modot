@@ -1,0 +1,21 @@
+{
+  "engine": "agy",
+  "name": "04_rate_limit",
+  "description": "AGY 429 RESOURCE_EXHAUSTED rate limit (retryable)",
+  "cliVersion": "agy 1.4.0",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"event\": \"init\", \"conversation_id\": \"agy-conv-429\"}",
+    "{\"event\": \"result\", \"result\": {\"conversation_id\": \"agy-conv-429\", \"status\": \"ERROR\", \"error\": \"429 RESOURCE_EXHAUSTED: Too many requests per minute, retry after 12s\"}}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "rate_limit",
+    "retryable": true,
+    "sessionId": "agy-conv-429",
+    "errorContains": [
+      "429"
+    ]
+  }
+}

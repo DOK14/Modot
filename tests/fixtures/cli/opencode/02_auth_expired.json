@@ -1,0 +1,18 @@
+{
+  "engine": "opencode",
+  "name": "02_auth_expired",
+  "description": "OpenCode 401 provider auth expired",
+  "cliVersion": "opencode 0.15.2",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"step_start\", \"sessionID\": \"oc-sess-401\"}",
+    "{\"type\": \"error\", \"error\": {\"message\": \"401 Unauthorized: provider auth expired, run opencode auth login\"}}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "auth_expired",
+    "retryable": false,
+    "sessionId": "oc-sess-401"
+  }
+}

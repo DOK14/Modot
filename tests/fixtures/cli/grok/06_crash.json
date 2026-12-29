@@ -1,0 +1,16 @@
+{
+  "engine": "grok",
+  "name": "06_crash",
+  "description": "Grok Rust panic and SIGSEGV exit 139",
+  "cliVersion": "grok 2.0.25",
+  "exitCode": 139,
+  "stdoutLines": [],
+  "stderrLines": [
+    "thread 'main' panicked at 'called Option::unwrap() on a None value'"
+  ],
+  "expected": {
+    "ok": false,
+    "failureCategory": "crash",
+    "retryable": false
+  }
+}

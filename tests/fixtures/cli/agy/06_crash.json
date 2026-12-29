@@ -1,0 +1,17 @@
+{
+  "engine": "agy",
+  "name": "06_crash",
+  "description": "AGY runtime fatal error and SIGABRT exit 134",
+  "cliVersion": "agy 1.4.0",
+  "exitCode": 134,
+  "stdoutLines": [],
+  "stderrLines": [
+    "fatal error: runtime: out of memory",
+    "SIGABRT: abort"
+  ],
+  "expected": {
+    "ok": false,
+    "failureCategory": "crash",
+    "retryable": false
+  }
+}

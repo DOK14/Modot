@@ -1,0 +1,16 @@
+{
+  "engine": "opencode",
+  "name": "06_crash",
+  "description": "OpenCode Go runtime panic exit 139",
+  "cliVersion": "opencode 0.15.2",
+  "exitCode": 139,
+  "stdoutLines": [],
+  "stderrLines": [
+    "panic: runtime error: invalid memory address or nil pointer dereference"
+  ],
+  "expected": {
+    "ok": false,
+    "failureCategory": "crash",
+    "retryable": false
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "engine": "opencode",
+  "name": "01_success_stream",
+  "description": "OpenCode JSON stream with step_start, reasoning, tool_use, text part, and step_finish tokens",
+  "cliVersion": "opencode 0.15.2",
+  "exitCode": 0,
+  "stdoutLines": [
+    "{\"type\": \"step_start\", \"sessionID\": \"oc-sess-001\"}",
+    "{\"type\": \"reasoning\", \"part\": {\"text\": \"Reading Makefile.\"}}",
+    "{\"type\": \"tool_use\", \"part\": {\"callID\": \"oc-c1\", \"tool\": \"read_file\", \"state\": {\"status\": \"running\", \"input\": {\"path\": \"Makefile\"}}}}",
+    "{\"type\": \"tool_use\", \"part\": {\"callID\": \"oc-c1\", \"tool\": \"read_file\", \"state\": {\"status\": \"completed\", \"output\": \"all:\\n\\techo ok\"}}}",
+    "{\"type\": \"text\", \"part\": {\"messageID\": \"oc-m1\", \"text\": \"Build target verified.\", \"completed\": true}}",
+    "{\"type\": \"step_finish\", \"part\": {\"tokens\": {\"input\": 290, \"output\": 14, \"cache\": {\"read\": 30}, \"reasoning\": 10}}}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": true,
+    "failureCategory": null,
+    "retryable": false,
+    "sessionId": "oc-sess-001",
+    "textExact": "Build target verified.",
+    "minSteps": 2,
+    "hasUsage": true
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "engine": "gemini",
+  "name": "05_transient_error",
+  "description": "Gemini CLI 503 UNAVAILABLE model overloaded",
+  "cliVersion": "0.21.3",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"init\", \"session_id\": \"gem-sess-503\"}",
+    "{\"type\": \"error\", \"message\": \"503 UNAVAILABLE: model is overloaded, unexpected EOF\"}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "transient",
+    "retryable": true,
+    "sessionId": "gem-sess-503"
+  }
+}

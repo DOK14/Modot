@@ -1,0 +1,18 @@
+{
+  "engine": "gemini",
+  "name": "04_rate_limit",
+  "description": "Gemini CLI 429 RESOURCE_EXHAUSTED rateLimitExceeded",
+  "cliVersion": "0.21.3",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"init\", \"session_id\": \"gem-sess-429\"}",
+    "{\"type\": \"error\", \"message\": \"HTTP 429 RESOURCE_EXHAUSTED (rateLimitExceeded): retry after 10s\"}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "rate_limit",
+    "retryable": true,
+    "sessionId": "gem-sess-429"
+  }
+}

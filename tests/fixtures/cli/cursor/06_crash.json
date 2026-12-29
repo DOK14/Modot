@@ -1,0 +1,16 @@
+{
+  "engine": "cursor",
+  "name": "06_crash",
+  "description": "Cursor SIGSEGV crash exit 139",
+  "cliVersion": "cursor-agent 0.14.0",
+  "exitCode": 139,
+  "stdoutLines": [],
+  "stderrLines": [
+    "Segmentation fault (SIGSEGV)"
+  ],
+  "expected": {
+    "ok": false,
+    "failureCategory": "crash",
+    "retryable": false
+  }
+}

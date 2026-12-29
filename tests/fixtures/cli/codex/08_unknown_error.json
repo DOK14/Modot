@@ -1,0 +1,18 @@
+{
+  "engine": "codex",
+  "name": "08_unknown_error",
+  "description": "Unrecognized synthetic Codex error format must be unknown and non-retryable",
+  "cliVersion": "codex-cli 0.42.0",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"thread.started\", \"thread_id\": \"cx-sess-unk\"}",
+    "{\"type\": \"turn.failed\", \"error\": {\"message\": \"ZORG-4201: unrecognized internal frobnitz descriptor\"}}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "unknown",
+    "retryable": false,
+    "sessionId": "cx-sess-unk"
+  }
+}

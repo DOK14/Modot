@@ -1,0 +1,18 @@
+{
+  "engine": "qwen",
+  "name": "03_quota_exceeded",
+  "description": "Qwen Arrearage / Coding Plan quota exhausted",
+  "cliVersion": "qwen-code 0.9.1",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"init\", \"session_id\": \"qw-sess-quota\"}",
+    "{\"type\": \"result\", \"is_error\": true, \"error\": \"Arrearage: Coding Plan quota exhausted for current account\"}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "quota",
+    "retryable": false,
+    "sessionId": "qw-sess-quota"
+  }
+}

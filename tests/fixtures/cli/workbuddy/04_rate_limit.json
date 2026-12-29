@@ -1,0 +1,21 @@
+{
+  "engine": "workbuddy",
+  "name": "04_rate_limit",
+  "description": "WorkBuddy HTTP 429 rate limit",
+  "cliVersion": "codebuddy 1.4.2",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"system\", \"subtype\": \"init\", \"session_id\": \"wb-sess-429\"}",
+    "{\"type\": \"result\", \"subtype\": \"error_during_execution\", \"is_error\": true, \"errors\": [\"429 Too Many Requests: 请求过于频繁，请稍后重试\"]}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "rate_limit",
+    "retryable": true,
+    "sessionId": "wb-sess-429",
+    "errorContains": [
+      "429"
+    ]
+  }
+}

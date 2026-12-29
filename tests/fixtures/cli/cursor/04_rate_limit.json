@@ -1,0 +1,18 @@
+{
+  "engine": "cursor",
+  "name": "04_rate_limit",
+  "description": "Cursor HTTP 429 rate limit",
+  "cliVersion": "cursor-agent 0.14.0",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"system\", \"session_id\": \"cur-sess-429\"}",
+    "{\"type\": \"error\", \"message\": \"HTTP 429 Too Many Requests: rate limit exceeded\"}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "rate_limit",
+    "retryable": true,
+    "sessionId": "cur-sess-429"
+  }
+}

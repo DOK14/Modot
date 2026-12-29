@@ -1,0 +1,16 @@
+{
+  "engine": "workbuddy",
+  "name": "06_crash",
+  "description": "WorkBuddy Node heap OOM crash exit 134",
+  "cliVersion": "codebuddy 1.4.2",
+  "exitCode": 134,
+  "stdoutLines": [],
+  "stderrLines": [
+    "FATAL ERROR: Ineffective mark-compacts near heap limit Allocation failed - JavaScript heap out of memory"
+  ],
+  "expected": {
+    "ok": false,
+    "failureCategory": "crash",
+    "retryable": false
+  }
+}

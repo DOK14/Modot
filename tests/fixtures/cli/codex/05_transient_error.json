@@ -1,0 +1,19 @@
+{
+  "engine": "codex",
+  "name": "05_transient_error",
+  "description": "Codex stream disconnect with ECONNRESET",
+  "cliVersion": "codex-cli 0.42.0",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"thread.started\", \"thread_id\": \"cx-sess-503\"}"
+  ],
+  "stderrLines": [
+    "Error: stream disconnected before completion (ECONNRESET)"
+  ],
+  "expected": {
+    "ok": false,
+    "failureCategory": "transient",
+    "retryable": true,
+    "sessionId": "cx-sess-503"
+  }
+}

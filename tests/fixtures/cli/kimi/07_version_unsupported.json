@@ -1,0 +1,16 @@
+{
+  "engine": "kimi",
+  "name": "07_version_unsupported",
+  "description": "Outdated Kimi CLI rejecting --output-format",
+  "cliVersion": "kimi, version 0.0.6",
+  "exitCode": 2,
+  "stdoutLines": [],
+  "stderrLines": [
+    "Error: No such option: --output-format (kimi cli version 0.0.6 is unsupported)"
+  ],
+  "expected": {
+    "ok": false,
+    "failureCategory": "version_unsupported",
+    "retryable": false
+  }
+}

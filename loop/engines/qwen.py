@@ -9,9 +9,10 @@ from typing import Any, Callable
 
 from .agy import prepare_workspace_json_overlay
 from .common import (
-    CliEngineAdapter, _DEFAULT_MODELS, _classify_tool_kind, _human_tool_title,
-    _wrap_windows_argv, ir_attention, ir_message, ir_session, ir_step,
-    ir_thought, ir_usage,
+    CRASH_EXIT_CODES, CliEngineAdapter, FailureCategory, FailureRule,
+    _DEFAULT_MODELS, _classify_tool_kind, _human_tool_title,
+    _wrap_windows_argv, failure_rule, ir_attention, ir_message, ir_session,
+    ir_step, ir_thought, ir_usage,
 )
 
 _QWEN_VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
@@ -21,6 +22,56 @@ class QwenAdapter(CliEngineAdapter):
     """阿里通义官方开源 Qwen Code CLI（`qwen`；支持 stream-json、approval-mode 与 `.qwen/settings.json` 临时 MCP / reasoningEffort 注入）。"""
 
     engine_id = "qwen"
+    VERSION_ARGS: tuple[str, ...] = ("--version",)
+    MIN_CLI_VERSION: tuple[int, ...] = (0, 1, 0)
+    FAILURE_RULES: tuple[FailureRule, ...] = (
+        failure_rule(
+            "qwen_version_unsupported",
+            FailureCategory.VERSION_UNSUPPORTED,
+            r"\bunsupported\s+qwen(?:\s+code)?\s+(?:cli\s+)?version\b",
+            r"\bunknown\s+(?:option|argument|flag)\s+['\"`]?(?:--include-partial-messages|--approval-mode|--output-format)['\"`]?",
+            r"\bqwen(?:\s+code)?\s+version\s+v?\d+\.\d+(?:\.\d+)?\s+is\s+(?:below|older|unsupported)",
+            reason="Qwen Code CLI 版本过低，请升级 @qwen-code/qwen-code",
+        ),
+        failure_rule(
+            "qwen_auth_expired",
+            FailureCategory.AUTH_EXPIRED,
+            r"\bdashscope_api_key\b.{0,40}(?:missing|invalid|expired|not\s+set)",
+            r"\binvalidapikey\b|\bqwen\s+oauth\s+token\s+(?:has\s+)?expired\b",
+            r"(?:^|\b)401\b.{0,40}(?:unauthorized|invalid|authentication)",
+            reason="Qwen Code CLI 登录态或 DashScope API Key 已失效",
+        ),
+        failure_rule(
+            "qwen_quota_exhausted",
+            FailureCategory.QUOTA,
+            r"\barrearage\b|\ballocationquota\.freetieronly\b",
+            r"\bcoding\s+plan\s+quota\s+(?:exhausted|exceeded)\b|\binsufficient_quota\b",
+            reason="Qwen / 百炼账户欠费或 Coding Plan 配额已耗尽",
+        ),
+        failure_rule(
+            "qwen_crash",
+            FailureCategory.CRASH,
+            r"\bjavascript\s+heap\s+out\s+of\s+memory\b",
+            r"\bsegmentation\s+fault\b|\bsigsegv\b|\bsigabrt\b",
+            exit_codes=CRASH_EXIT_CODES,
+            reason="Qwen Code CLI 进程发生崩溃或内存耗尽",
+        ),
+        failure_rule(
+            "qwen_rate_limit",
+            FailureCategory.RATE_LIMIT,
+            r"\bthrottling\.ratequota\b",
+            r"(?:^|\b)(?:http[/\s]*)?429\b|\btoo\s+many\s+requests\b|\brate\s+limit\b",
+            reason="Qwen / DashScope 上游触发限流（429 / Throttling.RateQuota）",
+        ),
+        failure_rule(
+            "qwen_transient",
+            FailureCategory.TRANSIENT,
+            r"\binternalerror\.algo\b",
+            r"(?:^|\b)(?:http[/\s]*)?50[234]\b",
+            r"\beconnreset\b|\bunexpected\s+eof\b|\bservice\s+unavailable\b",
+            reason="Qwen 上游服务端或网络连接瞬态波动",
+        ),
+    )
 
     def __init__(self) -> None:
         self._streamed_thinking = False

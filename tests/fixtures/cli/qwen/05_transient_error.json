@@ -1,0 +1,18 @@
+{
+  "engine": "qwen",
+  "name": "05_transient_error",
+  "description": "Qwen 503 InternalError.Algo with ECONNRESET",
+  "cliVersion": "qwen-code 0.9.1",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"init\", \"session_id\": \"qw-sess-503\"}",
+    "{\"type\": \"error\", \"message\": \"503 InternalError.Algo: upstream ECONNRESET\"}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "transient",
+    "retryable": true,
+    "sessionId": "qw-sess-503"
+  }
+}

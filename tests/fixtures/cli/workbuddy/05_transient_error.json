@@ -1,0 +1,21 @@
+{
+  "engine": "workbuddy",
+  "name": "05_transient_error",
+  "description": "WorkBuddy 503 Service Unavailable / socket hang up",
+  "cliVersion": "codebuddy 1.4.2",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"system\", \"subtype\": \"init\", \"session_id\": \"wb-sess-503\"}",
+    "{\"type\": \"result\", \"subtype\": \"error_during_execution\", \"is_error\": true, \"errors\": [\"503 Service Unavailable: upstream socket hang up\"]}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "transient",
+    "retryable": true,
+    "sessionId": "wb-sess-503",
+    "errorContains": [
+      "503"
+    ]
+  }
+}

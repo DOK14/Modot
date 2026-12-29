@@ -1,0 +1,16 @@
+{
+  "engine": "copilot",
+  "name": "07_version_unsupported",
+  "description": "Outdated Copilot CLI rejecting --reasoning-effort",
+  "cliVersion": "GitHub Copilot CLI 0.0.8",
+  "exitCode": 2,
+  "stdoutLines": [],
+  "stderrLines": [
+    "error: unknown option '--reasoning-effort' (copilot cli version 0.0.8 is below minimum)"
+  ],
+  "expected": {
+    "ok": false,
+    "failureCategory": "version_unsupported",
+    "retryable": false
+  }
+}

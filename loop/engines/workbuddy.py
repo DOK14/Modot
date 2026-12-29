@@ -16,10 +16,11 @@ import uuid
 from typing import Any, Callable
 
 from .common import (
-    CliEngineAdapter, _DEFAULT_MODELS, _PROBE_CACHE, _PROBE_CACHE_LOCK,
-    _ce_attr, _classify_tool_kind, _human_tool_title,
-    _norm_dir, _wrap_windows_argv, ir_attention, ir_message,
-    ir_session, ir_step, ir_thought, ir_usage,
+    CRASH_EXIT_CODES, CliEngineAdapter, FailureCategory, FailureRule,
+    _DEFAULT_MODELS, _PROBE_CACHE, _PROBE_CACHE_LOCK,
+    _ce_attr, _classify_tool_kind, _human_tool_title, _norm_dir,
+    _wrap_windows_argv, failure_rule, ir_attention, ir_message, ir_session,
+    ir_step, ir_thought, ir_usage,
 )
 
 _WB_AUTH_LOCK = threading.Lock()
@@ -214,6 +215,92 @@ class WorkBuddyAdapter(CliEngineAdapter):
     """Tencent WorkBuddy 官方底层 CLI（`@tencent-ai/codebuddy-code` / `codebuddy`）。"""
 
     engine_id = "workbuddy"
+    VERSION_ARGS: tuple[str, ...] = ("--version",)
+    MIN_CLI_VERSION: tuple[int, ...] = (0, 2, 0)
+    FAILURE_RULES: tuple[FailureRule, ...] = (
+        failure_rule(
+            "workbuddy_version_unsupported",
+            FailureCategory.VERSION_UNSUPPORTED,
+            r"\bunsupported\s+(?:workbuddy|codebuddy)\s+(?:cli\s+)?version\b",
+            r"\bunknown\s+option\s+['\"`]?(?:--include-partial-messages|--strict-mcp-config)['\"`]?",
+            r"\bcodebuddy\s+version\s+v?\d+\.\d+(?:\.\d+)?\s+is\s+(?:below|older|unsupported)",
+            reason="WorkBuddy / CodeBuddy CLI 版本过低，请升级到最新官方版本",
+        ),
+        failure_rule(
+            "workbuddy_auth_expired",
+            FailureCategory.AUTH_EXPIRED,
+            r"(?:^|\b)401\b.{0,48}(?:unauthorized|authentication\s+required|authentication\s+failed)",
+            r"\bplease\s+use\s+/login\b",
+            r"\bsession\s+site\s+mismatch\b",
+            r"\b12153\b.*refresh\s+token",
+            r"\brefresh\s+token\s+revoked\b",
+            r"\berror_subcategory[\"']?\s*[:=]\s*[\"']?auth_expired\b",
+            r"登录态已过期或失效|/logout.{0,24}/login",
+            reason=WORKBUDDY_AUTH_EXPIRED_MESSAGE,
+        ),
+        failure_rule(
+            "workbuddy_quota_exhausted",
+            FailureCategory.QUOTA,
+            r"\binsufficient_quota\b|\bquota\s+exceeded\b",
+            r"套餐额度已用尽|额度已耗尽|\bbilling\b",
+            reason="WorkBuddy / CodeBuddy 账户额度已用尽",
+        ),
+        failure_rule(
+            "workbuddy_crash",
+            FailureCategory.CRASH,
+            r"\bjavascript\s+heap\s+out\s+of\s+memory\b",
+            r"\bsegmentation\s+fault\b|\bsigsegv\b|\bsigabrt\b",
+            exit_codes=CRASH_EXIT_CODES,
+            reason="WorkBuddy / CodeBuddy CLI 进程异常崩溃",
+        ),
+        failure_rule(
+            "workbuddy_rate_limit",
+            FailureCategory.RATE_LIMIT,
+            r"(?:^|\b)(?:http[/\s]*)?429\b",
+            r"\btoo\s+many\s+requests\b|\brate\s+limit\b|请求过于频繁",
+            reason="WorkBuddy 上游触发速率限制（429）",
+        ),
+        failure_rule(
+            "workbuddy_transient",
+            FailureCategory.TRANSIENT,
+            r"(?:^|\b)(?:http[/\s]*)?50[234]\b",
+            r"\bservice\s+unavailable\b|\bbad\s+gateway\b",
+            r"\beconnreset\b|\bsocket\s+hang\s+up\b|\bunexpected\s+eof\b",
+            reason="WorkBuddy 上游服务或网络连接瞬态波动",
+        ),
+    )
+
+    def _extra_failure_fragments(
+        self,
+        *,
+        exit_code: int | None,
+        stdout: str,
+        stderr: str,
+        events: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None,
+    ) -> list[str]:
+        """兼容未先经 parse_line 解析、直接传入 WorkBuddy 零输出 401 assistant 帧的场景。"""
+        out: list[str] = []
+        if not stdout:
+            return out
+        for raw in str(stdout).splitlines():
+            s = raw.strip()
+            if not s or not s.startswith("{"):
+                continue
+            try:
+                obj = json.loads(s)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict) or str(obj.get("type") or "").lower() != "assistant":
+                continue
+            msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+            usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
+            if int(usage.get("output_tokens") or 0) == 0 and msg.get("stop_reason") is None:
+                for blk in (msg.get("content") or ()):
+                    if isinstance(blk, dict) and str(blk.get("type") or "").lower() == "text":
+                        txt = str(blk.get("text") or "").strip()
+                        if is_workbuddy_auth_error_text(txt):
+                            out.append(txt)
+        return out
 
     def __init__(self) -> None:
         self._streamed_thinking = False

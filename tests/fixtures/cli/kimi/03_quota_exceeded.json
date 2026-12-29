@@ -1,0 +1,18 @@
+{
+  "engine": "kimi",
+  "name": "03_quota_exceeded",
+  "description": "Kimi exceeded_current_quota / insufficient account balance",
+  "cliVersion": "kimi, version 0.18.0",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"init\", \"session_id\": \"km-sess-quota\"}",
+    "{\"type\": \"result\", \"is_error\": true, \"error\": \"exceeded_current_quota: account balance is insufficient\"}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "quota",
+    "retryable": false,
+    "sessionId": "km-sess-quota"
+  }
+}

@@ -26,10 +26,12 @@ from typing import Any, Callable
 from ..filelock import FileLock, atomic_json
 from .acp_base import acp_list_sessions, normalize_acp_cwd
 from .common import (
-    CliEngineAdapter, IS_WINDOWS, _DEFAULT_MODELS, _canonical_cwd, _ce_attr,
+    CRASH_EXIT_CODES, CliEngineAdapter, FailureCategory, FailureRule,
+    IS_WINDOWS, _DEFAULT_MODELS, _canonical_cwd, _ce_attr,
     _classify_tool_kind, _format_reset_countdown, _human_tool_title, _norm_dir,
     _run_quick_cmd, _wrap_windows_argv, detect_executable, ensure_subprocess_env,
-    ir_attention, ir_message, ir_session, ir_step, ir_thought, ir_usage, load_config,
+    failure_rule, ir_attention, ir_message, ir_session, ir_step, ir_thought,
+    ir_usage, load_config,
 )
 from .workspace_diff import _kill_process_tree
 
@@ -1312,6 +1314,70 @@ class AgyAdapter(CliEngineAdapter):
     """Google Antigravity CLI（`agy -p --output-format stream-json` + `--model` / `--effort` + 工作区 `.agents/mcp_config.json`）。"""
 
     engine_id = "agy"
+    VERSION_ARGS: tuple[str, ...] = ("--version",)
+    MIN_CLI_VERSION: tuple[int, ...] = (0, 1, 0)
+    FAILURE_RULES: tuple[FailureRule, ...] = (
+        failure_rule(
+            "agy_version_unsupported",
+            FailureCategory.VERSION_UNSUPPORTED,
+            r"\bunsupported\s+agy\s+(?:cli\s+)?version\b",
+            r"\bunknown\s+(?:flag|option)\s+['\"`]?(?:--output-format|--no-server|--settings)['\"`]?",
+            r"\bagy\s+cli\s+version\s+v?\d+\.\d+(?:\.\d+)?\s+is\s+(?:below|older|unsupported)",
+            reason="AGY CLI 版本过低或不兼容当前参数，请升级官方 AGY CLI",
+        ),
+        failure_rule(
+            "agy_auth_expired",
+            FailureCategory.AUTH_EXPIRED,
+            r"\bagy\s+login\b",
+            r"\bunauthenticated\b",
+            r"\binvalid_grant\b",
+            r"\boauth\s+token\s+(?:has\s+)?expired\b",
+            r"(?:^|\b)401\b.{0,40}(?:unauthorized|unauthenticated|authentication)",
+            reason="AGY CLI 登录态已失效，请运行 agy login 重新完成 Google 授权",
+        ),
+        failure_rule(
+            "agy_quota_exhausted",
+            FailureCategory.QUOTA,
+            r"\bmonthly\s+spending\s+cap\b",
+            r"\bquota_exceeded\b",
+            r"\bweekly\s+bucket\s+(?:depleted|exhausted)\b",
+            r"\busage\s+quota\s+(?:exhausted|depleted)\b",
+            reason="AGY 账户配额或消费上限已耗尽",
+        ),
+        failure_rule(
+            "agy_crash",
+            FailureCategory.CRASH,
+            r"\bfatal\s+error:\s*runtime:",
+            r"\bpanic:\s*runtime\s+error\b",
+            r"\bsegmentation\s+fault\b|\bsigsegv\b|\bsigabrt\b",
+            exit_codes=CRASH_EXIT_CODES,
+            reason="AGY CLI 进程发生致命崩溃",
+        ),
+        failure_rule(
+            "agy_denied_actions",
+            FailureCategory.UNKNOWN,
+            r"\bdenied_actions\b",
+            r"被拒绝执行动作",
+            reason="AGY 在当前权限档位下拒绝执行受限动作（不可重试）",
+        ),
+        failure_rule(
+            "agy_rate_limit",
+            FailureCategory.RATE_LIMIT,
+            r"(?:^|\b)(?:http[/\s]*)?429\b",
+            r"\bresource_exhausted\b",
+            r"\btoo\s+many\s+requests\b|\brate\s+limit\b",
+            reason="AGY 上游触发速率限制（429 / RESOURCE_EXHAUSTED）",
+        ),
+        failure_rule(
+            "agy_transient",
+            FailureCategory.TRANSIENT,
+            r"\bno\s+capacity\s+available\b",
+            r"(?:^|\b)(?:http[/\s]*)?50[234]\b",
+            r"\bstatus\s*[:=]\s*unavailable\b|\bservice\s+unavailable\b",
+            r"\beconnreset\b|\bunexpected\s+eof\b|\bstream\s+interrupted\b",
+            reason="AGY 上游容量或网络连接瞬态波动",
+        ),
+    )
 
     def build_command(
         self,

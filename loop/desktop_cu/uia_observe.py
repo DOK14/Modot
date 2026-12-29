@@ -134,27 +134,234 @@ class UiaObserveMixin:
                 item["ambiguityGroup"] = hashlib.sha1(key.encode("utf-8")).hexdigest()[:8]
         return dict(ok=True, selfElevated=self._self_elevated, totalWindowCount=total_matching_windows[0], targets=found)
 
-    # -------- 2. COM UIA 控件属性读取与树遍历 --------
+    # -------- 2. COM UIA 控件属性读取与树遍历（支持 CacheRequest 批量取属性、条件定位与短 TTL 树缓存） --------
+    UIA_TREE_CACHE_TTL_SEC = 1.5
+
+    def invalidate_uia_cache(self, hwnd: int | None = None) -> None:
+        """按窗口（或全量）失效短 TTL UIA 控件树缓存（在任何变更动作或窗口状态改变后调用）。"""
+        cache = getattr(self, "_uia_tree_cache", None)
+        if not isinstance(cache, dict):
+            return
+        if hwnd is None:
+            cache.clear()
+        else:
+            cache.pop(int(hwnd), None)
+
+    def _get_cached_uia_tree(
+        self,
+        hwnd: int,
+        *,
+        node_limit: int,
+        w_rect: list[int],
+        title: str,
+        boot_id: str,
+    ) -> dict | None:
+        cache = getattr(self, "_uia_tree_cache", None)
+        if not isinstance(cache, dict):
+            return None
+        entry = cache.get(int(hwnd))
+        if not isinstance(entry, dict):
+            return None
+        ttl = float(getattr(self, "_uia_tree_cache_ttl", self.UIA_TREE_CACHE_TTL_SEC))
+        if ttl <= 0:
+            return None
+        if entry.get("bootId") != boot_id:
+            cache.pop(int(hwnd), None)
+            return None
+        if (time.monotonic() - float(entry.get("cachedAt") or 0.0)) > ttl:
+            cache.pop(int(hwnd), None)
+            return None
+        if entry.get("windowRect") != list(w_rect) or entry.get("title") != title:
+            cache.pop(int(hwnd), None)
+            return None
+        if int(entry.get("nodeLimit") or 0) < int(node_limit):
+            return None
+        return entry
+
+    def _store_cached_uia_tree(
+        self,
+        hwnd: int,
+        *,
+        node_limit: int,
+        w_rect: list[int],
+        title: str,
+        boot_id: str,
+        controls: list[dict],
+        doc_texts: list[str],
+        text_meta: dict,
+        document_found: bool,
+        web_content_count: int,
+        raw_control_count: int,
+        pruned_control_count: int,
+    ) -> None:
+        cache = getattr(self, "_uia_tree_cache", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self._uia_tree_cache = cache
+        cache[int(hwnd)] = dict(
+            bootId=boot_id,
+            cachedAt=time.monotonic(),
+            windowRect=list(w_rect),
+            title=title,
+            nodeLimit=int(node_limit),
+            controls=[dict(c, bounds=list(c.get("bounds") or []), patterns=list(c.get("patterns") or []), runtimeId=list(c.get("runtimeId") or [])) for c in controls],
+            docTexts=list(doc_texts),
+            textMeta=dict(text_meta),
+            documentFound=bool(document_found),
+            webContentCount=int(web_content_count),
+            rawControlCount=int(raw_control_count),
+            prunedControlCount=int(pruned_control_count),
+        )
+        while len(cache) > 16:
+            cache.pop(next(iter(cache)), None)
+
+    def _get_or_create_cache_request(self, *, tree_scope: int = UIA_TREESCOPE_ELEMENT_AND_CHILDREN) -> int:
+        """懒加载并复用指定 TreeScope 的 COM IUIAutomationCacheRequest（一次跨进程调用批量取回全部 14 项属性）。"""
+        uia_ptr = int(getattr(self, "_uia_ptr", 0) or 0)
+        if not IS_WINDOWS or not uia_ptr:
+            return 0
+        req_map = getattr(self, "_uia_cache_requests", None)
+        if not isinstance(req_map, dict):
+            req_map = {}
+            self._uia_cache_requests = req_map
+        key = (uia_ptr, int(tree_scope))
+        cached = int(req_map.get(key) or 0)
+        if cached:
+            return cached
+        cr = ctypes.c_void_p()
+        hr_cr = _dh()._vtbl_call(uia_ptr, 20, ctypes.c_long, [ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(cr))
+        if hr_cr != 0 or not cr.value:
+            return 0
+        try:
+            for prop_id in UIA_BATCH_CACHE_PROPERTY_IDS:
+                hr_p = _dh()._vtbl_call(cr.value, 3, ctypes.c_long, [ctypes.c_int], int(prop_id))
+                if hr_p != 0:
+                    _dh()._com_release(cr)
+                    return 0
+            hr_ts = _dh()._vtbl_call(cr.value, 7, ctypes.c_long, [ctypes.c_int], int(tree_scope))
+            if hr_ts != 0:
+                _dh()._com_release(cr)
+                return 0
+            cvc = ctypes.c_void_p()
+            hr_cvc = _dh()._vtbl_call(uia_ptr, 18, ctypes.c_long, [ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(cvc))
+            if hr_cvc == 0 and cvc.value:
+                try:
+                    _dh()._vtbl_call(cr.value, 9, ctypes.c_long, [ctypes.c_void_p], cvc.value)
+                finally:
+                    _dh()._com_release(cvc)
+            req_map[key] = int(cr.value)
+            return int(cr.value)
+        except Exception:
+            _dh()._com_release(cr)
+            return 0
+
     def _element_runtime_id(self, el_ptr: int) -> list[int]:
         sa = ctypes.c_void_p()
         hr = _dh()._vtbl_call(el_ptr, 4, ctypes.c_long, [ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(sa))
         if hr != 0 or not sa.value:
             return []
+        return safearray_to_int_list(sa, destroy=True)
+
+    def _element_info_cached(self, el_ptr: int, eid: str, *, include_full_text: bool = False) -> dict | None:
+        """从 COM CacheRequest 本地内存缓存零跨进程往返读取全部 14 项控件属性。"""
+        ct = ctypes.c_int(0)
+        hr_ct = _dh()._vtbl_call(el_ptr, 53, ctypes.c_long, [ctypes.POINTER(ctypes.c_int)], ctypes.byref(ct))
+        if hr_ct != 0:
+            return None
+        role = UIA_CONTROL_TYPES.get(ct.value, f"Type_{ct.value}")
+
+        name_b = ctypes.c_void_p()
+        _dh()._vtbl_call(el_ptr, 55, ctypes.c_long, [ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(name_b))
+        raw_name = _bstr_to_str(name_b.value)
+
+        aid_b = ctypes.c_void_p()
+        _dh()._vtbl_call(el_ptr, 61, ctypes.c_long, [ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(aid_b))
+        aid = _bstr_to_str(aid_b.value)
+
+        enabled = wt.BOOL(1)
+        _dh()._vtbl_call(el_ptr, 60, ctypes.c_long, [ctypes.POINTER(wt.BOOL)], ctypes.byref(enabled))
+
+        offscreen = wt.BOOL(0)
+        _dh()._vtbl_call(el_ptr, 70, ctypes.c_long, [ctypes.POINTER(wt.BOOL)], ctypes.byref(offscreen))
+
+        rc = wt.RECT()
+        _dh()._vtbl_call(el_ptr, 75, ctypes.c_long, [ctypes.POINTER(wt.RECT)], ctypes.byref(rc))
+        bounds = [int(rc.left), int(rc.top), max(0, int(rc.right - rc.left)), max(0, int(rc.bottom - rc.top))]
+
+        patterns: list[str] = []
+        for pname, prop_id in UIA_BATCH_PATTERN_AVAIL_PROPS:
+            v = VARIANT()
+            try:
+                hr_v = _dh()._vtbl_call(
+                    el_ptr, 12, ctypes.c_long,
+                    [ctypes.c_int, ctypes.POINTER(VARIANT)],
+                    int(prop_id), ctypes.byref(v),
+                )
+                if hr_v == 0 and v.vt == VT_BOOL and int(v.boolVal) != 0:
+                    patterns.append(pname)
+            finally:
+                try:
+                    _oleaut32.VariantClear(ctypes.byref(v))
+                except Exception:
+                    pass
+
+        raw_value = None
+        if "Value" in patterns:
+            vv = VARIANT()
+            try:
+                hr_vv = _dh()._vtbl_call(
+                    el_ptr, 12, ctypes.c_long,
+                    [ctypes.c_int, ctypes.POINTER(VARIANT)],
+                    UIA_VALUE_VALUE_PROPERTY_ID, ctypes.byref(vv),
+                )
+                if hr_vv == 0 and vv.vt == VT_BSTR and vv.bstrVal:
+                    raw_v = ctypes.wstring_at(vv.bstrVal)
+                    if raw_v:
+                        raw_value = raw_v
+            finally:
+                try:
+                    _oleaut32.VariantClear(ctypes.byref(vv))
+                except Exception:
+                    pass
+
+        if not (patterns or raw_name or aid or role in {"Custom", "DataItem", "Edit", "Document"}):
+            return None
+
+        rid: list[int] = []
+        v_rid = VARIANT()
         try:
-            lb, ub = wt.LONG(), wt.LONG()
-            if _oleaut32.SafeArrayGetLBound(sa, 1, ctypes.byref(lb)) != 0:
-                return []
-            if _oleaut32.SafeArrayGetUBound(sa, 1, ctypes.byref(ub)) != 0:
-                return []
-            out = []
-            for idx in range(lb.value, ub.value + 1):
-                i_idx = wt.LONG(idx)
-                val = ctypes.c_int(0)
-                if _oleaut32.SafeArrayGetElement(sa, ctypes.byref(i_idx), ctypes.byref(val)) == 0:
-                    out.append(int(val.value))
-            return out
+            hr_r = _dh()._vtbl_call(
+                el_ptr, 12, ctypes.c_long,
+                [ctypes.c_int, ctypes.POINTER(VARIANT)],
+                UIA_RUNTIME_ID_PROPERTY_ID, ctypes.byref(v_rid),
+            )
+            if hr_r == 0 and (v_rid.vt & VT_ARRAY) and v_rid.parray:
+                rid = safearray_to_int_list(v_rid.parray, destroy=False)
         finally:
-            _oleaut32.SafeArrayDestroy(sa)
+            try:
+                _oleaut32.VariantClear(ctypes.byref(v_rid))
+            except Exception:
+                pass
+
+        item = dict(
+            elementId=eid,
+            role=role,
+            name=raw_name[:200],
+            aid=aid[:120],
+            enabled=bool(enabled.value),
+            offscreen=bool(offscreen.value),
+            patterns=patterns,
+            bounds=bounds,
+            runtimeId=rid,
+        )
+        if raw_value is not None:
+            item["value"] = raw_value[:240]
+        if include_full_text:
+            if raw_name:
+                item["_fullName"] = raw_name
+            if raw_value:
+                item["_fullValue"] = raw_value
+        return item
 
     def _element_info(self, el_ptr: int, eid: str, *, include_full_text: bool = False) -> dict | None:
         ct = ctypes.c_int(0)
@@ -230,6 +437,142 @@ class UiaObserveMixin:
                 item["_fullValue"] = raw_value
         return item
 
+    def _walk_uia_batched(
+        self,
+        root_ptr: int,
+        max_nodes: int = 160,
+        *,
+        start_index: int = 0,
+        source_hwnd: int = 0,
+        skip_empty_containers: bool = False,
+        visited_multiplier: int = 4,
+        text_collector: list[str] | None = None,
+        text_meta: dict | None = None,
+        stop_at_document: bool = False,
+        found_documents: list[int] | None = None,
+        skip_offscreen_controls: bool = False,
+    ) -> list[dict] | None:
+        """基于 COM CacheRequest(TreeScope=Element|Children / Children) 的批量 UIA 遍历。
+
+        每个父节点仅需 1 次跨进程 BuildUpdatedCache 即可一次性拉回全部子节点及全部 14 项属性，
+        随后所有属性与子节点遍历均在进程内缓存完成（不可用时返回 None 自动回退逐属性 BFS）。
+        """
+        cr_root = self._get_or_create_cache_request(tree_scope=UIA_TREESCOPE_ELEMENT_AND_CHILDREN)
+        cr_children = self._get_or_create_cache_request(tree_scope=UIA_TREESCOPE_CHILDREN)
+        if not cr_root or not cr_children:
+            return None
+
+        cached_root = ctypes.c_void_p()
+        hr_root = _dh()._vtbl_call(
+            root_ptr, 9, ctypes.c_long,
+            [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)],
+            cr_root, ctypes.byref(cached_root),
+        )
+        if hr_root != 0 or not cached_root.value:
+            return None
+
+        out: list[dict] = []
+        queue: list[tuple[int, bool, bool]] = [(int(cached_root.value), True, True)]
+        visited = 0
+        max_visited = max(max_nodes * visited_multiplier, 240)
+        seen_texts: set[str] = set()
+        _CONTAINER_ROLES = {"Pane", "Group", "Custom", "Table", "List", "DataGrid", "Header"}
+        _TEXT_ROLES = {"Text", "Hyperlink", "ListItem", "DataItem", "Document", "Button", "TabItem", "TreeItem", "Edit"}
+        _SINGLE_NODE_TEXT_LIMIT = 12000
+        try:
+            while queue and len(out) < max_nodes and visited < max_visited:
+                cur_ptr, owned, children_prefetched = queue.pop(0)
+                visited += 1
+                descend = True
+                try:
+                    info = self._element_info_cached(cur_ptr, f"el_{start_index + len(out)}", include_full_text=(text_collector is not None))
+                    if info is not None:
+                        full_name = str(info.pop("_fullName", "") or "")
+                        full_val = str(info.pop("_fullValue", "") or "")
+                        if source_hwnd:
+                            info["sourceHwnd"] = source_hwnd
+                        if info["role"] == "Document" and stop_at_document and visited > 1:
+                            if found_documents is not None:
+                                _dh()._vtbl_call(cur_ptr, 1, wt.ULONG, [])
+                                found_documents.append(cur_ptr)
+                            descend = False
+                        ib = info.get("bounds") or [0, 0, 0, 0]
+                        is_hidden_node = bool(info.get("offscreen")) or (
+                            skip_offscreen_controls
+                            and info["role"] not in {"Window", "Document"}
+                            and (ib[2] <= 0 or ib[3] <= 0)
+                        )
+                        if text_collector is not None and info["role"] in _TEXT_ROLES:
+                            if is_hidden_node:
+                                if (full_name.strip() or full_val.strip()) and text_meta is not None:
+                                    text_meta["offscreenTextSkipped"] = True
+                            else:
+                                for raw_piece in (full_name.strip(), full_val.strip()):
+                                    if not raw_piece or len(raw_piece) < 2:
+                                        continue
+                                    if len(raw_piece) > _SINGLE_NODE_TEXT_LIMIT:
+                                        raw_piece = raw_piece[:_SINGLE_NODE_TEXT_LIMIT]
+                                        if text_meta is not None:
+                                            text_meta["singleNodeTruncated"] = True
+                                    if raw_piece not in seen_texts:
+                                        seen_texts.add(raw_piece)
+                                        text_collector.append(raw_piece)
+                        keep = True
+                        if skip_empty_containers and info["role"] in _CONTAINER_ROLES and not info.get("patterns") and not str(info.get("name") or "").strip():
+                            keep = False
+                        if keep and skip_offscreen_controls and is_hidden_node and info["role"] not in {"Window", "Document"}:
+                            keep = False
+                        if keep:
+                            out.append(info)
+                    if descend and len(out) < max_nodes and visited < max_visited and len(queue) < max_visited:
+                        arr_owner = 0
+                        arr = ctypes.c_void_p()
+                        try:
+                            if children_prefetched:
+                                hr_arr = _dh()._vtbl_call(cur_ptr, 19, ctypes.c_long, [ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(arr))
+                            else:
+                                exp = ctypes.c_void_p()
+                                hr_e = _dh()._vtbl_call(
+                                    cur_ptr, 9, ctypes.c_long,
+                                    [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)],
+                                    cr_children, ctypes.byref(exp),
+                                )
+                                if hr_e == 0 and exp.value:
+                                    arr_owner = int(exp.value)
+                                    hr_arr = _dh()._vtbl_call(arr_owner, 19, ctypes.c_long, [ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(arr))
+                                else:
+                                    hr_arr = -1
+                            if hr_arr == 0 and arr.value:
+                                try:
+                                    cnt = ctypes.c_int(0)
+                                    if _dh()._vtbl_call(arr.value, 3, ctypes.c_long, [ctypes.POINTER(ctypes.c_int)], ctypes.byref(cnt)) == 0:
+                                        for idx_c in range(max(0, int(cnt.value))):
+                                            if len(queue) >= max_visited:
+                                                break
+                                            ch = ctypes.c_void_p()
+                                            hr_g = _dh()._vtbl_call(
+                                                arr.value, 4, ctypes.c_long,
+                                                [ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)],
+                                                idx_c, ctypes.byref(ch),
+                                            )
+                                            if hr_g == 0 and ch.value:
+                                                queue.append((int(ch.value), True, False))
+                                finally:
+                                    _dh()._com_release(arr)
+                        finally:
+                            if arr_owner:
+                                _dh()._com_release(arr_owner)
+                finally:
+                    if owned:
+                        _dh()._com_release(cur_ptr)
+            if queue and text_meta is not None:
+                text_meta["treeBudgetTruncated"] = True
+        finally:
+            for ptr, owned, _ in queue:
+                if owned:
+                    _dh()._com_release(ptr)
+        return out
+
     def _walk_uia(
         self,
         root_ptr: int,
@@ -244,9 +587,29 @@ class UiaObserveMixin:
         stop_at_document: bool = False,
         found_documents: list[int] | None = None,
         skip_offscreen_controls: bool = False,
+        use_cache_request: bool = True,
     ) -> list[dict]:
-        """广度优先遍历原生 COM ControlViewWalker，提取精简控件清单（支持网页 Document 子树独立预算与完整正文提取）。"""
-        if not self._walker_ptr or not root_ptr:
+        """广度优先遍历原生 COM UIA 控件树：优先走 CacheRequest 批量取属性，不支持时自动无缝回退 ControlViewWalker BFS。"""
+        if not root_ptr:
+            return []
+        # 若调用方未在实例上显式覆盖 _element_info（如单元测试桩），优先走 CacheRequest 批量模式
+        if use_cache_request and getattr(self, "_uia_ptr", 0) and "_element_info" not in getattr(self, "__dict__", {}):
+            batched = self._walk_uia_batched(
+                root_ptr,
+                max_nodes=max_nodes,
+                start_index=start_index,
+                source_hwnd=source_hwnd,
+                skip_empty_containers=skip_empty_containers,
+                visited_multiplier=visited_multiplier,
+                text_collector=text_collector,
+                text_meta=text_meta,
+                stop_at_document=stop_at_document,
+                found_documents=found_documents,
+                skip_offscreen_controls=skip_offscreen_controls,
+            )
+            if batched is not None:
+                return batched
+        if not self._walker_ptr:
             return []
         out: list[dict] = []
         queue: list[tuple[int, bool]] = [(root_ptr, False)]
@@ -332,9 +695,161 @@ class UiaObserveMixin:
                     _dh()._com_release(ptr)
         return out
 
-    def _find_element_by_ref(self, root_ptr: int, *, runtime_id=None, aid="", name="", role="", max_visited: int = 3200) -> int:
-        """在目标窗口子树内重新定位控件（优先按精确 runtimeId，次按 aid/name/role），返回 AddRef 后的 COM 指针。"""
-        if not self._walker_ptr or not root_ptr:
+    def _find_element_by_condition(
+        self,
+        root_ptr: int,
+        *,
+        runtime_id=None,
+        aid: str = "",
+        name: str = "",
+        role: str = "",
+    ) -> tuple[bool, int]:
+        """使用 IUIAutomation::CreatePropertyCondition + FindFirst(TreeScope_Subtree) 单次跨进程条件定位控件。
+
+        返回 `(handled, found_ptr)`：`handled=False` 表示当前环境不支持条件查找，调用方应回退 BFS。
+        """
+        uia_ptr = int(getattr(self, "_uia_ptr", 0) or 0)
+        if not IS_WINDOWS or not uia_ptr or not root_ptr:
+            return False, 0
+
+        def _make_prop_cond(prop_id: int, variant_val: VARIANT) -> int:
+            c = ctypes.c_void_p()
+            hr = _dh()._vtbl_call(
+                uia_ptr, 23, ctypes.c_long,
+                [ctypes.c_int, VARIANT, ctypes.POINTER(ctypes.c_void_p)],
+                int(prop_id), variant_val, ctypes.byref(c),
+            )
+            return int(c.value) if (hr == 0 and c.value) else 0
+
+        def _and_with_role(base_cond: int) -> int:
+            ct_id = UIA_ROLE_TO_CONTROL_TYPE.get(str(role or "").strip())
+            if not ct_id or not base_cond:
+                return base_cond
+            v_ct = VARIANT()
+            v_ct.vt = VT_I4
+            v_ct.lVal = int(ct_id)
+            role_cond = _make_prop_cond(UIA_CONTROL_TYPE_PROPERTY_ID, v_ct)
+            if not role_cond:
+                return base_cond
+            combined = ctypes.c_void_p()
+            try:
+                hr = _dh()._vtbl_call(
+                    uia_ptr, 25, ctypes.c_long,
+                    [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)],
+                    base_cond, role_cond, ctypes.byref(combined),
+                )
+                if hr == 0 and combined.value:
+                    _dh()._com_release(base_cond)
+                    return int(combined.value)
+                return base_cond
+            finally:
+                _dh()._com_release(role_cond)
+
+        def _find_first(cond_ptr: int) -> tuple[bool, int]:
+            if not cond_ptr:
+                return False, 0
+            found = ctypes.c_void_p()
+            hr = _dh()._vtbl_call(
+                root_ptr, 5, ctypes.c_long,
+                [ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)],
+                UIA_TREESCOPE_SUBTREE, cond_ptr, ctypes.byref(found),
+            )
+            if hr != 0:
+                return False, 0
+            return True, int(found.value or 0)
+
+        want_rid = list(runtime_id) if isinstance(runtime_id, list) and runtime_id else None
+        if want_rid is not None:
+            sa = _oleaut32.SafeArrayCreateVector(VT_I4, 0, len(want_rid))
+            if not sa:
+                return False, 0
+            for idx_r, rv in enumerate(want_rid):
+                ii = wt.LONG(idx_r)
+                iv = ctypes.c_int(int(rv))
+                if _oleaut32.SafeArrayPutElement(sa, ctypes.byref(ii), ctypes.byref(iv)) != 0:
+                    _oleaut32.SafeArrayDestroy(sa)
+                    return False, 0
+            v_rid = VARIANT()
+            v_rid.vt = VT_ARRAY | VT_I4
+            v_rid.parray = sa
+            cond = 0
+            try:
+                cond = _make_prop_cond(UIA_RUNTIME_ID_PROPERTY_ID, v_rid)
+                if not cond:
+                    return False, 0
+                return _find_first(cond)
+            finally:
+                if cond:
+                    _dh()._com_release(cond)
+                try:
+                    _oleaut32.VariantClear(ctypes.byref(v_rid))
+                except Exception:
+                    pass
+
+        handled_any = False
+        if aid:
+            v_aid = VARIANT()
+            v_aid.vt = VT_BSTR
+            v_aid.bstrVal = _oleaut32.SysAllocString(str(aid))
+            cond = 0
+            try:
+                cond = _and_with_role(_make_prop_cond(UIA_AUTOMATION_ID_PROPERTY_ID, v_aid))
+                if cond:
+                    ok_q, ptr = _find_first(cond)
+                    handled_any = handled_any or ok_q
+                    if ptr:
+                        return True, ptr
+            finally:
+                if cond:
+                    _dh()._com_release(cond)
+                try:
+                    _oleaut32.VariantClear(ctypes.byref(v_aid))
+                except Exception:
+                    pass
+
+        if name:
+            v_name = VARIANT()
+            v_name.vt = VT_BSTR
+            v_name.bstrVal = _oleaut32.SysAllocString(str(name))
+            cond = 0
+            try:
+                cond = _and_with_role(_make_prop_cond(UIA_NAME_PROPERTY_ID, v_name))
+                if cond:
+                    ok_q, ptr = _find_first(cond)
+                    handled_any = handled_any or ok_q
+                    if ptr:
+                        return True, ptr
+            finally:
+                if cond:
+                    _dh()._com_release(cond)
+                try:
+                    _oleaut32.VariantClear(ctypes.byref(v_name))
+                except Exception:
+                    pass
+
+        return handled_any, 0
+
+    def _find_element_by_ref(
+        self,
+        root_ptr: int,
+        *,
+        runtime_id=None,
+        aid="",
+        name="",
+        role="",
+        max_visited: int = 3200,
+        use_condition: bool = True,
+    ) -> int:
+        """在目标窗口子树内重新定位控件（优先单次 FindFirst 条件查询，不支持时回退 BFS），返回 AddRef 后的 COM 指针。"""
+        if not root_ptr:
+            return 0
+        if use_condition and getattr(self, "_uia_ptr", 0):
+            handled, found = self._find_element_by_condition(
+                root_ptr, runtime_id=runtime_id, aid=aid, name=name, role=role,
+            )
+            if handled:
+                return found
+        if not self._walker_ptr:
             return 0
         want_rid = list(runtime_id) if isinstance(runtime_id, list) and runtime_id else None
         queue: list[tuple[int, bool]] = [(root_ptr, False)]
@@ -842,6 +1357,8 @@ class UiaObserveMixin:
         )
         if used_uia_fallback:
             res["fallback"] = "uia"
+        if ok:
+            self.invalidate_uia_cache(hwnd)
         if not ok:
             res["errorCode"] = status
             res["error"] = f"窗口管理动作 {act} 执行失败"
@@ -852,7 +1369,8 @@ class UiaObserveMixin:
                        element_id: str | None = None, max_nodes: int = 160,
                        text_offset: int = 0, max_text_chars: int = 6000,
                        ocr: str = "auto", zoom_scale: float | None = None,
-                       max_long_edge: int | None = None, image_format: str | None = None) -> dict:
+                       max_long_edge: int | None = None, image_format: str | None = None,
+                       fresh: bool = False, compact: bool = False) -> dict:
         if not IS_WINDOWS:
             return dict(ok=False, errorCode="unsupported_os", error="桌面助手仅支持 Windows")
         t0 = time.monotonic()
@@ -885,14 +1403,46 @@ class UiaObserveMixin:
 
         self._show_background_hud(hwnd, "后台操作中", title=title, ttl_sec=6.0)
 
+        boot_id = getattr(self, "_snap_boot_id", None)
+        if not boot_id:
+            boot_id = secrets.token_hex(4)
+            self._snap_boot_id = boot_id
+
         controls: list[dict] = []
         doc_texts: list[str] = []
         text_meta: dict = dict(treeBudgetTruncated=False, singleNodeTruncated=False, offscreenTextSkipped=False)
         document_found = False
         web_content_count = 0
+        raw_control_count = 0
+        pruned_control_count = 0
+        uia_cache_hit = False
         node_limit = max(10, min(int(max_nodes), 400))
 
-        if self._uia_ptr:
+        cached_tree = None
+        if self._uia_ptr and not fresh:
+            cached_tree = self._get_cached_uia_tree(
+                hwnd,
+                node_limit=node_limit,
+                w_rect=w_rect,
+                title=title,
+                boot_id=boot_id,
+            )
+
+        if cached_tree is not None:
+            uia_cache_hit = True
+            controls = [
+                dict(c, bounds=list(c.get("bounds") or []), patterns=list(c.get("patterns") or []), runtimeId=list(c.get("runtimeId") or []))
+                for c in (cached_tree.get("controls") or [])[:node_limit]
+            ]
+            for idx_c, c_item in enumerate(controls):
+                c_item["elementId"] = f"el_{idx_c}"
+            doc_texts = list(cached_tree.get("docTexts") or [])
+            text_meta = dict(cached_tree.get("textMeta") or text_meta)
+            document_found = bool(cached_tree.get("documentFound"))
+            web_content_count = min(int(cached_tree.get("webContentCount") or 0), len(controls))
+            raw_control_count = int(cached_tree.get("rawControlCount") or len(controls))
+            pruned_control_count = int(cached_tree.get("prunedControlCount") or 0)
+        elif self._uia_ptr:
             render_hwnd = _find_chromium_render_hwnd(hwnd) if is_chromium else 0
             if is_chromium:
                 _wake_chromium_uia(hwnd, render_hwnd)
@@ -988,12 +1538,26 @@ class UiaObserveMixin:
                 if ext_browser and not document_found:
                     doc_texts.clear()
 
-        raw_control_count = len(controls)
-        controls, pruned_control_count = _dedupe_and_prune_controls(
-            controls, w_rect, max_nodes=node_limit,
-        )
-        if web_content_count > len(controls):
-            web_content_count = len(controls)
+            raw_control_count = len(controls)
+            controls, pruned_control_count = _dedupe_and_prune_controls(
+                controls, w_rect, max_nodes=node_limit,
+            )
+            if web_content_count > len(controls):
+                web_content_count = len(controls)
+            self._store_cached_uia_tree(
+                hwnd,
+                node_limit=node_limit,
+                w_rect=w_rect,
+                title=title,
+                boot_id=boot_id,
+                controls=controls,
+                doc_texts=doc_texts,
+                text_meta=text_meta,
+                document_found=document_found,
+                web_content_count=web_content_count,
+                raw_control_count=raw_control_count,
+                pruned_control_count=pruned_control_count,
+            )
 
         text_off = max(0, int(text_offset or 0))
         text_lim = max(200, min(int(max_text_chars or 6000), 20000))
@@ -1012,10 +1576,6 @@ class UiaObserveMixin:
         content_text_complete = bool(content_text_full) and (not trunc_reasons)
         content_text_source = "uia_document_tree" if document_found else "uia_window_controls"
 
-        boot_id = getattr(self, "_snap_boot_id", None)
-        if not boot_id:
-            boot_id = secrets.token_hex(4)
-            self._snap_boot_id = boot_id
         self._snap_seq = int(getattr(self, "_snap_seq", 0)) + 1
         snap_ver = f"sv_{boot_id}_{int(hwnd)}_{self._snap_seq}"
 
@@ -1156,7 +1716,7 @@ class UiaObserveMixin:
                 out_c["relBounds"] = [int(b[0]) - w_rect[0], int(b[1]) - w_rect[1], int(b[2]), int(b[3])]
             return out_c
 
-        return dict(
+        result = dict(
             ok=True,
             targetId=f"win:{hwnd:x}",
             snapshotVersion=snap_ver,
@@ -1180,6 +1740,7 @@ class UiaObserveMixin:
             **capture_scale_meta,
             coordinateSystem="controls[].bounds=screen_abs; controls[].relBounds/ocrLines[].bounds/unexpandedItems[].bounds/crop_bounds/region_bounds=window_relative",
             elapsedMs=int((time.monotonic() - t0) * 1000),
+            **({"uiaCacheHit": True} if uia_cache_hit else {}),
             controlCount=len(controls),
             **({"prunedControlCount": pruned_control_count, "rawControlCount": raw_control_count} if pruned_control_count > 0 else {}),
             controls=[_export_control(c) for c in controls],
@@ -1207,6 +1768,49 @@ class UiaObserveMixin:
             **({"appliedZoomScale": cap["appliedScale"]} if isinstance(cap, dict) and cap.get("appliedScale", 1.0) > 1.05 else {}),
             **({"captureError": capture_error} if capture_error else {}),
         )
+        if compact:
+            return compact_observe_payload(result, compact_controls=True, compact_ocr=True)
+        return result
+
+    def _read_control_state(self, el_ptr: int, *, action: str = "", pat_ptr: int = 0) -> dict:
+        """读取目标 UIA 控件的动作前后状态快照（toggleState/expandCollapseState/isSelected/value/name/enabled）。"""
+        state: dict = {}
+        if not el_ptr:
+            return state
+        try:
+            name_b = ctypes.c_void_p()
+            if _dh()._vtbl_call(el_ptr, 23, ctypes.c_long, [ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(name_b)) == 0:
+                state["name"] = _bstr_to_str(name_b.value)[:200]
+        except Exception:
+            pass
+        try:
+            en = wt.BOOL(1)
+            if _dh()._vtbl_call(el_ptr, 28, ctypes.c_long, [ctypes.POINTER(wt.BOOL)], ctypes.byref(en)) == 0:
+                state["enabled"] = bool(en.value)
+        except Exception:
+            pass
+        act_l = str(action or "").strip().lower()
+        if pat_ptr:
+            try:
+                if act_l == "toggle":
+                    ts = ctypes.c_int(-1)
+                    if _dh()._vtbl_call(pat_ptr, 4, ctypes.c_long, [ctypes.POINTER(ctypes.c_int)], ctypes.byref(ts)) == 0:
+                        state["toggleState"] = UIA_TOGGLE_STATES.get(int(ts.value), str(int(ts.value)))
+                elif act_l in {"expand", "collapse"}:
+                    ecs = ctypes.c_int(-1)
+                    if _dh()._vtbl_call(pat_ptr, 5, ctypes.c_long, [ctypes.POINTER(ctypes.c_int)], ctypes.byref(ecs)) == 0:
+                        state["expandCollapseState"] = UIA_EXPAND_COLLAPSE_STATES.get(int(ecs.value), str(int(ecs.value)))
+                elif act_l == "select":
+                    sel = wt.BOOL(0)
+                    if _dh()._vtbl_call(pat_ptr, 6, ctypes.c_long, [ctypes.POINTER(wt.BOOL)], ctypes.byref(sel)) == 0:
+                        state["isSelected"] = bool(sel.value)
+                elif act_l == "set_value":
+                    vb = ctypes.c_void_p()
+                    if _dh()._vtbl_call(pat_ptr, 4, ctypes.c_long, [ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(vb)) == 0:
+                        state["value"] = _bstr_to_str(vb.value)[:240]
+            except Exception:
+                pass
+        return state
 
     # -------- 5. 非侵入原生 COM UIA 语义操作（绝不静默降级 SendInput） --------
     def act_uia(self, *, hwnd: int, action: str, snapshot_version: str = "",
@@ -1345,9 +1949,13 @@ class UiaObserveMixin:
 
             verified_value = None
             value_matched = None
+            chromium = False
+            rich_edit = False
+            state_before = self._read_control_state(target_ptr, action=action_l, pat_ptr=pat_ptr.value)
+            state_after: dict = {}
             try:
                 if action_l == "set_value":
-                    control, control_class = _native_control(hwnd, target_ptr)
+                    control, control_class = _native_control(hwnd, target_ptr, vtbl_call=_dh()._vtbl_call)
                     edit = control if control_class == "edit" else 0
                     rich_edit = control_class in {"richedit50w", "richedit20w"}
                     # WM_SETTEXT 能改只读框，直填前保留原来由 ValuePattern 执行的可写性检查。
@@ -1369,13 +1977,13 @@ class UiaObserveMixin:
                         _oleaut32.SysFreeString(bstr)
                     if hr_act == 0:
                         chromium = not edit and _is_chromium_window(_dh()._window_class(hwnd), "")
-                        verified_value = _read_back_value(pat_ptr.value, expected, chromium=chromium)
+                        verified_value = _read_back_value(pat_ptr.value, expected, chromium=chromium, vtbl_call=_dh()._vtbl_call)
                         if rich_edit and verified_value is not None:
                             verified_value, value_matched = _verify_rich_edit(control, verified_value, expected)
                         elif verified_value is not None or chromium:
                             value_matched = verified_value == expected
                 elif action_l in _BUTTON_STYLES:
-                    button, control_class = _native_control(hwnd, target_ptr)
+                    button, control_class = _native_control(hwnd, target_ptr, vtbl_call=_dh()._vtbl_call)
                     if control_class == "button" and (_dh()._user32.GetWindowLongW(button, GWL_STYLE) & BS_TYPEMASK) in _BUTTON_STYLES[action_l]:
                         if not _dh()._user32.IsWindowEnabled(button):
                             return dict(ok=False, errorCode="control_not_actionable", inputOccupied=False,
@@ -1403,6 +2011,25 @@ class UiaObserveMixin:
                     hr_act = _dh()._vtbl_call(pat_ptr.value, slot, ctypes.c_long, [ctypes.c_int, ctypes.c_int], h_amt, v_amt)
                 else:
                     hr_act = _dh()._vtbl_call(pat_ptr.value, slot, ctypes.c_long, [])
+
+                if hr_act == 0:
+                    self.invalidate_uia_cache(hwnd)
+                    if not _dh()._user32.IsWindow(hwnd):
+                        state_after = {"windowExists": False}
+                    elif action_l == "set_value":
+                        state_after = self._read_control_state(target_ptr, action="", pat_ptr=0)
+                        if verified_value is not None:
+                            state_after["value"] = str(verified_value)[:240]
+                    else:
+                        state_after = self._read_control_state(target_ptr, action=action_l, pat_ptr=pat_ptr.value)
+                        # Chromium 辅助功能树异步刷新时补一次极短复读，避免误报未生效
+                        if action_l in {"toggle", "expand", "collapse", "select"} and state_after == state_before:
+                            if _is_chromium_window(_dh()._window_class(hwnd), ""):
+                                time.sleep(0.03)
+                                if _dh()._user32.IsWindow(hwnd):
+                                    state_after = self._read_control_state(target_ptr, action=action_l, pat_ptr=pat_ptr.value)
+                                else:
+                                    state_after = {"windowExists": False}
             finally:
                 _dh()._com_release(pat_ptr)
 
@@ -1417,6 +2044,35 @@ class UiaObserveMixin:
                     focusStolenByApp=focus_stolen,
                     error=f"UIA {action_l} 执行返回错误 0x{hr_act & 0xffffffff:08x}",
                 )
+
+            state_changed = bool(state_before != state_after)
+            effect_verified = True
+            unverified_reason = ""
+            if action_l == "toggle":
+                if "toggleState" in state_before and "toggleState" in state_after:
+                    if state_after["toggleState"] == state_before["toggleState"]:
+                        effect_verified = False
+                        unverified_reason = f"toggle_state_unchanged:{state_after['toggleState']}"
+            elif action_l == "expand":
+                if "expandCollapseState" in state_after:
+                    if state_after["expandCollapseState"] not in {"expanded", "partially_expanded"}:
+                        effect_verified = False
+                        unverified_reason = f"expand_not_applied:{state_after['expandCollapseState']}"
+            elif action_l == "collapse":
+                if "expandCollapseState" in state_after:
+                    if state_after["expandCollapseState"] != "collapsed":
+                        effect_verified = False
+                        unverified_reason = f"collapse_not_applied:{state_after['expandCollapseState']}"
+            elif action_l == "select":
+                if "isSelected" in state_after:
+                    if not bool(state_after["isSelected"]):
+                        effect_verified = False
+                        unverified_reason = "selection_not_applied"
+            elif action_l == "set_value":
+                if value_matched is False:
+                    effect_verified = False
+                    unverified_reason = "value_mismatch"
+
             res = dict(
                 ok=True,
                 status="control_acted",
@@ -1425,10 +2081,32 @@ class UiaObserveMixin:
                 focusStolenByApp=focus_stolen,
                 elementBounds=el_bounds,
                 windowBounds=dict(x=w_rect[0], y=w_rect[1], w=w_rect[2], h=w_rect[3]),
+                stateBefore=state_before,
+                stateAfter=state_after,
+                stateChanged=state_changed,
+                effectVerified=effect_verified,
             )
             if action_l == "set_value" and (chromium or rich_edit) and value_matched is False:
-                res.update(ok=False, status="value_unconfirmed", errorCode="value_unconfirmed",
-                           valueMatched=False, error="已执行一次填写，但未核对到目标文字。请先查看输入框当前内容。")
+                res.update(
+                    ok=False,
+                    status="value_unconfirmed",
+                    errorCode="value_unconfirmed",
+                    valueMatched=False,
+                    effectVerified=False,
+                    unverifiedReason="value_mismatch",
+                    error="已执行一次填写，但未核对到目标文字。请先查看输入框当前内容。",
+                )
+            elif not effect_verified:
+                res.update(
+                    ok=False,
+                    status="effect_unverified",
+                    errorCode="effect_unverified",
+                    effectVerified=False,
+                    unverifiedReason=unverified_reason,
+                    error=f"UIA {action_l} 已执行，但目标控件状态未按预期生效（{unverified_reason}）。",
+                )
+                if action_l == "set_value":
+                    res["valueMatched"] = False
             if verified_value is not None:
                 res["verifiedValue"] = verified_value
                 res["valueMatched"] = value_matched

@@ -1,0 +1,18 @@
+{
+  "engine": "grok",
+  "name": "03_quota_exceeded",
+  "description": "Grok weekly quota and monthly spending cap exhausted",
+  "cliVersion": "grok 2.0.25",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"system\", \"session_id\": \"grok-sess-quota\"}",
+    "{\"type\": \"end\", \"is_error\": true, \"error\": \"SuperGrok weekly quota exhausted and monthly spending cap reached\"}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "quota",
+    "retryable": false,
+    "sessionId": "grok-sess-quota"
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "engine": "qwen",
+  "name": "07_version_unsupported",
+  "description": "Outdated Qwen CLI rejecting --approval-mode",
+  "cliVersion": "qwen-code 0.0.5",
+  "exitCode": 2,
+  "stdoutLines": [],
+  "stderrLines": [
+    "error: unknown option '--approval-mode' (qwen code version 0.0.5 is unsupported)"
+  ],
+  "expected": {
+    "ok": false,
+    "failureCategory": "version_unsupported",
+    "retryable": false
+  }
+}

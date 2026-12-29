@@ -1,0 +1,16 @@
+{
+  "engine": "opencode",
+  "name": "07_version_unsupported",
+  "description": "Outdated OpenCode CLI rejecting --variant",
+  "cliVersion": "opencode 0.0.9",
+  "exitCode": 2,
+  "stdoutLines": [],
+  "stderrLines": [
+    "Error: unknown flag '--variant' (opencode version 0.0.9 is unsupported)"
+  ],
+  "expected": {
+    "ok": false,
+    "failureCategory": "version_unsupported",
+    "retryable": false
+  }
+}

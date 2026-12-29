@@ -1,0 +1,25 @@
+{
+  "engine": "kimi",
+  "name": "01_success_stream",
+  "description": "Kimi Code CLI stream-json init, think, assistant tool_use/text, tool result, and usage",
+  "cliVersion": "kimi, version 0.18.0",
+  "exitCode": 0,
+  "stdoutLines": [
+    "{\"type\": \"init\", \"session_id\": \"km-sess-001\"}",
+    "{\"type\": \"think\", \"think\": \"Checking dependency graph.\"}",
+    "{\"type\": \"assistant\", \"message_id\": \"km-m1\", \"content\": [{\"type\": \"tool_use\", \"id\": \"km-t1\", \"name\": \"read_file\", \"input\": {\"path\": \"pyproject.toml\"}}]}",
+    "{\"type\": \"tool\", \"tool_call_id\": \"km-t1\", \"content\": \"[project]\\nname = 'demo'\"}",
+    "{\"type\": \"assistant\", \"message_id\": \"km-m2\", \"content\": [{\"type\": \"text\", \"text\": \"Dependencies verified.\"}]}",
+    "{\"type\": \"result\", \"usage\": {\"input_tokens\": 420, \"output_tokens\": 19, \"cached_tokens\": 60}}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": true,
+    "failureCategory": null,
+    "retryable": false,
+    "sessionId": "km-sess-001",
+    "textExact": "Dependencies verified.",
+    "minSteps": 2,
+    "hasUsage": true
+  }
+}

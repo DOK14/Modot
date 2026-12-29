@@ -1,0 +1,18 @@
+{
+  "engine": "qoder",
+  "name": "03_quota_exceeded",
+  "description": "Qoder quota exhausted / plan limit reached",
+  "cliVersion": "qodercli version 0.8.0",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"init\", \"session_id\": \"qd-sess-quota\"}",
+    "{\"type\": \"result\", \"is_error\": true, \"error\": \"Qoder quota exhausted: plan limit reached\"}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "quota",
+    "retryable": false,
+    "sessionId": "qd-sess-quota"
+  }
+}

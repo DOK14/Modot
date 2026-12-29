@@ -1,0 +1,21 @@
+{
+  "engine": "grok",
+  "name": "02_auth_expired",
+  "description": "Grok 401 unauthorized requiring grok login",
+  "cliVersion": "grok 2.0.25",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"system\", \"session_id\": \"grok-sess-401\"}",
+    "{\"type\": \"error\", \"message\": \"401 Unauthorized: XAI_API_KEY is invalid or session expired, run grok login\"}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "auth_expired",
+    "retryable": false,
+    "sessionId": "grok-sess-401",
+    "errorContains": [
+      "401"
+    ]
+  }
+}

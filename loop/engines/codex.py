@@ -14,11 +14,12 @@ import sys
 from typing import Any, Callable
 
 from .common import (
-    CliEngineAdapter, IS_WINDOWS, _CREATE_NO_WINDOW, _DEFAULT_MODELS, _ce_attr,
+    CRASH_EXIT_CODES, CliEngineAdapter, FailureCategory, FailureRule,
+    IS_WINDOWS, _CREATE_NO_WINDOW, _DEFAULT_MODELS, _ce_attr,
     _classify_tool_kind, _format_reset_countdown, _human_tool_title, _norm_dir,
     _run_quick_cmd, _short_shell_label, _toml_str, _wrap_windows_argv,
-    ensure_subprocess_env, ir_attention, ir_message, ir_session, ir_step,
-    ir_thought, ir_usage,
+    ensure_subprocess_env, failure_rule, ir_attention, ir_message, ir_session,
+    ir_step, ir_thought, ir_usage,
 )
 
 def _codex_home() -> Path:
@@ -132,6 +133,63 @@ class CodexAdapter(CliEngineAdapter):
     """OpenAI Codex CLI（`codex exec --json` / `codex exec resume` + `-c mcp_servers.modot...`）。"""
 
     engine_id = "codex"
+    VERSION_ARGS: tuple[str, ...] = ("--version",)
+    MIN_CLI_VERSION: tuple[int, ...] = (0, 1, 0)
+    FAILURE_RULES: tuple[FailureRule, ...] = (
+        failure_rule(
+            "codex_version_unsupported",
+            FailureCategory.VERSION_UNSUPPORTED,
+            r"\bunsupported\s+codex\s+(?:cli\s+)?version\b",
+            r"\bunrecognized\s+(?:option|argument)\s+['\"`]?(?:--skip-git-repo-check|--json|exec)['\"`]?",
+            r"\bcodex\s+cli\s+version\s+v?\d+\.\d+(?:\.\d+)?\s+is\s+(?:below|older|unsupported)",
+            reason="Codex CLI 版本过低，请升级到最新官方版本",
+        ),
+        failure_rule(
+            "codex_auth_expired",
+            FailureCategory.AUTH_EXPIRED,
+            r"\bcodex\s+login\b",
+            r"\brefresh_token_reused\b",
+            r"\btoken_expired\b",
+            r"\bopenai_api_key\b.{0,40}(?:missing|invalid|expired|not\s+set)",
+            r"\binvalid_api_key\b",
+            r"(?:^|\b)401\b.{0,40}(?:unauthorized|invalid|authentication)",
+            reason="Codex CLI 登录态或 API 凭据已失效，请重新运行 codex login",
+        ),
+        failure_rule(
+            "codex_quota_exhausted",
+            FailureCategory.QUOTA,
+            r"\binsufficient_quota\b",
+            r"\busage_limit_reached\b",
+            r"you(?:'ve| have)\s+hit\s+your\s+usage\s+limit",
+            r"\bchatgpt\s+(?:plus|pro|team)\s+usage\s+limit\b",
+            r"\bexceeded\s+your\s+current\s+quota\b",
+            reason="Codex 账户配额或套餐额度已用尽",
+        ),
+        failure_rule(
+            "codex_crash",
+            FailureCategory.CRASH,
+            r"\bthread\s+'[^']+'\s+panicked\s+at\b",
+            r"\bsegmentation\s+fault\b|\bsigsegv\b|\bsigabrt\b",
+            exit_codes=CRASH_EXIT_CODES,
+            reason="Codex CLI 进程异常崩溃",
+        ),
+        failure_rule(
+            "codex_rate_limit",
+            FailureCategory.RATE_LIMIT,
+            r"\brate_limit_exceeded\b",
+            r"(?:^|\b)(?:http[/\s]*)?429\b",
+            r"\btoo\s+many\s+requests\b",
+            reason="OpenAI / Codex 上游触发速率限制（429）",
+        ),
+        failure_rule(
+            "codex_transient",
+            FailureCategory.TRANSIENT,
+            r"\bstream\s+disconnected\s+before\s+completion\b",
+            r"\b(?:http[/\s]*)?50[234]\b",
+            r"\beconnreset\b|\bunexpected\s+eof\b|\bservice\s+unavailable\b",
+            reason="Codex 上游流连接或服务端瞬态波动",
+        ),
+    )
 
     def build_command(
         self,

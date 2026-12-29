@@ -1,0 +1,28 @@
+{
+  "engine": "claude",
+  "name": "01_success_stream",
+  "description": "Claude Code stream-json with thinking/text deltas, tool_use/tool_result, and modelUsage",
+  "cliVersion": "2.1.12 (Claude Code)",
+  "exitCode": 0,
+  "stdoutLines": [
+    "{\"type\": \"system\", \"subtype\": \"init\", \"session_id\": \"cl-sess-001\"}",
+    "{\"type\": \"stream_event\", \"event\": {\"type\": \"message_start\", \"message\": {\"id\": \"cl-m1\"}}}",
+    "{\"type\": \"stream_event\", \"event\": {\"type\": \"content_block_delta\", \"delta\": {\"type\": \"thinking_delta\", \"thinking\": \"Checking test cases.\"}}}",
+    "{\"type\": \"assistant\", \"message\": {\"id\": \"cl-m1\", \"content\": [{\"type\": \"tool_use\", \"id\": \"cl-tu-1\", \"name\": \"read_file\", \"input\": {\"file_path\": \"src/validator.py\"}}]}}",
+    "{\"type\": \"user\", \"message\": {\"content\": [{\"type\": \"tool_result\", \"tool_use_id\": \"cl-tu-1\", \"content\": \"def validate(x): return bool(x)\"}]}}",
+    "{\"type\": \"stream_event\", \"event\": {\"type\": \"message_start\", \"message\": {\"id\": \"cl-m2\"}}}",
+    "{\"type\": \"stream_event\", \"event\": {\"type\": \"content_block_delta\", \"delta\": {\"type\": \"text_delta\", \"text\": \"Added validation tests.\"}}}",
+    "{\"type\": \"stream_event\", \"event\": {\"type\": \"message_stop\"}}",
+    "{\"type\": \"result\", \"subtype\": \"success\", \"session_id\": \"cl-sess-001\", \"result\": \"Added validation tests.\", \"usage\": {\"input_tokens\": 800, \"cache_read_input_tokens\": 300, \"output_tokens\": 44}, \"modelUsage\": {\"claude-sonnet-5-6\": {\"contextWindow\": 1000000, \"maxOutputTokens\": 64000}}}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": true,
+    "failureCategory": null,
+    "retryable": false,
+    "sessionId": "cl-sess-001",
+    "textExact": "Added validation tests.",
+    "minSteps": 2,
+    "hasUsage": true
+  }
+}

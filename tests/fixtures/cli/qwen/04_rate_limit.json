@@ -1,0 +1,18 @@
+{
+  "engine": "qwen",
+  "name": "04_rate_limit",
+  "description": "Qwen 429 Throttling.RateQuota",
+  "cliVersion": "qwen-code 0.9.1",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"init\", \"session_id\": \"qw-sess-429\"}",
+    "{\"type\": \"error\", \"message\": \"HTTP 429 Throttling.RateQuota: Too Many Requests\"}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "rate_limit",
+    "retryable": true,
+    "sessionId": "qw-sess-429"
+  }
+}

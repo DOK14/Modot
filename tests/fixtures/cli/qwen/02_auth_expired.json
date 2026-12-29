@@ -1,0 +1,18 @@
+{
+  "engine": "qwen",
+  "name": "02_auth_expired",
+  "description": "Qwen 401 InvalidApiKey / expired OAuth token",
+  "cliVersion": "qwen-code 0.9.1",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"init\", \"session_id\": \"qw-sess-401\"}",
+    "{\"type\": \"error\", \"message\": \"401 InvalidApiKey: DASHSCOPE_API_KEY is invalid or Qwen OAuth token has expired\"}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "auth_expired",
+    "retryable": false,
+    "sessionId": "qw-sess-401"
+  }
+}

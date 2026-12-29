@@ -1,0 +1,18 @@
+{
+  "engine": "kimi",
+  "name": "05_transient_error",
+  "description": "Kimi 503 engine_overloaded_error",
+  "cliVersion": "kimi, version 0.18.0",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"init\", \"session_id\": \"km-sess-503\"}",
+    "{\"type\": \"error\", \"message\": \"503 engine_overloaded_error: service temporarily unavailable\"}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "transient",
+    "retryable": true,
+    "sessionId": "km-sess-503"
+  }
+}

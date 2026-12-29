@@ -1,0 +1,18 @@
+{
+  "engine": "gemini",
+  "name": "03_quota_exceeded",
+  "description": "Gemini CLI free tier daily quota exhausted",
+  "cliVersion": "0.21.3",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"init\", \"session_id\": \"gem-sess-quota\"}",
+    "{\"type\": \"result\", \"status\": \"error\", \"error\": \"Daily quota exceeded: free tier quota exhausted for project\"}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "quota",
+    "retryable": false,
+    "sessionId": "gem-sess-quota"
+  }
+}

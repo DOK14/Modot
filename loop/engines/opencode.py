@@ -9,9 +9,10 @@ import re
 from typing import Any, Callable
 
 from .common import (
-    CliEngineAdapter, _DEFAULT_MODELS, _ce_attr, _classify_tool_kind,
-    _human_tool_title, _run_quick_cmd, _wrap_windows_argv, ir_attention,
-    ir_message, ir_session, ir_step, ir_thought, ir_usage,
+    CRASH_EXIT_CODES, CliEngineAdapter, FailureCategory, FailureRule,
+    _DEFAULT_MODELS, _ce_attr, _classify_tool_kind,
+    _human_tool_title, _run_quick_cmd, _wrap_windows_argv, failure_rule,
+    ir_attention, ir_message, ir_session, ir_step, ir_thought, ir_usage,
 )
 
 _OPENCODE_VALID_VARIANTS = frozenset({"minimal", "low", "medium", "high", "xhigh", "max"})
@@ -21,6 +22,55 @@ class OpenCodeAdapter(CliEngineAdapter):
     """开源模型无关 OpenCode CLI（`opencode`；通过 `OPENCODE_CONFIG_CONTENT` 无文件污染注入 Modot MCP 与权限策略）。"""
 
     engine_id = "opencode"
+    VERSION_ARGS: tuple[str, ...] = ("--version",)
+    MIN_CLI_VERSION: tuple[int, ...] = (0, 1, 0)
+    FAILURE_RULES: tuple[FailureRule, ...] = (
+        failure_rule(
+            "opencode_version_unsupported",
+            FailureCategory.VERSION_UNSUPPORTED,
+            r"\bunsupported\s+opencode\s+(?:cli\s+)?version\b",
+            r"\bunknown\s+(?:flag|option)\s+['\"`]?(?:--variant|--format|--session)['\"`]?",
+            r"\bopencode\s+version\s+v?\d+\.\d+(?:\.\d+)?\s+is\s+(?:below|older|unsupported)",
+            reason="OpenCode CLI 版本过低，请升级 opencode-ai",
+        ),
+        failure_rule(
+            "opencode_auth_expired",
+            FailureCategory.AUTH_EXPIRED,
+            r"\bopencode\s+auth\s+login\b",
+            r"\bprovider\s+auth(?:entication)?\s+(?:expired|failed|missing)\b",
+            r"\binvalid_api_key\b|(?:^|\b)401\b.{0,40}(?:unauthorized|invalid)",
+            reason="OpenCode 提供商凭据已失效，请运行 opencode auth login",
+        ),
+        failure_rule(
+            "opencode_quota_exhausted",
+            FailureCategory.QUOTA,
+            r"\binsufficient_quota\b|\bcredit\s+balance\s+is\s+too\s+low\b",
+            r"\bmonthly\s+spending\s+cap\b|\bquota\s+exceeded\b",
+            reason="OpenCode 上游模型提供商配额或余额已耗尽",
+        ),
+        failure_rule(
+            "opencode_crash",
+            FailureCategory.CRASH,
+            r"\bpanic:\s*runtime\s+error\b|\bfatal\s+error:\s*runtime:",
+            r"\bsegmentation\s+fault\b|\bsigsegv\b|\bsigabrt\b",
+            exit_codes=CRASH_EXIT_CODES,
+            reason="OpenCode CLI 进程发生致命崩溃",
+        ),
+        failure_rule(
+            "opencode_rate_limit",
+            FailureCategory.RATE_LIMIT,
+            r"(?:^|\b)(?:http[/\s]*)?429\b",
+            r"\brate_limit_exceeded\b|\btoo\s+many\s+requests\b",
+            reason="OpenCode 上游模型触发速率限制（429）",
+        ),
+        failure_rule(
+            "opencode_transient",
+            FailureCategory.TRANSIENT,
+            r"(?:^|\b)(?:http[/\s]*)?50[234]\b",
+            r"\bconnection\s+refused\b|\beconnreset\b|\bunexpected\s+eof\b",
+            reason="OpenCode 上游模型或本地服务网络连接瞬态波动",
+        ),
+    )
 
     def __init__(self) -> None:
         self._streamed_text = False

@@ -1,0 +1,21 @@
+{
+  "engine": "claude",
+  "name": "02_auth_expired",
+  "description": "Claude Code OAuth token expired authentication_error",
+  "cliVersion": "2.1.12 (Claude Code)",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"system\", \"subtype\": \"init\", \"session_id\": \"cl-sess-401\"}",
+    "{\"type\": \"result\", \"is_error\": true, \"session_id\": \"cl-sess-401\", \"error\": \"authentication_error: OAuth token has expired. Please run claude auth login.\"}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "auth_expired",
+    "retryable": false,
+    "sessionId": "cl-sess-401",
+    "errorContains": [
+      "authentication_error"
+    ]
+  }
+}

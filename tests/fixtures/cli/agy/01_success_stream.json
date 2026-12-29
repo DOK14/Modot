@@ -1,0 +1,25 @@
+{
+  "engine": "agy",
+  "name": "01_success_stream",
+  "description": "AGY stream-json init, thought/tool/text step_update, usage, and SUCCESS result",
+  "cliVersion": "agy 1.4.0",
+  "exitCode": 0,
+  "stdoutLines": [
+    "{\"event\": \"init\", \"conversation_id\": \"agy-conv-001\"}",
+    "{\"event\": \"step_update\", \"step_update\": {\"conversation_id\": \"agy-conv-001\", \"step_index\": 0, \"step_type\": \"agent_response\", \"state\": \"RUNNING\", \"thought_delta\": \"Inspecting src/app.py...\"}}",
+    "{\"event\": \"step_update\", \"step_update\": {\"conversation_id\": \"agy-conv-001\", \"step_index\": 1, \"step_type\": \"tool\", \"state\": \"RUNNING\", \"tool_name\": \"read_file\", \"tool_info\": {\"parameters\": {\"Path\": \"/workspace/demo-app/src/app.py\"}}}}",
+    "{\"event\": \"step_update\", \"step_update\": {\"conversation_id\": \"agy-conv-001\", \"step_index\": 1, \"step_type\": \"tool\", \"state\": \"DONE\", \"tool_name\": \"read_file\", \"tool_info\": {\"output\": \"def main(): pass\"}}}",
+    "{\"event\": \"step_update\", \"step_update\": {\"conversation_id\": \"agy-conv-001\", \"step_index\": 2, \"step_type\": \"agent_response\", \"state\": \"DONE\", \"text_delta\": \"Updated src/app.py cleanly.\", \"usage\": {\"input_tokens\": 900, \"output_tokens\": 42, \"cache_read_tokens\": 200}}}",
+    "{\"event\": \"result\", \"result\": {\"conversation_id\": \"agy-conv-001\", \"status\": \"SUCCESS\", \"response\": \"Updated src/app.py cleanly.\", \"usage\": {\"input_tokens\": 900, \"output_tokens\": 42, \"cache_read_tokens\": 200}}}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": true,
+    "failureCategory": null,
+    "retryable": false,
+    "sessionId": "agy-conv-001",
+    "textExact": "Updated src/app.py cleanly.",
+    "minSteps": 1,
+    "hasUsage": true
+  }
+}

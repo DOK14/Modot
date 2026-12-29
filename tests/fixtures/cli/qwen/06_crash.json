@@ -1,0 +1,16 @@
+{
+  "engine": "qwen",
+  "name": "06_crash",
+  "description": "Qwen Node heap OOM crash exit 134",
+  "cliVersion": "qwen-code 0.9.1",
+  "exitCode": 134,
+  "stdoutLines": [],
+  "stderrLines": [
+    "JavaScript heap out of memory (SIGABRT)"
+  ],
+  "expected": {
+    "ok": false,
+    "failureCategory": "crash",
+    "retryable": false
+  }
+}

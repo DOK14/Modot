@@ -1,0 +1,16 @@
+{
+  "engine": "workbuddy",
+  "name": "07_version_unsupported",
+  "description": "Outdated WorkBuddy CLI rejecting --include-partial-messages",
+  "cliVersion": "codebuddy 0.1.0",
+  "exitCode": 2,
+  "stdoutLines": [],
+  "stderrLines": [
+    "error: unknown option '--include-partial-messages' (codebuddy version 0.1.0 is below minimum)"
+  ],
+  "expected": {
+    "ok": false,
+    "failureCategory": "version_unsupported",
+    "retryable": false
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "engine": "cursor",
+  "name": "02_auth_expired",
+  "description": "Cursor 401 not logged in error",
+  "cliVersion": "cursor-agent 0.14.0",
+  "exitCode": 1,
+  "stdoutLines": [
+    "{\"type\": \"system\", \"session_id\": \"cur-sess-401\"}",
+    "{\"type\": \"error\", \"message\": \"401 Unauthorized: Not logged in. Please run agent login.\"}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": false,
+    "failureCategory": "auth_expired",
+    "retryable": false,
+    "sessionId": "cur-sess-401"
+  }
+}

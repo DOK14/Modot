@@ -1,0 +1,16 @@
+{
+  "engine": "qoder",
+  "name": "07_version_unsupported",
+  "description": "Outdated Qoder CLI rejecting --yolo",
+  "cliVersion": "qodercli version 0.0.3",
+  "exitCode": 2,
+  "stdoutLines": [],
+  "stderrLines": [
+    "error: unknown option '--yolo' (qodercli version 0.0.3 is below minimum)"
+  ],
+  "expected": {
+    "ok": false,
+    "failureCategory": "version_unsupported",
+    "retryable": false
+  }
+}

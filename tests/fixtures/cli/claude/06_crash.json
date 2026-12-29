@@ -1,0 +1,16 @@
+{
+  "engine": "claude",
+  "name": "06_crash",
+  "description": "Claude Code Node OOM kill exit 137",
+  "cliVersion": "2.1.12 (Claude Code)",
+  "exitCode": 137,
+  "stdoutLines": [],
+  "stderrLines": [
+    "FATAL ERROR: Ineffective mark-compacts near heap limit - JavaScript heap out of memory"
+  ],
+  "expected": {
+    "ok": false,
+    "failureCategory": "crash",
+    "retryable": false
+  }
+}

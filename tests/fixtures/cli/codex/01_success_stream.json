@@ -1,0 +1,28 @@
+{
+  "engine": "codex",
+  "name": "01_success_stream",
+  "description": "Codex exec JSON stream with reasoning delta, command step, agent_message delta/final, and usage",
+  "cliVersion": "codex-cli 0.42.0",
+  "exitCode": 0,
+  "stdoutLines": [
+    "{\"type\": \"thread.started\", \"thread_id\": \"cx-sess-001\"}",
+    "{\"type\": \"turn.started\"}",
+    "{\"type\": \"item.delta\", \"item_type\": \"reasoning\", \"item_id\": \"r-1\", \"delta\": \"Checking parser logic.\"}",
+    "{\"type\": \"item.started\", \"item\": {\"type\": \"command_execution\", \"id\": \"cmd-1\", \"command\": \"pytest -q\"}}",
+    "{\"type\": \"item.completed\", \"item\": {\"type\": \"command_execution\", \"id\": \"cmd-1\", \"command\": \"pytest -q\", \"exit_code\": 0, \"aggregated_output\": \"12 passed\"}}",
+    "{\"type\": \"item.delta\", \"item_type\": \"agent_message\", \"item_id\": \"msg-1\", \"seq\": 1, \"delta\": \"Fixed the null check \"}",
+    "{\"type\": \"item.delta\", \"item_type\": \"agent_message\", \"item_id\": \"msg-1\", \"seq\": 2, \"delta\": \"in src/app.py.\"}",
+    "{\"type\": \"item.completed\", \"item\": {\"type\": \"agent_message\", \"id\": \"msg-1\", \"text\": \"Fixed the null check in src/app.py.\"}}",
+    "{\"type\": \"turn.completed\", \"usage\": {\"input_tokens\": 1200, \"cached_input_tokens\": 400, \"output_tokens\": 85}}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": true,
+    "failureCategory": null,
+    "retryable": false,
+    "sessionId": "cx-sess-001",
+    "textExact": "Fixed the null check in src/app.py.",
+    "minSteps": 1,
+    "hasUsage": true
+  }
+}

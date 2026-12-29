@@ -1,0 +1,25 @@
+{
+  "engine": "cursor",
+  "name": "01_success_stream",
+  "description": "Cursor stream-json with thinking delta, nested shellToolCall, assistant message, and result usage",
+  "cliVersion": "cursor-agent 0.14.0",
+  "exitCode": 0,
+  "stdoutLines": [
+    "{\"type\": \"system\", \"session_id\": \"cur-sess-001\"}",
+    "{\"type\": \"thinking\", \"subtype\": \"delta\", \"delta\": \"Running linter.\"}",
+    "{\"type\": \"tool_call\", \"subtype\": \"started\", \"call_id\": \"cur-tc-1\", \"tool_call\": {\"shellToolCall\": {\"args\": {\"command\": \"ruff check src\"}}}}",
+    "{\"type\": \"tool_call\", \"subtype\": \"completed\", \"call_id\": \"cur-tc-1\", \"tool_call\": {\"shellToolCall\": {\"args\": {\"command\": \"ruff check src\"}, \"result\": {\"success\": {\"stdout\": \"All checks passed.\"}}}}}",
+    "{\"type\": \"assistant\", \"message\": {\"content\": [{\"type\": \"text\", \"text\": \"Completed lint fixes.\"}]}}",
+    "{\"type\": \"result\", \"session_id\": \"cur-sess-001\", \"result\": \"Completed lint fixes.\", \"usage\": {\"input_tokens\": 410, \"output_tokens\": 28}}"
+  ],
+  "stderrLines": [],
+  "expected": {
+    "ok": true,
+    "failureCategory": null,
+    "retryable": false,
+    "sessionId": "cur-sess-001",
+    "textExact": "Completed lint fixes.",
+    "minSteps": 2,
+    "hasUsage": true
+  }
+}
