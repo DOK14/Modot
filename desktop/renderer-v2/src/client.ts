@@ -681,3 +681,93 @@ export async function completeOnboarding(
 ): Promise<OnboardingCompleteResponse> {
   return api<OnboardingCompleteResponse>("/api/v2/onboarding/complete", payload, true);
 }
+
+export type DesktopTraceStep = {
+  stepId: string;
+  seq: number;
+  ts: number;
+  stepKind: string;
+  targetId: string;
+  targetTitle: string;
+  targetExe: string;
+  action: string;
+  params: Record<string, unknown>;
+  ok: boolean;
+  errorCode: string;
+  error?: string;
+  effectVerified: boolean | null;
+  elapsedMs: number;
+  obsHash: string;
+  hasThumbnail: boolean;
+  thumbnailFile: string | null;
+  frameUrl?: string | null;
+  redacted: boolean;
+  sensitive: boolean;
+};
+
+export type DesktopTraceResponse = {
+  ok: boolean;
+  conversationId: string;
+  steps: DesktopTraceStep[];
+  totalSteps: number;
+  totalBytes: number;
+  maxSteps: number;
+  maxBytes: number;
+};
+
+export type DesktopTraceFrameResponse = {
+  ok: boolean;
+  stepId: string;
+  mime: string;
+  bytes: number;
+  sha256: string;
+  cacheControl: string;
+  dataUrl: string;
+};
+
+export type DesktopTraceExportBenchRequest = {
+  title?: string;
+  category?: string;
+  taskId?: string;
+};
+
+export type DesktopTraceExportBenchResponse = {
+  ok: boolean;
+  filename: string;
+  benchCase: Record<string, unknown>;
+};
+
+export function desktopTraceFrameUrl(sessionId: string, stepId: string): string {
+  return (
+    `/api/v2/desktop/trace/${encodeURIComponent(sessionId)}` +
+    `/frame/${encodeURIComponent(stepId)}`
+  );
+}
+
+export async function getDesktopTrace(
+  sessionId: string,
+  limit = 100,
+): Promise<DesktopTraceResponse> {
+  const safeLimit = Math.max(1, Math.min(500, Math.floor(limit || 100)));
+  return api<DesktopTraceResponse>(
+    `/api/v2/desktop/trace/${encodeURIComponent(sessionId)}?limit=${safeLimit}`,
+  );
+}
+
+export async function getDesktopTraceFrame(
+  sessionId: string,
+  stepId: string,
+): Promise<DesktopTraceFrameResponse> {
+  return api<DesktopTraceFrameResponse>(desktopTraceFrameUrl(sessionId, stepId));
+}
+
+export async function exportDesktopTraceBench(
+  sessionId: string,
+  opts?: DesktopTraceExportBenchRequest,
+): Promise<DesktopTraceExportBenchResponse> {
+  return api<DesktopTraceExportBenchResponse>(
+    `/api/v2/desktop/trace/${encodeURIComponent(sessionId)}/export-bench`,
+    opts ?? {},
+    true,
+  );
+}

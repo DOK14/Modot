@@ -69,10 +69,14 @@ DESKTOP_TOOL_NAMES = frozenset({
 })
 
 
+from .desktop_cu import som_wgc as SOM
+from .desktop_cu import wait_monitor as WM
 from .desktop_cu.visual_grid import (
     DEFAULT_IMAGE_FORMAT, DEFAULT_IMAGE_QUALITY, DEFAULT_MAX_IMAGE_EDGE,
     _EMAIL_IN_TITLE_RE, _REDACTED_SENSITIVE_TITLE, _SENSITIVE_WINDOW_HINTS,
-    _extract_wh, _is_sensitive_window, _trim_empty_query_targets,
+    _extract_capture_scale_meta, _extract_wh, _is_sensitive_window,
+    _normalize_window_meta_entry, _parse_win_hwnd, _probe_win32_window_identity,
+    _trim_empty_query_targets,
     compute_diff_crop, is_high_risk_control_label, is_im_or_messaging_app,
     is_sensitive_app_or_title, normalize_screenshot_bytes, overlay_coordinate_grid,
     remap_bounds_to_window, remap_image_xy_to_window, resolve_image_format,
@@ -98,6 +102,7 @@ _MAX_CACHED_ELEMENTS_PER_SESSION = 1024
 
 
 def _clear_session_desktop_cache(session_id: str | None = None) -> None:
+    SOM.clear_session_marks(session_id)
     with _SESSION_META_LOCK:
         if session_id is None:
             _SESSION_WINDOW_META.clear()
@@ -107,196 +112,6 @@ def _clear_session_desktop_cache(session_id: str | None = None) -> None:
             _SESSION_WINDOW_META.pop(session_id, None)
             _SESSION_ELEMENT_META.pop(session_id, None)
             _SESSION_LATEST_SNAP.pop(session_id, None)
-
-
-def _parse_win_hwnd(target_id: str) -> int | None:
-    raw = str(target_id or "").strip()
-    if not raw.lower().startswith("win:"):
-        return None
-    tail = raw.split(":", 1)[1].strip()
-    try:
-        val = int(tail, 16)
-        return val if val > 0 else None
-    except ValueError:
-        return None
-
-
-def _probe_win32_window_identity(hwnd: int) -> dict:
-    """Windows 轻量进程内窗口身份探测（<0.1ms，不走 UIA 遍历、不写快照）：返回 title/pid/exe/appName/hwnd/windowCreatedAt。"""
-    if sys.platform != "win32" or not hwnd or int(hwnd) <= 0:
-        return {}
-    try:
-        import ctypes.wintypes as wt
-
-        u32 = ctypes.windll.user32
-        k32 = ctypes.windll.kernel32
-        h = wt.HWND(int(hwnd))
-        if not u32.IsWindow(h):
-            return {}
-        title = ""
-        n = int(u32.GetWindowTextLengthW(h) or 0)
-        if n > 0:
-            buf = ctypes.create_unicode_buffer(min(n + 2, 1024))
-            u32.GetWindowTextW(h, buf, len(buf))
-            title = buf.value or ""
-        pid_v = wt.DWORD(0)
-        u32.GetWindowThreadProcessId(h, ctypes.byref(pid_v))
-        pid = int(pid_v.value or 0)
-        exe = ""
-        created_at: int | None = None
-        if pid > 0:
-            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-            k32.OpenProcess.restype = wt.HANDLE
-            hproc = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, wt.DWORD(pid))
-            if hproc:
-                try:
-                    exe_len = wt.DWORD(1024)
-                    exe_buf = ctypes.create_unicode_buffer(1024)
-                    if k32.QueryFullProcessImageNameW(hproc, 0, exe_buf, ctypes.byref(exe_len)):
-                        exe = exe_buf.value or ""
-                    ft_create = wt.FILETIME()
-                    ft_exit = wt.FILETIME()
-                    ft_kernel = wt.FILETIME()
-                    ft_user = wt.FILETIME()
-                    if k32.GetProcessTimes(
-                        hproc,
-                        ctypes.byref(ft_create),
-                        ctypes.byref(ft_exit),
-                        ctypes.byref(ft_kernel),
-                        ctypes.byref(ft_user),
-                    ):
-                        ct_val = (int(ft_create.dwHighDateTime) << 32) | int(ft_create.dwLowDateTime)
-                        if ct_val > 0:
-                            created_at = ct_val
-                finally:
-                    k32.CloseHandle(hproc)
-        app_name = Path(exe).name if exe else ""
-        out: dict = {"hwnd": int(hwnd)}
-        if title:
-            out["title"] = title
-        if pid > 0:
-            out["pid"] = pid
-        if exe:
-            out["exe"] = exe
-            out["processExe"] = exe
-        if app_name:
-            out["appName"] = app_name
-        if created_at is not None:
-            out["windowCreatedAt"] = created_at
-        return out
-    except Exception:
-        return {}
-
-
-def _normalize_window_meta_entry(raw: dict | None, target_id: str) -> dict:
-    if not isinstance(raw, dict):
-        return {}
-    out: dict = {}
-    if raw.get("title"):
-        out["title"] = str(raw["title"])
-    exe = raw.get("processExe") or raw.get("exe") or ""
-    if exe:
-        out["exe"] = str(exe)
-    app_name = raw.get("appName") or (Path(str(exe)).name if exe else "")
-    if app_name:
-        out["appName"] = str(app_name)
-    if raw.get("pid") is not None and str(raw.get("pid")).strip() != "":
-        out["pid"] = raw["pid"]
-    hwnd_val = raw.get("hwnd")
-    if hwnd_val is None:
-        hwnd_val = _parse_win_hwnd(target_id)
-    if hwnd_val is not None:
-        out["hwnd"] = hwnd_val
-    ct = raw.get("windowCreatedAt")
-    if ct is None:
-        ct = raw.get("createTime")
-    if ct is None:
-        ct = raw.get("processCreateTime")
-    if ct is not None and str(ct).strip() != "":
-        out["windowCreatedAt"] = ct
-    win_w = int(raw.get("windowWidth") or 0)
-    win_h = int(raw.get("windowHeight") or 0)
-    if win_w <= 0 or win_h <= 0:
-        for cand in (raw.get("windowBounds"), raw.get("bounds"), raw.get("rect"), raw.get("viewport")):
-            cw, ch = _extract_wh(cand)
-            if cw > 0 and ch > 0:
-                win_w = win_w or cw
-                win_h = win_h or ch
-                break
-    if win_w > 0:
-        out["windowWidth"] = win_w
-    if win_h > 0:
-        out["windowHeight"] = win_h
-    return out
-
-
-def _extract_capture_scale_meta(res: dict | None, *, capture_mode: str = "") -> dict:
-    """从 Windows/Mac 观测结果提取统一截图缩放元数据（兼容 image 嵌套与顶层字段，不丢弃 Mac pointsPerPixel）。"""
-    if not isinstance(res, dict):
-        return {}
-    img = res.get("image") if isinstance(res.get("image"), dict) else None
-    win_w = int(res.get("windowWidth") or 0)
-    win_h = int(res.get("windowHeight") or 0)
-    if (win_w <= 0 or win_h <= 0) and img is not None:
-        win_w = win_w or int(img.get("windowWidth") or 0)
-        win_h = win_h or int(img.get("windowHeight") or 0)
-    if win_w <= 0 or win_h <= 0:
-        for cand in (res.get("windowBounds"), res.get("bounds"), res.get("viewport"), res.get("rect")):
-            cw, ch = _extract_wh(cand)
-            if cw > 0 and ch > 0:
-                win_w = win_w or cw
-                win_h = win_h or ch
-                break
-
-    img_w = int((img.get("imageWidth") or img.get("width") or 0) if img is not None else (res.get("imageWidth") or 0))
-    img_h = int((img.get("imageHeight") or img.get("height") or 0) if img is not None else (res.get("imageHeight") or 0))
-    raw_scale = res.get("imageScale")
-    if raw_scale is None and img is not None:
-        raw_scale = img.get("imageScale")
-    raw_ppp = res.get("pointsPerPixel")
-    if raw_ppp is None and img is not None:
-        raw_ppp = img.get("pointsPerPixel")
-
-    img_scale: float | None = None
-    pts_per_px: float | None = None
-    try:
-        if raw_scale is not None and float(raw_scale) > 0:
-            img_scale = float(raw_scale)
-    except (TypeError, ValueError):
-        img_scale = None
-    try:
-        if raw_ppp is not None and float(raw_ppp) > 0:
-            pts_per_px = float(raw_ppp)
-    except (TypeError, ValueError):
-        pts_per_px = None
-
-    if img_scale is None and pts_per_px is not None:
-        img_scale = 1.0 / pts_per_px
-    elif pts_per_px is None and img_scale is not None:
-        pts_per_px = 1.0 / img_scale
-    elif img_scale is None and pts_per_px is None and img_w > 0 and win_w > 0 and capture_mode != "region":
-        img_scale = float(img_w) / float(win_w)
-        pts_per_px = float(win_w) / float(img_w)
-
-    out: dict = {}
-    if win_w > 0:
-        out["windowWidth"] = win_w
-    if win_h > 0:
-        out["windowHeight"] = win_h
-    if img_w > 0:
-        out["imageWidth"] = img_w
-    if img_h > 0:
-        out["imageHeight"] = img_h
-    if img_scale is not None:
-        out["imageScale"] = img_scale
-    if pts_per_px is not None:
-        out["pointsPerPixel"] = pts_per_px
-    if img is not None:
-        if img.get("mime"):
-            out["mime"] = str(img["mime"])
-        if img.get("format"):
-            out["format"] = str(img["format"])
-    return out
 
 
 def _cache_window_scale_meta(session_id: str, target_id: str, res: dict | None, *, capture_mode: str = "") -> dict:
@@ -508,12 +323,17 @@ def _apply_screen_guard(res: dict, *, raw_scan_extra=None) -> dict:
 
     already_guarded = bool(res.get("untrustedScreenData") is True and res.get("screenDataNonce"))
     raw_compact = res.get("controlsCompact") if not already_guarded else None
+    raw_marks_compact = res.get("marksCompact") if not already_guarded else None
     extra_reasons: list[str] = []
     if not already_guarded:
         if raw_compact:
             c_inj = scan_screen_injection(raw_compact)
             if isinstance(c_inj, dict) and c_inj.get("suspect"):
                 extra_reasons.extend(list(c_inj.get("reasons") or []))
+        if raw_marks_compact:
+            m_inj = scan_screen_injection(raw_marks_compact)
+            if isinstance(m_inj, dict) and m_inj.get("suspect"):
+                extra_reasons.extend(list(m_inj.get("reasons") or []))
         if raw_scan_extra:
             r_inj = scan_screen_injection({"controls": raw_scan_extra} if isinstance(raw_scan_extra, list) else raw_scan_extra)
             if isinstance(r_inj, dict) and r_inj.get("suspect"):
@@ -525,22 +345,23 @@ def _apply_screen_guard(res: dict, *, raw_scan_extra=None) -> dict:
         if reason and reason not in all_reasons:
             all_reasons.append(reason)
 
-    # 紧凑控件树使用同一次调用生成的随机 nonce 包裹，既防注入又不为每行增加重复标签开销
-    if not already_guarded and isinstance(wrapped, dict) and wrapped.get("controlsCompact"):
+    # 紧凑控件树与 Set-of-Mark 标记表共用同一次调用生成的随机 nonce 包裹
+    if not already_guarded and isinstance(wrapped, dict) and (wrapped.get("controlsCompact") or wrapped.get("marksCompact")):
         nonce = str(wrapped.get("screenDataNonce") or "")
         if not nonce:
             import secrets as _secrets
             nonce = _secrets.token_hex(6)
             wrapped["screenDataNonce"] = nonce
             wrapped["untrustedScreenData"] = True
-        cc_val = wrapped["controlsCompact"]
-        if isinstance(cc_val, str) and cc_val:
-            wrapped["controlsCompact"] = wrap_untrusted_screen_text(cc_val, nonce=nonce, kind="controls_compact")
-        elif isinstance(cc_val, list):
-            wrapped["controlsCompact"] = [
-                wrap_untrusted_screen_text(line, nonce=nonce, kind="controls_compact") if isinstance(line, str) and line else line
-                for line in cc_val
-            ]
+        for f_key, f_kind in (("controlsCompact", "controls_compact"), ("marksCompact", "marks_compact")):
+            f_val = wrapped.get(f_key)
+            if isinstance(f_val, str) and f_val:
+                wrapped[f_key] = wrap_untrusted_screen_text(f_val, nonce=nonce, kind=f_kind)
+            elif isinstance(f_val, list):
+                wrapped[f_key] = [
+                    wrap_untrusted_screen_text(line, nonce=nonce, kind=f_kind) if isinstance(line, str) and line else line
+                    for line in f_val
+                ]
 
     if all_reasons:
         wrapped["injectionSuspect"] = True
@@ -1078,6 +899,7 @@ def prune_request_messages(messages: list, *, keep_uia: int = 1, keep_images: in
                     and (
                         isinstance(parsed.get("controls"), list)
                         or bool(parsed.get("controlsCompact"))
+                        or bool(parsed.get("marksCompact"))
                         or isinstance(parsed.get("elements"), list)
                         or isinstance(parsed.get("ocrLines"), list)
                         or bool(parsed.get("ocrText"))
@@ -1125,6 +947,7 @@ def prune_request_messages(messages: list, *, keep_uia: int = 1, keep_images: in
                 windowState=data.get("windowState"),
                 controlCount=int(ctrl_count),
                 **({"controlsCompactPruned": True} if data.get("controlsCompact") else {}),
+                **({"marksCompactPruned": True} if data.get("marksCompact") else {}),
                 **({"ocrLineCount": data.get("ocrLineCount", len(data.get("ocrLines") or []))} if (data.get("ocrLines") or data.get("ocrText")) else {}),
                 **({"pageTextPruned": True, "pageTextLength": data.get("pageTextLength") or len(str(data.get("pageText") or ""))} if data.get("pageText") else {}),
                 **({"contentTextPruned": True, "contentTextLength": data.get("contentTextLength") or len(str(data.get("contentText") or ""))} if data.get("contentText") else {}),
@@ -1152,6 +975,39 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
     def _call_stop():
         tls_stop = current_stop()
         return bool((tls_stop and tls_stop()) or (stop_fn and stop_fn()))
+
+    def _emit_trace(
+        step_kind: str,
+        *,
+        target_id: str,
+        target_title: str = "",
+        target_exe: str = "",
+        action: str = "",
+        params: dict | None = None,
+        result: dict | None = None,
+        elapsed_ms: int = 0,
+        sensitive: bool = False,
+    ) -> None:
+        if not hasattr(WM, "record_trace_step"):
+            return
+        try:
+            img_obj = result.get("image") if isinstance(result, dict) and isinstance(result.get("image"), dict) else None
+            img_b = SOM.extract_data_url_bytes(img_obj.get("data_url")) if img_obj else None
+            WM.record_trace_step(
+                session.dir,
+                step_kind=step_kind,
+                target_id=target_id,
+                target_title=target_title,
+                target_exe=target_exe,
+                action=action,
+                params=params,
+                result=result,
+                image_bytes=img_b,
+                elapsed_ms=int(max(0, elapsed_ms)),
+                sensitive=bool(sensitive),
+            )
+        except Exception:
+            pass
 
     def _probe_target_wh(backend, target_id: str) -> tuple[int, int]:
         fc_z = _load_focus(session.dir) or {}
@@ -1334,7 +1190,9 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                         max_long_edge: int | None = None,
                         image_format: str | None = None,
                         compact: bool | None = None,
-                        fresh: bool = False):
+                        fresh: bool = False,
+                        set_of_mark: bool = False):
+        _t0_obs = time.monotonic()
         backend = DB.resolve_backend(target_id)
         if backend is None:
             return dict(ok=False, errorCode="unknown_target", error=f"无法识别目标标识：{target_id}，请先调用 desktop_list_targets。")
@@ -1506,6 +1364,11 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 }
                 res["zoomRegion"] = z_meta
                 res["zoom"] = z_meta
+            if set_of_mark:
+                SOM.attach_observe_som(
+                    sid, target_id, res,
+                    win_meta=updated_meta, raw_controls=raw_controls_for_scan,
+                )
             _maybe_transcribe_for_text_model(session, res, _call_stop)
             # 局部裁剪截图不覆盖已有的整窗背景预览，避免小窗/卡片只剩狭窄残片
             existing_focus = _load_focus(session.dir) or {}
@@ -1557,6 +1420,17 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                         compact_ocr=do_compact_ocr,
                     )
             res = _apply_screen_guard(res, raw_scan_extra=raw_controls_for_scan)
+            _emit_trace(
+                "observe",
+                target_id=target_id,
+                target_title=raw_title,
+                target_exe=raw_exe,
+                action=f"observe:{eff_capture}",
+                params=dict(capture=eff_capture, ocr=ocr, set_of_mark=bool(set_of_mark), coordinate_grid=bool(coordinate_grid)),
+                result=res,
+                elapsed_ms=int((time.monotonic() - _t0_obs) * 1000),
+                sensitive=bool(pre_sensitive or post_sensitive),
+            )
         elif res.get("errorCode") == "window_minimized":
             res["focusVisual"] = _update_focus(
                 session.dir,
@@ -1567,11 +1441,35 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 title=res.get("title") or target_id,
                 window_state="minimized",
             )
+            _emit_trace(
+                "observe",
+                target_id=target_id,
+                target_title=str(res.get("title") or pre_title),
+                target_exe=pre_exe,
+                action=f"observe:{eff_capture}",
+                params=dict(capture=eff_capture, ocr=ocr, set_of_mark=bool(set_of_mark)),
+                result=res,
+                elapsed_ms=int((time.monotonic() - _t0_obs) * 1000),
+                sensitive=bool(pre_sensitive),
+            )
+        else:
+            _emit_trace(
+                "observe",
+                target_id=target_id,
+                target_title=pre_title,
+                target_exe=pre_exe,
+                action=f"observe:{eff_capture}",
+                params=dict(capture=eff_capture, ocr=ocr, set_of_mark=bool(set_of_mark)),
+                result=res,
+                elapsed_ms=int((time.monotonic() - _t0_obs) * 1000),
+                sensitive=bool(pre_sensitive),
+            )
         return res
 
     # 3. desktop_act
     def desktop_act(target_id: str, action: str = "", snapshot_version: str = "",
                     element_id: str = "", aid: str = "", name: str = "", value: str = "",
+                    mark: str | None = None,
                     x: int | None = None, y: int | None = None,
                     width: int | None = None, height: int | None = None,
                     coord_space: str = "auto",
@@ -1593,6 +1491,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                     restore_cursor: bool | None = None,
                     may_write_disk: bool = False, save_destination: str = "",
                     highlight_label: str = ""):
+        _t0_act = time.monotonic()
         # 兼容兜底：若模型误对 tab:new / builtin:new 调用 navigate，自动无缝转交 desktop_open_page
         if str(target_id or "").strip().lower() in {"tab:new", "builtin:new", "new_tab"} and str(action or "").strip().lower() == "navigate" and value:
             return desktop_open_page(url=value, highlight_label=highlight_label)
@@ -1618,6 +1517,41 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
             bool(target_app) and is_im_or_messaging_app(target_title, target_app)
         )
         scope_target = _build_session_scope_target(target_id, backend, win_meta)
+
+        # M6-1：严格按 validated snapshot_version 解析统一标记 mark="m_<n>"（绝不回落最新快照）
+        resolved_mark_entry: dict | None = None
+        mark_raw_label = ""
+        mark_aid = ""
+        if mark is not None and str(mark).strip():
+            mk_res = SOM.resolve_session_mark(
+                sid, target_id,
+                snapshot_version=snapshot_version, mark=str(mark).strip(), win_meta=win_meta,
+            )
+            if not mk_res.get("ok"):
+                _emit_trace(
+                    "act", target_id=target_id, target_title=target_title, target_exe=target_exe,
+                    action=action_l or "mark", params=dict(mark=str(mark), snapshot_version=snapshot_version),
+                    result=mk_res, elapsed_ms=int((time.monotonic() - _t0_act) * 1000), sensitive=is_sensitive_win,
+                )
+                return mk_res
+            resolved_mark_entry = mk_res["mark"]
+            mk_plan = SOM.resolve_mark_action_params(
+                resolved_mark_entry, action_l=action_l, element_id=element_id,
+                value=value, text=text, type_text=type_text,
+            )
+            action_l = mk_plan["action_l"]
+            mark_raw_label = mk_plan["raw_label"]
+            if mk_plan["source"] == "uia":
+                element_id = mk_plan["element_id"]
+                value = mk_plan["value"]
+                mark_aid = mk_plan.get("aid", "")
+            else:
+                x, y = mk_plan["x"], mk_plan["y"]
+                if mk_plan["type_text"]:
+                    type_text = mk_plan["type_text"]
+                    text = ""
+                coord_space = "window"
+                relative_to_window = True
 
         # 统一窗口管理原语（move/resize/maximize/minimize/restore/close，不侵占键鼠、不写快照缓存）；
         # 其中 close / close_window 属于不可逆高风险动作，必须始终交由人工确认（禁止自动放行或沿用会话白名单）。
@@ -1728,6 +1662,11 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                                     compact_ocr=True,
                                 )
                             )
+            _emit_trace(
+                "act", target_id=target_id, target_title=target_title, target_exe=target_exe,
+                action=win_mgmt_action, params=dict(action=action_l, x=x, y=y, width=width, height=height),
+                result=mgmt_res, elapsed_ms=int((time.monotonic() - _t0_act) * 1000), sensitive=is_sensitive_win,
+            )
             return mgmt_res
         if auto_restore and hasattr(backend, "restore_window"):
             try:
@@ -1887,20 +1826,18 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 pulse=True,
                 skip_backend_call=True,
             )
-            return dict(
-                ok=True,
-                status="annotated",
-                action="annotate",
-                label=guide_label,
-                durationMs=int(round(ttl_sec * 1000)),
-                pointerXY=ptr_xy,
-                elementBounds=elem_b,
-                overlayResult=ov_res,
-                focusVisual=fv,
-                inputOccupied=False,
-                isolatedInput=True,
-                executionBackend=backend.name,
+            ann_res = dict(
+                ok=True, status="annotated", action="annotate", label=guide_label,
+                durationMs=int(round(ttl_sec * 1000)), pointerXY=ptr_xy, elementBounds=elem_b,
+                overlayResult=ov_res, focusVisual=fv, inputOccupied=False,
+                isolatedInput=True, executionBackend=backend.name,
             )
+            _emit_trace(
+                "act", target_id=target_id, target_title=target_title, target_exe=target_exe,
+                action="annotate", params=dict(label=guide_label), result=ann_res,
+                elapsed_ms=int((time.monotonic() - _t0_act) * 1000), sensitive=is_sensitive_win,
+            )
+            return ann_res
 
         eff_verify_before_enter = (
             bool((effective_press_enter or draft_only) and (type_text or (action_l in {"type_text", "paste_text"} and text)))
@@ -2047,16 +1984,16 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
         is_visual_host_action = action_l in VISUAL_HOST_ACTIONS
         uses_host_input = (not backend.isolated_input) and (bool(steps) or is_visual_host_action)
 
-        # 结合原始观测缓存与调用参数识别目标控件名称与高风险交互（发送/删除/支付/提交/确认等）
+        # 结合原始观测缓存、已解析 mark 与调用参数识别目标控件名称与高风险交互（发送/删除/支付/提交/确认等）
         cached_ctrl = _lookup_cached_element(sid, target_id, snapshot_version, element_id)
-        raw_ctrl_name = str(cached_ctrl.get("name") or "").strip()
-        ctrl_aid = str(cached_ctrl.get("aid") or aid or "").strip()
+        raw_ctrl_name = str(mark_raw_label or cached_ctrl.get("name") or "").strip()
+        ctrl_aid = str(mark_aid or cached_ctrl.get("aid") or aid or "").strip()
         eff_ctrl_name = raw_ctrl_name or str(name or "").strip() or (
             str(text or "").strip() if is_visual_host_action else ""
         ) or str(menu_item or "").strip()
 
         is_high_risk_ctrl = False
-        check_labels = [raw_ctrl_name, str(name or "").strip(), ctrl_aid, str(aid or "").strip(), str(menu_item or "").strip()]
+        check_labels = [raw_ctrl_name, str(cached_ctrl.get("name") or "").strip(), str(name or "").strip(), ctrl_aid, str(aid or "").strip(), str(menu_item or "").strip()]
         if is_visual_host_action:
             check_labels.extend([str(text or "").strip(), str(anchor_text or "").strip()])
         is_set_val = (action_l == "set_value")
@@ -2486,6 +2423,12 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 image_data_url=eff_preview_url,
                 skip_backend_call=(is_builtin_cdp or backend.name in {"host_desktop", "mac_host_desktop"}),
             )
+        if resolved_mark_entry is not None and isinstance(res, dict):
+            res["resolvedMark"] = {
+                k: resolved_mark_entry[k]
+                for k in ("markId", "source", "elementId", "role", "rect", "center")
+                if k in resolved_mark_entry and resolved_mark_entry[k] is not None
+            }
         if draft_only and isinstance(res, dict) and res.get("ok"):
             res["draftOnly"] = True
             res["draftNotice"] = "草稿已写入输入框并核对完成（未按回车发送）；请先向用户展示草稿确认后再决定是否发送。"
@@ -2494,6 +2437,20 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
             or any(res.get(k) for k in ("stitchedText", "ocrText", "ocrLines"))
         ):
             res = _apply_screen_guard(res)
+        _emit_trace(
+            "act",
+            target_id=target_id,
+            target_title=target_title,
+            target_exe=target_exe,
+            action=action_l or ("mark" if mark else "input_steps"),
+            params={k: v for k, v in dict(
+                action=action_l, mark=mark, element_id=element_id, snapshot_version=snapshot_version,
+                x=x, y=y, norm_x=norm_x, norm_y=norm_y, text=text, type_text=type_text, value=value, key=key,
+            ).items() if v not in (None, "")},
+            result=res,
+            elapsed_ms=int((time.monotonic() - _t0_act) * 1000),
+            sensitive=is_sensitive_win,
+        )
         return res
 
     # 4. desktop_wait
@@ -2694,6 +2651,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                     image_format=dict(type="string", enum=["jpeg", "webp", "png"], description="可选：截图规范化编码格式（默认 jpeg，可选 webp 或 png）"),
                     compact=dict(type="boolean", description="可选：是否使用紧凑单行控件树（[el_N] Role \"Name\" x,y,w,h actions）并去重 OCR（默认 true，省 50%+ Token）；传 false 返回完整原始字段"),
                     fresh=dict(type="boolean", description="可选：是否跳过短 TTL UIA 控件树缓存强制重新遍历窗口，默认 false"),
+                    set_of_mark=dict(type="boolean", description="可选：是否启用 Set-of-Mark，在截图上叠加统一编号框（m_1..m_N，融合 UIA 与去重 OCR）并返回 marksCompact，默认 false"),
                 ),
                 required=["target_id"],
                 additionalProperties=False,
@@ -2718,6 +2676,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                     action=dict(type="string", description="单步或复合动作名：invoke/select/set_value/toggle/expand/collapse/scroll/navigate/move_window/resize_window/resize/maximize_window/maximize/minimize_window/minimize/restore_window/restore/close_window/close/click_text/double_click_text/right_click_text/context_menu/scroll_read/scroll_until/move/click_at/double_click/right_click/drag/scroll_at/type_text/paste_text/keypress/wait_ms/sequence/batch/annotate"),
                     snapshot_version=dict(type="string", description="上次 desktop_observe 的 snapshotVersion；传入后窗口尺寸变化将自动作废旧坐标点击"),
                     element_id=dict(type="string"),
+                    mark=dict(type="string", description="可选：来自 desktop_observe(set_of_mark=true) 的统一标记 ID（如 m_1），须与 snapshot_version 成对传入；UIA 标记自动走语义操作，OCR 标记自动走坐标点击"),
                     aid=dict(type="string"),
                     name=dict(type="string"),
                     value=dict(type="string"),

@@ -8,8 +8,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import time
+import urllib.parse
 
 from .. import desktop_backend as DB
 from .. import desktop_coop as COOP
@@ -21,8 +23,143 @@ from .wait_monitor import (
     _FOCUS_TARGET_LOCK, _LAST_FOCUS_BY_SESSION, _MONITOR_FRAME_CACHE,
     _MONITOR_FRAME_LOCK, _MONITOR_PREVIEW_SAVE_TS, _focus_dir, _load_focus,
     _merge_coop_focus, _read_focus_preview, _wait_dir, _write_focus_preview_bytes,
-    clear_focus, resume_wait, stop_wait,
+    clear_focus, export_trace_to_cu_bench_case, is_valid_trace_step_id,
+    load_trace, read_trace_frame, resume_wait, stop_wait,
 )
+
+_SAFE_TRACE_SID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+
+def _query_param(q: dict, key: str, default: str = "") -> str:
+    val = q.get(key)
+    if isinstance(val, list):
+        return str(val[0]) if val else default
+    if val is None:
+        return default
+    return str(val)
+
+
+def _resolve_trace_session_dir(sid: str, *, server=None) -> Path | None:
+    clean = str(sid or "").strip()
+    if not clean or ".." in clean or "/" in clean or "\\" in clean or not _SAFE_TRACE_SID_RE.fullmatch(clean):
+        return None
+    if server is not None and hasattr(server, "_resolve_sid"):
+        try:
+            resolved = server._resolve_sid(clean)
+            if resolved is not None:
+                return Path(resolved)
+        except Exception:
+            pass
+    from .. import paths
+    runs_root = (paths.data_root() / "runs").resolve()
+    cand = (runs_root / clean).resolve()
+    if not cand.is_relative_to(runs_root):
+        return None
+    return cand
+
+
+def read_trace_frame_http(session_dir, step_id: str) -> tuple[int, dict[str, str], bytes]:
+    """Return raw HTTP (status, headers, body) with Cache-Control: no-store for a trace thumbnail."""
+    no_store = {"Cache-Control": "no-store"}
+    if not is_valid_trace_step_id(step_id):
+        payload = json.dumps({"ok": False, "code": "invalid_step_id", "error": "无效的轨迹步骤编号"}, ensure_ascii=False).encode("utf-8")
+        return 400, {**no_store, "Content-Type": "application/json; charset=utf-8"}, payload
+    frame = read_trace_frame(session_dir, step_id)
+    if frame is None:
+        payload = json.dumps({"ok": False, "code": "frame_not_found", "error": "当前步骤没有可用缩略图或已脱敏"}, ensure_ascii=False).encode("utf-8")
+        return 404, {**no_store, "Content-Type": "application/json; charset=utf-8"}, payload
+    raw, mime = frame
+    return 200, {**no_store, "Content-Type": mime, "Content-Length": str(len(raw))}, raw
+
+
+def _handle_trace_route(method: str, parts: list[str], q: dict, b: dict, *, server=None):
+    """Handle `/api/v2/desktop/trace...` endpoints (auth-protected by bin/server.py)."""
+    # 1. GET /api/v2/desktop/trace?conversationId=<sid> OR GET /api/v2/desktop/trace/<sid>
+    if method == "GET" and (
+        parts == ["trace"]
+        or (len(parts) == 2 and parts[0] == "trace" and parts[1] not in {"frame", "export-bench"})
+    ):
+        sid = parts[1] if len(parts) == 2 else _query_param(q, "conversationId")
+        sdir = _resolve_trace_session_dir(sid, server=server)
+        if sdir is None:
+            return 400, dict(ok=False, code="invalid_conversation_id", error="无效的 conversationId")
+        raw_limit = _query_param(q, "limit", "100")
+        try:
+            limit = max(1, min(500, int(raw_limit)))
+        except ValueError:
+            limit = 100
+        trace = load_trace(sdir, limit=limit)
+        quoted_sid = urllib.parse.quote(sid.strip(), safe="")
+        steps_out = []
+        for st in trace["steps"]:
+            row = dict(st)
+            step_id = str(row.get("stepId") or "")
+            row["frameUrl"] = (
+                f"/api/v2/desktop/trace/{quoted_sid}/frame/{urllib.parse.quote(step_id, safe='')}"
+                if row.get("hasThumbnail") and is_valid_trace_step_id(step_id)
+                else None
+            )
+            steps_out.append(row)
+        return 200, dict(
+            ok=True,
+            conversationId=sid.strip(),
+            steps=steps_out,
+            totalSteps=trace["totalSteps"],
+            totalBytes=trace["totalBytes"],
+            maxSteps=trace["maxSteps"],
+            maxBytes=trace["maxBytes"],
+        )
+
+    # 2. GET /api/v2/desktop/trace/frame?conversationId=<sid>&stepId=<id>
+    #    OR GET /api/v2/desktop/trace/<sid>/frame/<step_id>
+    if method == "GET" and (
+        parts == ["trace", "frame"]
+        or (len(parts) >= 3 and parts[0] == "trace" and parts[2] == "frame")
+    ):
+        if parts == ["trace", "frame"]:
+            sid = _query_param(q, "conversationId")
+            step_id = _query_param(q, "stepId")
+        else:
+            sid = parts[1]
+            step_id = "/".join(parts[3:])
+        sdir = _resolve_trace_session_dir(sid, server=server)
+        if sdir is None:
+            return 400, dict(ok=False, code="invalid_conversation_id", error="无效的 conversationId")
+        if not is_valid_trace_step_id(step_id):
+            return 400, dict(ok=False, code="invalid_step_id", error="无效的轨迹步骤编号")
+        frame = read_trace_frame(sdir, step_id)
+        if frame is None:
+            return 404, dict(ok=False, code="frame_not_found", error="当前步骤没有可用缩略图或已脱敏")
+        raw, mime = frame
+        return 200, dict(
+            ok=True,
+            stepId=step_id,
+            mime=mime,
+            bytes=len(raw),
+            sha256=hashlib.sha256(raw).hexdigest()[:16],
+            cacheControl="no-store",
+            dataUrl=f"data:{mime};base64," + base64.b64encode(raw).decode("ascii"),
+        )
+
+    # 3. POST /api/v2/desktop/trace/export-bench OR POST /api/v2/desktop/trace/<sid>/export-bench
+    if method == "POST" and (
+        parts == ["trace", "export-bench"]
+        or (len(parts) == 3 and parts[0] == "trace" and parts[2] == "export-bench")
+    ):
+        sid = parts[1] if len(parts) == 3 else (str(b.get("conversationId") or "").strip() or _query_param(q, "conversationId"))
+        sdir = _resolve_trace_session_dir(sid, server=server)
+        if sdir is None:
+            return 400, dict(ok=False, code="invalid_conversation_id", error="无效的 conversationId")
+        bench_case = export_trace_to_cu_bench_case(
+            sdir,
+            title=str(b.get("title") or ""),
+            category=str(b.get("category") or "electron_app"),
+            task_id=str(b.get("taskId") or b.get("task_id") or ""),
+        )
+        filename = f"{bench_case['task']['id']}.cu-bench.json"
+        return 200, dict(ok=True, filename=filename, benchCase=bench_case)
+
+    return None
 
 def event_meta(tool_name: str, args: dict | None, result: dict | None) -> dict | None:
     """为前端聊天时间线与悬浮 Dock 提取轻量、脱敏的桌面操作结构化元数据（不含 base64 截图本体）。"""
@@ -298,4 +435,8 @@ def route(method: str, parts: list[str], query: dict | None = None, body: dict |
                 sdir = cand
         clear_focus(sdir)
         return 200, dict(ok=True, cleared=True)
+    if parts and parts[0] == "trace":
+        handled = _handle_trace_route(method, parts, q, b, server=server)
+        if handled is not None:
+            return handled
     raise W.Problem("not_found", "没有此桌面接口", 404)

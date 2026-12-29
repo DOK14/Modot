@@ -37,57 +37,29 @@ EXCLUDED_TEST_MODULES: frozenset[str] = frozenset({
 
 # Core loop modules verified by desktop/scripts/verify-release-backend.cjs.
 CORE_VERIFY_LOOP_MODULES: tuple[str, ...] = (
-    "approval_presenter",
-    "archived_conversations",
-    "commands",
-    "context_manager",
-    "context_view",
-    "conversation_recovery",
-    "history_groups",
-    "host_mcp",
-    "input_budget",
-    "session_folders",
-    "desktop_backend",
-    "desktop_coop",
-    "desktop_cursor",
-    "desktop_ocr",
-    "desktop_tools",
-    "atlas_annotations",
-    "atlas_observations",
-    "atlas_shared",
-    "atlas_sidecar",
-    "native_atlas",
-    "native_atlas_preview",
-    "media_stream",
-    "turn_rewind",
-    "wire_protocols",
+    "approval_presenter", "archived_conversations", "commands", "context_manager",
+    "context_view", "conversation_recovery", "history_groups", "host_mcp",
+    "input_budget", "session_folders", "desktop_backend", "desktop_coop",
+    "desktop_cursor", "desktop_ocr", "desktop_tools", "atlas_annotations",
+    "atlas_observations", "atlas_shared", "atlas_sidecar", "native_atlas",
+    "native_atlas_preview", "media_stream", "turn_rewind", "wire_protocols",
 )
 
 ATLAS_CORE_VERIFY_MODULES: tuple[str, ...] = (
-    "annotations",
-    "boundaries",
-    "clustering",
-    "engine",
-    "git_compare",
-    "graph",
-    "python_extractor",
-    "shared_projects",
-    "ts_extractor",
-    "turns",
+    "annotations", "boundaries", "clustering", "engine", "git_compare",
+    "graph", "python_extractor", "shared_projects", "ts_extractor", "turns",
 )
 
 ATLAS_COMPILER_ASSETS: tuple[str, ...] = (
-    "lib/typescript.js",
-    "lib/lib.d.ts",
-    "LICENSE.txt",
-    "ThirdPartyNoticeText.txt",
+    "lib/typescript.js", "lib/lib.d.ts", "LICENSE.txt", "ThirdPartyNoticeText.txt",
 )
 
-COMPILED_FORBIDDEN_SUFFIXES: frozenset[str] = frozenset({
-    ".py",
-    ".pyc",
-    ".pyo",
-    ".map",
+COMPILED_FORBIDDEN_SUFFIXES: frozenset[str] = frozenset({".py", ".pyc", ".pyo", ".map"})
+
+LINE_LIMIT_DEFAULT_MAX = 1500
+LINE_LIMIT_DEFAULT_BASELINE = "tools/line_limit_baseline.json"
+LINE_LIMIT_SOURCE_EXTENSIONS: frozenset[str] = frozenset({
+    ".py", ".ts", ".tsx", ".js", ".cjs", ".mjs", ".swift",
 })
 
 BINARY_EXTENSIONS: frozenset[str] = frozenset({
@@ -100,11 +72,7 @@ BINARY_EXTENSIONS: frozenset[str] = frozenset({
 })
 
 # Historical non-shipped scratch/log prefixes excluded only from personal-path scans.
-LEGACY_PATH_SKIP_PREFIXES: tuple[str, ...] = (
-    ".scratch/",
-    "runs/",
-    "memory/inbox/",
-)
+LEGACY_PATH_SKIP_PREFIXES: tuple[str, ...] = (".scratch/", "runs/", "memory/inbox/")
 
 # Pre-existing tracked test fixture lines (checked ONLY for personal-path rule).
 LEGACY_PERSONAL_PATH_LINE_ALLOWLIST: dict[str, int] = {
@@ -114,50 +82,22 @@ LEGACY_PERSONAL_PATH_LINE_ALLOWLIST: dict[str, int] = {
 
 # Generic / built-in OS placeholder usernames never representing a real personal account.
 PLACEHOLDER_USERNAMES_ANY: frozenset[str] = frozenset({
-    "...",
-    "user",
-    "username",
-    "yourname",
-    "your-name",
-    "your_name",
-    "example",
-    "sample",
-    "placeholder",
-    "default",
-    "public",
-    "runner",
-    "runneradmin",
-    "administrator",
+    "...", "user", "username", "yourname", "your-name", "your_name",
+    "example", "sample", "placeholder", "default", "public",
+    "runner", "runneradmin", "administrator",
 })
 
 # Synthetic usernames allowed inside test/acceptance fixture files.
 SYNTHETIC_TEST_USERNAMES: frozenset[str] = PLACEHOLDER_USERNAMES_ANY | frozenset({
-    "a",
-    "alice",
-    "bob",
-    "dev",
-    "demo",
-    "test",
-    "testuser",
-    "x",
-    "foo",
-    "bar",
-    "fixture",
-    "fixture_user",
-    "fixture_drive",
-    "administrator",
-    "admin",
+    "a", "alice", "bob", "dev", "demo", "test", "testuser", "x",
+    "foo", "bar", "fixture", "fixture_user", "fixture_drive", "admin",
 })
 
 # Known test files containing synthetic PEM private-key headers for redaction/SSH tests.
 PEM_FIXTURE_ALLOWLIST: frozenset[str] = frozenset({
-    "tools/_t_diagnose.py",
-    "tools/_t_leaks.py",
-    "tools/accept_shell_ssh.cjs",
-    "tools/test_cyclic_tool_receipts.py",
-    "tools/test_efficiency_regressions.py",
-    "tools/test_native_atlas_protocol.py",
-    "tools/test_private_keys.py",
+    "tools/_t_diagnose.py", "tools/_t_leaks.py", "tools/accept_shell_ssh.cjs",
+    "tools/test_cyclic_tool_receipts.py", "tools/test_efficiency_regressions.py",
+    "tools/test_native_atlas_protocol.py", "tools/test_private_keys.py",
 })
 
 # Encoded forbidden internal terms (base64 UTF-8) so this file contains zero raw terms.
@@ -310,6 +250,15 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest().lower()
 
 
+def _run_captured(
+    cmd: list[str], *, cwd: Path | str, env: dict[str, str], timeout: float
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd, cwd=str(cwd), env=env, capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=timeout,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Gate 1: Protocol check
 # ---------------------------------------------------------------------------
@@ -318,27 +267,15 @@ def check_protocol(repo_root: Path) -> dict[str, Any]:
     started = time.perf_counter()
     script = repo_root / "tools" / "generate_workbench_protocol.py"
     if not script.is_file():
-        return {
-            "ok": False,
-            "durationSec": round(time.perf_counter() - started, 4),
-            "error": f"Protocol generator not found: {script}",
-        }
-    env = _make_subprocess_env(repo_root)
-    proc = subprocess.run(
+        return {"ok": False, "durationSec": round(time.perf_counter() - started, 4), "error": f"Protocol generator not found: {script}"}
+    proc = _run_captured(
         [sys.executable, "-B", str(script), "--check"],
-        cwd=str(repo_root),
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=60,
+        cwd=repo_root, env=_make_subprocess_env(repo_root), timeout=60,
     )
-    duration = round(time.perf_counter() - started, 4)
     return {
         "ok": proc.returncode == 0,
         "exitCode": proc.returncode,
-        "durationSec": duration,
+        "durationSec": round(time.perf_counter() - started, 4),
         "stdout": proc.stdout.strip(),
         "stderr": proc.stderr.strip(),
     }
@@ -348,20 +285,20 @@ def check_protocol(repo_root: Path) -> dict[str, Any]:
 # Gate 2: Privacy & secret leak check
 # ---------------------------------------------------------------------------
 
-def _git_tracked_files(repo_root: Path) -> list[str]:
-    git_exe = _resolve_git_exe()
-    env = _make_subprocess_env(repo_root)
-    proc = subprocess.run(
-        [git_exe, "-C", str(repo_root), "ls-files", "-z"],
-        env=env,
-        capture_output=True,
-        timeout=60,
-    )
+def _git_ls_files(repo_root: Path, include_untracked: bool = False) -> list[str]:
+    cmd = [_resolve_git_exe(), "-C", str(repo_root), "ls-files", "-z", "--cached"]
+    if include_untracked:
+        cmd.extend(["--others", "--exclude-standard"])
+    proc = subprocess.run(cmd, env=_make_subprocess_env(repo_root), capture_output=True, timeout=60)
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="replace").strip()
         raise RuntimeError(f"git ls-files failed (rc={proc.returncode}): {err}")
     raw = proc.stdout.decode("utf-8", errors="replace")
-    return [entry for entry in raw.split("\x00") if entry]
+    return sorted({entry.replace("\\", "/") for entry in raw.split("\x00") if entry})
+
+
+def _git_tracked_files(repo_root: Path) -> list[str]:
+    return _git_ls_files(repo_root, include_untracked=False)
 
 
 def check_privacy(repo_root: Path) -> dict[str, Any]:
@@ -453,6 +390,139 @@ def check_privacy(repo_root: Path) -> dict[str, Any]:
         "violationCount": len(violations),
         "violations": violations,
     }
+
+
+# ---------------------------------------------------------------------------
+# Gate 2b: Single-file line-limit ratchet check
+# ---------------------------------------------------------------------------
+
+def _normalize_rel_posix(rel_path: str) -> str:
+    norm = rel_path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def _is_line_limit_excluded(rel_posix: str) -> bool:
+    norm = _normalize_rel_posix(rel_posix)
+    if norm == "generated.ts" or norm.endswith("/generated.ts") or norm.startswith(("tests/fixtures/", ".scratch/")):
+        return True
+    parts = norm.split("/")
+    return "node_modules" in parts or "dist" in parts
+
+
+def _load_line_limit_baseline(baseline_path: Path, explicit: bool) -> tuple[dict[str, int], int | None, str | None]:
+    if not baseline_path.is_file():
+        return ({}, None, f"Line limit baseline not found: {baseline_path}") if explicit else ({}, None, None)
+    try:
+        data = json.loads(baseline_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {}, None, f"Invalid line limit baseline (expected object): {baseline_path}"
+        raw_max = data.get("maxLines")
+        file_max = raw_max if isinstance(raw_max, int) and not isinstance(raw_max, bool) and raw_max > 0 else None
+        raw_gf = data.get("grandfathered") or {}
+        if not isinstance(raw_gf, dict):
+            return {}, None, f"Invalid grandfathered map in baseline: {baseline_path}"
+        grandfathered: dict[str, int] = {}
+        for k, v in raw_gf.items():
+            if not isinstance(k, str) or isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+                return {}, None, f"Invalid baseline entry {k!r}: {v!r}"
+            grandfathered[_normalize_rel_posix(k)] = v
+        return grandfathered, file_max, None
+    except Exception as exc:
+        return {}, None, f"Failed to parse line limit baseline {baseline_path}: {exc}"
+
+
+def _write_json_atomic(out_path: Path, payload: dict[str, Any]) -> None:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_name(f".{out_path.name}.{os.getpid()}.tmp")
+    tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+    os.replace(tmp_path, out_path)
+
+
+def check_line_limits(
+    repo_root: Path,
+    max_lines: int | None = None,
+    baseline_path: Path | None = None,
+    update_baseline: bool = False,
+) -> dict[str, Any]:
+    started = time.perf_counter()
+    explicit = baseline_path is not None
+    bpath = (repo_root / baseline_path) if explicit else (repo_root / LINE_LIMIT_DEFAULT_BASELINE)
+    try:
+        baseline_display = bpath.resolve().relative_to(repo_root.resolve()).as_posix()
+    except ValueError:
+        baseline_display = bpath.name
+
+    grandfathered, baseline_max, load_err = _load_line_limit_baseline(bpath, explicit=(explicit and not update_baseline))
+    effective_max = max_lines if max_lines is not None else (baseline_max or LINE_LIMIT_DEFAULT_MAX)
+
+    def _result(ok: bool, scanned: int, violations: list[dict[str, Any]], shrinks: list[dict[str, Any]], updated: bool = False, error: str | None = None) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "ok": ok,
+            "durationSec": round(time.perf_counter() - started, 4),
+            "maxLines": effective_max,
+            "baselinePath": baseline_display,
+            "baselineUpdated": updated,
+            "scannedFiles": scanned,
+            "grandfatheredCount": len(grandfathered),
+            "violationCount": len(violations),
+            "violations": violations,
+            "shrinkOpportunities": shrinks,
+        }
+        if error:
+            out["error"] = error
+        return out
+
+    if load_err:
+        return _result(False, 0, [], [], error=load_err)
+    if effective_max < 1:
+        return _result(False, 0, [], [], error=f"Invalid --max-lines value: {effective_max}")
+
+    try:
+        if update_baseline:
+            new_gf = {
+                rel: cap for rel, cap in grandfathered.items()
+                if cap > effective_max and not (repo_root / rel).is_file()
+            }
+            for rel in _git_ls_files(repo_root, include_untracked=False):
+                path = repo_root / rel
+                if path.suffix.lower() not in LINE_LIMIT_SOURCE_EXTENSIONS or _is_line_limit_excluded(rel) or not path.is_file():
+                    continue
+                lines = len(path.read_bytes().splitlines())
+                if lines > effective_max:
+                    new_gf[rel] = lines
+            grandfathered = dict(sorted(new_gf.items()))
+            _write_json_atomic(bpath, {"schemaVersion": SCHEMA_VERSION, "maxLines": effective_max, "grandfathered": grandfathered})
+        candidates = _git_ls_files(repo_root, include_untracked=True)
+    except Exception as exc:
+        return _result(False, 0, [], [], error=str(exc))
+
+    violations: list[dict[str, Any]] = []
+    shrinks: list[dict[str, Any]] = []
+    scanned = 0
+
+    for rel in candidates:
+        path = repo_root / rel
+        if path.suffix.lower() not in LINE_LIMIT_SOURCE_EXTENSIONS or _is_line_limit_excluded(rel) or not path.is_file():
+            continue
+        try:
+            lines = len(path.read_bytes().splitlines())
+        except OSError:
+            continue
+        scanned += 1
+        if rel in grandfathered:
+            ceiling = grandfathered[rel]
+            if lines > ceiling:
+                delta = lines - ceiling
+                violations.append({"file": rel, "rule": "legacy_file_grew", "lines": lines, "baseline": ceiling, "delta": delta, "detail": f"{ceiling} -> {lines} (+{delta})"})
+            elif lines < ceiling:
+                shrinks.append({"file": rel, "baseline": ceiling, "lines": lines, "saved": ceiling - lines, "canGraduate": lines <= effective_max})
+        elif lines > effective_max:
+            delta = lines - effective_max
+            violations.append({"file": rel, "rule": "new_file_exceeds_limit", "lines": lines, "limit": effective_max, "delta": delta, "detail": f"{effective_max} -> {lines} (+{delta})"})
+
+    return _result(len(violations) == 0, scanned, violations, shrinks, updated=update_baseline)
 
 
 # ---------------------------------------------------------------------------
@@ -816,26 +886,14 @@ def check_frontend(repo_root: Path) -> dict[str, Any]:
                 "error": f"Missing frontend test script: {rel}",
             })
             continue
-        proc = subprocess.run(
-            [node_exe, str(script_path)],
-            cwd=str(repo_root),
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=120,
-        )
+        proc = _run_captured([node_exe, str(script_path)], cwd=repo_root, env=env, timeout=120)
         ok = proc.returncode == 0
         if not ok:
             all_ok = False
         steps.append({
-            "name": rel,
-            "ok": ok,
-            "exitCode": proc.returncode,
+            "name": rel, "ok": ok, "exitCode": proc.returncode,
             "durationSec": round(time.perf_counter() - step_t0, 4),
-            "stdout": proc.stdout.strip()[-2000:],
-            "stderr": proc.stderr.strip()[-2000:],
+            "stdout": proc.stdout.strip()[-2000:], "stderr": proc.stderr.strip()[-2000:],
         })
 
     # TypeScript type-check in desktop/renderer-v2
@@ -844,12 +902,7 @@ def check_frontend(repo_root: Path) -> dict[str, Any]:
     local_tsc = renderer_dir / "node_modules" / "typescript" / "bin" / "tsc"
     if not renderer_dir.is_dir():
         all_ok = False
-        steps.append({
-            "name": "tsc --noEmit --pretty false",
-            "ok": False,
-            "durationSec": round(time.perf_counter() - tsc_t0, 4),
-            "error": f"Missing renderer directory: {renderer_dir}",
-        })
+        steps.append({"name": "tsc --noEmit --pretty false", "ok": False, "durationSec": round(time.perf_counter() - tsc_t0, 4), "error": f"Missing renderer directory: {renderer_dir}"})
     else:
         if local_tsc.is_file():
             tsc_cmd = [node_exe, str(local_tsc), "--noEmit", "--pretty", "false"]
@@ -857,35 +910,18 @@ def check_frontend(repo_root: Path) -> dict[str, Any]:
             npx_exe = shutil.which("npx") or shutil.which("npx.cmd")
             tsc_cmd = [npx_exe or "npx", "tsc", "--noEmit", "--pretty", "false"]
         try:
-            proc = subprocess.run(
-                tsc_cmd,
-                cwd=str(renderer_dir),
-                env=env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=180,
-            )
+            proc = _run_captured(tsc_cmd, cwd=renderer_dir, env=env, timeout=180)
             ok = proc.returncode == 0
             if not ok:
                 all_ok = False
             steps.append({
-                "name": "tsc --noEmit --pretty false",
-                "ok": ok,
-                "exitCode": proc.returncode,
+                "name": "tsc --noEmit --pretty false", "ok": ok, "exitCode": proc.returncode,
                 "durationSec": round(time.perf_counter() - tsc_t0, 4),
-                "stdout": proc.stdout.strip()[-2000:],
-                "stderr": proc.stderr.strip()[-2000:],
+                "stdout": proc.stdout.strip()[-2000:], "stderr": proc.stderr.strip()[-2000:],
             })
         except OSError as exc:
             all_ok = False
-            steps.append({
-                "name": "tsc --noEmit --pretty false",
-                "ok": False,
-                "durationSec": round(time.perf_counter() - tsc_t0, 4),
-                "error": str(exc),
-            })
+            steps.append({"name": "tsc --noEmit --pretty false", "ok": False, "durationSec": round(time.perf_counter() - tsc_t0, 4), "error": str(exc)})
 
     return {
         "ok": all_ok,
@@ -1032,15 +1068,9 @@ def _run_python_backend_import_probe(backend_dir: Path, extra_loop_modules: list
         clean_env["HARNESS_APP"] = str(backend_dir)
         clean_env["HARNESS_DATA"] = profile_dir
         clean_env["PYTHONUTF8"] = "1"
-        proc = subprocess.run(
+        proc = _run_captured(
             [sys.executable, "-I", "-B", "-c", program, str(backend_dir)],
-            cwd=profile_dir,
-            env=clean_env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=60,
+            cwd=profile_dir, env=clean_env, timeout=60,
         )
     if proc.returncode == 0:
         return True, ""
@@ -1150,23 +1180,9 @@ def check_release_verify(
                     "verifyReleaseBackend(process.argv[2], process.argv[3], "
                     "{ extraLoopModules: JSON.parse(process.argv[4]) });\n"
                 )
-                proc = subprocess.run(
-                    [
-                        node_exe,
-                        "-e",
-                        js_snippet,
-                        str(verifier_cjs),
-                        str(stage),
-                        sys.executable,
-                        json.dumps(extra_verify_modules),
-                    ],
-                    cwd=str(repo_root),
-                    env=_make_subprocess_env(repo_root),
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=90,
+                proc = _run_captured(
+                    [node_exe, "-e", js_snippet, str(verifier_cjs), str(stage), sys.executable, json.dumps(extra_verify_modules)],
+                    cwd=repo_root, env=_make_subprocess_env(repo_root), timeout=90,
                 )
                 if proc.returncode != 0:
                     detail = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
@@ -1174,15 +1190,9 @@ def check_release_verify(
             else:
                 if node_exe:
                     checks_run.append("verify-release-backend.cjs:syntax")
-                    syn = subprocess.run(
+                    syn = _run_captured(
                         [node_exe, "--check", str(verifier_cjs)],
-                        cwd=str(repo_root),
-                        env=_make_subprocess_env(repo_root),
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=30,
+                        cwd=repo_root, env=_make_subprocess_env(repo_root), timeout=30,
                     )
                     if syn.returncode != 0:
                         errors.append(f"verify-release-backend.cjs syntax error: {(syn.stderr or syn.stdout).strip()}")
@@ -1234,6 +1244,22 @@ def _print_summary(report: dict[str, Any]) -> None:
             extra = len(data.get("violations") or []) - 50
             if extra > 0:
                 print(f"  ... and {extra} more violation(s)")
+
+        elif name == "line_limits":
+            shrinks = data.get("shrinkOpportunities") or []
+            print(
+                f"  maxLines={data.get('maxLines', LINE_LIMIT_DEFAULT_MAX)} "
+                f"scanned={data.get('scannedFiles', 0)} grandfathered={data.get('grandfatheredCount', 0)} "
+                f"violations={data.get('violationCount', 0)} shrinkOpportunities={len(shrinks)}"
+            )
+            if data.get("baselineUpdated"):
+                print(f"  baseline updated: {data.get('baselinePath')}")
+            if data.get("error"):
+                print(f"  error: {data['error']}")
+            for v in (data.get("violations") or [])[:50]:
+                print(f"  {v['file']}: [{v['rule']}] {v['detail']}")
+            for s in shrinks[:20]:
+                print(f"  shrink opportunity: {s['file']}: {s['baseline']} -> {s['lines']} (-{s['saved']})")
 
         elif name == "tests":
             counts = data.get("counts") or {}
@@ -1298,9 +1324,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Modot cross-platform CI & local gate runner (stdlib only).",
     )
     parser.add_argument("--repo-root", type=Path, default=None, help="Repository root (defaults to script parent)")
-    parser.add_argument("--all", action="store_true", help="Run all gates (protocol, privacy, tests, frontend, release-verify)")
+    parser.add_argument("--all", action="store_true", help="Run all gates (protocol, privacy, line-limits, tests, frontend, release-verify)")
     parser.add_argument("--protocol", action="store_true", help="Run workbench protocol freshness check")
     parser.add_argument("--privacy", action="store_true", help="Scan tracked files for privacy/secret leaks")
+    parser.add_argument("--line-limits", action="store_true", help="Enforce single-file line-limit ratchet against baseline")
+    parser.add_argument("--max-lines", type=int, default=None, help="Maximum allowed lines per source file (default: 1500)")
+    parser.add_argument("--line-baseline", type=Path, default=None, help="Path to line-limit baseline JSON (default: tools/line_limit_baseline.json)")
+    parser.add_argument("--update-line-baseline", action="store_true", help="Update line-limit baseline JSON from tracked files (ratchet down)")
     parser.add_argument("--tests", action="store_true", help="Run automated Python test suite")
     parser.add_argument("--shard", default="1/1", help="Shard spec K/N for --tests (e.g. 1/3)")
     parser.add_argument("--durations", type=int, default=15, help="Print slowest M tests and P95 summary")
@@ -1320,12 +1350,17 @@ def main(argv: list[str] | None = None) -> int:
 
     run_protocol = args.all or args.protocol
     run_privacy = args.all or args.privacy
+    run_line_limits = args.all or args.line_limits or args.update_line_baseline
     run_tests = args.all or args.tests
     run_frontend = args.all or args.frontend
     run_release = args.all or args.release_verify
 
-    if not any((run_protocol, run_privacy, run_tests, run_frontend, run_release)):
+    if not any((run_protocol, run_privacy, run_line_limits, run_tests, run_frontend, run_release)):
         parser.print_help(sys.stderr)
+        return 2
+
+    if args.max_lines is not None and args.max_lines < 1:
+        print(f"ERROR: --max-lines must be >= 1 (got {args.max_lines})", file=sys.stderr)
         return 2
 
     if run_tests:
@@ -1343,6 +1378,13 @@ def main(argv: list[str] | None = None) -> int:
         gates["protocol"] = check_protocol(repo_root)
     if run_privacy:
         gates["privacy"] = check_privacy(repo_root)
+    if run_line_limits:
+        gates["line_limits"] = check_line_limits(
+            repo_root,
+            max_lines=args.max_lines,
+            baseline_path=args.line_baseline,
+            update_baseline=args.update_line_baseline,
+        )
     if run_release:
         gates["release_verify"] = check_release_verify(
             repo_root,
@@ -1376,15 +1418,7 @@ def main(argv: list[str] | None = None) -> int:
     _print_summary(report)
 
     if args.json_out is not None:
-        out_path = args.json_out.resolve()
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = out_path.with_name(f".{out_path.name}.{os.getpid()}.tmp")
-        tmp_path.write_text(
-            json.dumps(report, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        os.replace(tmp_path, out_path)
+        _write_json_atomic(args.json_out.resolve(), report)
 
     return 0 if overall_ok else 1
 

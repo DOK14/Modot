@@ -165,6 +165,7 @@
     "loop/desktop_cu/overlays.py",
     "loop/desktop_cu/routes.py",
     "loop/desktop_cu/screen_guard.py",
+    "loop/desktop_cu/som_wgc.py",
     "loop/desktop_cu/uia_observe.py",
     "loop/desktop_cu/visual_grid.py",
     "loop/desktop_cu/wait_monitor.py",

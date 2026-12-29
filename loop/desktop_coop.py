@@ -317,12 +317,33 @@ def capture_window_live_frame(hwnd: int, *, max_width: int = 784, quality: int =
         _gdi32.DeleteDC(hdc_mem)
         _user32.ReleaseDC(0, hdc_win)
 
+    capture_method = "print_window"
+    wgc_png: bytes | None = None
+    try:
+        from loop.desktop_cu.som_wgc import verify_or_fallback_bgra
+        fb = verify_or_fallback_bgra(
+            int(hwnd), raw_bgra, w, h,
+            encode_png=_encode_bgra_fallback_png,
+            encode_output_png=False,
+        )
+        if not fb.get("ok"):
+            return fb
+        capture_method = str(fb.get("captureMethod") or "print_window")
+        if capture_method == "wgc_fallback" and fb.get("pngBytes"):
+            wgc_png = bytes(fb["pngBytes"])
+    except Exception:
+        pass
+
     out_w, out_h = w, h
     mime = "image/jpeg"
     encoded_bytes: bytes
     try:
         from PIL import Image
-        img = Image.frombuffer("RGB", (w, h), raw_bgra, "raw", "BGRX", 0, 1)
+        if wgc_png is not None:
+            with Image.open(io.BytesIO(wgc_png)) as opened:
+                img = opened.convert("RGB")
+        else:
+            img = Image.frombuffer("RGB", (w, h), raw_bgra, "raw", "BGRX", 0, 1)
         if max_width > 0 and img.width > max_width:
             nh = max(1, int(round(img.height * (max_width / img.width))))
             img = img.resize((max_width, nh), Image.Resampling.BILINEAR)
@@ -331,7 +352,7 @@ def capture_window_live_frame(hwnd: int, *, max_width: int = 784, quality: int =
         img.save(out_buf, format="JPEG", quality=max(50, min(92, int(quality))))
         encoded_bytes = out_buf.getvalue()
     except Exception:
-        encoded_bytes = _encode_bgra_fallback_png(raw_bgra, w, h)
+        encoded_bytes = wgc_png if wgc_png is not None else _encode_bgra_fallback_png(raw_bgra, w, h)
         mime = "image/png"
 
     return dict(
@@ -343,6 +364,7 @@ def capture_window_live_frame(hwnd: int, *, max_width: int = 784, quality: int =
         windowBounds=dict(x=int(rc.left), y=int(rc.top), w=w, h=h),
         windowState=state,
         title=title,
+        captureMethod=capture_method,
         version=hashlib.sha1(encoded_bytes).hexdigest()[:12],
         dataUrl=f"data:{mime};base64," + base64.b64encode(encoded_bytes).decode("ascii"),
     )

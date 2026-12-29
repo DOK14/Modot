@@ -13,7 +13,13 @@ import secrets
 import sys
 import time
 
-from .visual_grid import normalize_screenshot_bytes
+from .som_wgc import (
+    apply_som_to_observe_result,
+    build_unified_mark_map,
+    resolve_helper_snapshot_mark,
+    verify_or_fallback_bgra,
+)
+from .visual_grid import build_capture_payload, normalize_screenshot_bytes
 from .win32_core import *
 from .win32_core import (
     _BUTTON_STYLES, _COOP, _OCR, _VISUAL_ONLY_NOTICE, _advapi32, _bstr_to_str, _choose_ocr_scale,
@@ -957,89 +963,24 @@ class UiaObserveMixin:
             _gdi32.DeleteDC(hdc_mem)
             _dh()._user32.ReleaseDC(0, hdc_win)
 
-        # 如传了窗口内相对裁剪区域，严格钳制在单窗边界内
-        out_w, out_h = w, h
-        crop_x, crop_y = 0, 0
+        # 空白/黑帧检测 + 单窗 WGC 自动回退 + 区域裁剪（非空帧走零开销快路径）
         is_region = isinstance(crop_bounds, (list, tuple)) and len(crop_bounds) == 4
-        if is_region:
-            cx, cy, cw, ch = [int(v) for v in crop_bounds]
-            x0 = max(0, min(w - 1, cx))
-            y0 = max(0, min(h - 1, cy))
-            x1 = max(x0 + 1, min(w, x0 + max(1, cw)))
-            y1 = max(y0 + 1, min(h, y0 + max(1, ch)))
-            crop_x, crop_y = x0, y0
-            out_w, out_h = x1 - x0, y1 - y0
-            cropped = bytearray(out_w * out_h * 4)
-            src_stride = w * 4
-            dst_stride = out_w * 4
-            for row_i in range(out_h):
-                s_off = (y0 + row_i) * src_stride + x0 * 4
-                d_off = row_i * dst_stride
-                cropped[d_off:d_off + dst_stride] = bgra[s_off:s_off + dst_stride]
-            bgra = bytes(cropped)
-
-        orig_png = _encode_bgra_to_png(bgra, out_w, out_h)
-        frame_hash = _OCR.compute_frame_hash(orig_png)
-
-        # 发给模型的展示图统一规范化：长边上限（默认 1568，HARNESS_DESKTOP_MAX_IMAGE_EDGE，0 禁用）+ JPEG/WebP（不可用回退 PNG）；
-        # 本地 OCR 与 frameHash 始终基于原生 1:1 无损 orig_png，画质零损失。
-        norm = normalize_screenshot_bytes(
-            orig_png,
-            window_width=w,
-            window_height=h,
-            orig_width=out_w,
-            orig_height=out_h,
-            max_long_edge=max_long_edge,
-            image_format=image_format,
-            zoom_scale=zoom_scale,
-            is_region=is_region,
+        fb = verify_or_fallback_bgra(
+            hwnd, bgra, w, h,
+            crop_bounds=(crop_bounds if is_region else None),
+            encode_png=_encode_bgra_to_png,
         )
-        # 若 Pillow 不可用但显式要求 zoom_scale > 1，退回原有 OCR 放大器
-        if (
-            zoom_scale is not None
-            and float(zoom_scale) > 1.05
-            and norm["imageWidth"] == out_w
-            and norm["imageHeight"] == out_h
-            and norm["mime"] == "image/png"
-        ):
-            up_png, up_scale, up_w, up_h = _OCR.upscale_png(orig_png, float(zoom_scale))
-            if up_w > 0 and up_h > 0 and up_w != out_w:
-                norm["imageWidth"] = up_w
-                norm["imageHeight"] = up_h
-                norm["appliedScale"] = float(up_scale)
-                norm["imageScale"] = float(up_w) / float(out_w if is_region else w)
-                norm["pointsPerPixel"] = float(out_w if is_region else w) / float(up_w)
-                norm["bytes"] = len(up_png)
-                norm["hash"] = hashlib.sha256(up_png).hexdigest()
-                norm["data_url"] = "data:image/png;base64," + base64.b64encode(up_png).decode("ascii")
-
-        payload = dict(
-            ok=True,
-            width=norm["imageWidth"],
-            height=norm["imageHeight"],
-            imageWidth=norm["imageWidth"],
-            imageHeight=norm["imageHeight"],
-            windowWidth=w,
-            windowHeight=h,
-            origWidth=out_w,
-            origHeight=out_h,
-            imageScale=norm["imageScale"],
-            pointsPerPixel=norm["pointsPerPixel"],
-            appliedScale=round(norm["appliedScale"], 4),
-            cropOrigin=[crop_x, crop_y],
-            windowBounds=dict(x=w_rect[0], y=w_rect[1], w=w, h=h),
-            frameHash=frame_hash,
-            bytes=norm["bytes"],
-            origPngBytes=len(orig_png),
-            hash=norm["hash"],
-            mime=norm["mime"],
-            format=norm["format"],
-            ext=norm["ext"],
-            data_url=norm["data_url"],
+        if not fb.get("ok"):
+            return fb
+        crop_x, crop_y = fb["cropOrigin"]
+        return build_capture_payload(
+            fb["pngBytes"], w_rect=w_rect, out_w=int(fb["origWidth"]), out_h=int(fb["origHeight"]),
+            crop_x=crop_x, crop_y=crop_y, is_region=is_region,
+            capture_method=str(fb.get("captureMethod") or "print_window"),
+            zoom_scale=zoom_scale, max_long_edge=max_long_edge, image_format=image_format,
+            include_raw_png=include_raw_png, normalize_fn=normalize_screenshot_bytes,
+            frame_hash_fn=_OCR.compute_frame_hash, upscale_fn=_OCR.upscale_png,
         )
-        if include_raw_png:
-            payload["_orig_png"] = orig_png
-        return payload
 
     def capture_monitor_frame(self, *, hwnd: int, max_width: int = 784) -> dict:
         """面向独立置顶悬浮小窗的低开销实时单窗采样（不走 UIA、不进模型上下文）。"""
@@ -1078,6 +1019,7 @@ class UiaObserveMixin:
             windowBounds=cap["windowBounds"],
             windowState=state,
             title=_dh()._window_title(hwnd),
+            captureMethod=str(cap.get("captureMethod") or "print_window"),
             version=hashlib.sha1(encoded_bytes).hexdigest()[:12],
             dataUrl=f"data:{mime};base64," + base64.b64encode(encoded_bytes).decode("ascii"),
         )
@@ -1370,7 +1312,8 @@ class UiaObserveMixin:
                        text_offset: int = 0, max_text_chars: int = 6000,
                        ocr: str = "auto", zoom_scale: float | None = None,
                        max_long_edge: int | None = None, image_format: str | None = None,
-                       fresh: bool = False, compact: bool = False) -> dict:
+                       fresh: bool = False, compact: bool = False,
+                       set_of_mark: bool = False) -> dict:
         if not IS_WINDOWS:
             return dict(ok=False, errorCode="unsupported_os", error="桌面助手仅支持 Windows")
         t0 = time.monotonic()
@@ -1581,6 +1524,9 @@ class UiaObserveMixin:
 
         image = None
         capture_error = None
+        capture_error_code = None
+        capture_protected = False
+        capture_method = None
         capture_scale_meta: dict = {}
         ocr_mode = str(ocr or "auto").strip().lower()
         want_image = capture in {"window", "region"}
@@ -1641,10 +1587,14 @@ class UiaObserveMixin:
                     imageScale=img_scale,
                     pointsPerPixel=pts_per_px,
                     data_url=cap["data_url"],
+                    **({"captureMethod": cap["captureMethod"]} if cap.get("captureMethod") else {}),
                     source=dict(kind="desktop-capture", targetId=f"win:{hwnd:x}", captureMode=capture, crop=crop),
                 )
+                capture_method = cap.get("captureMethod")
             elif not cap.get("ok"):
                 capture_error = cap.get("error") or cap.get("errorCode")
+                capture_error_code = cap.get("errorCode")
+                capture_protected = bool(cap.get("captureProtected") or capture_error_code == "capture_protected")
 
         # 对自绘窗口（UIA 控件稀少/无正文）、局部区域抓图，或抓了整窗且 Chromium/Electron 控件树撞上预算截断时，默认自动运行 Windows 本地 OCR
         ocr_lines: list[dict] = []
@@ -1697,9 +1647,14 @@ class UiaObserveMixin:
             else []
         )
 
+        mark_list = build_unified_mark_map(
+            controls, ocr_lines,
+            window_origin=(w_rect[0], w_rect[1]), window_size=(w_rect[2], w_rect[3]),
+        )
         self._snapshots[snap_ver] = dict(
             hwnd=int(hwnd),
             controls={c["elementId"]: c for c in controls},
+            marks={m["markId"]: m for m in mark_list},
             windowBounds=list(w_rect),
             windowSize=[w_rect[2], w_rect[3]],
             frameHash=(cap.get("frameHash") if isinstance(cap, dict) and cap.get("ok") else ""),
@@ -1767,7 +1722,12 @@ class UiaObserveMixin:
             **({"image": image} if image else {}),
             **({"appliedZoomScale": cap["appliedScale"]} if isinstance(cap, dict) and cap.get("appliedScale", 1.0) > 1.05 else {}),
             **({"captureError": capture_error} if capture_error else {}),
+            **({"captureErrorCode": capture_error_code} if capture_error_code else {}),
+            **({"captureProtected": True} if capture_protected else {}),
+            **({"captureMethod": capture_method} if capture_method else {}),
         )
+        if set_of_mark:
+            apply_som_to_observe_result(result, mark_list, window_size=(w_rect[2], w_rect[3]))
         if compact:
             return compact_observe_payload(result, compact_controls=True, compact_ocr=True)
         return result
@@ -1814,7 +1774,8 @@ class UiaObserveMixin:
 
     # -------- 5. 非侵入原生 COM UIA 语义操作（绝不静默降级 SendInput） --------
     def act_uia(self, *, hwnd: int, action: str, snapshot_version: str = "",
-                element_id: str = "", aid: str = "", name: str = "", value: str = "") -> dict:
+                element_id: str = "", aid: str = "", name: str = "", value: str = "",
+                mark: str = "") -> dict:
         if not IS_WINDOWS:
             return dict(ok=False, errorCode="unsupported_os", error="仅支持 Windows")
         if not _dh()._user32.IsWindow(hwnd):
@@ -1835,37 +1796,35 @@ class UiaObserveMixin:
             )
 
         def _stale_err(msg: str) -> dict:
-            return dict(
-                ok=False,
-                errorCode="stale_snapshot",
-                reason="stale_snapshot",
-                staleSnapshot=True,
-                inputOccupied=False,
-                error=msg,
-            )
+            return dict(ok=False, errorCode="stale_snapshot", reason="stale_snapshot", staleSnapshot=True, inputOccupied=False, error=msg)
 
         snaps = getattr(self, "_snapshots", None) or {}
         snap_ver_clean = str(snapshot_version or "").strip()
         el_id_clean = str(element_id or "").strip()
+        mark_clean = str(mark or "").strip()
         snap_el = None
 
-        if el_id_clean:
-            if not snap_ver_clean:
+        if mark_clean:
+            mk_res = resolve_helper_snapshot_mark(snaps, snapshot_version=snap_ver_clean, hwnd=hwnd, mark=mark_clean)
+            if not mk_res.get("ok"):
+                return mk_res
+            mk_entry = mk_res["mark"]
+            if mk_entry.get("source") != "uia":
+                return dict(ok=False, errorCode="mark_not_uia", inputOccupied=False, error=f"标记 {mark_clean} 来自 OCR 区域，请改用坐标点击路径。")
+            el_id_clean = str(mk_entry.get("elementId") or "").strip()
+
+        if el_id_clean or snap_ver_clean:
+            if el_id_clean and not snap_ver_clean:
                 return _stale_err("缺少 snapshot_version，拒绝按旧 element_id 回落到最新快照；请先重新调用 desktop_observe。")
             snap = snaps.get(snap_ver_clean)
             if not isinstance(snap, dict):
                 return _stale_err(f"快照版本 {snap_ver_clean} 已失效或已从缓存淘汰（或助手已重启），请先重新调用 desktop_observe。")
             if int(snap.get("hwnd") or 0) != int(hwnd):
                 return _stale_err(f"快照版本 {snap_ver_clean} 与当前目标窗口不匹配，请先重新调用 desktop_observe。")
-            snap_el = (snap.get("controls") or {}).get(el_id_clean)
-            if not isinstance(snap_el, dict):
-                return _stale_err(f"控件 {el_id_clean} 不属于快照 {snap_ver_clean}，请先重新调用 desktop_observe。")
-        elif snap_ver_clean:
-            snap = snaps.get(snap_ver_clean)
-            if not isinstance(snap, dict):
-                return _stale_err(f"快照版本 {snap_ver_clean} 已失效或已从缓存淘汰（或助手已重启），请先重新调用 desktop_observe。")
-            if int(snap.get("hwnd") or 0) != int(hwnd):
-                return _stale_err(f"快照版本 {snap_ver_clean} 与当前目标窗口不匹配，请先重新调用 desktop_observe。")
+            if el_id_clean:
+                snap_el = (snap.get("controls") or {}).get(el_id_clean)
+                if not isinstance(snap_el, dict):
+                    return _stale_err(f"控件 {el_id_clean} 不属于快照 {snap_ver_clean}，请先重新调用 desktop_observe。")
 
         self._show_background_hud(hwnd, "后台操作中", ttl_sec=6.0)
 

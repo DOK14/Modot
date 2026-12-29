@@ -6,6 +6,8 @@ import { useQueryClient } from "@tanstack/react-query";
 import { api } from "./client";
 import type { ConversationItem } from "./conversationProjection";
 import { isDesktopActivity, toolTitle } from "./toolActivityGroups";
+import { DesktopTraceReplay } from "./DesktopTraceReplay";
+import { traceTranslator } from "./traceUiMessages";
 import { Badge, Button, UiIcon, useToast, type SemanticTone } from "./ui";
 import { useUiLanguage } from "./UiLanguage";
 import type { UiMessage } from "./uiMessages";
@@ -266,9 +268,11 @@ export function DesktopReceiptCard({
   onEvidence: (actionId: string | null, runId?: string) => void;
   onSendReply?: (text: string) => void;
 }) {
-  const { t } = useUiLanguage();
+  const { t, locale } = useUiLanguage();
+  const tt = traceTranslator(locale);
   const { toast } = useToast();
   const [expanded, setExpanded] = useState(false);
+  const [showTrace, setShowTrace] = useState(false);
   const [resuming, setResuming] = useState(false);
   const queryClient = useQueryClient();
 
@@ -513,7 +517,25 @@ export function DesktopReceiptCard({
               {t("查看原始证据")}
             </Button>
           )}
+          {conversationId && (
+            <Button
+              variant="ghost"
+              size="sm"
+              data-trace-toggle="true"
+              onClick={() => setShowTrace(v => !v)}
+            >
+              <UiIcon name="video" size="sm" />
+              {tt(showTrace ? "收起回放" : "轨迹回放")}
+            </Button>
+          )}
         </div>
+
+        {showTrace && conversationId && (
+          <DesktopTraceReplay
+            conversationId={conversationId}
+            defaultTitle={targetLabel || undefined}
+          />
+        )}
 
         {expanded && (
           <ol className="desktop-receipt-steps">

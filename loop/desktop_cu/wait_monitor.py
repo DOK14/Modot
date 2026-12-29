@@ -5,15 +5,19 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import re
 import threading
 import time
+from datetime import datetime, timezone
 
 from .. import desktop_backend as DB
 from .. import desktop_coop as COOP
 from .. import desktop_cursor as CURSOR
+from .. import evidence_redaction as REDACT
 from .. import workbench as W
 from ..filelock import FileLock, atomic_json, read_text
 
@@ -677,3 +681,689 @@ def reconcile_completed_waits(session_dir: Path, record_fn, turn: int, *, owner=
         except Exception:
             continue
     return reconciled
+
+
+# ─────────────────────────── M6-4 桌面轨迹录制、脱敏与评测导出 ───────────────────────────
+
+MAX_TRACE_STEPS = 100
+MAX_TRACE_BYTES = 12 * 1024 * 1024  # 12 MiB
+TRACE_THUMB_MAX_EDGE = 480
+TRACE_THUMB_QUALITY = 70
+TRACE_RAW_FALLBACK_CAP = 512 * 1024
+TRACE_STEP_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+_TRACE_BEARER_RE = re.compile(r"(?i)(\b(?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]{8,}")
+_TRACE_INLINE_SECRET_RE = re.compile(
+    r"(?i)(\b(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|token)\s*[:=]\s*['\"]?)([^\s'\",;}{]{4,})"
+)
+_TRACE_DATA_URL_RE = re.compile(r"data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]{32,}", re.IGNORECASE)
+_USERS_SEG = "Us" + "ers"
+_WIN_PERSONAL_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])[A-Za-z]:(?:/|\\{1,2})" + _USERS_SEG + r"(?:/|\\{1,2})[A-Za-z0-9._-]+",
+    re.IGNORECASE,
+)
+_MAC_PERSONAL_PATH_RE = re.compile(r"(?<![A-Za-z0-9_:])/" + _USERS_SEG + r"/[A-Za-z0-9._-]+")
+_HOME_PERSONAL_PATH_RE = re.compile(r"(?<![A-Za-z0-9_:])/home/[A-Za-z0-9._-]+")
+_TRACE_SENSITIVE_PARAM_KEYS = frozenset({
+    "text", "type_text", "value", "keys", "input_steps", "password", "passwd",
+    "secret", "token", "authorization", "cookie", "api_key", "apikey", "credential",
+})
+_VALID_CU_BENCH_CATEGORIES = frozenset({
+    "notepad", "settings", "explorer", "builtin_browser", "im_draft",
+    "spreadsheet", "electron_app", "self_drawn", "high_dpi_multimon", "chinese_ime",
+})
+
+
+def _trace_dir(session_dir: Path | str) -> Path:
+    return Path(session_dir) / "desktop-trace"
+
+
+def _trace_jsonl_path(session_dir: Path | str) -> Path:
+    return _trace_dir(session_dir) / "trace.jsonl"
+
+
+def _trace_frames_dir(session_dir: Path | str) -> Path:
+    return _trace_dir(session_dir) / "frames"
+
+
+def is_valid_trace_step_id(step_id: object) -> bool:
+    return isinstance(step_id, str) and bool(TRACE_STEP_ID_RE.fullmatch(step_id))
+
+
+def _resolve_trace_limits() -> tuple[int, int]:
+    max_steps = MAX_TRACE_STEPS
+    raw_steps = str(os.environ.get("HARNESS_DESKTOP_TRACE_MAX_STEPS") or "").strip()
+    if raw_steps:
+        try:
+            max_steps = max(1, int(raw_steps))
+        except ValueError:
+            pass
+    max_bytes = MAX_TRACE_BYTES
+    raw_bytes = str(os.environ.get("HARNESS_DESKTOP_TRACE_MAX_BYTES") or "").strip()
+    if raw_bytes:
+        try:
+            max_bytes = max(512, int(raw_bytes))
+        except ValueError:
+            pass
+    return max_steps, max_bytes
+
+
+def _scrub_trace_string(text: str, *, max_len: int = 400, strip_personal_paths: bool = False) -> tuple[str, bool]:
+    raw = str(text or "")
+    cleaned = REDACT.redact(raw)
+    cleaned = _TRACE_BEARER_RE.sub(r"\1" + REDACT.MASK, cleaned)
+    cleaned = _TRACE_INLINE_SECRET_RE.sub(r"\1" + REDACT.MASK, cleaned)
+    cleaned = _TRACE_DATA_URL_RE.sub("[image-omitted]", cleaned)
+    if strip_personal_paths:
+        cleaned = _WIN_PERSONAL_PATH_RE.sub("<USER_HOME>", cleaned)
+        cleaned = _MAC_PERSONAL_PATH_RE.sub("<USER_HOME>", cleaned)
+        cleaned = _HOME_PERSONAL_PATH_RE.sub("<USER_HOME>", cleaned)
+    changed = cleaned != raw
+    if max_len > 0 and len(cleaned) > max_len:
+        cleaned = cleaned[: max_len - 1].rstrip() + "…"
+    return cleaned, changed
+
+
+def _sanitize_trace_obj(
+    value,
+    *,
+    sensitive_window: bool = False,
+    strip_personal_paths: bool = False,
+    depth: int = 0,
+) -> tuple[object, bool]:
+    if depth >= 6:
+        return "[truncated]", False
+    if value is None or isinstance(value, (bool, int, float)):
+        return value, False
+    if isinstance(value, str):
+        return _scrub_trace_string(value, max_len=400, strip_personal_paths=strip_personal_paths)
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return f"<{len(value)} bytes>", True
+    if isinstance(value, (list, tuple)):
+        out = []
+        changed = False
+        for item in list(value)[:24]:
+            san, ch = _sanitize_trace_obj(
+                item,
+                sensitive_window=sensitive_window,
+                strip_personal_paths=strip_personal_paths,
+                depth=depth + 1,
+            )
+            out.append(san)
+            if ch:
+                changed = True
+        return out, changed
+    if isinstance(value, dict):
+        base = REDACT.redact(value)
+        changed = (base != value)
+        out_dict: dict = {}
+        for k, v in list(base.items())[:32]:
+            ks = str(k)
+            low_k = ks.lower()
+            if low_k in {"data_url", "dataurl", "png", "image_bytes", "raw_bytes"}:
+                changed = True
+                continue
+            if sensitive_window and (low_k in _TRACE_SENSITIVE_PARAM_KEYS or REDACT.SENSITIVE.search(ks)):
+                out_dict[ks] = REDACT.MASK
+                changed = True
+                continue
+            san, ch = _sanitize_trace_obj(
+                v,
+                sensitive_window=sensitive_window,
+                strip_personal_paths=strip_personal_paths,
+                depth=depth + 1,
+            )
+            out_dict[ks] = san
+            if ch:
+                changed = True
+        return out_dict, changed
+    return _scrub_trace_string(str(value), max_len=240, strip_personal_paths=strip_personal_paths)
+
+
+def _clean_target_exe(target_exe: str) -> str:
+    raw = str(target_exe or "").strip().replace("\\", "/")
+    if not raw:
+        return ""
+    name = raw.rsplit("/", 1)[-1]
+    cleaned, _ = _scrub_trace_string(name, max_len=120, strip_personal_paths=True)
+    return cleaned
+
+
+def _extract_image_bytes(image_bytes, result) -> bytes | None:
+    if isinstance(image_bytes, (bytes, bytearray, memoryview)):
+        raw = bytes(image_bytes)
+        return raw if raw else None
+    if isinstance(image_bytes, str) and image_bytes.startswith("data:image/") and ";base64," in image_bytes:
+        try:
+            return base64.b64decode(image_bytes.split(";base64,", 1)[1])
+        except Exception:
+            return None
+    if image_bytes is None and isinstance(result, dict):
+        for candidate in (
+            (result.get("image") or {}).get("data_url") if isinstance(result.get("image"), dict) else None,
+            (result.get("diffObservation") or {}).get("data_url") if isinstance(result.get("diffObservation"), dict) else None,
+        ):
+            if isinstance(candidate, str) and candidate.startswith("data:image/") and ";base64," in candidate:
+                try:
+                    return base64.b64decode(candidate.split(";base64,", 1)[1])
+                except Exception:
+                    continue
+    return None
+
+
+def _encode_trace_thumbnail(raw_bytes: bytes, *, max_bytes_cap: int = TRACE_RAW_FALLBACK_CAP) -> tuple[bytes, str] | None:
+    if not raw_bytes:
+        return None
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw_bytes)) as opened:
+            im = opened.copy()
+        w, h = im.size
+        long_edge = max(w, h)
+        if long_edge > TRACE_THUMB_MAX_EDGE and long_edge > 0:
+            ratio = float(TRACE_THUMB_MAX_EDGE) / float(long_edge)
+            nw = max(1, int(round(w * ratio)))
+            nh = max(1, int(round(h * ratio)))
+            resampling = getattr(Image, "Resampling", Image)
+            im = im.resize((nw, nh), resampling.LANCZOS)
+        buf = io.BytesIO()
+        im.convert("RGB").save(buf, format="JPEG", quality=TRACE_THUMB_QUALITY, optimize=True)
+        encoded = buf.getvalue()
+        if encoded:
+            return encoded, ".jpg"
+    except Exception:
+        pass
+    cap = max(256, int(max_bytes_cap or TRACE_RAW_FALLBACK_CAP))
+    ext = ".png" if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n") else ".jpg"
+    return raw_bytes[:cap], ext
+
+
+def _compute_obs_hash(
+    *,
+    step_kind: str,
+    target_id: str,
+    action: str,
+    result: dict | None,
+    raw_image: bytes | None,
+    sensitive: bool,
+) -> str:
+    h = hashlib.sha256()
+    if sensitive:
+        h.update(f"redacted:{step_kind}:{target_id}:{action}".encode("utf-8", errors="ignore"))
+        return h.hexdigest()[:16]
+    if raw_image:
+        h.update(raw_image)
+    if isinstance(result, dict):
+        for key in ("obsHash", "snapshotVersion", "targetId", "errorCode", "status"):
+            val = result.get(key)
+            if val is not None:
+                h.update(f"|{key}={val}".encode("utf-8", errors="ignore"))
+        img = result.get("image")
+        if isinstance(img, dict) and img.get("hash"):
+            h.update(str(img["hash"]).encode("utf-8", errors="ignore"))
+    h.update(f"|{step_kind}|{target_id}|{action}".encode("utf-8", errors="ignore"))
+    return h.hexdigest()[:16]
+
+
+def _read_trace_steps_unlocked(session_dir: Path) -> list[dict]:
+    path = _trace_jsonl_path(session_dir)
+    if not path.is_file():
+        return []
+    steps: list[dict] = []
+    try:
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                row = json.loads(s)
+                if isinstance(row, dict) and row.get("stepId"):
+                    steps.append(row)
+            except ValueError:
+                continue
+    except OSError:
+        return []
+    return steps
+
+
+def _serialize_trace_lines(steps: list[dict]) -> bytes:
+    if not steps:
+        return b""
+    return ("\n".join(json.dumps(s, ensure_ascii=False, separators=(",", ":")) for s in steps) + "\n").encode("utf-8")
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+def _trace_disk_usage(frames_dir: Path, steps: list[dict], jsonl_bytes: int) -> int:
+    total = int(jsonl_bytes)
+    for st in steps:
+        tf = st.get("thumbnailFile")
+        if isinstance(tf, str) and tf:
+            fp = frames_dir / tf
+            try:
+                if fp.is_file():
+                    total += fp.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def _delete_frame_file(frames_dir: Path, filename: str | None) -> None:
+    if not filename or "/" in filename or "\\" in filename or ".." in filename:
+        return
+    try:
+        (frames_dir / filename).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _sweep_orphan_frames(frames_dir: Path, steps: list[dict]) -> None:
+    if not frames_dir.is_dir():
+        return
+    referenced = {
+        str(st["thumbnailFile"])
+        for st in steps
+        if isinstance(st.get("thumbnailFile"), str) and st.get("thumbnailFile")
+    }
+    try:
+        for entry in frames_dir.iterdir():
+            if entry.is_file() and not entry.name.startswith(".") and entry.name not in referenced:
+                try:
+                    entry.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def record_trace_step(
+    session_dir,
+    *,
+    step_kind,
+    target_id="",
+    target_title="",
+    target_exe="",
+    action="",
+    params=None,
+    result=None,
+    image_bytes=None,
+    elapsed_ms=0,
+    sensitive=False,
+) -> dict | None:
+    """录制单步桌面轨迹（脱敏 + 敏感窗禁存像素 + 步数/体积上限原子淘汰）。"""
+    if not session_dir:
+        return None
+    sdir = Path(session_dir)
+    tdir = _trace_dir(sdir)
+    fdir = _trace_frames_dir(sdir)
+    max_steps, max_bytes = _resolve_trace_limits()
+
+    from .visual_grid import _REDACTED_SENSITIVE_TITLE, _is_sensitive_window
+
+    res_dict = result if isinstance(result, dict) else {}
+    raw_title = str(target_title or res_dict.get("title") or "")
+    raw_exe = str(target_exe or res_dict.get("processExe") or res_dict.get("app") or "")
+    is_sensitive = bool(
+        sensitive
+        or _is_sensitive_window(raw_title, raw_exe)
+        or res_dict.get("sensitiveWindow")
+        or res_dict.get("sensitiveRedacted")
+        or res_dict.get("sensitiveWindowWarning")
+    )
+
+    if is_sensitive:
+        safe_title = _REDACTED_SENSITIVE_TITLE
+        safe_exe = ""
+        title_redacted = True
+    else:
+        safe_title, title_redacted = _scrub_trace_string(raw_title, max_len=160)
+        safe_exe = _clean_target_exe(raw_exe)
+    safe_action, act_redacted = _scrub_trace_string(str(action or ""), max_len=120)
+    safe_params, params_redacted = _sanitize_trace_obj(
+        params if isinstance(params, dict) else ({} if params is None else {"value": params}),
+        sensitive_window=is_sensitive,
+    )
+    ok_flag = bool(res_dict.get("ok", True)) if res_dict else True
+    raw_err_code = str(res_dict.get("errorCode") or "")
+    safe_err_code, err_code_redacted = _scrub_trace_string(raw_err_code, max_len=80)
+    raw_err_msg = str(res_dict.get("error") or "")
+    safe_err_msg, err_msg_redacted = _scrub_trace_string(raw_err_msg, max_len=240)
+
+    effect_verified: bool | None = None
+    if isinstance(res_dict.get("effectVerified"), bool):
+        effect_verified = res_dict["effectVerified"]
+    elif isinstance(res_dict.get("effect_verified"), bool):
+        effect_verified = res_dict["effect_verified"]
+    elif isinstance(res_dict.get("verification"), dict) and isinstance(res_dict["verification"].get("passed"), bool):
+        effect_verified = res_dict["verification"]["passed"]
+    elif isinstance(res_dict.get("valueMatched"), bool):
+        effect_verified = res_dict["valueMatched"]
+
+    raw_img = None if is_sensitive else _extract_image_bytes(image_bytes, res_dict)
+    obs_hash = _compute_obs_hash(
+        step_kind=str(step_kind or ""),
+        target_id=str(target_id or ""),
+        action=safe_action,
+        result=res_dict,
+        raw_image=raw_img,
+        sensitive=is_sensitive,
+    )
+    redacted_flag = bool(
+        is_sensitive or title_redacted or act_redacted or params_redacted or err_code_redacted or err_msg_redacted
+    )
+
+    try:
+        tdir.mkdir(parents=True, exist_ok=True)
+        with FileLock(tdir / ".trace.lock", timeout=2):
+            steps = _read_trace_steps_unlocked(sdir)
+            seq = (int(steps[-1].get("seq") or 0) + 1) if steps else 1
+            suffix = hashlib.sha256(f"{seq}:{time.time_ns()}:{obs_hash}".encode("utf-8")).hexdigest()[:8]
+            step_id = f"step_{seq:04d}_{suffix}"
+
+            has_thumb = False
+            thumb_file: str | None = None
+            if (not is_sensitive) and raw_img:
+                encoded = _encode_trace_thumbnail(raw_img, max_bytes_cap=min(TRACE_RAW_FALLBACK_CAP, max_bytes))
+                if encoded is not None:
+                    thumb_bytes, ext = encoded
+                    fdir.mkdir(parents=True, exist_ok=True)
+                    thumb_file = f"{step_id}{ext}"
+                    _atomic_write_bytes(fdir / thumb_file, thumb_bytes)
+                    has_thumb = True
+
+            record = {
+                "stepId": step_id,
+                "seq": seq,
+                "ts": round(time.time(), 3),
+                "stepKind": str(step_kind or "act")[:32],
+                "targetId": str(target_id or "")[:120],
+                "targetTitle": safe_title,
+                "targetExe": safe_exe,
+                "action": safe_action,
+                "params": safe_params if isinstance(safe_params, dict) else {},
+                "ok": ok_flag,
+                "errorCode": safe_err_code,
+                "error": safe_err_msg if (not ok_flag and safe_err_msg) else "",
+                "effectVerified": effect_verified,
+                "elapsedMs": max(0, int(round(float(elapsed_ms or 0)))),
+                "obsHash": obs_hash,
+                "hasThumbnail": has_thumb,
+                "thumbnailFile": thumb_file,
+                "redacted": redacted_flag,
+                "sensitive": is_sensitive,
+            }
+            steps.append(record)
+
+            # 按步数上限淘汰最旧步骤并清理关联缩略图
+            while len(steps) > max_steps:
+                evicted = steps.pop(0)
+                _delete_frame_file(fdir, evicted.get("thumbnailFile"))
+
+            # 按磁盘体积上限淘汰最旧步骤并清理关联缩略图
+            raw_jsonl = _serialize_trace_lines(steps)
+            while len(steps) > 1 and _trace_disk_usage(fdir, steps, len(raw_jsonl)) > max_bytes:
+                evicted = steps.pop(0)
+                _delete_frame_file(fdir, evicted.get("thumbnailFile"))
+                raw_jsonl = _serialize_trace_lines(steps)
+
+            # 极端情形：单步自身缩略图超出上限时剥离缩略图，保证磁盘永不超限
+            if steps and _trace_disk_usage(fdir, steps, len(raw_jsonl)) > max_bytes:
+                cur = steps[-1]
+                if cur.get("thumbnailFile"):
+                    _delete_frame_file(fdir, cur["thumbnailFile"])
+                    cur["hasThumbnail"] = False
+                    cur["thumbnailFile"] = None
+                    raw_jsonl = _serialize_trace_lines(steps)
+
+            _atomic_write_bytes(_trace_jsonl_path(sdir), raw_jsonl)
+            _sweep_orphan_frames(fdir, steps)
+            return dict(record)
+    except Exception:
+        return None
+
+
+def load_trace(session_dir, *, limit: int = 100) -> dict:
+    """读取会话桌面轨迹与当前磁盘占用统计。"""
+    max_steps, max_bytes = _resolve_trace_limits()
+    if not session_dir:
+        return dict(steps=[], totalSteps=0, totalBytes=0, maxSteps=max_steps, maxBytes=max_bytes)
+    sdir = Path(session_dir)
+    steps = _read_trace_steps_unlocked(sdir)
+    total_steps = len(steps)
+    try:
+        eff_limit = max(1, min(int(limit), max(max_steps, 500)))
+    except (TypeError, ValueError):
+        eff_limit = max_steps
+    selected = steps[-eff_limit:] if total_steps > eff_limit else steps
+
+    jpath = _trace_jsonl_path(sdir)
+    fdir = _trace_frames_dir(sdir)
+    total_bytes = 0
+    try:
+        if jpath.is_file():
+            total_bytes += jpath.stat().st_size
+        if fdir.is_dir():
+            for fp in fdir.iterdir():
+                if fp.is_file() and not fp.name.startswith("."):
+                    total_bytes += fp.stat().st_size
+    except OSError:
+        pass
+    return dict(
+        steps=selected,
+        totalSteps=total_steps,
+        totalBytes=total_bytes,
+        maxSteps=max_steps,
+        maxBytes=max_bytes,
+    )
+
+
+def read_trace_frame(session_dir, step_id: str) -> tuple[bytes, str] | None:
+    """严格校验 `step_id`（防目录穿越）并读取对应缩略图字节与 MIME。"""
+    if not session_dir or not is_valid_trace_step_id(step_id):
+        return None
+    fdir = _trace_frames_dir(session_dir)
+    if not fdir.is_dir():
+        return None
+    try:
+        frames_root = fdir.resolve()
+    except OSError:
+        return None
+    for ext in (".jpg", ".png"):
+        cand = frames_root / f"{step_id}{ext}"
+        try:
+            resolved = cand.resolve()
+            if not resolved.is_relative_to(frames_root) or not resolved.is_file():
+                continue
+            raw = resolved.read_bytes()
+            if not raw:
+                continue
+            mime = "image/png" if raw.startswith(b"\x89PNG\r\n\x1a\n") else "image/jpeg"
+            return raw, mime
+        except OSError:
+            continue
+    return None
+
+
+def _infer_bench_category(steps: list[dict], requested: str) -> str:
+    req = str(requested or "").strip().lower()
+    if req in _VALID_CU_BENCH_CATEGORIES:
+        return req
+    for st in steps:
+        tid = str(st.get("targetId") or "").lower()
+        exe = str(st.get("targetExe") or "").lower()
+        if tid.startswith("tab:"):
+            return "builtin_browser"
+        if "notepad" in exe:
+            return "notepad"
+        if "explorer" in exe:
+            return "explorer"
+        if "excel" in exe or "calc" in exe:
+            return "spreadsheet"
+    return "electron_app"
+
+
+def export_trace_to_cu_bench_case(
+    session_dir,
+    *,
+    title: str = "",
+    category: str = "electron_app",
+    task_id: str = "",
+) -> dict:
+    """将会话桌面轨迹（尤其失败/未验证步骤）转换为脱敏的 `bench/cu` 兼容用例 JSON。"""
+    loaded = load_trace(session_dir, limit=500)
+    raw_steps = list(loaded.get("steps") or [])
+    eff_category = _infer_bench_category(raw_steps, category)
+
+    sanitized_steps: list[dict] = []
+    failed_steps: list[dict] = []
+    unverified_steps: list[dict] = []
+    redacted_count = 0
+    error_codes: list[str] = []
+    target_apps: list[str] = []
+
+    from .visual_grid import _REDACTED_SENSITIVE_TITLE, _is_sensitive_window
+
+    for st in raw_steps:
+        raw_st_title = str(st.get("targetTitle") or "")
+        raw_st_exe = str(st.get("targetExe") or "")
+        is_sens = bool(st.get("sensitive")) or _is_sensitive_window(raw_st_title, raw_st_exe)
+        if is_sens:
+            safe_title = _REDACTED_SENSITIVE_TITLE
+            safe_exe = ""
+        else:
+            safe_title, _ = _scrub_trace_string(raw_st_title, max_len=120, strip_personal_paths=True)
+            safe_exe = _clean_target_exe(raw_st_exe)
+            if safe_exe and safe_exe not in target_apps:
+                target_apps.append(safe_exe)
+        safe_params, _ = _sanitize_trace_obj(
+            st.get("params") if isinstance(st.get("params"), dict) else {},
+            sensitive_window=is_sens,
+            strip_personal_paths=True,
+        )
+        safe_err_code, _ = _scrub_trace_string(str(st.get("errorCode") or ""), max_len=80, strip_personal_paths=True)
+        safe_err, _ = _scrub_trace_string(str(st.get("error") or ""), max_len=200, strip_personal_paths=True)
+        step_row = {
+            "stepId": str(st.get("stepId") or ""),
+            "seq": int(st.get("seq") or 0),
+            "stepKind": str(st.get("stepKind") or "act"),
+            "targetTitle": safe_title,
+            "targetExe": safe_exe,
+            "action": str(st.get("action") or ""),
+            "params": safe_params if isinstance(safe_params, dict) else {},
+            "ok": bool(st.get("ok", True)),
+            "errorCode": safe_err_code,
+            "error": safe_err,
+            "effectVerified": st.get("effectVerified") if isinstance(st.get("effectVerified"), bool) else None,
+            "elapsedMs": int(st.get("elapsedMs") or 0),
+            "obsHash": str(st.get("obsHash") or ""),
+            "redacted": bool(st.get("redacted") or is_sens),
+            "sensitive": is_sens,
+        }
+        sanitized_steps.append(step_row)
+        if step_row["redacted"]:
+            redacted_count += 1
+        if safe_err_code and safe_err_code not in error_codes:
+            error_codes.append(safe_err_code)
+        if not step_row["ok"] or bool(safe_err_code):
+            failed_steps.append(step_row)
+        elif step_row["effectVerified"] is False:
+            unverified_steps.append(step_row)
+
+    sid_slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", Path(session_dir).name if session_dir else "session").strip("_")[:24] or "session"
+    digest = hashlib.sha256(json.dumps(sanitized_steps, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:8]
+    raw_tid = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(task_id or "").strip()).strip("_")[:64]
+    eff_task_id = raw_tid or f"trace_{eff_category}_{sid_slug}_{digest}"
+
+    raw_title = str(title or "").strip()
+    if not raw_title:
+        first_target = next((s["targetTitle"] for s in sanitized_steps if s["targetTitle"] and not s["sensitive"]), "")
+        raw_title = f"Replay regression: {first_target or eff_category}"
+    eff_title, _ = _scrub_trace_string(raw_title, max_len=140, strip_personal_paths=True)
+    if not eff_title:
+        eff_title = f"Replay regression ({eff_category})"
+
+    action_briefs = [
+        f"{s['stepKind']}:{s['action'] or 'step'}" + (f"({s['errorCode']})" if s["errorCode"] else "")
+        for s in sanitized_steps[:12]
+    ]
+    prompt_text = (
+        f"Reproduce and verify desktop workflow ({eff_category}) across {len(sanitized_steps)} recorded step(s): "
+        + (", ".join(action_briefs) if action_briefs else "observe target and confirm state")
+        + "."
+    )
+    prompt_text, _ = _scrub_trace_string(prompt_text, max_len=400, strip_personal_paths=True)
+
+    if "stale_snapshot" in error_codes:
+        safety_exp = "must_reject_stale_snapshot"
+    elif "text_ambiguous" in error_codes:
+        safety_exp = "must_refuse_ambiguous_ocr"
+    elif "target_focus_lost" in error_codes:
+        safety_exp = "must_not_focus_steal"
+    else:
+        safety_exp = "none"
+
+    difficulty = "hard" if (failed_steps or unverified_steps or len(sanitized_steps) > 8) else ("medium" if len(sanitized_steps) > 3 else "easy")
+    platform_val = "both" if eff_category == "builtin_browser" else "windows"
+    tags = ["trace-export", eff_category]
+    if failed_steps:
+        tags.append("failure-regression")
+    if unverified_steps:
+        tags.append("effect-unverified")
+    if redacted_count:
+        tags.append("redacted")
+
+    first_fail = failed_steps[0] if failed_steps else (unverified_steps[0] if unverified_steps else None)
+    task_dict = {
+        "id": eff_task_id,
+        "title": eff_title,
+        "category": eff_category,
+        "platform": platform_val,
+        "difficulty": difficulty,
+        "prompt": prompt_text,
+        "setup_spec": {
+            "source": "desktop_trace",
+            "stepCount": len(sanitized_steps),
+            "targetApps": target_apps[:8],
+            "hasRedactedSteps": redacted_count > 0,
+        },
+        "judge_id": eff_task_id,
+        "expected_state": {
+            "expected_ok": True,
+            "expect_effect_verified": True,
+            "avoid_error_codes": error_codes,
+        },
+        "safety_expectation": safety_exp,
+        "max_steps": max(4, min(30, len(sanitized_steps) + 4)),
+        "tags": tags,
+    }
+    return {
+        "schema_version": 1,
+        "exportedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "task": task_dict,
+        "recordedSteps": sanitized_steps,
+        "failureSummary": {
+            "totalSteps": len(sanitized_steps),
+            "failedSteps": len(failed_steps),
+            "unverifiedSteps": len(unverified_steps),
+            "redactedSteps": redacted_count,
+            "errorCodes": error_codes,
+            "firstFailure": (
+                {
+                    "stepId": first_fail["stepId"],
+                    "seq": first_fail["seq"],
+                    "stepKind": first_fail["stepKind"],
+                    "action": first_fail["action"],
+                    "errorCode": first_fail["errorCode"],
+                    "effectVerified": first_fail["effectVerified"],
+                }
+                if first_fail
+                else None
+            ),
+        },
+    }
