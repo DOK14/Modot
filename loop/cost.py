@@ -29,13 +29,26 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from pathlib import Path
+from typing import Any
 
 from . import paths as P
 
 UNIT = 1_000_000            # 单价按"每 100 万 token"
+DEFAULT_WARN_RATIO = 0.8
+BUDGET_SCOPES = ("session", "scheduled_task", "subagent")
+SESSION_BUDGET_FILENAME = "budget.json"
+_BUDGET_ALLOWED_KEYS = frozenset({
+    "maxTokens",
+    "max_tokens",
+    "maxCostUsd",
+    "max_cost_usd",
+    "warnRatio",
+    "warn_ratio",
+})
 
 
 def path() -> Path:
@@ -685,3 +698,412 @@ def describe() -> str:
     if not n:
         return "成本：还没有单价（token 在记，钱算不出来；bin/cost.py set 填一条）"
     return "成本：已配 %d 个模型的单价（%s，每 100 万 token）" % (n, d["currency"])
+
+
+# ───────────────────── 三级预算引擎（会话 / 定时任务 / 子代理） ─────────────────────
+
+
+def _parse_positive_int(raw: Any, field: str, *, strict: bool) -> int | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool):
+        if strict:
+            raise ValueError(f"{field} 不能是布尔值")
+        return None
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, float):
+        if not math.isfinite(raw):
+            if strict:
+                raise ValueError(f"{field} 必须是有限数值")
+            return None
+        if strict and not raw.is_integer():
+            raise ValueError(f"{field} 必须是整数")
+        val = int(raw)
+    else:
+        if strict:
+            raise ValueError(f"{field} 必须是整数")
+        try:
+            fval = float(raw)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(fval):
+            return None
+        val = int(fval)
+    return val if val > 0 else None
+
+
+def _parse_positive_float(raw: Any, field: str, *, strict: bool) -> float | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool):
+        if strict:
+            raise ValueError(f"{field} 不能是布尔值")
+        return None
+    if not isinstance(raw, (int, float)):
+        if strict:
+            raise ValueError(f"{field} 必须是数字")
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return None
+    else:
+        val = float(raw)
+    if not math.isfinite(val):
+        if strict:
+            raise ValueError(f"{field} 必须是有限数字")
+        return None
+    return val if val > 0.0 else None
+
+
+def _parse_warn_ratio(raw: Any, *, strict: bool) -> float | None:
+    if raw is None or raw == "":
+        return DEFAULT_WARN_RATIO
+    if isinstance(raw, bool):
+        if strict:
+            raise ValueError("warnRatio 不能是布尔值")
+        return DEFAULT_WARN_RATIO
+    if not isinstance(raw, (int, float)):
+        if strict:
+            raise ValueError("warnRatio 必须是数字")
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return DEFAULT_WARN_RATIO
+    else:
+        val = float(raw)
+    if not math.isfinite(val):
+        if strict:
+            raise ValueError("warnRatio 必须是有限数字")
+        return DEFAULT_WARN_RATIO
+    if val <= 0.0:
+        if strict:
+            raise ValueError("warnRatio 必须大于 0 且不超过 1")
+        return None
+    if val > 1.0:
+        if strict:
+            raise ValueError("warnRatio 必须大于 0 且不超过 1")
+        return 1.0
+    return val
+
+
+def normalize_budget(raw: Any, *, strict: bool = False) -> dict | None:
+    """规范化预算对象；接受 camelCase 与 snake_case，<=0 或 None 视为不限；两项均不限时返回 None。"""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        if strict:
+            raise ValueError("budget 必须是 JSON 对象")
+        return None
+    if strict:
+        unknown = set(raw) - _BUDGET_ALLOWED_KEYS
+        if unknown:
+            raise ValueError("budget 包含不支持的字段：" + ", ".join(sorted(str(k) for k in unknown)))
+
+    raw_tokens = raw["maxTokens"] if "maxTokens" in raw and raw["maxTokens"] is not None else raw.get("max_tokens")
+    raw_cost = raw["maxCostUsd"] if "maxCostUsd" in raw and raw["maxCostUsd"] is not None else raw.get("max_cost_usd")
+    raw_warn = raw["warnRatio"] if "warnRatio" in raw and raw["warnRatio"] is not None else raw.get("warn_ratio")
+
+    max_tokens = _parse_positive_int(raw_tokens, "maxTokens", strict=strict)
+    max_cost = _parse_positive_float(raw_cost, "maxCostUsd", strict=strict)
+    warn_ratio = _parse_warn_ratio(raw_warn, strict=strict)
+
+    if max_tokens is None and max_cost is None:
+        return None
+    return {
+        "maxTokens": max_tokens,
+        "maxCostUsd": max_cost,
+        "warnRatio": warn_ratio,
+    }
+
+
+def _safe_nonneg_int(val: Any) -> int:
+    if val is None or isinstance(val, bool):
+        return 0
+    try:
+        iv = int(val)
+    except (TypeError, ValueError):
+        return 0
+    return iv if iv > 0 else 0
+
+
+def _first_present(d: dict, keys: tuple[str, ...]) -> Any:
+    for k in keys:
+        if k in d and d[k] is not None:
+            return d[k]
+    return None
+
+
+def _summarize_single_usage(rec: dict, default_model: str = "") -> tuple[int, int, int, int, int, float]:
+    """解析单条 usage/llm 记录并返回 (input, output, cache_read, cache_write, total, cost_usd)。"""
+    raw_in = _first_present(rec, ("prompt_tokens", "input_tokens", "promptTokens", "inputTokens"))
+    raw_out = _first_present(rec, ("completion_tokens", "output_tokens", "completionTokens", "outputTokens"))
+    raw_reas = _first_present(rec, ("reasoning_tokens", "reasoningTokens"))
+    raw_tot = _first_present(rec, ("total_tokens", "totalTokens", "grandTotalTokens"))
+
+    details = rec.get("prompt_tokens_details") if isinstance(rec.get("prompt_tokens_details"), dict) else {}
+    raw_cr = _first_present(
+        rec,
+        ("cacheReadTokens", "cache_read_tokens", "prompt_cache_hit_tokens", "cache_read_input_tokens", "cacheHitTokens"),
+    )
+    if raw_cr is None:
+        raw_cr = details.get("cached_tokens")
+    raw_cw = _first_present(
+        rec,
+        ("cacheWriteTokens", "cache_write_tokens", "prompt_cache_write_tokens", "cache_creation_input_tokens"),
+    )
+    if raw_cw is None:
+        raw_cw = details.get("cache_creation_tokens")
+
+    pi = _safe_nonneg_int(raw_in)
+    co = _safe_nonneg_int(raw_out)
+    explicit_reas = _safe_nonneg_int(raw_reas)
+    cr = _safe_nonneg_int(raw_cr)
+    cw = _safe_nonneg_int(raw_cw)
+
+    base_out = co + explicit_reas
+    if raw_tot is not None:
+        tot = _safe_nonneg_int(raw_tot)
+        if tot < pi + base_out:
+            tot = pi + base_out
+    else:
+        tot = pi + base_out
+    extra_reas = max(0, tot - (pi + base_out))
+    out_total = base_out + extra_reas
+
+    rec_model = str(rec.get("model") or default_model or "").strip()
+    rec_cost: float | None = None
+    if rec_model and (pi > 0 or out_total > 0):
+        tc = turn_cost(rec_model, pi, out_total)
+        if tc.get("cost") is not None:
+            rec_cost = float(tc["cost"])
+    if rec_cost is None:
+        raw_cost = _first_present(rec, ("costUsd", "cost_usd", "cost"))
+        if raw_cost is not None and not isinstance(raw_cost, bool):
+            try:
+                fc = float(raw_cost)
+                if math.isfinite(fc) and fc >= 0.0:
+                    rec_cost = fc
+            except (TypeError, ValueError):
+                pass
+    return pi, out_total, cr, cw, tot, float(rec_cost or 0.0)
+
+
+def summarize_usage_cost(records_or_totals: Any, model: str = "") -> dict:
+    """按 cost.py 单价表精确汇总 Token 与 USD 费用，与 turn_cost / session 保持零漂移。"""
+    items: list[dict] = []
+    if records_or_totals is None:
+        items = []
+    elif isinstance(records_or_totals, Path):
+        items = [ev for ev in _events(records_or_totals) if _is_llm_event(ev)]
+    elif isinstance(records_or_totals, dict):
+        if any(k in records_or_totals for k in ("act", "type", "ev")):
+            if _is_llm_event(records_or_totals):
+                items = [records_or_totals]
+        else:
+            items = [records_or_totals]
+    elif isinstance(records_or_totals, (str, bytes)):
+        items = []
+    else:
+        for rec in records_or_totals:
+            if not isinstance(rec, dict):
+                continue
+            if any(k in rec for k in ("act", "type", "ev")) and not _is_llm_event(rec):
+                continue
+            items.append(rec)
+
+    in_tot = 0
+    out_tot = 0
+    cr_tot = 0
+    cw_tot = 0
+    grand_tot = 0
+    cost_tot = 0.0
+    default_model = str(model or "").strip()
+
+    for rec in items:
+        pi, out_t, cr, cw, tot, c = _summarize_single_usage(rec, default_model=default_model)
+        in_tot += pi
+        out_tot += out_t
+        cr_tot += cr
+        cw_tot += cw
+        grand_tot += tot
+        cost_tot += c
+
+    return {
+        "inputTokens": in_tot,
+        "outputTokens": out_tot,
+        "cacheReadTokens": cr_tot,
+        "cacheWriteTokens": cw_tot,
+        "totalTokens": grand_tot,
+        "costUsd": cost_tot,
+    }
+
+
+def _float_reached(used: float, threshold: float) -> bool:
+    return used >= threshold or math.isclose(used, threshold, rel_tol=1e-12, abs_tol=1e-15)
+
+
+def evaluate_budgets(
+    usage: Any,
+    *,
+    session_budget: Any = None,
+    scheduled_budget: Any = None,
+    subagent_budget: Any = None,
+    scope_usages: dict[str, Any] | None = None,
+) -> dict:
+    """跨 session / scheduled_task / subagent 三级评估 Token 与 USD 预算是否告警或超限。"""
+    base_usage = summarize_usage_cost(usage)
+    breaches: list[dict] = []
+    warnings: list[dict] = []
+
+    scoped_budgets = (
+        ("session", session_budget),
+        ("scheduled_task", scheduled_budget),
+        ("subagent", subagent_budget),
+    )
+    for scope, raw_budget in scoped_budgets:
+        budget = normalize_budget(raw_budget)
+        if budget is None:
+            continue
+        if isinstance(scope_usages, dict) and scope in scope_usages and scope_usages[scope] is not None:
+            cur_usage = summarize_usage_cost(scope_usages[scope])
+        else:
+            cur_usage = base_usage
+
+        warn_ratio = budget.get("warnRatio")
+        max_tokens = budget.get("maxTokens")
+        if max_tokens is not None and max_tokens > 0:
+            used_tokens = int(cur_usage["totalTokens"])
+            remaining_tokens = max(0, max_tokens - used_tokens)
+            if used_tokens >= max_tokens:
+                breaches.append({
+                    "scope": scope,
+                    "metric": "tokens",
+                    "used": used_tokens,
+                    "limit": max_tokens,
+                    "remaining": 0,
+                })
+            elif warn_ratio is not None and warn_ratio > 0 and _float_reached(float(used_tokens), warn_ratio * max_tokens):
+                warnings.append({
+                    "scope": scope,
+                    "metric": "tokens",
+                    "used": used_tokens,
+                    "limit": max_tokens,
+                    "remaining": remaining_tokens,
+                    "warnRatio": warn_ratio,
+                })
+
+        max_cost = budget.get("maxCostUsd")
+        if max_cost is not None and max_cost > 0.0:
+            used_cost = float(cur_usage["costUsd"])
+            remaining_cost = max(0.0, max_cost - used_cost)
+            if _float_reached(used_cost, max_cost):
+                breaches.append({
+                    "scope": scope,
+                    "metric": "cost_usd",
+                    "used": used_cost,
+                    "limit": max_cost,
+                    "remaining": 0.0,
+                })
+            elif warn_ratio is not None and warn_ratio > 0 and _float_reached(used_cost, warn_ratio * max_cost):
+                warnings.append({
+                    "scope": scope,
+                    "metric": "cost_usd",
+                    "used": used_cost,
+                    "limit": max_cost,
+                    "remaining": remaining_cost,
+                    "warnRatio": warn_ratio,
+                })
+
+    return {
+        "exceeded": bool(breaches),
+        "breaches": breaches,
+        "warnings": warnings,
+        "usage": base_usage,
+    }
+
+
+def _resolve_session_budget_target(session_ref: Any) -> tuple[Path | None, str]:
+    if session_ref is None:
+        return None, ""
+    if not isinstance(session_ref, (str, Path, dict)) and getattr(session_ref, "dir", None):
+        d = Path(session_ref.dir)
+        return d, d.name
+    if isinstance(session_ref, Path):
+        return session_ref, session_ref.name
+    if isinstance(session_ref, str):
+        cleaned = session_ref.strip()
+        if not cleaned:
+            return None, ""
+        candidate = Path(cleaned)
+        if candidate.is_absolute() or "/" in cleaned or "\\" in cleaned or candidate.is_dir():
+            return candidate, candidate.name
+        return P.data_root() / "runs" / cleaned, cleaned
+    return None, ""
+
+
+def set_session_budget(session_ref: Any, raw_budget: Any, *, strict: bool = False) -> dict | None:
+    """持久化或清除单会话预算（<session_dir>/budget.json），未配置时默认不限。"""
+    normalized = normalize_budget(raw_budget, strict=strict)
+    session_dir, _ = _resolve_session_budget_target(session_ref)
+    if session_dir is None:
+        if strict:
+            raise ValueError("无法定位会话目录")
+        return normalized
+    budget_file = session_dir / SESSION_BUDGET_FILENAME
+    if normalized is None:
+        try:
+            if budget_file.exists():
+                budget_file.unlink()
+        except OSError:
+            pass
+        return None
+    session_dir.mkdir(parents=True, exist_ok=True)
+    payload = {"version": 1, "budget": normalized, "updatedAt": time.time()}
+    tmp = budget_file.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(str(tmp), str(budget_file))
+    return normalized
+
+
+def get_session_budget(session_ref: Any) -> dict | None:
+    """读取会话预算（依次查会话对象属性 -> budget.json -> session.json -> registry thread）；未设返回 None。"""
+    if session_ref is None:
+        return None
+    if not isinstance(session_ref, (str, Path, dict)):
+        attr_budget = getattr(session_ref, "budget", None)
+        if attr_budget is not None:
+            norm = normalize_budget(attr_budget)
+            if norm is not None:
+                return norm
+    session_dir, session_id = _resolve_session_budget_target(session_ref)
+    if session_dir is not None:
+        budget_file = session_dir / SESSION_BUDGET_FILENAME
+        if budget_file.is_file():
+            try:
+                doc = json.loads(budget_file.read_text(encoding="utf-8"))
+                raw = doc.get("budget") if isinstance(doc, dict) and "budget" in doc else doc
+                norm = normalize_budget(raw)
+                if norm is not None:
+                    return norm
+            except (OSError, ValueError):
+                pass
+        state_file = session_dir / "session.json"
+        if state_file.is_file():
+            try:
+                doc = json.loads(state_file.read_text(encoding="utf-8"))
+                if isinstance(doc, dict) and doc.get("budget") is not None:
+                    norm = normalize_budget(doc.get("budget"))
+                    if norm is not None:
+                        return norm
+            except (OSError, ValueError):
+                pass
+    if session_id:
+        try:
+            from . import workbench as W
+            thread = (W.registry().get("threads") or {}).get(session_id)
+            if isinstance(thread, dict) and thread.get("budget") is not None:
+                return normalize_budget(thread.get("budget"))
+        except Exception:
+            pass
+    return None

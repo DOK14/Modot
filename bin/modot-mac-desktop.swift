@@ -6,6 +6,7 @@
 import Foundation
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 import CoreGraphics
 import CoreImage
 import CoreMedia
@@ -827,22 +828,70 @@ func overlayVisibilityForState(_ state: String) -> String {
     return "visible"
 }
 
+func resizeCGImage(_ img: CGImage, targetWidth: Int, targetHeight: Int, quality: CGInterpolationQuality = .high) -> CGImage {
+    guard targetWidth > 0 && targetHeight > 0 else { return img }
+    if img.width == targetWidth && img.height == targetHeight { return img }
+    let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    guard let ctx = CGContext(
+        data: nil, width: targetWidth, height: targetHeight,
+        bitsPerComponent: 8, bytesPerRow: 0,
+        space: cs, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+    ) else { return img }
+    ctx.setFillColor(red: 0.098, green: 0.094, blue: 0.090, alpha: 1.0)
+    ctx.fill(CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+    ctx.interpolationQuality = quality
+    ctx.draw(img, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+    return ctx.makeImage() ?? img
+}
+
 func scaleCGImage(_ img: CGImage, maxWidth: Int) -> CGImage {
     guard maxWidth > 0 && img.width > maxWidth else { return img }
     let ratio = Double(maxWidth) / Double(img.width)
     let targetW = maxWidth
     let targetH = max(1, Int((Double(img.height) * ratio).rounded()))
-    let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-    guard let ctx = CGContext(
-        data: nil, width: targetW, height: targetH,
-        bitsPerComponent: 8, bytesPerRow: 0,
-        space: cs, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
-    ) else { return img }
-    ctx.setFillColor(red: 0.098, green: 0.094, blue: 0.090, alpha: 1.0)
-    ctx.fill(CGRect(x: 0, y: 0, width: targetW, height: targetH))
-    ctx.interpolationQuality = .medium
-    ctx.draw(img, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
-    return ctx.makeImage() ?? img
+    return resizeCGImage(img, targetWidth: targetW, targetHeight: targetH, quality: .medium)
+}
+
+func normalizeCaptureImage(_ img: CGImage, zoomScale: Double?, maxLongEdge: Int) -> CGImage {
+    var targetW = Double(img.width)
+    var targetH = Double(img.height)
+    if let zs = zoomScale, zs.isFinite && zs > 1.05 {
+        let clampedZoom = min(3.0, zs)
+        targetW *= clampedZoom
+        targetH *= clampedZoom
+    }
+    let longEdge = max(targetW, targetH)
+    if maxLongEdge > 0 && longEdge > Double(maxLongEdge) {
+        let ratio = Double(maxLongEdge) / longEdge
+        targetW *= ratio
+        targetH *= ratio
+    }
+    let finalW = max(1, Int(targetW.rounded()))
+    let finalH = max(1, Int(targetH.rounded()))
+    if finalW == img.width && finalH == img.height {
+        return img
+    }
+    return resizeCGImage(img, targetWidth: finalW, targetHeight: finalH, quality: .high)
+}
+
+func resolveMaxLongEdge(_ params: [String: Any]) -> Int {
+    if let explicit = paramInt(params, "max_long_edge") {
+        return max(0, explicit)
+    }
+    if let envStr = ProcessInfo.processInfo.environment["HARNESS_DESKTOP_MAX_IMAGE_EDGE"],
+       let parsed = Int(envStr.trimmingCharacters(in: .whitespacesAndNewlines)) {
+        return max(0, parsed)
+    }
+    return 1568
+}
+
+func resolveImageFormat(_ params: [String: Any]) -> String {
+    let raw = (params["image_format"] as? String)
+        ?? ProcessInfo.processInfo.environment["HARNESS_DESKTOP_IMAGE_FORMAT"]
+        ?? "jpeg"
+    let norm = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if norm == "png" { return "png" }
+    return "jpeg"
 }
 
 func captureWindowViaScreencaptureCLI(windowNumber: UInt32, maxWidth: Int = 0) -> (CGImage?, String?) {
@@ -1438,6 +1487,24 @@ func encodeImage(_ cgImage: CGImage, jpegQuality: Double? = nil) -> (Data, Strin
     return (data as Data, mime)
 }
 
+func encodeNormalizedImage(_ cgImage: CGImage, format: String, jpegQuality: Double = 0.82) -> (Data, String, String)? {
+    let fmt = format.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if fmt == "jpeg" || fmt == "jpg" {
+        let opaque = flattenOpaqueRGB(cgImage)
+        let rep = NSBitmapImageRep(cgImage: opaque)
+        if let jpgData = rep.representation(using: .jpeg, properties: [.compressionFactor: NSNumber(value: jpegQuality)]) {
+            return (jpgData, "image/jpeg", "JPEG")
+        }
+        if let (jpgData, mime) = encodeImage(opaque, jpegQuality: jpegQuality) {
+            return (jpgData, mime, "JPEG")
+        }
+    }
+    if let (pngData, mime) = encodeImage(cgImage, jpegQuality: nil) {
+        return (pngData, mime, "PNG")
+    }
+    return nil
+}
+
 func cropImage(_ cgImage: CGImage, winBounds: [Int], crop: [Int]) -> CGImage? {
     let winW = max(1.0, Double(winBounds[2]))
     let winH = max(1.0, Double(winBounds[3]))
@@ -1669,12 +1736,25 @@ func handleCaptureFrame(_ params: [String: Any]) -> [String: Any] {
     guard let (encoded, mime) = encodeImage(img, jpegQuality: 0.78) else {
         return ["ok": false, "errorCode": "encode_failed", "error": "画面编码失败"]
     }
+    let winW = max(1.0, Double(row.bounds[2]))
+    let winH = max(1.0, Double(row.bounds[3]))
+    let imgW = max(1, img.width)
+    let imgH = max(1, img.height)
+    let imgScale = Double(imgW) / winW
+    let ptsPerPx = winW / Double(imgW)
     let dataUrl = "data:\(mime);base64," + encoded.base64EncodedString()
     var res: [String: Any] = [
         "ok": true,
         "mime": mime,
-        "width": img.width,
-        "height": img.height,
+        "format": (mime == "image/jpeg") ? "JPEG" : "PNG",
+        "width": imgW,
+        "height": imgH,
+        "imageWidth": imgW,
+        "imageHeight": imgH,
+        "windowWidth": winW,
+        "windowHeight": winH,
+        "imageScale": imgScale,
+        "pointsPerPixel": ptsPerPx,
         "dataUrl": dataUrl,
         "captureEngine": capEngine,
         "title": row.title,
@@ -1729,6 +1809,9 @@ func handleObserveWindow(_ params: [String: Any]) -> [String: Any] {
     let maxTextChars = max(200, min(paramInt(params, "max_text_chars") ?? 6000, 20000))
     let cropBounds = paramIntArray(params, "crop_bounds")
     let elementId = (params["element_id"] as? String) ?? ""
+    let zoomScale = paramDouble(params, "zoom_scale")
+    let maxLongEdge = resolveMaxLongEdge(params)
+    let imageFormat = resolveImageFormat(params)
 
     guard let row = findWindowRow(pid: pid, windowNumber: windowNumber) else {
         streamManager.stopWindow(windowNumber)
@@ -1842,8 +1925,17 @@ func handleObserveWindow(_ params: [String: Any]) -> [String: Any] {
             }
 
             if wantsCapture {
-                if let (pngData, mime) = encodeImage(targetImg, jpegQuality: nil) {
-                    let b64 = pngData.base64EncodedString()
+                let outImg = normalizeCaptureImage(targetImg, zoomScale: zoomScale, maxLongEdge: maxLongEdge)
+                if let (imgData, mime, fmtUpper) = encodeNormalizedImage(outImg, format: imageFormat, jpegQuality: 0.82) {
+                    let b64 = imgData.base64EncodedString()
+                    let ext = (fmtUpper == "JPEG") ? "jpg" : "png"
+                    let imgW = max(1, outImg.width)
+                    let imgH = max(1, outImg.height)
+                    let winW = max(1.0, Double(row.bounds[2]))
+                    let winH = max(1.0, Double(row.bounds[3]))
+                    let scaleRefW = (usedCrop != nil) ? max(1.0, refW) : winW
+                    let imgScale = Double(imgW) / scaleRefW
+                    let ptsPerPx = scaleRefW / Double(imgW)
                     var srcDict: [String: Any] = [
                         "kind": "desktop-capture",
                         "targetId": "mac:\(pid):\(windowNumber)",
@@ -1851,16 +1943,30 @@ func handleObserveWindow(_ params: [String: Any]) -> [String: Any] {
                     ]
                     if let c = usedCrop { srcDict["crop"] = c }
                     result["image"] = [
-                        "name": "mac_\(windowNumber)_\(snapVer).png",
-                        "bytes": pngData.count,
+                        "name": "mac_\(windowNumber)_\(snapVer).\(ext)",
+                        "bytes": imgData.count,
                         "mime": mime,
-                        "format": "PNG",
-                        "width": targetImg.width,
-                        "height": targetImg.height,
+                        "format": fmtUpper,
+                        "width": imgW,
+                        "height": imgH,
+                        "imageWidth": imgW,
+                        "imageHeight": imgH,
+                        "windowWidth": winW,
+                        "windowHeight": winH,
+                        "imageScale": imgScale,
+                        "pointsPerPixel": ptsPerPx,
                         "data_url": "data:\(mime);base64,\(b64)",
                         "source": srcDict,
                     ]
                     result["captureMode"] = capture
+                    result["imageWidth"] = imgW
+                    result["imageHeight"] = imgH
+                    result["windowWidth"] = winW
+                    result["windowHeight"] = winH
+                    result["imageScale"] = imgScale
+                    result["pointsPerPixel"] = ptsPerPx
+                    result["mime"] = mime
+                    result["format"] = fmtUpper
                 }
             }
         } else if let err = capErr {
@@ -1893,6 +1999,21 @@ func paramInt(_ params: [String: Any], _ key: String) -> Int? {
     if let n = raw as? NSNumber { return n.intValue }
     if let i = raw as? Int { return i }
     if let s = raw as? String, let i = Int(s) { return i }
+    return nil
+}
+
+func paramDouble(_ params: [String: Any], _ key: String) -> Double? {
+    guard let raw = params[key] else { return nil }
+    if CFGetTypeID(raw as AnyObject) == CFBooleanGetTypeID() { return nil }
+    if let d = raw as? Double { return d.isFinite ? d : nil }
+    if let n = raw as? NSNumber {
+        let d = n.doubleValue
+        return d.isFinite ? d : nil
+    }
+    if let i = raw as? Int { return Double(i) }
+    if let s = raw as? String, let d = Double(s.trimmingCharacters(in: .whitespacesAndNewlines)), d.isFinite {
+        return d
+    }
     return nil
 }
 
@@ -1978,17 +2099,43 @@ let macKeyCodeMap: [String: CGKeyCode] = [
     "down": 125, "arrowdown": 125, "up": 126, "arrowup": 126,
 ]
 
-func parseKeyCombo(_ raw: String) -> (CGKeyCode, CGEventFlags)? {
+let macCtrlToCmdKeys: Set<String> = [
+    "a", "c", "v", "x", "z", "y", "s", "f", "w", "t", "l", "r", "n", "p",
+]
+
+func isSecureInputActive() -> Bool {
+    return IsSecureEventInputEnabled()
+}
+
+func secureInputErrorResponse(completedStepIndex: Int? = nil, totalSteps: Int? = nil) -> [String: Any] {
+    var res: [String: Any] = [
+        "ok": false,
+        "errorCode": "secure_input_active",
+        "secureInputActive": true,
+        "inputOccupied": false,
+        "focusStolenByApp": false,
+        "error": "检测到 macOS 安全输入模式（Secure Event Input）已开启（可能处于密码框、终端安全输入或锁屏凭据界面），模拟按键会被系统拦截；已中止键入，请切离密码框或通过 desktop_request_input 请用户手动输入。",
+    ]
+    if let idx = completedStepIndex { res["completedStepIndex"] = idx }
+    if let tot = totalSteps { res["totalSteps"] = tot }
+    return res
+}
+
+func parseKeyCombo(_ raw: String, rawCtrl: Bool = false) -> (CGKeyCode, CGEventFlags)? {
     let tokens = raw.split(separator: "+").map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
     guard !tokens.isEmpty else { return nil }
     var flags: CGEventFlags = []
+    var hasCtrl = false
+    var hasCmd = false
     var mainKey: CGKeyCode? = nil
+    var mainToken = ""
     for tok in tokens {
         switch tok {
         case "cmd", "command", "meta", "super", "win":
             flags.insert(.maskCommand)
+            hasCmd = true
         case "ctrl", "control":
-            flags.insert(.maskControl)
+            hasCtrl = true
         case "alt", "option", "opt":
             flags.insert(.maskAlternate)
         case "shift":
@@ -1996,12 +2143,20 @@ func parseKeyCombo(_ raw: String) -> (CGKeyCode, CGEventFlags)? {
         default:
             if let code = macKeyCodeMap[tok] {
                 mainKey = code
+                mainToken = tok
             } else {
                 return nil
             }
         }
     }
     guard let code = mainKey else { return nil }
+    if hasCtrl {
+        if !rawCtrl && !hasCmd && macCtrlToCmdKeys.contains(mainToken) {
+            flags.insert(.maskCommand)
+        } else {
+            flags.insert(.maskControl)
+        }
+    }
     return (code, flags)
 }
 
@@ -2030,18 +2185,29 @@ func sendKeyPress(pid: pid_t, keyCode: CGKeyCode, flags: CGEventFlags, foregroun
 
 func sendUnicodeText(pid: pid_t, text: String, foreground: Bool) {
     let src = CGEventSource(stateID: .privateState)
-    let lines = text.components(separatedBy: "\n")
+    let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+    let lines = normalized.components(separatedBy: "\n")
     for (lineIdx, segment) in lines.enumerated() {
         if !segment.isEmpty {
             let units: [UniChar] = Array(segment.utf16)
             var idx = 0
             while idx < units.count {
-                let end = min(idx + 16, units.count)
+                var end = min(idx + 16, units.count)
+                // Guard UTF-16 high surrogate (0xD800...0xDBFF) at chunk boundary so emoji & rare CJK pairs are never split.
+                if end < units.count && end > idx + 1 {
+                    let lastUnit = units[end - 1]
+                    if lastUnit >= 0xD800 && lastUnit <= 0xDBFF {
+                        end -= 1
+                    }
+                }
                 let slice = Array(units[idx..<end])
                 slice.withUnsafeBufferPointer { buf in
                     guard let base = buf.baseAddress else { return }
-                    if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
-                       let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
+                    // Use unassigned virtualKey 0xFF instead of 0 (kVK_ANSI_A) to avoid CJK IME composing 'a'.
+                    if let down = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(0xFF), keyDown: true),
+                       let up = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(0xFF), keyDown: false) {
+                        down.flags = []
+                        up.flags = []
                         down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: base)
                         up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: base)
                         deliverCGEvent(down, pid: pid, foreground: foreground)
@@ -2053,10 +2219,245 @@ func sendUnicodeText(pid: pid_t, text: String, foreground: Bool) {
                 idx = end
             }
         }
+        // Anti-mis-send: NEVER convert '\n' to bare Return (keyCode 36 without Shift); use Shift+Return so chat drafts never send!
         if lineIdx + 1 < lines.count {
-            sendKeyPress(pid: pid, keyCode: 36, flags: [], foreground: foreground)
+            sendKeyPress(pid: pid, keyCode: 36, flags: [.maskShift], foreground: foreground)
         }
     }
+}
+
+let clipboardLock = NSLock()
+let maxClipboardBackupBytes = 32 * 1024 * 1024
+let pasteboardTransientType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+let pasteboardConcealedType = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+let pasteboardAutoGeneratedType = NSPasteboard.PasteboardType("org.nspasteboard.AutoGeneratedType")
+
+struct SavedPasteboardItem {
+    let entries: [(NSPasteboard.PasteboardType, Data)]
+}
+
+struct PasteboardBackup {
+    let items: [SavedPasteboardItem]
+    let truncated: Bool
+}
+
+struct PasteClipboardResult {
+    let ok: Bool
+    let restored: Bool
+    let restoreSkipped: String?
+    let error: String?
+}
+
+func backupPasteboard(_ pb: NSPasteboard) -> PasteboardBackup {
+    let rawItems = pb.pasteboardItems ?? [NSPasteboardItem]()
+    var saved: [SavedPasteboardItem] = []
+    var totalBytes = 0
+    var truncated = false
+    for item in rawItems {
+        var entries: [(NSPasteboard.PasteboardType, Data)] = []
+        for ptype in item.types {
+            guard let data = item.data(forType: ptype) else { continue }
+            if totalBytes + data.count > maxClipboardBackupBytes {
+                truncated = true
+                continue
+            }
+            totalBytes += data.count
+            entries.append((ptype, data))
+        }
+        if !entries.isEmpty {
+            saved.append(SavedPasteboardItem(entries: entries))
+        }
+    }
+    return PasteboardBackup(items: saved, truncated: truncated)
+}
+
+func restorePasteboard(_ pb: NSPasteboard, backup: PasteboardBackup) {
+    _ = pb.clearContents()
+    guard !backup.items.isEmpty else { return }
+    var restoredItems: [NSPasteboardItem] = []
+    for saved in backup.items {
+        let obj = NSPasteboardItem()
+        for (ptype, data) in saved.entries {
+            _ = obj.setData(data, forType: ptype)
+        }
+        restoredItems.append(obj)
+    }
+    if !restoredItems.isEmpty {
+        _ = pb.writeObjects(restoredItems)
+    }
+}
+
+func shouldUseClipboardPaste(_ text: String, inputMethod: String) -> Bool {
+    let method = inputMethod.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if method == "paste" { return true }
+    if method == "keys" { return false }
+    if text.contains("\n") || text.contains("\r") { return true }
+    if text.count >= 40 { return true }
+    for scalar in text.unicodeScalars {
+        if !scalar.isASCII { return true }
+    }
+    return false
+}
+
+func pasteTextViaClipboard(pid: pid_t, text: String, foreground: Bool) -> PasteClipboardResult {
+    clipboardLock.lock()
+    defer { clipboardLock.unlock() }
+
+    let pb = NSPasteboard.general
+    let backup = backupPasteboard(pb)
+    let beforeCount = pb.changeCount
+    let normalizedText = normalizeLineEndings(text)
+
+    _ = pb.clearContents()
+    let item = NSPasteboardItem()
+    _ = item.setString(normalizedText, forType: .string)
+    _ = item.setData(Data(), forType: pasteboardTransientType)
+    _ = item.setData(Data(), forType: pasteboardConcealedType)
+    _ = item.setData(Data(), forType: pasteboardAutoGeneratedType)
+
+    let wroteOk = pb.writeObjects([item])
+    let writtenCount = pb.changeCount
+    guard wroteOk && writtenCount != beforeCount else {
+        if pb.changeCount == writtenCount {
+            restorePasteboard(pb, backup: backup)
+        }
+        return PasteClipboardResult(ok: false, restored: true, restoreSkipped: nil, error: "clipboard_write_failed")
+    }
+
+    // Send Cmd+V (keyCode 9 = 'v').
+    sendKeyPress(pid: pid, keyCode: 9, flags: [.maskCommand], foreground: foreground)
+    let settleUs: useconds_t = (text.count >= 500) ? 180_000 : 150_000
+    usleep(settleUs)
+
+    // Only restore original pasteboard contents if changeCount still matches our write so user copies aren't clobbered.
+    if pb.changeCount == writtenCount {
+        restorePasteboard(pb, backup: backup)
+        return PasteClipboardResult(ok: true, restored: true, restoreSkipped: nil, error: nil)
+    }
+    return PasteClipboardResult(ok: true, restored: false, restoreSkipped: "clipboard_changed_externally", error: nil)
+}
+
+func copyFocusedAXElement(pid: pid_t) -> AXUIElement? {
+    let appEl = AXUIElementCreateApplication(pid)
+    _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    if let focused = axCopyAttr(appEl, kAXFocusedUIElementAttribute as String),
+       CFGetTypeID(focused) == AXUIElementGetTypeID() {
+        return (focused as! AXUIElement)
+    }
+    let sysEl = AXUIElementCreateSystemWide()
+    if let focused = axCopyAttr(sysEl, kAXFocusedUIElementAttribute as String),
+       CFGetTypeID(focused) == AXUIElementGetTypeID() {
+        let el = (focused as! AXUIElement)
+        var elPid: pid_t = 0
+        if AXUIElementGetPid(el, &elPid) == .success && elPid == pid {
+            return el
+        }
+    }
+    return nil
+}
+
+func isEditableAXElement(_ el: AXUIElement) -> Bool {
+    let role = axString(el, kAXRoleAttribute as String)
+    let subrole = axString(el, kAXSubroleAttribute as String)
+    if role == "AXTextField" || role == "AXTextArea" || role == "AXComboBox" || role == "AXSecureTextField" || subrole == "AXSearchField" {
+        return true
+    }
+    return axIsSettable(el, kAXValueAttribute as String)
+}
+
+func didClickFocusEditableControl(before: AXUIElement?, after: AXUIElement?, absPtr: [Int], absBounds: [Int]) -> Bool {
+    guard let cur = after else { return false }
+    let editable = isEditableAXElement(cur)
+    let pt = CGPoint(x: Double(absPtr[0]), y: Double(absPtr[1]))
+    if let prev = before {
+        if !CFEqual(prev, cur) {
+            if editable { return true }
+            if let f = axFrame(cur), frameContainsPoint(f, pt, margin: 16.0) { return true }
+            return false
+        }
+        // Focused element unchanged: accept only if click landed inside the already-focused editable control.
+        if editable, let f = axFrame(cur) {
+            return frameContainsPoint(f, pt, margin: 12.0) || rectIntersectionArea(f, absBounds) > 0
+        }
+        return false
+    }
+    return editable
+}
+
+func readAXElementText(_ el: AXUIElement) -> (String?, String?) {
+    if let valObj = axCopyAttr(el, kAXValueAttribute as String) {
+        if let s = valObj as? String {
+            return (s, "ax_value")
+        }
+        if let n = valObj as? NSNumber {
+            return (n.stringValue, "ax_value")
+        }
+    }
+    if let selObj = axCopyAttr(el, kAXSelectedTextAttribute as String), let s = selObj as? String {
+        return (s, "ax_selected_text")
+    }
+    let role = axString(el, kAXRoleAttribute as String)
+    if role == "AXTextArea" || role == "AXGroup" || role == "AXWebArea" {
+        var parts: [String] = []
+        for child in axChildren(el) {
+            let cRole = axString(child, kAXRoleAttribute as String)
+            if cRole == "AXStaticText" || cRole == "AXTextArea" || cRole == "AXTextField" {
+                let txt = axString(child, kAXValueAttribute as String)
+                if !txt.isEmpty { parts.append(txt) }
+            }
+        }
+        if !parts.isEmpty {
+            return (parts.joined(separator: "\n"), "ax_value")
+        }
+    }
+    return (nil, nil)
+}
+
+func readInputTextNonDestructive(
+    pid: pid_t,
+    windowNumber: UInt32,
+    elementId: String,
+    snapshotVersion: String
+) -> (text: String?, method: String?, errorCode: String?, error: String?) {
+    var targetEl: AXUIElement? = nil
+    var cachedRole = ""
+    let trimmedElId = elementId.trimmingCharacters(in: .whitespacesAndNewlines)
+    let trimmedSnap = snapshotVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+
+    if !trimmedElId.isEmpty {
+        // Strict snapshot validation — NEVER fall back to latest snapshot!
+        if trimmedSnap.isEmpty {
+            return (nil, nil, "stale_snapshot", "verify_input_text 缺少 snapshot_version，拒绝按旧 element_id 回落到最新快照；请先重新调用 desktop_observe。")
+        }
+        guard let snap = snapshots.get(trimmedSnap) else {
+            return (nil, nil, "stale_snapshot", "快照版本 \(trimmedSnap) 已失效或已从缓存淘汰，请先重新调用 desktop_observe。")
+        }
+        guard snap.pid == pid && snap.windowNumber == windowNumber else {
+            return (nil, nil, "stale_snapshot", "快照版本 \(trimmedSnap) 与当前目标窗口不匹配，请先重新调用 desktop_observe。")
+        }
+        guard let el = snap.elements[trimmedElId] else {
+            return (nil, nil, "stale_snapshot", "控件 \(trimmedElId) 不属于快照 \(trimmedSnap)，请先重新调用 desktop_observe。")
+        }
+        targetEl = el
+        cachedRole = snap.roles[trimmedElId] ?? ""
+    } else {
+        targetEl = copyFocusedAXElement(pid: pid)
+    }
+
+    guard let el = targetEl else {
+        return (nil, nil, nil, nil)
+    }
+    let role = axString(el, kAXRoleAttribute as String)
+    let subrole = axString(el, kAXSubroleAttribute as String)
+    if role == "AXSecureTextField" || subrole == "AXSecureTextField" || cachedRole == "AXSecureTextField" {
+        return (nil, nil, "secure_input_protected", "目标控件为 macOS 受保护密码框（AXSecureTextField），禁止读回内容。")
+    }
+    let (txt, method) = readAXElementText(el)
+    return (txt, method, nil, nil)
+}
+
+func normalizeLineEndings(_ s: String) -> String {
+    return s.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
 }
 
 func tagBackgroundMouseWindow(_ event: CGEvent, windowNumber: UInt32, foreground: Bool) {
@@ -2645,31 +3046,51 @@ func handleActAX(_ params: [String: Any]) -> [String: Any] {
 
 // MARK: - M4.2 Tier 2/3: Raw Input Steps (CGEventPostToPid + Optional Cooperative Foreground)
 
+struct InputStepsResult {
+    let ok: Bool
+    let completed: Int
+    let lastPtr: [Int]?
+    let errorObj: [String: Any]?
+    let extra: [String: Any]
+}
+
+func stepsRequireKeyboard(_ steps: [[String: Any]]) -> Bool {
+    for step in steps {
+        let kind = ((step["action"] as? String) ?? (step["type"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if kind == "type_text" || kind == "paste_text" || kind == "keypress" || kind == "press_key" || kind == "hotkey" {
+            return true
+        }
+    }
+    return false
+}
+
 func executeInputSteps(
     pid: pid_t,
     row: WindowInfoRow,
     steps: [[String: Any]],
     relativeToWindow: Bool,
-    foreground: Bool
-) -> (Bool, Int, [Int]?, [String: Any]?) {
+    foreground: Bool,
+    snapshotVersion: String = ""
+) -> InputStepsResult {
     let originX = relativeToWindow ? Double(row.bounds[0]) : 0.0
     let originY = relativeToWindow ? Double(row.bounds[1]) : 0.0
     var lastPtr: [Int]? = nil
     var completed = 0
+    var extra: [String: Any] = [:]
 
     for (idx, step) in steps.enumerated() {
         let kind = ((step["action"] as? String) ?? (step["type"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch kind {
         case "move":
             guard let x = paramInt(step, "x"), let y = paramInt(step, "y") else {
-                return (false, completed, lastPtr, ["ok": false, "errorCode": "invalid_step", "completedStepIndex": idx, "error": "move 缺少坐标 x/y"])
+                return InputStepsResult(ok: false, completed: completed, lastPtr: lastPtr, errorObj: ["ok": false, "errorCode": "invalid_step", "completedStepIndex": idx, "error": "move 缺少坐标 x/y"], extra: extra)
             }
             let pt = CGPoint(x: originX + Double(x), y: originY + Double(y))
             sendMouseMove(pid: pid, pt: pt, foreground: foreground, windowNumber: row.windowNumber)
             lastPtr = [Int(pt.x.rounded()), Int(pt.y.rounded())]
         case "click", "click_at", "double_click", "right_click":
             guard let x = paramInt(step, "x"), let y = paramInt(step, "y") else {
-                return (false, completed, lastPtr, ["ok": false, "errorCode": "invalid_step", "completedStepIndex": idx, "error": "\(kind) 缺少坐标 x/y"])
+                return InputStepsResult(ok: false, completed: completed, lastPtr: lastPtr, errorObj: ["ok": false, "errorCode": "invalid_step", "completedStepIndex": idx, "error": "\(kind) 缺少坐标 x/y"], extra: extra)
             }
             let pt = CGPoint(x: originX + Double(x), y: originY + Double(y))
             let isRight = (kind == "right_click")
@@ -2684,7 +3105,7 @@ func executeInputSteps(
             let tx = paramInt(step, "to_x") ?? (toArr?.count == 2 ? toArr![0] : nil)
             let ty = paramInt(step, "to_y") ?? (toArr?.count == 2 ? toArr![1] : nil)
             guard let x1 = fx, let y1 = fy, let x2 = tx, let y2 = ty else {
-                return (false, completed, lastPtr, ["ok": false, "errorCode": "invalid_step", "completedStepIndex": idx, "error": "drag 缺少起点或终点坐标"])
+                return InputStepsResult(ok: false, completed: completed, lastPtr: lastPtr, errorObj: ["ok": false, "errorCode": "invalid_step", "completedStepIndex": idx, "error": "drag 缺少起点或终点坐标"], extra: extra)
             }
             let p1 = CGPoint(x: originX + Double(x1), y: originY + Double(y1))
             let p2 = CGPoint(x: originX + Double(x2), y: originY + Double(y2))
@@ -2698,24 +3119,128 @@ func executeInputSteps(
             let pt = CGPoint(x: originX + Double(x), y: originY + Double(y))
             sendScrollWheel(pid: pid, pt: pt, delta: delta, foreground: foreground, windowNumber: row.windowNumber)
             lastPtr = [Int(pt.x.rounded()), Int(pt.y.rounded())]
-        case "type_text":
+        case "type_text", "paste_text":
+            if isSecureInputActive() {
+                return InputStepsResult(ok: false, completed: completed, lastPtr: lastPtr, errorObj: secureInputErrorResponse(completedStepIndex: idx, totalSteps: steps.count), extra: extra)
+            }
+            if paramBool(step, "select_all", defaultVal: false) {
+                sendKeyPress(pid: pid, keyCode: 0, flags: [.maskCommand], foreground: foreground)
+                usleep(35_000)
+            }
             let txt = (step["text"] as? String) ?? ""
-            sendUnicodeText(pid: pid, text: txt, foreground: foreground)
-        case "keypress":
+            let inputMethod = (kind == "paste_text")
+                ? "paste"
+                : (((step["input_method"] as? String) ?? "auto").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+            if !txt.isEmpty {
+                if shouldUseClipboardPaste(txt, inputMethod: inputMethod) {
+                    let pasteRes = pasteTextViaClipboard(pid: pid, text: txt, foreground: foreground)
+                    if pasteRes.ok {
+                        extra["inputMethodUsed"] = "paste"
+                        extra["clipboardRestored"] = pasteRes.restored
+                        if let skip = pasteRes.restoreSkipped {
+                            extra["clipboardRestoreSkipped"] = skip
+                        }
+                    } else if inputMethod == "paste" {
+                        return InputStepsResult(ok: false, completed: completed, lastPtr: lastPtr, errorObj: [
+                            "ok": false,
+                            "errorCode": pasteRes.error ?? "clipboard_paste_failed",
+                            "completedStepIndex": idx,
+                            "totalSteps": steps.count,
+                            "error": "剪贴板粘贴失败（\(pasteRes.error ?? "unknown")），未执行后续步骤。",
+                        ], extra: extra)
+                    } else {
+                        sendUnicodeText(pid: pid, text: txt, foreground: foreground)
+                        extra["inputMethodUsed"] = "keys"
+                    }
+                } else {
+                    sendUnicodeText(pid: pid, text: txt, foreground: foreground)
+                    extra["inputMethodUsed"] = "keys"
+                }
+            }
+        case "verify_input_text":
+            let expectedTxt = (step["expected"] as? String) ?? (step["text"] as? String) ?? ""
+            let stepElId = (step["element_id"] as? String) ?? ""
+            let stepSnapVer = ((step["snapshot_version"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let effSnapVer = !stepSnapVer.isEmpty ? stepSnapVer : snapshotVersion
+            let rb = readInputTextNonDestructive(
+                pid: pid,
+                windowNumber: row.windowNumber,
+                elementId: stepElId,
+                snapshotVersion: effSnapVer
+            )
+            if let errCode = rb.errorCode {
+                var errRes: [String: Any] = [
+                    "ok": false,
+                    "errorCode": errCode,
+                    "inputVerified": false,
+                    "expectedText": expectedTxt,
+                    "readbackMethod": rb.method ?? "ax_value",
+                    "completedStepIndex": idx,
+                    "totalSteps": steps.count,
+                    "error": rb.error ?? "输入框读回失败",
+                ]
+                if errCode == "stale_snapshot" {
+                    errRes["reason"] = "stale_snapshot"
+                    errRes["staleSnapshot"] = true
+                }
+                return InputStepsResult(ok: false, completed: completed, lastPtr: lastPtr, errorObj: errRes, extra: extra)
+            }
+            guard let actualTxt = rb.text else {
+                return InputStepsResult(ok: false, completed: completed, lastPtr: lastPtr, errorObj: [
+                    "ok": false,
+                    "status": "input_verification_failed",
+                    "errorCode": "input_verification_failed",
+                    "inputVerified": false,
+                    "actualText": NSNull(),
+                    "expectedText": expectedTxt,
+                    "readbackMethod": "ax_value",
+                    "verificationReason": "ax_readback_unavailable",
+                    "completedStepIndex": idx,
+                    "totalSteps": steps.count,
+                    "error": "未能通过 Accessibility 非破坏性读回输入框内容，已拦截后续动作避免误发。",
+                ], extra: extra)
+            }
+            let actNorm = normalizeLineEndings(actualTxt)
+            let expNorm = normalizeLineEndings(expectedTxt)
+            let methodName = rb.method ?? "ax_value"
+            if actNorm != expNorm {
+                return InputStepsResult(ok: false, completed: completed, lastPtr: lastPtr, errorObj: [
+                    "ok": false,
+                    "status": "input_verification_failed",
+                    "errorCode": "input_verification_failed",
+                    "inputVerified": false,
+                    "actualText": actualTxt,
+                    "expectedText": expectedTxt,
+                    "readbackMethod": methodName,
+                    "verificationReason": "text_mismatch",
+                    "completedStepIndex": idx,
+                    "totalSteps": steps.count,
+                    "error": "发送前 AX 读回核对不一致（期望「\(String(expectedTxt.prefix(60)))」，实际「\(String(actualTxt.prefix(60)))」），已拦截后续动作避免误发。",
+                ], extra: extra)
+            }
+            extra["inputVerified"] = true
+            extra["actualText"] = actualTxt
+            extra["expectedText"] = expectedTxt
+            extra["readbackMethod"] = methodName
+        case "keypress", "press_key", "hotkey":
+            if isSecureInputActive() {
+                return InputStepsResult(ok: false, completed: completed, lastPtr: lastPtr, errorObj: secureInputErrorResponse(completedStepIndex: idx, totalSteps: steps.count), extra: extra)
+            }
             let rawKey = (step["key"] as? String) ?? (step["keys"] as? String) ?? ""
-            guard let (code, flags) = parseKeyCombo(rawKey) else {
-                return (false, completed, lastPtr, ["ok": false, "errorCode": "unknown_key", "completedStepIndex": idx, "error": "未识别按键：\(rawKey)"])
+            let rawCtrl = paramBool(step, "raw_ctrl", defaultVal: false)
+            guard let (code, flags) = parseKeyCombo(rawKey, rawCtrl: rawCtrl) else {
+                return InputStepsResult(ok: false, completed: completed, lastPtr: lastPtr, errorObj: ["ok": false, "errorCode": "unknown_key", "completedStepIndex": idx, "error": "未识别按键：\(rawKey)"], extra: extra)
             }
             sendKeyPress(pid: pid, keyCode: code, flags: flags, foreground: foreground)
         case "wait_ms":
             let ms = max(0, min(5000, paramInt(step, "ms") ?? 100))
             usleep(useconds_t(ms * 1000))
         default:
-            return (false, completed, lastPtr, ["ok": false, "errorCode": "unsupported_input_step", "completedStepIndex": idx, "error": "不支持的键鼠动作：\(kind)"])
+            return InputStepsResult(ok: false, completed: completed, lastPtr: lastPtr, errorObj: ["ok": false, "errorCode": "unsupported_input_step", "completedStepIndex": idx, "error": "不支持的键鼠动作：\(kind)"], extra: extra)
         }
         completed = idx + 1
     }
-    return (true, completed, lastPtr, nil)
+    return InputStepsResult(ok: true, completed: completed, lastPtr: lastPtr, errorObj: nil, extra: extra)
 }
 
 func handleActInput(_ params: [String: Any]) -> [String: Any] {
@@ -2818,14 +3343,24 @@ func handleActInput(_ params: [String: Any]) -> [String: Any] {
         }
     }
 
+    // Fail fast before activating foreground if Secure Input is already active and steps include keyboard/text input.
+    if stepsRequireKeyboard(steps) && isSecureInputActive() {
+        return secureInputErrorResponse(completedStepIndex: 0, totalSteps: steps.count)
+    }
+
     // Default to Tier 2 pure-background CGEventPostToPid; only use Tier 3 foreground if explicitly requested.
     var coopCtx: CooperativeContext? = nil
     if forceForeground {
         coopCtx = beginCooperativeForeground(pid: pid, row: row, restoreCursor: restoreCursor, restoreFocus: restoreFocus)
     }
 
-    let (ok, completed, lastPtr, errObj) = executeInputSteps(
-        pid: pid, row: row, steps: steps, relativeToWindow: relToWin, foreground: forceForeground
+    let stepRes = executeInputSteps(
+        pid: pid,
+        row: row,
+        steps: steps,
+        relativeToWindow: relToWin,
+        foreground: forceForeground,
+        snapshotVersion: snapVer
     )
 
     var cursorRestored = false
@@ -2834,7 +3369,7 @@ func handleActInput(_ params: [String: Any]) -> [String: Any] {
         (cursorRestored, focusRestored) = ctx.restore()
     }
 
-    if !ok, var err = errObj {
+    if !stepRes.ok, var err = stepRes.errorObj {
         err["inputOccupied"] = forceForeground
         err["focusStolenByApp"] = coopCtx?.broughtForeground ?? false
         return err
@@ -2850,12 +3385,13 @@ func handleActInput(_ params: [String: Any]) -> [String: Any] {
         "broughtToForeground": broughtFg,
         "windowState": row.state,
         "overlayVisibility": overlayVisibilityForState(row.state),
-        "completedStepIndex": completed,
+        "completedStepIndex": stepRes.completed,
         "totalSteps": steps.count,
         "title": row.title,
         "windowBounds": windowBoundsDict(row.bounds),
     ]
-    if let p = lastPtr { res["pointerXY"] = p }
+    for (k, v) in stepRes.extra { res[k] = v }
+    if let p = stepRes.lastPtr { res["pointerXY"] = p }
     if cursorRestored { res["cursorRestored"] = true }
     if focusRestored { res["focusRestored"] = true }
     return res
@@ -2939,6 +3475,10 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
     let textToType = (params["type_text"] as? String) ?? ""
     let pressEnter = paramBool(params, "press_enter", defaultVal: false)
     let selectAll = paramBool(params, "select_all", defaultVal: false)
+    let inputMethod = ((params["input_method"] as? String) ?? "auto").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let verifyBeforeEnter: Bool = (params["verify_before_enter"] != nil)
+        ? paramBool(params, "verify_before_enter", defaultVal: true)
+        : (pressEnter && !textToType.isEmpty)
     let regionBounds = paramIntArray(params, "region_bounds")
     let occurrence = paramInt(params, "occurrence")
     let exact = paramBool(params, "exact", defaultVal: false)
@@ -3221,52 +3761,69 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
     default: clickKind = "click_at"
     }
 
-    var steps: [[String: Any]] = [["action": clickKind, "x": relCenter[0], "y": relCenter[1]]]
-    if hasTextInput {
-        steps.append(["action": "wait_ms", "ms": 110])
-        if selectAll { steps.append(["action": "keypress", "key": "cmd+a"]) }
-        if !textToType.isEmpty { steps.append(["action": "type_text", "text": textToType]) }
-        if pressEnter { steps.append(["action": "keypress", "key": "enter"]) }
+    if hasTextInput && isSecureInputActive() {
+        return secureInputErrorResponse()
     }
 
-    // Attempt Tier 2 pure-background window-tagged CGEventPostToPid (0 focus steal, 0 cursor jump).
-    let bgActionAt = Date()
-    _ = executeInputSteps(pid: pid, row: row, steps: steps, relativeToWindow: true, foreground: false)
+    // Phase 1: Execute click ONLY and verify it was accepted BEFORE typing or pressing Enter!
+    let clickOnlySteps: [[String: Any]] = [["action": clickKind, "x": relCenter[0], "y": relCenter[1]]]
+    let focusedBeforeClick: AXUIElement? = hasTextInput ? copyFocusedAXElement(pid: pid) : nil
+    let bgClickAt = Date()
+    _ = executeInputSteps(pid: pid, row: row, steps: clickOnlySteps, relativeToWindow: true, foreground: false)
+
+    var coopCtx: CooperativeContext? = nil
     var usedForeground = false
     var broughtFg = false
     var cursorRestored = false
     var focusRestored = false
     var screenChanged = true
+    var afterClickImg: CGImage? = nil
 
-    if verifyVisual {
-        usleep(160_000)
-        let (afterBgImg, _, _, _) = captureWindowCGImage(
-            windowNumber: windowNumber,
-            maxWidth: 0,
-            timeoutSeconds: 4.0,
-            minCapturedAt: bgActionAt
-        )
-        screenChanged = imagesVisuallyDifferent(fullImg, afterBgImg)
-        if !screenChanged {
+    if verifyVisual || hasTextInput {
+        usleep(150_000)
+        if verifyVisual {
+            let (capImg, _, _, _) = captureWindowCGImage(
+                windowNumber: windowNumber,
+                maxWidth: 0,
+                timeoutSeconds: 4.0,
+                minCapturedAt: bgClickAt
+            )
+            afterClickImg = capImg
+            screenChanged = imagesVisuallyDifferent(fullImg, capImg)
+        }
+        var focusConfirmed = false
+        if hasTextInput && AXIsProcessTrusted() {
+            let focusedAfterClick = copyFocusedAXElement(pid: pid)
+            focusConfirmed = didClickFocusEditableControl(
+                before: focusedBeforeClick,
+                after: focusedAfterClick,
+                absPtr: absPtr,
+                absBounds: absBounds
+            )
+        }
+        let clickAccepted = (!verifyVisual) || screenChanged || focusConfirmed
+        if !clickAccepted {
             if autoForeground {
                 // Explicit opt-in only: caller explicitly passed auto_foreground=true.
                 let ctx = beginCooperativeForeground(pid: pid, row: row, restoreCursor: restoreCursor, restoreFocus: restoreFocus)
-                let fgActionAt = Date()
-                _ = executeInputSteps(pid: pid, row: row, steps: steps, relativeToWindow: true, foreground: true)
-                usleep(120_000)
-                (cursorRestored, focusRestored) = ctx.restore()
+                coopCtx = ctx
                 usedForeground = true
                 broughtFg = ctx.broughtForeground
-                usleep(80_000)
-                let (afterFgImg, _, _, _) = captureWindowCGImage(
-                    windowNumber: windowNumber,
-                    maxWidth: 0,
-                    timeoutSeconds: 4.0,
-                    minCapturedAt: fgActionAt
-                )
-                screenChanged = imagesVisuallyDifferent(fullImg, afterFgImg)
+                let fgClickAt = Date()
+                _ = executeInputSteps(pid: pid, row: row, steps: clickOnlySteps, relativeToWindow: true, foreground: true)
+                usleep(120_000)
+                if verifyVisual {
+                    let (fgImg, _, _, _) = captureWindowCGImage(
+                        windowNumber: windowNumber,
+                        maxWidth: 0,
+                        timeoutSeconds: 4.0,
+                        minCapturedAt: fgClickAt
+                    )
+                    afterClickImg = fgImg
+                    screenChanged = imagesVisuallyDifferent(fullImg, fgImg)
+                }
             } else {
-                // Strict non-focus-stealing policy: refuse to activate the app or steal focus.
+                // Strict non-focus-stealing policy: reject IMMEDIATELY BEFORE typing or pressing Enter!
                 return [
                     "ok": false,
                     "errorCode": "background_click_rejected",
@@ -3290,10 +3847,166 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
                     "title": row.title,
                     "windowBounds": windowBoundsDict(row.bounds),
                     "ocrElapsedMs": ocrMs,
-                    "error": "已在后台通过 Vision OCR 定位到「\(query)」并尝试无焦点点击，但目标处无可用 AX 控件且该窗口在后台态忽略了鼠标事件；按严格不抢焦点策略未切前台。请改用 desktop_observe 读取控件树后执行 invoke，或由用户手动点击。",
+                    "error": "已在后台通过 Vision OCR 定位到「\(query)」并尝试无焦点点击，但目标未产生焦点或视觉响应（已中止后续输入与回车）；按严格不抢焦点策略未切前台。请改用 desktop_observe 读取控件树后执行操作，或由用户手动点击。",
                 ]
             }
         }
+    }
+
+    // Phase 2: Text input + AX readback verify BEFORE sending Enter!
+    var inputExtra: [String: Any] = [:]
+    var didPressEnter = false
+
+    if hasTextInput {
+        if isSecureInputActive() {
+            if let ctx = coopCtx {
+                _ = ctx.restore()
+            }
+            return secureInputErrorResponse()
+        }
+        var typeSteps: [[String: Any]] = [["action": "wait_ms", "ms": 80]]
+        if selectAll {
+            typeSteps.append(["action": "keypress", "key": "cmd+a"])
+            typeSteps.append(["action": "wait_ms", "ms": 40])
+        }
+        if !textToType.isEmpty {
+            typeSteps.append(["action": "type_text", "text": textToType, "input_method": inputMethod])
+        }
+        let typeAt = Date()
+        let typeRes = executeInputSteps(
+            pid: pid,
+            row: row,
+            steps: typeSteps,
+            relativeToWindow: true,
+            foreground: usedForeground
+        )
+        for (k, v) in typeRes.extra { inputExtra[k] = v }
+        if !typeRes.ok {
+            if let ctx = coopCtx {
+                _ = ctx.restore()
+            }
+            if var err = typeRes.errorObj {
+                err["inputOccupied"] = usedForeground
+                err["focusStolenByApp"] = broughtFg
+                err["pressedEnter"] = false
+                return err
+            }
+            return [
+                "ok": false,
+                "errorCode": "type_text_failed",
+                "inputOccupied": usedForeground,
+                "focusStolenByApp": broughtFg,
+                "pressedEnter": false,
+                "error": "文本输入失败，已中止回车。",
+            ]
+        }
+
+        // Verify typed text via non-destructive AX readback before pressing Enter (or when verify_before_enter requested).
+        if !textToType.isEmpty && verifyBeforeEnter {
+            usleep(80_000)
+            let rb = readInputTextNonDestructive(
+                pid: pid,
+                windowNumber: windowNumber,
+                elementId: "",
+                snapshotVersion: ""
+            )
+            if let errCode = rb.errorCode {
+                if let ctx = coopCtx {
+                    _ = ctx.restore()
+                }
+                return [
+                    "ok": false,
+                    "errorCode": errCode,
+                    "inputVerified": false,
+                    "expectedText": textToType,
+                    "readbackMethod": rb.method ?? "ax_value",
+                    "pressedEnter": false,
+                    "typedText": textToType,
+                    "inputOccupied": usedForeground,
+                    "focusStolenByApp": broughtFg,
+                    "error": rb.error ?? "输入框受保护或无法核对，已拦截回车。",
+                ]
+            }
+            if let actualTxt = rb.text {
+                let actNorm = normalizeLineEndings(actualTxt)
+                let expNorm = normalizeLineEndings(textToType)
+                let methodName = rb.method ?? "ax_value"
+                if actNorm != expNorm {
+                    if let ctx = coopCtx {
+                        _ = ctx.restore()
+                    }
+                    return [
+                        "ok": false,
+                        "status": "input_verification_failed",
+                        "errorCode": "input_verification_failed",
+                        "inputVerified": false,
+                        "actualText": actualTxt,
+                        "expectedText": textToType,
+                        "readbackMethod": methodName,
+                        "verificationReason": "text_mismatch",
+                        "pressedEnter": false,
+                        "typedText": textToType,
+                        "inputOccupied": usedForeground,
+                        "focusStolenByApp": broughtFg,
+                        "title": row.title,
+                        "windowBounds": windowBoundsDict(row.bounds),
+                        "error": "回车前 AX 读回核对不一致（期望「\(String(textToType.prefix(60)))」，实际「\(String(actualTxt.prefix(60)))」），已拦截回车避免误发。",
+                    ]
+                }
+                inputExtra["inputVerified"] = true
+                inputExtra["actualText"] = actualTxt
+                inputExtra["expectedText"] = textToType
+                inputExtra["readbackMethod"] = methodName
+            } else if pressEnter && verifyVisual {
+                // Non-AX canvas fallback: confirm typing produced a visual change before sending Enter.
+                let (afterTypeImg, _, _, _) = captureWindowCGImage(
+                    windowNumber: windowNumber,
+                    maxWidth: 0,
+                    timeoutSeconds: 3.0,
+                    minCapturedAt: typeAt
+                )
+                let baseBeforeType = afterClickImg ?? fullImg
+                if !imagesVisuallyDifferent(baseBeforeType, afterTypeImg) {
+                    if let ctx = coopCtx {
+                        _ = ctx.restore()
+                    }
+                    return [
+                        "ok": false,
+                        "status": "input_verification_failed",
+                        "errorCode": "input_verification_failed",
+                        "inputVerified": false,
+                        "actualText": NSNull(),
+                        "expectedText": textToType,
+                        "readbackMethod": "visual_fallback",
+                        "verificationReason": "no_visual_or_ax_confirmation",
+                        "pressedEnter": false,
+                        "typedText": textToType,
+                        "inputOccupied": usedForeground,
+                        "focusStolenByApp": broughtFg,
+                        "title": row.title,
+                        "windowBounds": windowBoundsDict(row.bounds),
+                        "error": "未能通过 AX 读回确认输入内容且键入后画面无变化，已拦截回车避免误发。",
+                    ]
+                }
+                inputExtra["readbackMethod"] = "visual_fallback"
+            }
+        }
+
+        if pressEnter {
+            if isSecureInputActive() {
+                if let ctx = coopCtx {
+                    _ = ctx.restore()
+                }
+                return secureInputErrorResponse()
+            }
+            sendKeyPress(pid: pid, keyCode: 36, flags: [], foreground: usedForeground)
+            didPressEnter = true
+        }
+    }
+
+    if let ctx = coopCtx {
+        usleep(100_000)
+        (cursorRestored, focusRestored) = ctx.restore()
     }
 
     var res: [String: Any] = [
@@ -3320,10 +4033,11 @@ func handleActClickText(_ params: [String: Any]) -> [String: Any] {
         "windowBounds": windowBoundsDict(row.bounds),
         "ocrElapsedMs": ocrMs,
     ]
+    for (k, v) in inputExtra { res[k] = v }
     if cursorRestored { res["cursorRestored"] = true }
     if focusRestored { res["focusRestored"] = true }
     if !textToType.isEmpty { res["typedText"] = textToType }
-    if pressEnter { res["pressedEnter"] = true }
+    if didPressEnter { res["pressedEnter"] = true }
     if selectAll { res["selectedAll"] = true }
     return res
 }
@@ -3466,6 +4180,207 @@ func handleActScrollRead(_ params: [String: Any]) -> [String: Any] {
         "title": row.title,
         "pointerXY": [Int(scrollPt.x.rounded()), Int(scrollPt.y.rounded())],
         "windowBounds": windowBoundsDict(row.bounds),
+    ]
+}
+
+func resolveAXWindowForManage(pid: pid_t, row: WindowInfoRow?, preferMinimized: Bool = false) -> AXUIElement? {
+    if let r = row, let found = resolveAXWindow(pid: pid, row: r) {
+        return found
+    }
+    let appEl = AXUIElementCreateApplication(pid)
+    let windows = (axCopyAttr(appEl, kAXWindowsAttribute as String) as? [AXUIElement]) ?? [AXUIElement]()
+    if preferMinimized {
+        if let minimizedWin = windows.first(where: { axBool($0, kAXMinimizedAttribute as String, defaultVal: false) }) {
+            return minimizedWin
+        }
+    }
+    return windows.first
+}
+
+func setAXWindowPosition(_ winEl: AXUIElement, x: Double, y: Double) -> AXError {
+    var pt = CGPoint(x: x, y: y)
+    guard let axVal = AXValueCreate(.cgPoint, &pt) else { return .failure }
+    return AXUIElementSetAttributeValue(winEl, kAXPositionAttribute as CFString, axVal)
+}
+
+func setAXWindowSize(_ winEl: AXUIElement, width: Double, height: Double) -> AXError {
+    var sz = CGSize(width: width, height: height)
+    guard let axVal = AXValueCreate(.cgSize, &sz) else { return .failure }
+    return AXUIElementSetAttributeValue(winEl, kAXSizeAttribute as CFString, axVal)
+}
+
+func pressAXWindowButton(_ winEl: AXUIElement, attr: String) -> AXError {
+    guard let btnVal = axCopyAttr(winEl, attr),
+          CFGetTypeID(btnVal) == AXUIElementGetTypeID() else {
+        return .attributeUnsupported
+    }
+    let btnEl = (btnVal as! AXUIElement)
+    return AXUIElementPerformAction(btnEl, kAXPressAction as CFString)
+}
+
+func visibleScreenBoundsTopLeft(forBounds b: [Int]) -> [Int] {
+    return runOnMainSync {
+        let ph = primaryDisplayHeight()
+        let cx = CGFloat(b[0]) + CGFloat(b[2]) / 2.0
+        let cyAppKit = ph - (CGFloat(b[1]) + CGFloat(b[3]) / 2.0)
+        let centerPt = NSPoint(x: cx, y: cyAppKit)
+        let matched = NSScreen.screens.first(where: { $0.frame.contains(centerPt) }) ?? NSScreen.main ?? NSScreen.screens.first
+        if let vis = matched?.visibleFrame {
+            return appKitRectToTopLeft(vis)
+        }
+        return [0, 25, 1440, 875]
+    }
+}
+
+func handleManageWindow(_ params: [String: Any]) -> [String: Any] {
+    guard let pidVal = paramInt(params, "pid"), pidVal > 0,
+          let winNum = paramInt(params, "windowNumber"), winNum > 0 else {
+        return ["ok": false, "errorCode": "invalid_target", "inputOccupied": false, "focusStolenByApp": false, "error": "缺少目标窗口标识"]
+    }
+    let rawAction = ((params["action"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let actionMap: [String: String] = [
+        "move": "move",
+        "move_window": "move",
+        "resize": "resize",
+        "resize_window": "resize",
+        "maximize": "maximize",
+        "maximize_window": "maximize",
+        "minimize": "minimize",
+        "minimize_window": "minimize",
+        "restore": "restore",
+        "restore_window": "restore",
+        "close": "close",
+        "close_window": "close",
+    ]
+    guard let action = actionMap[rawAction] else {
+        return ["ok": false, "errorCode": "invalid_action", "inputOccupied": false, "focusStolenByApp": false, "error": "不支持的窗口管理动作：\(rawAction)"]
+    }
+    guard AXIsProcessTrusted() else {
+        return [
+            "ok": false,
+            "errorCode": "accessibility_permission_required",
+            "permissionRequired": "accessibility",
+            "action": action,
+            "inputOccupied": false,
+            "focusStolenByApp": false,
+            "permissions": permissionStatus(),
+            "error": "尚未授予 Modot「辅助功能」权限，无法管理 macOS 窗口；请在「系统设置 → 隐私与安全性 → 辅助功能」勾选 Modot。",
+        ]
+    }
+
+    let pid = pid_t(pidVal)
+    let windowNumber = UInt32(winNum)
+    let row = findWindowRow(pid: pid, windowNumber: windowNumber)
+    guard let winEl = resolveAXWindowForManage(pid: pid, row: row, preferMinimized: action == "restore") else {
+        return [
+            "ok": false,
+            "errorCode": "window_closed",
+            "action": action,
+            "inputOccupied": false,
+            "focusStolenByApp": false,
+            "error": "目标窗口已关闭或未暴露 Accessibility 窗口句柄",
+        ]
+    }
+
+    let initialBounds = axFrame(winEl) ?? row?.bounds ?? [0, 0, 0, 0]
+    let title = row?.title ?? axString(winEl, kAXTitleAttribute as String)
+    var axErr: AXError = .success
+
+    switch action {
+    case "move":
+        guard let xVal = paramDouble(params, "x"), let yVal = paramDouble(params, "y") else {
+            return ["ok": false, "errorCode": "invalid_arguments", "action": action, "inputOccupied": false, "focusStolenByApp": false, "error": "move 需要有效的 x 和 y 坐标"]
+        }
+        axErr = setAXWindowPosition(winEl, x: xVal, y: yVal)
+    case "resize":
+        guard let wVal = paramDouble(params, "width"), let hVal = paramDouble(params, "height"), wVal > 0, hVal > 0 else {
+            return ["ok": false, "errorCode": "invalid_arguments", "action": action, "inputOccupied": false, "focusStolenByApp": false, "error": "resize 需要大于 0 的 width 和 height"]
+        }
+        if let xVal = paramDouble(params, "x"), let yVal = paramDouble(params, "y") {
+            _ = setAXWindowPosition(winEl, x: xVal, y: yVal)
+        }
+        axErr = setAXWindowSize(winEl, width: wVal, height: hVal)
+    case "minimize":
+        axErr = AXUIElementSetAttributeValue(winEl, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
+        if axErr != .success {
+            axErr = pressAXWindowButton(winEl, attr: kAXMinimizeButtonAttribute as String)
+        }
+    case "maximize":
+        if axBool(winEl, kAXMinimizedAttribute as String, defaultVal: false) {
+            _ = AXUIElementSetAttributeValue(winEl, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            usleep(60_000)
+        }
+        axErr = pressAXWindowButton(winEl, attr: kAXZoomButtonAttribute as String)
+        if axErr != .success {
+            let screenRect = visibleScreenBoundsTopLeft(forBounds: initialBounds)
+            let posErr = setAXWindowPosition(winEl, x: Double(screenRect[0]), y: Double(screenRect[1]))
+            let sizeErr = setAXWindowSize(winEl, width: Double(screenRect[2]), height: Double(screenRect[3]))
+            axErr = (posErr == .success || sizeErr == .success) ? .success : sizeErr
+        }
+    case "restore":
+        let wasMinimized = axBool(winEl, kAXMinimizedAttribute as String, defaultVal: false)
+        if axBool(winEl, "AXFullScreen", defaultVal: false) {
+            _ = AXUIElementSetAttributeValue(winEl, "AXFullScreen" as CFString, kCFBooleanFalse)
+            usleep(80_000)
+        }
+        let unminErr = AXUIElementSetAttributeValue(winEl, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        if wasMinimized {
+            usleep(80_000)
+        }
+        let raiseErr = AXUIElementPerformAction(winEl, kAXRaiseAction as CFString)
+        if unminErr == .success || raiseErr == .success || (!wasMinimized && unminErr == .attributeUnsupported) {
+            axErr = .success
+        } else {
+            axErr = (unminErr != .success) ? unminErr : raiseErr
+        }
+    case "close":
+        axErr = pressAXWindowButton(winEl, attr: kAXCloseButtonAttribute as String)
+        if axErr == .success {
+            streamManager.stopWindow(windowNumber)
+        }
+    default:
+        axErr = .actionUnsupported
+    }
+
+    if axErr != .success {
+        return [
+            "ok": false,
+            "errorCode": "window_manage_failed",
+            "action": action,
+            "axError": Int(axErr.rawValue),
+            "targetId": "mac:\(pid):\(windowNumber)",
+            "inputOccupied": false,
+            "focusStolenByApp": false,
+            "error": "执行窗口管理动作 \(action) 失败（AXError \(axErr.rawValue)）",
+        ]
+    }
+
+    if action != "close" {
+        usleep(50_000)
+    }
+    let updatedBounds: [Int]
+    if action == "close" {
+        updatedBounds = initialBounds
+    } else {
+        updatedBounds = axFrame(winEl) ?? findWindowRow(pid: pid, windowNumber: windowNumber)?.bounds ?? initialBounds
+    }
+    let rectDict: [String: Any] = [
+        "x": updatedBounds[0],
+        "y": updatedBounds[1],
+        "width": updatedBounds[2],
+        "height": updatedBounds[3],
+    ]
+    return [
+        "ok": true,
+        "action": action,
+        "targetId": "mac:\(pid):\(windowNumber)",
+        "executionBackend": "mac_host_desktop",
+        "isolatedInput": false,
+        "inputOccupied": false,
+        "focusStolenByApp": false,
+        "rect": rectDict,
+        "windowBounds": windowBoundsDict(updatedBounds),
+        "title": title,
     ]
 }
 
@@ -4351,6 +5266,8 @@ func dispatchRequest(method: String, params: [String: Any]) -> [String: Any] {
         return handleActClickText(params)
     case "act_scroll_read":
         return handleActScrollRead(params)
+    case "manage_window":
+        return handleManageWindow(params)
     case "focus":
         return handleFocus(params)
     case "configure_nonactivating_panel":

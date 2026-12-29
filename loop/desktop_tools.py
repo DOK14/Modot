@@ -50,6 +50,19 @@ HOST_INPUT_ACTIONS = RAW_INPUT_ACTIONS | VISUAL_HOST_ACTIONS
 SEMANTIC_ACTIONS = frozenset({
     "invoke", "select", "set_value", "toggle", "expand", "collapse", "scroll", "scroll_until", "navigate",
 })
+WINDOW_MANAGE_ACTION_MAP = {
+    "move_window": "move",
+    "resize_window": "resize",
+    "resize": "resize",
+    "maximize_window": "maximize",
+    "maximize": "maximize",
+    "minimize_window": "minimize",
+    "minimize": "minimize",
+    "restore_window": "restore",
+    "restore": "restore",
+    "close_window": "close",
+    "close": "close",
+}
 DESKTOP_TOOL_NAMES = frozenset({
     "desktop_list_targets", "desktop_open_page", "desktop_observe", "desktop_act",
     "desktop_wait", "desktop_request_input",
@@ -57,11 +70,13 @@ DESKTOP_TOOL_NAMES = frozenset({
 
 
 from .desktop_cu.visual_grid import (
+    DEFAULT_IMAGE_FORMAT, DEFAULT_IMAGE_QUALITY, DEFAULT_MAX_IMAGE_EDGE,
     _EMAIL_IN_TITLE_RE, _REDACTED_SENSITIVE_TITLE, _SENSITIVE_WINDOW_HINTS,
     _extract_wh, _is_sensitive_window, _trim_empty_query_targets,
     compute_diff_crop, is_high_risk_control_label, is_im_or_messaging_app,
-    is_sensitive_app_or_title, overlay_coordinate_grid, resolve_normalized_xy,
-    resolve_zoom_crop_bounds,
+    is_sensitive_app_or_title, normalize_screenshot_bytes, overlay_coordinate_grid,
+    remap_bounds_to_window, remap_image_xy_to_window, resolve_image_format,
+    resolve_max_image_edge, resolve_normalized_xy, resolve_zoom_crop_bounds,
 )
 
 # ─────────────────────────── 会话级窗口/控件原始元数据缓存（防提示注入篡改与 HWND 复用） ───────────────────────────
@@ -192,7 +207,130 @@ def _normalize_window_meta_entry(raw: dict | None, target_id: str) -> dict:
         ct = raw.get("processCreateTime")
     if ct is not None and str(ct).strip() != "":
         out["windowCreatedAt"] = ct
+    win_w = int(raw.get("windowWidth") or 0)
+    win_h = int(raw.get("windowHeight") or 0)
+    if win_w <= 0 or win_h <= 0:
+        for cand in (raw.get("windowBounds"), raw.get("bounds"), raw.get("rect"), raw.get("viewport")):
+            cw, ch = _extract_wh(cand)
+            if cw > 0 and ch > 0:
+                win_w = win_w or cw
+                win_h = win_h or ch
+                break
+    if win_w > 0:
+        out["windowWidth"] = win_w
+    if win_h > 0:
+        out["windowHeight"] = win_h
     return out
+
+
+def _extract_capture_scale_meta(res: dict | None, *, capture_mode: str = "") -> dict:
+    """从 Windows/Mac 观测结果提取统一截图缩放元数据（兼容 image 嵌套与顶层字段，不丢弃 Mac pointsPerPixel）。"""
+    if not isinstance(res, dict):
+        return {}
+    img = res.get("image") if isinstance(res.get("image"), dict) else None
+    win_w = int(res.get("windowWidth") or 0)
+    win_h = int(res.get("windowHeight") or 0)
+    if (win_w <= 0 or win_h <= 0) and img is not None:
+        win_w = win_w or int(img.get("windowWidth") or 0)
+        win_h = win_h or int(img.get("windowHeight") or 0)
+    if win_w <= 0 or win_h <= 0:
+        for cand in (res.get("windowBounds"), res.get("bounds"), res.get("viewport"), res.get("rect")):
+            cw, ch = _extract_wh(cand)
+            if cw > 0 and ch > 0:
+                win_w = win_w or cw
+                win_h = win_h or ch
+                break
+
+    img_w = int((img.get("imageWidth") or img.get("width") or 0) if img is not None else (res.get("imageWidth") or 0))
+    img_h = int((img.get("imageHeight") or img.get("height") or 0) if img is not None else (res.get("imageHeight") or 0))
+    raw_scale = res.get("imageScale")
+    if raw_scale is None and img is not None:
+        raw_scale = img.get("imageScale")
+    raw_ppp = res.get("pointsPerPixel")
+    if raw_ppp is None and img is not None:
+        raw_ppp = img.get("pointsPerPixel")
+
+    img_scale: float | None = None
+    pts_per_px: float | None = None
+    try:
+        if raw_scale is not None and float(raw_scale) > 0:
+            img_scale = float(raw_scale)
+    except (TypeError, ValueError):
+        img_scale = None
+    try:
+        if raw_ppp is not None and float(raw_ppp) > 0:
+            pts_per_px = float(raw_ppp)
+    except (TypeError, ValueError):
+        pts_per_px = None
+
+    if img_scale is None and pts_per_px is not None:
+        img_scale = 1.0 / pts_per_px
+    elif pts_per_px is None and img_scale is not None:
+        pts_per_px = 1.0 / img_scale
+    elif img_scale is None and pts_per_px is None and img_w > 0 and win_w > 0 and capture_mode != "region":
+        img_scale = float(img_w) / float(win_w)
+        pts_per_px = float(win_w) / float(img_w)
+
+    out: dict = {}
+    if win_w > 0:
+        out["windowWidth"] = win_w
+    if win_h > 0:
+        out["windowHeight"] = win_h
+    if img_w > 0:
+        out["imageWidth"] = img_w
+    if img_h > 0:
+        out["imageHeight"] = img_h
+    if img_scale is not None:
+        out["imageScale"] = img_scale
+    if pts_per_px is not None:
+        out["pointsPerPixel"] = pts_per_px
+    if img is not None:
+        if img.get("mime"):
+            out["mime"] = str(img["mime"])
+        if img.get("format"):
+            out["format"] = str(img["format"])
+    return out
+
+
+def _cache_window_scale_meta(session_id: str, target_id: str, res: dict | None, *, capture_mode: str = "") -> dict:
+    """把整窗观测的缩放系数写入会话级窗口缓存（局部 region 裁剪不覆盖整窗 scale；窗口尺寸变更自动淘汰旧 scale）。"""
+    scale_meta = _extract_capture_scale_meta(res, capture_mode=capture_mode)
+    if not scale_meta:
+        return _get_cached_window_meta(session_id, target_id)
+    is_region = str(capture_mode or "").strip().lower() == "region"
+    with _SESSION_META_LOCK:
+        if len(_SESSION_WINDOW_META) >= _MAX_CACHED_SESSIONS and session_id not in _SESSION_WINDOW_META:
+            _SESSION_WINDOW_META.pop(next(iter(_SESSION_WINDOW_META)), None)
+        sess_map = _SESSION_WINDOW_META.setdefault(session_id, {})
+        cur = dict(sess_map.get(target_id) or {})
+        new_ww = int(scale_meta.get("windowWidth") or 0)
+        new_wh = int(scale_meta.get("windowHeight") or 0)
+        old_ww = int(cur.get("windowWidth") or 0)
+        old_wh = int(cur.get("windowHeight") or 0)
+        if (new_ww > 0 and old_ww > 0 and new_ww != old_ww) or (new_wh > 0 and old_wh > 0 and new_wh != old_wh):
+            for k in ("imageScale", "pointsPerPixel", "imageWidth", "imageHeight"):
+                cur.pop(k, None)
+        if new_ww > 0:
+            cur["windowWidth"] = new_ww
+        if new_wh > 0:
+            cur["windowHeight"] = new_wh
+        if not is_region and ("imageScale" in scale_meta or "pointsPerPixel" in scale_meta):
+            for k in ("imageScale", "pointsPerPixel", "imageWidth", "imageHeight"):
+                if k in scale_meta:
+                    cur[k] = scale_meta[k]
+        if cur:
+            cur["updatedAt"] = time.time()
+            sess_map[target_id] = cur
+            while len(sess_map) > _MAX_CACHED_WINDOWS_PER_SESSION:
+                sess_map.pop(next(iter(sess_map)), None)
+        return dict(cur)
+
+
+def _evict_cached_window_meta(session_id: str, target_id: str) -> None:
+    with _SESSION_META_LOCK:
+        sess_map = _SESSION_WINDOW_META.get(session_id)
+        if isinstance(sess_map, dict):
+            sess_map.pop(target_id, None)
 
 
 def _cache_window_meta(session_id: str, target_id: str, raw: dict | None, *, replace_on_identity_change: bool = True) -> dict:
@@ -603,6 +741,11 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                     return 0, 0
             except Exception:
                 return 0, 0
+        cached_wm = _get_cached_window_meta(sid, target_id)
+        cw_c = int(cached_wm.get("windowWidth") or 0)
+        ch_c = int(cached_wm.get("windowHeight") or 0)
+        if cw_c > 0 and ch_c > 0:
+            return cw_c, ch_c
         try:
             probe_z = backend.observe(target_id, capture="none", max_nodes=10, should_stop=_call_stop)
             if isinstance(probe_z, dict):
@@ -747,7 +890,9 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                         text_offset: int = 0, max_text_chars: int = 6000,
                         ocr: str = "auto", zoom_scale: float | None = None,
                         coordinate_grid: bool = False, zoom_norm=None,
-                        auto_restore: bool = False):
+                        auto_restore: bool = False,
+                        max_long_edge: int | None = None,
+                        image_format: str | None = None):
         backend = DB.resolve_backend(target_id)
         if backend is None:
             return dict(ok=False, errorCode="unknown_target", error=f"无法识别目标标识：{target_id}，请先调用 desktop_list_targets。")
@@ -807,8 +952,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 if eff_zoom is None:
                     eff_zoom = 2.0
 
-        res = backend.observe(
-            target_id,
+        obs_call_kw: dict = dict(
             capture=eff_capture,
             crop_bounds=eff_crop,
             element_id=element_id,
@@ -819,8 +963,25 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
             zoom_scale=eff_zoom,
             should_stop=_call_stop,
         )
+        if max_long_edge is not None:
+            obs_call_kw["max_long_edge"] = int(max_long_edge)
+        if image_format is not None:
+            obs_call_kw["image_format"] = str(image_format)
+        res = backend.observe(target_id, **obs_call_kw)
         if res.get("ok"):
             updated_meta = _cache_window_meta(sid, target_id, res, replace_on_identity_change=True)
+            _cache_window_scale_meta(sid, target_id, res, capture_mode=eff_capture)
+            scale_meta = _extract_capture_scale_meta(res, capture_mode=eff_capture)
+            if scale_meta.get("windowWidth"):
+                res.setdefault("windowWidth", scale_meta["windowWidth"])
+            if scale_meta.get("windowHeight"):
+                res.setdefault("windowHeight", scale_meta["windowHeight"])
+            img_pre = res.get("image") if isinstance(res.get("image"), dict) else None
+            if img_pre is not None and scale_meta:
+                for k_s in ("imageWidth", "imageHeight", "windowWidth", "windowHeight", "imageScale", "pointsPerPixel", "mime", "format"):
+                    if k_s in scale_meta:
+                        res.setdefault(k_s, scale_meta[k_s])
+                        img_pre.setdefault(k_s, scale_meta[k_s])
             raw_title = str(res.get("title") or updated_meta.get("title") or pre_title or "")
             raw_exe = str(
                 res.get("processExe")
@@ -863,7 +1024,22 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 res["sensitiveWindowWarning"] = "检测到疑似银行、支付、密码管理、证券或系统安全敏感窗口，请注意隐私边界。"
             img = res.get("image") if isinstance(res.get("image"), dict) else None
             if (coordinate_grid or zoom_norm_bounds is not None) and img and img.get("data_url"):
-                img["data_url"] = overlay_coordinate_grid(img["data_url"], step=100, norm_bounds=zoom_norm_bounds)
+                new_url = overlay_coordinate_grid(img["data_url"], step=100, norm_bounds=zoom_norm_bounds)
+                img["data_url"] = new_url
+                if ";base64," in new_url:
+                    try:
+                        hdr_g, b64_g = new_url.split(";base64,", 1)
+                        raw_g = base64.b64decode(b64_g)
+                        img["bytes"] = len(raw_g)
+                        img["hash"] = hashlib.sha256(raw_g).hexdigest()
+                        if hdr_g.startswith("data:"):
+                            g_mime = hdr_g[5:]
+                            img["mime"] = g_mime
+                            img["format"] = g_mime.split("/", 1)[-1].upper()
+                            res["mime"] = g_mime
+                            res["format"] = img["format"]
+                    except Exception:
+                        pass
                 res["coordinateGrid"] = {
                     "scale": 1000,
                     "normBounds": ([int(round(v)) for v in zoom_norm_bounds] if zoom_norm_bounds is not None else [0, 0, 1000, 1000]),
@@ -915,6 +1091,8 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
     def desktop_act(target_id: str, action: str = "", snapshot_version: str = "",
                     element_id: str = "", aid: str = "", name: str = "", value: str = "",
                     x: int | None = None, y: int | None = None,
+                    width: int | None = None, height: int | None = None,
+                    coord_space: str = "auto",
                     norm_x: int | None = None, norm_y: int | None = None,
                     from_xy=None, to_xy=None, from_norm=None, to_norm=None,
                     text: str = "", type_text: str = "",
@@ -940,6 +1118,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
             return dict(ok=False, errorCode="unknown_target", error=f"无法识别目标标识：{target_id}")
 
         action_l = str(action or "").strip().lower()
+        is_mac_target = str(target_id or "").lower().startswith("mac:") or backend.name == "mac_host_desktop"
         win_meta = _resolve_window_meta(sid, backend, target_id)
         target_title = str(win_meta.get("title") or "")
         target_exe = str(win_meta.get("exe") or win_meta.get("processExe") or win_meta.get("appName") or "")
@@ -952,29 +1131,84 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
         )
         scope_target = _build_session_scope_target(target_id, backend, win_meta)
 
-        # 最小化窗口主动还原（不侵占键鼠输入，适用于用户明确要求操作处于最小化态的微信/桌面窗口）
-        if action_l == "restore":
-            PERM.authorize(
-                dict(
-                    kind="desktop-act",
-                    tool="desktop_act",
-                    action="restore",
-                    target=target_id,
-                    isolatedInput=bool(backend.isolated_input),
-                    sensitiveWindow=bool(is_sensitive_win),
-                    label=highlight_label or f"还原最小化窗口 {target_title or target_id}",
-                    **({"targetTitle": target_title[:160]} if target_title else {}),
-                    **({"targetApp": target_app[:120]} if target_app else {}),
+        # 统一窗口管理原语（move/resize/maximize/minimize/restore/close，不侵占键鼠、不写快照缓存）；
+        # 其中 close / close_window 属于不可逆高风险动作，必须始终交由人工确认（禁止自动放行或沿用会话白名单）。
+        win_mgmt_action = WINDOW_MANAGE_ACTION_MAP.get(action_l, "")
+        if (
+            not win_mgmt_action
+            and action_l == "move"
+            and not input_steps
+            and norm_x is None
+            and norm_y is None
+            and not backend.isolated_input
+        ):
+            win_mgmt_action = "move"
+        if win_mgmt_action:
+            is_close_action = win_mgmt_action == "close"
+            mgmt_auth_payload = dict(
+                kind="desktop-act",
+                tool="desktop_act",
+                action=action_l,
+                target=target_id,
+                isolatedInput=bool(backend.isolated_input),
+                sensitiveWindow=bool(is_sensitive_win),
+                highRiskControl=bool(is_close_action),
+                label=highlight_label or (
+                    f"关闭窗口 {target_title or target_id}"
+                    if is_close_action
+                    else f"窗口管理（{win_mgmt_action}） {target_title or target_id}"
                 ),
-                session_scope=dict(
-                    kind="desktop-act-sensitive" if is_sensitive_win else "desktop-act",
-                    target=scope_target,
-                    label=f"本会话允许还原并操作 {target_title or target_id}",
-                ),
+                **({"controlName": "关闭窗口"} if is_close_action else {}),
+                **({"targetTitle": target_title[:160]} if target_title else {}),
+                **({"targetApp": target_app[:120]} if target_app else {}),
             )
-            if hasattr(backend, "restore_window"):
-                return backend.restore_window(target_id, should_stop=_call_stop)
-            return dict(ok=True, status="not_needed", action="restore", inputOccupied=False, isolatedInput=bool(backend.isolated_input))
+            if is_close_action:
+                PERM.authorize(mgmt_auth_payload, human_only=True)
+            else:
+                PERM.authorize(
+                    mgmt_auth_payload,
+                    session_scope=dict(
+                        kind="desktop-act-sensitive" if is_sensitive_win else "desktop-act",
+                        target=scope_target,
+                        label=f"本会话允许管理并操作 {target_title or target_id}",
+                    ),
+                )
+            has_custom_manage = (
+                hasattr(backend, "manage_window")
+                and getattr(type(backend), "manage_window", None) is not DB.DesktopBackend.manage_window
+            )
+            if win_mgmt_action == "restore" and not has_custom_manage:
+                if hasattr(backend, "restore_window"):
+                    mgmt_res = backend.restore_window(target_id, should_stop=_call_stop)
+                else:
+                    mgmt_res = dict(ok=True, status="not_needed", action="restore", inputOccupied=False, isolatedInput=bool(backend.isolated_input))
+            elif hasattr(backend, "manage_window"):
+                mgmt_res = backend.manage_window(
+                    target_id,
+                    win_mgmt_action,
+                    x=x,
+                    y=y,
+                    width=width,
+                    height=height,
+                    should_stop=_call_stop,
+                )
+            else:
+                mgmt_res = dict(
+                    ok=False,
+                    errorCode="unsupported_window_management",
+                    action=win_mgmt_action,
+                    targetId=target_id,
+                    inputOccupied=False,
+                    isolatedInput=bool(backend.isolated_input),
+                    error=f"后端 {backend.name} 不支持窗口管理操作：{win_mgmt_action}",
+                )
+            if isinstance(mgmt_res, dict) and mgmt_res.get("ok"):
+                if is_close_action:
+                    clear_focus(session.dir, close_elevated=False)
+                    _evict_cached_window_meta(sid, target_id)
+                elif mgmt_res.get("rect") or mgmt_res.get("bounds"):
+                    _cache_window_scale_meta(sid, target_id, mgmt_res, capture_mode="none")
+            return mgmt_res
         if auto_restore and hasattr(backend, "restore_window"):
             try:
                 backend.restore_window(target_id, should_stop=_call_stop)
@@ -986,11 +1220,15 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
         obs_after_l = str(observe_after or "none").strip().lower()
         if obs_after_l not in {"none", "diff", "region", "window"}:
             obs_after_l = "none"
+        coord_space_l = str(coord_space or "auto").strip().lower()
+        if coord_space_l not in {"auto", "image", "window"}:
+            coord_space_l = "auto"
 
-        # 统一动作别名（零工具数膨胀，打通桌面与内置浏览器命名差异）
+        # 统一动作别名（零工具数膨胀，打通桌面与内置浏览器命名差异；Mac 目标直通 paste_text）
         if action_l == "paste_text":
-            action_l = "type_text"
             in_method_l = "paste"
+            if not is_mac_target:
+                action_l = "type_text"
         elif action_l == "context_menu":
             if (text or anchor_text) and x is None and y is None and norm_x is None and norm_y is None:
                 action_l = "right_click_text"
@@ -1004,25 +1242,73 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
         # 聊天/消息代发草稿护栏：draft_only=True 时强制禁止按回车发送，仅粘贴并读回核对后交人确认
         effective_press_enter = False if draft_only else bool(press_enter)
 
-        # Computer Use 2.0/2.5 归一化坐标 (0-1000) 解析：同时兼容 dict({w,h}/{width,height}) 与 list([x,y,w,h])
+        # Computer Use 2.0/2.5 归一化坐标 (0-1000) 解析 + 规范化截图坐标自动回映射（杜绝双重缩放）
         def _target_size_wh() -> tuple[int, int]:
             return _probe_target_wh(backend, target_id)
 
+        def _has_non_unit_scale() -> bool:
+            sc = win_meta.get("imageScale")
+            ppp = win_meta.get("pointsPerPixel")
+            try:
+                if sc is not None and float(sc) > 0 and abs(float(sc) - 1.0) >= 1e-6:
+                    return True
+                if ppp is not None and float(ppp) > 0 and abs(float(ppp) - 1.0) >= 1e-6:
+                    return True
+            except (TypeError, ValueError):
+                pass
+            return False
+
+        def _should_remap_pixel(step_coord_space: str = "") -> bool:
+            if not relative_to_window:
+                return False
+            cs = (step_coord_space or coord_space_l or "auto").strip().lower()
+            if cs == "window":
+                return False
+            return _has_non_unit_scale()
+
+        def _remap_pixel_xy(px, py) -> tuple[int, int]:
+            return remap_image_xy_to_window(
+                px,
+                py,
+                image_scale=win_meta.get("imageScale"),
+                points_per_pixel=win_meta.get("pointsPerPixel"),
+                image_width=int(win_meta.get("imageWidth") or 0),
+                image_height=int(win_meta.get("imageHeight") or 0),
+                window_width=int(win_meta.get("windowWidth") or 0),
+                window_height=int(win_meta.get("windowHeight") or 0),
+            )
+
+        xy_from_norm = False
+        from_from_norm = False
+        to_from_norm = False
         if (x is None or y is None) and norm_x is not None and norm_y is not None:
             tw, th = _target_size_wh()
             resolved_xy = resolve_normalized_xy(norm_x, norm_y, tw, th)
             if resolved_xy is not None:
                 x, y = resolved_xy
+                xy_from_norm = True
+        elif x is not None and y is not None and _should_remap_pixel():
+            x, y = _remap_pixel_xy(x, y)
+
         if from_xy is None and isinstance(from_norm, (list, tuple)) and len(from_norm) == 2:
             tw_f, th_f = _target_size_wh()
             r_from = resolve_normalized_xy(from_norm[0], from_norm[1], tw_f, th_f)
             if r_from is not None:
                 from_xy = [r_from[0], r_from[1]]
+                from_from_norm = True
+        elif isinstance(from_xy, (list, tuple)) and len(from_xy) == 2 and _should_remap_pixel():
+            fx_r, fy_r = _remap_pixel_xy(from_xy[0], from_xy[1])
+            from_xy = [fx_r, fy_r]
+
         if to_xy is None and isinstance(to_norm, (list, tuple)) and len(to_norm) == 2:
             tw_t, th_t = _target_size_wh()
             r_to = resolve_normalized_xy(to_norm[0], to_norm[1], tw_t, th_t)
             if r_to is not None:
                 to_xy = [r_to[0], r_to[1]]
+                to_from_norm = True
+        elif isinstance(to_xy, (list, tuple)) and len(to_xy) == 2 and _should_remap_pixel():
+            tx_r, ty_r = _remap_pixel_xy(to_xy[0], to_xy[1])
+            to_xy = [tx_r, ty_r]
 
         # Skydive 风格「无侵入屏幕引导标注」：只画高亮框与引导气泡指路，绝不抢焦点/键鼠、零误触风险
         if action_l == "annotate":
@@ -1097,7 +1383,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
             )
 
         eff_verify_before_enter = (
-            bool((effective_press_enter or draft_only) and (type_text or (action_l == "type_text" and text)))
+            bool((effective_press_enter or draft_only) and (type_text or (action_l in {"type_text", "paste_text"} and text)))
             if verify_before_enter is None
             else bool(verify_before_enter)
         )
@@ -1110,31 +1396,66 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                     normed_steps.append(st_raw)
                     continue
                 st_copy = dict(st_raw)
+                st_cs = str(st_copy.pop("coord_space", "") or "").strip().lower()
                 st_act = str(st_copy.get("action") or st_copy.get("type") or "").strip().lower()
                 if draft_only and st_act in {"keypress", "press_key", "hotkey"} and str(st_copy.get("key") or st_copy.get("keys") or "").strip().lower() in {"enter", "return"}:
                     continue
+                st_xy_from_norm = False
                 if st_copy.get("x") is None and st_copy.get("norm_x") is not None and st_copy.get("norm_y") is not None:
                     if tw_s <= 0:
                         tw_s, th_s = _target_size_wh()
                     rxy = resolve_normalized_xy(st_copy.get("norm_x"), st_copy.get("norm_y"), tw_s, th_s)
                     if rxy is not None:
                         st_copy["x"], st_copy["y"] = rxy
+                        st_xy_from_norm = True
+                elif st_copy.get("x") is not None and st_copy.get("y") is not None and _should_remap_pixel(st_cs):
+                    st_copy["x"], st_copy["y"] = _remap_pixel_xy(st_copy["x"], st_copy["y"])
+
+                st_from_from_norm = False
                 if st_copy.get("from") is None and isinstance(st_copy.get("from_norm"), (list, tuple)) and len(st_copy["from_norm"]) == 2:
                     if tw_s <= 0:
                         tw_s, th_s = _target_size_wh()
                     rf = resolve_normalized_xy(st_copy["from_norm"][0], st_copy["from_norm"][1], tw_s, th_s)
                     if rf is not None:
                         st_copy["from"] = [rf[0], rf[1]]
+                        st_from_from_norm = True
+                elif isinstance(st_copy.get("from"), (list, tuple)) and len(st_copy["from"]) == 2 and _should_remap_pixel(st_cs):
+                    rfx, rfy = _remap_pixel_xy(st_copy["from"][0], st_copy["from"][1])
+                    st_copy["from"] = [rfx, rfy]
+                elif st_copy.get("from_x") is not None and st_copy.get("from_y") is not None and _should_remap_pixel(st_cs):
+                    st_copy["from_x"], st_copy["from_y"] = _remap_pixel_xy(st_copy["from_x"], st_copy["from_y"])
+
+                st_to_from_norm = False
                 if st_copy.get("to") is None and isinstance(st_copy.get("to_norm"), (list, tuple)) and len(st_copy["to_norm"]) == 2:
                     if tw_s <= 0:
                         tw_s, th_s = _target_size_wh()
                     rt = resolve_normalized_xy(st_copy["to_norm"][0], st_copy["to_norm"][1], tw_s, th_s)
                     if rt is not None:
                         st_copy["to"] = [rt[0], rt[1]]
+                        st_to_from_norm = True
+                elif isinstance(st_copy.get("to"), (list, tuple)) and len(st_copy["to"]) == 2 and _should_remap_pixel(st_cs):
+                    rtx, rty = _remap_pixel_xy(st_copy["to"][0], st_copy["to"][1])
+                    st_copy["to"] = [rtx, rty]
+                elif st_copy.get("to_x") is not None and st_copy.get("to_y") is not None and _should_remap_pixel(st_cs):
+                    st_copy["to_x"], st_copy["to_y"] = _remap_pixel_xy(st_copy["to_x"], st_copy["to_y"])
+
+                if st_act == "verify_input_text":
+                    if snapshot_version and not st_copy.get("snapshot_version"):
+                        st_copy["snapshot_version"] = str(snapshot_version)
+                    if element_id and not st_copy.get("element_id"):
+                        st_copy["element_id"] = str(element_id)
+
                 normed_steps.append(st_copy)
                 if st_act == "paste_text" and (bool(st_copy.get("verify", False)) or draft_only) and st_copy.get("text"):
                     normed_steps.append({"action": "wait_ms", "ms": 70})
-                    normed_steps.append({"action": "verify_input_text", "expected": str(st_copy["text"])})
+                    v_step: dict = {"action": "verify_input_text", "expected": str(st_copy["text"])}
+                    v_eid = str(st_copy.get("element_id") or element_id or "")
+                    v_snap = str(st_copy.get("snapshot_version") or snapshot_version or "")
+                    if v_eid:
+                        v_step["element_id"] = v_eid
+                    if v_snap:
+                        v_step["snapshot_version"] = v_snap
+                    normed_steps.append(v_step)
             steps = normed_steps
         if steps is None and action_l in RAW_INPUT_ACTIONS:
             norm_step_action = "keypress" if action_l in {"press_key", "hotkey"} else action_l
@@ -1149,12 +1470,12 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 step["from"] = [int(from_xy[0]), int(from_xy[1])]
             if isinstance(to_xy, list) and len(to_xy) == 2:
                 step["to"] = [int(to_xy[0]), int(to_xy[1])]
-            eff_text = text or (type_text if norm_step_action == "type_text" else "")
+            eff_text = text or (type_text if norm_step_action in {"type_text", "paste_text"} else "")
             if eff_text:
                 step["text"] = str(eff_text)
                 if norm_step_action == "type_text" and in_method_l != "auto":
                     step["input_method"] = in_method_l
-            if norm_step_action == "type_text" and select_all:
+            if norm_step_action in {"type_text", "paste_text"} and select_all:
                 step["select_all"] = True
             if key:
                 step["key"] = str(key)
@@ -1174,19 +1495,32 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 if select_all:
                     steps.append({"action": "keypress", "key": "cmd+a" if backend.name == "mac_host_desktop" else "ctrl+a"})
                 if type_text:
-                    t_step: dict = {"action": "type_text", "text": str(type_text)}
-                    if in_method_l != "auto":
-                        t_step["input_method"] = in_method_l
+                    if is_mac_target and in_method_l == "paste":
+                        t_step = {"action": "paste_text", "text": str(type_text)}
+                    else:
+                        t_step = {"action": "type_text", "text": str(type_text)}
+                        if in_method_l != "auto":
+                            t_step["input_method"] = in_method_l
                     steps.append(t_step)
                 if eff_verify_before_enter and type_text and (effective_press_enter or draft_only):
                     steps.append({"action": "wait_ms", "ms": 80})
-                    steps.append({"action": "verify_input_text", "expected": str(type_text), **({"element_id": str(element_id)} if element_id else {})})
+                    steps.append({
+                        "action": "verify_input_text",
+                        "expected": str(type_text),
+                        **({"element_id": str(element_id)} if element_id else {}),
+                        **({"snapshot_version": str(snapshot_version)} if snapshot_version else {}),
+                    })
                 if effective_press_enter:
                     steps.append({"action": "keypress", "key": "enter", **({"element_id": str(element_id)} if element_id else {})})
-            elif norm_step_action == "type_text" and (effective_press_enter or draft_only):
+            elif norm_step_action in {"type_text", "paste_text"} and (effective_press_enter or draft_only):
                 if eff_verify_before_enter and eff_text:
                     steps.append({"action": "wait_ms", "ms": 80})
-                    steps.append({"action": "verify_input_text", "expected": str(eff_text), **({"element_id": str(element_id)} if element_id else {})})
+                    steps.append({
+                        "action": "verify_input_text",
+                        "expected": str(eff_text),
+                        **({"element_id": str(element_id)} if element_id else {}),
+                        **({"snapshot_version": str(snapshot_version)} if snapshot_version else {}),
+                    })
                 if effective_press_enter:
                     steps.append({"action": "keypress", "key": "enter", **({"element_id": str(element_id)} if element_id else {})})
 
@@ -1330,22 +1664,35 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 skip_backend_call=(backend.name in {"host_desktop", "mac_host_desktop"}),
             )
 
-        def _grab_diff_frame() -> str | None:
+        def _grab_diff_frame() -> tuple[str | None, tuple[int, int]]:
             try:
                 if hasattr(backend, "capture_monitor_frame"):
                     fm = backend.capture_monitor_frame(target_id, max_width=1280)
                     if isinstance(fm, dict) and fm.get("ok") and (fm.get("data_url") or fm.get("dataUrl")):
-                        return str(fm.get("data_url") or fm.get("dataUrl"))
+                        ww, wh = _extract_wh(fm.get("windowBounds"))
+                        if ww <= 0 or wh <= 0:
+                            ww, wh = _extract_wh(fm.get("bounds"))
+                        if (ww <= 0 or wh <= 0) and fm.get("windowWidth") and fm.get("windowHeight"):
+                            ww, wh = int(fm["windowWidth"]), int(fm["windowHeight"])
+                        return str(fm.get("data_url") or fm.get("dataUrl")), (ww, wh)
                 obs_f = backend.observe(target_id, capture="window", ocr="off", max_nodes=10, should_stop=_call_stop)
                 if isinstance(obs_f, dict) and obs_f.get("ok"):
                     im_f = obs_f.get("image")
                     if isinstance(im_f, dict) and im_f.get("data_url"):
-                        return str(im_f["data_url"])
+                        ww, wh = _extract_wh(obs_f.get("windowBounds"))
+                        if ww <= 0 or wh <= 0:
+                            ww, wh = _extract_wh(obs_f.get("bounds"))
+                        if (ww <= 0 or wh <= 0) and obs_f.get("windowWidth") and obs_f.get("windowHeight"):
+                            ww, wh = int(obs_f["windowWidth"]), int(obs_f["windowHeight"])
+                        return str(im_f["data_url"]), (ww, wh)
             except Exception:
                 pass
-            return None
+            return None, (0, 0)
 
-        pre_diff_frame_url: str | None = _grab_diff_frame() if (obs_after_l == "diff" and not _call_stop()) else None
+        pre_diff_frame_url: str | None = None
+        pre_diff_win_wh: tuple[int, int] = (0, 0)
+        if obs_after_l == "diff" and not _call_stop():
+            pre_diff_frame_url, pre_diff_win_wh = _grab_diff_frame()
 
         coop_status_file = _coop_status_path(session.dir) if uses_host_input else None
         try:
@@ -1398,9 +1745,28 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
             post_img_data_url: str | None = None
             if obs_after_l == "diff" and not _call_stop():
                 time.sleep(0.12)
-                post_diff_frame_url = _grab_diff_frame()
+                post_diff_frame_url, post_diff_win_wh = _grab_diff_frame()
                 if pre_diff_frame_url and post_diff_frame_url:
-                    diff_res = compute_diff_crop(pre_diff_frame_url, post_diff_frame_url, coordinate_grid=True)
+                    real_wh = post_diff_win_wh if (post_diff_win_wh[0] > 0 and post_diff_win_wh[1] > 0) else pre_diff_win_wh
+                    if real_wh[0] <= 0 or real_wh[1] <= 0:
+                        for cand_b in (res.get("windowBounds"), res.get("bounds"), res.get("viewport")):
+                            rw, rh = _extract_wh(cand_b)
+                            if rw > 0 and rh > 0:
+                                real_wh = (rw, rh)
+                                break
+                    if real_wh[0] <= 0 or real_wh[1] <= 0:
+                        mw = int(win_meta.get("windowWidth") or 0)
+                        mh = int(win_meta.get("windowHeight") or 0)
+                        if mw > 0 and mh > 0:
+                            real_wh = (mw, mh)
+                    if real_wh[0] <= 0 or real_wh[1] <= 0:
+                        real_wh = _target_size_wh()
+                    diff_res = compute_diff_crop(
+                        pre_diff_frame_url,
+                        post_diff_frame_url,
+                        coordinate_grid=True,
+                        window_size=(real_wh if (real_wh[0] > 0 and real_wh[1] > 0) else None),
+                    )
                     if diff_res.get("ok"):
                         res["diffObservation"] = {
                             "changed": bool(diff_res.get("changed")),
@@ -1408,6 +1774,8 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                             "diffBounds": diff_res.get("diffBounds"),
                             "diffNormBounds": diff_res.get("diffNormBounds"),
                             "savedAreaPercent": diff_res.get("savedAreaPercent"),
+                            **({"frameDiffBounds": diff_res["frameDiffBounds"]} if diff_res.get("frameDiffBounds") else {}),
+                            **({"windowWidth": diff_res["windowWidth"], "windowHeight": diff_res["windowHeight"]} if diff_res.get("windowWidth") and diff_res.get("windowHeight") else {}),
                             **({"note": "动作执行后窗口画面未发生变化（未上传截图以节省 Token）。"} if not diff_res.get("changed") else {}),
                         }
                         if diff_res.get("changed") and diff_res.get("data_url"):
@@ -1451,6 +1819,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                         should_stop=_call_stop,
                     )
                     if isinstance(post_obs, dict) and post_obs.get("ok"):
+                        _cache_window_scale_meta(sid, target_id, post_obs, capture_mode=obs_after_l)
                         post_img = post_obs.pop("image", None)
                         if isinstance(post_img, dict) and post_img.get("data_url"):
                             res["image"] = post_img
@@ -1721,6 +2090,8 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                     coordinate_grid=dict(type="boolean", description="可选：是否在截图上叠加 0-1000 半透明归一化坐标网格，供视觉模型直接通过 desktop_act(norm_x, norm_y) 精准点击微信/Electron 等自绘界面"),
                     zoom_norm=dict(type="array", items=dict(type="integer"), minItems=2, maxItems=3, description="可选：局部高清放大精校 [norm_x, norm_y]（可选第 3 项半径 40-450，默认 140），自动围绕该点防贴边裁切并 2x 放大，网格仍保留原整窗真实 0-1000 坐标"),
                     auto_restore=dict(type="boolean", description="可选：若目标桌面窗口处于最小化状态，是否在观测前自动还原显示（SW_RESTORE）"),
+                    max_long_edge=dict(type="integer", minimum=0, maximum=4096, description="可选：截图长边像素上限（默认 1568；传 0 禁用下采样）"),
+                    image_format=dict(type="string", enum=["jpeg", "webp", "png"], description="可选：截图规范化编码格式（默认 jpeg，可选 webp 或 png）"),
                 ),
                 required=["target_id"],
                 additionalProperties=False,
@@ -1742,7 +2113,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 type="object",
                 properties=dict(
                     target_id=dict(type="string", minLength=1),
-                    action=dict(type="string", description="单步或复合动作名：invoke/select/set_value/toggle/expand/collapse/scroll/navigate/restore/click_text/double_click_text/right_click_text/context_menu/scroll_read/scroll_until/move/click_at/double_click/right_click/drag/scroll_at/type_text/paste_text/keypress/wait_ms/sequence/batch/annotate"),
+                    action=dict(type="string", description="单步或复合动作名：invoke/select/set_value/toggle/expand/collapse/scroll/navigate/move_window/resize_window/resize/maximize_window/maximize/minimize_window/minimize/restore_window/restore/close_window/close/click_text/double_click_text/right_click_text/context_menu/scroll_read/scroll_until/move/click_at/double_click/right_click/drag/scroll_at/type_text/paste_text/keypress/wait_ms/sequence/batch/annotate"),
                     snapshot_version=dict(type="string", description="上次 desktop_observe 的 snapshotVersion；传入后窗口尺寸变化将自动作废旧坐标点击"),
                     element_id=dict(type="string"),
                     aid=dict(type="string"),
@@ -1750,6 +2121,9 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                     value=dict(type="string"),
                     x=dict(type="integer"),
                     y=dict(type="integer"),
+                    width=dict(type="integer", minimum=1, description="可选：resize / resize_window 目标窗口宽度"),
+                    height=dict(type="integer", minimum=1, description="可选：resize / resize_window 目标窗口高度"),
+                    coord_space=dict(type="string", enum=["auto", "image", "window"], description="可选：像素坐标系。auto（默认）会在目标存在规范化截图缩放时自动将截图坐标换回真实窗口坐标；window 表示调用方已传入真实窗口像素坐标"),
                     norm_x=dict(type="integer", minimum=0, maximum=1000, description="可选：0-1000 归一化横坐标（配合 desktop_observe(coordinate_grid=true) 使用，自动按当前窗口宽度折算像素，不依赖 OCR）"),
                     norm_y=dict(type="integer", minimum=0, maximum=1000, description="可选：0-1000 归一化纵坐标（0-1000，自动按当前窗口高度折算像素）"),
                     from_xy=dict(type="array", items=dict(type="integer"), minItems=2, maxItems=2),

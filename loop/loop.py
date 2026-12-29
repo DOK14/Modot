@@ -718,6 +718,10 @@ def _publish_run_end(session, outcome, *, run_id, task, messages, actions,
                         end_extra["runUsage"] = run_usage
                 except Exception:
                     pass
+            if "budgetExceeded" in outcome:
+                end_extra["budgetExceeded"] = outcome["budgetExceeded"]
+            if "budgetUsage" in outcome:
+                end_extra["budgetUsage"] = outcome["budgetUsage"]
             session.emit("end", run_id=run_id, status=status, turns=turns, why=why or "", **end_extra)
         except Exception as error:
             record("session_save_failed", error="%s: %s" % (type(error).__name__, error))
@@ -780,7 +784,10 @@ def run(task: str, provider, registry, verify, *,
         compact_at: int = 0, compact_cfg: dict | None = None,
         ctx_limit: int = 0, task_message=None,
         executor_only=False, execution_core=None, system_fragments=None,
-        input_images=(), submission_message=None, submission_attachments=()) -> dict:
+        input_images=(), submission_message=None, submission_attachments=(),
+        session_budget: dict | None = None,
+        scheduled_budget: dict | None = None,
+        subagent_budget: dict | None = None) -> dict:
     """跑一轮。返回结果 dict，不抛异常（除非 provider 自己炸）。
 
     session（可选）
@@ -910,9 +917,67 @@ def run(task: str, provider, registry, verify, *,
         return row
 
     from .completion_review import CompletionReview, ReviewLimit, actionable, closing_text
-    from . import project_delivery, project_task_view
+    from . import cost as _COST, project_delivery, project_task_view
     project_owner = Path(session.dir).name if executor_only and execution_core and session else None
     usage_start_offset = 0 if resume_msgs else int(getattr(session, "_size", 0) or 0)
+    _session_id = Path(session.dir).name if getattr(session, "dir", None) else ""
+
+    def _resolve_initial_budgets() -> dict[str, dict | None]:
+        sess_b = _COST.normalize_budget(session_budget)
+        if sess_b is None and session is not None:
+            sess_b = _COST.get_session_budget(session)
+        sched_b = _COST.normalize_budget(scheduled_budget)
+        if sched_b is None and session is not None:
+            sched_b = _COST.normalize_budget(getattr(session, "scheduled_budget", None))
+        if sched_b is None and _session_id:
+            try:
+                from . import scheduled_tasks as _SCHED
+                sched_b = _SCHED.effective_scheduled_budget(_session_id, run_id=_run_id)
+            except Exception:
+                sched_b = None
+        sub_b = _COST.normalize_budget(subagent_budget)
+        if sub_b is None and session is not None:
+            sub_b = _COST.normalize_budget(getattr(session, "subagent_budget", None))
+        if sub_b is None and _session_id:
+            _del_id = None
+            if getattr(session, "dir", None):
+                try:
+                    _cfg_path = Path(session.dir) / "execution-runs" / (_run_id + ".json")
+                    if _cfg_path.is_file():
+                        _cfg_doc = json.loads(_cfg_path.read_text(encoding="utf-8"))
+                        if isinstance(_cfg_doc, dict) and isinstance(_cfg_doc.get("config"), dict):
+                            _del_id = _cfg_doc["config"].get("delegationId")
+                except (OSError, ValueError):
+                    pass
+            try:
+                from . import delegations as _DELEGATIONS
+                sub_b = _DELEGATIONS.effective_subagent_budget(_session_id, delegation_id=_del_id)
+            except Exception:
+                sub_b = None
+        return {
+            "session": sess_b,
+            "scheduled_task": sched_b,
+            "subagent": sub_b,
+        }
+
+    _base_budgets = _resolve_initial_budgets()
+    _has_budgets = any(_base_budgets.values())
+    _effective_budgets = {k: (dict(v) if v else None) for k, v in _base_budgets.items()}
+    _run_llm_events: list[dict] = []
+    _prior_session_llm_events: list[dict] = []
+    if _has_budgets and _base_budgets.get("session") is not None and getattr(session, "dir", None):
+        try:
+            _prior_session_llm_events = [
+                ev for ev in _COST._events(Path(session.dir))
+                if _COST._is_llm_event(ev)
+            ]
+        except Exception:
+            _prior_session_llm_events = []
+    _budget_warned: set[tuple[str, str]] = set()
+    _budget_halted = False
+    _budget_breaches: list[dict] = []
+    _budget_approved_count = 0
+    _partial_texts: list[str] = []
     hold_text = False
     tool_text_retries = 0
     length_continued = False
@@ -1228,6 +1293,14 @@ def run(task: str, provider, registry, verify, *,
                 rec("completion_review", status="unconfirmed", reason="ledger_unavailable")
         rec('role_phase',attempt_id=_execution_attempt_id,role='executor',state={'success':'completed','paused':'paused','needs_human':'waiting_human'}.get(st,'failed'),reason=why or st)
         outcome = dict(status=st, turns=turns, why=why, final=final, verify=last_verify)
+        if _has_budgets:
+            _cur_usage = _COST.summarize_usage_cost(_run_llm_events, model=_active_model())
+            outcome["budgetExceeded"] = bool(_budget_halted)
+            outcome["budgetUsage"] = _cur_usage
+            if _budget_breaches:
+                outcome["budgetBreaches"] = list(_budget_breaches)
+            if _budget_approved_count > 0:
+                outcome["budgetApproved"] = True
         _publish_run_end(
             session, outcome, run_id=_run_id, task=task, messages=msgs, actions=actions,
             execution_core=execution_core, record=rec, model_name=_active_model(),
@@ -1652,8 +1725,162 @@ def run(task: str, provider, registry, verify, *,
                           "tool": registry.get(name)})
         return jobs
 
+    def _enforce_budgets(turn, *, pending_reply=None):
+        """检查三级预算（会话 / 定时任务 / 子代理）；超限时发事件并强制人工审批，批准后抬升本轮水位，拒绝则干净停轮并保留已产出内容。"""
+        nonlocal final, _budget_halted, _budget_breaches, _budget_approved_count
+        if not _has_budgets:
+            return None
+        model_hint = _active_model(pending_reply)
+        run_usage = _COST.summarize_usage_cost(_run_llm_events, model=model_hint)
+        if _prior_session_llm_events:
+            session_usage = _COST.summarize_usage_cost(
+                _prior_session_llm_events + _run_llm_events, model=model_hint
+            )
+        else:
+            session_usage = run_usage
+        scope_usages = {
+            "session": session_usage,
+            "scheduled_task": run_usage,
+            "subagent": run_usage,
+        }
+        evaluation = _COST.evaluate_budgets(
+            run_usage,
+            session_budget=_effective_budgets.get("session"),
+            scheduled_budget=_effective_budgets.get("scheduled_task"),
+            subagent_budget=_effective_budgets.get("subagent"),
+            scope_usages=scope_usages,
+        )
+        for warn in evaluation["warnings"]:
+            wkey = (warn["scope"], warn["metric"])
+            if wkey not in _budget_warned:
+                _budget_warned.add(wkey)
+                rec("budget_warning", turn=turn, **warn, sessionId=_session_id)
+        if not evaluation["exceeded"]:
+            return None
+
+        breaches = evaluation["breaches"]
+        primary = breaches[0]
+        p_scope = primary["scope"]
+        p_usage = scope_usages.get(p_scope) or evaluation["usage"]
+        p_budget = _effective_budgets.get(p_scope) or {}
+        limit_tokens = p_budget.get("maxTokens")
+        limit_cost = p_budget.get("maxCostUsd")
+        used_tokens = int(p_usage["totalTokens"])
+        used_cost = float(p_usage["costUsd"])
+
+        rec(
+            "budget_exceeded",
+            turn=turn,
+            scope=p_scope,
+            metric=primary["metric"],
+            usedTokens=used_tokens,
+            limitTokens=limit_tokens,
+            usedCostUsd=used_cost,
+            limitCostUsd=limit_cost,
+            breaches=breaches,
+            usage=p_usage,
+            sessionId=_session_id,
+        )
+        action_payload = dict(
+            kind="budget-limit-exceeded",
+            scope=p_scope,
+            metric=primary["metric"],
+            usedTokens=used_tokens,
+            limitTokens=limit_tokens,
+            usedCostUsd=used_cost,
+            limitCostUsd=limit_cost,
+            breaches=breaches,
+            sessionId=_session_id,
+            turn=turn,
+            model=model_hint,
+        )
+
+        from . import permissions as _PERM
+        _prev_stop = _TOOLS.set_stop(
+            lambda: bool((_stop_step and _stop_step()) or (should_stop and should_stop()))
+        )
+        try:
+            grant_id = _PERM.authorize(action_payload, human_only=True)
+        except (Problem, PermissionError) as perm_err:
+            _budget_halted = True
+            _budget_breaches = list(breaches)
+            parts = list(_partial_texts)
+            if continuation is not None:
+                cont_txt = _join_continuation(getattr(pending_reply, "text", "") or "").strip()
+                if cont_txt and cont_txt not in parts:
+                    parts.append(cont_txt)
+            else:
+                cur_txt = (getattr(pending_reply, "text", "") or "").strip()
+                if cur_txt:
+                    if cur_txt not in parts:
+                        parts.append(cur_txt)
+                    rec(
+                        "say",
+                        role="executor",
+                        turn=turn,
+                        text=cur_txt[:20000],
+                        roleSummary=True,
+                        attempt_id=_execution_attempt_id,
+                        **({"model": model_hint} if model_hint else {}),
+                    )
+                    msgs.append(Msg("assistant", content=cur_txt))
+            if final and final.strip() and final.strip() not in parts:
+                parts.append(final.strip())
+            final = "\n\n".join(parts)
+
+            scope_labels = {
+                "session": "会话预算",
+                "scheduled_task": "定时任务预算",
+                "subagent": "子代理预算",
+            }
+            scope_zh = scope_labels.get(p_scope, "运行预算")
+            if primary["metric"] == "tokens":
+                detail_zh = f"已用 {used_tokens} / 上限 {limit_tokens} tokens"
+            else:
+                detail_zh = f"已用 ${used_cost:.6g} / 上限 ${limit_cost:.6g} USD"
+            err_msg = getattr(perm_err, "message", str(perm_err))
+            why = f"已达到{scope_zh}上限（{detail_zh}），未获继续批准（{err_msg}），已暂停并保留当前输出"
+            rec(
+                "budget_halted",
+                turn=turn,
+                scope=p_scope,
+                metric=primary["metric"],
+                code=getattr(perm_err, "code", "approval_denied"),
+                reason=err_msg,
+                breaches=breaches,
+                usage=p_usage,
+                sessionId=_session_id,
+            )
+            return _done("budget", turn, why=why)
+        finally:
+            _TOOLS.set_stop(_prev_stop)
+
+        _budget_approved_count += 1
+        for breach in breaches:
+            b_scope = breach["scope"]
+            b_metric = breach["metric"]
+            eff = _effective_budgets.get(b_scope)
+            base = _base_budgets.get(b_scope)
+            if not eff or not base:
+                continue
+            if b_metric == "tokens" and base.get("maxTokens"):
+                eff["maxTokens"] = int(breach["used"]) + int(base["maxTokens"])
+                _budget_warned.discard((b_scope, "tokens"))
+            elif b_metric == "cost_usd" and base.get("maxCostUsd"):
+                eff["maxCostUsd"] = float(breach["used"]) + float(base["maxCostUsd"])
+                _budget_warned.discard((b_scope, "cost_usd"))
+        rec(
+            "budget_approved",
+            turn=turn,
+            scope=p_scope,
+            metric=primary["metric"],
+            approvalRef=grant_id,
+            sessionId=_session_id,
+        )
+        return None
+
     def _check_turn_start(turn):
-        """Return an outcome if child state, Stop, or review limits end the run here."""
+        """Return an outcome if child state, Stop, budget, or review limits end the run here."""
         children = _join_children(wait=not execution_core)
         if children and children.get('unknown'):
             return _done('needs_human', turn-1, why='子任务状态无法确认，不继续或重放')
@@ -1661,6 +1888,10 @@ def run(task: str, provider, registry, verify, *,
         #   已经发出去的模型调用收不回来，但还没发的那次可以省掉。
         if should_stop is not None and should_stop():
             return _done("paused", turn - 1, why="收到停止请求；状态已存档，可以 --resume 接着跑")
+        if _has_budgets:
+            budget_outcome = _enforce_budgets(max(0, turn - 1))
+            if budget_outcome is not None:
+                return budget_outcome
         if review and review.active:
             if review.timed_out():
                 return finish_review(turn - 1, 'deadline')
@@ -1862,7 +2093,15 @@ def run(task: str, provider, registry, verify, *,
                 _cache_hit = _u["prompt_tokens_details"].get("cached_tokens")
             if _cache_hit is None:
                 _cache_hit = _u.get("cache_read_input_tokens")
-            rec("llm", turn=turn, model=getattr(provider, "model", ""),
+            _cache_write = _u.get("prompt_cache_write_tokens")
+            if _cache_write is None and isinstance(_u.get("prompt_tokens_details"), dict):
+                _cache_write = _u["prompt_tokens_details"].get("cache_creation_tokens")
+            if _cache_write is None:
+                _cache_write = _u.get("cache_creation_input_tokens")
+            _llm_extra = {}
+            if _cache_write is not None:
+                _llm_extra["prompt_cache_write_tokens"] = _cache_write
+            _llm_row = rec("llm", turn=turn, model=_active_model(reply),
                 prompt_tokens=_u.get("prompt_tokens", _u.get("input_tokens")),
                 completion_tokens=_u.get("completion_tokens", _u.get("output_tokens")),
                 total_tokens=_u.get("total_tokens"),
@@ -1873,7 +2112,9 @@ def run(task: str, provider, registry, verify, *,
                 #   而 Codex 显示的本来也是摘要不是全文。超了不静默——用 more 标出来。
                 reasoning=_rs[:3000],
                 reasoning_more=len(_rs) > 3000,
-                reasoning_chars=len(_rs))
+                reasoning_chars=len(_rs),
+                **_llm_extra)
+            _run_llm_events.append(_llm_row)
 
     def _request_turn_reply(turn, call_msgs, schemas, public_stream):
         """Return a model reply, a run outcome, or a request to retry a malformed tool response."""
@@ -2398,6 +2639,12 @@ def run(task: str, provider, registry, verify, *,
 
             # ── 要调工具 ──────────────────────────────
             if reply.wants_tool:
+                if _has_budgets:
+                    budget_outcome = _enforce_budgets(turn, pending_reply=reply)
+                    if budget_outcome is not None:
+                        return budget_outcome
+                if (reply.text or "").strip():
+                    _partial_texts.append(reply.text.strip())
                 _record_tool_prelude(reply, turn, audit_enabled=audit_enabled, record=rec,
                                      continuing=continuation is not None, model=_active_model(reply))
                 # ★★ 一条回复只能对应**一个** assistant 消息（带全部 tool_calls）。
@@ -2574,9 +2821,11 @@ def _call_verify(verify, actions: list[dict]) -> dict:
     return verify() or {"ok": False, "reason": "验证器没有返回结果"}
 
 
-def _finish(status, turns, actions, final, verify, trace_path, trace, why="") -> dict:
+def _finish(status, turns, actions, final, verify, trace_path, trace, why="", **extra) -> dict:
     res = {"status": status, "turns": turns, "actions": actions,
            "final": final, "verify": verify, "why": why}
+    if extra:
+        res.update(extra)
     if trace_path:
         p = Path(trace_path)
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -2584,10 +2833,13 @@ def _finish(status, turns, actions, final, verify, trace_path, trace, why="") ->
         #   原来用 "a"，同一个路径跑第二次就在文件里叠第二个 JSON 对象，
         #   于是 json.load 报 "Extra data: line 2 column 1" —— 实测踩到过。
         #   要留多次运行的历史，请用不同的路径（bench 就是每个任务一个文件）。
+        payload = {"status": status, "turns": turns, "why": why,
+                   "final": final, "verify": verify,
+                   "actions": trace}
+        if extra:
+            payload.update(extra)
         with p.open("w", encoding="utf-8") as f:
-            f.write(json.dumps({"status": status, "turns": turns, "why": why,
-                                "final": final, "verify": verify,
-                                "actions": trace}, ensure_ascii=False) + "\n")
+            f.write(json.dumps(payload, ensure_ascii=False) + "\n")
     return res
 
 

@@ -57,19 +57,32 @@ class DesktopBackend:
     def focus(self, target_id: str, payload: dict) -> dict:
         return dict(ok=True, skipped=True)
 
+    def manage_window(
+        self,
+        target_id: str,
+        action: str,
+        *,
+        x: int | None = None,
+        y: int | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        should_stop=None,
+    ) -> dict:
+        """统一窗口管理原语（move/resize/maximize/minimize/restore/close），子类按平台实现。"""
+        return dict(
+            ok=False,
+            errorCode="unsupported_window_management",
+            action=str(action or ""),
+            targetId=target_id,
+            executionBackend=self.name,
+            isolatedInput=bool(self.isolated_input),
+            inputOccupied=False,
+            error=f"执行后端 {self.name} 不支持窗口管理操作：{action}",
+        )
+
     def restore_window(self, target_id: str, *, should_stop=None) -> dict:
-        """还原处于最小化状态的宿主机 Windows 窗口（SW_RESTORE），不侵占键鼠。"""
-        try:
-            hwnd = self._parse_hwnd(target_id)
-        except Exception:
-            return dict(ok=False, errorCode="invalid_target", error=f"无效的桌面窗口标识：{target_id}")
-        use_elev = self._elevated.active()
-        res = self._dispatch("restore_window", {"hwnd": hwnd}, use_elevated=use_elev, timeout=6.0, should_stop=should_stop)
-        if isinstance(res, dict):
-            res.setdefault("targetId", target_id)
-            res.setdefault("executionBackend", self.name)
-            res.setdefault("isolatedInput", False)
-        return res
+        """还原处于最小化状态的目标窗口（默认委托 manage_window('restore')）。"""
+        return self.manage_window(target_id, "restore", should_stop=should_stop)
 
     def observe(self, target_id: str, **kwargs) -> dict:
         raise NotImplementedError
@@ -215,19 +228,31 @@ class BuiltinBrowserCdpBackend(IsolatedDesktopBackend):
         self._focus_active = not is_clear
         return self._call("/cdp/focus", {"id": tab_id, **payload}, timeout=3.0)
 
+    def manage_window(
+        self,
+        target_id: str,
+        action: str,
+        *,
+        x: int | None = None,
+        y: int | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        should_stop=None,
+    ) -> dict:
+        """内置浏览器标签页属于应用内视图，不支持宿主机窗口级管理操作。"""
+        return dict(
+            ok=False,
+            errorCode="unsupported_for_builtin_browser",
+            action=str(action or ""),
+            targetId=target_id,
+            executionBackend=self.name,
+            isolatedInput=True,
+            inputOccupied=False,
+            error="Modot 内置浏览器标签页不支持宿主机窗口管理操作（move/resize/maximize/minimize/restore/close）。",
+        )
+
     def restore_window(self, target_id: str, *, should_stop=None) -> dict:
-        """还原处于最小化状态的宿主机 Windows 窗口（SW_RESTORE），不侵占键鼠。"""
-        try:
-            hwnd = self._parse_hwnd(target_id)
-        except Exception:
-            return dict(ok=False, errorCode="invalid_target", error=f"无效的桌面窗口标识：{target_id}")
-        use_elev = self._elevated.active()
-        res = self._dispatch("restore_window", {"hwnd": hwnd}, use_elevated=use_elev, timeout=6.0, should_stop=should_stop)
-        if isinstance(res, dict):
-            res.setdefault("targetId", target_id)
-            res.setdefault("executionBackend", self.name)
-            res.setdefault("isolatedInput", False)
-        return res
+        return self.manage_window(target_id, "restore", should_stop=should_stop)
 
     def observe(self, target_id: str, **kwargs) -> dict:
         tab_id = target_id.split("tab:", 1)[1]
@@ -724,7 +749,9 @@ class HostDesktopBackend(DesktopBackend):
         """枚举宿主机 Windows 窗口并显式透出诊断状态（绝不把助手崩溃/超时静默吞成空列表）。"""
         supported_actions = [
             "click", "click_at", "double_click", "right_click", "move", "drag",
-            "scroll", "scroll_at", "scroll_read", "scroll_until", "restore", "click_text",
+            "scroll", "scroll_at", "scroll_read", "scroll_until", "restore", "restore_window",
+            "move_window", "resize", "resize_window", "maximize", "maximize_window",
+            "minimize", "minimize_window", "close", "close_window", "click_text",
             "double_click_text", "right_click_text", "context_menu", "invoke",
             "toggle", "set_value", "select", "expand", "collapse", "type_text",
             "paste_text", "press_key", "keypress", "hotkey", "wait_ms",
@@ -809,6 +836,40 @@ class HostDesktopBackend(DesktopBackend):
             res.setdefault("executionBackend", self.name)
         return res
 
+    def manage_window(
+        self,
+        target_id: str,
+        action: str,
+        *,
+        x: int | None = None,
+        y: int | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        should_stop=None,
+    ) -> dict:
+        """执行宿主机 Windows 窗口管理原语（move/resize/maximize/minimize/restore/close），不写快照缓存、不侵占键鼠。"""
+        try:
+            hwnd = self._parse_hwnd(target_id)
+        except Exception:
+            return dict(ok=False, errorCode="invalid_target", error=f"无效的桌面窗口标识：{target_id}")
+        use_elev = self._should_use_elevated(hwnd)
+        params: dict = {"hwnd": hwnd, "action": str(action or "").strip().lower()}
+        if x is not None:
+            params["x"] = int(x)
+        if y is not None:
+            params["y"] = int(y)
+        if width is not None:
+            params["width"] = int(width)
+        if height is not None:
+            params["height"] = int(height)
+        res = self._dispatch("manage_window", params, use_elevated=use_elev, timeout=6.0, should_stop=should_stop)
+        if isinstance(res, dict):
+            res.setdefault("targetId", target_id)
+            res.setdefault("executionBackend", self.name)
+            res.setdefault("isolatedInput", False)
+            res.setdefault("inputOccupied", False)
+        return res
+
     def restore_window(self, target_id: str, *, should_stop=None) -> dict:
         """还原处于最小化状态的宿主机 Windows 窗口（SW_RESTORE），不侵占键鼠。"""
         try:
@@ -826,19 +887,24 @@ class HostDesktopBackend(DesktopBackend):
     def observe(self, target_id: str, **kwargs) -> dict:
         hwnd = self._parse_hwnd(target_id)
         use_elev = self._should_use_elevated(hwnd, explicit=bool(kwargs.get("use_elevated")))
+        obs_params: dict = {
+            "hwnd": hwnd,
+            "capture": kwargs.get("capture", "none"),
+            "crop_bounds": kwargs.get("crop_bounds"),
+            "element_id": kwargs.get("element_id"),
+            "max_nodes": int(kwargs.get("max_nodes") or 160),
+            "text_offset": int(kwargs.get("text_offset") or 0),
+            "max_text_chars": int(kwargs.get("max_text_chars") or 6000),
+            "ocr": str(kwargs.get("ocr") or "auto"),
+            "zoom_scale": kwargs.get("zoom_scale"),
+        }
+        if kwargs.get("max_long_edge") is not None:
+            obs_params["max_long_edge"] = int(kwargs["max_long_edge"])
+        if kwargs.get("image_format") is not None:
+            obs_params["image_format"] = str(kwargs["image_format"])
         res = self._dispatch(
             "observe_window",
-            {
-                "hwnd": hwnd,
-                "capture": kwargs.get("capture", "none"),
-                "crop_bounds": kwargs.get("crop_bounds"),
-                "element_id": kwargs.get("element_id"),
-                "max_nodes": int(kwargs.get("max_nodes") or 160),
-                "text_offset": int(kwargs.get("text_offset") or 0),
-                "max_text_chars": int(kwargs.get("max_text_chars") or 6000),
-                "ocr": str(kwargs.get("ocr") or "auto"),
-                "zoom_scale": kwargs.get("zoom_scale"),
-            },
+            obs_params,
             use_elevated=use_elev,
             timeout=float(kwargs.get("timeout") or 15.0),
             should_stop=kwargs.get("should_stop"),
@@ -1409,22 +1475,108 @@ class MacHostDesktopBackend(DesktopBackend):
         items, _ = self.list_targets_with_status(query=query, include_minimized=include_minimized)
         return items
 
-    def restore_window(self, target_id: str, *, should_stop=None) -> dict:
-        """macOS 窗口还原：后台可用目标无需抢前台，直接返回安全回执。"""
+    _WINDOW_MANAGE_ALIASES = {
+        "move": "move",
+        "move_window": "move",
+        "resize": "resize",
+        "resize_window": "resize",
+        "maximize": "maximize",
+        "maximize_window": "maximize",
+        "minimize": "minimize",
+        "minimize_window": "minimize",
+        "restore": "restore",
+        "restore_window": "restore",
+        "close": "close",
+        "close_window": "close",
+    }
+
+    def manage_window(
+        self,
+        target_id: str,
+        action: str,
+        *,
+        x=None,
+        y=None,
+        width=None,
+        height=None,
+        should_stop=None,
+    ) -> dict:
+        """通过 macOS Accessibility 原语执行 move / resize / maximize / minimize / restore / close。"""
         try:
-            self.parse_target(target_id)
+            pid, win_num = self.parse_target(target_id)
         except ValueError as exc:
             return dict(ok=False, errorCode="invalid_target", error=str(exc))
-        return dict(
-            ok=True,
-            status="not_needed",
-            action="restore",
-            targetId=target_id,
-            executionBackend=self.name,
-            isolatedInput=False,
-            inputOccupied=False,
-            focusStolenByApp=False,
-        )
+        raw_action = str(action or "").strip().lower()
+        norm_action = self._WINDOW_MANAGE_ALIASES.get(raw_action)
+        if not norm_action:
+            return dict(
+                ok=False,
+                errorCode="invalid_action",
+                action=raw_action,
+                targetId=target_id,
+                executionBackend=self.name,
+                isolatedInput=False,
+                error=f"不支持的窗口管理动作：{action}",
+            )
+        params: dict = {
+            "pid": pid,
+            "windowNumber": win_num,
+            "action": norm_action,
+        }
+        if x is not None:
+            params["x"] = float(x)
+        if y is not None:
+            params["y"] = float(y)
+        if width is not None:
+            params["width"] = float(width)
+        if height is not None:
+            params["height"] = float(height)
+        with self._pid_lock(pid):
+            res, _ = self._call_native("manage_window", params, timeout=8.0, should_stop=should_stop)
+        if not isinstance(res, dict):
+            return dict(
+                ok=False,
+                errorCode="invalid_helper_reply",
+                action=norm_action,
+                targetId=target_id,
+                executionBackend=self.name,
+                isolatedInput=False,
+                error="macOS 窗口管理未返回有效结果",
+            )
+        res = dict(res)
+        res.setdefault("targetId", target_id)
+        res.setdefault("action", norm_action)
+        res.setdefault("executionBackend", self.name)
+        res.setdefault("isolatedInput", False)
+        res.setdefault("inputOccupied", False)
+        res.setdefault("focusStolenByApp", False)
+        rect = res.get("rect")
+        if isinstance(rect, list) and len(rect) >= 4:
+            res["rect"] = dict(
+                x=int(round(rect[0])),
+                y=int(round(rect[1])),
+                width=int(round(rect[2])),
+                height=int(round(rect[3])),
+            )
+        elif isinstance(rect, dict):
+            if "width" not in rect and "w" in rect:
+                rect = dict(rect, width=rect["w"])
+            if "height" not in rect and "h" in rect:
+                rect = dict(rect, height=rect["h"])
+            res["rect"] = rect
+        elif isinstance(res.get("windowBounds"), dict):
+            wb = res["windowBounds"]
+            res["rect"] = dict(
+                x=int(wb.get("x") or 0),
+                y=int(wb.get("y") or 0),
+                width=int(wb.get("width") if wb.get("width") is not None else (wb.get("w") or 0)),
+                height=int(wb.get("height") if wb.get("height") is not None else (wb.get("h") or 0)),
+            )
+        return res
+
+    def restore_window(self, target_id: str, *, should_stop=None) -> dict:
+        """通过 Accessibility 取消最小化并抬升 macOS 目标窗口。"""
+        return self.manage_window(target_id, "restore", should_stop=should_stop)
 
     @staticmethod
     def _should_retry_sck_capture(res: dict | None) -> bool:
@@ -1518,12 +1670,24 @@ class MacHostDesktopBackend(DesktopBackend):
             "ocr": ocr_mode,
             "zoom_scale": kwargs.get("zoom_scale"),
         }
+        if kwargs.get("max_long_edge") is not None:
+            params["max_long_edge"] = int(kwargs["max_long_edge"])
+        if kwargs.get("image_format"):
+            params["image_format"] = str(kwargs["image_format"]).strip().lower()
         with self._pid_lock(pid):
             res, transport = self._call_native("observe_window", params, timeout=timeout_sec, should_stop=should_stop)
             if transport == "cli_subprocess" and (capture_mode != "none" or ocr_mode != "none") and self._should_retry_sck_capture(res):
                 if not (should_stop and should_stop()):
                     self._helper.kill()
                     res = self._helper.call("observe_window", params, timeout=timeout_sec, should_stop=should_stop)
+            if isinstance(res, dict) and res.get("ok"):
+                img = res.get("image") if isinstance(res.get("image"), dict) else None
+                if img is not None:
+                    for k in ("imageWidth", "imageHeight", "windowWidth", "windowHeight", "imageScale", "pointsPerPixel", "mime", "format"):
+                        if k in img and k not in res:
+                            res[k] = img[k]
+                        elif k in res and k not in img:
+                            img[k] = res[k]
             return self._note_ocr_warmed(res)
 
     def act(self, target_id: str, **kwargs) -> dict:
@@ -1538,14 +1702,20 @@ class MacHostDesktopBackend(DesktopBackend):
         with self._pid_lock(pid):
             if action_l in {"click_text", "double_click_text", "right_click_text"}:
                 timeout_sec = float(explicit_timeout) if explicit_timeout is not None else (90.0 if not self._ocr_warmed else 30.0)
+                eff_type = str(kwargs.get("type_text") or "")
+                eff_enter = bool(kwargs.get("press_enter", False))
+                raw_verify = kwargs.get("verify_before_enter")
+                eff_verify = (bool(eff_enter and eff_type) if raw_verify is None else bool(raw_verify))
                 params = {
                     "pid": pid,
                     "windowNumber": win_num,
                     "action": action_l,
                     "text": str(kwargs.get("text") or kwargs.get("anchor_text") or kwargs.get("name") or ""),
-                    "type_text": str(kwargs.get("type_text") or ""),
-                    "press_enter": bool(kwargs.get("press_enter", False)),
+                    "type_text": eff_type,
+                    "press_enter": eff_enter,
                     "select_all": bool(kwargs.get("select_all", False)),
+                    "input_method": str(kwargs.get("input_method") or "auto"),
+                    "verify_before_enter": eff_verify,
                     "region_bounds": kwargs.get("region_bounds"),
                     "occurrence": kwargs.get("occurrence"),
                     "exact": bool(kwargs.get("exact", False)),

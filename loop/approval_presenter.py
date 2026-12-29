@@ -832,6 +832,118 @@ def _present_desktop_action(action: dict[str, Any], *, row: dict[str, Any] | Non
     return _apply_injection_warning(hv, action)
 
 
+_BUDGET_SCOPE_LABELS = {
+    "session": "会话预算",
+    "scheduled_task": "定时任务预算",
+    "subagent": "子代理预算",
+}
+
+
+def _format_usd(val: Any) -> str:
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return "$0.00"
+    if num == 0.0:
+        return "$0.00"
+    if abs(num) >= 0.01:
+        text = f"{num:.6f}".rstrip("0")
+        if text.endswith("."):
+            text += "00"
+        elif len(text.split(".")[1]) < 2:
+            text += "0"
+        return "$" + text
+    text = f"{num:.8f}".rstrip("0").rstrip(".")
+    return "$" + (text or "0.00")
+
+
+def _present_budget_limit_exceeded(action: dict[str, Any], *, row: dict[str, Any] | None = None) -> dict[str, Any]:
+    """为花费/Token 预算超限暂停生成清晰的中文审批卡片。"""
+    scope = str(action.get("scope") or "session").strip()
+    scope_label = _BUDGET_SCOPE_LABELS.get(scope, "运行预算")
+    metric = str(action.get("metric") or "").strip()
+    used_tokens = action.get("usedTokens")
+    limit_tokens = action.get("limitTokens")
+    used_cost = action.get("usedCostUsd")
+    limit_cost = action.get("limitCostUsd")
+    session_id = str(action.get("sessionId") or "").strip()
+    breaches = [b for b in (action.get("breaches") or []) if isinstance(b, dict)]
+
+    breached_metrics = {str(b.get("metric") or "") for b in breaches}
+    if metric:
+        breached_metrics.add(metric)
+
+    targets: list[dict[str, str]] = [
+        {"label": "预算范围", "value": scope_label, "emphasis": "danger"},
+    ]
+    summary_parts: list[str] = []
+
+    if limit_tokens is not None:
+        used_t_str = str(int(used_tokens or 0))
+        limit_t_str = str(int(limit_tokens))
+        targets.append({
+            "label": "Token 用量 / 上限",
+            "value": f"{used_t_str} / {limit_t_str} tokens",
+            "emphasis": "danger" if "tokens" in breached_metrics else "normal",
+        })
+        summary_parts.append(f"Token {used_t_str} / {limit_t_str}")
+    elif used_tokens is not None:
+        targets.append({
+            "label": "已用 Token",
+            "value": f"{int(used_tokens)} tokens",
+            "emphasis": "normal",
+        })
+
+    if limit_cost is not None:
+        used_c_str = _format_usd(used_cost or 0.0)
+        limit_c_str = _format_usd(limit_cost)
+        targets.append({
+            "label": "预估费用 / 上限",
+            "value": f"{used_c_str} / {limit_c_str} USD",
+            "emphasis": "danger" if "cost_usd" in breached_metrics else "normal",
+        })
+        summary_parts.append(f"费用 {used_c_str} / {limit_c_str} USD")
+    elif used_cost is not None:
+        targets.append({
+            "label": "预估费用",
+            "value": f"{_format_usd(used_cost)} USD",
+            "emphasis": "normal",
+        })
+
+    if session_id:
+        targets.append({"label": "关联会话", "value": _truncate(session_id, 120), "emphasis": "normal"})
+
+    reasons: list[str] = []
+    for b in breaches:
+        b_scope = _BUDGET_SCOPE_LABELS.get(str(b.get("scope") or ""), "运行预算")
+        b_metric = str(b.get("metric") or "")
+        if b_metric == "tokens":
+            reasons.append(f"「{b_scope}」Token 用量已达上限：已用 {int(b.get('used') or 0)} / 上限 {int(b.get('limit') or 0)} tokens")
+        elif b_metric == "cost_usd":
+            reasons.append(f"「{b_scope}」预估费用已达上限：已用 {_format_usd(b.get('used') or 0.0)} / 上限 {_format_usd(b.get('limit') or 0.0)} USD")
+    if not reasons:
+        reasons.append(f"当前「{scope_label}」已达到设定的花费或 Token 上限，已强制暂停并交由人工确认")
+    reasons.append("批准将继续执行并放宽一个预算增量（会产生额外模型费用）；拒绝则立即停止任务并完整保留当前已生成的阶段输出")
+
+    metrics_brief = "，".join(summary_parts) if summary_parts else "已触发预设预算阈值"
+    summary = (
+        f"当前已触发「{scope_label}」上限（{metrics_brief}），任务在下一轮调用前已自动暂停。"
+        "批准后将放宽一个预算增量并继续执行；拒绝则会安全停止任务并保留当前已生成的全部内容。"
+    )
+
+    return {
+        "riskLevel": "high",
+        "riskBadge": "费用上限 · 已暂停",
+        "headline": "已达到花费上限，已暂停等待确认",
+        "summary": summary,
+        "riskReasons": reasons[:6],
+        "targets": targets,
+        "reversible": False,
+        "rawLabel": "查看原始预算超限参数 (JSON)",
+        "rawContent": json.dumps(action, ensure_ascii=False, indent=2),
+    }
+
+
 def present_action(action: dict[str, Any] | None, *, row: dict[str, Any] | None = None) -> dict[str, Any]:
     """为任意审批 `action` 生成结构化、防注入的 `humanView`。"""
     if not isinstance(action, dict):
@@ -848,6 +960,9 @@ def present_action(action: dict[str, Any] | None, *, row: dict[str, Any] | None 
         }
 
     kind = str(action.get("kind") or "")
+
+    if kind == "budget-limit-exceeded":
+        return _apply_injection_warning(_present_budget_limit_exceeded(action, row=row), action)
 
     if kind in {"desktop-read", "desktop-act", "desktop-host-input", "desktop-elevated-uac", "desktop-inplace-save"}:
         return _present_desktop_action(action, row=row)

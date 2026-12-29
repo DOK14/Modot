@@ -126,7 +126,7 @@ class DesktopHelperEngine(UiaObserveMixin, InputActionsMixin, OcrActionsMixin):
         if method == "get_window_rect":
             return self.get_window_rect(hwnd=int(params["hwnd"]))
         if method == "observe_window":
-            return self.observe_window(
+            obs_kw: dict = dict(
                 hwnd=int(params["hwnd"]),
                 capture=str(params.get("capture") or "none"),
                 crop_bounds=params.get("crop_bounds"),
@@ -137,6 +137,11 @@ class DesktopHelperEngine(UiaObserveMixin, InputActionsMixin, OcrActionsMixin):
                 ocr=str(params.get("ocr") or "auto"),
                 zoom_scale=(float(params["zoom_scale"]) if params.get("zoom_scale") is not None else None),
             )
+            if params.get("max_long_edge") is not None:
+                obs_kw["max_long_edge"] = int(params["max_long_edge"])
+            if params.get("image_format") is not None:
+                obs_kw["image_format"] = str(params["image_format"])
+            return self.observe_window(**obs_kw)
         if method == "act_uia":
             return self.act_uia(
                 hwnd=int(params["hwnd"]),
@@ -227,28 +232,18 @@ class DesktopHelperEngine(UiaObserveMixin, InputActionsMixin, OcrActionsMixin):
                 check_active_user_input=bool(params.get("check_active_user_input", True)),
                 enable_physical_brake=bool(params.get("enable_physical_brake", True)),
             )
+        if method == "manage_window":
+            return self.manage_window(
+                hwnd=int(params.get("hwnd") or 0),
+                action=str(params.get("action") or ""),
+                x=(int(params["x"]) if params.get("x") is not None else None),
+                y=(int(params["y"]) if params.get("y") is not None else None),
+                width=(int(params["width"]) if params.get("width") is not None else None),
+                height=(int(params["height"]) if params.get("height") is not None else None),
+            )
         if method == "restore_window":
             hwnd_r = int(params.get("hwnd") or 0)
-            if not IS_WINDOWS:
-                return dict(ok=False, errorCode="unsupported_os", error="仅支持 Windows")
-            if not hwnd_r or not _user32.IsWindow(hwnd_r):
-                return dict(ok=False, errorCode="window_closed", error="目标窗口已关闭")
-            was_min = bool(_user32.IsIconic(hwnd_r))
-            if was_min:
-                _user32.ShowWindow(hwnd_r, 9)  # SW_RESTORE
-                time.sleep(0.18)
-            w_rc = _window_rect(hwnd_r)
-            still_min = bool(_user32.IsIconic(hwnd_r))
-            return dict(
-                ok=not still_min,
-                status=("restored" if was_min and not still_min else ("already_visible" if not was_min else "still_minimized")),
-                action="restore",
-                wasMinimized=was_min,
-                windowState=("minimized" if still_min else "visible"),
-                title=_window_title(hwnd_r),
-                bounds=dict(x=w_rc[0], y=w_rc[1], w=w_rc[2], h=w_rc[3]),
-                inputOccupied=False,
-            )
+            return self.manage_window(hwnd=hwnd_r, action="restore")
         if method == "set_focus_overlay":
             return self._overlay.set_focus(
                 hwnd=int(params.get("hwnd") or 0),

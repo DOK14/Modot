@@ -13,15 +13,42 @@ import secrets
 import sys
 import time
 
+from .visual_grid import normalize_screenshot_bytes
 from .win32_core import *
 from .win32_core import (
     _BUTTON_STYLES, _COOP, _OCR, _VISUAL_ONLY_NOTICE, _advapi32, _bstr_to_str, _choose_ocr_scale,
     _dedupe_and_prune_controls, _dwmapi, _encode_bgra_to_png, _find_chromium_render_hwnd,
-    _gdi32, _has_unsaved_hint, _is_chromium_window, _is_external_browser,
+    _gdi32, _guid, _has_unsaved_hint, _is_chromium_window, _is_external_browser,
     _is_rect_visible_for_hwnd, _kernel32, _native_control, _ole32, _oleaut32,
-    _process_image_path, _read_back_value, _verify_rich_edit, _wake_chromium_uia,
+    _process_image_path, _read_back_value, _user32, _verify_rich_edit, _wake_chromium_uia,
     _window_is_cloaked, _window_state, _window_visible_frame,
 )
+
+SW_MAXIMIZE = 3
+SW_MINIMIZE = 6
+SW_RESTORE = 9
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+WM_CLOSE = 0x0010
+UIA_WINDOW_PATTERN_ID = 10009
+UIA_TRANSFORM_PATTERN_ID = 10016
+
+if IS_WINDOWS:
+    IID_WINDOW_PATTERN = _guid("0FAEF453-9208-43EF-BBB2-3B485177864F")
+    IID_TRANSFORM_PATTERN = _guid("A9B55844-A55D-4EF0-926D-569C16FF89BB")
+    try:
+        _user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT]
+        _user32.SetWindowPos.restype = wt.BOOL
+        _user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+        _user32.ShowWindow.restype = wt.BOOL
+        _user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+        _user32.PostMessageW.restype = wt.BOOL
+        _user32.IsZoomed.argtypes = [wt.HWND]
+        _user32.IsZoomed.restype = wt.BOOL
+    except Exception:
+        pass
 
 def _dh():
     mod = sys.modules.get("loop.desktop_helper")
@@ -377,6 +404,8 @@ class UiaObserveMixin:
         *,
         zoom_scale: float | None = None,
         include_raw_png: bool = False,
+        max_long_edge: int | None = None,
+        image_format: str | None = None,
     ) -> dict:
         if not _dh()._user32.IsWindow(hwnd):
             return dict(ok=False, errorCode="window_closed", error="目标窗口已关闭")
@@ -416,7 +445,8 @@ class UiaObserveMixin:
         # 如传了窗口内相对裁剪区域，严格钳制在单窗边界内
         out_w, out_h = w, h
         crop_x, crop_y = 0, 0
-        if isinstance(crop_bounds, (list, tuple)) and len(crop_bounds) == 4:
+        is_region = isinstance(crop_bounds, (list, tuple)) and len(crop_bounds) == 4
+        if is_region:
             cx, cy, cw, ch = [int(v) for v in crop_bounds]
             x0 = max(0, min(w - 1, cx))
             y0 = max(0, min(h - 1, cy))
@@ -436,33 +466,61 @@ class UiaObserveMixin:
         orig_png = _encode_bgra_to_png(bgra, out_w, out_h)
         frame_hash = _OCR.compute_frame_hash(orig_png)
 
-        # 局部小字放大：仅当调用方显式指定 zoom_scale > 1 时放大返回图像（保持默认裁剪 1:1 像素尺寸不变）；
-        # 本地 OCR 识别内部仍会对小区域自动 2x 放大并换算回 1:1 窗口坐标。
-        eff_zoom = float(zoom_scale) if zoom_scale is not None else 1.0
-        display_png = orig_png
-        applied_scale = 1.0
-        disp_w, disp_h = out_w, out_h
-        if eff_zoom > 1.05:
-            display_png, applied_scale, scaled_w, scaled_h = _OCR.upscale_png(orig_png, eff_zoom)
-            if scaled_w > 0 and scaled_h > 0:
-                disp_w, disp_h = scaled_w, scaled_h
+        # 发给模型的展示图统一规范化：长边上限（默认 1568，HARNESS_DESKTOP_MAX_IMAGE_EDGE，0 禁用）+ JPEG/WebP（不可用回退 PNG）；
+        # 本地 OCR 与 frameHash 始终基于原生 1:1 无损 orig_png，画质零损失。
+        norm = normalize_screenshot_bytes(
+            orig_png,
+            window_width=w,
+            window_height=h,
+            orig_width=out_w,
+            orig_height=out_h,
+            max_long_edge=max_long_edge,
+            image_format=image_format,
+            zoom_scale=zoom_scale,
+            is_region=is_region,
+        )
+        # 若 Pillow 不可用但显式要求 zoom_scale > 1，退回原有 OCR 放大器
+        if (
+            zoom_scale is not None
+            and float(zoom_scale) > 1.05
+            and norm["imageWidth"] == out_w
+            and norm["imageHeight"] == out_h
+            and norm["mime"] == "image/png"
+        ):
+            up_png, up_scale, up_w, up_h = _OCR.upscale_png(orig_png, float(zoom_scale))
+            if up_w > 0 and up_h > 0 and up_w != out_w:
+                norm["imageWidth"] = up_w
+                norm["imageHeight"] = up_h
+                norm["appliedScale"] = float(up_scale)
+                norm["imageScale"] = float(up_w) / float(out_w if is_region else w)
+                norm["pointsPerPixel"] = float(out_w if is_region else w) / float(up_w)
+                norm["bytes"] = len(up_png)
+                norm["hash"] = hashlib.sha256(up_png).hexdigest()
+                norm["data_url"] = "data:image/png;base64," + base64.b64encode(up_png).decode("ascii")
 
-        digest = hashlib.sha256(display_png).hexdigest()
         payload = dict(
             ok=True,
-            width=disp_w,
-            height=disp_h,
+            width=norm["imageWidth"],
+            height=norm["imageHeight"],
+            imageWidth=norm["imageWidth"],
+            imageHeight=norm["imageHeight"],
+            windowWidth=w,
+            windowHeight=h,
             origWidth=out_w,
             origHeight=out_h,
-            appliedScale=round(applied_scale, 2),
+            imageScale=norm["imageScale"],
+            pointsPerPixel=norm["pointsPerPixel"],
+            appliedScale=round(norm["appliedScale"], 4),
             cropOrigin=[crop_x, crop_y],
             windowBounds=dict(x=w_rect[0], y=w_rect[1], w=w, h=h),
             frameHash=frame_hash,
-            bytes=len(display_png),
-            hash=digest,
-            mime="image/png",
-            format="PNG",
-            data_url="data:image/png;base64," + base64.b64encode(display_png).decode("ascii"),
+            bytes=norm["bytes"],
+            origPngBytes=len(orig_png),
+            hash=norm["hash"],
+            mime=norm["mime"],
+            format=norm["format"],
+            ext=norm["ext"],
+            data_url=norm["data_url"],
         )
         if include_raw_png:
             payload["_orig_png"] = orig_png
@@ -541,11 +599,260 @@ class UiaObserveMixin:
             height=h,
         )
 
+    # -------- 3c. 统一窗口管理原语（move/resize/maximize/minimize/restore/close；不写快照缓存） --------
+    def _uia_manage_window_fallback(
+        self,
+        hwnd: int,
+        action: str,
+        *,
+        x: int | None = None,
+        y: int | None = None,
+        width: int | None = None,
+        height: int | None = None,
+    ) -> bool:
+        """Win32 调用受限时的 UIA WindowPattern / TransformPattern 兜底（不写快照缓存）。"""
+        if not IS_WINDOWS or not getattr(self, "_uia_ptr", 0):
+            return False
+        el_ptr = ctypes.c_void_p()
+        hr = _dh()._vtbl_call(
+            self._uia_ptr, 6, ctypes.c_long,
+            [wt.HWND, ctypes.POINTER(ctypes.c_void_p)],
+            hwnd, ctypes.byref(el_ptr),
+        )
+        if hr != 0 or not el_ptr.value:
+            return False
+        try:
+            if action in {"maximize", "minimize", "restore", "close"}:
+                pat_ptr = ctypes.c_void_p()
+                hr_p = _dh()._vtbl_call(
+                    el_ptr.value, 14, ctypes.c_long,
+                    [ctypes.c_int, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p)],
+                    UIA_WINDOW_PATTERN_ID, ctypes.byref(IID_WINDOW_PATTERN), ctypes.byref(pat_ptr),
+                )
+                if hr_p != 0 or not pat_ptr.value:
+                    return False
+                try:
+                    if action == "close":
+                        return _dh()._vtbl_call(pat_ptr.value, 3, ctypes.c_long, []) == 0
+                    vis_map = {"restore": 0, "maximize": 1, "minimize": 2}
+                    return _dh()._vtbl_call(pat_ptr.value, 5, ctypes.c_long, [ctypes.c_int], vis_map[action]) == 0
+                finally:
+                    _dh()._com_release(pat_ptr)
+            if action in {"move", "resize"}:
+                pat_ptr = ctypes.c_void_p()
+                hr_p = _dh()._vtbl_call(
+                    el_ptr.value, 14, ctypes.c_long,
+                    [ctypes.c_int, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p)],
+                    UIA_TRANSFORM_PATTERN_ID, ctypes.byref(IID_TRANSFORM_PATTERN), ctypes.byref(pat_ptr),
+                )
+                if hr_p != 0 or not pat_ptr.value:
+                    return False
+                try:
+                    ok_all = True
+                    if x is not None and y is not None:
+                        ok_all = ok_all and (
+                            _dh()._vtbl_call(
+                                pat_ptr.value, 3, ctypes.c_long,
+                                [ctypes.c_double, ctypes.c_double],
+                                float(x), float(y),
+                            ) == 0
+                        )
+                    if action == "resize" and width is not None and height is not None:
+                        ok_all = ok_all and (
+                            _dh()._vtbl_call(
+                                pat_ptr.value, 4, ctypes.c_long,
+                                [ctypes.c_double, ctypes.c_double],
+                                float(width), float(height),
+                            ) == 0
+                        )
+                    return ok_all
+                finally:
+                    _dh()._com_release(pat_ptr)
+            return False
+        except Exception:
+            return False
+        finally:
+            _dh()._com_release(el_ptr)
+
+    def manage_window(
+        self,
+        hwnd: int,
+        action: str,
+        x: int | None = None,
+        y: int | None = None,
+        width: int | None = None,
+        height: int | None = None,
+    ) -> dict:
+        """执行单窗管理原语：move / resize / maximize / minimize / restore / close（绝不写入快照缓存）。"""
+        if not IS_WINDOWS:
+            return dict(ok=False, errorCode="unsupported_os", error="仅支持 Windows")
+        act_raw = str(action or "").strip().lower()
+        act_aliases = {
+            "move": "move",
+            "move_window": "move",
+            "resize": "resize",
+            "resize_window": "resize",
+            "maximize": "maximize",
+            "maximize_window": "maximize",
+            "minimize": "minimize",
+            "minimize_window": "minimize",
+            "restore": "restore",
+            "restore_window": "restore",
+            "close": "close",
+            "close_window": "close",
+        }
+        act = act_aliases.get(act_raw, "")
+        if not act:
+            return dict(
+                ok=False,
+                errorCode="unsupported_window_action",
+                action=act_raw,
+                inputOccupied=False,
+                error=f"不支持的窗口管理动作：{action}",
+            )
+        u32 = _dh()._user32
+        if not hwnd or not u32.IsWindow(hwnd):
+            return dict(ok=False, errorCode="window_closed", action=act, inputOccupied=False, error="目标窗口已关闭")
+
+        pid = wt.DWORD(0)
+        try:
+            u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        except Exception:
+            pass
+        if int(pid.value or 0) > 0:
+            elevated = bool(_dh()._is_process_elevated(int(pid.value)))
+            if elevated and not getattr(self, "_self_elevated", False):
+                return dict(
+                    ok=False,
+                    errorCode="elevated_target",
+                    action=act,
+                    inputOccupied=False,
+                    elevated=True,
+                    error="目标窗口以管理员权限运行，需经用户同意并通过原生 UAC 提权助手后再执行窗口管理。",
+                )
+
+        before_rc = _dh()._window_rect(hwnd)
+        title = _dh()._window_title(hwnd)
+        used_uia_fallback = False
+        extra: dict = {}
+        ok = False
+        status = act
+
+        if act == "move":
+            if x is None or y is None:
+                return dict(ok=False, errorCode="invalid_params", action=act, inputOccupied=False, error="move 需要提供目标坐标 x 和 y")
+            if bool(u32.IsIconic(hwnd)):
+                u32.ShowWindow(hwnd, SW_RESTORE)
+            ok = bool(u32.SetWindowPos(hwnd, 0, int(x), int(y), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE))
+            if not ok:
+                ok = self._uia_manage_window_fallback(hwnd, "move", x=int(x), y=int(y))
+                used_uia_fallback = ok
+            status = "moved" if ok else "move_failed"
+        elif act == "resize":
+            if width is None or height is None or int(width) <= 0 or int(height) <= 0:
+                return dict(ok=False, errorCode="invalid_params", action=act, inputOccupied=False, error="resize 需要提供正整数 width 和 height")
+            if bool(u32.IsIconic(hwnd)):
+                u32.ShowWindow(hwnd, SW_RESTORE)
+            if x is not None and y is not None:
+                flags = SWP_NOZORDER | SWP_NOACTIVATE
+                rx, ry = int(x), int(y)
+            else:
+                flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+                rx, ry = 0, 0
+            ok = bool(u32.SetWindowPos(hwnd, 0, rx, ry, int(width), int(height), flags))
+            if not ok:
+                ok = self._uia_manage_window_fallback(
+                    hwnd, "resize",
+                    x=(int(x) if x is not None else None),
+                    y=(int(y) if y is not None else None),
+                    width=int(width),
+                    height=int(height),
+                )
+                used_uia_fallback = ok
+            status = "resized" if ok else "resize_failed"
+        elif act == "maximize":
+            sw_ok = bool(u32.ShowWindow(hwnd, SW_MAXIMIZE))
+            is_zoomed = bool(u32.IsZoomed(hwnd)) if hasattr(u32, "IsZoomed") else False
+            ok = bool(sw_ok or is_zoomed)
+            if not ok:
+                ok = self._uia_manage_window_fallback(hwnd, "maximize")
+                used_uia_fallback = ok
+            status = "maximized" if ok else "maximize_failed"
+        elif act == "minimize":
+            sw_ok = bool(u32.ShowWindow(hwnd, SW_MINIMIZE))
+            is_min = bool(u32.IsIconic(hwnd))
+            ok = bool(sw_ok or is_min)
+            if not ok:
+                ok = self._uia_manage_window_fallback(hwnd, "minimize")
+                used_uia_fallback = ok
+            status = "minimized" if ok else "minimize_failed"
+        elif act == "restore":
+            was_min = bool(u32.IsIconic(hwnd))
+            was_max = bool(u32.IsZoomed(hwnd)) if hasattr(u32, "IsZoomed") else False
+            if was_min or was_max:
+                u32.ShowWindow(hwnd, SW_RESTORE)
+                time.sleep(0.05)
+            still_min = bool(u32.IsIconic(hwnd))
+            if still_min:
+                if self._uia_manage_window_fallback(hwnd, "restore"):
+                    used_uia_fallback = True
+                    still_min = bool(u32.IsIconic(hwnd))
+            ok = not still_min
+            status = "restored" if ((was_min or was_max) and not still_min) else ("already_visible" if not still_min else "still_minimized")
+            extra["wasMinimized"] = was_min
+            if was_max:
+                extra["wasMaximized"] = True
+        elif act == "close":
+            ok = bool(u32.PostMessageW(hwnd, WM_CLOSE, 0, 0))
+            if not ok:
+                ok = self._uia_manage_window_fallback(hwnd, "close")
+                used_uia_fallback = ok
+            if ok:
+                time.sleep(0.04)
+            still_open = bool(u32.IsWindow(hwnd))
+            extra["closed"] = not still_open
+            status = "closed" if (ok and not still_open) else ("close_requested" if ok else "close_failed")
+
+        still_exists = bool(u32.IsWindow(hwnd))
+        after_rc = _dh()._window_rect(hwnd) if still_exists else before_rc
+        fg_now = int(u32.GetForegroundWindow() or 0) if still_exists else 0
+        if not still_exists:
+            win_state = "closed"
+        elif bool(u32.IsIconic(hwnd)):
+            win_state = "minimized"
+        elif hasattr(u32, "IsZoomed") and bool(u32.IsZoomed(hwnd)):
+            win_state = "maximized"
+        else:
+            win_state = "visible" if int(hwnd) == fg_now else "visible_background"
+
+        rect_dict = dict(x=int(after_rc[0]), y=int(after_rc[1]), width=int(after_rc[2]), height=int(after_rc[3]))
+        bounds_dict = dict(x=int(after_rc[0]), y=int(after_rc[1]), w=int(after_rc[2]), h=int(after_rc[3]))
+        res = dict(
+            ok=bool(ok),
+            status=status,
+            action=act,
+            targetId=f"win:{hwnd:x}",
+            rect=rect_dict,
+            bounds=bounds_dict,
+            windowBounds=bounds_dict,
+            windowState=win_state,
+            title=title,
+            inputOccupied=False,
+            **extra,
+        )
+        if used_uia_fallback:
+            res["fallback"] = "uia"
+        if not ok:
+            res["errorCode"] = status
+            res["error"] = f"窗口管理动作 {act} 执行失败"
+        return res
+
     # -------- 4. 观测窗口 --------
     def observe_window(self, *, hwnd: int, capture: str = "none", crop_bounds=None,
                        element_id: str | None = None, max_nodes: int = 160,
                        text_offset: int = 0, max_text_chars: int = 6000,
-                       ocr: str = "auto", zoom_scale: float | None = None) -> dict:
+                       ocr: str = "auto", zoom_scale: float | None = None,
+                       max_long_edge: int | None = None, image_format: str | None = None) -> dict:
         if not IS_WINDOWS:
             return dict(ok=False, errorCode="unsupported_os", error="桌面助手仅支持 Windows")
         t0 = time.monotonic()
@@ -714,6 +1021,7 @@ class UiaObserveMixin:
 
         image = None
         capture_error = None
+        capture_scale_meta: dict = {}
         ocr_mode = str(ocr or "auto").strip().lower()
         want_image = capture in {"window", "region"}
         want_ocr_only = (not want_image) and (ocr_mode == "always")
@@ -725,21 +1033,53 @@ class UiaObserveMixin:
                 if hit and hit.get("bounds"):
                     b = hit["bounds"]
                     crop = [b[0] - w_rect[0], b[1] - w_rect[1], b[2], b[3]]
-            cap = self._capture_single_window_png(
-                hwnd,
-                crop if capture == "region" else None,
+            cap_kw: dict = dict(
                 zoom_scale=zoom_scale if want_image else 1.0,
                 include_raw_png=True,
             )
+            if max_long_edge is not None:
+                cap_kw["max_long_edge"] = max_long_edge
+            if image_format is not None:
+                cap_kw["image_format"] = image_format
+            cap = self._capture_single_window_png(
+                hwnd,
+                crop if capture == "region" else None,
+                **cap_kw,
+            )
             if cap.get("ok") and want_image:
+                img_w = int(cap.get("imageWidth") or cap.get("width") or 0)
+                img_h = int(cap.get("imageHeight") or cap.get("height") or 0)
+                win_w_c = int(cap.get("windowWidth") or w_rect[2] or 0)
+                win_h_c = int(cap.get("windowHeight") or w_rect[3] or 0)
+                orig_w_c = int(cap.get("origWidth") or win_w_c or img_w or 0)
+                img_mime = str(cap.get("mime") or "image/png")
+                img_fmt = str(cap.get("format") or "PNG")
+                img_ext = str(cap.get("ext") or {"JPEG": "jpg", "WEBP": "webp", "PNG": "png"}.get(img_fmt.upper(), "png"))
+                scale_ref = orig_w_c if (capture == "region" and orig_w_c > 0) else (win_w_c or img_w or 1)
+                img_scale = float(cap["imageScale"]) if cap.get("imageScale") is not None else (float(img_w) / float(scale_ref) if img_w > 0 else 1.0)
+                pts_per_px = float(cap["pointsPerPixel"]) if cap.get("pointsPerPixel") is not None else (float(scale_ref) / float(img_w) if img_w > 0 else 1.0)
+                capture_scale_meta = dict(
+                    imageWidth=img_w,
+                    imageHeight=img_h,
+                    imageScale=img_scale,
+                    pointsPerPixel=pts_per_px,
+                    mime=img_mime,
+                    format=img_fmt,
+                )
                 image = dict(
-                    name=f"{title[:40] or 'window'}_{snap_ver}.png",
+                    name=f"{title[:40] or 'window'}_{snap_ver}.{img_ext}",
                     bytes=cap["bytes"],
                     hash=cap["hash"],
-                    mime="image/png",
-                    format="PNG",
-                    width=cap["width"],
-                    height=cap["height"],
+                    mime=img_mime,
+                    format=img_fmt,
+                    width=img_w,
+                    height=img_h,
+                    imageWidth=img_w,
+                    imageHeight=img_h,
+                    windowWidth=win_w_c,
+                    windowHeight=win_h_c,
+                    imageScale=img_scale,
+                    pointsPerPixel=pts_per_px,
                     data_url=cap["data_url"],
                     source=dict(kind="desktop-capture", targetId=f"win:{hwnd:x}", captureMode=capture, crop=crop),
                 )
@@ -835,6 +1175,9 @@ class UiaObserveMixin:
             selfElevated=self._self_elevated,
             windowState=state,
             bounds=dict(x=w_rect[0], y=w_rect[1], w=w_rect[2], h=w_rect[3]),
+            windowWidth=int(w_rect[2]),
+            windowHeight=int(w_rect[3]),
+            **capture_scale_meta,
             coordinateSystem="controls[].bounds=screen_abs; controls[].relBounds/ocrLines[].bounds/unexpandedItems[].bounds/crop_bounds/region_bounds=window_relative",
             elapsedMs=int((time.monotonic() - t0) * 1000),
             controlCount=len(controls),
