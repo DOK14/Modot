@@ -117,6 +117,12 @@ from loop.core_runtime import command as core_command
 from loop.filelock import atomic_json, FileLock, read_text
 from loop.legacy_job_archive import LegacyJobArchive
 from loop.session import fmt_event      # noqa: E402
+class _SelfModuleProxy:  # Fallback live module view when loaded via spec without sys.modules registration
+    pass
+_SELF_FALLBACK = _SelfModuleProxy()
+_SELF_FALLBACK.__dict__ = globals()
+def _self_mod():
+    return sys.modules.get(__name__, _SELF_FALLBACK)
 
 INSTANCE_ID = uuid.uuid4().hex
 RUNS = ROOT / "runs"
@@ -1556,7 +1562,7 @@ def _start(task: str, min_reads=None, min_chars=None, max_turns=None,
         if not blank and policy != "readonly" and crew != "l4":
             with FileLock(workbench.writer_lock_path(cwd or APP)):
                 try:
-                    workbench.guard_workspace_writer(cwd or APP, sys.modules[__name__])
+                    workbench.guard_workspace_writer(cwd or APP, _self_mod())
                 except workbench.Problem as e:
                     return e.status, {"error":e.message,"code":e.code}
                 return _start_unlocked(task,min_reads,min_chars,max_turns,policy,cwd,blank,ctx,crew)
@@ -1853,7 +1859,7 @@ def _wait_subtasks_settled(d: Path, *, cancel_ordinary: bool = False, timeout: f
 
     if not (_wb.home() / "subtasks" / d.name).is_dir():
         return
-    sv = sys.modules[__name__]
+    sv = _self_mod()
     deadline = time.monotonic() + max(0.0, float(timeout))
     while True:
         blocking = _blocking_subtasks(d)
@@ -1979,7 +1985,7 @@ def _run_pending(d: Path) -> None:
                                 if (workbench.home() / "subtasks" / d.name).is_dir():
                                     _sub_next.cancel_all(
                                         d.name,
-                                        sys.modules[__name__],
+                                        _self_mod(),
                                         code="user_interrupt",
                                         reason="用户立即打断重审",
                                     )
@@ -2311,7 +2317,7 @@ def _continue(d: Path, text: str, min_reads=None, min_chars=None,
         if restart_run:
             from loop import conversation_recovery
             if not conversation_recovery.eligible(
-                d, restart_run, checkpoint, sys.modules[__name__], allow_paused=allow_paused
+                d, restart_run, checkpoint, _self_mod(), allow_paused=allow_paused
             ):
                 return 409, {"code": "not_resumable"}
             execution_config = saved
@@ -2338,7 +2344,7 @@ def _continue(d: Path, text: str, min_reads=None, min_chars=None,
                             or jid != saved.get('delegationId'))
         from contextlib import ExitStack
         from loop.code_service import reconcile_interrupted_writes, selected_write_paths
-        own_directory = workbench.recorded_directory(d, sys.modules[__name__])
+        own_directory = workbench.recorded_directory(d, _self_mod())
         targets = [own_directory] + selected_write_paths(d.name)
         parallel = workbench.parallel_project_chat(workbench.registry()["threads"].get(d.name))
         with ExitStack() as ownership:
@@ -2358,9 +2364,9 @@ def _continue(d: Path, text: str, min_reads=None, min_chars=None,
                 if restart_run:
                     from loop import subtasks as _subtasks
                     settled_subtasks = _subtasks.settle_interrupted_children(
-                        d.name, sys.modules[__name__], parent_run_id=restart_run
+                        d.name, _self_mod(), parent_run_id=restart_run
                     )
-                policy = workbench.guard_continuation(d, policy or POLICY, sys.modules[__name__])
+                policy = workbench.guard_continuation(d, policy or POLICY, _self_mod())
                 recovered = reconcile_interrupted_writes(d.name, [p for p in targets if locks[p] in held])
                 from loop import projects, permissions
                 original = (
@@ -2528,7 +2534,7 @@ def _continue_unlocked(d: Path, text: str, min_reads=None, min_chars=None,
         # Blank sessions have no session.json yet; honor the registered cwd on
         # their first turn, exactly as on subsequent --resume turns.
         from loop import workbench
-        args += ["--cwd", workbench.recorded_directory(d, sys.modules[__name__])]
+        args += ["--cwd", workbench.recorded_directory(d, _self_mod())]
         if min_reads is not None:
             args += ["--min-reads", str(int(min_reads))]
         if min_chars is not None:
@@ -2604,7 +2610,7 @@ class H(BaseHTTPRequestHandler):
     def _authed(self) -> bool:
         self._principal = None
         req_path = urllib.parse.urlparse(self.path).path.rstrip("/")
-        internal = SA.authorize_internal_route(self, req_path, sys.modules[__name__])
+        internal = SA.authorize_internal_route(self, req_path, _self_mod())
         if internal is not None:
             return internal
         import hmac
@@ -2696,7 +2702,7 @@ class H(BaseHTTPRequestHandler):
             return self._delete_host_context(hc_match.group(1))
         if path == "/api/v2/host/mcp-servers" or path.startswith("/api/v2/host/mcp-servers/"):
             from loop import workbench
-            code, result = workbench.handle("DELETE", path, q, {}, sys.modules[__name__])
+            code, result = workbench.handle("DELETE", path, q, {}, _self_mod())
             return self._json(result, code)
         if path.startswith("/api/"):
             return self._json({"error": "不支持该路径的 DELETE 请求"}, 405)
@@ -2827,7 +2833,7 @@ class H(BaseHTTPRequestHandler):
             if not self._check_scope(path, q):
                 return
 
-        if SA.dispatch_get(self, path, q, P.data_root(), sys.modules[__name__]):
+        if SA.dispatch_get(self, path, q, P.data_root(), _self_mod()):
             return
         if path == "/api/v2/events/stream":
             return self._get_outbound_event_stream(q)
@@ -2850,7 +2856,7 @@ class H(BaseHTTPRequestHandler):
 
         if path.startswith("/api/v2/"):
             from loop import workbench
-            code, result = workbench.handle("GET", path, q, {}, sys.modules[__name__])
+            code, result = workbench.handle("GET", path, q, {}, _self_mod())
             return self._json(result, code)
 
         if path.startswith("/api/operations/"):
@@ -3251,7 +3257,7 @@ class H(BaseHTTPRequestHandler):
                 return self._json({"ok": False, "code": "server_shutting_down", "error": "服务正在关闭，未接受新派发", "submitted": False, "safeFallback": False}, 503)
             return self._json({"ok": False, "code": "server_shutting_down", "error": "服务正在关闭，未接受新任务"}, 503)
 
-        if SA.dispatch_post(self, path, q, body, P.data_root(), sys.modules[__name__]):
+        if SA.dispatch_post(self, path, q, body, P.data_root(), _self_mod()):
             return
 
         if path == "/api/v2/desktop/efficiency":
@@ -3287,7 +3293,7 @@ class H(BaseHTTPRequestHandler):
         request_id = self.headers.get("X-Request-ID")
         if path == "/api/agent-tools":
             from loop import agent_gateway, workbench
-            authorized_ident = agent_gateway.authorize(self.headers.get("X-Harness-Agent-Token"), sys.modules[__name__])
+            authorized_ident = agent_gateway.authorize(self.headers.get("X-Harness-Agent-Token"), _self_mod())
             try:
                 agent_gateway.validate_call(authorized_ident, body, request_id or "")
             except workbench.Problem as error:
@@ -3316,7 +3322,7 @@ class H(BaseHTTPRequestHandler):
             )
             if auth_ctx is None:
                 return self._deny()
-            result = _ce.dispatch_mcp_call(auth_ctx, body if isinstance(body, dict) else {}, sys.modules[__name__])
+            result = _ce.dispatch_mcp_call(auth_ctx, body if isinstance(body, dict) else {}, _self_mod())
             status = 200 if result.get("ok") else int(result.get("httpStatus") or 400)
             return self._json(result, status)
 
@@ -3521,7 +3527,7 @@ class H(BaseHTTPRequestHandler):
                 if (path == "/api/v2/host/mcp-servers" or path.startswith("/api/v2/host/mcp-servers/"))
                 else {}
             )
-            code, result = workbench.handle("POST", path, q, body, sys.modules[__name__])
+            code, result = workbench.handle("POST", path, q, body, _self_mod())
             result = self._inject_media_stream_url(code, result)
             if code == 200:
                 self._maybe_revoke_media_stream(path, body)
@@ -4037,17 +4043,17 @@ class H(BaseHTTPRequestHandler):
 
     def _post_agent_tools(self, body):
         from loop import agent_gateway, workbench
-        ident = agent_gateway.authorize(self.headers.get("X-Harness-Agent-Token"), sys.modules[__name__])
+        ident = agent_gateway.authorize(self.headers.get("X-Harness-Agent-Token"), _self_mod())
         if not ident:
             return self._deny()
         try:
             directory = _resolve_sid(ident)
             watch = CTRL.StopWatch(CTRL.path(directory)) if directory else None
             def validate_live():
-                if (agent_gateway.authorize(self.headers.get("X-Harness-Agent-Token"), sys.modules[__name__]) != ident
+                if (agent_gateway.authorize(self.headers.get("X-Harness-Agent-Token"), _self_mod()) != ident
                         or not watch or watch.immediate()):
                     raise workbench.Problem("expired_run", "所属运行已结束或能力已轮换，未启动新操作", 403)
-            return self._json(agent_gateway.dispatch(ident, body, validate_live, sys.modules[__name__]))
+            return self._json(agent_gateway.dispatch(ident, body, validate_live, _self_mod()))
         except workbench.Problem as error:
             return self._json({"ok":False,"code":error.code,"error":error.message}, error.status)
 
@@ -5533,7 +5539,7 @@ def main(argv=None) -> int:
         if _is_shutting_down(srv) or (parent_monitor is not None and not parent_monitor.is_alive()):
             _mark_shutting_down(srv)
             return 0
-        SCHEDULED_TASKS = scheduled_tasks.Scheduler(sys.modules[__name__])
+        SCHEDULED_TASKS = scheduled_tasks.Scheduler(_self_mod())
         SCHEDULED_TASKS.start()
         threading.Thread(target=imagine_jobs.recover, args=(_resolve_sid,), daemon=True).start()
         threading.Thread(target=conversation_record.recover, args=(_resolve_sid,), daemon=True).start()
@@ -5544,13 +5550,13 @@ def main(argv=None) -> int:
             if _is_shutting_down(srv):
                 return
             project_transaction.recover(store)
-            subtasks.recover(sys.modules[__name__])
-            conversation_recovery.recover(sys.modules[__name__], tickets)
+            subtasks.recover(_self_mod())
+            conversation_recovery.recover(_self_mod(), tickets)
 
         threading.Thread(target=recover_projects, args=(project_task_view.store(),),
                          name="project-write-staging-recovery", daemon=True).start()
         from loop import checkout_reclaim
-        checkout_reclaim.start(sys.modules[__name__])
+        checkout_reclaim.start(_self_mod())
         from loop import sandbox_lifecycle
         sandbox_lifecycle.start_recovery(P.data_root())
         print("harness 接口：%s/api/health" % base_url)
@@ -5598,7 +5604,7 @@ def main(argv=None) -> int:
         if watchdog_thread is not None and watchdog_thread is not threading.current_thread():
             watchdog_thread.join(timeout=1.0)
         if srv is not None:
-            _shutdown_server_resources(sys.modules[__name__], srv)
+            _shutdown_server_resources(_self_mod(), srv)
             _set_active_server(None)
         if imagine_jobs is not None:
             try:

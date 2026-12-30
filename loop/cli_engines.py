@@ -24,7 +24,8 @@ from . import modot_mcp_server as MODOT_MCP
 from . import workbench as W
 from .core_runtime import mcp_server_command, tool_python
 from .engines.acp_base import (
-    AcpStdioClient, acp_list_sessions, normalize_acp_cwd, translate_acp_notification,
+    AcpEngineAdapter, AcpEngineSpec, AcpStdioClient, EngineCapabilities,
+    acp_list_sessions, normalize_acp_cwd, translate_acp_notification,
 )
 from .engines.common import (
     COMMON_FAILURE_RULES, CliEngineAdapter, ENGINE_IDS, FAILURE_CATEGORIES,
@@ -142,21 +143,18 @@ class GenericCliAdapter(CliEngineAdapter):
         return AgyAdapter()._parse_json(obj)
 
 
-_ADAPTER_CLASSES: dict[str, type[CliEngineAdapter]] = {
-    "codex": CodexAdapter,
-    "agy": AgyAdapter,
-    "workbuddy": WorkBuddyAdapter,
-    "grok": GrokAdapter,
-    "claude": ClaudeAdapter,
-    "cursor": CursorAdapter,
-    "gemini": GeminiAdapter,
-    "copilot": CopilotAdapter,
-    "kimi": KimiAdapter,
-    "qwen": QwenAdapter,
-    "opencode": OpenCodeAdapter,
-    "qoder": QoderAdapter,
-}
+_BUILTIN_ADAPTER_CLASSES: tuple[type[CliEngineAdapter], ...] = (
+    CodexAdapter, AgyAdapter, WorkBuddyAdapter, GrokAdapter,
+    ClaudeAdapter, CursorAdapter, GeminiAdapter, CopilotAdapter,
+    KimiAdapter, QwenAdapter, OpenCodeAdapter, QoderAdapter,
+)
+_ADAPTER_CLASSES: dict[str, type[CliEngineAdapter]] = {cls.engine_id: cls for cls in _BUILTIN_ADAPTER_CLASSES}
 _ADAPTERS: dict[str, CliEngineAdapter] = {k: cls() for k, cls in _ADAPTER_CLASSES.items()}
+_ENGINE_ALIASES: dict[str, str] = {
+    alias: cls.engine_id
+    for cls in _BUILTIN_ADAPTER_CLASSES
+    for alias in getattr(cls, "ALIASES", ())
+}
 
 
 def get_adapter(engine_id: str, cfg: dict[str, Any] | None = None) -> CliEngineAdapter:
@@ -375,16 +373,9 @@ def get_engine_quota(engine_id: str, *, force: bool = False) -> dict[str, Any]:
 
 
 def _fast_local_sessions_count(eid: str, adapter: CliEngineAdapter, exe: str) -> int:
-    if eid == "agy" and exe:
-        # 后台探测计数直接走极速 `agy conversations list` (~200ms)，避免为计数拉起整套 `agy acp` 服务 (~3.5s)
-        rc, out, _ = _run_quick_cmd(_wrap_windows_argv([exe, "conversations", "list", "--limit", "50"]), exe_path=exe, timeout=6.0)
-        if rc == 0 and out.strip():
-            return len(_parse_agy_conversations_list_text(out, limit=50))
-        return 0
-    if eid == "grok" and isinstance(adapter, GrokAdapter):
-        # Grok CLI 的 `grok sessions list` 同步子进程耗时 ~5.76s；探测热路径跳过，
-        # 保留 `GrokAdapter.list_local_sessions()` 供「挂接会话」弹窗按需调用。
-        return 0
+    fn = getattr(adapter, "fast_local_sessions_count", None)
+    if callable(fn):
+        return int(fn(exe, limit=50))
     return len(adapter.list_local_sessions(limit=50, exe_path=exe))
 
 
@@ -762,11 +753,12 @@ def probe_engine(engine_id: str, *, force: bool = False, include_quota: bool = F
             is_stale = age >= _PROBE_TTL_SEC
             base_snapshot = dict(hit[1])
         cached = _apply_cfg_overlay(base_snapshot, ecfg, eid)
-        if eid == "workbuddy" and cached.get("installed"):
-            # WorkBuddy 鉴权状态纯本地 stat/日志尾部探测（<2ms、零子进程），命中缓存时也实时同步
-            fresh_auth = WorkBuddyAdapter().check_auth_status(str(cached.get("executablePath") or ""))
-            if fresh_auth is not None:
-                cached["authStatus"] = fresh_auth
+        if cached.get("installed"):
+            adapter_c = get_adapter(eid, cfg)
+            if getattr(getattr(adapter_c, "capabilities", None), "refresh_auth_on_cache_hit", False):
+                fresh_auth = adapter_c.check_auth_status(str(cached.get("executablePath") or ""))
+                if fresh_auth is not None:
+                    cached["authStatus"] = fresh_auth
         if is_stale:
             _schedule_probe_refresh(eid, cache_key, include_quota=include_quota)
         if include_quota and cached.get("installed"):
@@ -963,32 +955,16 @@ def launch_official_auth(engine_id: str, action: str = "login") -> dict[str, Any
     adapter = get_adapter(eid, cfg)
     argv = adapter.official_auth_command(exe, action)
     invalidate_engine_probe_cache(eid)
-    if eid == "workbuddy":
-        clear_workbuddy_auth_failure()
+    adapter.on_auth_launch(action)
     try:
         from . import cli_warm_pool as _cwp
         _cwp.release_all(engine_id=eid, idle_only=True)
     except Exception:
         pass
-    wb_banner_lines: list[str] = []
-    if eid == "workbuddy":
-        if action == "logout":
-            wb_banner_lines = [
-                "=== Modot · WorkBuddy / CodeBuddy CLI 官方退出指引 ===",
-                "进入交互界面后，请直接输入 /logout 并回车完成退出。",
-                "完成后关闭此窗口回到 Modot 即可。",
-            ]
-        else:
-            wb_banner_lines = [
-                "=== Modot · WorkBuddy / CodeBuddy CLI 官方登录指引 ===",
-                "CodeBuddy CLI 使用交互式斜杠命令登录：",
-                "  1) 若此前提示 401 登录过期：请先输入 /logout 并回车，再输入 /login 并回车；",
-                "  2) 若首次登录：进入界面后直接输入 /login 并回车并在浏览器完成授权。",
-                "完成后关闭此窗口回到 Modot，状态将自动同步为「已登录」。",
-            ]
+    banner_lines = adapter.auth_launch_banner(action)
     if IS_WINDOWS:
         cmd_str = " ".join(f'"{a}"' if " " in a else a for a in argv)
-        prefix_ps = "".join(f'Write-Host "{ln}" -ForegroundColor Cyan; ' for ln in wb_banner_lines)
+        prefix_ps = "".join(f'Write-Host "{ln}" -ForegroundColor Cyan; ' for ln in banner_lines)
         if prefix_ps:
             prefix_ps += 'Write-Host ""; '
         ps_cmd = f'{prefix_ps}& {cmd_str}; Write-Host ""; Write-Host "官方认证命令已结束，可关闭此窗口回到 Modot。"'
@@ -999,14 +975,7 @@ def launch_official_auth(engine_id: str, action: str = "login") -> dict[str, Any
         )
     else:
         subprocess.Popen(argv, env=ensure_subprocess_env(exe))
-    if eid == "workbuddy":
-        notice = (
-            "已在独立终端打开 WorkBuddy / CodeBuddy CLI；请在终端输入 /logout 并回车退出。"
-            if action == "logout"
-            else "已在独立终端打开 WorkBuddy / CodeBuddy CLI；若此前遇 401 失效，请先输入 /logout 再输入 /login 完成重新授权。"
-        )
-    else:
-        notice = f"已在独立终端窗口拉起 {eid} 官方 {action} 流程，请在浏览器/终端完成官方认证后回到 Modot。"
+    notice = adapter.auth_launch_notice(action)
     return {
         "ok": True,
         "engine": eid,
@@ -1225,8 +1194,9 @@ def build_runtime_context_preamble(
                 f"凡操作「{host_app}」自身的页面、控件、主题/导航切换或工作台数据，禁止走 Computer Use（`desktop_*` 截图点鼠），"
                 f"必须走对应的本机回环 MCP 插件（{plugin_label}，经 `modot_inspect_plugin_tools` → `modot_call_plugin_tool` 调用）；{external_tail}"
             )
-    if str(engine_id or "").strip().lower() == "agy":
-        lines.append("- 若在首轮启动或切换模型/权限配置后见到内部日志提示 `server restart`，属于 Modot 宿主按会话边界重建隔离 AGY 实例的正常行为，并非异常崩溃；同配置下的连续多轮追问将自动复用会话级常驻暖进程。")
+    adapter_pre = _ADAPTERS.get(str(engine_id or "").strip().lower())
+    if adapter_pre is not None:
+        lines.extend(adapter_pre.runtime_context_notes(is_supervised_child=is_supervised_child, cwd=cwd))
     if is_supervised_child:
         lines.append("- 当前会话属于受监督子会话（max_depth=1，不可继续向外派发二级子 Agent）；专注高质量完成本项任务并在结尾给出清晰改动与验证摘要。")
     else:
@@ -1589,42 +1559,10 @@ def _parse_terminal_result(engine_id: str, raw_line: str) -> tuple[bool, bool]:
     if not isinstance(obj, dict):
         return False, False
     eid = str(engine_id or "").strip().lower()
-    ev = str(obj.get("event") or obj.get("type") or "").strip().lower()
-    if eid == "agy":
-        if ev == "result":
-            inner = obj.get("result") if isinstance(obj.get("result"), dict) else obj
-            st = str(inner.get("status") or "").strip().upper()
-            is_err = bool(inner.get("error")) or (bool(st) and st != "SUCCESS")
-            return True, is_err
-        return False, False
-    if eid == "codex":
-        if ev == "turn.completed":
-            return True, False
-        if ev == "turn.failed":
-            return True, True
-        return False, False
-    if eid in {"workbuddy", "claude", "cursor", "gemini", "qwen", "qoder", "kimi"}:
-        if ev == "result":
-            sub = str(obj.get("subtype") or "").strip().lower()
-            st = str(obj.get("status") or "").strip().lower()
-            is_err = bool(obj.get("is_error") or obj.get("error")) or sub.startswith("error") or st == "error"
-            return True, is_err
-        return False, False
-    if eid == "copilot":
-        if ev in {"result", "session.idle", "turn.completed"}:
-            data = obj.get("data") if isinstance(obj.get("data"), dict) else obj
-            is_err = bool(data.get("is_error") or data.get("error"))
-            return True, is_err
-        return False, False
-    if eid == "grok":
-        if ev in {"end", "result"}:
-            is_err = bool(obj.get("is_error") or obj.get("error"))
-            return True, is_err
-        return False, False
-    if ev == "result":
-        is_err = bool(obj.get("is_error") or obj.get("error"))
-        return True, is_err
-    return False, False
+    adapter = _ADAPTERS.get(eid)
+    if adapter is not None:
+        return adapter.parse_terminal_event(obj)
+    return CliEngineAdapter().parse_terminal_event(obj)
 
 
 _CLI_FILE_WRITE_TOOLS = frozenset({
@@ -2362,7 +2300,7 @@ def _try_run_agy_warm_turn(
     stop_path = stop_u.path or "/api/v2/cli-engines/warm-stop"
     raw_body = json.dumps(req_payload, ensure_ascii=False).encode("utf-8")
     conv_id = str(req_payload.get("conversationId") or "")
-    engine_id = str(req_payload.get("engineId") or "agy")
+    engine_id = str(req_payload.get("engineId") or "").strip().lower()
     run_id = str(req_payload.get("runId") or "")
 
     conn_lock = threading.Lock()
@@ -3083,12 +3021,10 @@ def run_cli_turn(
             "versionInfo": cached_ver,
             "error": str(cached_ver.get("probeError") or f"{eid} CLI 版本过低不受支持，请升级后再使用。"),
         }
-    eff_model = (model or "").strip() or str(ecfg.get("defaultModel") or "").strip()
-    if eid == "codex" and eff_model in {"gpt-5.4", "gpt-5.3-codex", "gpt-5-codex", "o3"}:
-        # 避免历史默认或旧绑定残留 ChatGPT 账号不支持的占位模型名
-        avail_ids = {m["id"] for m in adapter.list_models(exe) if m.get("id")}
-        if avail_ids and eff_model not in avail_ids:
-            eff_model = ""
+    eff_model = adapter.normalize_model(
+        (model or "").strip() or str(ecfg.get("defaultModel") or "").strip(),
+        exe,
+    )
     eff_effort = (effort or "").strip() or str(ecfg.get("defaultEffort") or "")
 
     groups = _effective_cli_mcp_groups(cfg, mcp_groups, is_supervised_child=is_supervised_child)
@@ -3160,17 +3096,13 @@ def run_cli_turn(
 
     eff_pm_norm = str(permission_mode or "workspace").strip().lower()
     acp_result: dict[str, Any] | None = None
-    # 「请求批准（ask）」档位下，AGY 与 WorkBuddy 走官方标准 ACP 双向协议，将 CLI 工具审批桥接到 Modot 原生审批卡片
-    if (
-        eff_pm_norm == "ask"
-        and eid in {"agy", "workbuddy"}
-        and bool(conversation_id and run_id)
-        and os.environ.get("MODOT_CLI_ACP_ASK_DISABLED") != "1"
+    # 由适配器声明式能力驱动：支持 ACP 双向审批的引擎优先走标准 ACP 协议；握手失败或禁用时自动回退
+    if callable(getattr(adapter, "should_use_acp_turn", None)) and adapter.should_use_acp_turn(
+        permission_mode=eff_pm_norm,
+        conversation_id=conversation_id,
+        run_id=run_id,
     ):
-        from .engines.acp_turn import run_acp_approval_turn
-
-        acp_result = run_acp_approval_turn(
-            engine_id=eid,
+        acp_result = adapter.run_acp_turn(
             exe=exe,
             prompt=full_prompt,
             cwd=cwd_str,
@@ -3193,29 +3125,7 @@ def run_cli_turn(
     _warm_engine_enabled = (
         acp_result is None
         and not _is_oneshot_subtask_conversation(conversation_id)
-        and os.environ.get("MODOT_CLI_WARM_DISABLED") != "1"
-        and (
-            (
-                eid == "agy"
-                and os.environ.get("MODOT_AGY_WARM_DISABLED") != "1"
-                and os.environ.get("MODOT_AGY_WARM", "1") != "0"
-            )
-            or (
-                eid == "workbuddy"
-                and os.environ.get("MODOT_WORKBUDDY_WARM_DISABLED") != "1"
-                and os.environ.get("MODOT_WORKBUDDY_WARM", "1") != "0"
-            )
-            or (
-                eid == "codex"
-                and os.environ.get("MODOT_CODEX_WARM_DISABLED") != "1"
-                and os.environ.get("MODOT_CODEX_WARM", "1") != "0"
-            )
-            or (
-                eid == "claude"
-                and os.environ.get("MODOT_CLAUDE_WARM_DISABLED") != "1"
-                and os.environ.get("MODOT_CLAUDE_WARM", "1") != "0"
-            )
-        )
+        and adapter.is_warm_pool_enabled()
     )
     if _warm_engine_enabled and mcp_endpoint and mcp_token:
         warm_result = _try_run_agy_warm_turn(
@@ -3709,11 +3619,10 @@ def run_cli_turn(
         }
         metrics["failureCategory"] = fc.category.value
         metrics["retryable"] = bool(fc.retryable)
-        if eid == "workbuddy" and is_workbuddy_auth_error_text(err_msg):
-            record_workbuddy_auth_failure(err_msg)
-            invalidate_engine_probe_cache("workbuddy")
-    elif eid == "workbuddy":
-        clear_workbuddy_auth_failure()
+        if adapter.on_turn_failure(err_msg):
+            invalidate_engine_probe_cache(eid)
+    else:
+        adapter.on_turn_success()
     return {
         "ok": ok,
         "exitCode": rc,
@@ -3782,26 +3691,9 @@ def resolve_engine_choice(engine: str = "", model: str = "", effort: str = "") -
     if e in ENGINE_IDS or e in custom_ids:
         return {"kind": "cli", "engine": e, "model": m, "effort": ef}
 
-    # 别名兼容
-    alias_map = {
-        "antigravity": "agy",
-        "codebuddy": "workbuddy",
-        "cbc": "workbuddy",
-        "claude-code": "claude",
-        "claudecode": "claude",
-        "cursor-agent": "cursor",
-        "cursor-cli": "cursor",
-        "gemini-cli": "gemini",
-        "github-copilot": "copilot",
-        "gh-copilot": "copilot",
-        "kimi-code": "kimi",
-        "kimi-cli": "kimi",
-        "qwen-code": "qwen",
-        "qodercli": "qoder",
-        "iflow": "qoder",
-    }
-    if e in alias_map:
-        return {"kind": "cli", "engine": alias_map[e], "model": m, "effort": ef}
+    # 别名兼容（由各适配器声明式 ALIASES 汇总）
+    if e in _ENGINE_ALIASES:
+        return {"kind": "cli", "engine": _ENGINE_ALIASES[e], "model": m, "effort": ef}
 
     # API 档案解析（支持传 profile id、档案名或模型名片段，如 "deepseek" / "grok" / "gemini"）
     from . import models as M

@@ -14,7 +14,7 @@ import sys
 from typing import Any, Callable
 
 from .common import (
-    CRASH_EXIT_CODES, CliEngineAdapter, FailureCategory, FailureRule,
+    CRASH_EXIT_CODES, CliEngineAdapter, EngineCapabilities, FailureCategory, FailureRule,
     IS_WINDOWS, _CREATE_NO_WINDOW, _DEFAULT_MODELS, _ce_attr,
     _classify_tool_kind, _format_reset_countdown, _human_tool_title, _norm_dir,
     _run_quick_cmd, _short_shell_label, _toml_str, _wrap_windows_argv,
@@ -128,6 +128,21 @@ class CodexAdapter(CliEngineAdapter):
     """OpenAI Codex CLI（`codex exec --json` / `codex exec resume` + `-c mcp_servers.modot...`）。"""
 
     engine_id = "codex"
+    capabilities: EngineCapabilities = EngineCapabilities(
+        protocol="codex_exec",
+        supports_acp=False,
+        acp_fallback_to_legacy=True,
+        warm_pool_kind="codex",
+        warm_pool_env_prefix="MODOT_CODEX_WARM",
+        warm_pool_loader="loop.codex_app_server_pool:POOL",
+        warm_pool_mcp_fingerprint=True,
+        supports_quota_probe=True,
+        supports_account_switch=True,
+        prompt_delivery_style="codex",
+        terminal_event_style="turn_lifecycle",
+        default_reasoning_models=("gpt-5.4", "gpt-5.3-codex", "gpt-5-codex", "o3"),
+        supports_permission_mode_sync=True,
+    )
     VERSION_ARGS: tuple[str, ...] = ("--version",)
     MIN_CLI_VERSION: tuple[int, ...] = (0, 1, 0)
     FAILURE_RULES: tuple[FailureRule, ...] = (

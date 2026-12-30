@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import atexit
 from dataclasses import dataclass, field
+import importlib
 import json
 import os
 from pathlib import Path
@@ -489,21 +490,10 @@ def build_agy_warm_command(
             cleanup_hooks.append(hook)
 
     # Git Worktree 场景下放行主仓库 `.git` 目录，确保沙箱内 git 命令正常
-    if cwd:
-        try:
-            git_ptr = Path(cwd) / ".git"
-            if git_ptr.is_file():
-                raw_ptr = git_ptr.read_text(encoding="utf-8", errors="replace").strip()
-                if raw_ptr.lower().startswith("gitdir:"):
-                    gd_raw = raw_ptr.split(":", 1)[1].strip()
-                    gd_path = Path(gd_raw) if Path(gd_raw).is_absolute() else (Path(cwd) / gd_raw)
-                    gd_resolved = gd_path.resolve()
-                    common_git = gd_resolved.parent.parent if gd_resolved.parent.name == "worktrees" else gd_resolved
-                    if common_git.is_dir():
-                        argv.extend(["--add-dir", str(common_git)])
-        except OSError:
-            pass
-
+    from .engines.acp_base import _resolve_worktree_common_git_dir
+    common_git = _resolve_worktree_common_git_dir(cwd)
+    if common_git is not None:
+        argv.extend(["--add-dir", str(common_git)])
     for extra_d in (extra_read_dirs or ()):
         try:
             ed_path = Path(extra_d).resolve()
@@ -511,18 +501,53 @@ def build_agy_warm_command(
                 argv.extend(["--add-dir", str(ed_path)])
         except OSError:
             pass
-
     if mcp_bridge_cmd and pm != "full":
         sf = Path(tempfile.gettempdir()) / f"modot-agy-warm-settings-{uuid.uuid4().hex[:12]}.json"
-        sf.write_text(
-            json.dumps({"permissions": {"allow": ["mcp(modot/*)"]}}, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        sf.write_text(json.dumps({"permissions": {"allow": ["mcp(modot/*)"]}}, ensure_ascii=False), encoding="utf-8")
         if temp_files is not None:
             temp_files.append(sf)
         argv.extend(["--settings", str(sf)])
-
     return CE._wrap_windows_argv(argv)
+
+
+def _engine_adapter(engine_id: str) -> CE.CliEngineAdapter | None:
+    return CE._ADAPTERS.get(str(engine_id or "").strip().lower())
+
+
+def _append_temp_mcp_and_dirs(
+    argv: list[str],
+    *,
+    prefix: str,
+    pm: str,
+    mcp_bridge_cmd: list[str] | None,
+    mcp_bridge_env: dict[str, str] | None,
+    temp_files: list[Path] | None,
+    extra_read_dirs: list[str] | None,
+) -> None:
+    if mcp_bridge_cmd:
+        mcp_cfg = {
+            "mcpServers": {
+                "modot": {
+                    "command": mcp_bridge_cmd[0],
+                    "args": list(mcp_bridge_cmd[1:]),
+                    "env": dict(mcp_bridge_env or {}),
+                }
+            }
+        }
+        tf = Path(tempfile.gettempdir()) / f"{prefix}{uuid.uuid4().hex[:12]}.json"
+        tf.write_text(json.dumps(mcp_cfg, ensure_ascii=False), encoding="utf-8")
+        if temp_files is not None:
+            temp_files.append(tf)
+        argv.extend(["--mcp-config", str(tf), "--strict-mcp-config"])
+        if pm != "full":
+            argv.extend(["--allowedTools", "mcp__modot__*"])
+    for extra_d in (extra_read_dirs or ()):
+        try:
+            ed_path = Path(extra_d).resolve()
+            if ed_path.is_dir():
+                argv.extend(["--add-dir", str(ed_path)])
+        except OSError:
+            pass
 
 
 def build_workbuddy_warm_command(
@@ -541,12 +566,8 @@ def build_workbuddy_warm_command(
 ) -> list[str]:
     """构造官方 WorkBuddy / CodeBuddy `stream-json` 长连接启动参数（实测二轮首包 0.03s，独立临时 MCP 配置不锁目录）。"""
     argv = [
-        exe_path,
-        "--print",
-        "--input-format", "stream-json",
-        "--output-format", "stream-json",
-        "--verbose",
-        "--include-partial-messages",
+        exe_path, "--print", "--input-format", "stream-json",
+        "--output-format", "stream-json", "--verbose", "--include-partial-messages",
     ]
     if resume_session_id:
         argv.extend(["--resume", resume_session_id])
@@ -556,44 +577,19 @@ def build_workbuddy_warm_command(
     ef_clean = (effort or "").strip().lower()
     if ef_clean in {"minimal", "low", "medium", "high", "xhigh", "max"}:
         argv.extend(["--effort", ef_clean])
-
     pm = str(permission_mode or "workspace").lower()
     if pm == "readonly":
         argv.extend(["--permission-mode", "plan"])
     elif pm == "ask":
         argv.extend(["--permission-mode", "default"])
     elif pm in {"workspace", "auto"}:
-        # 「帮我批准」映射为官方 `--permission-mode auto`（启用内置自动审批策略，避免无头模式直接拒绝 PowerShell/Bash）
         argv.extend(["--permission-mode", "auto"])
     elif pm == "full":
         argv.extend(["--permission-mode", "bypassPermissions", "-y"])
-
-    if mcp_bridge_cmd:
-        mcp_cfg = {
-            "mcpServers": {
-                "modot": {
-                    "command": mcp_bridge_cmd[0],
-                    "args": list(mcp_bridge_cmd[1:]),
-                    "env": dict(mcp_bridge_env or {}),
-                }
-            }
-        }
-        tf = Path(tempfile.gettempdir()) / f"modot-wb-warm-mcp-{uuid.uuid4().hex[:12]}.json"
-        tf.write_text(json.dumps(mcp_cfg, ensure_ascii=False), encoding="utf-8")
-        if temp_files is not None:
-            temp_files.append(tf)
-        argv.extend(["--mcp-config", str(tf), "--strict-mcp-config"])
-        if pm != "full":
-            argv.extend(["--allowedTools", "mcp__modot__*"])
-
-    for extra_d in (extra_read_dirs or ()):
-        try:
-            ed_path = Path(extra_d).resolve()
-            if ed_path.is_dir():
-                argv.extend(["--add-dir", str(ed_path)])
-        except OSError:
-            pass
-
+    _append_temp_mcp_and_dirs(
+        argv, prefix="modot-wb-warm-mcp-", pm=pm, mcp_bridge_cmd=mcp_bridge_cmd,
+        mcp_bridge_env=mcp_bridge_env, temp_files=temp_files, extra_read_dirs=extra_read_dirs,
+    )
     return CE._wrap_windows_argv(argv)
 
 
@@ -613,12 +609,8 @@ def build_claude_warm_command(
 ) -> list[str]:
     """构造官方 Claude Code `stream-json` 长连接启动参数（独立临时 MCP 配置，不污染工作区）。"""
     argv = [
-        exe_path,
-        "--print",
-        "--input-format", "stream-json",
-        "--output-format", "stream-json",
-        "--verbose",
-        "--include-partial-messages",
+        exe_path, "--print", "--input-format", "stream-json",
+        "--output-format", "stream-json", "--verbose", "--include-partial-messages",
     ]
     if resume_session_id:
         argv.extend(["--resume", resume_session_id])
@@ -628,7 +620,6 @@ def build_claude_warm_command(
     ef_clean = (effort or "").strip().lower()
     if ef_clean in {"low", "medium", "high", "xhigh", "max"}:
         argv.extend(["--effort", ef_clean])
-
     pm = str(permission_mode or "workspace").lower()
     if pm == "readonly":
         argv.extend(["--permission-mode", "plan"])
@@ -638,45 +629,27 @@ def build_claude_warm_command(
         argv.extend(["--permission-mode", "auto"])
     elif pm == "full":
         argv.extend(["--permission-mode", "bypassPermissions", "--dangerously-skip-permissions"])
-
-    if mcp_bridge_cmd:
-        mcp_cfg = {
-            "mcpServers": {
-                "modot": {
-                    "command": mcp_bridge_cmd[0],
-                    "args": list(mcp_bridge_cmd[1:]),
-                    "env": dict(mcp_bridge_env or {}),
-                }
-            }
-        }
-        tf = Path(tempfile.gettempdir()) / f"modot-claude-warm-mcp-{uuid.uuid4().hex[:12]}.json"
-        tf.write_text(json.dumps(mcp_cfg, ensure_ascii=False), encoding="utf-8")
-        if temp_files is not None:
-            temp_files.append(tf)
-        argv.extend(["--mcp-config", str(tf), "--strict-mcp-config"])
-        if pm != "full":
-            argv.extend(["--allowedTools", "mcp__modot__*"])
-
-    for extra_d in (extra_read_dirs or ()):
-        try:
-            ed_path = Path(extra_d).resolve()
-            if ed_path.is_dir():
-                argv.extend(["--add-dir", str(ed_path)])
-        except OSError:
-            pass
-
+    _append_temp_mcp_and_dirs(
+        argv, prefix="modot-claude-warm-mcp-", pm=pm, mcp_bridge_cmd=mcp_bridge_cmd,
+        mcp_bridge_env=mcp_bridge_env, temp_files=temp_files, extra_read_dirs=extra_read_dirs,
+    )
     return CE._wrap_windows_argv(argv)
 
 
-def _extract_agy_session_id(raw_line: str) -> str:
+def _parse_json_line(raw_line: str) -> dict[str, Any] | None:
     s = (raw_line or "").strip()
     if not s or not s.startswith("{"):
-        return ""
+        return None
     try:
         obj = json.loads(s)
     except ValueError:
-        return ""
-    if not isinstance(obj, dict):
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _extract_agy_session_id(raw_line: str) -> str:
+    obj = _parse_json_line(raw_line)
+    if obj is None:
         return ""
     sid = obj.get("conversation_id") or obj.get("conversationId") or obj.get("session_id")
     if not sid and isinstance(obj.get("result"), dict):
@@ -687,17 +660,8 @@ def _extract_agy_session_id(raw_line: str) -> str:
 
 
 def _extract_workbuddy_session_id(raw_line: str) -> str:
-    s = (raw_line or "").strip()
-    if not s or not s.startswith("{"):
-        return ""
-    try:
-        obj = json.loads(s)
-    except ValueError:
-        return ""
-    if not isinstance(obj, dict):
-        return ""
-    sid = obj.get("session_id") or obj.get("sessionId")
-    return str(sid or "").strip()
+    obj = _parse_json_line(raw_line)
+    return str((obj.get("session_id") or obj.get("sessionId") or "") if obj is not None else "").strip()
 
 
 @dataclass(frozen=True)
@@ -714,43 +678,25 @@ class WarmStreamSpec:
 
 
 AGY_WARM_SPEC = WarmStreamSpec(
-    engine_id="agy",
-    build_command=build_agy_warm_command,
-    format_turn_payload=lambda prompt: json.dumps(
-        {"event": "user", "message": {"content": prompt}}, ensure_ascii=False
-    ) + "\n",
+    engine_id=CE.AgyAdapter.engine_id, build_command=build_agy_warm_command,
+    format_turn_payload=lambda prompt: json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n",
     extract_session_id=_extract_agy_session_id,
-    env_ttl_key="MODOT_AGY_WARM_TTL_SEC",
-    env_max_key="MODOT_AGY_WARM_MAX_SESSIONS",
-    default_max_sessions=3,
-    exclusive_cwd=True,
+    env_ttl_key="MODOT_AGY_WARM_TTL_SEC", env_max_key="MODOT_AGY_WARM_MAX_SESSIONS",
+    default_max_sessions=3, exclusive_cwd=True,
 )
-
 WORKBUDDY_WARM_SPEC = WarmStreamSpec(
-    engine_id="workbuddy",
-    build_command=build_workbuddy_warm_command,
-    format_turn_payload=lambda prompt: json.dumps(
-        {"type": "user", "message": {"role": "user", "content": prompt}}, ensure_ascii=False
-    ) + "\n",
+    engine_id=CE.WorkBuddyAdapter.engine_id, build_command=build_workbuddy_warm_command,
+    format_turn_payload=lambda prompt: json.dumps({"type": "user", "message": {"role": "user", "content": prompt}}, ensure_ascii=False) + "\n",
     extract_session_id=_extract_workbuddy_session_id,
-    env_ttl_key="MODOT_WORKBUDDY_WARM_TTL_SEC",
-    env_max_key="MODOT_WORKBUDDY_WARM_MAX_SESSIONS",
-    default_max_sessions=3,
-    exclusive_cwd=False,
-    extra_env={"CODEBUDDY_SKIP_GIT_BASH_CHECK": "1"},
+    env_ttl_key="MODOT_WORKBUDDY_WARM_TTL_SEC", env_max_key="MODOT_WORKBUDDY_WARM_MAX_SESSIONS",
+    default_max_sessions=3, exclusive_cwd=False, extra_env={"CODEBUDDY_SKIP_GIT_BASH_CHECK": "1"},
 )
-
 CLAUDE_WARM_SPEC = WarmStreamSpec(
-    engine_id="claude",
-    build_command=build_claude_warm_command,
-    format_turn_payload=lambda prompt: json.dumps(
-        {"type": "user", "message": {"role": "user", "content": prompt}}, ensure_ascii=False
-    ) + "\n",
+    engine_id=CE.ClaudeAdapter.engine_id, build_command=build_claude_warm_command,
+    format_turn_payload=lambda prompt: json.dumps({"type": "user", "message": {"role": "user", "content": prompt}}, ensure_ascii=False) + "\n",
     extract_session_id=_extract_workbuddy_session_id,
-    env_ttl_key="MODOT_CLAUDE_WARM_TTL_SEC",
-    env_max_key="MODOT_CLAUDE_WARM_MAX_SESSIONS",
-    default_max_sessions=3,
-    exclusive_cwd=False,
+    env_ttl_key="MODOT_CLAUDE_WARM_TTL_SEC", env_max_key="MODOT_CLAUDE_WARM_MAX_SESSIONS",
+    default_max_sessions=3, exclusive_cwd=False,
 )
 
 
@@ -860,15 +806,18 @@ class StreamJsonWarmSession:
     def is_alive(self) -> bool:
         return (not self.closed) and (self.proc.poll() is None)
 
-    def prepare_agy_reuse(self, run_id: str, endpoint: str, groups: list[str]) -> None:
+    def prepare_mcp_reuse(self, run_id: str, endpoint: str, groups: list[str]) -> None:
         # 暖令牌与进程共存，工作区配置只在轮次运行时占用。等待期间不持池锁或关闭锁，
         # 以便同目录的单次任务能先退出，也允许 abort_session 唤醒本轮。
         from .engines.agy import OverlayWaitStopped, overlay_wait_controls
 
+        adapter = _engine_adapter(self.engine_id)
+        if adapter is None:
+            return
         env = _warm_mcp_env(self.conversation_id, run_id, endpoint, self.warm_mcp_token, groups)
         try:
             with overlay_wait_controls(self.abort_event.is_set):
-                hook = CE._prepare_agy_workspace_mcp(self.cwd, mcp_server_command(), env)
+                hook = adapter.prepare_workspace_mcp(self.cwd, mcp_server_command(), env)
         except OverlayWaitStopped as exc:
             raise _WarmAbortedError(str(exc)) from exc
         if hook is not None:
@@ -878,15 +827,19 @@ class StreamJsonWarmSession:
                     return
             # 租约刚获取就与 close 交错，不能挂到已关闭会话上。
             hook()
-            raise _WarmAbortedError("agy warm reuse aborted")
+            raise _WarmAbortedError(f"{self.engine_id} warm reuse aborted")
 
-    def finish_agy_turn(self) -> None:
-        # AGY 的 cleanup_hooks 仅含工作区覆盖，--settings 临时文件仍随进程保留。
+    prepare_agy_reuse = prepare_mcp_reuse
+
+    def finish_turn_overlay(self) -> None:
+        # cleanup_hooks 仅含本轮工作区覆盖，--settings 临时文件仍随进程保留。
         with self._close_lock:
             if not self.closed:
                 for hook in reversed(self.cleanup_hooks):
                     hook()
                 self.cleanup_hooks.clear()
+
+    finish_agy_turn = finish_turn_overlay
 
     def drain_stale_output(self) -> None:
         """新一轮写入前排空队列里可能残留的空行，防止脏数据串轮。"""
@@ -1263,6 +1216,8 @@ class StreamJsonWarmPool:
             )
             return
 
+        adapter = _engine_adapter(self.engine_id)
+        caps = adapter.capabilities if adapter is not None else CE.EngineCapabilities()
         cwd_str = CE._canonical_cwd(cwd)
         norm_cwd = CE._norm_dir(cwd_str) if cwd_str else ""
         eff_model = str(model or "").strip()
@@ -1271,7 +1226,7 @@ class StreamJsonWarmPool:
         groups = sorted({str(g).strip() for g in (mcp_groups or ()) if str(g).strip()})
         extras = [CE._canonical_cwd(d) for d in (extra_read_dirs or ()) if str(d or "").strip()]
         fingerprint = (exe, cwd_str, eff_model, eff_effort, pm, tuple(groups), tuple(extras))
-        if groups:
+        if groups and (adapter is None or caps.warm_pool_mcp_fingerprint):
             fingerprint += (str(mcp_endpoint or "").strip(),)
 
         conv_lock = self._conv_lock(cid)
@@ -1307,8 +1262,8 @@ class StreamJsonWarmPool:
             warm_hit = sess is not None
             try:
                 if sess is not None:
-                    if self.engine_id == "agy" and sess.warm_mcp_token:
-                        sess.prepare_agy_reuse(run_id, mcp_endpoint, groups)
+                    if caps.warm_pool_refresh_mcp_token and sess.warm_mcp_token:
+                        sess.prepare_mcp_reuse(run_id, mcp_endpoint, groups)
                 else:
                     sess = self._spawn_session(
                         conversation_id=cid,
@@ -1530,22 +1485,25 @@ class StreamJsonWarmPool:
                 if is_term:
                     sess.turns_served += 1
                     sess.last_active_at = time.monotonic()
-                    is_auth_fail = bool(is_term_err) and (
-                        self.engine_id == "workbuddy" and CE.is_workbuddy_auth_error_text(line)
+                    is_auth_fail = (
+                        bool(is_term_err)
+                        and caps.check_auth_error_on_stream_line
+                        and adapter is not None
+                        and adapter.is_auth_error_text(line)
                     )
                     if is_auth_fail:
                         # 鉴权 401 失效时立即驱逐旧暖进程并刷新探测缓存，避免旧进程持续复用失效会话
                         completed_cleanly = False
-                        CE.record_workbuddy_auth_failure(line)
+                        adapter.record_auth_failure(line)
                         CE.invalidate_engine_probe_cache(self.engine_id)
                     elif is_term_err and not sess.external_session_id:
                         completed_cleanly = False
                     else:
-                        if self.engine_id == "agy":
-                            sess.finish_agy_turn()
+                        if caps.has_session_mcp_overlay:
+                            sess.finish_turn_overlay()
                         completed_cleanly = True
-                        if not is_term_err and self.engine_id == "workbuddy":
-                            CE.clear_workbuddy_auth_failure()
+                        if not is_term_err and caps.check_auth_error_on_stream_line and adapter is not None:
+                            adapter.clear_auth_failure()
                     yield json.dumps(
                         {
                             "_modot_warm_end": True,
@@ -1704,11 +1662,7 @@ WORKBUDDY_POOL = StreamJsonWarmPool(WORKBUDDY_WARM_SPEC)
 CLAUDE_POOL = StreamJsonWarmPool(CLAUDE_WARM_SPEC)
 
 _REGISTRY_LOCK = threading.RLock()
-_POOLS: dict[str, Any] = {
-    "agy": AGY_POOL,
-    "workbuddy": WORKBUDDY_POOL,
-    "claude": CLAUDE_POOL,
-}
+_POOLS: dict[str, Any] = {p.engine_id: p for p in (AGY_POOL, WORKBUDDY_POOL, CLAUDE_POOL)}
 
 
 def register_pool(engine_id: str, pool: Any) -> None:
@@ -1721,25 +1675,34 @@ def register_pool(engine_id: str, pool: Any) -> None:
 
 def get_pool(engine_id: str) -> Any:
     eid = str(engine_id or "").strip().lower()
-    if eid == "codex":
-        with _REGISTRY_LOCK:
-            existing = _POOLS.get("codex")
-        if existing is not None:
-            return existing
-        # 绝不在持锁期间执行 import，避免模块初始化回调 register_pool 时发生死锁
-        try:
-            from . import codex_app_server_pool as _csp
-            register_pool("codex", _csp.POOL)
-            return _csp.POOL
-        except Exception:
-            return None
+    if not eid:
+        return None
     with _REGISTRY_LOCK:
-        return _POOLS.get(eid)
+        existing = _POOLS.get(eid)
+    if existing is not None:
+        return existing
+    adapter = _engine_adapter(eid)
+    loader = getattr(getattr(adapter, "capabilities", None), "warm_pool_loader", "") if adapter is not None else ""
+    if loader:
+        mod_name, _, attr_name = loader.partition(":")
+        if mod_name and attr_name:
+            # 绝不在持锁期间执行 import，避免模块初始化回调 register_pool 时发生死锁
+            try:
+                mod = importlib.import_module(mod_name)
+                pool = getattr(mod, attr_name, None)
+                if pool is not None:
+                    register_pool(eid, pool)
+                    return pool
+            except Exception:
+                return None
+    return None
 
 
 def _iter_registered_pools() -> list[tuple[str, Any]]:
-    # 懒加载确保 Codex 池在查询状态时也可见（仅在已导入或首次查询时挂入，零进程启动开销）
-    get_pool("codex")
+    # 懒加载所有声明了 warm_pool_loader 的适配器池（仅在已导入或首次查询时挂入，零进程启动开销）
+    for eid, adapter in CE._ADAPTERS.items():
+        if getattr(adapter.capabilities, "warm_pool_loader", ""):
+            get_pool(eid)
     with _REGISTRY_LOCK:
         return list(_POOLS.items())
 

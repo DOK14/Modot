@@ -709,191 +709,46 @@ def enabled_mcp_groups(cfg: dict[str, Any] | None = None) -> list[str]:
 
 # ─────────────────────────── 可执行文件探测与用户级 PATH 管理 ───────────────────────────
 
+_CANDIDATE_SPECS: dict[str, tuple[tuple[str, ...], tuple[tuple[str, tuple[str, ...]], ...]]] = {
+    "codex": (("codex", "codex.exe", "codex.cmd"), (("home", (".codex", "plugins", ".plugin-appserver", "codex.exe")), ("appdata", ("npm", "codex.cmd")), ("appdata", ("npm", "codex.exe")), ("home", (".local", "bin", "codex.exe")), ("local", ("Programs", "codex", "codex.exe")))),
+    "agy": (("agy", "agy.exe", "agy.cmd"), (("local", ("agy", "bin", "agy.exe")), ("home", (".local", "bin", "agy.exe")), ("home", (".antigravity", "bin", "agy.exe")), ("local", ("Programs", "antigravity", "resources", "bin", "agy.exe")), ("local", ("antigravity", "agy.exe")), ("appdata", ("npm", "agy.cmd")))),
+    "workbuddy": (("codebuddy", "codebuddy.cmd", "codebuddy.exe", "cbc", "cbc.cmd", "codebuddy-code"), (("appdata", ("npm", "codebuddy.cmd")), ("appdata", ("npm", "cbc.cmd")), ("appdata", ("npm", "codebuddy-code.cmd")), ("home", (".local", "bin", "codebuddy.exe")))),
+    "grok": (("grok", "grok.exe", "grok.cmd"), (("home", (".local", "bin", "grok.exe")), ("home", (".local", "bin", "grok")), ("home", (".grok", "bin", "grok.exe")), ("home", (".grok", "bin", "grok")), ("home", (".xai", "bin", "grok.exe")), ("local", ("grok", "bin", "grok.exe")), ("local", ("xai", "bin", "grok.exe")), ("appdata", ("npm", "grok.cmd")))),
+    "claude": (("claude", "claude.exe", "claude.cmd"), (("home", (".local", "bin", "claude.exe")), ("home", (".local", "bin", "claude")), ("home", (".claude", "local", "claude.exe")), ("home", (".claude", "local", "claude")), ("appdata", ("npm", "claude.cmd")), ("appdata", ("npm", "claude.exe")), ("local", ("Programs", "claude-code", "claude.exe")), ("abs", ("/opt/homebrew/bin/claude",)), ("abs", ("/usr/local/bin/claude",)))),
+    "cursor": (("cursor-agent", "cursor-agent.exe", "cursor-agent.cmd"), (("local", ("cursor-agent", "agent.cmd")), ("local", ("cursor-agent", "agent.exe")), ("local", ("cursor-agent", "cursor-agent.cmd")), ("local", ("cursor-agent", "cursor-agent.exe")), ("home", (".local", "bin", "cursor-agent")), ("home", (".local", "bin", "cursor-agent.exe")), ("home", (".local", "bin", "agent")), ("home", (".local", "bin", "agent.exe")), ("home", (".cursor", "bin", "agent")), ("home", (".cursor", "bin", "agent.exe")), ("appdata", ("npm", "cursor-agent.cmd")), ("abs", ("/opt/homebrew/bin/agent",)), ("abs", ("/usr/local/bin/agent",)))),
+    "gemini": (("gemini", "gemini.cmd", "gemini.exe"), (("appdata", ("npm", "gemini.cmd")), ("appdata", ("npm", "gemini.exe")), ("home", (".local", "bin", "gemini")), ("home", (".local", "bin", "gemini.exe")), ("abs", ("/opt/homebrew/bin/gemini",)), ("abs", ("/usr/local/bin/gemini",)))),
+    "copilot": (("copilot", "copilot.exe", "copilot.cmd"), (("appdata", ("npm", "copilot.cmd")), ("appdata", ("npm", "copilot.exe")), ("local", ("Microsoft", "WinGet", "Links", "copilot.exe")), ("home", (".local", "bin", "copilot")), ("home", (".local", "bin", "copilot.exe")), ("abs", ("/opt/homebrew/bin/copilot",)), ("abs", ("/usr/local/bin/copilot",)))),
+    "kimi": (("kimi", "kimi.exe", "kimi.cmd", "kimi-code", "kimi-code.cmd"), (("home", (".local", "bin", "kimi.exe")), ("home", (".local", "bin", "kimi")), ("home", (".kimi-code", "bin", "kimi.exe")), ("home", (".kimi-code", "bin", "kimi")), ("appdata", ("npm", "kimi.cmd")), ("appdata", ("npm", "kimi-code.cmd")), ("abs", ("/opt/homebrew/bin/kimi",)), ("abs", ("/usr/local/bin/kimi",)))),
+    "qwen": (("qwen", "qwen.cmd", "qwen.exe"), (("appdata", ("npm", "qwen.cmd")), ("appdata", ("npm", "qwen.exe")), ("home", (".local", "bin", "qwen")), ("home", (".local", "bin", "qwen.exe")), ("abs", ("/opt/homebrew/bin/qwen",)), ("abs", ("/usr/local/bin/qwen",)))),
+    "opencode": (("opencode", "opencode.exe", "opencode.cmd"), (("home", (".opencode", "bin", "opencode.exe")), ("home", (".opencode", "bin", "opencode")), ("home", (".local", "bin", "opencode.exe")), ("home", (".local", "bin", "opencode")), ("local", ("opencode", "opencode.exe")), ("appdata", ("npm", "opencode.cmd")), ("abs", ("/opt/homebrew/bin/opencode",)), ("abs", ("/usr/local/bin/opencode",)))),
+    "qoder": (("qodercli", "qodercli.exe", "qodercli.cmd", "qoder", "qoder.cmd"), (("home", (".qoder", "bin", "qodercli.exe")), ("home", (".qoder", "bin", "qodercli")), ("home", (".local", "bin", "qodercli.exe")), ("home", (".local", "bin", "qodercli")), ("appdata", ("npm", "qodercli.cmd")), ("appdata", ("npm", "qoder.cmd")), ("abs", ("/opt/homebrew/bin/qodercli",)), ("abs", ("/usr/local/bin/qodercli",)))),
+}
+
+
 def _candidate_executables(engine_id: str, configured_path: str = "") -> list[Path]:
     home = Path.home()
-    appdata = Path(os.environ.get("APPDATA") or (home / "AppData" / "Roaming"))
-    local_app = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
+    roots = {
+        "home": home,
+        "appdata": Path(os.environ.get("APPDATA") or (home / "AppData" / "Roaming")),
+        "local": Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local")),
+    }
     cands: list[Path] = []
     if configured_path and configured_path.strip():
         cands.append(Path(configured_path.strip()).expanduser())
-
-    if engine_id == "codex":
-        for name in ("codex", "codex.exe", "codex.cmd"):
+    spec = _CANDIDATE_SPECS.get(engine_id)
+    if spec is not None:
+        which_names, rel_specs = spec
+        for name in which_names:
             found = shutil.which(name)
             if found:
                 cands.append(Path(found))
-        cands.extend([
-            home / ".codex" / "plugins" / ".plugin-appserver" / "codex.exe",
-            appdata / "npm" / "codex.cmd",
-            appdata / "npm" / "codex.exe",
-            home / ".local" / "bin" / "codex.exe",
-            local_app / "Programs" / "codex" / "codex.exe",
-        ])
-    elif engine_id == "agy":
-        for name in ("agy", "agy.exe", "agy.cmd"):
-            found = shutil.which(name)
-            if found:
-                cands.append(Path(found))
-        cands.extend([
-            local_app / "agy" / "bin" / "agy.exe",
-            home / ".local" / "bin" / "agy.exe",
-            home / ".antigravity" / "bin" / "agy.exe",
-            local_app / "Programs" / "antigravity" / "resources" / "bin" / "agy.exe",
-            local_app / "antigravity" / "agy.exe",
-            appdata / "npm" / "agy.cmd",
-        ])
-    elif engine_id == "workbuddy":
-        for name in ("codebuddy", "codebuddy.cmd", "codebuddy.exe", "cbc", "cbc.cmd", "codebuddy-code"):
-            found = shutil.which(name)
-            if found:
-                cands.append(Path(found))
-        cands.extend([
-            appdata / "npm" / "codebuddy.cmd",
-            appdata / "npm" / "cbc.cmd",
-            appdata / "npm" / "codebuddy-code.cmd",
-            home / ".local" / "bin" / "codebuddy.exe",
-        ])
-        wb_node = home / ".workbuddy" / "binaries" / "node" / "versions"
-        if wb_node.is_dir():
-            for child in sorted(wb_node.iterdir(), reverse=True):
-                cands.append(child / "codebuddy.cmd")
-                cands.append(child / "codebuddy.exe")
-    elif engine_id == "grok":
-        for name in ("grok", "grok.exe", "grok.cmd"):
-            found = shutil.which(name)
-            if found:
-                cands.append(Path(found))
-        cands.extend([
-            home / ".local" / "bin" / "grok.exe",
-            home / ".local" / "bin" / "grok",
-            home / ".grok" / "bin" / "grok.exe",
-            home / ".grok" / "bin" / "grok",
-            home / ".xai" / "bin" / "grok.exe",
-            local_app / "grok" / "bin" / "grok.exe",
-            local_app / "xai" / "bin" / "grok.exe",
-            appdata / "npm" / "grok.cmd",
-        ])
-    elif engine_id == "claude":
-        for name in ("claude", "claude.exe", "claude.cmd"):
-            found = shutil.which(name)
-            if found:
-                cands.append(Path(found))
-        cands.extend([
-            home / ".local" / "bin" / "claude.exe",
-            home / ".local" / "bin" / "claude",
-            home / ".claude" / "local" / "claude.exe",
-            home / ".claude" / "local" / "claude",
-            appdata / "npm" / "claude.cmd",
-            appdata / "npm" / "claude.exe",
-            local_app / "Programs" / "claude-code" / "claude.exe",
-            Path("/opt/homebrew/bin/claude"),
-            Path("/usr/local/bin/claude"),
-        ])
-    elif engine_id == "cursor":
-        for name in ("cursor-agent", "cursor-agent.exe", "cursor-agent.cmd"):
-            found = shutil.which(name)
-            if found:
-                cands.append(Path(found))
-        cands.extend([
-            local_app / "cursor-agent" / "agent.cmd",
-            local_app / "cursor-agent" / "agent.exe",
-            local_app / "cursor-agent" / "cursor-agent.cmd",
-            local_app / "cursor-agent" / "cursor-agent.exe",
-            home / ".local" / "bin" / "cursor-agent",
-            home / ".local" / "bin" / "cursor-agent.exe",
-            home / ".local" / "bin" / "agent",
-            home / ".local" / "bin" / "agent.exe",
-            home / ".cursor" / "bin" / "agent",
-            home / ".cursor" / "bin" / "agent.exe",
-            appdata / "npm" / "cursor-agent.cmd",
-            Path("/opt/homebrew/bin/agent"),
-            Path("/usr/local/bin/agent"),
-        ])
-    elif engine_id == "gemini":
-        for name in ("gemini", "gemini.cmd", "gemini.exe"):
-            found = shutil.which(name)
-            if found:
-                cands.append(Path(found))
-        cands.extend([
-            appdata / "npm" / "gemini.cmd",
-            appdata / "npm" / "gemini.exe",
-            home / ".local" / "bin" / "gemini",
-            home / ".local" / "bin" / "gemini.exe",
-            Path("/opt/homebrew/bin/gemini"),
-            Path("/usr/local/bin/gemini"),
-        ])
-    elif engine_id == "copilot":
-        for name in ("copilot", "copilot.exe", "copilot.cmd"):
-            found = shutil.which(name)
-            if found:
-                cands.append(Path(found))
-        cands.extend([
-            appdata / "npm" / "copilot.cmd",
-            appdata / "npm" / "copilot.exe",
-            local_app / "Microsoft" / "WinGet" / "Links" / "copilot.exe",
-            home / ".local" / "bin" / "copilot",
-            home / ".local" / "bin" / "copilot.exe",
-            Path("/opt/homebrew/bin/copilot"),
-            Path("/usr/local/bin/copilot"),
-        ])
-    elif engine_id == "kimi":
-        for name in ("kimi", "kimi.exe", "kimi.cmd", "kimi-code", "kimi-code.cmd"):
-            found = shutil.which(name)
-            if found:
-                cands.append(Path(found))
-        cands.extend([
-            home / ".local" / "bin" / "kimi.exe",
-            home / ".local" / "bin" / "kimi",
-            home / ".kimi-code" / "bin" / "kimi.exe",
-            home / ".kimi-code" / "bin" / "kimi",
-            appdata / "npm" / "kimi.cmd",
-            appdata / "npm" / "kimi-code.cmd",
-            Path("/opt/homebrew/bin/kimi"),
-            Path("/usr/local/bin/kimi"),
-        ])
-    elif engine_id == "qwen":
-        for name in ("qwen", "qwen.cmd", "qwen.exe"):
-            found = shutil.which(name)
-            if found:
-                cands.append(Path(found))
-        cands.extend([
-            appdata / "npm" / "qwen.cmd",
-            appdata / "npm" / "qwen.exe",
-            home / ".local" / "bin" / "qwen",
-            home / ".local" / "bin" / "qwen.exe",
-            Path("/opt/homebrew/bin/qwen"),
-            Path("/usr/local/bin/qwen"),
-        ])
-    elif engine_id == "opencode":
-        for name in ("opencode", "opencode.exe", "opencode.cmd"):
-            found = shutil.which(name)
-            if found:
-                cands.append(Path(found))
-        cands.extend([
-            home / ".opencode" / "bin" / "opencode.exe",
-            home / ".opencode" / "bin" / "opencode",
-            home / ".local" / "bin" / "opencode.exe",
-            home / ".local" / "bin" / "opencode",
-            local_app / "opencode" / "opencode.exe",
-            appdata / "npm" / "opencode.cmd",
-            Path("/opt/homebrew/bin/opencode"),
-            Path("/usr/local/bin/opencode"),
-        ])
-    elif engine_id == "qoder":
-        for name in ("qodercli", "qodercli.exe", "qodercli.cmd", "qoder", "qoder.cmd"):
-            found = shutil.which(name)
-            if found:
-                cands.append(Path(found))
-        cands.extend([
-            home / ".qoder" / "bin" / "qodercli.exe",
-            home / ".qoder" / "bin" / "qodercli",
-            home / ".local" / "bin" / "qodercli.exe",
-            home / ".local" / "bin" / "qodercli",
-            appdata / "npm" / "qodercli.cmd",
-            appdata / "npm" / "qoder.cmd",
-            Path("/opt/homebrew/bin/qodercli"),
-            Path("/usr/local/bin/qodercli"),
-        ])
+        for root_key, parts in rel_specs:
+            cands.append(Path(parts[0]) if root_key == "abs" else roots[root_key].joinpath(*parts))
+        if engine_id == "workbuddy":
+            wb_node = home / ".workbuddy" / "binaries" / "node" / "versions"
+            if wb_node.is_dir():
+                for child in sorted(wb_node.iterdir(), reverse=True):
+                    cands.extend([child / "codebuddy.cmd", child / "codebuddy.exe"])
 
     deduped: list[Path] = []
     seen: set[str] = set()
@@ -1952,10 +1807,39 @@ def _extract_failure_corpus(
     return "\n".join(parts)
 
 
+@dataclass(frozen=True)
+class EngineCapabilities:
+    """Declarative cross-engine capability descriptor eliminating hardcoded engine-ID branches."""
+
+    protocol: str = "cli_oneshot"  # "acp" | "stream_json" | "codex_exec" | "cli_oneshot"
+    supports_acp: bool = False
+    acp_fallback_to_legacy: bool = True
+    supports_acp_approval_turn: bool = False
+    acp_turn_permission_modes: tuple[str, ...] = ()
+    warm_pool_kind: str = "none"  # "acp" | "stream_json" | "codex" | "none"
+    warm_pool_env_prefix: str = ""
+    warm_pool_loader: str = ""
+    warm_pool_mcp_fingerprint: bool = False
+    warm_pool_refresh_mcp_token: bool = False
+    supports_quota_probe: bool = False
+    supports_account_switch: bool = False
+    prompt_delivery_style: str = "generic"  # "acp" | "stream_json" | "codex" | "copilot" | "grok" | "generic"
+    terminal_event_style: str = "generic_result"
+    default_reasoning_models: tuple[str, ...] = ()
+    check_auth_error_on_stream_line: bool = False
+    has_session_mcp_overlay: bool = False
+    requires_cwd_probe_refresh: bool = False
+    supports_permission_mode_sync: bool = False
+    fast_session_count_mode: str = "list"  # "list" | "skip" | "custom"
+    refresh_auth_on_cache_hit: bool = False
+
+
 class CliEngineAdapter:
     """所有外部 CLI 引擎的统一薄适配器基类。"""
 
     engine_id: str = "custom"
+    ALIASES: tuple[str, ...] = ()
+    capabilities: EngineCapabilities = EngineCapabilities()
     VERSION_ARGS: tuple[str, ...] = ("--version",)
     MIN_CLI_VERSION: tuple[int, ...] = (0, 1, 0)
     FAILURE_RULES: tuple[FailureRule, ...] = ()
@@ -2092,3 +1976,97 @@ class CliEngineAdapter:
 
     def read_local_session_preview(self, session_id: str, *, limit: int = 24) -> dict[str, Any]:
         return {"ok": False, "error": "该引擎暂不支持读取本机会话预览"}
+
+    def normalize_model(self, model: str, exe_path: str = "") -> str:
+        eff = str(model or "").strip()
+        if eff and eff in self.capabilities.default_reasoning_models:
+            avail_ids = {m["id"] for m in self.list_models(exe_path) if m.get("id")}
+            if avail_ids and eff not in avail_ids:
+                return ""
+        return eff
+
+    def is_warm_pool_enabled(self) -> bool:
+        caps = self.capabilities
+        if caps.warm_pool_kind == "none" or os.environ.get("MODOT_CLI_WARM_DISABLED") == "1":
+            return False
+        prefix = caps.warm_pool_env_prefix
+        if prefix and (os.environ.get(f"{prefix}_DISABLED") == "1" or os.environ.get(prefix, "1") == "0"):
+            return False
+        return True
+
+    def should_use_acp_turn(self, *, permission_mode: str = "workspace", conversation_id: str = "", run_id: str = "") -> bool:
+        return False
+
+    def is_auth_error_text(self, text: str, errors_info: Any = None) -> bool:
+        return False
+
+    def format_auth_failure_message(self, err_msg: str, errors_info: Any = None) -> str | None:
+        return None
+
+    def record_auth_failure(self, err_msg: str) -> None:
+        return None
+
+    def clear_auth_failure(self) -> None:
+        return None
+
+    def on_turn_failure(self, err_msg: str) -> bool:
+        if self.capabilities.check_auth_error_on_stream_line and self.is_auth_error_text(err_msg):
+            self.record_auth_failure(err_msg)
+            return True
+        return False
+
+    def on_turn_success(self) -> None:
+        if self.capabilities.check_auth_error_on_stream_line:
+            self.clear_auth_failure()
+
+    def on_auth_launch(self, action: str) -> None:
+        if self.capabilities.check_auth_error_on_stream_line:
+            self.clear_auth_failure()
+
+    def auth_launch_banner(self, action: str) -> list[str]:
+        return []
+
+    def auth_launch_notice(self, action: str) -> str:
+        return f"已在独立终端窗口拉起 {self.engine_id} 官方 {action} 流程，请在浏览器/终端完成官方认证后回到 Modot。"
+
+    def runtime_context_notes(self, *, is_supervised_child: bool = False, cwd: str = "") -> list[str]:
+        return []
+
+    def fast_local_sessions_count(self, exe_path: str = "", *, limit: int = 50) -> int:
+        if self.capabilities.fast_session_count_mode == "skip":
+            return 0
+        return len(self.list_local_sessions(limit=limit, exe_path=exe_path))
+
+    def prepare_workspace_mcp(
+        self,
+        cwd: str | Path,
+        mcp_bridge_cmd: list[str] | None,
+        mcp_bridge_env: dict[str, str] | None = None,
+    ) -> Callable[[], None] | None:
+        return None
+
+    def parse_terminal_event(self, obj: dict[str, Any]) -> tuple[bool, bool]:
+        ev = str(obj.get("event") or obj.get("type") or "").strip().lower()
+        style = self.capabilities.terminal_event_style
+        if style == "nested_status_result":
+            if ev == "result":
+                inner = obj.get("result") if isinstance(obj.get("result"), dict) else obj
+                st = str(inner.get("status") or "").strip().upper()
+                return True, bool(inner.get("error")) or (bool(st) and st != "SUCCESS")
+            return False, False
+        if style == "turn_lifecycle":
+            return (True, False) if ev == "turn.completed" else ((True, True) if ev == "turn.failed" else (False, False))
+        if style == "stream_json_result":
+            if ev == "result":
+                sub = str(obj.get("subtype") or "").strip().lower()
+                st = str(obj.get("status") or "").strip().lower()
+                return True, bool(obj.get("is_error") or obj.get("error")) or sub.startswith("error") or st == "error"
+            return False, False
+        if style == "data_envelope_result":
+            if ev in {"result", "session.idle", "turn.completed"}:
+                data = obj.get("data") if isinstance(obj.get("data"), dict) else obj
+                return True, bool(data.get("is_error") or data.get("error"))
+            return False, False
+        if style == "end_or_result":
+            return (True, bool(obj.get("is_error") or obj.get("error"))) if ev in {"end", "result"} else (False, False)
+        return (True, bool(obj.get("is_error") or obj.get("error"))) if ev == "result" else (False, False)

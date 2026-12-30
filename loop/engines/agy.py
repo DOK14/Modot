@@ -24,9 +24,12 @@ import uuid
 from typing import Any, Callable
 
 from ..filelock import FileLock, atomic_json
-from .acp_base import acp_list_sessions, normalize_acp_cwd
+from .acp_base import (
+    AcpEngineAdapter, AcpEngineSpec, EngineCapabilities,
+    _resolve_worktree_common_git_dir, acp_list_sessions, normalize_acp_cwd,
+)
 from .common import (
-    CRASH_EXIT_CODES, CliEngineAdapter, FailureCategory, FailureRule,
+    CRASH_EXIT_CODES, FailureCategory, FailureRule,
     IS_WINDOWS, _DEFAULT_MODELS, _canonical_cwd, _ce_attr,
     _classify_tool_kind, _format_reset_countdown, _human_tool_title, _norm_dir,
     _run_quick_cmd, _wrap_windows_argv, detect_executable, ensure_subprocess_env,
@@ -1141,27 +1144,13 @@ def prepare_workspace_json_overlay(
 
 
 def _prepare_agy_workspace_mcp(
-    cwd: str | Path,
-    mcp_bridge_cmd: list[str],
-    mcp_bridge_env: dict[str, str] | None,
+    cwd: str | Path, mcp_bridge_cmd: list[str], mcp_bridge_env: dict[str, str] | None,
 ) -> Callable[[], None] | None:
     """按 Antigravity 官方文档将 Modot Local MCP 临时注入 `<workspace>/.agents/mcp_config.json`，轮次结束前原样还原并清理。"""
     if not cwd or not mcp_bridge_cmd:
         return None
-    return prepare_workspace_json_overlay(
-        cwd,
-        ".agents/mcp_config.json",
-        {
-            "mcpServers": {
-                "modot": {
-                    "command": mcp_bridge_cmd[0],
-                    "args": list(mcp_bridge_cmd[1:]),
-                    "env": dict(mcp_bridge_env or {}),
-                }
-            }
-        },
-        exclude_patterns=(".agents/mcp_config.json",),
-    )
+    patch = {"mcpServers": {"modot": {"command": mcp_bridge_cmd[0], "args": list(mcp_bridge_cmd[1:]), "env": dict(mcp_bridge_env or {})}}}
+    return prepare_workspace_json_overlay(cwd, ".agents/mcp_config.json", patch, exclude_patterns=(".agents/mcp_config.json",))
 
 
 def _agy_acp_local_path(raw_cwd: Any) -> str:
@@ -1172,20 +1161,10 @@ def _agy_acp_list_sessions(exe_path: str, *, cwd: str = "", limit: int = 40, tim
     """复用统一 ACP 薄底座（JSON-RPC 2.0 `initialize` + `session/list`）列出 AGY 本机会话。"""
     if not exe_path:
         return None
-    argv = _wrap_windows_argv([
-        exe_path, "acp", "--app-data-dir", "antigravity",
-        "--disable-telemetry", "--include-default-customizations=false",
-        "--log-file", os.devnull,
-    ])
+    adp = AgyAdapter()
     return acp_list_sessions(
-        argv,
-        engine_id="agy",
-        source_tag="agy_acp",
-        cwd=cwd,
-        limit=limit,
-        timeout=timeout,
-        env=ensure_subprocess_env(exe_path),
-        kill_fn=_kill_process_tree,
+        adp.acp_list_sessions_argv(exe_path), engine_id="agy", source_tag=adp.ACP_SPEC.list_sessions_source_tag,
+        cwd=cwd, limit=limit, timeout=timeout, env=ensure_subprocess_env(exe_path), kill_fn=_kill_process_tree,
     )
 
 
@@ -1310,73 +1289,39 @@ def _parse_agy_models_output(text: str) -> list[dict[str, Any]]:
     return _annotate_agy_model_efforts(out)
 
 
-class AgyAdapter(CliEngineAdapter):
-    """Google Antigravity CLI（`agy -p --output-format stream-json` + `--model` / `--effort` + 工作区 `.agents/mcp_config.json`）。"""
+class AgyAdapter(AcpEngineAdapter):
+    """Google Antigravity CLI（基于统一 ACP-First 适配器 + stream-json 兼容回退 + 工作区 `.agents/mcp_config.json`）。"""
 
     engine_id = "agy"
+    ALIASES: tuple[str, ...] = ("antigravity",)
+    ACP_SPEC: AcpEngineSpec = AcpEngineSpec(
+        acp_args=("acp", "--app-data-dir", "antigravity", "--sandbox", "--disable-telemetry", "--log-file", os.devnull),
+        list_sessions_args=("acp", "--app-data-dir", "antigravity", "--disable-telemetry", "--include-default-customizations=false", "--log-file", os.devnull),
+        list_sessions_source_tag="agy_acp", step_title_prefix="AGY · ",
+        model_selection_mode="session_set_model", auth_probe_mode="cli_subcommand", mcp_injection_mode="workspace_overlay",
+        add_dir_flag="--add-dir", add_worktree_common_git_dir=True,
+        supports_warm_pool=True, supports_approval_turn=True, supports_session_list=True, legacy_fallback_supported=True,
+    )
+    capabilities: EngineCapabilities = EngineCapabilities(
+        protocol="acp", supports_acp=True, acp_fallback_to_legacy=True,
+        supports_acp_approval_turn=True, acp_turn_permission_modes=("ask",),
+        warm_pool_kind="stream_json", warm_pool_env_prefix="MODOT_AGY_WARM",
+        warm_pool_mcp_fingerprint=True, warm_pool_refresh_mcp_token=True,
+        supports_quota_probe=True, supports_account_switch=True,
+        prompt_delivery_style="acp", terminal_event_style="nested_status_result",
+        has_session_mcp_overlay=True, requires_cwd_probe_refresh=True,
+        supports_permission_mode_sync=True, fast_session_count_mode="custom",
+    )
     VERSION_ARGS: tuple[str, ...] = ("--version",)
     MIN_CLI_VERSION: tuple[int, ...] = (0, 1, 0)
     FAILURE_RULES: tuple[FailureRule, ...] = (
-        failure_rule(
-            "agy_version_unsupported",
-            FailureCategory.VERSION_UNSUPPORTED,
-            r"\bunsupported\s+agy\s+(?:cli\s+)?version\b",
-            r"\bunknown\s+(?:flag|option)\s+['\"`]?(?:--output-format|--no-server|--settings)['\"`]?",
-            r"\bagy\s+cli\s+version\s+v?\d+\.\d+(?:\.\d+)?\s+is\s+(?:below|older|unsupported)",
-            reason="AGY CLI 版本过低或不兼容当前参数，请升级官方 AGY CLI",
-        ),
-        failure_rule(
-            "agy_auth_expired",
-            FailureCategory.AUTH_EXPIRED,
-            r"\bagy\s+login\b",
-            r"\bunauthenticated\b",
-            r"\binvalid_grant\b",
-            r"\boauth\s+token\s+(?:has\s+)?expired\b",
-            r"(?:^|\b)401\b.{0,40}(?:unauthorized|unauthenticated|authentication)",
-            reason="AGY CLI 登录态已失效，请运行 agy login 重新完成 Google 授权",
-        ),
-        failure_rule(
-            "agy_quota_exhausted",
-            FailureCategory.QUOTA,
-            r"\bmonthly\s+spending\s+cap\b",
-            r"\bquota_exceeded\b",
-            r"\bweekly\s+bucket\s+(?:depleted|exhausted)\b",
-            r"\busage\s+quota\s+(?:exhausted|depleted)\b",
-            reason="AGY 账户配额或消费上限已耗尽",
-        ),
-        failure_rule(
-            "agy_crash",
-            FailureCategory.CRASH,
-            r"\bfatal\s+error:\s*runtime:",
-            r"\bpanic:\s*runtime\s+error\b",
-            r"\bsegmentation\s+fault\b|\bsigsegv\b|\bsigabrt\b",
-            exit_codes=CRASH_EXIT_CODES,
-            reason="AGY CLI 进程发生致命崩溃",
-        ),
-        failure_rule(
-            "agy_denied_actions",
-            FailureCategory.UNKNOWN,
-            r"\bdenied_actions\b",
-            r"被拒绝执行动作",
-            reason="AGY 在当前权限档位下拒绝执行受限动作（不可重试）",
-        ),
-        failure_rule(
-            "agy_rate_limit",
-            FailureCategory.RATE_LIMIT,
-            r"(?:^|\b)(?:http[/\s]*)?429\b",
-            r"\bresource_exhausted\b",
-            r"\btoo\s+many\s+requests\b|\brate\s+limit\b",
-            reason="AGY 上游触发速率限制（429 / RESOURCE_EXHAUSTED）",
-        ),
-        failure_rule(
-            "agy_transient",
-            FailureCategory.TRANSIENT,
-            r"\bno\s+capacity\s+available\b",
-            r"(?:^|\b)(?:http[/\s]*)?50[234]\b",
-            r"\bstatus\s*[:=]\s*unavailable\b|\bservice\s+unavailable\b",
-            r"\beconnreset\b|\bunexpected\s+eof\b|\bstream\s+interrupted\b",
-            reason="AGY 上游容量或网络连接瞬态波动",
-        ),
+        failure_rule("agy_version_unsupported", FailureCategory.VERSION_UNSUPPORTED, r"\bunsupported\s+agy\s+(?:cli\s+)?version\b", r"\bunknown\s+(?:flag|option)\s+['\"`]?(?:--output-format|--no-server|--settings)['\"`]?", r"\bagy\s+cli\s+version\s+v?\d+\.\d+(?:\.\d+)?\s+is\s+(?:below|older|unsupported)", reason="AGY CLI 版本过低或不兼容当前参数，请升级官方 AGY CLI"),
+        failure_rule("agy_auth_expired", FailureCategory.AUTH_EXPIRED, r"\bagy\s+login\b", r"\bunauthenticated\b", r"\binvalid_grant\b", r"\boauth\s+token\s+(?:has\s+)?expired\b", r"(?:^|\b)401\b.{0,40}(?:unauthorized|unauthenticated|authentication)", reason="AGY CLI 登录态已失效，请运行 agy login 重新完成 Google 授权"),
+        failure_rule("agy_quota_exhausted", FailureCategory.QUOTA, r"\bmonthly\s+spending\s+cap\b", r"\bquota_exceeded\b", r"\bweekly\s+bucket\s+(?:depleted|exhausted)\b", r"\busage\s+quota\s+(?:exhausted|depleted)\b", reason="AGY 账户配额或消费上限已耗尽"),
+        failure_rule("agy_crash", FailureCategory.CRASH, r"\bfatal\s+error:\s*runtime:", r"\bpanic:\s*runtime\s+error\b", r"\bsegmentation\s+fault\b|\bsigsegv\b|\bsigabrt\b", exit_codes=CRASH_EXIT_CODES, reason="AGY CLI 进程发生致命崩溃"),
+        failure_rule("agy_denied_actions", FailureCategory.UNKNOWN, r"\bdenied_actions\b", r"被拒绝执行动作", reason="AGY 在当前权限档位下拒绝执行受限动作（不可重试）"),
+        failure_rule("agy_rate_limit", FailureCategory.RATE_LIMIT, r"(?:^|\b)(?:http[/\s]*)?429\b", r"\bresource_exhausted\b", r"\btoo\s+many\s+requests\b|\brate\s+limit\b", reason="AGY 上游触发速率限制（429 / RESOURCE_EXHAUSTED）"),
+        failure_rule("agy_transient", FailureCategory.TRANSIENT, r"\bno\s+capacity\s+available\b", r"(?:^|\b)(?:http[/\s]*)?50[234]\b", r"\bstatus\s*[:=]\s*unavailable\b|\bservice\s+unavailable\b", r"\beconnreset\b|\bunexpected\s+eof\b|\bstream\s+interrupted\b", reason="AGY 上游容量或网络连接瞬态波动"),
     )
 
     def build_command(
@@ -1427,21 +1372,9 @@ class AgyAdapter(CliEngineAdapter):
                 cleanup_hooks.append(hook)
                 # 使用隔离内嵌 server，确保每轮重新加载本工作区 `.agents/mcp_config.json` 与一次性令牌
                 argv.append("--no-server")
-            # 若工作目录为 Git Worktree（`.git` 是指向主仓库 `.git/worktrees/...` 的指针文件），
-            # 通过官方 `--add-dir` 将主仓库 `.git` 目录加入沙箱可见范围，避免 AGY 沙箱内 `git branch/status` 报 gitfile 无效。
-            try:
-                git_ptr = Path(cwd) / ".git"
-                if git_ptr.is_file():
-                    raw_ptr = git_ptr.read_text(encoding="utf-8", errors="replace").strip()
-                    if raw_ptr.lower().startswith("gitdir:"):
-                        gd_raw = raw_ptr.split(":", 1)[1].strip()
-                        gd_path = Path(gd_raw) if Path(gd_raw).is_absolute() else (Path(cwd) / gd_raw)
-                        gd_resolved = gd_path.resolve()
-                        common_git = gd_resolved.parent.parent if gd_resolved.parent.name == "worktrees" else gd_resolved
-                        if common_git.is_dir():
-                            argv.extend(["--add-dir", str(common_git)])
-            except OSError:
-                pass
+            common_git = _resolve_worktree_common_git_dir(cwd)
+            if common_git is not None:
+                argv.extend(["--add-dir", str(common_git)])
             # 若本会话有已上传的附件目录，通过官方 `--add-dir` 仅放行当前会话自己的附件目录，避免 AGY 沙箱读不到当轮上传的图片/文件
             for extra_d in (extra_read_dirs or ()):
                 try:
@@ -1465,7 +1398,25 @@ class AgyAdapter(CliEngineAdapter):
         argv.extend(["-p", prompt])
         return _wrap_windows_argv(argv), None
 
-    def _parse_json(self, obj: dict[str, Any]) -> list[dict[str, Any]]:
+    def prepare_workspace_mcp(
+        self, cwd: str | Path, mcp_bridge_cmd: list[str] | None, mcp_bridge_env: dict[str, str] | None = None,
+    ) -> Callable[[], None] | None:
+        if not cwd or not mcp_bridge_cmd:
+            return None
+        prep = _ce_attr("_prepare_agy_workspace_mcp", _prepare_agy_workspace_mcp)
+        return prep(cwd, mcp_bridge_cmd, mcp_bridge_env)
+
+    def runtime_context_notes(self, *, is_supervised_child: bool = False, cwd: str = "") -> list[str]:
+        return ["- 若在首轮启动或切换模型/权限配置后见到内部日志提示 `server restart`，属于 Modot 宿主按会话边界重建隔离 AGY 实例的正常行为，并非异常崩溃；同配置下的连续多轮追问将自动复用会话级常驻暖进程。"]
+
+    def fast_local_sessions_count(self, exe_path: str = "", *, limit: int = 50) -> int:
+        if not exe_path:
+            return len(self.list_local_sessions(limit=limit, exe_path=""))
+        run_cmd = _ce_attr("_run_quick_cmd", _run_quick_cmd)
+        rc, out, _ = run_cmd(_wrap_windows_argv([exe_path, "conversations", "list", "--limit", str(max(1, int(limit)))]), exe_path=exe_path, timeout=6.0)
+        return len(_parse_agy_conversations_list_text(out, limit=limit)) if (rc == 0 and out.strip()) else 0
+
+    def _parse_legacy_json(self, obj: dict[str, Any]) -> list[dict[str, Any]]:
         etype = str(obj.get("event") or obj.get("type") or "").lower()
         events: list[dict[str, Any]] = []
         sid = obj.get("conversation_id") or obj.get("conversationId") or obj.get("session_id")
