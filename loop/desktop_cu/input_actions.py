@@ -920,7 +920,8 @@ class InputActionsMixin:
         snaps = getattr(self, "_snapshots", None) or {}
         snap = snaps.get(snapshot_version)
         if not snap or snap.get("hwnd") != hwnd:
-            return None
+            return dict(ok=False, errorCode="stale_snapshot", staleSnapshot=True, inputOccupied=False,
+                        error="目标窗口的快照已失效，请重新观测后再执行。")
         snap_size = snap.get("windowSize")
         if not isinstance(snap_size, list) or len(snap_size) != 2:
             return None
@@ -1606,9 +1607,15 @@ class InputActionsMixin:
                                 set_ok = bool(dh._clipboard_set_text(txt))
                             else:
                                 orig_snap = clipboard_backup(user32=u32, kernel32=k32)
-                                set_ok = _clipboard_set_text(txt, user32=u32, kernel32=k32, private=True)
+                                set_ok = orig_snap is not None and _clipboard_set_text(txt, user32=u32, kernel32=k32, backup=orig_snap)
+                                if set_ok and orig_snap["writtenSeq"] != clipboard_sequence_number(u32):
+                                    set_ok = False
+                                if not set_ok and ("\n" in txt or "\r" in txt):
+                                    invalid_step_err = dict(ok=False, errorCode="clipboard_unavailable",
+                                                            error="无法安全暂存剪贴板，已停止多行输入以避免误发回车。")
+                                    break
                             if set_ok:
-                                written_seq = None if use_legacy_clip else clipboard_sequence_number(user32=u32)
+                                written_seq = None if use_legacy_clip else orig_snap["writtenSeq"]
                                 paste_sent = False
                                 external_changed = False
                                 try:
@@ -1648,12 +1655,7 @@ class InputActionsMixin:
                                                     min_wait_sec=0.0,
                                                     max_wait_sec=0.25,
                                                 )
-                                            rest_res = clipboard_restore(
-                                                orig_snap,
-                                                user32=u32,
-                                                kernel32=k32,
-                                                expected_seq=written_seq,
-                                            )
+                                            rest_res = clipboard_restore(orig_snap, u32, k32, expected_seq=written_seq)
                                             if rest_res.get("abortedReason") == "clipboard_changed_externally":
                                                 extra_result["clipboardRestoreSkipped"] = "clipboard_changed_externally"
                         if not used_paste and not abort_ev.is_set():
@@ -1765,9 +1767,10 @@ class InputActionsMixin:
                                     set_sent_ok = bool(dh._clipboard_set_text(sentinel))
                                 else:
                                     orig_snap_v = clipboard_backup(user32=u32, kernel32=k32)
-                                    set_sent_ok = _clipboard_set_text(sentinel, user32=u32, kernel32=k32, private=True)
+                                    set_sent_ok = orig_snap_v is not None and _clipboard_set_text(sentinel, user32=u32, kernel32=k32, backup=orig_snap_v)
                                     if set_sent_ok:
-                                        expected_restore_seq = clipboard_sequence_number(user32=u32)
+                                        expected_restore_seq = orig_snap_v["writtenSeq"]
+                                        set_sent_ok = expected_restore_seq == clipboard_sequence_number(u32)
                                 if not set_sent_ok:
                                     invalid_step_err = dict(
                                         ok=False,
@@ -1812,13 +1815,8 @@ class InputActionsMixin:
                                 if use_legacy_clip:
                                     if orig_clip_v is not None:
                                         dh._clipboard_set_text(orig_clip_v)
-                                elif orig_snap_v is not None:
-                                    rest_v = clipboard_restore(
-                                        orig_snap_v,
-                                        user32=u32,
-                                        kernel32=k32,
-                                        expected_seq=expected_restore_seq,
-                                    )
+                                elif orig_snap_v is not None and "writtenSeq" in orig_snap_v:
+                                    rest_v = clipboard_restore(orig_snap_v, u32, k32, expected_seq=expected_restore_seq)
                                     if rest_v.get("abortedReason") == "clipboard_changed_externally":
                                         extra_result["clipboardRestoreSkipped"] = "clipboard_changed_externally"
                             if abort_ev.is_set():

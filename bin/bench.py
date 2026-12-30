@@ -304,7 +304,8 @@ def _write_text_file(path_str: str, content: str) -> None:
 
 def _ensure_repo_on_path() -> None:
     root_str = str(ROOT)
-    if root_str not in sys.path:
+    # When CI supplies PYTHONPATH, bin/bench.py still precedes the bench package.
+    if sys.path[:1] != [root_str]:
         sys.path.insert(0, root_str)
 
 

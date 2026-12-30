@@ -1,8 +1,29 @@
-// 经 Electron IPC 调用工作间后端，核对响应形状，并保留可能尚未确认的操作回执。
+// 调用工作间后端，核对响应形状，并保留可能尚未确认的操作回执。
 // 主要引用方包括 `ApplicationSettings.tsx` 和 `ApplicationIcon.tsx`。
 
 import { validateReply } from "./validate";
 import type { LinkedWorkroomFile } from "./generated";
+import type { StreamOptions, WorkbenchReply, WorkbenchRequest, WorkbenchTransport } from "../../../sdk/typescript/transport";
+export { HttpTransport } from "../../../sdk/typescript/transport";
+export type { WorkbenchTransport, WorkbenchRequest, WorkbenchReply, StreamOptions } from "../../../sdk/typescript/transport";
+
+export class IpcTransport implements WorkbenchTransport {
+  request(request: WorkbenchRequest, file?: File) {
+    return window.workbench.request(request, file);
+  }
+}
+
+let transport: WorkbenchTransport = new IpcTransport();
+
+/** Configure once before the first request. By default the desktop preload owns transport. */
+export function setWorkbenchTransport(next: WorkbenchTransport) {
+  transport = next;
+}
+
+export function workbenchEvents(options?: StreamOptions) {
+  if (!transport.events) throw new Error("The selected transport does not support SSE");
+  return transport.events(options);
+}
 
 export type AppUpdateAsset = {
   fileName: string;
@@ -166,7 +187,7 @@ export type ReconciledReceipt = {
   conversationId?: string;
   state: "failed" | "completed" | "unknown";
 };
-type Reply = Awaited<ReturnType<Window["workbench"]["request"]>>;
+type Reply = WorkbenchReply;
 const inFlight = new Set<string>();
 
 export function extractConversationIdFromPath(path?: string): string | undefined {
@@ -229,7 +250,7 @@ function outstanding(receipt: Receipt) {
 
 // 经主进程查询原操作编号，`sealMissing` 明确选择是否封口仍找不到的请求。
 async function operationStates(ids: string[], sealMissing: boolean): Promise<Record<string, string>> {
-  const result = await window.workbench.request({
+  const result = await transport.request({
     path: "/api/operations/reconcile", method: "POST", body: { ids, sealMissing },
   });
   if (result.status !== 200 || !result.body?.states)
@@ -242,7 +263,7 @@ async function recoverSend(receipt: Receipt): Promise<Reply | undefined> {
   if (!inFlight.has(receipt.id)) {
     const states = await operationStates([receipt.id], true);
     if (["completed", "queued", "failed", "not_dispatched"].includes(states[receipt.id])) {
-      const result = await window.workbench.request({ path: "/api/operations/" + receipt.id });
+      const result = await transport.request({ path: "/api/operations/" + receipt.id });
       const op = result.body?.operation;
       if (op?.id === receipt.id && op.state === "not_dispatched" && op.response?.code === "request_not_dispatched") return undefined;
       if (result.status === 200 && op?.id === receipt.id && op.response && typeof op.code === "number")
@@ -321,7 +342,7 @@ export async function api<T = any>(
   if (!result) {
     if (requestId) inFlight.add(requestId);
     try {
-      result = await window.workbench.request({ path, method, body, requestId }, attachmentFile);
+      result = await transport.request({ path, method, body, requestId }, attachmentFile);
     // 网络失败不能证明写操作未发生；保留 unknown 回执，让再次提交核对原操作而非盲目重发。
     } catch {
       if (key) {

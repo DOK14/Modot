@@ -37,7 +37,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-
+from loop.observability import get_logger, scrub
 from loop.provider import Msg, OpenAICompatProvider        # noqa: E402
 from loop.policy import Policy                             # noqa: E402
 import os                                                  # noqa: E402
@@ -479,7 +479,7 @@ def _verify_registry(root: Path, box: Path | None = None):
         from loop.tools import default_registry, Registry
         real = default_registry(root)
     except Exception as e:
-        print("⚠ 工具集没建起来（测试者这次只能读流水）：%s" % e, file=sys.stderr)
+        get_logger(__name__).warning("⚠ 工具集没建起来（测试者这次只能读流水）：%s" % e)
         return None
     reg = Registry()
     if box is not None:
@@ -487,7 +487,7 @@ def _verify_registry(root: Path, box: Path | None = None):
             lab = default_registry(box)
         except Exception as e:
             lab = None
-            print("⚠ 副本工具集没建起来（%s）—— 退回只读" % e, file=sys.stderr)
+            get_logger(__name__).warning("⚠ 副本工具集没建起来（%s）—— 退回只读" % e)
         # ★★ **没有写**（2026-10-29 用户定的）：测试者不许改代码，一行都不许。
         #   原来它在**副本**里能写 —— 逻辑上说得通（改的是副本、不是原件），
         #   但那给了它一个"我改一下就知道对不对"的路径，而它该做的是
@@ -695,7 +695,7 @@ def main() -> int:
     try:
         prov = OpenAICompatProvider(profile=prof)
     except RuntimeError as e:
-        print("✗ 模型入口没配好：%s" % e, file=sys.stderr)
+        get_logger(__name__).error("✗ 模型入口没配好：%s" % e)
         return 3
 
     print("测试者模型：%s ｜ 预算：%s ｜ 思考档：%s"
@@ -748,11 +748,11 @@ def main() -> int:
         msg = "%s: %s" % (type(e).__name__, e)
         low = msg.lower()
         if "quota" in low or "limit" in low:
-            print("✗ 这个 key 的额度用完了（不是代码问题）：", file=sys.stderr)
-            print("  %s" % msg[:300], file=sys.stderr)
+            get_logger(__name__).error("✗ 这个 key 的额度用完了（不是代码问题）：")
+            get_logger(__name__).error("  %s" % scrub(msg)[:300])
             print("  ⇒ 换一把 key 或等额度刷新即可，配置不用改。", file=sys.stderr)
         else:
-            print("✗ 调用失败：%s" % msg[:400], file=sys.stderr)
+            get_logger(__name__).error("✗ 调用失败：%s" % scrub(msg)[:400])
         # ★ 换一个退出码（2026-10-27）：原来这里也退 3，而 3 的含义是
         #   "模型入口没配好"。于是**网络一抖**，上游就会对用户说
         #   「测试者要单独配一份凭据」—— 让人去翻一个根本没问题的配置。
@@ -763,8 +763,7 @@ def main() -> int:
     if (reply.finish_reason or "") == "length":
         _u = getattr(reply, "usage", None) or {}
         _r = (_u.get("completion_tokens_details") or {}).get("reasoning_tokens")
-        print("⚠ 输出被截断（finish_reason=length）"
-              + ("，思考已花 %s token" % _r if _r else ""), file=sys.stderr)
+        get_logger(__name__).error('⚠ 输出被截断（finish_reason=length）' + ('，思考已花 %s token' % _r if _r else ''))
         print("  ⇒ 多半是预算不够。设 %sMAXTOK=8000 再试，"
               "别把「被截断」当成「模型不会写」。" % prof, file=sys.stderr)
 

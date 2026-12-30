@@ -4,6 +4,7 @@ import socket
 import threading
 import time
 import uuid
+from . import observability
 
 _RETRYABLE_KINDS = frozenset({
     'network',
@@ -211,7 +212,7 @@ class Recovery:
         return False
 
     def retry(self, error, partial=False, *, on_wait=None):
-        from .provider import Interrupted, backoff
+        from .provider import backoff
         extra = _error_fields(error, self.current_progress)
         # 只重试可恢复的传输/响应问题；鉴权或协议等错误直接交回调用方，不扩大为任务重跑。
         if error.kind not in _RETRYABLE_KINDS:
@@ -282,6 +283,11 @@ class Recovery:
             on_wait()
         self.emit('waiting', errorKind=error.kind, httpStatus=error.status,
                   retryAfterSeconds=round(delay, 2), partial=partial, **extra)
+        self._wait_retry(delay, use_network_backoff, network)
+
+    @observability.trace_retry
+    def _wait_retry(self, delay, use_network_backoff, network):
+        from .provider import Interrupted
         end = time.monotonic() + delay
         # 退避也持续响应停止和总恢复期限；等完退避不意味着一定还能发下一次请求。
         while True:

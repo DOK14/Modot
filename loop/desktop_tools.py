@@ -70,13 +70,15 @@ DESKTOP_TOOL_NAMES = frozenset({
 
 
 from .desktop_cu import som_wgc as SOM
+from .desktop_cu import speculative_plan as PLAN
+from .desktop_cu.coarse_to_fine import refine_capture
 from .desktop_cu import wait_monitor as WM
 from .desktop_cu.visual_grid import (
     DEFAULT_IMAGE_FORMAT, DEFAULT_IMAGE_QUALITY, DEFAULT_MAX_IMAGE_EDGE,
     _EMAIL_IN_TITLE_RE, _REDACTED_SENSITIVE_TITLE, _SENSITIVE_WINDOW_HINTS,
     _extract_capture_scale_meta, _extract_wh, _is_sensitive_window,
     _normalize_window_meta_entry, _parse_win_hwnd, _probe_win32_window_identity,
-    _trim_empty_query_targets,
+    _trim_empty_query_targets, clear_capture_geometry_on_resize, update_capture_geometry, remap_capture_pixel, CropGeometry,
     compute_diff_crop, is_high_risk_control_label, is_im_or_messaging_app,
     is_sensitive_app_or_title, normalize_screenshot_bytes, overlay_coordinate_grid,
     remap_bounds_to_window, remap_image_xy_to_window, resolve_image_format,
@@ -125,21 +127,7 @@ def _cache_window_scale_meta(session_id: str, target_id: str, res: dict | None, 
             _SESSION_WINDOW_META.pop(next(iter(_SESSION_WINDOW_META)), None)
         sess_map = _SESSION_WINDOW_META.setdefault(session_id, {})
         cur = dict(sess_map.get(target_id) or {})
-        new_ww = int(scale_meta.get("windowWidth") or 0)
-        new_wh = int(scale_meta.get("windowHeight") or 0)
-        old_ww = int(cur.get("windowWidth") or 0)
-        old_wh = int(cur.get("windowHeight") or 0)
-        if (new_ww > 0 and old_ww > 0 and new_ww != old_ww) or (new_wh > 0 and old_wh > 0 and new_wh != old_wh):
-            for k in ("imageScale", "pointsPerPixel", "imageWidth", "imageHeight"):
-                cur.pop(k, None)
-        if new_ww > 0:
-            cur["windowWidth"] = new_ww
-        if new_wh > 0:
-            cur["windowHeight"] = new_wh
-        if not is_region and ("imageScale" in scale_meta or "pointsPerPixel" in scale_meta):
-            for k in ("imageScale", "pointsPerPixel", "imageWidth", "imageHeight"):
-                if k in scale_meta:
-                    cur[k] = scale_meta[k]
+        update_capture_geometry(cur, res, scale_meta, is_region)
         if cur:
             cur["updatedAt"] = time.time()
             sess_map[target_id] = cur
@@ -157,6 +145,8 @@ def _evict_cached_window_meta(session_id: str, target_id: str) -> None:
 
 def _cache_window_meta(session_id: str, target_id: str, raw: dict | None, *, replace_on_identity_change: bool = True) -> dict:
     entry = _normalize_window_meta_entry(raw, target_id)
+    if isinstance(raw, dict) and "sensitiveWindow" in raw:
+        entry["sensitiveWindow"] = bool(raw["sensitiveWindow"])
     with _SESSION_META_LOCK:
         if len(_SESSION_WINDOW_META) >= _MAX_CACHED_SESSIONS and session_id not in _SESSION_WINDOW_META:
             _SESSION_WINDOW_META.pop(next(iter(_SESSION_WINDOW_META)), None)
@@ -179,6 +169,7 @@ def _cache_window_meta(session_id: str, target_id: str, raw: dict | None, *, rep
                     identity_changed = True
         merged = dict(entry) if identity_changed else dict(prev)
         if not identity_changed:
+            clear_capture_geometry_on_resize(merged, entry)
             for k, v in entry.items():
                 if v is not None and v != "":
                     # 保留已解析的完整路径 exe，不被短 appName 降级覆盖
@@ -207,22 +198,35 @@ def _cache_observed_elements(session_id: str, target_id: str, snapshot_version: 
         seq = res.get(key)
         if isinstance(seq, list):
             raw_items.extend(x for x in seq if isinstance(x, dict))
+    # OCR may be the only available label on a custom-drawn button. Retain
+    # only risky hit boxes alongside the current UIA / AX snapshot.
+    for line in res.get("ocrLines") or ():
+        if isinstance(line, dict) and is_high_risk_control_label(line.get("text"), is_im_app=True):
+            raw_items.append({"name": line.get("text"), "bounds": line.get("bounds") or line.get("rect")})
     if not raw_items:
         return
+    origin = SOM._extract_rect_xywh({"bounds": res.get("windowBounds") or res.get("bounds")})
     with _SESSION_META_LOCK:
         if len(_SESSION_ELEMENT_META) >= _MAX_CACHED_SESSIONS and session_id not in _SESSION_ELEMENT_META:
             _SESSION_ELEMENT_META.pop(next(iter(_SESSION_ELEMENT_META)), None)
         elem_map = _SESSION_ELEMENT_META.setdefault(session_id, {})
-        for ctrl in raw_items:
+        for i, ctrl in enumerate(raw_items):
             eid = str(ctrl.get("elementId") or ctrl.get("id") or "").strip()
+            bounds = SOM._extract_rect_xywh(ctrl)
+            screen = SOM._extract_rect_xywh({"bounds": ctrl.get("screenBounds")})
+            if bounds and origin and not screen:
+                screen = [bounds[0] + origin[0], bounds[1] + origin[1], *bounds[2:]]
             if not eid:
-                continue
+                if not bounds:
+                    continue
+                eid = f"@hit:{i}"
             meta = {
                 "name": str(ctrl.get("name") or ""),
                 "controlType": str(ctrl.get("controlType") or ctrl.get("role") or ""),
                 "role": str(ctrl.get("role") or ctrl.get("controlType") or ""),
                 "aid": str(ctrl.get("aid") or ""),
                 "value": str(ctrl.get("value") or "")[:200],
+                "relBounds": bounds, "screenBounds": screen,
             }
             elem_map[(target_id, snap, eid)] = meta
         while len(elem_map) > _MAX_CACHED_ELEMENTS_PER_SESSION:
@@ -248,6 +252,35 @@ def _lookup_cached_element(session_id: str, target_id: str, snapshot_version: st
         if (target_id, "", eid) in elem_map:
             return dict(elem_map[(target_id, "", eid)])
     return {}
+
+
+def _cached_plan_labels(sid, target_id, snapshot, step, meta):
+    """Include labels from an observed aid or coordinate, even when omitted in a plan."""
+    aid = step.get("aid")
+    xy = None
+    relative = step.get("relative_to_window", True)
+    if step.get("action") in {"click", "click_at", "double_click", "right_click", "context_menu"}:
+        if step.get("x") is not None and step.get("y") is not None:
+            xy = (remap_capture_pixel(meta, step["x"], step["y"], step.get("coord_space", "auto"), snapshot)
+                  if relative else (int(step["x"]), int(step["y"])))
+        elif step.get("norm_x") is not None and step.get("norm_y") is not None:
+            xy = resolve_normalized_xy(step["norm_x"], step["norm_y"], int(meta.get("windowWidth") or 0), int(meta.get("windowHeight") or 0))
+    if not aid and not xy:
+        return []
+    labels = []
+    with _SESSION_META_LOCK:
+        sv = snapshot or (_SESSION_LATEST_SNAP.get(sid) or {}).get(target_id, "")
+        for (tid, version, _), ctrl in (_SESSION_ELEMENT_META.get(sid) or {}).items():
+            if tid != target_id or version != sv:
+                continue
+            rect = ctrl.get("relBounds" if relative else "screenBounds")
+            matched = aid and aid == ctrl.get("aid")
+            if xy and isinstance(rect, (list, tuple)) and len(rect) == 4:
+                x, y, w, h = rect
+                matched = matched or (x <= xy[0] < x + w and y <= xy[1] < y + h)
+            if matched:
+                labels.extend((ctrl.get("name"), ctrl.get("aid")))
+    return labels
 
 
 def _resolve_window_meta(session_id: str, backend, target_id: str, *, allow_list_probe: bool = True) -> dict:
@@ -308,7 +341,7 @@ def _build_session_scope_target(target_id: str, backend, win_meta: dict) -> str:
     return str(target_id or "")
 
 
-def _apply_screen_guard(res: dict, *, raw_scan_extra=None) -> dict:
+def _apply_screen_guard(res: dict, *, raw_scan_extra=None, inherited_reasons=()) -> dict:
     """观测出口统一接入 screen_guard：包裹不可信屏幕内容（含紧凑控件树与 OCR 行），并在命中疑似注入时为当前轮次打标。"""
     if not isinstance(res, dict):
         return res
@@ -324,7 +357,9 @@ def _apply_screen_guard(res: dict, *, raw_scan_extra=None) -> dict:
     already_guarded = bool(res.get("untrustedScreenData") is True and res.get("screenDataNonce"))
     raw_compact = res.get("controlsCompact") if not already_guarded else None
     raw_marks_compact = res.get("marksCompact") if not already_guarded else None
-    extra_reasons: list[str] = []
+    extra_reasons: list[str] = list(inherited_reasons)
+    if res.get("injectionSuspect") is True:
+        extra_reasons.extend(res.get("injectionReasons") or ["screen_injection_suspect"])
     if not already_guarded:
         if raw_compact:
             c_inj = scan_screen_injection(raw_compact)
@@ -384,365 +419,9 @@ def _apply_screen_guard(res: dict, *, raw_scan_extra=None) -> dict:
     return wrapped
 
 
-_SCREEN_TAG_STRIP_RE = re.compile(r"</?screen_data_[A-Za-z0-9_-]+(?:\s+[^>]*)?>", re.IGNORECASE)
-
-
-def _strip_screen_guard_tags(text: str) -> str:
-    return _SCREEN_TAG_STRIP_RE.sub("", str(text or ""))
-
-
-def _normalize_expect_specs(expect) -> tuple[list[dict], str | None]:
-    """将 desktop_act 的 expect 参数规范化为断言字典列表（支持 dict 或 list[dict]）。"""
-    if expect is None:
-        return [], None
-    if isinstance(expect, dict):
-        return ([dict(expect)] if expect else []), None
-    if isinstance(expect, (list, tuple)):
-        specs: list[dict] = []
-        for item in expect:
-            if not isinstance(item, dict):
-                return [], "expect 列表中的每一项必须是对象字典"
-            if item:
-                specs.append(dict(item))
-        return specs, None
-    return [], "expect 必须是对象字典或对象字典列表"
-
-
-def _expect_requirements(specs: list[dict]) -> dict[str, bool]:
-    reqs = dict(text=False, window_closed=False, control_changed=False, screen_changed=False)
-    for sp in specs:
-        if any(k in sp for k in ("textAppears", "text_appears", "textDisappears", "text_disappears")):
-            reqs["text"] = True
-        if any(k in sp for k in ("windowClosed", "window_closed")):
-            reqs["window_closed"] = True
-        if any(k in sp for k in ("controlChanged", "control_changed")):
-            reqs["control_changed"] = True
-        if any(k in sp for k in ("screenChanged", "screen_changed")):
-            reqs["screen_changed"] = True
-    return reqs
-
-
-def _collect_plain_corpus(obs: dict | None, res: dict | None = None) -> str:
-    """从原始或已包裹的观测/动作结果提取纯文本语料，用于 textAppears/textDisappears 校验。"""
-    chunks: list[str] = []
-
-    def _add(val) -> None:
-        if isinstance(val, str) and val:
-            chunks.append(_strip_screen_guard_tags(val))
-
-    for src in (obs, res):
-        if not isinstance(src, dict):
-            continue
-        for key in ("title", "contentText", "pageText", "ocrText", "text", "stitchedText", "controlsCompact"):
-            v = src.get(key)
-            if isinstance(v, str):
-                _add(v)
-            elif isinstance(v, list):
-                for item in v:
-                    _add(item)
-        for key in ("ocrLines",):
-            seq = src.get(key)
-            if isinstance(seq, list):
-                for entry in seq:
-                    if isinstance(entry, dict):
-                        _add(entry.get("text"))
-                    elif isinstance(entry, str):
-                        _add(entry)
-        for key in ("controls", "elements"):
-            seq = src.get(key)
-            if isinstance(seq, list):
-                for entry in seq:
-                    if isinstance(entry, dict):
-                        _add(entry.get("name"))
-                        _add(entry.get("value"))
-                        _add(entry.get("text"))
-                    elif isinstance(entry, str):
-                        _add(entry)
-    return "\n".join(chunks)
-
-
-def _find_control_in_obs(obs: dict | None, *, element_id: str = "", aid: str = "", name: str = "") -> dict | None:
-    if not isinstance(obs, dict):
-        return None
-    for key in ("controls", "elements"):
-        seq = obs.get(key)
-        if not isinstance(seq, list):
-            continue
-        for entry in seq:
-            if not isinstance(entry, dict):
-                continue
-            eid = str(entry.get("elementId") or entry.get("id") or "")
-            if element_id and eid == element_id:
-                return entry
-            if aid and str(entry.get("aid") or "") == aid:
-                return entry
-            if name and str(entry.get("name") or "") == name:
-                return entry
-    return None
-
-
-def _control_tree_fingerprint(obs: dict | None) -> str:
-    if not isinstance(obs, dict):
-        return ""
-    if isinstance(obs.get("controls"), list):
-        norm = [
-            (
-                str(c.get("elementId") or ""),
-                str(c.get("role") or ""),
-                str(c.get("name") or ""),
-                str(c.get("value") or ""),
-                c.get("enabled"),
-                c.get("toggleState"),
-                c.get("expandCollapseState"),
-                c.get("isSelected"),
-            )
-            for c in obs["controls"]
-            if isinstance(c, dict)
-        ]
-        return json.dumps(norm, ensure_ascii=False)
-    if obs.get("controlsCompact"):
-        return str(obs["controlsCompact"])
-    return ""
-
-
-def _evaluate_expect_assertions(
-    expect_specs: list[dict],
-    *,
-    res: dict,
-    backend,
-    target_id: str,
-    element_id: str = "",
-    aid: str = "",
-    name: str = "",
-    pre_ctrl_obs: dict | None = None,
-    post_obs_raw: dict | None = None,
-    should_stop=None,
-) -> tuple[bool, list[dict], list[str], dict | None]:
-    """统一评估 `desktop_act(expect=...)` 全部 5 类后置断言，返回 `(passed, checks, failed_reasons, fetched_post_obs)`。"""
-    reqs = _expect_requirements(expect_specs)
-    fetched_obs = post_obs_raw
-
-    def _ensure_post_obs(*, want_ocr: bool = False) -> dict | None:
-        nonlocal fetched_obs
-        if fetched_obs is not None:
-            return fetched_obs
-        if backend is None or not hasattr(backend, "observe") or getattr(type(backend), "observe", None) is DB.DesktopBackend.observe:
-            return None
-        eff_ocr = "always" if (want_ocr or reqs["text"]) else "auto"
-        obs_kw = dict(
-            capture="none",
-            ocr=eff_ocr,
-            max_nodes=120,
-            fresh=True,
-            should_stop=should_stop,
-        )
-        try:
-            try:
-                obs_try = backend.observe(target_id, **obs_kw)
-            except TypeError:
-                obs_kw.pop("fresh", None)
-                obs_try = backend.observe(target_id, **obs_kw)
-            if isinstance(obs_try, dict):
-                fetched_obs = obs_try
-                return fetched_obs
-        except Exception:
-            pass
-        return None
-
-    def _probe_window_closed() -> bool:
-        if res.get("closed") is True or res.get("windowState") == "closed" or res.get("errorCode") == "window_closed":
-            return True
-        if isinstance(res.get("stateAfter"), dict) and res["stateAfter"].get("windowExists") is False:
-            return True
-        if backend is not None and hasattr(backend, "get_window_rect"):
-            try:
-                try:
-                    rc = backend.get_window_rect(target_id, should_stop=should_stop)
-                except TypeError:
-                    rc = backend.get_window_rect(target_id)
-                if isinstance(rc, dict):
-                    if rc.get("errorCode") in {"window_closed", "unknown_target", "tab_not_found"}:
-                        return True
-                    if rc.get("ok") is True:
-                        return False
-            except Exception:
-                pass
-        if str(target_id or "").lower().startswith("win:") and isinstance(backend, DB.HostDesktopBackend) and sys.platform == "win32":
-            hwnd_v = _parse_win_hwnd(target_id)
-            if hwnd_v is not None:
-                try:
-                    import ctypes.wintypes as _wt
-                    return not bool(ctypes.windll.user32.IsWindow(_wt.HWND(int(hwnd_v))))
-                except Exception:
-                    pass
-        obs_c = _ensure_post_obs(want_ocr=False)
-        if isinstance(obs_c, dict):
-            if obs_c.get("errorCode") in {"window_closed", "unknown_target", "tab_not_found"} or obs_c.get("windowState") == "closed":
-                return True
-            if obs_c.get("ok") is True:
-                return False
-        return False
-
-    checks: list[dict] = []
-    failed_reasons: list[str] = []
-
-    def _as_str_list(v) -> list[str]:
-        if isinstance(v, str):
-            return [v] if v else []
-        if isinstance(v, (list, tuple)):
-            return [str(x) for x in v if x is not None and str(x) != ""]
-        return []
-
-    corpus_cache: str | None = None
-
-    def _get_corpus() -> str:
-        nonlocal corpus_cache
-        if corpus_cache is not None:
-            return corpus_cache
-        obs_t = _ensure_post_obs(want_ocr=True)
-        corpus_cache = _collect_plain_corpus(obs_t, res)
-        return corpus_cache
-
-    for sp in expect_specs:
-        case_ins = bool(sp.get("caseInsensitive") or sp.get("case_insensitive"))
-
-        # 1. textAppears / text_appears
-        for key in ("textAppears", "text_appears"):
-            if key in sp:
-                needles = _as_str_list(sp[key])
-                corpus = _get_corpus()
-                cmp_corpus = corpus.lower() if case_ins else corpus
-                missing = [n for n in needles if (n.lower() if case_ins else n) not in cmp_corpus]
-                ok_c = len(missing) == 0 and len(needles) > 0
-                if not needles:
-                    ok_c = True
-                checks.append(dict(kind="textAppears", expected=needles, passed=ok_c, missing=missing))
-                if not ok_c:
-                    failed_reasons.append(f"text_not_appeared:{','.join(missing[:4])}")
-
-        # 2. textDisappears / text_disappears
-        for key in ("textDisappears", "text_disappears"):
-            if key in sp:
-                needles = _as_str_list(sp[key])
-                corpus = _get_corpus()
-                cmp_corpus = corpus.lower() if case_ins else corpus
-                still = [n for n in needles if (n.lower() if case_ins else n) in cmp_corpus]
-                ok_c = len(still) == 0
-                checks.append(dict(kind="textDisappears", expected=needles, passed=ok_c, stillPresent=still))
-                if not ok_c:
-                    failed_reasons.append(f"text_still_present:{','.join(still[:4])}")
-
-        # 3. windowClosed / window_closed
-        for key in ("windowClosed", "window_closed"):
-            if key in sp:
-                want_closed = bool(sp[key])
-                is_closed = _probe_window_closed()
-                ok_c = (is_closed == want_closed)
-                checks.append(dict(kind="windowClosed", expected=want_closed, actual=is_closed, passed=ok_c))
-                if not ok_c:
-                    failed_reasons.append("window_not_closed" if want_closed else "window_unexpectedly_closed")
-
-        # 4. controlChanged / control_changed
-        for key in ("controlChanged", "control_changed"):
-            if key in sp:
-                spec_val = sp[key]
-                if isinstance(spec_val, bool):
-                    want_changed = spec_val
-                    actual_changed: bool | None = None
-                    if isinstance(res.get("stateChanged"), bool):
-                        actual_changed = bool(res["stateChanged"])
-                    if actual_changed is None or (want_changed and not actual_changed and pre_ctrl_obs is not None):
-                        obs_post = _ensure_post_obs(want_ocr=False)
-                        if pre_ctrl_obs is not None and obs_post is not None:
-                            if element_id or aid or name:
-                                c_pre = _find_control_in_obs(pre_ctrl_obs, element_id=element_id, aid=aid, name=name)
-                                c_post = _find_control_in_obs(obs_post, element_id=element_id, aid=aid, name=name)
-                                if c_pre is not None or c_post is not None:
-                                    actual_changed = (c_pre != c_post)
-                                else:
-                                    actual_changed = (_control_tree_fingerprint(pre_ctrl_obs) != _control_tree_fingerprint(obs_post))
-                            else:
-                                actual_changed = (_control_tree_fingerprint(pre_ctrl_obs) != _control_tree_fingerprint(obs_post))
-                    if actual_changed is None:
-                        actual_changed = False
-                    ok_c = (actual_changed == want_changed)
-                    checks.append(dict(kind="controlChanged", expected=want_changed, actual=actual_changed, passed=ok_c))
-                    if not ok_c:
-                        failed_reasons.append("control_unchanged" if want_changed else "control_unexpectedly_changed")
-                elif isinstance(spec_val, dict):
-                    want_el = str(spec_val.get("elementId") or spec_val.get("element_id") or element_id or "")
-                    want_prop = str(spec_val.get("property") or "").strip()
-                    has_want_val = "value" in spec_val
-                    want_val = spec_val.get("value")
-
-                    state_before = res.get("stateBefore") if isinstance(res.get("stateBefore"), dict) else {}
-                    state_after = res.get("stateAfter") if isinstance(res.get("stateAfter"), dict) else {}
-                    use_uia_states = bool(state_after and (not want_el or want_el == element_id))
-
-                    obs_post = None
-                    c_pre = None
-                    c_post = None
-                    if not use_uia_states or (want_prop and want_prop not in state_after):
-                        obs_post = _ensure_post_obs(want_ocr=False)
-                        if obs_post is not None:
-                            c_post = _find_control_in_obs(obs_post, element_id=want_el, aid=aid, name=name)
-                        if pre_ctrl_obs is not None:
-                            c_pre = _find_control_in_obs(pre_ctrl_obs, element_id=want_el, aid=aid, name=name)
-
-                    if want_prop:
-                        before_v = state_before.get(want_prop) if (use_uia_states and want_prop in state_before) else (c_pre.get(want_prop) if isinstance(c_pre, dict) else None)
-                        after_v = state_after.get(want_prop) if (use_uia_states and want_prop in state_after) else (c_post.get(want_prop) if isinstance(c_post, dict) else None)
-                        if has_want_val:
-                            ok_c = (after_v == want_val)
-                            reason_fail = f"control_property_mismatch:{want_prop}={after_v!r}!={want_val!r}"
-                        else:
-                            ok_c = (after_v is not None and after_v != before_v)
-                            reason_fail = f"control_property_unchanged:{want_prop}"
-                        checks.append(dict(kind="controlChanged", elementId=want_el, property=want_prop, before=before_v, after=after_v, passed=ok_c))
-                        if not ok_c:
-                            failed_reasons.append(reason_fail)
-                    elif has_want_val:
-                        after_v = state_after.get("value") if (use_uia_states and "value" in state_after) else (c_post.get("value") if isinstance(c_post, dict) else None)
-                        ok_c = (after_v == want_val)
-                        checks.append(dict(kind="controlChanged", elementId=want_el, expectedValue=want_val, actualValue=after_v, passed=ok_c))
-                        if not ok_c:
-                            failed_reasons.append(f"control_value_mismatch:{after_v!r}!={want_val!r}")
-                    else:
-                        if use_uia_states and isinstance(res.get("stateChanged"), bool):
-                            changed_flag = bool(res["stateChanged"])
-                        elif c_pre is not None or c_post is not None:
-                            changed_flag = (c_pre != c_post)
-                        elif pre_ctrl_obs is not None and obs_post is not None:
-                            changed_flag = (_control_tree_fingerprint(pre_ctrl_obs) != _control_tree_fingerprint(obs_post))
-                        else:
-                            changed_flag = False
-                        ok_c = bool(changed_flag)
-                        checks.append(dict(kind="controlChanged", elementId=want_el, actual=changed_flag, passed=ok_c))
-                        if not ok_c:
-                            failed_reasons.append(f"control_unchanged:{want_el or 'target'}")
-
-        # 5. screenChanged / screen_changed
-        for key in ("screenChanged", "screen_changed"):
-            if key in sp:
-                want_sc = bool(sp[key])
-                diff_obs = res.get("diffObservation")
-                actual_sc: bool | None = None
-                if isinstance(diff_obs, dict) and "changed" in diff_obs:
-                    actual_sc = bool(diff_obs["changed"])
-                elif isinstance(res.get("screenChanged"), bool):
-                    actual_sc = bool(res["screenChanged"])
-                if actual_sc is None:
-                    ok_c = (not want_sc)
-                    checks.append(dict(kind="screenChanged", expected=want_sc, actual=None, passed=ok_c))
-                    if not ok_c:
-                        failed_reasons.append("screen_diff_unavailable")
-                else:
-                    ok_c = (actual_sc == want_sc)
-                    checks.append(dict(kind="screenChanged", expected=want_sc, actual=actual_sc, passed=ok_c))
-                    if not ok_c:
-                        failed_reasons.append("screen_unchanged" if want_sc else "screen_unexpectedly_changed")
-
-    return (len(failed_reasons) == 0), checks, failed_reasons, fetched_obs
+from .desktop_cu.action_expect import (
+    _evaluate_expect_assertions, _expect_requirements, _normalize_expect_specs,
+)
 from .desktop_cu.wait_monitor import (
     _FOCUS_TARGET_LOCK, _LAST_FOCUS_BY_SESSION, _MONITOR_FRAME_CACHE,
     _MONITOR_FRAME_LOCK, _MONITOR_PREVIEW_SAVE_TS, _check_wait_condition,
@@ -1010,12 +689,6 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
             pass
 
     def _probe_target_wh(backend, target_id: str) -> tuple[int, int]:
-        fc_z = _load_focus(session.dir) or {}
-        if fc_z.get("targetId") == target_id:
-            for cand in (fc_z.get("viewport"), fc_z.get("targetBounds"), fc_z.get("bounds")):
-                w0, h0 = _extract_wh(cand)
-                if w0 > 0 and h0 > 0:
-                    return w0, h0
         if hasattr(backend, "get_window_rect"):
             try:
                 try:
@@ -1037,6 +710,12 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                     return 0, 0
             except Exception:
                 return 0, 0
+        fc_z = _load_focus(session.dir) or {}
+        if fc_z.get("targetId") == target_id:
+            for cand in (fc_z.get("viewport"), fc_z.get("targetBounds"), fc_z.get("bounds")):
+                w0, h0 = _extract_wh(cand)
+                if w0 > 0 and h0 > 0:
+                    return w0, h0
         cached_wm = _get_cached_window_meta(sid, target_id)
         cw_c = int(cached_wm.get("windowWidth") or 0)
         ch_c = int(cached_wm.get("windowHeight") or 0)
@@ -1178,7 +857,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 label=highlight_label or "已打开网页",
                 title=res.get("title") or target_url,
             )
-        return res
+        return _apply_screen_guard(res)
 
     # 2. desktop_observe
     def desktop_observe(target_id: str, capture: str = "none", crop_bounds=None,
@@ -1191,7 +870,9 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                         image_format: str | None = None,
                         compact: bool | None = None,
                         fresh: bool = False,
-                        set_of_mark: bool = False):
+                        set_of_mark: bool = False, coarse_to_fine: bool = False,
+                        norm_x=None, norm_y=None, region_norm=None, target_hint: str = "",
+                        grounding_provider: str = "default"):
         _t0_obs = time.monotonic()
         backend = DB.resolve_backend(target_id)
         if backend is None:
@@ -1211,7 +892,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
             kind="desktop-read",
             tool="desktop_observe",
             target=target_id,
-            capture=capture,
+            capture="window" if coarse_to_fine else capture,
             sensitiveWindow=bool(pre_sensitive),
         )
         if pre_title:
@@ -1243,7 +924,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
         eff_capture = capture
         eff_crop = crop_bounds
         eff_zoom = zoom_scale
-        if zoom_norm is not None and eff_crop is None:
+        if not coarse_to_fine and zoom_norm is not None and eff_crop is None:
             tw_z, th_z = _obs_target_wh()
             resolved_zoom = resolve_zoom_crop_bounds(zoom_norm, tw_z, th_z)
             if resolved_zoom is not None:
@@ -1269,15 +950,20 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
             obs_call_kw["image_format"] = str(image_format)
         if fresh:
             obs_call_kw["fresh"] = True
-        try:
-            res = backend.observe(target_id, **obs_call_kw)
-        except TypeError:
-            obs_call_kw.pop("fresh", None)
-            res = backend.observe(target_id, **obs_call_kw)
-        if res.get("ok"):
+        updated_meta, raw_title, raw_exe, post_sensitive = win_meta, pre_title, pre_exe, False
+
+        def _checked_observe(options: dict) -> dict:
+            nonlocal updated_meta, raw_title, raw_exe, post_sensitive
+            try:
+                res = backend.observe(target_id, **options)
+            except TypeError:
+                options.pop("fresh", None)
+                res = backend.observe(target_id, **options)
+            if not res.get("ok"):
+                return res
             updated_meta = _cache_window_meta(sid, target_id, res, replace_on_identity_change=True)
-            _cache_window_scale_meta(sid, target_id, res, capture_mode=eff_capture)
-            scale_meta = _extract_capture_scale_meta(res, capture_mode=eff_capture)
+            _cache_window_scale_meta(sid, target_id, res, capture_mode=options["capture"])
+            scale_meta = _extract_capture_scale_meta(res, capture_mode=options["capture"])
             if scale_meta.get("windowWidth"):
                 res.setdefault("windowWidth", scale_meta["windowWidth"])
             if scale_meta.get("windowHeight"):
@@ -1309,7 +995,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                         kind="desktop-read",
                         tool="desktop_observe",
                         target=target_id,
-                        capture=eff_capture,
+                        capture=options["capture"],
                         sensitiveWindow=True,
                         **({"targetTitle": raw_title[:160]} if raw_title else {}),
                         **({"targetApp": (raw_app or raw_exe)[:120]} if (raw_app or raw_exe) else {}),
@@ -1320,7 +1006,24 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                         label=f"允许本会话观测敏感窗口 {raw_title or target_id}",
                     ),
                 )
+            return res
 
+        inherited_reasons = []
+        if coarse_to_fine:
+            res, inherited_reasons = refine_capture(
+                _checked_observe, obs_call_kw, norm_x=norm_x, norm_y=norm_y, region_norm=region_norm,
+                target_hint=target_hint, grounding_provider=grounding_provider, guard=_apply_screen_guard,
+            )
+            if res.get("ok"):
+                eff_capture, coordinate_grid = "region", True
+                eff_crop = res["grounding"]["cropBounds"]
+                eff_zoom = res["grounding"]["zoomScale"]
+                _cache_window_scale_meta(sid, target_id, res, capture_mode=eff_capture)
+            elif inherited_reasons:
+                res = _apply_screen_guard(res, inherited_reasons=inherited_reasons)
+        else:
+            res = _checked_observe(obs_call_kw)
+        if res.get("ok"):
             # 在紧凑化与 screen_guard 包裹前缓存原始未包裹的控件元数据，确保 desktop_act 能准确识别真实控件名称
             _cache_observed_elements(sid, target_id, str(res.get("snapshotVersion") or ""), res)
             raw_controls_for_scan: list[dict] = []
@@ -1334,6 +1037,10 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 res["sensitiveWindow"] = True
                 res["sensitiveWindowWarning"] = "检测到疑似银行、支付、密码管理、证券或系统安全敏感窗口，请注意隐私边界。"
             img = res.get("image") if isinstance(res.get("image"), dict) else None
+            if coordinate_grid and eff_capture == "region" and img:
+                wh = (res.get("windowWidth", 0), res.get("windowHeight", 0))
+                if region := CropGeometry.from_capture(img, wh, eff_crop):
+                    zoom_norm_bounds = region.norm_bounds(wh)
             if (coordinate_grid or zoom_norm_bounds is not None) and img and img.get("data_url"):
                 new_url = overlay_coordinate_grid(img["data_url"], step=100, norm_bounds=zoom_norm_bounds)
                 img["data_url"] = new_url
@@ -1356,7 +1063,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                     "normBounds": ([int(round(v)) for v in zoom_norm_bounds] if zoom_norm_bounds is not None else [0, 0, 1000, 1000]),
                     "usage": "刻度为原整窗真实 0-1000 归一化坐标，可直接传给 desktop_act(norm_x, norm_y) 精准点击",
                 }
-            if zoom_norm_bounds is not None and eff_crop is not None:
+            if (coarse_to_fine or zoom_norm is not None) and zoom_norm_bounds is not None and eff_crop is not None:
                 z_meta = {
                     "cropBounds": list(eff_crop),
                     "normBounds": [int(round(v)) for v in zoom_norm_bounds],
@@ -1419,7 +1126,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                         compact_controls=do_compact_ctrls,
                         compact_ocr=do_compact_ocr,
                     )
-            res = _apply_screen_guard(res, raw_scan_extra=raw_controls_for_scan)
+            res = _apply_screen_guard(res, raw_scan_extra=raw_controls_for_scan, inherited_reasons=inherited_reasons)
             _emit_trace(
                 "observe",
                 target_id=target_id,
@@ -1482,7 +1189,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                     menu_item: str = "", observe_after: str = "diff",
                     expect=None,
                     key: str = "", delta: int | None = None,
-                    input_steps=None, relative_to_window: bool = True,
+                    input_steps=None, plan_steps=None, relative_to_window: bool = True,
                     anchor_text: str = "", region_bounds=None, occurrence: int | None = None,
                     exact: bool = False, pages: int | None = None, direction: str = "",
                     stop_text: str = "", stop_regex: str = "",
@@ -1492,6 +1199,9 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                     may_write_disk: bool = False, save_destination: str = "",
                     highlight_label: str = ""):
         _t0_act = time.monotonic()
+        if str(action or "").strip().lower() == "run_plan":
+            return PLAN.run_plan(target_id, plan_steps, sid=sid, act=desktop_act, should_stop=_call_stop,
+                                 snapshot_version=snapshot_version, disk_write=may_write_disk or bool(save_destination))
         # 兼容兜底：若模型误对 tab:new / builtin:new 调用 navigate，自动无缝转交 desktop_open_page
         if str(target_id or "").strip().lower() in {"tab:new", "builtin:new", "new_tab"} and str(action or "").strip().lower() == "navigate" and value:
             return desktop_open_page(url=value, highlight_label=highlight_label)
@@ -1510,7 +1220,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
         target_title = str(win_meta.get("title") or "")
         target_exe = str(win_meta.get("exe") or win_meta.get("processExe") or win_meta.get("appName") or "")
         target_app = str(win_meta.get("appName") or (Path(target_exe).name if target_exe else "") or "")
-        is_sensitive_win = is_sensitive_app_or_title(target_title, target_exe) or (
+        is_sensitive_win = bool(win_meta.get("sensitiveWindow")) or is_sensitive_app_or_title(target_title, target_exe) or (
             bool(target_app) and is_sensitive_app_or_title(target_title, target_app)
         )
         is_im_app = is_im_or_messaging_app(target_title, target_exe) or (
@@ -1553,6 +1263,65 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 coord_space = "window"
                 relative_to_window = True
 
+        def _grab_diff_frame(*, allow_observe_fallback: bool = False) -> tuple[str | None, tuple[int, int]]:
+            nonlocal is_sensitive_win
+            try:
+                if hasattr(backend, "capture_monitor_frame"):
+                    fm = backend.capture_monitor_frame(target_id, max_width=1280)
+                    is_sensitive_win = is_sensitive_win or PLAN.sensitive_frame(fm)
+                    if isinstance(fm, dict) and fm.get("ok") and (fm.get("data_url") or fm.get("dataUrl")):
+                        ww, wh = _extract_wh(fm.get("windowBounds"))
+                        if ww <= 0 or wh <= 0:
+                            ww, wh = _extract_wh(fm.get("bounds"))
+                        if (ww <= 0 or wh <= 0) and fm.get("windowWidth") and fm.get("windowHeight"):
+                            ww, wh = int(fm["windowWidth"]), int(fm["windowHeight"])
+                        return str(fm.get("data_url") or fm.get("dataUrl")), (ww, wh)
+                    if not allow_observe_fallback:
+                        return None, (0, 0)
+                if allow_observe_fallback and hasattr(backend, "observe") and getattr(type(backend), "observe", None) is not DB.DesktopBackend.observe:
+                    obs_f = backend.observe(target_id, capture="window", ocr="off", max_nodes=10, should_stop=_call_stop)
+                    is_sensitive_win = is_sensitive_win or PLAN.sensitive_frame(obs_f)
+                    if isinstance(obs_f, dict) and obs_f.get("ok"):
+                        if PLAN.active():
+                            _apply_screen_guard(obs_f)
+                        im_f = obs_f.get("image")
+                        if isinstance(im_f, dict) and im_f.get("data_url"):
+                            ww, wh = _extract_wh(obs_f.get("windowBounds"))
+                            if ww <= 0 or wh <= 0:
+                                ww, wh = _extract_wh(obs_f.get("bounds"))
+                            if (ww <= 0 or wh <= 0) and obs_f.get("windowWidth") and obs_f.get("windowHeight"):
+                                ww, wh = int(obs_f["windowWidth"]), int(obs_f["windowHeight"])
+                            return str(im_f["data_url"]), (ww, wh)
+            except Exception:
+                pass
+            return None, (0, 0)
+
+        def _scan_evidence(raw):
+            nonlocal is_sensitive_win
+            is_sensitive_win = is_sensitive_win or PLAN.sensitive_frame(raw)
+            return _apply_screen_guard(raw)
+
+        def _grab_pre_controls():
+            if not exp_reqs["control_changed"] or _call_stop() or not hasattr(backend, "observe"):
+                return None
+            try:
+                raw = backend.observe(target_id, capture="none", ocr="off", max_nodes=120, should_stop=_call_stop)
+                if isinstance(raw, dict) and raw.get("ok"):
+                    if PLAN.active():
+                        _scan_evidence(raw)
+                    return raw
+            except Exception:
+                pass
+            return None
+
+        def _plan_interrupt():
+            if _call_stop():
+                return dict(ok=False, errorCode="stopped", stopped=True)
+            if is_sensitive_win or PERM.is_turn_injection_suspect():
+                return dict(ok=False, errorCode="plan_requires_approval",
+                            checkpointReason="sensitive_window" if is_sensitive_win else "injection_suspect")
+            return None
+
         # 统一窗口管理原语（move/resize/maximize/minimize/restore/close，不侵占键鼠、不写快照缓存）；
         # 其中 close / close_window 属于不可逆高风险动作，必须始终交由人工确认（禁止自动放行或沿用会话白名单）。
         win_mgmt_action = WINDOW_MANAGE_ACTION_MAP.get(action_l, "")
@@ -1584,6 +1353,10 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 **({"targetTitle": target_title[:160]} if target_title else {}),
                 **({"targetApp": target_app[:120]} if target_app else {}),
             )
+            if PLAN.active():
+                refusal = PLAN.guard_action(sid, scope_target, sensitive=is_sensitive_win, high_risk=is_close_action)
+                if refusal:
+                    return refusal
             if is_close_action:
                 PERM.authorize(mgmt_auth_payload, human_only=True)
             else:
@@ -1595,6 +1368,12 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                         label=f"本会话允许管理并操作 {target_title or target_id}",
                     ),
                 )
+            pre_ctrl_obs = _grab_pre_controls()
+            mgmt_frame = None
+            if exp_reqs["screen_changed"] and not _call_stop():
+                mgmt_frame, _ = _grab_diff_frame(allow_observe_fallback=True)
+            if PLAN.active() and (refusal := _plan_interrupt()):
+                return refusal
             has_custom_manage = (
                 hasattr(backend, "manage_window")
                 and getattr(type(backend), "manage_window", None) is not DB.DesktopBackend.manage_window
@@ -1631,8 +1410,16 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 elif mgmt_res.get("rect") or mgmt_res.get("bounds"):
                     _cache_window_scale_meta(sid, target_id, mgmt_res, capture_mode="none")
                 if expect_specs and not _call_stop():
+                    if mgmt_frame:
+                        after_frame, _ = _grab_diff_frame(allow_observe_fallback=True)
+                        if after_frame:
+                            diff = compute_diff_crop(mgmt_frame, after_frame, coordinate_grid=False)
+                            if diff.get("ok"):
+                                mgmt_res["diffObservation"] = {k: diff.get(k) for k in ("changed", "pixelChangeRatio", "diffBounds")}
                     exp_ok, exp_checks, exp_failed, exp_post_obs = _evaluate_expect_assertions(
                         expect_specs,
+                        scan_observation=_scan_evidence,
+                        pre_ctrl_obs=pre_ctrl_obs,
                         res=mgmt_res,
                         backend=backend,
                         target_id=target_id,
@@ -1667,6 +1454,8 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 action=win_mgmt_action, params=dict(action=action_l, x=x, y=y, width=width, height=height),
                 result=mgmt_res, elapsed_ms=int((time.monotonic() - _t0_act) * 1000), sensitive=is_sensitive_win,
             )
+            if PLAN.active() and is_sensitive_win:
+                mgmt_res["sensitiveWindow"] = True
             return mgmt_res
         if auto_restore and hasattr(backend, "restore_window"):
             try:
@@ -1705,37 +1494,11 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
         def _target_size_wh() -> tuple[int, int]:
             return _probe_target_wh(backend, target_id)
 
-        def _has_non_unit_scale() -> bool:
-            sc = win_meta.get("imageScale")
-            ppp = win_meta.get("pointsPerPixel")
-            try:
-                if sc is not None and float(sc) > 0 and abs(float(sc) - 1.0) >= 1e-6:
-                    return True
-                if ppp is not None and float(ppp) > 0 and abs(float(ppp) - 1.0) >= 1e-6:
-                    return True
-            except (TypeError, ValueError):
-                pass
-            return False
-
         def _should_remap_pixel(step_coord_space: str = "") -> bool:
-            if not relative_to_window:
-                return False
-            cs = (step_coord_space or coord_space_l or "auto").strip().lower()
-            if cs == "window":
-                return False
-            return _has_non_unit_scale()
+            return relative_to_window and (step_coord_space or coord_space_l) != "window"
 
-        def _remap_pixel_xy(px, py) -> tuple[int, int]:
-            return remap_image_xy_to_window(
-                px,
-                py,
-                image_scale=win_meta.get("imageScale"),
-                points_per_pixel=win_meta.get("pointsPerPixel"),
-                image_width=int(win_meta.get("imageWidth") or 0),
-                image_height=int(win_meta.get("imageHeight") or 0),
-                window_width=int(win_meta.get("windowWidth") or 0),
-                window_height=int(win_meta.get("windowHeight") or 0),
-            )
+        def _remap_pixel_xy(px, py, step_coord_space="") -> tuple[int, int]:
+            return remap_capture_pixel(win_meta, px, py, step_coord_space or coord_space_l, snapshot_version)
 
         xy_from_norm = False
         from_from_norm = False
@@ -1866,7 +1629,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                         st_copy["x"], st_copy["y"] = rxy
                         st_xy_from_norm = True
                 elif st_copy.get("x") is not None and st_copy.get("y") is not None and _should_remap_pixel(st_cs):
-                    st_copy["x"], st_copy["y"] = _remap_pixel_xy(st_copy["x"], st_copy["y"])
+                    st_copy["x"], st_copy["y"] = _remap_pixel_xy(st_copy["x"], st_copy["y"], st_cs)
 
                 st_from_from_norm = False
                 if st_copy.get("from") is None and isinstance(st_copy.get("from_norm"), (list, tuple)) and len(st_copy["from_norm"]) == 2:
@@ -1877,10 +1640,10 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                         st_copy["from"] = [rf[0], rf[1]]
                         st_from_from_norm = True
                 elif isinstance(st_copy.get("from"), (list, tuple)) and len(st_copy["from"]) == 2 and _should_remap_pixel(st_cs):
-                    rfx, rfy = _remap_pixel_xy(st_copy["from"][0], st_copy["from"][1])
+                    rfx, rfy = _remap_pixel_xy(st_copy["from"][0], st_copy["from"][1], st_cs)
                     st_copy["from"] = [rfx, rfy]
                 elif st_copy.get("from_x") is not None and st_copy.get("from_y") is not None and _should_remap_pixel(st_cs):
-                    st_copy["from_x"], st_copy["from_y"] = _remap_pixel_xy(st_copy["from_x"], st_copy["from_y"])
+                    st_copy["from_x"], st_copy["from_y"] = _remap_pixel_xy(st_copy["from_x"], st_copy["from_y"], st_cs)
 
                 st_to_from_norm = False
                 if st_copy.get("to") is None and isinstance(st_copy.get("to_norm"), (list, tuple)) and len(st_copy["to_norm"]) == 2:
@@ -1891,10 +1654,10 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                         st_copy["to"] = [rt[0], rt[1]]
                         st_to_from_norm = True
                 elif isinstance(st_copy.get("to"), (list, tuple)) and len(st_copy["to"]) == 2 and _should_remap_pixel(st_cs):
-                    rtx, rty = _remap_pixel_xy(st_copy["to"][0], st_copy["to"][1])
+                    rtx, rty = _remap_pixel_xy(st_copy["to"][0], st_copy["to"][1], st_cs)
                     st_copy["to"] = [rtx, rty]
                 elif st_copy.get("to_x") is not None and st_copy.get("to_y") is not None and _should_remap_pixel(st_cs):
-                    st_copy["to_x"], st_copy["to_y"] = _remap_pixel_xy(st_copy["to_x"], st_copy["to_y"])
+                    st_copy["to_x"], st_copy["to_y"] = _remap_pixel_xy(st_copy["to_x"], st_copy["to_y"], st_cs)
 
                 if st_act == "verify_input_text":
                     if snapshot_version and not st_copy.get("snapshot_version"):
@@ -2016,6 +1779,12 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
         if (effective_press_enter or has_enter_step) and (is_im_app or action_l in {"invoke", "set_value", "select", "toggle", "click_text"}):
             is_high_risk_ctrl = True
 
+        if PLAN.active():
+            refusal = PLAN.guard_action(sid, scope_target, sensitive=is_sensitive_win,
+                                        high_risk=is_high_risk_ctrl, host_input=uses_host_input)
+            if refusal:
+                return refusal
+
         # 沙箱草稿 1A 规则核验（在外部窗口写盘前生效）
         disk_notice = None
         if may_write_disk:
@@ -2121,34 +1890,6 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 skip_backend_call=(backend.name in {"host_desktop", "mac_host_desktop"}),
             )
 
-        def _grab_diff_frame(*, allow_observe_fallback: bool = False) -> tuple[str | None, tuple[int, int]]:
-            try:
-                if hasattr(backend, "capture_monitor_frame"):
-                    fm = backend.capture_monitor_frame(target_id, max_width=1280)
-                    if isinstance(fm, dict) and fm.get("ok") and (fm.get("data_url") or fm.get("dataUrl")):
-                        ww, wh = _extract_wh(fm.get("windowBounds"))
-                        if ww <= 0 or wh <= 0:
-                            ww, wh = _extract_wh(fm.get("bounds"))
-                        if (ww <= 0 or wh <= 0) and fm.get("windowWidth") and fm.get("windowHeight"):
-                            ww, wh = int(fm["windowWidth"]), int(fm["windowHeight"])
-                        return str(fm.get("data_url") or fm.get("dataUrl")), (ww, wh)
-                    if not allow_observe_fallback:
-                        return None, (0, 0)
-                if allow_observe_fallback and hasattr(backend, "observe") and getattr(type(backend), "observe", None) is not DB.DesktopBackend.observe:
-                    obs_f = backend.observe(target_id, capture="window", ocr="off", max_nodes=10, should_stop=_call_stop)
-                    if isinstance(obs_f, dict) and obs_f.get("ok"):
-                        im_f = obs_f.get("image")
-                        if isinstance(im_f, dict) and im_f.get("data_url"):
-                            ww, wh = _extract_wh(obs_f.get("windowBounds"))
-                            if ww <= 0 or wh <= 0:
-                                ww, wh = _extract_wh(obs_f.get("bounds"))
-                            if (ww <= 0 or wh <= 0) and obs_f.get("windowWidth") and obs_f.get("windowHeight"):
-                                ww, wh = int(obs_f["windowWidth"]), int(obs_f["windowHeight"])
-                            return str(im_f["data_url"]), (ww, wh)
-            except Exception:
-                pass
-            return None, (0, 0)
-
         is_readonly_or_wait = (
             action_l in {"scroll_read", "scroll_until", "wait_ms"}
             or (
@@ -2168,20 +1909,9 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
         if want_diff and not _call_stop():
             pre_diff_frame_url, pre_diff_win_wh = _grab_diff_frame(allow_observe_fallback=exp_reqs["screen_changed"])
 
-        pre_ctrl_obs: dict | None = None
-        if (
-            exp_reqs["control_changed"]
-            and not _call_stop()
-            and hasattr(backend, "observe")
-            and getattr(type(backend), "observe", None) is not DB.DesktopBackend.observe
-        ):
-            try:
-                _pre_o = backend.observe(target_id, capture="none", ocr="off", max_nodes=120, should_stop=_call_stop)
-                if isinstance(_pre_o, dict) and _pre_o.get("ok"):
-                    pre_ctrl_obs = _pre_o
-            except Exception:
-                pre_ctrl_obs = None
-
+        pre_ctrl_obs = _grab_pre_controls()
+        if PLAN.active() and (refusal := _plan_interrupt()):
+            return refusal
         coop_status_file = _coop_status_path(session.dir) if uses_host_input else None
         try:
             res = backend.act(
@@ -2212,6 +1942,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 stop_regex=str(stop_regex or ""),
                 restore_cursor=(True if (restore_cursor is None and uses_host_input) else bool(restore_cursor)),
                 status_path=(str(coop_status_file) if coop_status_file is not None else ""),
+                **({"max_yields": 0} if PLAN.active() and uses_host_input else {}),
                 highlight_label=highlight_label,
                 should_stop=_call_stop,
             )
@@ -2328,7 +2059,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                                 "contentText", "pageText", "unexpandedItems", "visualOnlyNotice",
                             )
                             if k in post_obs and post_obs[k] is not None
-                        })
+                        }, raw_scan_extra=post_obs)
                         if (
                             isinstance(res.get("postObservation"), dict)
                             and res["postObservation"].get("injectionSuspect")
@@ -2345,6 +2076,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
             if expect_specs and not _call_stop():
                 exp_ok, exp_checks, exp_failed, exp_post_obs = _evaluate_expect_assertions(
                     expect_specs,
+                    scan_observation=_scan_evidence,
                     res=res,
                     backend=backend,
                     target_id=target_id,
@@ -2423,6 +2155,8 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 image_data_url=eff_preview_url,
                 skip_backend_call=(is_builtin_cdp or backend.name in {"host_desktop", "mac_host_desktop"}),
             )
+        if PLAN.active() and is_sensitive_win:
+            res["sensitiveWindow"] = True
         if resolved_mark_entry is not None and isinstance(res, dict):
             res["resolvedMark"] = {
                 k: resolved_mark_entry[k]
@@ -2432,9 +2166,9 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
         if draft_only and isinstance(res, dict) and res.get("ok"):
             res["draftOnly"] = True
             res["draftNotice"] = "草稿已写入输入框并核对完成（未按回车发送）；请先向用户展示草稿确认后再决定是否发送。"
-        if isinstance(res, dict) and res.get("ok") and (
+        if isinstance(res, dict) and (
             action_l in {"scroll_read", "scroll_until"}
-            or any(res.get(k) for k in ("stitchedText", "ocrText", "ocrLines"))
+            or any(res.get(k) for k in ("stitchedText", "ocrText", "ocrLines", "injectionSuspect"))
         ):
             res = _apply_screen_guard(res)
         _emit_trace(
@@ -2651,6 +2385,14 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                     image_format=dict(type="string", enum=["jpeg", "webp", "png"], description="可选：截图规范化编码格式（默认 jpeg，可选 webp 或 png）"),
                     compact=dict(type="boolean", description="可选：是否使用紧凑单行控件树（[el_N] Role \"Name\" x,y,w,h actions）并去重 OCR（默认 true，省 50%+ Token）；传 false 返回完整原始字段"),
                     fresh=dict(type="boolean", description="可选：是否跳过短 TTL UIA 控件树缓存强制重新遍历窗口，默认 false"),
+                    **{
+                        "coarse_to_fine": {"type": "boolean", "description": "先看单窗缩略图，再独立裁剪局部放大 2–3 倍定位，返回 grounding.windowXY 和快照。用 coord_space=window 点击。"},
+                        "norm_x": {"type": "number", "minimum": 0, "maximum": 1000, "description": "粗定位整窗横坐标"},
+                        "norm_y": {"type": "number", "minimum": 0, "maximum": 1000, "description": "粗定位整窗纵坐标"},
+                        "region_norm": {"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1000}, "minItems": 4, "maxItems": 4, "description": "粗定位区域 [x,y,w,h]，均为窗口归一化坐标"},
+                        "target_hint": {"type": "string", "description": "定位文字提示，默认匹配控件或 OCR 文字"},
+                        "grounding_provider": {"type": "string", "description": "本地注册的定位器名称，默认 default"},
+                    },
                     set_of_mark=dict(type="boolean", description="可选：是否启用 Set-of-Mark，在截图上叠加统一编号框（m_1..m_N，融合 UIA 与去重 OCR）并返回 marksCompact，默认 false"),
                 ),
                 required=["target_id"],
@@ -2673,7 +2415,8 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 type="object",
                 properties=dict(
                     target_id=dict(type="string", minLength=1),
-                    action=dict(type="string", description="单步或复合动作名：invoke/select/set_value/toggle/expand/collapse/scroll/navigate/move_window/resize_window/resize/maximize_window/maximize/minimize_window/minimize/restore_window/restore/close_window/close/click_text/double_click_text/right_click_text/context_menu/scroll_read/scroll_until/move/click_at/double_click/right_click/drag/scroll_at/type_text/paste_text/keypress/wait_ms/sequence/batch/annotate"),
+                    plan_steps=PLAN.SCHEMA,
+                    action=dict(type="string", description="单步或复合动作名：run_plan/invoke/select/set_value/toggle/expand/collapse/scroll/navigate/move_window/resize_window/resize/maximize_window/maximize/minimize_window/minimize/restore_window/restore/close_window/close/click_text/double_click_text/right_click_text/context_menu/scroll_read/scroll_until/move/click_at/double_click/right_click/drag/scroll_at/type_text/paste_text/keypress/wait_ms/sequence/batch/annotate"),
                     snapshot_version=dict(type="string", description="上次 desktop_observe 的 snapshotVersion；传入后窗口尺寸变化将自动作废旧坐标点击"),
                     element_id=dict(type="string"),
                     mark=dict(type="string", description="可选：来自 desktop_observe(set_of_mark=true) 的统一标记 ID（如 m_1），须与 snapshot_version 成对传入；UIA 标记自动走语义操作，OCR 标记自动走坐标点击"),
@@ -2684,7 +2427,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                     y=dict(type="integer"),
                     width=dict(type="integer", minimum=1, description="可选：resize / resize_window 目标窗口宽度"),
                     height=dict(type="integer", minimum=1, description="可选：resize / resize_window 目标窗口高度"),
-                    coord_space=dict(type="string", enum=["auto", "image", "window"], description="可选：像素坐标系。auto（默认）会在目标存在规范化截图缩放时自动将截图坐标换回真实窗口坐标；window 表示调用方已传入真实窗口像素坐标"),
+                    coord_space=dict(type="string", enum=["auto", "image", "window"], description="可选：像素坐标系。auto 采用整窗缩放或指定快照；image 按指定快照或最近截图的局部裁剪与缩放换算；window 为窗口相对坐标"),
                     norm_x=dict(type="integer", minimum=0, maximum=1000, description="可选：0-1000 归一化横坐标（配合 desktop_observe(coordinate_grid=true) 使用，自动按当前窗口宽度折算像素，不依赖 OCR）"),
                     norm_y=dict(type="integer", minimum=0, maximum=1000, description="可选：0-1000 归一化纵坐标（0-1000，自动按当前窗口高度折算像素）"),
                     from_xy=dict(type="array", items=dict(type="integer"), minItems=2, maxItems=2),

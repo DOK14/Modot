@@ -256,6 +256,13 @@ TOOL_CATALOG: list[dict[str, Any]] = [
             "max_long_edge": {"type": "integer", "minimum": 0, "maximum": 4096, "description": "可选：截图长边像素上限（默认 1568；传 0 禁用下采样）"},
             "image_format": {"type": "string", "enum": ["jpeg", "webp", "png"], "description": "可选：截图规范化编码格式"},
             "compact": {"type": "boolean", "description": "可选：是否输出紧凑单行控件树并去重 OCR（默认 true）"},
+            "coarse_to_fine": {"type": "boolean", "description": "先看单窗缩略图，再独立裁剪局部放大 2–3 倍定位，返回 grounding.windowXY 和快照。用 coord_space=window 点击。"},
+            "norm_x": {"type": "number", "minimum": 0, "maximum": 1000, "description": "粗定位整窗横坐标"},
+            "norm_y": {"type": "number", "minimum": 0, "maximum": 1000, "description": "粗定位整窗纵坐标"},
+            "region_norm": {"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1000}, "minItems": 4, "maxItems": 4, "description": "粗定位区域 [x,y,w,h]，均为窗口归一化坐标"},
+            "target_hint": {"type": "string", "description": "定位文字提示，默认匹配控件或 OCR 文字"},
+            "grounding_provider": {"type": "string", "description": "本地注册的定位器名称，默认 default"},
+            "set_of_mark": {"type": "boolean", "description": "叠加窗口控件及 OCR 标记 m_1..m_N"},
             "fresh": {"type": "boolean", "description": "可选：是否跳过短 TTL UIA 缓存强制重新遍历"},
         },
         required=["target_id"],
@@ -268,6 +275,9 @@ TOOL_CATALOG: list[dict[str, Any]] = [
             "target_id": {"type": "string", "minLength": 1},
             "action": {"type": "string"},
             "snapshot_version": {"type": "string"},
+            "plan_steps": {"type": "array", "minItems": 1, "maxItems": 12, "items": {"type": "object"}, "description": "action=run_plan 时传同目标 1–12 个单步动作，可含 checkpoint（同 expect，另支持 0–1 的 pixelDiffMin），高风险需单步审批，失败停止，failedStepIndex 从 0 计。"},
+            "mark": {"type": "string", "description": "来自 set_of_mark 的标记，须传 snapshot_version"},
+            "aid": {"type": "string"},
             "element_id": {"type": "string"},
             "name": {"type": "string"},
             "value": {"type": "string"},
@@ -624,11 +634,8 @@ _INTERACTIVE_VERB_RE = re.compile(
 
 def _env_nonneg_int(name: str, default: int, *, minimum: int = 0) -> int:
     raw = str(os.environ.get(name) or "").strip()
-    if not raw:
-        return default
     try:
-        val = int(raw)
-        return max(minimum, val)
+        return max(minimum, int(raw))
     except ValueError:
         return default
 
@@ -673,21 +680,11 @@ class McpDesktopSessionBudget:
         max_turn_image_b64: int | None = None,
     ) -> None:
         self._lock = threading.Lock()
-        self.max_per_call_images = (
-            max(0, int(max_per_call_images))
-            if max_per_call_images is not None
-            else _env_nonneg_int("MODOT_MCP_MAX_IMAGES_PER_CALL", _DEFAULT_MCP_MAX_IMAGES_PER_CALL)
-        )
-        self.max_session_images = (
-            max(0, int(max_session_images))
-            if max_session_images is not None
-            else _env_nonneg_int("MODOT_MCP_MAX_SESSION_IMAGES", _DEFAULT_MCP_MAX_SESSION_IMAGES)
-        )
-        self.max_turn_image_b64 = (
-            max(0, int(max_turn_image_b64))
-            if max_turn_image_b64 is not None
-            else _env_nonneg_int("MODOT_MCP_MAX_TURN_IMAGE_B64", _DEFAULT_MCP_MAX_TURN_IMAGE_B64)
-        )
+        def limit(value, name, default):
+            return max(0, int(value)) if value is not None else _env_nonneg_int(name, default)
+        self.max_per_call_images = limit(max_per_call_images, "MODOT_MCP_MAX_IMAGES_PER_CALL", _DEFAULT_MCP_MAX_IMAGES_PER_CALL)
+        self.max_session_images = limit(max_session_images, "MODOT_MCP_MAX_SESSION_IMAGES", _DEFAULT_MCP_MAX_SESSION_IMAGES)
+        self.max_turn_image_b64 = limit(max_turn_image_b64, "MODOT_MCP_MAX_TURN_IMAGE_B64", _DEFAULT_MCP_MAX_TURN_IMAGE_B64)
         self.images_emitted = 0
         self.images_omitted = 0
         self.image_b64_emitted = 0
@@ -708,12 +705,14 @@ class McpDesktopSessionBudget:
             self.latest_capture = None
             self.recent_observations.clear()
 
-    def record_capture(self, meta: dict[str, Any], *, emitted: bool, b64_chars: int = 0) -> None:
+    def record_capture(self, meta: dict[str, Any], *, emitted: bool, b64_chars: int = 0) -> str:
+        """Commit after compression. A concurrent capture may have consumed the last slot."""
         with self._lock:
-            entry = dict(meta)
-            entry["emitted"] = bool(emitted)
-            entry["b64Chars"] = int(max(0, b64_chars))
-            entry["ts"] = round(time.time(), 3)
+            if emitted and self.images_emitted >= self.max_session_images:
+                return "session_image_budget_exceeded"
+            if emitted and self.image_b64_emitted + b64_chars > self.max_turn_image_b64:
+                return "session_image_bytes_budget_exceeded"
+            entry = dict(meta, emitted=bool(emitted), b64Chars=int(max(0, b64_chars)), ts=round(time.time(), 3))
             if emitted:
                 self.images_emitted += 1
                 self.image_b64_emitted += int(max(0, b64_chars))
@@ -721,14 +720,13 @@ class McpDesktopSessionBudget:
                 self.images_omitted += 1
             self.recent_captures.append(entry)
             self.latest_capture = dict(entry)
+            return ""
 
     def record_observation(self, meta: dict[str, Any], *, pruned_arrays: int = 0) -> None:
         with self._lock:
             self.uia_observations += 1
             self.bulky_arrays_pruned += max(0, int(pruned_arrays))
-            entry = dict(meta)
-            entry["ts"] = round(time.time(), 3)
-            self.recent_observations.append(entry)
+            self.recent_observations.append(dict(meta, ts=round(time.time(), 3)))
 
     def remaining(self) -> tuple[int, int]:
         with self._lock:
@@ -761,11 +759,7 @@ def _split_data_url(raw: str) -> tuple[str, str] | None:
     if not s.startswith("data:image/") or "," not in s:
         return None
     header, b64 = s.split(",", 1)
-    mime = "image/png"
-    if ";" in header:
-        mime = header[5:header.index(";")] or "image/png"
-    else:
-        mime = header[5:] or "image/png"
+    mime = header[5:].partition(";")[0] or "image/png"
     return (b64.strip(), mime) if b64.strip() else None
 
 
@@ -1089,9 +1083,6 @@ def _sanitize_and_extract_mcp_images(
             _mark_omitted(reason, meta)
             continue
 
-        if holder is not None and meta:
-            holder.update(meta)
-        emitted_this_call += 1
         if budget is not None:
             kept_meta = dict(cap_meta)
             if meta.get("width"):
@@ -1099,7 +1090,13 @@ def _sanitize_and_extract_mcp_images(
             if meta.get("height"):
                 kept_meta["height"] = meta["height"]
             kept_meta["mime"] = c_mime
-            budget.record_capture(kept_meta, emitted=True, b64_chars=len(c_b64))
+            rejected = budget.record_capture(kept_meta, emitted=True, b64_chars=len(c_b64))
+            if rejected:
+                _mark_omitted(rejected)
+                continue
+        if holder is not None and meta:
+            holder.update(meta)
+        emitted_this_call += 1
 
         if keep_inline_data_urls and holder is not None:
             if orig_key == "imageBase64":

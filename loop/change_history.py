@@ -16,7 +16,7 @@ import stat
 import sys
 import time
 import threading
-from . import workbench as W, projects
+from . import workbench as W, projects, observability
 from .filelock import FileLock
 
 MAX_FILES = 10000
@@ -1637,7 +1637,7 @@ def recover_pending_cli_changes():
             recovered += 1
         except Exception as exc:
             # Keep the failed plan and move on to other independent sessions.
-            print(f"[history] pending CLI plan {plan_id[:12]}: {exc}", file=sys.stderr)
+            observability.get_logger(__name__).warning(f"[history] pending CLI plan {plan_id[:12]}: {exc}")
     return recovered
 
 

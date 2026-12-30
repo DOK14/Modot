@@ -59,7 +59,7 @@ try:
 except Exception:                    # 被重定向成不可配置的对象时，静默跳过
     pass
 sys.path.insert(0, str(APP))
-
+from loop.observability import get_logger
 from loop import paths as P                             # noqa: E402
 from loop.core_runtime import command as core_command
 APP = P.app_root()
@@ -268,7 +268,7 @@ def _register_session_run(run_dir, lease, *, force_lease, policy, followup, task
     """Acquire the lease and register the current run through process exit."""
     acquired, holder, lease_reason = lease.acquire()
     if not acquired and not force_lease:
-        print("✗ 这个会话已经有一轮在跑：%s" % describe(holder), file=sys.stderr)
+        get_logger(__name__).error("✗ 这个会话已经有一轮在跑：%s" % describe(holder))
         print("  同一会话不能并跑 —— events 和存档会互相覆盖。", file=sys.stderr)
         print("  ⇒ 等它结束，或者另开一个会话（不同会话可以并行）。", file=sys.stderr)
         return None
@@ -285,7 +285,7 @@ def _register_session_run(run_dir, lease, *, force_lease, policy, followup, task
         activity_input = followup or (task_path.read_bytes().decode("utf-8") if task_path else "")
         project_activity.start(run_dir, runtime["run_id"], activity_input)
     except Exception as exc:
-        print("项目动态暂不可用：%s" % exc, file=sys.stderr)
+        get_logger(__name__).warning("项目动态暂不可用：%s" % exc)
     # 退出时只使用本运行的落盘结果；原状态缺失或归属不符则记录待核对。
     def finish_run():
         try:
@@ -300,7 +300,7 @@ def _register_session_run(run_dir, lease, *, force_lease, policy, followup, task
             try:
                 project_activity.finish(run_dir, runtime["run_id"], state)
             except Exception as exc:
-                print("项目动态终态暂未写入：%s" % exc, file=sys.stderr)
+                get_logger(__name__).warning("项目动态终态暂未写入：%s" % exc)
     atexit.register(finish_run)
     return runtime
 
@@ -360,7 +360,7 @@ def _prepare_execution_config(a, work_root, resume_p, session_p, readonly_questi
             # The CLI-only switches do not apply to a registered conversation.
             a.live = a.draft_contract = False
         except (ValueError, RuntimeError, execution_policy.W.Problem) as error:
-            print('执行配置无效：' + str(error), file=sys.stderr)
+            get_logger(__name__).error('执行配置无效：' + str(error))
             return None
     elif a.execution_config:
         print('执行配置只适用于已登记的会话工作目录。', file=sys.stderr)
@@ -941,7 +941,7 @@ def _capture_turn_rewind_checkpoint(run_dir: Path, run_id: str, work_root: Path,
             conversation_id=(bound_thread or {}).get("id") or run_dir.name,
         )
     except Exception as exc:
-        print("回合检查点捕获跳过（%s），不影响本轮执行" % exc, file=sys.stderr)
+        get_logger(__name__).warning("回合检查点捕获跳过（%s），不影响本轮执行" % exc)
 
 
 _HANDOFF_HOST_TAIL_MARKERS = (
@@ -2034,15 +2034,9 @@ def _execute_external_cli_engine(
                         engine_label=eid,
                     )
                 except Exception as _exc_atlas:
-                    print(
-                        f"[cli-atlas] 自动补记 Atlas 轮次失败（非致命）：{type(_exc_atlas).__name__}: {_exc_atlas}",
-                        file=sys.stderr,
-                    )
+                    get_logger(__name__).warning(f"[cli-atlas] 自动补记 Atlas 轮次失败（非致命）：{type(_exc_atlas).__name__}: {_exc_atlas}")
         except Exception as _exc_ch:
-            print(
-                f"[cli-change-history] 记录变更历史失败（非致命）：{type(_exc_ch).__name__}: {_exc_ch}",
-                file=sys.stderr,
-            )
+            get_logger(__name__).warning(f"[cli-change-history] 记录变更历史失败（非致命）：{type(_exc_ch).__name__}: {_exc_ch}")
 
     # 更新外部会话 ID、每引擎同步水位线与最新 Worktree/工作目录 Diff 摘要到线程注册表；
     # 仅在本轮成功完成（st == "success" 且非 stopped）时才落盘新 externalSessionId、推进水位线并清除 cliRewindNeedsContext。
@@ -2206,7 +2200,7 @@ def main(argv=None) -> int:
             if _controller.get("contract") != contract:
                 raise _EXECUTION.W.Problem("wrong_source", "本次启动与确认的持续委托约定不一致", 409)
         except _EXECUTION.W.Problem as error:
-            print(error.message, file=sys.stderr)
+            get_logger(__name__).error(error.message)
             return 4
     _track_run = os.environ.pop("HARNESS_TRACK_CONVERSATION", None) == "1" and _native_l0
     _restart_run = os.environ.pop("HARNESS_RESTART_RUN", None) if _track_run and a.resume else None
@@ -2239,7 +2233,7 @@ def main(argv=None) -> int:
         if prov is None:
             prov = PR.chain_from_env()
     except (RuntimeError, _EXECUTION.W.Problem) as e:
-        print("✗ %s" % (e.message if isinstance(e, _EXECUTION.W.Problem) else e), file=sys.stderr)
+        get_logger(__name__).error("✗ %s" % (e.message if isinstance(e, _EXECUTION.W.Problem) else e))
         return 2
 
     _cfg: dict = {}

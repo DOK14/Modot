@@ -8,16 +8,15 @@ import ctypes
 import ctypes.wintypes as wt
 import hashlib
 import io
-import math
 from pathlib import Path
 import re
-import struct
 import subprocess
 import sys
 import tempfile
 import threading
-import zlib
 from typing import Any, Callable
+
+from .visual_grid import CropGeometry, _inspect_png_stdlib
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -427,8 +426,12 @@ def apply_som_to_observe_result(res: dict, marks: list[dict], *, window_size: tu
     img = res.get("image") if isinstance(res.get("image"), dict) else None
     if img and img.get("data_url") and not img.get("setOfMark"):
         img_scale = img.get("imageScale") if img.get("imageScale") is not None else res.get("imageScale")
+        crop = CropGeometry.from_capture(img, window_size)
+        visible = crop.visible_marks(marks) if crop else marks
+        if crop:
+            window_size = (crop.width, crop.height)
         new_url, out_bytes, out_mime = overlay_set_of_mark_data_url(
-            str(img["data_url"]), marks, window_size=window_size, image_scale=img_scale,
+            str(img["data_url"]), visible, window_size=window_size, image_scale=img_scale,
             fmt=img.get("format") or res.get("format") or img.get("mime"),
         )
         if out_bytes is not None:
@@ -536,6 +539,8 @@ def attach_observe_som(
     win_size = (win_w, win_h) if (win_w > 0 and win_h > 0) else None
     ctrls = raw_controls if raw_controls is not None else (res.get("controls") if isinstance(res.get("controls"), list) else (res.get("elements") or []))
     ocr_lines = res.get("ocrLines") if isinstance(res.get("ocrLines"), list) else []
+    if target_id.startswith("mac:"):
+        origin = None  # AX exports bounds relative to the window and screenBounds separately.
     marks = build_unified_mark_map(ctrls, ocr_lines, window_origin=origin, window_size=win_size)
     snap_ver = str(res.get("snapshotVersion") or "").strip()
     if snap_ver:
@@ -584,81 +589,6 @@ def set_display_affinity_hook(hook: Callable[[int], dict] | None) -> Callable[[i
     global _AFFINITY_HOOK
     prev, _AFFINITY_HOOK = _AFFINITY_HOOK, hook
     return prev
-
-
-def _inspect_png_stdlib(image_bytes: bytes) -> dict:
-    if len(image_bytes) < 24 or image_bytes[:8] != b"\x89PNG\r\n\x1a\n":
-        return {"blank": True, "kind": "black", "meanLuma": 0.0, "maxLuma": 0.0, "stdDev": 0.0, "uniqueSampledColors": 0}
-    pos, width, height, color_type, idat = 8, 0, 0, 0, bytearray()
-    while pos + 8 <= len(image_bytes):
-        ln = struct.unpack(">I", image_bytes[pos:pos + 4])[0]
-        tag, chunk = image_bytes[pos + 4:pos + 8], image_bytes[pos + 8:pos + 8 + ln]
-        pos += 12 + ln
-        if tag == b"IHDR" and len(chunk) >= 13:
-            width, height, _bd, color_type = struct.unpack(">IIBB", chunk[:10])
-        elif tag == b"IDAT":
-            idat.extend(chunk)
-        elif tag == b"IEND":
-            break
-    if width <= 0 or height <= 0 or not idat:
-        return {"blank": True, "kind": "black", "meanLuma": 0.0, "maxLuma": 0.0, "stdDev": 0.0, "uniqueSampledColors": 0}
-    bpp = {0: 1, 2: 3, 4: 2, 6: 4}.get(color_type, 3)
-    try:
-        raw = zlib.decompress(bytes(idat))
-    except Exception:
-        return {"blank": False, "kind": "ok", "meanLuma": 128.0, "maxLuma": 255.0, "stdDev": 50.0, "uniqueSampledColors": 9}
-    row_bytes = width * bpp
-    stride, sy, sx = 1 + row_bytes, max(1, height // 64), max(1, width // 64)
-    lumas: list[float] = []
-    colors: set[tuple[int, ...]] = set()
-    prev = bytearray(row_bytes)
-    for y in range(height):
-        off = y * stride
-        if off + stride > len(raw):
-            break
-        flt = raw[off]
-        cur = bytearray(raw[off + 1:off + stride])
-        if flt == 1:
-            for i in range(bpp, row_bytes):
-                cur[i] = (cur[i] + cur[i - bpp]) & 0xFF
-        elif flt == 2:
-            for i in range(row_bytes):
-                cur[i] = (cur[i] + prev[i]) & 0xFF
-        elif flt == 3:
-            for i in range(row_bytes):
-                a = cur[i - bpp] if i >= bpp else 0
-                cur[i] = (cur[i] + ((a + prev[i]) >> 1)) & 0xFF
-        elif flt == 4:
-            for i in range(row_bytes):
-                a = cur[i - bpp] if i >= bpp else 0
-                b_v = prev[i]
-                c_v = prev[i - bpp] if i >= bpp else 0
-                p_v = a + b_v - c_v
-                pa, pb, pc = abs(p_v - a), abs(p_v - b_v), abs(p_v - c_v)
-                pr = a if (pa <= pb and pa <= pc) else (b_v if pb <= pc else c_v)
-                cur[i] = (cur[i] + pr) & 0xFF
-        prev = cur
-        if (y % sy) != 0:
-            continue
-        for x in range(0, width, sx):
-            p = x * bpp
-            if bpp >= 3:
-                r, g, b = cur[p], cur[p + 1], cur[p + 2]
-                lumas.append(0.299 * r + 0.587 * g + 0.114 * b)
-                if len(colors) <= 8:
-                    colors.add((r, g, b))
-            else:
-                lumas.append(float(cur[p]))
-                if len(colors) <= 8:
-                    colors.add((cur[p],))
-    if not lumas:
-        return {"blank": False, "kind": "ok", "meanLuma": 128.0, "maxLuma": 255.0, "stdDev": 50.0, "uniqueSampledColors": 9}
-    mean_l = sum(lumas) / len(lumas)
-    max_l = max(lumas)
-    std_l = math.sqrt(max(0.0, sum((v - mean_l) ** 2 for v in lumas) / len(lumas)))
-    uniq = len(colors)
-    kind, is_blank = ("black", True) if max_l <= 3.0 else (("uniform", True) if (std_l < 0.8 and uniq <= 2) else ("ok", False))
-    return {"blank": is_blank, "kind": kind, "meanLuma": round(mean_l, 3), "maxLuma": round(max_l, 3), "stdDev": round(std_l, 4), "uniqueSampledColors": uniq}
 
 
 def inspect_frame_blankness(image_bytes: bytes | Any) -> dict:
@@ -734,7 +664,8 @@ $code = @"
 using System;
 using System.IO;
 using System.Runtime.InteropServices;
-using System.Threading.Tasks;
+using System.Threading;
+using Windows.Foundation;
 using Windows.Graphics.Capture;
 using Windows.Graphics.DirectX;
 using Windows.Graphics.DirectX.Direct3D11;
@@ -742,13 +673,16 @@ using Windows.Graphics.Imaging;
 using Windows.Storage.Streams;
 public static class ModotWgcSingleWindow {
     [ComImport, Guid("3628E81B-3CAC-4C60-B7F4-23CE0E0C3356"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    interface IGraphicsCaptureItemInterop { int CreateForWindow(IntPtr window, ref Guid iid, out IntPtr result); }
+    interface IGraphicsCaptureItemInterop { [PreserveSig] int CreateForWindow(IntPtr window, ref Guid iid, out IntPtr result); }
     [DllImport("d3d11.dll")] static extern int D3D11CreateDevice(IntPtr a, int dt, IntPtr sw, uint fl, IntPtr lv, uint lc, uint sdk, out IntPtr dev, out int f, out IntPtr ctx);
     [DllImport("d3d11.dll")] static extern int CreateDirect3D11DeviceFromDXGIDevice(IntPtr dxgi, out IntPtr gdev);
     [DllImport("combase.dll", PreserveSig = true)] static extern int RoGetActivationFactory([MarshalAs(UnmanagedType.HString)] string cid, ref Guid iid, out IntPtr fac);
+    static void Wait(IAsyncInfo op) {
+        while (op.Status == AsyncStatus.Started) Thread.Sleep(5);
+    }
     public static string CaptureWindowPng(long hwndLong, string outPath, int timeoutMs) {
         if (!GraphicsCaptureSession.IsSupported()) return "UNSUPPORTED";
-        Guid ii = new Guid("3628E81B-3CAC-4C60-B7F4-23CE0E0C3356"), itIid = new Guid("79C3F95B-31F7-4EC2-A464-632EF5D30760");
+        Guid ii = typeof(IGraphicsCaptureItemInterop).GUID, itIid = new Guid("79C3F95B-31F7-4EC2-A464-632EF5D30760");
         IntPtr facPtr, itemPtr;
         int hr = RoGetActivationFactory("Windows.Graphics.Capture.GraphicsCaptureItem", ref ii, out facPtr);
         if (hr != 0 || facPtr == IntPtr.Zero) return "FACTORY_ERR";
@@ -766,33 +700,39 @@ public static class ModotWgcSingleWindow {
         Marshal.Release(dxgiPtr); Marshal.Release(d3dCtx); Marshal.Release(d3dDev);
         if (hr != 0) return "WINRT_DEV_ERR";
         var device = (IDirect3DDevice)Marshal.GetObjectForIUnknown(winrtDev); Marshal.Release(winrtDev);
-        var tcs = new TaskCompletionSource<byte[]>();
         using (var pool = Direct3D11CaptureFramePool.CreateFreeThreaded(device, DirectXPixelFormat.B8G8R8A8UIntNormalized, 1, item.Size))
         using (var session = pool.CreateCaptureSession(item)) {
-            pool.FrameArrived += (s, a) => {
-                try {
-                    using (var f = s.TryGetNextFrame()) {
-                        if (f == null) return;
-                        using (var sb = SoftwareBitmap.CreateCopyFromSurfaceAsync(f.Surface).AsTask().GetAwaiter().GetResult())
-                        using (var ras = new InMemoryRandomAccessStream()) {
-                            var enc = BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, ras).AsTask().GetAwaiter().GetResult();
-                            enc.SetSoftwareBitmap(sb); enc.FlushAsync().AsTask().GetAwaiter().GetResult(); ras.Seek(0);
-                            var bytes = new byte[ras.Size]; var r = new DataReader(ras.GetInputStreamAt(0));
-                            r.LoadAsync((uint)ras.Size).AsTask().GetAwaiter().GetResult(); r.ReadBytes(bytes); tcs.TrySetResult(bytes);
+            session.StartCapture();
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            while (timer.ElapsedMilliseconds < timeoutMs) {
+                using (var f = pool.TryGetNextFrame()) {
+                    if (f == null) { Thread.Sleep(10); continue; }
+                    var copy = SoftwareBitmap.CreateCopyFromSurfaceAsync(f.Surface); Wait(copy);
+                    using (var sb = copy.GetResults())
+                    using (var ras = new InMemoryRandomAccessStream()) {
+                        var init = BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, ras); Wait(init);
+                        var enc = init.GetResults(); enc.SetSoftwareBitmap(sb);
+                        var flush = enc.FlushAsync(); Wait(flush); flush.GetResults(); ras.Seek(0);
+                        using (var r = new DataReader(ras.GetInputStreamAt(0))) {
+                            var bytes = new byte[ras.Size]; var read = r.LoadAsync((uint)ras.Size);
+                            Wait(read); read.GetResults(); r.ReadBytes(bytes);
+                            File.WriteAllBytes(outPath, bytes); return "OK";
                         }
                     }
-                } catch (Exception ex) { tcs.TrySetException(ex); }
-            };
-            session.StartCapture();
-            if (!tcs.Task.Wait(Math.Max(400, timeoutMs))) return "TIMEOUT";
-            File.WriteAllBytes(outPath, tcs.Task.Result); return "OK";
+                }
+            }
+            return "TIMEOUT";
         }
     }
 }
 "@
 $w = Join-Path $env:SystemRoot 'System32\WinMetadata'
-$rt = [System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeMarshal].Assembly.Location
-Add-Type -TypeDefinition $code -ReferencedAssemblies @((Join-Path $w 'Windows.Graphics.winmd'),(Join-Path $w 'Windows.Storage.winmd'),(Join-Path $w 'Windows.Foundation.winmd'),$rt) -Language CSharp
+$pars = New-Object System.CodeDom.Compiler.CompilerParameters
+$pars.GenerateInMemory = $true
+$pars.ReferencedAssemblies.AddRange([string[]]@((Join-Path $w 'Windows.Graphics.winmd'),(Join-Path $w 'Windows.Storage.winmd'),(Join-Path $w 'Windows.Foundation.winmd'),'System.dll','System.Core.dll','System.Runtime.dll','System.Runtime.InteropServices.WindowsRuntime.dll'))
+$build = (New-Object Microsoft.CSharp.CSharpCodeProvider).CompileAssemblyFromSource($pars,$code)
+if($build.Errors.HasErrors) { throw $build.Errors[0].ErrorText }
+$null = $build.CompiledAssembly
 Write-Output ([ModotWgcSingleWindow]::CaptureWindowPng($HwndValue, $OutPath, $TimeoutMs))
 """
 
@@ -826,6 +766,8 @@ def _run_winrt_wgc_single_window(hwnd: int, *, timeout_sec: float = 3.5) -> dict
             timeout=t_sec, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         stdout = (proc.stdout or "").strip()
+        if stdout == "TIMEOUT":
+            return {"ok": False, "captureMethod": "wgc", "errorCode": "wgc_timeout", "error": "WGC 单窗捕获超时"}
         if "PROTECTED" in stdout:
             return _protected_err("wgc")
         if proc.returncode == 0 and "OK" in stdout and out_file.is_file():
@@ -914,7 +856,7 @@ def _crop_png_bytes(png_bytes: bytes, crop_bounds: list[int] | tuple[int, int, i
             src.crop((x0, y0, x1, y1)).save(buf, format="PNG", optimize=True)
             return buf.getvalue(), x0, y0, x1 - x0, y1 - y0
     except Exception:
-        return png_bytes, 0, 0, 0, 0
+        return b"", 0, 0, 0, 0
 
 
 def _inspect_bgra_fast(bgra: bytes, w: int, h: int, encode_png: Callable[[bytes, int, int], bytes]) -> dict:
@@ -966,8 +908,9 @@ def verify_or_fallback_bgra(
         crop_x, crop_y, out_w, out_h = 0, 0, w, h
         if is_region:
             wgc_png, crop_x, crop_y, rw_c, rh_c = _crop_png_bytes(wgc_png, crop_bounds)
-            if rw_c > 0 and rh_c > 0:
-                out_w, out_h = rw_c, rh_c
+            if not wgc_png or min(rw_c, rh_c) <= 0:
+                return dict(ok=False, captureMethod="wgc_fallback", errorCode="crop_failed", error="无法裁剪指定区域")
+            out_w, out_h = rw_c, rh_c
         else:
             try:
                 from PIL import Image
@@ -985,9 +928,10 @@ def verify_or_fallback_bgra(
         return out_ok
 
     if blank["kind"] == "black":
-        out_p = _protected_err("print_window", blank=blank)
-        out_p["wgcError"] = wgc.get("errorCode") if isinstance(wgc, dict) else "wgc_unavailable"
-        return out_p
+        failure = wgc if isinstance(wgc, dict) else {}
+        code = failure.get("errorCode") or "wgc_unavailable"
+        return dict(ok=False, captureMethod="wgc_fallback", blankCheck=blank, wgcError=code,
+                    errorCode=code, error=failure.get("error") or "窗口返回黑帧，WGC 未取得有效画面")
     crop_x, crop_y, out_w, out_h, final_bgra = 0, 0, w, h, bgra
     if is_region:
         final_bgra, crop_x, crop_y, out_w, out_h = _crop_bgra(bgra, w, h, crop_bounds)

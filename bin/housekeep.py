@@ -22,7 +22,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-
+from loop.observability import get_logger
 from loop import housekeep as HK     # noqa: E402
 
 
@@ -81,7 +81,7 @@ def main(argv=None) -> int:
         if len(r["removed"]) > 10:
             print("  · …另外 %d 项" % (len(r["removed"]) - 10))
     for e in r["errors"]:
-        print("  ⚠ %s" % e, file=sys.stderr)
+        get_logger(__name__).warning("  ⚠ %s" % e)
     return 0 if not r["errors"] else 1
 
 

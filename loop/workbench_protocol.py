@@ -1065,3 +1065,30 @@ for _name in ("NativeAtlasPage", "NativeAtlasSource", "NativeAtlasCheckReceipt",
               "NativeAtlasSidecarActivity", "AtlasSharedPruned", "AtlasSidecarStep", "AtlasSidecarQuestion",
               "AtlasSidecarDetails", "AtlasSidecarUpdate"):
     SCHEMA["$defs"][_name]["additionalProperties"] = False
+
+# Stable host integration envelopes. The renderer, OpenAPI and thin SDK use the same definitions.
+_record = {"type": "object"}
+_strings = {"type": "object", "additionalProperties": S}
+obj("HostMcpRegistration", "id", id={"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"},
+    name=S, server=S, transport={"enum": ["stdio", "streamable-http", "http", "sse"]},
+    url=S, headers=_strings, authTokenEnv=S, command=S, args=array(S), env=_strings, cwd=S,
+    instructions=S, trustedLoopback=B, allowWrite=B, toolFilter=array(S))
+obj("HostMcpService", "id pluginId name server transport revision hostManaged",
+    id=S, pluginId=S, name=S, server=S, transport=S, revision=N, hostManaged=B, displayURL=S,
+    headerNames=array(S), trustedLoopback=B, allowWrite=B, instructions=S, toolFilter=array(S))
+obj("HostContext", "ok sessionId exists revision updatedAt context entries",
+    ok=B, sessionId=S, exists=B, revision=N, updatedAt={"type": ["number", "null"]},
+    context=_record, entries=array({}), cleared=B)
+obj("OutboundEvent", "id type ts sessionId runId payload",
+    id={"type": "integer", "minimum": 1}, type=S, ts=N, sessionId=NULL_S, runId=NULL_S, payload=_record)
+obj("HostCallback", "id url hasSecret createdAt deliveredCount failedCount",
+    id=S, url=S, types={"anyOf": [array(S), {"type": "null"}]}, sessionId=NULL_S, hasSecret=B,
+    createdAt=N, deliveredCount=N, failedCount=N, lastStatus={"type": ["number", "null"]}, lastError=NULL_S)
+obj("EventTrigger", "", event=S, eventId=S, source=S, message=S, conversationId=S, planId=S,
+    payload={"anyOf": [_record, array({})]}, mode={"enum": ["queued", "steer", "interrupt_now"]})
+obj("EventReceipt", "ok event eventId deduplicated dispatched",
+    ok=B, event=S, eventId=S, deduplicated=B, dispatched=array(_record))
+obj("ApprovalDecision", "decision fingerprint", decision={"enum": ["allow", "allow_session", "deny"]},
+    fingerprint=S, note={"type": "string", "maxLength": 400}, overrides=_record)
+obj("HostShutdown", "ok serverShuttingDown pendingCheckReceipts pendingProcessReceipts",
+    ok=B, serverShuttingDown=B, pendingCheckReceipts=array(S), pendingProcessReceipts=array(S), notice=S)

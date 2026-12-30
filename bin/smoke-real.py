@@ -32,7 +32,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-
+from loop.observability import get_logger
 from loop.provider import OpenAICompatProvider          # noqa: E402
 from loop.tools import default_registry                 # noqa: E402
 from loop import loop as LOOP                           # noqa: E402
@@ -47,7 +47,7 @@ def main(argv=None) -> int:
     try:
         prov = OpenAICompatProvider()
     except RuntimeError as e:
-        print("✗ %s" % e, file=sys.stderr)
+        get_logger(__name__).error("✗ %s" % e)
         return 2
 
     reg = default_registry(ROOT)

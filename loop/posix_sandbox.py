@@ -1,6 +1,7 @@
 """Disposable project checks. Only the trusted controller runs outside the sandbox."""
 from contextlib import nullcontext
 import os
+import logging
 from pathlib import Path
 import select
 import shutil
@@ -42,7 +43,7 @@ def _supervise(command, memory, processes, input_fd, stop_fd=0):
             if sys.platform == "linux":
                 usage.pop(child.pid, None)  # Outer bwrap waits for the PID namespace.
             if len(usage) > processes or sum(usage.values()) > memory:
-                print("隔离检查超过进程数或内存额度", file=sys.stderr)
+                logging.getLogger(__name__).error("隔离检查超过进程数或内存额度")
                 return 137
         return child.returncode if child.returncode >= 0 else 128 - child.returncode
     finally:

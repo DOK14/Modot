@@ -72,6 +72,18 @@ def _line_of(text: str, pos: int) -> int:
     return text.count("\n", 0, pos) + 1
 
 
+# Inline diagnostic values can immediately follow a non-ASCII word.
+# Keep the source scanning policy unchanged.
+_LOG_PATTERNS = [(re.compile(rx.pattern, re.ASCII), label) for rx, label in _PATTERNS if r"\b" in rx.pattern]
+
+
+def mask_adjacent_log_credentials(text: str) -> str:
+    if not text.isascii():
+        for rx, label in _LOG_PATTERNS:
+            text = rx.sub(MARK % label, text)
+    return text
+
+
 def has_high_confidence_secret(text: str) -> bool:
     """只匹配高置信度真实凭据形状（私钥块、sk-、AKIA、ghp_、xox-、AIza、mmcp_），避免误伤普通代码标识符。"""
     t = str(text or "")

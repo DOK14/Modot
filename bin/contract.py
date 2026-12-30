@@ -54,6 +54,7 @@ TIMEOUT = 300
 # 契约检查和运行时的门禁要用同一张表。各存一份就是第二个真源，
 # 而"两处判据不一致"的后果是：契约挡住了、运行时放过了（或者反过来）。
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from loop.observability import get_logger
 from loop.policy import DANGER                       # noqa: E402
 
 
@@ -619,7 +620,7 @@ def cmd_run(a) -> int:
                 "at": now(),
             }, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
         except OSError as e:
-            print("（机读结果没写成：%s —— 不影响上面的结论）" % e, file=sys.stderr)
+            get_logger(__name__).warning("（机读结果没写成：%s —— 不影响上面的结论）" % e)
     return 0 if (bad == 0 and nb_bad == 0) else 3
 
 

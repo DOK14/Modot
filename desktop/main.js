@@ -641,6 +641,7 @@ function installMediaPermissionHandlers() {
   defaultSession.setPermissionCheckHandler((webContents, permission, _requestingOrigin, details) => {
     if (!win || win.isDestroyed() || webContents !== win.webContents) return false
     if (details?.isMainFrame === false) return false
+    if (_requestingOrigin && _requestingOrigin !== 'file://' && !isLocalModotRendererUrl(_requestingOrigin)) return false
     const reqUrl = details?.requestingUrl || (typeof webContents?.getURL === 'function' ? webContents.getURL() : '')
     if (!isLocalModotRendererUrl(reqUrl)) return false
     if (isAllowedLocalUiPermission(permission)) return true

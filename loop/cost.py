@@ -29,6 +29,7 @@
 from __future__ import annotations
 
 import json
+from contextvars import ContextVar
 import math
 import os
 import time
@@ -834,6 +835,54 @@ def _first_present(d: dict, keys: tuple[str, ...]) -> Any:
     return None
 
 
+# The provider may compact inside a normal chat call. Keep that usage in the
+# enclosing run's ledger without sharing it with another session/thread.
+summary_ledger = ContextVar("summary_ledger", default=None)
+
+
+def auxiliary_fields(reply) -> dict:
+    usage = getattr(reply, "usage", None) or {}
+    fields = {k: usage[k] for k in ("prompt_tokens", "completion_tokens", "total_tokens",
+              "prompt_cache_hit_tokens", "prompt_cache_miss_tokens", "prompt_cache_write_tokens") if k in usage}
+    details = usage.get("prompt_tokens_details")
+    if isinstance(details, dict):
+        for nested, dest in (("cached_tokens", "prompt_cache_hit_tokens"),
+                             ("cache_creation_tokens", "prompt_cache_write_tokens")):
+            if fields.get(dest) is None and nested in details:
+                fields[dest] = details[nested]
+    for source, dest in (("input_tokens", "prompt_tokens"), ("output_tokens", "completion_tokens"),
+                         ("cache_read_input_tokens", "prompt_cache_hit_tokens"),
+                         ("cache_creation_input_tokens", "prompt_cache_write_tokens")):
+        if fields.get(dest) is None and source in usage:
+            fields[dest] = usage[source]
+    fields.update(reported_cost_fields(usage))
+    return fields
+
+
+def record_summary(session, provider, reply, role):
+    if not getattr(reply, "usage", None):
+        return
+    fields = dict(role=role, purpose="context-summary",
+                  model=getattr(reply, "model", "") or getattr(provider, "model", ""), **auxiliary_fields(reply))
+    session.emit("llm", **fields)
+    ledger = summary_ledger.get()
+    if ledger is not None:
+        ledger.append(dict(act="llm", **fields))
+
+
+def reported_cost_fields(usage: dict) -> dict:
+    """Keep the provider's numeric fallback when no model price is configured."""
+    raw = _first_present(usage, ("costUsd", "cost_usd", "cost"))
+    if raw is not None and not isinstance(raw, bool):
+        try:
+            value = float(raw)
+            if math.isfinite(value) and value >= 0:
+                return {"costUsd": value}
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return {}
+
+
 def _summarize_single_usage(rec: dict, default_model: str = "") -> tuple[int, int, int, int, int, float]:
     """解析单条 usage/llm 记录并返回 (input, output, cache_read, cache_write, total, cost_usd)。"""
     raw_in = _first_present(rec, ("prompt_tokens", "input_tokens", "promptTokens", "inputTokens"))
@@ -878,14 +927,7 @@ def _summarize_single_usage(rec: dict, default_model: str = "") -> tuple[int, in
         if tc.get("cost") is not None:
             rec_cost = float(tc["cost"])
     if rec_cost is None:
-        raw_cost = _first_present(rec, ("costUsd", "cost_usd", "cost"))
-        if raw_cost is not None and not isinstance(raw_cost, bool):
-            try:
-                fc = float(raw_cost)
-                if math.isfinite(fc) and fc >= 0.0:
-                    rec_cost = fc
-            except (TypeError, ValueError):
-                pass
+        rec_cost = reported_cost_fields(rec).get("costUsd")
     return pi, out_total, cr, cw, tot, float(rec_cost or 0.0)
 
 

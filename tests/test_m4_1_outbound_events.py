@@ -243,6 +243,72 @@ class OutboundEventBusUnitTests(unittest.TestCase):
         t.join(timeout=3.0)
         self.assertEqual(seen, list(range(11, total + 1)))
 
+    def test_overflow_recovers_pending_approvals_from_ring(self):
+        bus = OE.OutboundEventBus(max_buffer=50, subscriber_queue_size=16)
+        self.addCleanup(bus.shutdown)
+        with bus.subscribe(last_event_id=0, session_id="slow") as sub:
+            for i in range(24):
+                bus.publish("approval.requested", session_id="slow")
+            got = [sub.next(timeout=0.01)[1] for _ in range(24)]
+            self.assertEqual([e["id"] if e else None for e in got], list(range(1, 25)))
+            bus.publish("run.completed", session_id="other")
+            bus.publish("run.completed", session_id="slow")
+            self.assertEqual(sub.next(timeout=0.1)[1]["id"], 26)
+
+    def test_callback_uses_only_the_checked_resolution_at_delivery(self):
+        class Receiver(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.server.received_host = self.headers["Host"]
+                self.send_response(204)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Receiver) as srv:
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            cb = self.bus.register_callback(f"http://localhost:{port}/notify")
+            checked = socket.getaddrinfo("127.0.0.1", port, type=socket.SOCK_STREAM)
+            resolve = socket.getaddrinfo
+            lookups = []
+
+            def one_resolution(host, *args, **kwargs):
+                if host != "localhost":
+                    return resolve(host, *args, **kwargs)
+                lookups.append(host)
+                if len(lookups) > 1:
+                    raise socket.gaierror("the checked answer is no longer available")
+                return checked
+
+            try:
+                with patch.object(socket, "getaddrinfo", side_effect=one_resolution):
+                    self.bus._deliver_one(cb, {"id": 1, "type": "run.started"})
+                self.assertEqual(lookups, ["localhost"])
+                self.assertEqual(srv.received_host, f"localhost:{port}")
+                self.assertEqual(self.bus.get_callback(cb["id"])["lastStatus"], 204)
+            finally:
+                srv.shutdown()
+                t.join(2)
+
+    def test_host_context_does_not_follow_redirected_storage(self):
+        with tempfile.TemporaryDirectory() as temp:
+            data = Path(temp) / "data"
+            other = Path(temp) / "other"
+            data.mkdir()
+            other.mkdir()
+            link = data / "host-context"
+            if sys.platform == "win32":
+                import _winapi
+                _winapi.CreateJunction(str(other), str(link))
+            else:
+                link.symlink_to(other, target_is_directory=True)
+            with self.assertRaises(OE.OutboundEventError):
+                OE.set_host_context("session", {"selection": "abc"}, data_root=data)
+            self.assertEqual(list(other.iterdir()), [])
+
     def test_loopback_callback_url_validator_matrix_and_dns_rebinding(self):
         valid_urls = [
             "http://127.0.0.1:9999/hook",

@@ -11,7 +11,7 @@ from .context_surface import ContextSurface
 from .context_manager import HistoryCapacityBlocked, RequestBody, fingerprint, runtime_update_name, validate_pairs
 from .filelock import atomic_json, read_text
 from . import history_compaction as H
-from . import evidence_ranges, input_budget
+from . import cost as billing, evidence_ranges, input_budget, observability
 
 LEGACY_SUMMARY_INSTRUCTION = '''Extract an effective engineering checkpoint from the accepted conversation above.
 Use these headings, concise bullets, and (none) for empty sections:
@@ -1073,7 +1073,8 @@ def summarize(provider, session, role, body, should_stop, capacity=0, *, retain_
                     continue
             from .execution_policy import consume
             consume(session,role)
-            reply = provider.chat(msgs,tools,should_stop=should_stop)
+            reply = observability.auxiliary_chat("context-summary", provider, msgs, tools, should_stop=should_stop)
+            billing.record_summary(session, provider, reply, role)
             if tools and getattr(reply, 'tool_calls', None):
                 # 摘要调用携带 tools 以复用 KV Cache；若模型仍误吐 tool_calls，显式以 tool_choice="none" 重试一次。
                 if should_stop and should_stop():
@@ -1082,8 +1083,9 @@ def summarize(provider, session, role, body, should_stop, capacity=0, *, retain_
                 session._summary_tool_choice_none = True
                 try:
                     consume(session, role)
-                    retry_reply = provider.chat(msgs, tools, should_stop=should_stop)
-                    reply = retry_reply
+                    reply = observability.auxiliary_chat("context-summary", provider, msgs, tools,
+                                                         should_stop=should_stop, retry=True)
+                    billing.record_summary(session, provider, reply, role)
                 except ProviderError as retry_err:
                     if retry_err.kind != 'bad_request':
                         raise
@@ -1107,10 +1109,6 @@ def summarize(provider, session, role, body, should_stop, capacity=0, *, retain_
     cutoff = positions[end-1]+1
     usage = getattr(reply,'usage',None) or {}
     session.emit('context_summary_usage',role=role,usage=usage,sourceStart=start,sourceEnd=cutoff)
-    if usage:
-        session.emit('llm',role=role,purpose='context-summary',model=getattr(provider,'model',''),
-            **{k:usage.get(k) for k in ('prompt_tokens','completion_tokens','total_tokens',
-                'prompt_cache_hit_tokens','prompt_cache_miss_tokens')})
     text = _ground_summary((getattr(reply,'text','') or '').strip(), session, source, cutoff)
     # Like DSH: output is text, nonempty, untruncated and smaller. Markdown
     # headings guide the model; they are not a semantic acceptance classifier.

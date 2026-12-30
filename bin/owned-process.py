@@ -16,6 +16,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from loop.observability import get_logger
 from loop.process_family import Family
 from loop import runtime as RT
 from loop import core_runtime, win_efficiency
@@ -135,7 +136,7 @@ def member(config):
             return subprocess.Popen(resolved_argv, cwd=cfg["cwd"], stdin=console, env=child_env).wait()
         except FileNotFoundError:
             cmd_name = cfg["argv"][0] if cfg.get("argv") else ""
-            print(f"找不到可执行命令：{cmd_name}（请确认已安装且在 PATH 中，或提供完整路径）", file=sys.stderr, flush=True)
+            get_logger(__name__).error(f"找不到可执行命令：{cmd_name}（请确认已安装且在 PATH 中，或提供完整路径）")
             return 127
     finally:
         if hasattr(console, "close"):
