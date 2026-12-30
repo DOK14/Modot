@@ -7,12 +7,8 @@ import { api, APIError, loadJSON, saveJSON, workbenchBootstrapPath } from "./cli
 import { SIDEBAR_DENSITY_KEY, SIDEBAR_GROUP_MODE_KEY, SIDEBAR_PREFS_EVENT } from "./ConversationSidebar";
 import { useUiLanguage, type LanguageChoice } from "./UiLanguage";
 import { isUiMessage, type UiMessage } from "./uiMessages";
-import {
-  DEFAULT_SHORTCUTS,
-  chord,
-  bound,
-  type ShortcutName,
-} from "./shortcuts";
+import { DEFAULT_SHORTCUTS, chord, bound, type ShortcutName } from "./shortcuts";
+import { CacheMetricsSettings } from "./CacheMetricsSettings";
 import { ConversationSettings, type DisplayPreferences } from "./ConversationSettings";
 import { permissionOptions } from "./ComposerPermissions";
 import { PermissionReview } from "./PermissionReview";
@@ -103,6 +99,7 @@ const options = [
   ["models", "key", "供应商与 API Key", "模型 密钥 凭据 连接 DeepSeek"],
   ["models", "vision-core", "视觉核心模型", "任务核心 视觉 图片 投影 读图 模型 供应商"],
   ["models", "atlas-core", "图谱副核心模型", "图谱 副核心 白话 架构 解读 atlas 模型 供应商"],
+  ["models", "cache-metrics", "缓存命中率", "cache hit rate prefix stability savings 缓存 命中率 前缀 稳定性 节省"],
   ["engines", "cli-engines", "外部 CLI 引擎与 Local MCP", "AGY Codex WorkBuddy CodeBuddy CLI PATH MCP 额度 登录 会话挂接 团队分工 成本档位 岗位 调度"],
   ["permissions", "permission", "默认权限", "批准 审批 完全访问"],
   ["permissions", "sandbox-draft", "默认开启沙箱草稿", "沙箱 草稿 dokan macfuse fuse 隔离 暂存 sandbox draft"],
@@ -626,11 +623,12 @@ export function Settings({
     if (words.every(word => (name + " " + aliases).toLocaleLowerCase().includes(word))) return 1;
     return 2;
   };
+  const labelOf = (s: string) => (isUiMessage(s) ? t(s) : locale === "en" && s === "缓存命中率" ? "Prompt Cache Metrics" : s);
   const matches = options
     .filter(([page, , name, aliases]) =>
-      words.every(word => (t(name) + " " + name + " " + aliases + " " + page + " " + pageName(page)).toLocaleLowerCase().includes(word)),
+      words.every(word => (labelOf(name) + " " + name + " " + aliases + " " + page + " " + pageName(page)).toLocaleLowerCase().includes(word)),
     )
-    .sort((a, b) => score(t(a[2]), a[3]) - score(t(b[2]), b[3]));
+    .sort((a, b) => score(labelOf(a[2]), a[3]) - score(labelOf(b[2]), b[3]));
   const [advanced, setAdvanced] = useState(false);
   const [sidebarGroupMode, setSidebarGroupMode] = useState<"project" | "engine">(() =>
     loadJSON<string>(SIDEBAR_GROUP_MODE_KEY, "project") === "engine" ? "engine" : "project",
@@ -1092,7 +1090,7 @@ export function Settings({
             </p>
             {matches.map(([page, item, itemName]) => (
               <button key={item} type="button" onClick={() => go(page, item)}>
-                <span>{t(itemName)}</span>
+                <span>{labelOf(itemName)}</span>
                 <small>{pageName(page)}</small>
               </button>
             ))}
@@ -1913,6 +1911,9 @@ export function Settings({
               </label>
             </div>
           </fieldset>
+          <div className="settings-card" data-setting-item="cache-metrics" data-highlight={highlight("cache-metrics")}>
+            {tab === "models" && <CacheMetricsSettings sessionId={conversationId || undefined} />}
+          </div>
         </section>
 
         {note && tab !== "models" && (
@@ -1928,13 +1929,8 @@ export function Settings({
         onClose={() => setConfirmState(undefined)}
         footer={
           <>
-            <Button variant="secondary" onClick={() => setConfirmState(undefined)}>
-              {t("取消")}
-            </Button>
-            <Button
-              variant={confirmState?.tone === "danger" ? "danger" : "primary"}
-              onClick={() => confirmState?.onConfirm()}
-            >
+            <Button variant="secondary" onClick={() => setConfirmState(undefined)}>{t("取消")}</Button>
+            <Button variant={confirmState?.tone === "danger" ? "danger" : "primary"} onClick={() => confirmState?.onConfirm()}>
               {confirmState?.confirmLabel || t("确认")}
             </Button>
           </>

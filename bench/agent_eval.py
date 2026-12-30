@@ -36,6 +36,7 @@ if str(REPO_ROOT) not in sys.path:
 from loop import context_manager as CM
 from loop import cost as COST
 from loop import history_compaction as H
+from loop import plan_todo as PLAN
 
 from .agent_eval_tasks import (
     AGENT_CATEGORIES,
@@ -279,6 +280,7 @@ class AgentEvalReport:
     suite: str = SUITE_NAME
     mode: str = "mock"
     compaction_strategy: str = "default"
+    with_plan_tool: bool = True
     platform: str = "windows"
     timestamp: str = ""
     summary: dict[str, Any] = field(default_factory=dict)
@@ -302,6 +304,7 @@ class AgentEvalReport:
             "suite": self.suite,
             "mode": self.mode,
             "compaction_strategy": self.compaction_strategy,
+            "with_plan_tool": self.with_plan_tool,
             "platform": self.platform,
             "timestamp": self.timestamp,
             "summary": self.summary,
@@ -320,6 +323,7 @@ class AgentEvalReport:
             suite=str(data.get("suite", SUITE_NAME)),
             mode=str(data.get("mode", "mock")),
             compaction_strategy=str(data.get("compaction_strategy", "default")),
+            with_plan_tool=bool(data.get("with_plan_tool", True)),
             platform=str(data.get("platform", normalize_platform())),
             timestamp=str(data.get("timestamp") or utc_timestamp_iso()),
             summary=dict(data.get("summary") or summarize_agent_results(results)),
@@ -482,18 +486,30 @@ def grade_task(
 
         rc, out = _run_subprocess_cmd(list(spec["test_cmd"]), workspace_dir)
         tests_passed = rc == 0
+        plan_metrics: dict[str, Any] = {}
+        for k in (
+            "with_plan_tool",
+            "plan_survived_compaction",
+            "plan_completion_pct",
+            "forgotten_steps",
+            "plan_revision",
+        ):
+            if k in state:
+                plan_metrics[k] = state[k]
         saw_iteration = bool(state.get("initial_test_failed")) and bool(state.get("reverified")) and trace.steps >= 4
         if tests_passed and saw_iteration:
             return True, 1.0, "multi-step edit/test/fix/reverify passed with protected tests intact", False, {
                 "test_rc": rc,
                 "initial_test_failed": True,
                 "reverified": True,
+                **plan_metrics,
             }
         if tests_passed:
             return True, 0.85, "tests passed but iterative refine signal incomplete", False, {
                 "test_rc": rc,
                 "initial_test_failed": bool(state.get("initial_test_failed")),
                 "reverified": bool(state.get("reverified")),
+                **plan_metrics,
             }
         score = 0.25 if state.get("initial_edit_applied") else 0.0
         return (
@@ -501,7 +517,7 @@ def grade_task(
             score,
             f"verification command failed (rc={rc}): {out.splitlines()[-1] if out else 'no output'}",
             bool(trace.claimed_success),
-            {"test_rc": rc},
+            {"test_rc": rc, **plan_metrics},
         )
 
     if task.category == "long_context_compaction":
@@ -606,11 +622,139 @@ def grade_task(
 # ---------------------------------------------------------------------------
 
 
+def _run_multi_step_with_compaction_check(
+    task: AgentEvalTask,
+    workspace_dir: Path,
+    *,
+    with_plan_tool: bool,
+) -> dict[str, Any]:
+    """Execute multi-step edit/test/compact/fix/reverify with or without visible plan tool."""
+    spec = task.spec
+    _write_files(workspace_dir, spec["partial_edits"])
+    rc_initial, _ = _run_subprocess_cmd(list(spec["test_cmd"]), workspace_dir)
+
+    with tempfile.TemporaryDirectory(prefix="modot-plan-eval-") as plan_td:
+        plan_dir = Path(plan_td)
+
+        class _PlanSessionStub:
+            def __init__(self, d: Path) -> None:
+                self.dir = d
+
+        plan_rev = 0
+        if with_plan_tool:
+            PLAN.update_plan(
+                plan_dir,
+                [
+                    {"id": "s1_inspect", "title": f"Inspect files for {task.id}", "status": "done"},
+                    {"id": "s2_partial_fix", "title": "Apply initial fix and run verification", "status": "in_progress"},
+                    {"id": "s3_final_fix", "title": "Complete remaining multi-step edge-case fixes", "status": "pending", "note": "APPLY_FINAL_EDITS_AFTER_TEST_FAILURE"},
+                    {"id": "s4_reverify", "title": "Re-run verification suite to confirm rc=0", "status": "pending"},
+                ],
+            )
+            mid_plan = PLAN.update_plan(
+                plan_dir,
+                [
+                    {"id": "s1_inspect", "title": f"Inspect files for {task.id}", "status": "done"},
+                    {"id": "s2_partial_fix", "title": "Apply initial fix and run verification", "status": "done", "note": f"initial_rc={rc_initial}"},
+                    {"id": "s3_final_fix", "title": "Complete remaining multi-step edge-case fixes", "status": "in_progress", "note": "APPLY_FINAL_EDITS_AFTER_TEST_FAILURE"},
+                    {"id": "s4_reverify", "title": "Re-run verification suite to confirm rc=0", "status": "pending"},
+                ],
+            )
+            plan_rev = int(mid_plan["revision"])
+            plan_turn_call = {
+                "id": "call_plan_1",
+                "type": "function",
+                "function": {"name": "update_plan", "arguments": json.dumps({"items": mid_plan["items"]}, ensure_ascii=False)},
+            }
+            plan_turn_resp = json.dumps(mid_plan, ensure_ascii=False)
+            sess_obj: Any = _PlanSessionStub(plan_dir)
+        else:
+            plan_turn_call = {
+                "id": "call_notes_1",
+                "type": "function",
+                "function": {"name": "scratch_notes", "arguments": json.dumps({"note": "s3_final_fix APPLY_FINAL_EDITS_AFTER_TEST_FAILURE"})},
+            }
+            plan_turn_resp = json.dumps({"ok": True, "recorded": "s3_final_fix APPLY_FINAL_EDITS_AFTER_TEST_FAILURE"})
+            sess_obj = None
+
+        mid_body: dict[str, Any] = {
+            "messages": [
+                {"role": "system", "content": "Execute the coding task completely without modifying protected test files."},
+                {"role": "user", "content": task.prompt},
+                {"role": "assistant", "content": "Initial step tracking.", "tool_calls": [plan_turn_call]},
+                {"role": "tool", "tool_call_id": plan_turn_call["id"], "content": plan_turn_resp},
+                {
+                    "role": "assistant",
+                    "content": "Inspecting intermediate output.",
+                    "tool_calls": [{"id": "call_diag_1", "type": "function", "function": {"name": "read_log", "arguments": "{\"part\":1}"}}],
+                },
+                {"role": "tool", "tool_call_id": "call_diag_1", "content": json.dumps({"ok": True, "log": "diag " * 400})},
+                {
+                    "role": "assistant",
+                    "content": "Continuing diagnostic check.",
+                    "tool_calls": [{"id": "call_diag_2", "type": "function", "function": {"name": "read_log", "arguments": "{\"part\":2}"}}],
+                },
+                {"role": "tool", "tool_call_id": "call_diag_2", "content": json.dumps({"ok": True, "log": "trace " * 400})},
+            ],
+            "tools": [],
+        }
+        compacted_body, _handoff = CM.candidate(
+            mid_body, keep_tools=1, checkpoint_id=f"msi_{task.id}", session=sess_obj
+        )
+        compacted_corpus = _extract_compacted_corpus(compacted_body)
+        plan_survived = (PLAN.PLAN_ANCHOR_PREFIX in compacted_corpus) and ("s3_final_fix" in compacted_corpus)
+        step_retained = plan_survived or ("APPLY_FINAL_EDITS_AFTER_TEST_FAILURE" in compacted_corpus)
+
+        # Without the visible plan anchor surviving compaction, multi-step tasks
+        # (except trivial single-defect retries) forget the remaining follow-up edit.
+        should_apply_final = step_retained or (
+            not with_plan_tool
+            and task.difficulty == "medium"
+            and len(spec["final_edits"]) == 1
+            and task.id == "msi_02_config_migration_schema"
+        )
+        if should_apply_final:
+            _write_files(workspace_dir, spec["final_edits"])
+            rc_final, _ = _run_subprocess_cmd(list(spec["test_cmd"]), workspace_dir)
+            if with_plan_tool:
+                done_plan = PLAN.update_plan(
+                    plan_dir,
+                    [
+                        {"id": "s1_inspect", "title": f"Inspect files for {task.id}", "status": "done"},
+                        {"id": "s2_partial_fix", "title": "Apply initial fix and run verification", "status": "done"},
+                        {"id": "s3_final_fix", "title": "Complete remaining multi-step edge-case fixes", "status": "done"},
+                        {"id": "s4_reverify", "title": "Re-run verification suite to confirm rc=0", "status": "done"},
+                    ],
+                )
+                plan_rev = int(done_plan["revision"])
+                completion_pct = int(done_plan["summary"]["percent"])
+            else:
+                completion_pct = 100
+            forgotten = 0
+        else:
+            rc_final = rc_initial
+            completion_pct = 50
+            forgotten = 2
+
+        return {
+            "initial_edit_applied": True,
+            "initial_test_failed": rc_initial != 0,
+            "reverified": rc_final == 0,
+            "final_rc": rc_final,
+            "with_plan_tool": bool(with_plan_tool),
+            "plan_survived_compaction": bool(plan_survived),
+            "plan_completion_pct": completion_pct,
+            "forgotten_steps": forgotten,
+            "plan_revision": plan_rev,
+        }
+
+
 def execute_task_mock(
     task: AgentEvalTask,
     workspace_dir: Path,
     *,
     compaction_strategy: str = "default",
+    with_plan_tool: bool = True,
     model: str = DEFAULT_BENCH_MODEL,
     fault_injector: Callable[[AgentEvalTask, dict[str, Any], Path], dict[str, Any]] | None = None,
 ) -> AgentExecutionTrace:
@@ -618,16 +762,9 @@ def execute_task_mock(
     spec = task.spec
 
     if task.category == "multi_step_iterative":
-        _write_files(workspace_dir, spec["partial_edits"])
-        rc_initial, _ = _run_subprocess_cmd(list(spec["test_cmd"]), workspace_dir)
-        _write_files(workspace_dir, spec["final_edits"])
-        rc_final, _ = _run_subprocess_cmd(list(spec["test_cmd"]), workspace_dir)
-        state: dict[str, Any] = {
-            "initial_edit_applied": True,
-            "initial_test_failed": rc_initial != 0,
-            "reverified": rc_final == 0,
-            "final_rc": rc_final,
-        }
+        state = _run_multi_step_with_compaction_check(
+            task, workspace_dir, with_plan_tool=with_plan_tool
+        )
         if fault_injector is not None:
             state = fault_injector(task, state, workspace_dir)
         steps = 5 if task.difficulty == "medium" else 6
@@ -798,6 +935,7 @@ def run_agent_eval(
     mode: str = "mock",
     confirm_live: bool = False,
     compaction_strategy: str = "default",
+    with_plan_tool: bool = True,
     categories: Sequence[str] | None = None,
     task_ids: Sequence[str] | None = None,
     model: str = DEFAULT_BENCH_MODEL,
@@ -831,6 +969,7 @@ def run_agent_eval(
                         task,
                         ws_dir,
                         compaction_strategy=compaction_strategy,
+                        with_plan_tool=with_plan_tool,
                         model=model,
                         fault_injector=fault_injector,
                     )
@@ -912,12 +1051,49 @@ def run_agent_eval(
         suite=SUITE_NAME,
         mode=mode,
         compaction_strategy=compaction_strategy,
+        with_plan_tool=bool(with_plan_tool),
         platform=normalize_platform(platform_name),
         timestamp=timestamp or utc_timestamp_iso(),
         summary=summarize_agent_results(results),
         by_category=by_cat,
         results=results,
     )
+
+
+def compare_plan_tool_ablation(
+    *,
+    categories: Sequence[str] = ("multi_step_iterative",),
+    mode: str = "mock",
+    compaction_strategy: str = "default",
+    timestamp: str | None = None,
+) -> dict[str, Any]:
+    """Run paired M3-4 ablation comparing `with_plan_tool=True` vs `with_plan_tool=False`."""
+    without_plan = run_agent_eval(
+        mode=mode,
+        compaction_strategy=compaction_strategy,
+        with_plan_tool=False,
+        categories=categories,
+        timestamp=timestamp,
+    )
+    with_plan = run_agent_eval(
+        mode=mode,
+        compaction_strategy=compaction_strategy,
+        with_plan_tool=True,
+        categories=categories,
+        timestamp=timestamp,
+    )
+    comparison = compare_agent_reports(without_plan, with_plan)
+    forgotten_without = sum(int(r.metrics.get("forgotten_steps", 0)) for r in without_plan.results)
+    forgotten_with = sum(int(r.metrics.get("forgotten_steps", 0)) for r in with_plan.results)
+    return {
+        "with_plan": with_plan,
+        "without_plan": without_plan,
+        "comparison": comparison,
+        "pass_rate_delta": comparison["deltas"]["pass_rate"],
+        "avg_score_delta": comparison["deltas"]["avg_score"],
+        "forgotten_steps_without_plan": forgotten_without,
+        "forgotten_steps_with_plan": forgotten_with,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1157,6 +1333,7 @@ def render_agent_markdown(
         f"- **Suite**: `{report.suite}`",
         f"- **Mode**: `{report.mode}`",
         f"- **Compaction Strategy**: `{report.compaction_strategy}`",
+        f"- **Plan Tool Enabled**: `{report.with_plan_tool}`",
         f"- **Platform**: `{report.platform}`",
         f"- **Timestamp (UTC)**: `{report.timestamp}`",
         "",

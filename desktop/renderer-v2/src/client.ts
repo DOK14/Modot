@@ -792,3 +792,151 @@ export async function exportDesktopTraceBench(
     true,
   );
 }
+
+export type PlanTodoStatus = "pending" | "in_progress" | "done" | "blocked";
+
+export type PlanTodoItem = {
+  id: string;
+  title: string;
+  status: PlanTodoStatus;
+  note?: string;
+};
+
+export type PlanTodoSummary = {
+  total: number;
+  done: number;
+  inProgress: number;
+  pending: number;
+  blocked: number;
+  percent: number;
+};
+
+export type ConversationPlanResponse = {
+  ok: boolean;
+  sessionId: string;
+  items: PlanTodoItem[];
+  revision: number;
+  summary: PlanTodoSummary;
+  updatedAt: number;
+};
+
+export async function getConversationPlan(
+  sessionId: string,
+): Promise<ConversationPlanResponse> {
+  return api<ConversationPlanResponse>(
+    `/api/v2/conversations/threads/${encodeURIComponent(sessionId)}/plan`,
+  );
+}
+
+export type ConversationExportFormat = "markdown" | "html";
+
+export type ConversationExportOptions = {
+  includeTools?: boolean;
+  includePlan?: boolean;
+  title?: string;
+};
+
+export type ConversationExportResponse = {
+  ok: boolean;
+  sessionId: string;
+  format: ConversationExportFormat;
+  contentType: string;
+  filename: string;
+  content: string;
+  redactionCount: number;
+  messageCount: number;
+};
+
+export async function exportConversation(
+  sessionId: string,
+  format: ConversationExportFormat = "markdown",
+  options?: ConversationExportOptions,
+): Promise<ConversationExportResponse> {
+  const payload: Record<string, unknown> = { format };
+  if (options?.includeTools !== undefined) payload.includeTools = options.includeTools;
+  if (options?.includePlan !== undefined) payload.includePlan = options.includePlan;
+  if (options?.title !== undefined) payload.title = options.title;
+  return api<ConversationExportResponse>(
+    `/api/v2/conversations/threads/${encodeURIComponent(sessionId)}/export`,
+    payload,
+    true,
+  );
+}
+
+export type CacheMetricsAggregate = {
+  turns: number;
+  inputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  hitRate: number;
+  estimatedSavingsUsd: number;
+};
+
+export type CachePrefixDrift = {
+  turnIndex: number;
+  prevHash: string;
+  nextHash: string;
+  cause: string;
+  hint: string;
+  ts?: number;
+  sessionId?: string;
+};
+
+export type CachePrefixStability = {
+  stable: boolean;
+  consecutiveStableTurns: number;
+  driftCount: number;
+  lastPrefixHash: string;
+  drifts: CachePrefixDrift[];
+};
+
+export type CacheTurnMetric = {
+  ts: number;
+  sessionId: string;
+  model: string;
+  inputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  outputTokens?: number;
+  hitRate: number;
+  estimatedSavingsUsd: number;
+  prefixHash?: string;
+};
+
+export type CacheMetricsResponse = {
+  ok: boolean;
+  global: CacheMetricsAggregate;
+  session: CacheMetricsAggregate | null;
+  prefixStability: CachePrefixStability;
+  recentTurns: CacheTurnMetric[];
+};
+
+export async function getCacheMetrics(
+  sessionId?: string,
+  limitTurns?: number,
+): Promise<CacheMetricsResponse> {
+  const params = new URLSearchParams();
+  if (sessionId) params.set("sessionId", sessionId);
+  if (limitTurns !== undefined && Number.isFinite(limitTurns)) {
+    params.set("limitTurns", String(Math.max(1, Math.min(500, Math.floor(limitTurns)))));
+  }
+  const qs = params.toString();
+  return api<CacheMetricsResponse>(`/api/v2/metrics/cache${qs ? `?${qs}` : ""}`);
+}
+
+export type AuthScope = "read" | "run" | "approve" | "admin";
+
+export type AuthWhoamiResponse = {
+  ok: boolean;
+  isRoot: boolean;
+  tokenId: string | null;
+  label: string;
+  scopes: AuthScope[];
+  grantedScopes: AuthScope[];
+  sessionIds: string[] | null;
+  expiresAt: number | null;
+};
+
+export async function getAuthWhoami(): Promise<AuthWhoamiResponse> {
+  return api<AuthWhoamiResponse>("/api/v2/auth/whoami");
+}

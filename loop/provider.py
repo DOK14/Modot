@@ -1788,23 +1788,16 @@ class OpenAICompatProvider(Provider):
         wire_body = _wire_body_without_assistant_tail(body, force=_needs_non_assistant_tail(self, body))
         provider_states = getattr(body, "provider_states", None)
         tag = provider_tag(protocol, self.base_url, self.model, getattr(self, "api_key", "")) if protocol != CHAT_COMPLETIONS else None
+        from .cache_metrics import stamp_request_prefix
         req, wire_payload = build_wire_request(
-            self.base_url,
-            self.api_key,
-            wire_body,
-            protocol=protocol,
-            service=service,
-            capabilities=getattr(self, "model_capabilities", None),
-            provider_states=provider_states,
-            expected_tag=tag,
-            options=self._wire_options(),
+            self.base_url, self.api_key, wire_body, protocol=protocol, service=service,
+            capabilities=getattr(self, "model_capabilities", None), provider_states=provider_states,
+            expected_tag=tag, options=self._wire_options(),
         )
         req_params = model_request_parameters(wire_payload, protocol=protocol) if protocol != CHAT_COMPLETIONS else None
-        reference = capture(self, body, request_parameters=req_params)
-        req._context_observation = reference
-        req._wire_protocol = protocol
-        req._wire_payload = wire_payload
-        req._provider_tag = tag
+        req._context_observation = capture(self, body, request_parameters=req_params)
+        req._prefix_fingerprint = stamp_request_prefix(body)
+        req._wire_protocol, req._wire_payload, req._provider_tag = protocol, wire_payload, tag
         return req
 
     def _connect_timeout(self) -> float:
@@ -2065,7 +2058,9 @@ class OpenAICompatProvider(Provider):
                 % (_rt if _rt else "大量", self.max_tokens or 0),
                 kind="budget", can_fallback=True)
         from .context_manager import record_usage
-        record_usage(self,body,d.get('usage') or {})
+        from .cost import record_provider_usage
+        record_usage(self, body, d.get("usage") or {})
+        record_provider_usage(self, body, d.get("usage") or {})
         result = Reply(text=_txt, tool_calls=calls,
                      reasoning=_rsn,
                      usage=d.get("usage") or {},
@@ -2290,7 +2285,9 @@ class OpenAICompatProvider(Provider):
                 if not result.stream_interrupted:
                     result.recovered_transport = recovery.success()
                 from .context_manager import record_usage
-                record_usage(self,body,result.usage)
+                from .cost import record_provider_usage
+                record_usage(self, body, result.usage)
+                record_provider_usage(self, body, result.usage)
                 from .image_evidence import request_image_urls
                 from .subtasks import request_deliveries
                 result.input_subtask_deliveries = request_deliveries(body)

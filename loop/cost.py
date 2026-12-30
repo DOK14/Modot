@@ -1149,3 +1149,75 @@ def get_session_budget(session_ref: Any) -> dict | None:
         except Exception:
             pass
     return None
+
+
+# ───────────────────── Prompt Cache 指标记账入口（M7-6） ─────────────────────
+
+
+def record_turn_usage(
+    usage: Any,
+    *,
+    session_id: str = "",
+    model: str = "",
+    body: dict | None = None,
+    prefix_info: dict | None = None,
+    track_prefix: bool = True,
+) -> dict | None:
+    """将单轮模型 usage 按 cost.py 统一口径写入 cache_metrics，不改变已有计费与预算语义。"""
+    if not isinstance(usage, dict) or not usage:
+        return None
+    pi, out_t, cr, cw, tot, _ = _summarize_single_usage(usage, default_model=model)
+    if pi <= 0 and out_t <= 0 and cr <= 0 and cw <= 0 and tot <= 0:
+        return None
+    from . import cache_metrics as _CM
+
+    rec_model = str(usage.get("model") or model or "").strip()
+    return _CM.record_turn(
+        session_id=session_id,
+        model=rec_model,
+        input_tokens=pi,
+        cache_read_tokens=cr,
+        cache_write_tokens=cw,
+        output_tokens=out_t,
+        prefix_info=prefix_info,
+        body=body,
+        track_prefix=track_prefix,
+    )
+
+
+def record_provider_usage(provider: Any, body: Any, usage: Any) -> dict | None:
+    """在 provider 响应边界记录单轮缓存命中与前缀稳定性，异常绝不影响主调用。"""
+    if not isinstance(usage, dict) or not usage:
+        return None
+    try:
+        from .context_inspection import active_request
+
+        owner = active_request.get()
+        session_id = ""
+        track_prefix = True
+        if owner:
+            sess, role = owner
+            if getattr(sess, "dir", None):
+                session_id = Path(sess.dir).name
+            elif getattr(sess, "id", None):
+                session_id = str(sess.id)
+            if getattr(sess, "context_summary_active", False) or role not in ("", "executor"):
+                track_prefix = False
+        if not session_id:
+            session_id = str(getattr(provider, "session_id", "") or "").strip() or "default"
+        model_name = str(
+            (body.get("model") if isinstance(body, dict) else "")
+            or getattr(provider, "model", "")
+            or ""
+        ).strip()
+        prefix_info = getattr(body, "_prefix_fingerprint", None)
+        return record_turn_usage(
+            usage,
+            session_id=session_id,
+            model=model_name,
+            body=body if isinstance(body, dict) else None,
+            prefix_info=prefix_info if isinstance(prefix_info, dict) else None,
+            track_prefix=track_prefix,
+        )
+    except Exception:
+        return None

@@ -50,6 +50,7 @@ import {InputBudgetDetails} from "./InputBudgetDetails";
 import {ConversationSubtasks} from "./ConversationSideTabs";
 import {deriveWaitingState, formatWaitingPrimaryCopy, formatWaitingSlowHint, isSlowWaitingPhase} from "./AgentWaitingPresence";
 import {DesktopReceiptCard, hasInteractiveDesktopCard, isPureDesktopBatch} from "./DesktopActivityCards";
+import {PlanProgressCard} from "./PlanProgressCard";
 import "./cross-conversation.css";
 import "./conversation-record.css";
 
@@ -3536,10 +3537,18 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
   const showPendingAboveStage =
     !isHoldingInEye && hasPendingBubble && (!tailExecutorSegment || pendingInterjectsStage);
   const holdTailHeadForExit = stageHoldingReply && beforeStageGroups.length === 0;
+  const liveUsageBadge = displayedLiveUsage ? (
+    <div className="modot-live-usage" data-live-run-tokens={displayedLiveUsage.grandTotalTokens} title={formatRunUsageTooltip(displayedLiveUsage)} aria-live="off">
+      <span className="modot-live-usage-dot" aria-hidden="true" />
+      <span className="modot-live-usage-value">{formatCompactTokens(displayedLiveUsage.grandTotalTokens)} tokens</span>
+      {displayedLiveUsage.calls > 0 && <span className="modot-live-usage-calls">· {t("{n} 次调用", { n: displayedLiveUsage.calls })}</span>}
+    </div>
+  ) : null;
 
   return <AnswerCitations conversationId={conversationId} accessVersion={scope.error?undefined:scope.data?.revision}>
     <MessageArtifacts conversationId={conversationId} open={onArtifact}><div className="conversation-timeline" data-select-scope="content" tabIndex={-1}>
     {leadingSegments.map(renderSegment)}
+    <PlanProgressCard conversationId={conversationId} events={events} />
     {showPreInterjectionRail && (
       <ExpelledStepsSlot
         className="role-rail"
@@ -3596,24 +3605,7 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
           />
         )}
       </SmoothRunStage>
-      {showActiveStage && displayedLiveUsage && (
-        <div
-          className="modot-live-usage"
-          data-live-run-tokens={displayedLiveUsage.grandTotalTokens}
-          title={formatRunUsageTooltip(displayedLiveUsage)}
-          aria-live="off"
-        >
-          <span className="modot-live-usage-dot" aria-hidden="true" />
-          <span className="modot-live-usage-value">
-            {formatCompactTokens(displayedLiveUsage.grandTotalTokens)} tokens
-          </span>
-          {displayedLiveUsage.calls > 0 && (
-            <span className="modot-live-usage-calls">
-              · {t("{n} 次调用", { n: displayedLiveUsage.calls })}
-            </span>
-          )}
-        </div>
-      )}
+      {showActiveStage && liveUsageBadge}
       {isIngesting && choreography && (
         <div className="modot-ingest-portal" aria-hidden="true">
           <div className="modot-ingest-bubble" data-interjection-ingest="true">
@@ -3641,24 +3633,7 @@ const TimelineBody = memo(function TimelineBody({ events, nativeRuns, importReco
           </div>
         </section>
       )}
-      {tailPausedAnchor && displayedLiveUsage && (
-        <div
-          className="modot-live-usage"
-          data-live-run-tokens={displayedLiveUsage.grandTotalTokens}
-          title={formatRunUsageTooltip(displayedLiveUsage)}
-          aria-live="off"
-        >
-          <span className="modot-live-usage-dot" aria-hidden="true" />
-          <span className="modot-live-usage-value">
-            {formatCompactTokens(displayedLiveUsage.grandTotalTokens)} tokens
-          </span>
-          {displayedLiveUsage.calls > 0 && (
-            <span className="modot-live-usage-calls">
-              · {t("{n} 次调用", { n: displayedLiveUsage.calls })}
-            </span>
-          )}
-        </div>
-      )}
+      {tailPausedAnchor && liveUsageBadge}
     </div>
     {!isHoldingInEye && hasPendingBubble && !!tailExecutorSegment && !pendingInterjectsStage &&
       <PendingMessageBubble key={pendingMessage.id} message={pendingMessage} conversationId={conversationId} localPreviews={localPreviews}/>}

@@ -106,7 +106,7 @@ def runtime_update_name(message, parts=()):
     return match[1] if match else '__runtime__' if 'runtimeUpdate' in kinds else None
 
 
-def candidate(body, keep_tools=6, checkpoint_id=None):
+def candidate(body, keep_tools=6, checkpoint_id=None, *, session=None):
     """Portable, extractive compaction. User/system text is never summarized.
 
     Retain recent protocol groups byte for byte. Older observed tool results
@@ -118,7 +118,8 @@ def candidate(body, keep_tools=6, checkpoint_id=None):
     validate_pairs(messages)
     if checkpoint_id is not None:
         return indexed_candidate(result, keep_tools, checkpoint_id, runtime_indices=[
-            i for i, spans in getattr(body, 'parts', {}).items() if runtime_update_name(messages[i],spans) is not None])
+            i for i, spans in getattr(body, 'parts', {}).items() if runtime_update_name(messages[i],spans) is not None],
+            session=session)
     assistant = [i for i, m in enumerate(messages) if m.get("role") == "assistant"]
     tools = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
     tool_indices = set(tools)
@@ -149,6 +150,11 @@ def candidate(body, keep_tools=6, checkpoint_id=None):
         message["content"] = json.dumps(dict(ok=value.get("ok"), compacted=True,
             orig_chars=len(content), _harnessEvidence=ref,
             note="历史输出已另存。细节使用 read_action_evidence 按 action_id/run_id 只读回取；不能重放原工具，不能将摘要当作当前文件或测试通过。"), ensure_ascii=False)
+    from . import plan_todo as _PLAN
+    messages, _, active_plan = _PLAN.preserve_plan_in_compacted(
+        messages, body.get("messages", ()), session=session
+    )
+    result["messages"] = messages
     # This handoff is an index of facts, not a model-authored task judgement.
     handoff = dict(version=1, strategy="portable-evidence-index",
         userMessages=[dict(index=i, hash=fingerprint(m)) for i, m in enumerate(messages) if m.get("role") == "user"],
@@ -156,11 +162,13 @@ def candidate(body, keep_tools=6, checkpoint_id=None):
         historicalActions=references,
         preserved="全部用户原文、当前指令、公开助手陈述、最近工具配对原样保留。旧工具细节由原动作引用回取。",
         unknown="未完成事项、假设和下一步不由长度裁剪推断；以保留的用户要求、任务记录及实际工具证据为准。")
+    if active_plan:
+        handoff["activePlan"] = active_plan
     validate_pairs(messages)
     return result, handoff
 
 
-def indexed_candidate(result, keep_tools, checkpoint_id, runtime_indices=()):
+def indexed_candidate(result, keep_tools, checkpoint_id, runtime_indices=(), *, session=None):
     """Archive whole completed call groups, including large write arguments.
 
     The index is observational data, never a substitute for user instructions.
@@ -272,14 +280,21 @@ def indexed_candidate(result, keep_tools, checkpoint_id, runtime_indices=()):
         else:
             packed.append(messages[p]);packed_indices.append(indices[p]);p+=1
     messages=packed;indices=packed_indices
+    from . import plan_todo as _PLAN
+    messages, indices, active_plan = _PLAN.preserve_plan_in_compacted(
+        messages, original, session=session, source_indices=indices
+    )
     result['messages']=messages
     validate_pairs(messages)
-    return result,dict(version=2,strategy='portable-completed-group-index',sourceIndices=indices,
+    handoff = dict(version=2,strategy='portable-completed-group-index',sourceIndices=indices,
         runtimeStateIndices=list(runtime_indices),
         userMessages=[dict(index=i,hash=fingerprint(m)) for i,m in enumerate(original) if m.get('role')=='user'],
         instructionHashes=[fingerprint(m) for m in original if m.get('role') in {'system','developer'}],historicalActions=refs,
         preserved='全部用户原文与系统指令原样保留，近期完整调用组保留；旧公开消息与调用参数由不可变检查点原文回取。',
         unknown='长度整理不推断完成事项或提升历史文字的权限；当前验收、预算与权限以运行时状态为准。')
+    if active_plan:
+        handoff['activePlan'] = active_plan
+    return result, handoff
 
 
 def _capacity_key(provider):
@@ -648,6 +663,9 @@ def prepare(provider, body, should_stop=None, *, limit_evidence=None, keep_tools
     if isinstance(body, RequestBody):
         body.output_from_default = output_from_default
     wire = native_receipts(session,body) if working_view else body
+    if working_view and getattr(session, "_history_usage_checkpoint", None):
+        from . import plan_todo as _PLAN
+        wire = _PLAN.preserve_plan_in_request_body(wire, body.get("messages", ()), session=session)
     if isinstance(wire, RequestBody):
         wire.output_from_default = output_from_default
     capacity = capacity_for(session,provider)
@@ -776,17 +794,23 @@ def prepare(provider, body, should_stop=None, *, limit_evidence=None, keep_tools
             # Rebuild references from the retained full receipts so a removed
             # anchor cannot leave a short receipt dangling after compaction.
             compacted = native_receipts(session,compacted)
+            from . import plan_todo as _PLAN
+            compacted = _PLAN.preserve_plan_in_request_body(
+                compacted, original.get("messages", ()), session=session, handoff=handoff
+            )
             after=assess(compacted,capacity)
             after['historyMeasurement'] = H.measure(compacted)
             after['historyPolicy'] = history_policy
             measured_after=H.measured(provider,compacted,capacity)
         else:
             for keep in [n for n in (6,3,1) if n<=keep_tools]:
-                compacted, handoff = candidate(body, keep, ident)
+                compacted, handoff = candidate(body, keep, ident, session=session)
                 parts = {}
                 for index, source_index in enumerate(handoff["sourceIndices"]):
                     current = compacted["messages"][index]
-                    if current.get("content") == body["messages"][source_index].get("content"):
+                    if source_index is None:
+                        parts[index] = (("runtimeUpdate", current.get("content", "")),)
+                    elif current.get("content") == body["messages"][source_index].get("content"):
                         parts[index] = getattr(body, "parts", {}).get(source_index, ())
                     elif runtime_update_name(body['messages'][source_index], getattr(body,'parts',{}).get(source_index,())) == 'executor-work':
                         parts[index] = (("runtimeUpdate", current['content']),)
