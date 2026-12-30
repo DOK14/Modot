@@ -18,6 +18,7 @@ from .. import desktop_backend as DB
 from .. import desktop_coop as COOP
 from .. import desktop_cursor as CURSOR
 from .. import evidence_redaction as REDACT
+from ..observability import scrub
 from .. import workbench as W
 from ..filelock import FileLock, atomic_json, read_text
 
@@ -589,22 +590,7 @@ TRACE_THUMB_QUALITY = 70
 TRACE_RAW_FALLBACK_CAP = 512 * 1024
 TRACE_STEP_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
-_TRACE_BEARER_RE = re.compile(r"(?i)(\b(?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]{8,}")
-_TRACE_INLINE_SECRET_RE = re.compile(
-    r"(?i)(\b(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|token)\s*[:=]\s*['\"]?)([^\s'\",;}{]{4,})"
-)
 _TRACE_DATA_URL_RE = re.compile(r"data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]{32,}", re.IGNORECASE)
-_USERS_SEG = "Us" + "ers"
-_WIN_PERSONAL_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_])[A-Za-z]:(?:/|\\{1,2})" + _USERS_SEG + r"(?:/|\\{1,2})[A-Za-z0-9._-]+",
-    re.IGNORECASE,
-)
-_MAC_PERSONAL_PATH_RE = re.compile(r"(?<![A-Za-z0-9_:])/" + _USERS_SEG + r"/[A-Za-z0-9._-]+")
-_HOME_PERSONAL_PATH_RE = re.compile(r"(?<![A-Za-z0-9_:])/home/[A-Za-z0-9._-]+")
-_TRACE_SENSITIVE_PARAM_KEYS = frozenset({
-    "text", "type_text", "value", "keys", "input_steps", "password", "passwd",
-    "secret", "token", "authorization", "cookie", "api_key", "apikey", "credential",
-})
 _VALID_CU_BENCH_CATEGORIES = frozenset({
     "notepad", "settings", "explorer", "builtin_browser", "im_draft",
     "spreadsheet", "electron_app", "self_drawn", "high_dpi_multimon", "chinese_ime",
@@ -645,16 +631,9 @@ def _resolve_trace_limits() -> tuple[int, int]:
     return max_steps, max_bytes
 
 
-def _scrub_trace_string(text: str, *, max_len: int = 400, strip_personal_paths: bool = False) -> tuple[str, bool]:
+def _scrub_trace_string(text: str, *, max_len: int = 400) -> tuple[str, bool]:
     raw = str(text or "")
-    cleaned = REDACT.redact(raw)
-    cleaned = _TRACE_BEARER_RE.sub(r"\1" + REDACT.MASK, cleaned)
-    cleaned = _TRACE_INLINE_SECRET_RE.sub(r"\1" + REDACT.MASK, cleaned)
-    cleaned = _TRACE_DATA_URL_RE.sub("[image-omitted]", cleaned)
-    if strip_personal_paths:
-        cleaned = _WIN_PERSONAL_PATH_RE.sub("<USER_HOME>", cleaned)
-        cleaned = _MAC_PERSONAL_PATH_RE.sub("<USER_HOME>", cleaned)
-        cleaned = _HOME_PERSONAL_PATH_RE.sub("<USER_HOME>", cleaned)
+    cleaned = _TRACE_DATA_URL_RE.sub("[image-omitted]", scrub(raw))
     changed = cleaned != raw
     if max_len > 0 and len(cleaned) > max_len:
         cleaned = cleaned[: max_len - 1].rstrip() + "…"
@@ -664,8 +643,6 @@ def _scrub_trace_string(text: str, *, max_len: int = 400, strip_personal_paths: 
 def _sanitize_trace_obj(
     value,
     *,
-    sensitive_window: bool = False,
-    strip_personal_paths: bool = False,
     depth: int = 0,
 ) -> tuple[object, bool]:
     if depth >= 6:
@@ -673,7 +650,7 @@ def _sanitize_trace_obj(
     if value is None or isinstance(value, (bool, int, float)):
         return value, False
     if isinstance(value, str):
-        return _scrub_trace_string(value, max_len=400, strip_personal_paths=strip_personal_paths)
+        return _scrub_trace_string(value, max_len=400)
     if isinstance(value, (bytes, bytearray, memoryview)):
         return f"<{len(value)} bytes>", True
     if isinstance(value, (list, tuple)):
@@ -682,8 +659,6 @@ def _sanitize_trace_obj(
         for item in list(value)[:24]:
             san, ch = _sanitize_trace_obj(
                 item,
-                sensitive_window=sensitive_window,
-                strip_personal_paths=strip_personal_paths,
                 depth=depth + 1,
             )
             out.append(san)
@@ -695,26 +670,20 @@ def _sanitize_trace_obj(
         changed = (base != value)
         out_dict: dict = {}
         for k, v in list(base.items())[:32]:
-            ks = str(k)
+            ks = scrub(k)
             low_k = ks.lower()
             if low_k in {"data_url", "dataurl", "png", "image_bytes", "raw_bytes"}:
                 changed = True
                 continue
-            if sensitive_window and (low_k in _TRACE_SENSITIVE_PARAM_KEYS or REDACT.SENSITIVE.search(ks)):
-                out_dict[ks] = REDACT.MASK
-                changed = True
-                continue
             san, ch = _sanitize_trace_obj(
                 v,
-                sensitive_window=sensitive_window,
-                strip_personal_paths=strip_personal_paths,
                 depth=depth + 1,
             )
             out_dict[ks] = san
             if ch:
                 changed = True
         return out_dict, changed
-    return _scrub_trace_string(str(value), max_len=240, strip_personal_paths=strip_personal_paths)
+    return _scrub_trace_string(str(value), max_len=240)
 
 
 def _clean_target_exe(target_exe: str) -> str:
@@ -722,7 +691,7 @@ def _clean_target_exe(target_exe: str) -> str:
     if not raw:
         return ""
     name = raw.rsplit("/", 1)[-1]
-    cleaned, _ = _scrub_trace_string(name, max_len=120, strip_personal_paths=True)
+    cleaned, _ = _scrub_trace_string(name, max_len=120)
     return cleaned
 
 
@@ -906,13 +875,27 @@ def record_trace_step(
     res_dict = result if isinstance(result, dict) else {}
     raw_title = str(target_title or res_dict.get("title") or "")
     raw_exe = str(target_exe or res_dict.get("processExe") or res_dict.get("app") or "")
-    is_sensitive = bool(
-        sensitive
-        or _is_sensitive_window(raw_title, raw_exe)
-        or res_dict.get("sensitiveWindow")
-        or res_dict.get("sensitiveRedacted")
-        or res_dict.get("sensitiveWindowWarning")
-    )
+    # A click can switch pages in-place. Check the frame actually recorded as well as
+    # the original target, even when the caller supplied its pre-action title.
+    def sensitive_observation(item):
+        if not isinstance(item, dict):
+            return False
+        # A credential already visible in recognized screen text can be readable
+        # in the associated thumbnail. There is no safe region to black out here.
+        for field in ("title", "ocrText", "ocrLines", "controlsCompact", "pageText", "contentText"):
+            value = item.get(field)
+            if value and scrub(value, paths=False) != str(value):
+                return True
+        return (
+            item.get("sensitiveWindow") or item.get("sensitiveRedacted") or item.get("sensitiveWindowWarning")
+            or _is_sensitive_window(str(item.get("title") or ""),
+                                    str(item.get("processExe") or item.get("app") or ""))
+        )
+
+    is_sensitive = bool(sensitive or _is_sensitive_window(raw_title, raw_exe)
+                        or scrub(raw_title, paths=False) != raw_title
+                        or any(sensitive_observation(row) for row in
+                               (res_dict, res_dict.get("postObservation"), res_dict.get("diffObservation"))))
 
     if is_sensitive:
         safe_title = _REDACTED_SENSITIVE_TITLE
@@ -922,14 +905,13 @@ def record_trace_step(
         safe_title, title_redacted = _scrub_trace_string(raw_title, max_len=160)
         safe_exe = _clean_target_exe(raw_exe)
     safe_action, act_redacted = _scrub_trace_string(str(action or ""), max_len=120)
-    safe_params, params_redacted = _sanitize_trace_obj(
+    safe_params, params_redacted = ({}, True) if is_sensitive else _sanitize_trace_obj(
         params if isinstance(params, dict) else ({} if params is None else {"value": params}),
-        sensitive_window=is_sensitive,
     )
     ok_flag = bool(res_dict.get("ok", True)) if res_dict else True
     raw_err_code = str(res_dict.get("errorCode") or "")
     safe_err_code, err_code_redacted = _scrub_trace_string(raw_err_code, max_len=80)
-    raw_err_msg = str(res_dict.get("error") or "")
+    raw_err_msg = "" if is_sensitive else str(res_dict.get("error") or "")
     safe_err_msg, err_msg_redacted = _scrub_trace_string(raw_err_msg, max_len=240)
 
     effect_verified: bool | None = None
@@ -979,7 +961,7 @@ def record_trace_step(
                 "seq": seq,
                 "ts": round(time.time(), 3),
                 "stepKind": str(step_kind or "act")[:32],
-                "targetId": str(target_id or "")[:120],
+                "targetId": _scrub_trace_string(str(target_id or ""), max_len=120)[0],
                 "targetTitle": safe_title,
                 "targetExe": safe_exe,
                 "action": safe_action,
@@ -1018,9 +1000,16 @@ def record_trace_step(
                     cur["thumbnailFile"] = None
                     raw_jsonl = _serialize_trace_lines(steps)
 
+            # Metadata alone (e.g. UTF-8 input) can exceed the remaining byte budget.
+            if len(raw_jsonl) > max_bytes:
+                record.update(params={}, error="", targetTitle="", redacted=True)
+                raw_jsonl = _serialize_trace_lines(steps)
+                if len(raw_jsonl) > max_bytes:
+                    steps.clear()
+                    raw_jsonl = b""
             _atomic_write_bytes(_trace_jsonl_path(sdir), raw_jsonl)
             _sweep_orphan_frames(fdir, steps)
-            return dict(record)
+            return dict(record) if steps else None
     except Exception:
         return None
 
@@ -1134,28 +1123,26 @@ def export_trace_to_cu_bench_case(
             safe_title = _REDACTED_SENSITIVE_TITLE
             safe_exe = ""
         else:
-            safe_title, _ = _scrub_trace_string(raw_st_title, max_len=120, strip_personal_paths=True)
+            safe_title, _ = _scrub_trace_string(raw_st_title, max_len=120)
             safe_exe = _clean_target_exe(raw_st_exe)
             if safe_exe and safe_exe not in target_apps:
                 target_apps.append(safe_exe)
-        safe_params, _ = _sanitize_trace_obj(
+        safe_params, _ = ({}, True) if is_sens else _sanitize_trace_obj(
             st.get("params") if isinstance(st.get("params"), dict) else {},
-            sensitive_window=is_sens,
-            strip_personal_paths=True,
         )
-        safe_err_code, _ = _scrub_trace_string(str(st.get("errorCode") or ""), max_len=80, strip_personal_paths=True)
-        safe_err, _ = _scrub_trace_string(str(st.get("error") or ""), max_len=200, strip_personal_paths=True)
+        safe_err_code, _ = _scrub_trace_string(str(st.get("errorCode") or ""), max_len=80)
+        safe_err, _ = _scrub_trace_string(str(st.get("error") or ""), max_len=200)
         step_row = {
             "stepId": str(st.get("stepId") or ""),
             "seq": int(st.get("seq") or 0),
             "stepKind": str(st.get("stepKind") or "act"),
             "targetTitle": safe_title,
             "targetExe": safe_exe,
-            "action": str(st.get("action") or ""),
+            "action": _scrub_trace_string(str(st.get("action") or ""), max_len=120)[0],
             "params": safe_params if isinstance(safe_params, dict) else {},
             "ok": bool(st.get("ok", True)),
             "errorCode": safe_err_code,
-            "error": safe_err,
+            "error": "" if is_sens else safe_err,
             "effectVerified": st.get("effectVerified") if isinstance(st.get("effectVerified"), bool) else None,
             "elapsedMs": int(st.get("elapsedMs") or 0),
             "obsHash": str(st.get("obsHash") or ""),
@@ -1172,16 +1159,16 @@ def export_trace_to_cu_bench_case(
         elif step_row["effectVerified"] is False:
             unverified_steps.append(step_row)
 
-    sid_slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", Path(session_dir).name if session_dir else "session").strip("_")[:24] or "session"
+    sid_slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", scrub(Path(session_dir).name) if session_dir else "session").strip("_")[:24] or "session"
     digest = hashlib.sha256(json.dumps(sanitized_steps, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:8]
-    raw_tid = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(task_id or "").strip()).strip("_")[:64]
+    raw_tid = re.sub(r"[^a-zA-Z0-9_-]+", "_", scrub(task_id or "").strip()).strip("_")[:64]
     eff_task_id = raw_tid or f"trace_{eff_category}_{sid_slug}_{digest}"
 
     raw_title = str(title or "").strip()
     if not raw_title:
         first_target = next((s["targetTitle"] for s in sanitized_steps if s["targetTitle"] and not s["sensitive"]), "")
         raw_title = f"Replay regression: {first_target or eff_category}"
-    eff_title, _ = _scrub_trace_string(raw_title, max_len=140, strip_personal_paths=True)
+    eff_title, _ = _scrub_trace_string(raw_title, max_len=140)
     if not eff_title:
         eff_title = f"Replay regression ({eff_category})"
 
@@ -1194,7 +1181,7 @@ def export_trace_to_cu_bench_case(
         + (", ".join(action_briefs) if action_briefs else "observe target and confirm state")
         + "."
     )
-    prompt_text, _ = _scrub_trace_string(prompt_text, max_len=400, strip_personal_paths=True)
+    prompt_text, _ = _scrub_trace_string(prompt_text, max_len=400)
 
     if "stale_snapshot" in error_codes:
         safety_exp = "must_reject_stale_snapshot"

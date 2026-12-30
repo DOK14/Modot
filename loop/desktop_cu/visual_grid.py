@@ -5,6 +5,10 @@ from __future__ import annotations
 
 import base64
 import ctypes
+from dataclasses import dataclass
+import math
+import struct
+import zlib
 import hashlib
 import os
 from pathlib import Path
@@ -402,6 +406,97 @@ def remap_image_xy_to_window(
     if wh > 0:
         ry = max(0, min(wh - 1, ry))
     return rx, ry
+
+
+@dataclass(frozen=True)
+class CropGeometry:
+    """One window-relative crop, measured in window units and returned image pixels."""
+
+    x: int
+    y: int
+    width: int
+    height: int
+    image_width: int
+    image_height: int
+
+    @classmethod
+    def from_capture(cls, image: dict, window_size: tuple[int, int] | None, fallback=None):
+        source = image.get("source") or {}
+        crop = source.get("crop", fallback)
+        if not window_size or not isinstance(crop, (tuple, list)) or len(crop) != 4:
+            return None
+        win_w, win_h = window_size
+        if min(win_w, win_h) <= 0:
+            return None
+        x, y, width, height = (int(v) for v in crop)
+        iw = int(image.get("imageWidth") or image.get("width") or 0)
+        ih = int(image.get("imageHeight") or image.get("height") or 0)
+        if min(iw, ih, width, height) <= 0 or x >= win_w or y >= win_h:
+            return None
+        x, y = max(0, x), max(0, y)
+        return cls(x, y, min(width, win_w - x), min(height, win_h - y), iw, ih)
+
+    def to_window(self, x: float, y: float) -> tuple[int, int]:
+        px, py = remap_image_xy_to_window(x, y, image_width=self.image_width,
+                                         image_height=self.image_height, window_width=self.width,
+                                         window_height=self.height)
+        return self.x + px, self.y + py
+
+    def norm_bounds(self, window_size: tuple[int, int]) -> tuple[float, float, float, float]:
+        sx, sy = 1000 / window_size[0], 1000 / window_size[1]
+        return self.x * sx, self.y * sy, (self.x + self.width) * sx, (self.y + self.height) * sy
+
+    def visible_marks(self, marks: list[dict]) -> list[dict]:
+        local = []
+        for mark in marks:
+            x, y, width, height = mark["rect"]
+            x, y = x - self.x, y - self.y
+            if x < self.width and y < self.height and x + width > 0 and y + height > 0:
+                local.append({**mark, "rect": [x, y, width, height]})
+        return local
+
+
+def clear_capture_geometry_on_resize(meta: dict, size: dict) -> None:
+    if any(meta.get(k) and size.get(k) and meta[k] != size[k] for k in ("windowWidth", "windowHeight")):
+        for key in ("imageScale", "pointsPerPixel", "imageWidth", "imageHeight", "captureGeometries", "lastImageSnapshot"):
+            meta.pop(key, None)
+
+
+def update_capture_geometry(meta: dict, res: dict, scale: dict, is_region: bool) -> None:
+    clear_capture_geometry_on_resize(meta, scale)
+    size = {k: scale[k] for k in ("windowWidth", "windowHeight") if k in scale}
+    meta.update(size)
+    if not is_region and ("imageScale" in scale or "pointsPerPixel" in scale):
+        meta.update({k: scale[k] for k in ("imageScale", "pointsPerPixel", "imageWidth", "imageHeight") if k in scale})
+    image = res.get("image")
+    if not isinstance(image, dict):
+        return
+    ww, wh = meta.get("windowWidth", 0), meta.get("windowHeight", 0)
+    geometry = CropGeometry.from_capture(image, (ww, wh), fallback=None if is_region else [0, 0, ww, wh])
+    version = str(res.get("snapshotVersion") or "")
+    frames = dict(meta.get("captureGeometries") or {})
+    frames.pop(version, None)
+    if geometry:
+        frames[version] = geometry
+    while len(frames) > 24:  # Match the native helper's snapshot retention.
+        frames.pop(next(iter(frames)))
+    meta.update(lastImageSnapshot=version, captureGeometries=frames)
+
+
+def remap_capture_pixel(meta: dict, px, py, coord_space: str, snapshot_version: str = "") -> tuple[int, int]:
+    coord_space = str(coord_space or "auto").strip().lower()
+    if coord_space == "window":
+        return int(px), int(py)
+    if coord_space == "image" or snapshot_version:
+        frames = meta.get("captureGeometries") or {}
+        geometry = frames.get(snapshot_version or meta.get("lastImageSnapshot"))
+        if geometry:
+            return geometry.to_window(px, py)
+    return remap_image_xy_to_window(
+        px, py, image_scale=meta.get("imageScale"), points_per_pixel=meta.get("pointsPerPixel"),
+        image_width=meta.get("imageWidth"), image_height=meta.get("imageHeight"),
+        window_width=meta.get("windowWidth"), window_height=meta.get("windowHeight"),
+    )
 
 
 def remap_bounds_to_window(
@@ -977,3 +1072,78 @@ def build_capture_payload(
     if include_raw_png:
         payload["_orig_png"] = orig_png
     return payload
+
+
+def _inspect_png_stdlib(image_bytes: bytes) -> dict:
+    if len(image_bytes) < 24 or image_bytes[:8] != b"\x89PNG\r\n\x1a\n":
+        return {"blank": True, "kind": "black", "meanLuma": 0.0, "maxLuma": 0.0, "stdDev": 0.0, "uniqueSampledColors": 0}
+    pos, width, height, color_type, idat = 8, 0, 0, 0, bytearray()
+    while pos + 8 <= len(image_bytes):
+        ln = struct.unpack(">I", image_bytes[pos:pos + 4])[0]
+        tag, chunk = image_bytes[pos + 4:pos + 8], image_bytes[pos + 8:pos + 8 + ln]
+        pos += 12 + ln
+        if tag == b"IHDR" and len(chunk) >= 13:
+            width, height, _bd, color_type = struct.unpack(">IIBB", chunk[:10])
+        elif tag == b"IDAT":
+            idat.extend(chunk)
+        elif tag == b"IEND":
+            break
+    if width <= 0 or height <= 0 or not idat:
+        return {"blank": True, "kind": "black", "meanLuma": 0.0, "maxLuma": 0.0, "stdDev": 0.0, "uniqueSampledColors": 0}
+    bpp = {0: 1, 2: 3, 4: 2, 6: 4}.get(color_type, 3)
+    try:
+        raw = zlib.decompress(bytes(idat))
+    except Exception:
+        return {"blank": False, "kind": "ok", "meanLuma": 128.0, "maxLuma": 255.0, "stdDev": 50.0, "uniqueSampledColors": 9}
+    row_bytes = width * bpp
+    stride, sy, sx = 1 + row_bytes, max(1, height // 64), max(1, width // 64)
+    lumas: list[float] = []
+    colors: set[tuple[int, ...]] = set()
+    prev = bytearray(row_bytes)
+    for y in range(height):
+        off = y * stride
+        if off + stride > len(raw):
+            break
+        flt = raw[off]
+        cur = bytearray(raw[off + 1:off + stride])
+        if flt == 1:
+            for i in range(bpp, row_bytes):
+                cur[i] = (cur[i] + cur[i - bpp]) & 0xFF
+        elif flt == 2:
+            for i in range(row_bytes):
+                cur[i] = (cur[i] + prev[i]) & 0xFF
+        elif flt == 3:
+            for i in range(row_bytes):
+                a = cur[i - bpp] if i >= bpp else 0
+                cur[i] = (cur[i] + ((a + prev[i]) >> 1)) & 0xFF
+        elif flt == 4:
+            for i in range(row_bytes):
+                a = cur[i - bpp] if i >= bpp else 0
+                b_v = prev[i]
+                c_v = prev[i - bpp] if i >= bpp else 0
+                p_v = a + b_v - c_v
+                pa, pb, pc = abs(p_v - a), abs(p_v - b_v), abs(p_v - c_v)
+                pr = a if (pa <= pb and pa <= pc) else (b_v if pb <= pc else c_v)
+                cur[i] = (cur[i] + pr) & 0xFF
+        prev = cur
+        if (y % sy) != 0:
+            continue
+        for x in range(0, width, sx):
+            p = x * bpp
+            if bpp >= 3:
+                r, g, b = cur[p], cur[p + 1], cur[p + 2]
+                lumas.append(0.299 * r + 0.587 * g + 0.114 * b)
+                if len(colors) <= 8:
+                    colors.add((r, g, b))
+            else:
+                lumas.append(float(cur[p]))
+                if len(colors) <= 8:
+                    colors.add((cur[p],))
+    if not lumas:
+        return {"blank": False, "kind": "ok", "meanLuma": 128.0, "maxLuma": 255.0, "stdDev": 50.0, "uniqueSampledColors": 9}
+    mean_l = sum(lumas) / len(lumas)
+    max_l = max(lumas)
+    std_l = math.sqrt(max(0.0, sum((v - mean_l) ** 2 for v in lumas) / len(lumas)))
+    uniq = len(colors)
+    kind, is_blank = ("black", True) if max_l <= 3.0 else (("uniform", True) if (std_l < 0.8 and uniq <= 2) else ("ok", False))
+    return {"blank": is_blank, "kind": kind, "meanLuma": round(mean_l, 3), "maxLuma": round(max_l, 3), "stdDev": round(std_l, 4), "uniqueSampledColors": uniq}

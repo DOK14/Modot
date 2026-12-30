@@ -4,7 +4,7 @@ import re
 from contextlib import nullcontext
 from pathlib import PureWindowsPath
 
-from . import review_notes
+from . import cost, observability, review_notes
 from .context_inspection import writeback_request
 from .provider import Msg
 
@@ -397,11 +397,10 @@ def close_answer(provider, task, draft, rows, receipt, *, can_request, stop, rev
         with writeback_request():
             with review.model_call() if review and review.active else nullcontext():
                 sent = 1
-                reply = provider.chat(messages, [], should_stop=stop)
-        usage = reply.usage or {}
-        fields = {k: usage[k] for k in ('prompt_tokens','completion_tokens','total_tokens',
-                  'prompt_cache_hit_tokens','prompt_cache_miss_tokens') if k in usage}
-        record('llm', turn=turn + 1, purpose='project_writeback', model=getattr(provider, 'model', ''), **fields)
+                reply = observability.auxiliary_chat("project_writeback", provider, messages, [], should_stop=stop)
+        fields = cost.auxiliary_fields(reply)
+        record('llm', turn=turn + 1, purpose='project_writeback',
+               model=getattr(reply, 'model', '') or getattr(provider, 'model', ''), **fields)
         if preserve_draft and clean_draft:
             if held:
                 base = answer_text(rows, reply, advice)

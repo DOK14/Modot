@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import atexit
+from contextlib import suppress
 import ctypes
 import http.client
 import json
@@ -482,41 +483,40 @@ class _ElevatedHelperSession:
         if sys.platform != "win32":
             return dict(ok=False, errorCode="unsupported_os", error="仅 Windows 支持 UAC 提权")
         with self._lock:
+            if should_stop and should_stop():
+                return dict(ok=False, errorCode="cancelled", error="已取消 UAC 提权等待")
             if self.active():
                 ping = self.call("ping", {}, timeout=3.0, should_stop=should_stop)
                 if ping.get("ok"):
                     self.bind_turn(session_id=session_id, run_id=run_id)
                     return dict(ok=True, elevated=bool(ping.get("selfElevated")))
                 self.close()
-
+                if ping.get("errorCode") == "cancelled":
+                    return ping
             token = uuid.uuid4().hex + uuid.uuid4().hex
             port_file = Path(tempfile.gettempdir()) / f"modot-elevated-helper-{uuid.uuid4().hex[:12]}.json"
-            src_root = Path(__file__).resolve().parent.parent
-            helper_script = src_root / "loop" / "desktop_helper.py"
-            args = f'"{helper_script}" --loopback-server --port-file "{port_file}" --token "{token}"'
-            rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", self._python, args, str(src_root), 0)
-            if rc <= 32:
-                return dict(ok=False, errorCode="uac_declined", error="用户取消了 Windows UAC 提权或系统拒绝拉起高权限助手。")
-
-            deadline = time.monotonic() + timeout
-            while time.monotonic() < deadline:
-                if should_stop and should_stop():
-                    return dict(ok=False, errorCode="cancelled", error="已取消 UAC 提权等待")
-                if port_file.is_file():
-                    try:
+            helper_script, owner = Path(__file__).resolve().with_name("desktop_helper.py"), port_file.with_suffix(".owner")
+            args = f'"{helper_script}" --loopback-server --port-file "{port_file}" --token "{token}" --owner-file "{owner}"'
+            owner.write_text(str(os.getpid()), encoding="ascii")
+            try:
+                rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", self._python, args, str(helper_script.parent.parent), 0)
+                if rc <= 32:
+                    return dict(ok=False, errorCode="uac_declined", error="用户取消了 Windows UAC 提权或系统拒绝拉起高权限助手。")
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    if should_stop and should_stop():
+                        return dict(ok=False, errorCode="cancelled", error="已取消 UAC 提权等待")
+                    if port_file.is_file():
                         meta = json.loads(port_file.read_text(encoding="utf-8"))
-                        if meta.get("port"):
-                            with self._state_lock:
-                                self._port = int(meta["port"])
-                                self._token = token
-                                self._port_file = port_file
-                                self._bound_session_id = str(session_id or "")
-                                self._bound_run_id = str(run_id or "")
-                            return dict(ok=True, pid=meta.get("pid"), elevated=bool(meta.get("elevated")))
-                    except (OSError, ValueError):
-                        pass
-                time.sleep(0.1)
-            return dict(ok=False, errorCode="uac_timeout", error="高权限助手未在规定时间内就绪")
+                        with self._state_lock:
+                            self._port, self._token, self._port_file = int(meta["port"]), token, port_file
+                            self._bound_session_id, self._bound_run_id = str(session_id or ""), str(run_id or "")
+                        return dict(ok=True, pid=meta.get("pid"), elevated=bool(meta.get("elevated")))
+                    time.sleep(0.1)
+                return dict(ok=False, errorCode="uac_timeout", error="高权限助手未在规定时间内就绪")
+            finally:
+                if self._port_file != port_file:
+                    owner.unlink(missing_ok=True)
 
     def call(self, method: str, params: dict | None = None, *, timeout: float = 15.0, should_stop=None) -> dict:
         if should_stop and should_stop():
@@ -643,10 +643,9 @@ class _ElevatedHelperSession:
         if port is not None and token:
             self._send_shutdown(port, token, timeout=shutdown_timeout)
         if port_file:
-            try:
-                port_file.unlink()
-            except OSError:
-                pass
+            with suppress(OSError):
+                port_file.with_suffix(".owner").unlink(missing_ok=True)
+                port_file.unlink(missing_ok=True)
 
 
 class HostDesktopBackend(DesktopBackend):

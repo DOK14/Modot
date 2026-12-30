@@ -48,7 +48,7 @@ from pathlib import Path, PurePosixPath
 
 APP = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(APP))
-
+from loop.observability import get_logger
 from loop import paths as P                                    # noqa: E402
 
 ROOT = P.data_root()
@@ -90,7 +90,7 @@ def _now() -> str:
 
 
 def _die(msg: str, code: int = 2) -> int:
-    print("✗ %s" % msg, file=sys.stderr)
+    get_logger(__name__).error("✗ %s" % msg)
     return code
 
 
@@ -515,8 +515,7 @@ def _focus(d: Path, n: int, job: dict, memo: dict) -> dict:
                 "note": "规划者说了，但说的东西读不出来 —— 退回程序给的顺序"}
     ids, rejected = _pick_focus(got, op)
     if rejected:
-        print("⚠ 规划者挑了不该挑的：%s —— 已丢掉（只能挑还没过的）"
-              % "、".join(str(x) for x in rejected), file=sys.stderr, flush=True)
+        get_logger(__name__).error('⚠ 规划者挑了不该挑的：%s —— 已丢掉（只能挑还没过的）' % '、'.join((str(x) for x in rejected)))
     if not ids:
         _ids, _def = _cap_focus(op, fmax)
         return {"by": "fallback", "ids": _ids, "why": "", "deferred": _def,
@@ -994,8 +993,7 @@ def _index_append(rec: dict) -> None:
     except OSError as e:
         # ★ 索引写不进去不能把裁定也吞掉 —— 裁定已经落在 job 目录里了，
         #   那才是真源。这里只提示"跨 job 那一层这次没接上"。
-        print("（索引没写成：%s —— 裁定已经落盘，但下一个 job 读不到这一条）" % e,
-              file=sys.stderr, flush=True)
+        get_logger(__name__).error("（索引没写成：%s —— 裁定已经落盘，但下一个 job 读不到这一条）" % e)
 
 
 def _index_read(limit: int = 50) -> list:
@@ -1555,7 +1553,7 @@ def _cmd_run_owned(a, d, job) -> int:
         # ★ 不放过 SystemExit（2026-10-29 自检）：它的默认退出码是 1，
         #   而 1 在这个 CLI 里的意思是"跑坏了"。这里其实是"**用法不对**"——
         #   有一轮残着没跑完，得人先处理掉。前端按退出码分流时会分错。
-        print("✗ %s" % e, file=sys.stderr)
+        get_logger(__name__).error("✗ %s" % e)
         return 2
     mx = int(job.get("max_rounds") or 0)
 
@@ -1705,12 +1703,9 @@ def _cmd_run_owned(a, d, job) -> int:
                       "（inferred，不是人当时批的）", flush=True)
                 mc = MD.check(d)
         if not mc.get("ok"):
-            print("✗ 授权已过期：%s" % "；".join(mc.get("reasons") or []),
-                  file=sys.stderr, flush=True)
-            print("  要接着跑，先重新锁契约（会重新签发授权）：",
-                  file=sys.stderr, flush=True)
-            print("    python bin/contract.py lock --dir %s" % (d / "contract"),
-                  file=sys.stderr, flush=True)
+            get_logger(__name__).error("✗ 授权已过期：%s" % "；".join(mc.get("reasons") or []))
+            get_logger(__name__).error("  要接着跑，先重新锁契约（会重新签发授权）：")
+            get_logger(__name__).error("    python bin/contract.py lock --dir %s" % (d / "contract"))
             return 2
         for _nt in mc.get("notes") or []:
             print("  授权提示：%s" % _nt, flush=True)

@@ -45,6 +45,7 @@ from pathlib import Path
 
 APP = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(APP))
+from loop.observability import get_logger, scrub
 sys.path.insert(0, str(APP / "bin"))
 
 from loop import paths as P                                    # noqa: E402
@@ -365,13 +366,12 @@ def cmd_focus(a) -> int:
         done_p = cdir / "done.json" if cdir.is_dir() else cdir
         contract = json.loads(done_p.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
-        print("✗ 状态文件或契约读不出来：%s" % e, file=sys.stderr, flush=True)
+        get_logger(__name__).error("✗ 状态文件或契约读不出来：%s" % e)
         return 2
     intent, items_txt, open_ids, total, state = _focus_material(mem, contract)
     if len(open_ids) <= 1:
         # 只有一条没过的时候，"挑"这件事不存在。让模型说也只是让它多说一句话。
-        print("没得挑（还能动的只有 %d 条）—— 不需要规划者说话" % len(open_ids),
-              file=sys.stderr, flush=True)
+        get_logger(__name__).error("没得挑（还能动的只有 %d 条）—— 不需要规划者说话" % len(open_ids))
         return 6
 
     _pd = mem.get("prev_declined") or []
@@ -394,20 +394,18 @@ def cmd_focus(a) -> int:
         from loop.provider import Msg, OpenAICompatProvider
         prov = OpenAICompatProvider(profile=a.provider)
     except Exception as e:
-        print("✗ 模型没配起来：%s: %s" % (type(e).__name__, e), file=sys.stderr, flush=True)
+        get_logger(__name__).error("✗ 模型没配起来：%s: %s" % (type(e).__name__, e))
         return 3
     try:
         r = prov.chat([Msg("system", SYS_FOCUS), Msg("user", prompt)], [])
     except Exception as e:
-        print("✗ 调用失败：%s: %s" % (type(e).__name__, str(e)[:200]),
-              file=sys.stderr, flush=True)
+        get_logger(__name__).error("✗ 调用失败：%s: %s" % (type(e).__name__, scrub(str(e))[:200]))
         return 4
 
     text = (r.text or "").strip()
     obj = _extract_json(text)
     if not isinstance(obj, dict):
-        print("✗ 没给出可解析的 JSON（原文 %d 字）：%s" % (len(text), text[:300]),
-              file=sys.stderr, flush=True)
+        get_logger(__name__).error("✗ 没给出可解析的 JSON（原文 %d 字）：%s" % (len(text), scrub(text)[:300]))
         return 5
 
     raw = obj.get("focus")
@@ -433,10 +431,9 @@ def cmd_focus(a) -> int:
             picked.append(n)
     picked.sort()
     if rejected:
-        print("⚠ 它挑了不该挑的：%s —— 已丢掉（只能挑还没过的）"
-              % "、".join(str(x) for x in rejected), file=sys.stderr, flush=True)
+        get_logger(__name__).error('⚠ 它挑了不该挑的：%s —— 已丢掉（只能挑还没过的）' % '、'.join((str(x) for x in rejected)))
     if not picked:
-        print("✗ 一条能用的都没挑出来 —— 这一轮要兜底", file=sys.stderr, flush=True)
+        get_logger(__name__).error("✗ 一条能用的都没挑出来 —— 这一轮要兜底")
         return 6
 
     out = {"focus": picked,
@@ -498,7 +495,7 @@ def cmd_plan(a) -> int:
         # ★ 不吞成 traceback（2026-10-28）：上游拿这个退出码决定要不要兜底，
         #   一个 traceback 和"模型没说话"在调用方看来长得一样，但处置完全相反 ——
         #   前者是状态文件坏了要修，后者是模型这次不行可以重试。
-        print("✗ 状态文件读不出来：%s（%s）" % (a.memo, e), file=sys.stderr, flush=True)
+        get_logger(__name__).error("✗ 状态文件读不出来：%s（%s）" % (a.memo, e))
         return 2
     task = str(mem.get("task") or "").strip() or "（任务书是空的）"
     L = []
@@ -523,24 +520,22 @@ def cmd_plan(a) -> int:
         from loop.provider import Msg, OpenAICompatProvider
         prov = OpenAICompatProvider(profile=a.provider)
     except Exception as e:
-        print("✗ 模型没配起来：%s: %s" % (type(e).__name__, e), file=sys.stderr, flush=True)
+        get_logger(__name__).error("✗ 模型没配起来：%s: %s" % (type(e).__name__, e))
         return 3
     try:
         r = prov.chat([Msg("system", SYS_PLAN), Msg("user", prompt)], [])
     except Exception as e:
-        print("✗ 调用失败：%s: %s" % (type(e).__name__, str(e)[:200]),
-              file=sys.stderr, flush=True)
+        get_logger(__name__).error("✗ 调用失败：%s: %s" % (type(e).__name__, scrub(str(e))[:200]))
         return 4
 
     text = (r.text or "").strip()
     obj = _extract_json(text)
     if not isinstance(obj, dict):
-        print("✗ 没给出可解析的 JSON（原文 %d 字）：%s" % (len(text), text[:300]),
-              file=sys.stderr, flush=True)
+        get_logger(__name__).error("✗ 没给出可解析的 JSON（原文 %d 字）：%s" % (len(text), scrub(text)[:300]))
         return 5
     plan = str(obj.get("plan") or "").strip()
     if not plan:
-        print("✗ 它没说出这一轮干什么（plan 是空的）", file=sys.stderr, flush=True)
+        get_logger(__name__).error("✗ 它没说出这一轮干什么（plan 是空的）")
         return 5
     print("PLAN " + json.dumps({"plan": plan[:300],
                                 "why": str(obj.get("why") or "").strip()[:300],
@@ -707,7 +702,7 @@ def _draft_owned(a, d) -> int:
         from loop.provider import Msg, OpenAICompatProvider
         prov = OpenAICompatProvider(profile=a.provider)
     except Exception as e:
-        print("✗ 模型没配起来：%s: %s" % (type(e).__name__, e), file=sys.stderr, flush=True)
+        get_logger(__name__).error("✗ 模型没配起来：%s: %s" % (type(e).__name__, e))
         return 3
     print("规划者：%s（%s）" % (getattr(prov, "model", "?"), a.provider), flush=True)
     # ★ 给它手（2026-10-29）：只读 + 试跑。每跑一条都记下来，
@@ -749,9 +744,9 @@ def _draft_owned(a, d) -> int:
         m = "%s: %s" % (type(e).__name__, e)
         low = m.lower()
         if "quota" in low or "limit" in low:
-            print("✗ 额度用完了（不是代码问题）：%s" % m[:200], file=sys.stderr, flush=True)
+            get_logger(__name__).error("✗ 额度用完了（不是代码问题）：%s" % scrub(m)[:200])
             return 3
-        print("✗ 调用失败：%s" % m[:300], file=sys.stderr, flush=True)
+        get_logger(__name__).error("✗ 调用失败：%s" % scrub(m)[:300])
         return 4
 
     # ★ 不再从 `r` 取（2026-10-29）：上面那条路是**带工具的循环**，
@@ -759,9 +754,8 @@ def _draft_owned(a, d) -> int:
     text = (text or "").strip()
     obj = _extract_json(text)
     if not obj:
-        print("✗ 模型没给出可解析的 JSON（原文 %d 字）。它说了：" % len(text),
-              file=sys.stderr, flush=True)
-        print(text[:600], file=sys.stderr, flush=True)
+        get_logger(__name__).error("✗ 模型没给出可解析的 JSON（原文 %d 字）。它说了：" % len(text))
+        get_logger(__name__).error(scrub(text)[:600])
         return 5
 
     good, bad = _check_shape(obj)
@@ -771,9 +765,8 @@ def _draft_owned(a, d) -> int:
         for b in bad[:6]:
             print("   · %s" % b, flush=True)
     if not good:
-        print("✗ 一条合格判据都没有 —— 没有写成契约。", file=sys.stderr, flush=True)
-        print("  多半是任务书太模糊，或者这条活本来就不该用判据去验。",
-              file=sys.stderr, flush=True)
+        get_logger(__name__).error("✗ 一条合格判据都没有 —— 没有写成契约。")
+        get_logger(__name__).error("  多半是任务书太模糊，或者这条活本来就不该用判据去验。")
         return 5
 
     out = {

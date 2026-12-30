@@ -734,6 +734,8 @@ def prepare(provider, body, should_stop=None, *, limit_evidence=None, keep_tools
     if working_view:
         before.update(historyMeasurement=H.measure(wire), historyPolicy=history_policy, budget=wire.input_budget)
     directory = Path(session.dir) / "context-checkpoints"
+    from . import observability
+    compaction = observability.begin_compaction(role)
     try:
         # Preserve the existing observation hook at the actual limit boundary.
         from . import hooks
@@ -960,6 +962,8 @@ def prepare(provider, body, should_stop=None, *, limit_evidence=None, keep_tools
         session.emit("context_blocked", role=role, state="blocked", reason=reason,
                      before=before, **diagnostics)
         raise ContextBlocked(reason) from None
+    finally:
+        observability.finish_compaction(compaction)
 
 
 def checkpoint_page(directory, offset=0):

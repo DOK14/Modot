@@ -299,7 +299,27 @@ def _run_stdio() -> int:
     return 0
 
 
-def _run_loopback_server(port_file: str, token: str) -> int:
+def _run_loopback_server(port_file: str, token: str, owner_file: str = "") -> int:
+    """An abandoned UAC launch must terminate even if shutdown RPC was never possible."""
+    if not owner_file:
+        return _serve_loopback(port_file, token, lambda: True)
+    owner = Path(owner_file)
+    try:
+        pid = int(owner.read_text(encoding="ascii"))
+    except FileNotFoundError:
+        return 0
+    handle = _kernel32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+    if not handle:
+        return 0
+    try:
+        def active():
+            return owner.is_file() and _kernel32.WaitForSingleObject(wt.HANDLE(handle), 0) == 0x102  # WAIT_TIMEOUT
+        return _serve_loopback(port_file, token, active) if active() else 0
+    finally:
+        _kernel32.CloseHandle(handle)
+
+
+def _serve_loopback(port_file: str, token: str, active) -> int:
     """按需 UAC 提权模式：仅监听 127.0.0.1 临时端口，校验随轮随机 Token，收到 shutdown 即退出。"""
     engine = DesktopHelperEngine()
     lock = threading.Lock()
@@ -354,7 +374,7 @@ def _run_loopback_server(port_file: str, token: str) -> int:
     t = threading.Thread(target=_serve, daemon=True)
     t.start()
     try:
-        while not stop_event.is_set():
+        while not stop_event.is_set() and active():
             stop_event.wait(0.2)
     finally:
         server.shutdown()
@@ -372,13 +392,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--stdio", action="store_true", help="stdio JSON-RPC mode")
     parser.add_argument("--loopback-server", action="store_true", help="authenticated 127.0.0.1 mode for UAC elevated helper")
     parser.add_argument("--port-file", default="", help="metadata file path written once loopback server binds")
+    parser.add_argument("--owner-file", default="")
     parser.add_argument("--token", default="", help="per-run shared secret token")
     args = parser.parse_args(argv)
     if args.loopback_server:
         if not args.port_file or not args.token:
             sys.stderr.write("loopback-server requires --port-file and --token\n")
             return 2
-        return _run_loopback_server(args.port_file, args.token)
+        return _run_loopback_server(args.port_file, args.token, args.owner_file)
     return _run_stdio()
 
 

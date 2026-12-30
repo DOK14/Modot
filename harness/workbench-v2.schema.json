@@ -8740,6 +8740,408 @@
         }
       },
       "additionalProperties": false
+    },
+    "HostMcpRegistration": {
+      "type": "object",
+      "required": [
+        "id"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+        },
+        "name": {
+          "type": "string"
+        },
+        "server": {
+          "type": "string"
+        },
+        "transport": {
+          "enum": [
+            "stdio",
+            "streamable-http",
+            "http",
+            "sse"
+          ]
+        },
+        "url": {
+          "type": "string"
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "authTokenEnv": {
+          "type": "string"
+        },
+        "command": {
+          "type": "string"
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "instructions": {
+          "type": "string"
+        },
+        "trustedLoopback": {
+          "type": "boolean"
+        },
+        "allowWrite": {
+          "type": "boolean"
+        },
+        "toolFilter": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "HostMcpService": {
+      "type": "object",
+      "required": [
+        "id",
+        "pluginId",
+        "name",
+        "server",
+        "transport",
+        "revision",
+        "hostManaged"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "pluginId": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "server": {
+          "type": "string"
+        },
+        "transport": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "number"
+        },
+        "hostManaged": {
+          "type": "boolean"
+        },
+        "displayURL": {
+          "type": "string"
+        },
+        "headerNames": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "trustedLoopback": {
+          "type": "boolean"
+        },
+        "allowWrite": {
+          "type": "boolean"
+        },
+        "instructions": {
+          "type": "string"
+        },
+        "toolFilter": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "HostContext": {
+      "type": "object",
+      "required": [
+        "ok",
+        "sessionId",
+        "exists",
+        "revision",
+        "updatedAt",
+        "context",
+        "entries"
+      ],
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "exists": {
+          "type": "boolean"
+        },
+        "revision": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "context": {
+          "type": "object"
+        },
+        "entries": {
+          "type": "array",
+          "items": {}
+        },
+        "cleared": {
+          "type": "boolean"
+        }
+      }
+    },
+    "OutboundEvent": {
+      "type": "object",
+      "required": [
+        "id",
+        "type",
+        "ts",
+        "sessionId",
+        "runId",
+        "payload"
+      ],
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "type": {
+          "type": "string"
+        },
+        "ts": {
+          "type": "number"
+        },
+        "sessionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "runId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "payload": {
+          "type": "object"
+        }
+      }
+    },
+    "HostCallback": {
+      "type": "object",
+      "required": [
+        "id",
+        "url",
+        "hasSecret",
+        "createdAt",
+        "deliveredCount",
+        "failedCount"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "types": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sessionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hasSecret": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "number"
+        },
+        "deliveredCount": {
+          "type": "number"
+        },
+        "failedCount": {
+          "type": "number"
+        },
+        "lastStatus": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "lastError": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "EventTrigger": {
+      "type": "object",
+      "required": [],
+      "properties": {
+        "event": {
+          "type": "string"
+        },
+        "eventId": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "conversationId": {
+          "type": "string"
+        },
+        "planId": {
+          "type": "string"
+        },
+        "payload": {
+          "anyOf": [
+            {
+              "type": "object"
+            },
+            {
+              "type": "array",
+              "items": {}
+            }
+          ]
+        },
+        "mode": {
+          "enum": [
+            "queued",
+            "steer",
+            "interrupt_now"
+          ]
+        }
+      }
+    },
+    "EventReceipt": {
+      "type": "object",
+      "required": [
+        "ok",
+        "event",
+        "eventId",
+        "deduplicated",
+        "dispatched"
+      ],
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "event": {
+          "type": "string"
+        },
+        "eventId": {
+          "type": "string"
+        },
+        "deduplicated": {
+          "type": "boolean"
+        },
+        "dispatched": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    "ApprovalDecision": {
+      "type": "object",
+      "required": [
+        "decision",
+        "fingerprint"
+      ],
+      "properties": {
+        "decision": {
+          "enum": [
+            "allow",
+            "allow_session",
+            "deny"
+          ]
+        },
+        "fingerprint": {
+          "type": "string"
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "overrides": {
+          "type": "object"
+        }
+      }
+    },
+    "HostShutdown": {
+      "type": "object",
+      "required": [
+        "ok",
+        "serverShuttingDown",
+        "pendingCheckReceipts",
+        "pendingProcessReceipts"
+      ],
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "serverShuttingDown": {
+          "type": "boolean"
+        },
+        "pendingCheckReceipts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "pendingProcessReceipts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "notice": {
+          "type": "string"
+        }
+      }
     }
   }
 }

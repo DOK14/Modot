@@ -21,7 +21,7 @@ import threading
 import uuid
 from contextlib import contextmanager
 from functools import cache
-from . import baseline, workbench as W
+from . import baseline, workbench as W, observability
 from .filelock import FileLock, atomic_json, read_text
 from .windows_paths import io_path
 
@@ -1223,7 +1223,7 @@ def _review(action, run):
         raise ValueError("invalid reviewer decision")
     return result
 
-
+@observability.trace_approval
 def authorize(action, *, human_only=False, validate_live=lambda: None, session_scope=None):
     """核准单次同步动作：支持完全访问直通、会话级临时白名单、auto 规则引擎快判、运行中升权自动放行与软拒绝。"""
     from .tools import current_stop, current_call

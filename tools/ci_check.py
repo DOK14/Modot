@@ -264,6 +264,7 @@ def _run_captured(
 # ---------------------------------------------------------------------------
 
 def check_protocol(repo_root: Path) -> dict[str, Any]:
+    """Check the renderer, JSON Schema, OpenAPI and SDK declarations in one generator pass."""
     started = time.perf_counter()
     script = repo_root / "tools" / "generate_workbench_protocol.py"
     if not script.is_file():

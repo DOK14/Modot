@@ -98,6 +98,7 @@ if __name__ == "__main__" or (sys.argv and Path(sys.argv[0]).name in ("server.py
 # ★ 程序根 / 数据根（2026-10-26）：打包后代码在 asar 里（只读，python 还读不到），
 #   而 runs/、memory/、.harness/*.json 都要写 ⇒ 必须分成两个。
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from loop.observability import get_logger, scrub
 from loop import paths as P                       # noqa: E402
 APP = P.app_root()
 ROOT = P.data_root()                              # 数据根（开发时 == 程序根）
@@ -202,12 +203,7 @@ def _redact_secret_text(text: str, *secrets: str) -> str:
         s = str(sec or "").strip()
         if len(s) >= 6:
             out = out.replace(s, "[REDACTED]")
-    try:
-        from loop.evidence_redaction import redact as _redact_ev
-        out = _redact_ev(out)
-    except Exception:
-        pass
-    return out
+    return scrub(out)
 
 
 def _read_voice_stt_file() -> dict:
@@ -405,7 +401,7 @@ def _transcribe_via_openai_compat(
             err_raw = err.read(2048).decode("utf-8", "replace").strip()
         except Exception:
             err_raw = ""
-        err_safe = _redact_secret_text(err_raw[:300], api_key)
+        err_safe = _redact_secret_text(err_raw, api_key)[:300]
         unsupported = int(err.code) in (404, 405, 501)
         if int(err.code) in (401, 403):
             return 502, {
@@ -433,7 +429,7 @@ def _transcribe_via_openai_compat(
             "errorEn": "Speech-to-text request timed out. Please try again.",
         }, False
     except (urllib.error.URLError, OSError) as err:
-        reason = _redact_secret_text(str(getattr(err, "reason", err))[:240], api_key)
+        reason = _redact_secret_text(str(getattr(err, "reason", err)), api_key)[:240]
         return 502, {
             "ok": False,
             "code": "stt_network_error",
@@ -516,7 +512,7 @@ def _transcribe_via_local_cmd(
             "ok": False,
             "code": "local_stt_unavailable",
             "errorCode": "local_stt_unavailable",
-            "error": f"本地语音识别命令无法启动：{_redact_secret_text(str(err)[:200])}",
+            "error": f"本地语音识别命令无法启动：{_redact_secret_text(str(err))[:200]}",
             "errorEn": "Local speech-to-text command could not be started.",
         }
     finally:
@@ -529,7 +525,7 @@ def _transcribe_via_local_cmd(
     stdout_txt = (proc.stdout or b"").decode("utf-8", "replace").strip()
     stderr_txt = (proc.stderr or b"").decode("utf-8", "replace").strip()
     if proc.returncode != 0:
-        detail = _redact_secret_text(stderr_txt[:240] or stdout_txt[:240])
+        detail = _redact_secret_text(stderr_txt or stdout_txt)[:240]
         return 502, {
             "ok": False,
             "code": "local_stt_failed",
@@ -1227,7 +1223,7 @@ def load_token(mint: bool = True) -> tuple[str, str]:
     except OSError as e:
         # ★ 写不进去要说，而且**不能退回"没钥匙也能用"** —— 那样失败的方式最坏：
         #   看起来一切正常，实际上门是开的。这里直接让调用方把服务起失败。
-        print("✗ 钥匙写不进去（%s）：%s" % (TOKEN_PATH, e), file=sys.stderr)
+        get_logger(__name__).error("✗ 钥匙写不进去（%s）：%s" % (TOKEN_PATH, e))
         raise
     return t, str(TOKEN_PATH)
 
@@ -5450,20 +5446,19 @@ def main(argv=None) -> int:
     try:
         TOKEN, _src = load_token(mint=True)
     except OSError:
-        print("✗ 没有可用的钥匙，服务不起（不能退回「裸奔」）", file=sys.stderr)
+        get_logger(__name__).error("✗ 没有可用的钥匙，服务不起（不能退回「裸奔」）")
         return 2
     if a.token:
         # 只打印钥匙本身，方便 `TOKEN=$(python bin/server.py --token)`。
         print(TOKEN)
         return 0
     if a.port < 0 or a.port > 65535:
-        print("✗ 无效端口：%d（须在 0~65535 之间）" % a.port, file=sys.stderr)
+        get_logger(__name__).error("✗ 无效端口：%d（须在 0~65535 之间）" % a.port)
         return 2
     # 顺手把端口占用也查了（今天实测：两个进程蹲同一个端口，请求落到旧的那个上，
     # 表现是"更新了但功能没出现"）。--port 0 为系统分配临时端口，跳过占用检查。
     if a.port != 0 and _port_busy(a.port):
-        print("✗ 端口 %d 已经被别的进程占着 —— 先关掉它，或换个 --port。"
-              % a.port, file=sys.stderr)
+        get_logger(__name__).error('✗ 端口 %d 已经被别的进程占着 —— 先关掉它，或换个 --port。' % a.port)
         return 2
 
     parent_monitor: _ParentProcessMonitor | None = None
@@ -5471,7 +5466,7 @@ def main(argv=None) -> int:
         parent_monitor = _ParentProcessMonitor(a.parent_pid)
         if not parent_monitor.bind():
             parent_monitor.close()
-            print("父进程已退出，取消无头服务启动。", file=sys.stderr)
+            get_logger(__name__).error("父进程已退出，取消无头服务启动。")
             return 0
 
     if _SERVER_RUN_COUNT > 0:

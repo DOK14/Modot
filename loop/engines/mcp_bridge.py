@@ -25,8 +25,8 @@ from .common import (
 build_mcp_visual_summary = MODOT_MCP.build_mcp_visual_summary
 
 _MCP_CANCEL_LOCK = threading.Lock()
-_MCP_ACTIVE_CANCELS: dict[str, dict[str, Any]] = {}
-_MCP_CANCELLED_TOKENS: dict[str, tuple[float, str]] = {}
+_MCP_ACTIVE_CANCELS: dict[threading.Event, tuple[str, str, str]] = {}
+_MCP_CANCELLED_TOKENS: dict[tuple[str, str, str], tuple[float, str]] = {}
 _MCP_CANCEL_TTL_SEC = 60.0
 
 _MCP_DESKTOP_BUDGET_LOCK = threading.Lock()
@@ -52,62 +52,47 @@ def register_mcp_cancel_event(
     """为在途 MCP 工具调用注册可中断事件（兼容提前到达的取消信号）。"""
     tok = str(cancel_token or "").strip() or f"mcpc_{uuid.uuid4().hex[:16]}"
     ev = threading.Event()
-    reason = ""
+    key = (tok, conversation_id, run_id)
     with _MCP_CANCEL_LOCK:
         _prune_cancelled_tokens_locked()
-        prev = _MCP_CANCELLED_TOKENS.get(tok)
-        if prev is not None:
-            reason = prev[1]
+        prev = _MCP_CANCELLED_TOKENS.pop(key, None) or _MCP_CANCELLED_TOKENS.pop((tok, conversation_id, ""), None)
+        if prev:
             ev.set()
-        _MCP_ACTIVE_CANCELS[tok] = {
-            "event": ev,
-            "conversationId": str(conversation_id or ""),
-            "runId": str(run_id or ""),
-            "reason": reason,
-            "createdAt": time.monotonic(),
-        }
-    return tok, ev, reason
+        _MCP_ACTIVE_CANCELS[ev] = key
+    return tok, ev, prev[1] if prev else ""
 
 
-def cancel_mcp_call(
-    cancel_token: str = "",
-    *,
-    conversation_id: str = "",
-    run_id: str = "",
-    reason: str = "cancelled",
-) -> int:
-    """按 cancelToken 或 (conversationId, runId) 立即中断在途 MCP 工具调用。"""
-    tok = str(cancel_token or "").strip()
-    cid = str(conversation_id or "").strip()
-    rid = str(run_id or "").strip()
-    rsn = str(reason or "cancelled")[:160]
+def cancel_mcp_call(cancel_token: str = "", *, conversation_id: str = "", run_id: str = "",
+                    reason: str = "cancelled") -> int:
+    """Check ownership and signal under one lock. -1 means another conversation or run owns this token."""
+    tok, cid, rid = cancel_token.strip(), conversation_id.strip(), run_id.strip()
     hit = 0
     with _MCP_CANCEL_LOCK:
         _prune_cancelled_tokens_locked()
-        if tok:
-            _MCP_CANCELLED_TOKENS[tok] = (time.monotonic(), rsn)
-            entry = _MCP_ACTIVE_CANCELS.get(tok)
-            if entry is not None:
-                entry["reason"] = rsn
-                entry["event"].set()
-                hit += 1
-        elif cid:
-            for entry in _MCP_ACTIVE_CANCELS.values():
-                if entry.get("conversationId") != cid:
-                    continue
-                if rid and entry.get("runId") and entry.get("runId") != rid:
-                    continue
-                entry["reason"] = rsn
-                entry["event"].set()
-                hit += 1
+        foreign = False
+        for event, (active_token, owner, run) in _MCP_ACTIVE_CANCELS.items():
+            if tok and tok != active_token:
+                continue
+            if cid != owner or (rid and run and rid != run):
+                foreign = True
+                continue
+            event.set()
+            hit += 1
+        if tok and not hit:
+            if foreign or not cid:
+                return -1
+            _MCP_CANCELLED_TOKENS[tok, cid, rid] = (time.monotonic(), str(reason or "cancelled")[:160])
     return hit
 
 
-def unregister_mcp_cancel_event(cancel_token: str) -> None:
-    if not cancel_token:
-        return
+def unregister_mcp_cancel_event(cancel_token: str, event: threading.Event | None = None) -> None:
     with _MCP_CANCEL_LOCK:
-        _MCP_ACTIVE_CANCELS.pop(cancel_token, None)
+        if event is not None:
+            _MCP_ACTIVE_CANCELS.pop(event, None)
+        else:
+            for ev, key in list(_MCP_ACTIVE_CANCELS.items()):
+                if key[0] == cancel_token:
+                    _MCP_ACTIVE_CANCELS.pop(ev)
 
 
 def _get_mcp_desktop_budget(
@@ -793,12 +778,9 @@ def dispatch_mcp_call(auth_ctx: dict[str, Any], body: dict[str, Any], sv) -> dic
         c_tok = str(body.get("cancelToken") or args.get("cancelToken") or "").strip()
         c_reason = str(body.get("reason") or args.get("reason") or "cancelled").strip()
         if c_tok:
-            with _MCP_CANCEL_LOCK:
-                active_entry = _MCP_ACTIVE_CANCELS.get(c_tok)
-                owner_cid = str(active_entry.get("conversationId") or "") if active_entry else ""
-            if owner_cid and conv_id and owner_cid != conv_id:
-                return {"ok": False, "code": "forbidden", "error": "无权取消其他会话的 MCP 调用", "httpStatus": 403}
-            count = cancel_mcp_call(cancel_token=c_tok, reason=c_reason)
+            count = cancel_mcp_call(c_tok, conversation_id=conv_id, run_id=run_id, reason=c_reason)
+            if count < 0:
+                return {"ok": False, "code": "forbidden", "error": "无权取消其他会话或轮次的 MCP 调用", "httpStatus": 403}
             return {"ok": True, "cancelled": count > 0, "count": count, "cancelToken": c_tok}
         if conv_id and not auth_ctx.get("external"):
             count = cancel_mcp_call(conversation_id=conv_id, run_id=run_id, reason=c_reason)
@@ -847,7 +829,11 @@ def dispatch_mcp_call(auth_ctx: dict[str, Any], body: dict[str, Any], sv) -> dic
     }
     validate_live = _make_validate_live(auth_ctx, conv_id, resolved_run_id, sv)
     tok = set_call(call_ctx)
+    cancel_ev = None
     try:
+        if tool_name.startswith("desktop_"):
+            c_tok, cancel_ev, _ = register_mcp_cancel_event(
+                str(body.get("cancelToken") or ""), conversation_id=conv_id, run_id=resolved_run_id)
         permissions.effective_mode()
 
         if tool_name == "modot_list_conversations":
@@ -1102,11 +1088,6 @@ def dispatch_mcp_call(auth_ctx: dict[str, Any], body: dict[str, Any], sv) -> dic
                 return {"ok": False, "code": "session_not_found", "error": "会话目录不存在"}
             d_path = Path(d)
             outer_stop = current_stop()
-            c_tok, cancel_ev, _init_reason = register_mcp_cancel_event(
-                str(body.get("cancelToken") or ""),
-                conversation_id=conv_id,
-                run_id=resolved_run_id,
-            )
             should_stop, stop_reason = _make_desktop_stop_fn(
                 auth_ctx,
                 body,
@@ -1217,7 +1198,6 @@ def dispatch_mcp_call(auth_ctx: dict[str, Any], body: dict[str, Any], sv) -> dic
                 return out
             finally:
                 set_stop(prev_stop)
-                unregister_mcp_cancel_event(c_tok)
 
         if tool_name == "modot_inspect_plugin_tools":
             from .. import host_mcp, plugin_runtime, plugins
@@ -1929,4 +1909,6 @@ def dispatch_mcp_call(auth_ctx: dict[str, Any], body: dict[str, Any], sv) -> dic
     except Exception as exc:
         return {"ok": False, "code": "mcp_tool_error", "error": str(exc)}
     finally:
+        if cancel_ev is not None:
+            unregister_mcp_cancel_event(c_tok, cancel_ev)
         reset_call(tok)

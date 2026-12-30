@@ -735,9 +735,23 @@ class WindowsOcrWorker:
 
     def _close_locked(self, *, force: bool = False) -> None:
         proc = self._proc
+        pumps = (self._reader_thread, self._stderr_thread)
         self._proc = self._stdout_queue = self._reader_thread = self._stderr_thread = None
         self._stderr_lines = []
         self._terminate_proc(proc, force=force)
+        for thread in pumps:
+            if thread:
+                thread.join(timeout=0.2)
+
+    @staticmethod
+    def _write_request(stream, line: str, result: queue.Queue) -> None:
+        # A worker can announce readiness, then stop draining stdin before the first OCR request.
+        try:
+            stream.write(line)
+            stream.flush()
+            result.put("written")
+        except Exception:
+            result.put(None)
 
     def _spawn_candidate_locked(self, channel: str, cmd: list[str], *, should_stop: Callable[[], bool] | None = None) -> tuple[bool, bool, str]:
         try:
@@ -876,19 +890,28 @@ class WindowsOcrWorker:
         with self._lock:
             for attempt in range(2):
                 if not self._start_locked(should_stop=should_stop):
+                    if self._disabled_reason == "cancelled" or (should_stop and should_stop()):
+                        return dict(ok=False, errorCode="cancelled", ocrCancelled=True, error="OCR startup cancelled by stop signal.", ocrEnginesUsed=[], lines=[])
                     sec_res, sec_chan = self._try_secondary_ocr(work_png, timeout_sec=timeout)
                     if sec_res is not None:
                         data, used_secondary, self._fallback_channel = sec_res, sec_chan, sec_chan; break
                     if self._policy_blocked or self._degraded:
                         return dict(ok=False, errorCode=("ocr_policy_blocked" if self._policy_blocked else "ocr_unavailable"), error=self._disabled_reason or "ocr_policy_blocked", ocrDegraded=True, ocrPolicyBlocked=self._policy_blocked, ocrFallbackChannel=self._fallback_channel or "uia_only", ocrNotice=self._ocr_notice or OCR_POLICY_DEGRADED_NOTICE, ocrEnginesUsed=[], lines=[])
-                    if self._disabled_reason == "cancelled":
-                        return dict(ok=False, errorCode="cancelled", ocrCancelled=True, error="OCR startup cancelled by stop signal.", ocrEnginesUsed=[], lines=[])
                     return dict(ok=False, errorCode="ocr_unavailable", error=self._disabled_reason or "ocr_unavailable", ocrEnginesUsed=[], lines=[])
                 proc, out_q = self._proc, self._stdout_queue
                 assert proc is not None and proc.stdin is not None and out_q is not None
-                try:
-                    proc.stdin.write(req_line); proc.stdin.flush()
-                except Exception:
+                written = queue.Queue()
+                writer = threading.Thread(target=self._write_request, args=(proc.stdin, req_line, written), daemon=True)
+                writer.start()
+                write_status, _ = self._read_queue_line(written, timeout, should_stop=should_stop)
+                if write_status != "ok":
+                    self._close_locked(force=True)
+                writer.join(timeout=0.2)
+                if write_status == "timeout":
+                    return self._restart_err("ocr_write_timeout", f"OCR worker write timed out after {timeout:.2f}s.", ocrTimeout=True)
+                if write_status == "cancelled":
+                    return self._restart_err("cancelled", "OCR write cancelled by stop signal.", ocrCancelled=True)
+                if write_status != "ok":
                     err = self._restart_err("ocr_worker_io_failed", "OCR worker stdin write failed; restarted OCR worker only.")
                     if attempt == 1: return err
                     continue

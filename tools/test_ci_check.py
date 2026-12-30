@@ -118,6 +118,29 @@ def _build_minimal_release_repo(root: Path, *, include_ts_compiler: bool = False
 
 
 class TestCiCheckNegativeAndPositive(unittest.TestCase):
+    def test_protocol_rejects_independent_openapi_renderer_and_sdk_drift(self):
+        # Use the real producer and the real --protocol path, never mutate the checkout.
+        with tempfile.TemporaryDirectory(prefix="ci-v2-") as temp:
+            root = Path(temp)
+            for source in ("tools/generate_workbench_protocol.py", "tools/openapi_v2.py",
+                           "loop/workbench_protocol.py"):
+                (root / source).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(REPO_ROOT / source, root / source)
+            subprocess.run([sys.executable, "-B", "tools/generate_workbench_protocol.py"],
+                           cwd=root, check=True, env=ci_check._make_subprocess_env(root))
+            self.assertTrue(ci_check.check_protocol(root)["ok"])
+            for path in ("docs/api/openapi.v2.json", "desktop/renderer-v2/src/generated.ts",
+                         "sdk/typescript/contracts.ts"):
+                with self.subTest(path=path):
+                    target = root / path
+                    original = target.read_bytes()
+                    target.write_bytes(original.replace(b"HostContext", b"IncompatibleContext"))
+                    result = _run_ci_cli("--repo-root", str(root), "--protocol")
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(path, result.stdout + result.stderr)
+                    target.write_bytes(original)
+            self.assertTrue(ci_check.check_protocol(root)["ok"])
+
     # ------------------------------------------------------------------
     # Test 1: Negative mutation — broken / drifted protocol check
     # ------------------------------------------------------------------

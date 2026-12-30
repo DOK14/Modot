@@ -14,6 +14,7 @@ import collections
 from copy import deepcopy
 import hashlib
 import hmac
+import http.client
 import ipaddress
 import json
 import os
@@ -29,7 +30,6 @@ import time
 from typing import Any
 import urllib.error
 import urllib.parse
-import urllib.request
 import uuid
 
 DEFAULT_BUFFER_SIZE = 2000
@@ -247,6 +247,10 @@ def _is_loopback_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address, *, al
 
 
 def validate_loopback_callback_url(url: Any, *, resolve_dns: bool = True) -> str:
+    return _checked_callback_target(url, resolve_dns=resolve_dns)[0]
+
+
+def _checked_callback_target(url: Any, *, resolve_dns: bool = True) -> tuple[str, list[str]]:
     """Strictly validate that a callback URL targets loopback only.
 
     Rules:
@@ -268,7 +272,10 @@ def validate_loopback_callback_url(url: Any, *, resolve_dns: bool = True) -> str
     if any(ord(ch) < 33 or ord(ch) == 127 for ch in cleaned):
         raise CallbackValidationError("Callback URL contains illegal whitespace or control characters")
 
-    parsed = urllib.parse.urlsplit(cleaned)
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+    except ValueError as exc:
+        raise CallbackValidationError("Invalid callback URL") from exc
     scheme = (parsed.scheme or "").lower()
     if scheme not in {"http", "https"}:
         raise CallbackValidationError(f"Callback URL scheme must be http or https, got {scheme!r}")
@@ -300,11 +307,12 @@ def validate_loopback_callback_url(url: Any, *, resolve_dns: bool = True) -> str
     if is_ip_literal and ip_obj is not None:
         if not _is_loopback_ip(ip_obj, allow_v4_mapped=False):
             raise CallbackValidationError(f"Non-loopback callback IP address rejected: {host}")
-        return cleaned
+        return cleaned, [str(ip_obj)]
 
     if host != "localhost":
         raise CallbackValidationError(f"Non-loopback callback host rejected: {host}")
 
+    addresses = []
     if resolve_dns:
         target_port = port or (443 if scheme == "https" else 80)
         try:
@@ -324,28 +332,40 @@ def validate_loopback_callback_url(url: Any, *, resolve_dns: bool = True) -> str
                 raise CallbackValidationError(
                     f"Callback host {host} resolved to non-loopback address {raw_addr}"
                 )
+            addresses.append(str(resolved_ip))
 
-    return cleaned
-
-
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Forbid HTTP redirects on outbound loopback callbacks to prevent SSRF bypasses."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise urllib.error.HTTPError(
-            req.full_url,
-            code,
-            "Redirects are disabled for loopback callbacks",
-            headers,
-            fp,
-        )
+    return cleaned, addresses
 
 
-def _build_callback_opener() -> urllib.request.OpenerDirector:
-    return urllib.request.build_opener(
-        urllib.request.ProxyHandler({}),
-        _NoRedirectHandler(),
-    )
+def _post_callback(url: str, body: bytes, headers: dict[str, str], timeout: float) -> int:
+    """Connect only to the checked addresses. Keep the original HTTP Host and TLS identity."""
+    safe_url, addresses = _checked_callback_target(url)
+    parsed = urllib.parse.urlsplit(safe_url)
+    tls = parsed.scheme == "https"
+    port = parsed.port or (443 if tls else 80)
+    host = parsed.hostname
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        for index, address in enumerate(addresses):
+            try:
+                conn.sock = socket.create_connection((address, port), timeout)
+                break
+            except OSError:
+                if index + 1 == len(addresses):
+                    raise
+        if tls:
+            import ssl
+            conn.sock = ssl.create_default_context().wrap_socket(conn.sock, server_hostname=host)
+        # http.client does not consult proxy settings or follow Location headers.
+        headers["Host"] = parsed.netloc
+        target = urllib.parse.urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
+        conn.request("POST", target, body, headers)
+        with conn.getresponse() as response:
+            if not 200 <= response.status < 300:
+                raise urllib.error.HTTPError(safe_url, response.status, response.reason, response.headers, None)
+            return response.status
+    finally:
+        conn.close()
 
 
 class EventSubscription:
@@ -367,6 +387,7 @@ class EventSubscription:
         self.types = types
         self._closed = threading.Event()
         self._last_delivered_id = 0
+        self._overflow = 0
         self.dropped = 0
 
     @property
@@ -383,10 +404,14 @@ class EventSubscription:
     def _enqueue_live(self, event: dict[str, Any]) -> None:
         if self._closed.is_set():
             return
+        if self._overflow:
+            self._overflow += 1
+            return
         try:
             self._queue.put_nowait(event)
         except queue.Full:
-            self.dropped += 1
+            # Don't let newer events advance the consumer cursor past this gap.
+            self._overflow = 1
 
     def _signal_close(self) -> None:
         self._closed.set()
@@ -415,6 +440,15 @@ class EventSubscription:
                 continue
             if self._closed.is_set():
                 return "closed", None
+            if self._overflow and self._queue.empty():
+                with self._bus._lock:
+                    self._replay.extend(
+                        deepcopy(ev) for ev in self._bus._buffer
+                        if ev["id"] > self._last_delivered_id and self.matches(ev)
+                    )
+                    self.dropped += self._overflow - len(self._replay)
+                    self._overflow = 0
+                continue
             if deadline is None:
                 wait_sec = None
             else:
@@ -473,7 +507,6 @@ class OutboundEventBus:
         self._dispatcher_thread: threading.Thread | None = None
         self._dispatcher_stop = threading.Event()
         self._callback_dropped = 0
-        self._opener = _build_callback_opener()
 
     @property
     def last_seq(self) -> int:
@@ -710,8 +743,6 @@ class OutboundEventBus:
     def _deliver_one(self, cb: dict[str, Any], event: dict[str, Any]) -> None:
         cid = cb["id"]
         try:
-            # Re-validate loopback target at delivery time to mitigate DNS rebinding.
-            safe_url = validate_loopback_callback_url(cb["url"])
             body = json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             headers = {
                 "Content-Type": "application/json; charset=utf-8",
@@ -722,13 +753,7 @@ class OutboundEventBus:
             secret = cb.get("secret")
             if secret:
                 headers["X-Modot-Signature"] = compute_callback_signature(secret, body)
-            req = urllib.request.Request(safe_url, data=body, headers=headers, method="POST")
-            with self._opener.open(req, timeout=self._callback_timeout) as resp:
-                status = int(getattr(resp, "status", 200))
-                try:
-                    resp.read(4096)
-                except OSError:
-                    pass
+            status = _post_callback(cb["url"], body, headers, self._callback_timeout)
             with self._lock:
                 rec = self._callbacks.get(cid)
                 if rec is not None:
@@ -847,12 +872,11 @@ def host_context_dir(data_root: Path | str | None = None) -> Path:
 
 def host_context_path(session_id: str, *, data_root: Path | str | None = None) -> Path:
     safe_id = validate_session_id(session_id)
-    base = host_context_dir(data_root).resolve()
-    target = (base / f"{safe_id}.json").resolve()
-    try:
-        target.relative_to(base)
-    except ValueError as exc:
-        raise OutboundEventError("Invalid host-context path", code="invalid_session_id") from exc
+    directory = host_context_dir(data_root)
+    base = directory.parent.resolve() / directory.name
+    target = base / f"{safe_id}.json"
+    if base.resolve() != base or target.resolve() != target:
+        raise OutboundEventError("Invalid host-context path", code="invalid_session_id")
     return target
 
 

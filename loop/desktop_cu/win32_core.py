@@ -1237,15 +1237,8 @@ def clipboard_restore(
         if expected_seq is not None:
             cur_seq = clipboard_sequence_number(u32)
             if cur_seq is not None and cur_seq != expected_seq:
-                return dict(
-                    ok=True,
-                    restored=False,
-                    abortedReason="clipboard_changed_externally",
-                    restoredCount=0,
-                    failedFormats=[],
-                    expectedSequence=expected_seq,
-                    currentSequence=cur_seq,
-                )
+                return dict(ok=True, restored=False, abortedReason="clipboard_changed_externally",
+                            restoredCount=0, failedFormats=[], expectedSequence=expected_seq, currentSequence=cur_seq)
 
         if not u32.EmptyClipboard():
             return dict(ok=False, restored=False, abortedReason="empty_clipboard_failed", restoredCount=0, failedFormats=[])
@@ -1369,7 +1362,7 @@ def _clipboard_get_text(user32=None, kernel32=None) -> str | None:
             pass
 
 
-def _clipboard_set_text(text: str, user32=None, kernel32=None, *, private: bool = True) -> bool:
+def _clipboard_set_text(text: str, user32=None, kernel32=None, *, private: bool = True, backup=None) -> bool:
     """将 Unicode 文本写入 Windows 剪贴板（UTF-16LE 含代理对，默认附带隐私标记防进历史/云同步）。"""
     if not IS_WINDOWS and user32 is None:
         return False
@@ -1379,12 +1372,19 @@ def _clipboard_set_text(text: str, user32=None, kernel32=None, *, private: bool 
     if not _clipboard_open_retry(u32):
         return False
     try:
+        if backup is not None:
+            if backup["truncated"] or (backup["skippedFormats"] and not backup["formats"]):
+                return False
+            if backup["sequenceNumber"] != clipboard_sequence_number(u32):
+                return False
         if not u32.EmptyClipboard():
             return False
         if not _clipboard_write_hglobal(u32, k32, CF_UNICODETEXT, raw):
             return False
         if private:
             _clipboard_write_privacy_markers(u32, k32)
+        if backup is not None:
+            backup["writtenSeq"] = clipboard_sequence_number(u32)
         return True
     except Exception:
         return False

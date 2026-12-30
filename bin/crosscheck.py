@@ -37,6 +37,7 @@ from pathlib import Path
 
 APP = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(APP))
+from loop.observability import get_logger
 sys.path.insert(0, str(APP / "bin"))
 
 # 三个视角。**每个都只问一个问题，而且只问契约**（不问"这个任务能不能做"）。
@@ -166,7 +167,7 @@ def main(argv=None) -> int:
     try:
         done = json.loads(done_p.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
-        print("✗ 契约读不出来：%s（%s）" % (done_p, e), file=sys.stderr, flush=True)
+        get_logger(__name__).error("✗ 契约读不出来：%s（%s）" % (done_p, e))
         return 2
 
     task = ""
@@ -227,7 +228,7 @@ def main(argv=None) -> int:
         (cd / "crosscheck.json").write_text(
             json.dumps(out, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     except OSError as e:
-        print("（结果没写成：%s）" % e, file=sys.stderr, flush=True)
+        get_logger(__name__).error("（结果没写成：%s）" % e)
 
     print("\n三问 → %s" % (cd / "crosscheck.json"))
     if bad:

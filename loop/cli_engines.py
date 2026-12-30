@@ -3696,7 +3696,7 @@ def run_cli_turn(
             )
             fc = adapter.classify_failure(
                 exit_code=rc,
-                stdout=(text_out if (rc != 0 and not state.errors and not stderr_lines) else ""),
+                stdout="",  # text_out contains parsed assistant replies, never a raw error stream.
                 stderr="\n".join(stderr_lines),
                 events=state.failure_events,
             )
@@ -3709,7 +3709,7 @@ def run_cli_turn(
         }
         metrics["failureCategory"] = fc.category.value
         metrics["retryable"] = bool(fc.retryable)
-        if eid == "workbuddy" and is_workbuddy_auth_error_text(err_msg + "\n" + text_out):
+        if eid == "workbuddy" and is_workbuddy_auth_error_text(err_msg):
             record_workbuddy_auth_failure(err_msg)
             invalidate_engine_probe_cache("workbuddy")
     elif eid == "workbuddy":

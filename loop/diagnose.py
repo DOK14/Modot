@@ -635,7 +635,8 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(r, ensure_ascii=False, indent=1))
         return 0 if r.get("ok") else 2
     if not r.get("ok"):
-        print("✗ %s" % r.get("error"), file=sys.stderr)
+        from .observability import get_logger
+        get_logger(__name__).error("✗ %s" % r.get("error"))
         return 2
     print(r["summary"])
     print()

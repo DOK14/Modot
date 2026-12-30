@@ -30,7 +30,7 @@ import uuid
 from pathlib import Path
 
 from .provider import Msg, Interrupted, ProviderError, assistant_tool_calls
-from . import compact as CP
+from . import compact as CP, observability
 from . import context as CTX
 from . import hooks as _HOOKS
 from . import snapshot as _SNAP
@@ -875,14 +875,9 @@ def run(task: str, provider, registry, verify, *,
     final = ""
     last_verify = None
 
-    # ★ 门禁。没传 policy 时**按默认档围住**，不再退回 trusted。
-    #   原来这里是 `Policy("trusted")`，理由是"兼容现有用例"——
-    #   但那意味着：谁忘了传 policy，谁就拿到了全开权限，而且看不出来。
-    #   一个默认值只有两种：要么拦住，要么等于没装门禁。
-    #   调用方要全开，请显式写 Policy("trusted") 并说明理由。
+    # 默认采用 workspace，trusted 必须由调用方显式指定。
     _pol = policy if policy is not None else Policy("workspace")
 
-    # ★ 快照模块要会话目录（存档就放在那儿）。不设 = 不存快照，安静跳过。
     try:
         _SNAP.init(getattr(session, "dir", None) if session is not None else None)
     except Exception:
@@ -900,8 +895,10 @@ def run(task: str, provider, registry, verify, *,
         finally:
             _TOOLS.reset_call(_permission_owner)
     _execution_attempt_id=uuid.uuid4().hex
+    recorder = observability.TraceRecorder.for_run(session, trace_path, _run_id)
 
     def rec(kind, **kw):
+        recorder.record(kind, kw)
         kw.setdefault("run_id", _run_id)
         if (kind == "say" and kw.get("roleSummary") and restart_pair
                 and kw.get("text", "").startswith(restart_pair[0].content.strip()[:20000])):
@@ -914,6 +911,8 @@ def run(task: str, provider, registry, verify, *,
             row.update(kw)
         actions.append(row)
         trace.append(row)
+        if kind == "llm":
+            _run_llm_events.append(row)
         return row
 
     from .completion_review import CompletionReview, ReviewLimit, actionable, closing_text
@@ -1144,10 +1143,16 @@ def run(task: str, provider, registry, verify, *,
             if atlas_rows:
                 receipt += '\n[atlas-turns]\n' + json.dumps(atlas_rows, ensure_ascii=False)
             if recovered_answer is None:
+                def stop_writeback():
+                    return stop_model() or bool(should_stop and should_stop())
+                can_request = st == 'success' and turns < _limit and not stop_writeback()
+                if can_request and (denied := _budget_denial(turns)):
+                    st, why, can_request = 'budget', denied, False
+                if can_request:
+                    recorder.next_turn(turns + 1)
                 final, extra = project_delivery.close_answer(provider, task, final, writeback_rows, receipt,
-                    can_request=st == 'success' and turns < _limit,
-                    stop=lambda: stop_model() or bool(should_stop and should_stop()), review=review, record=rec, turn=turns,
-                    preserve_draft=length_continued)
+                    can_request=can_request, stop=stop_writeback, review=review, record=rec, turn=turns,
+                    preserve_draft=length_continued or _budget_halted)
                 turns += extra
             else:
                 final, turns = recovered_answer['text'], recovered_answer.get('turn', turns)
@@ -1271,11 +1276,7 @@ def run(task: str, provider, registry, verify, *,
         return st, why, settlement
 
     def _done(st, turns, why=""):
-        """统一出口：先把状态存档，再走原来的 _finish。
-
-        存档放在这里而不是散在各处调用的地方 —— 五个出口漏一个，
-        那次中断就会「看起来跑完了，其实没存」，那是最难查的一类。
-        """
+        """统一在 _finish 前存档，避免中断出口遗漏检查点。"""
         nonlocal final, buffered_final
         if continuation and confirmation:
             # 确认请求被停止或失败时，保留断点正文，撤掉临时确认提示。
@@ -1725,7 +1726,7 @@ def run(task: str, provider, registry, verify, *,
                           "tool": registry.get(name)})
         return jobs
 
-    def _enforce_budgets(turn, *, pending_reply=None):
+    def _budget_denial(turn, *, pending_reply=None):
         """检查三级预算（会话 / 定时任务 / 子代理）；超限时发事件并强制人工审批，批准后抬升本轮水位，拒绝则干净停轮并保留已产出内容。"""
         nonlocal final, _budget_halted, _budget_breaches, _budget_approved_count
         if not _has_budgets:
@@ -1851,7 +1852,7 @@ def run(task: str, provider, registry, verify, *,
                 usage=p_usage,
                 sessionId=_session_id,
             )
-            return _done("budget", turn, why=why)
+            return why
         finally:
             _TOOLS.set_stop(_prev_stop)
 
@@ -1888,10 +1889,8 @@ def run(task: str, provider, registry, verify, *,
         #   已经发出去的模型调用收不回来，但还没发的那次可以省掉。
         if should_stop is not None and should_stop():
             return _done("paused", turn - 1, why="收到停止请求；状态已存档，可以 --resume 接着跑")
-        if _has_budgets:
-            budget_outcome = _enforce_budgets(max(0, turn - 1))
-            if budget_outcome is not None:
-                return budget_outcome
+        if denied := _budget_denial(max(0, turn - 1)):
+            return _done("budget", max(0, turn - 1), why=denied)
         if review and review.active:
             if review.timed_out():
                 return finish_review(turn - 1, 'deadline')
@@ -2088,25 +2087,12 @@ def run(task: str, provider, registry, verify, *,
         _u = getattr(reply, "usage", None) or {}
         _rs = getattr(reply, "reasoning", "") or ""
         if _u or _rs:
-            _cache_hit = _u.get("prompt_cache_hit_tokens")
-            if _cache_hit is None and isinstance(_u.get("prompt_tokens_details"), dict):
-                _cache_hit = _u["prompt_tokens_details"].get("cached_tokens")
-            if _cache_hit is None:
-                _cache_hit = _u.get("cache_read_input_tokens")
-            _cache_write = _u.get("prompt_cache_write_tokens")
-            if _cache_write is None and isinstance(_u.get("prompt_tokens_details"), dict):
-                _cache_write = _u["prompt_tokens_details"].get("cache_creation_tokens")
-            if _cache_write is None:
-                _cache_write = _u.get("cache_creation_input_tokens")
-            _llm_extra = {}
-            if _cache_write is not None:
-                _llm_extra["prompt_cache_write_tokens"] = _cache_write
-            _llm_row = rec("llm", turn=turn, model=_active_model(reply),
-                prompt_tokens=_u.get("prompt_tokens", _u.get("input_tokens")),
-                completion_tokens=_u.get("completion_tokens", _u.get("output_tokens")),
-                total_tokens=_u.get("total_tokens"),
-                prompt_cache_hit_tokens=_cache_hit,
-                prompt_cache_miss_tokens=_u.get("prompt_cache_miss_tokens"),
+            _llm_extra = _COST.auxiliary_fields(reply)
+            # Preserve the keys expected by consumers of the historical llm event.
+            for key in ("prompt_tokens", "completion_tokens", "total_tokens",
+                        "prompt_cache_hit_tokens", "prompt_cache_miss_tokens"):
+                _llm_extra.setdefault(key, None)
+            rec("llm", turn=turn, model=_active_model(reply),
                 # ★ 思考内容进事件流，界面才能「可见但折叠」（对齐 Codex 的 reasoning summary）。
                 #   截断到 3000 字：完整 reasoning 可能上万字，写进 events 会让文件爆掉，
                 #   而 Codex 显示的本来也是摘要不是全文。超了不静默——用 more 标出来。
@@ -2114,8 +2100,8 @@ def run(task: str, provider, registry, verify, *,
                 reasoning_more=len(_rs) > 3000,
                 reasoning_chars=len(_rs),
                 **_llm_extra)
-            _run_llm_events.append(_llm_row)
 
+    @recorder.model_request
     def _request_turn_reply(turn, call_msgs, schemas, public_stream):
         """Return a model reply, a run outcome, or a request to retry a malformed tool response."""
         try:
@@ -2153,6 +2139,7 @@ def run(task: str, provider, registry, verify, *,
                 return None, finish_review(turn, 'deadline'), False
             return None, _done("paused", turn - 1, why="模型调用期间收到停止请求"), False
 
+    @recorder.tool_job
     def _execute_tool_job(_j, *, turn, batch_wait, snapshots):
         """Run a job with its thread-local call identity and stop callback."""
         if _tool_cancel.is_set() or batch_wait.is_set() or stop_model():
@@ -2515,7 +2502,9 @@ def run(task: str, provider, registry, verify, *,
     rec('role_phase',attempt_id=_execution_attempt_id,role='executor',state='running',reason='执行循环已开始')
     _run_permission_token = _TOOLS.set_call(dict(runId=_run_id,sessionId=Path(session.dir).name,
         tool="__run__",cwd=str(_pol.root))) if getattr(session,"dir",None) else None
+    ledger_token = _COST.summary_ledger.set(_run_llm_events if _has_budgets else None)
     try:
+        recorder.begin()
         if project_owner and resume_msgs:
             saved = session.load()
             publication_run = getattr(session, "restart_run", None) or _run_id
@@ -2545,6 +2534,7 @@ def run(task: str, provider, registry, verify, *,
             rec("completion_review", status="resumed", reviewId=review.review_id, modelRequests=review.state["modelRequests"],
                 checkRequests=review.state["checkRequests"], expiresAt=review.state["expiresAt"])
         for turn in range(1, _limit + 1):
+            recorder.next_turn(turn)
             outcome = _check_turn_start(turn)
             if outcome is not None:
                 return outcome
@@ -2639,10 +2629,8 @@ def run(task: str, provider, registry, verify, *,
 
             # ── 要调工具 ──────────────────────────────
             if reply.wants_tool:
-                if _has_budgets:
-                    budget_outcome = _enforce_budgets(turn, pending_reply=reply)
-                    if budget_outcome is not None:
-                        return budget_outcome
+                if denied := _budget_denial(turn, pending_reply=reply):
+                    return _done("budget", turn, why=denied)
                 if (reply.text or "").strip():
                     _partial_texts.append(reply.text.strip())
                 _record_tool_prelude(reply, turn, audit_enabled=audit_enabled, record=rec,
@@ -2787,8 +2775,12 @@ def run(task: str, provider, registry, verify, *,
             return finish_review(turn, type(error).__name__)
         # 有些异常发生在进入轮次前，按原路径决定是否读取 turn。
         return _done(failure_status, turn if use_current_turn else 0, why=str(error))
+    except BaseException:
+        recorder.status = "error"
+        raise
     finally:
-        # 无论本轮正常结束、暂停、报错还是被停止，都立即清除残留的 Modot 模拟焦点标记并收口本轮临时 UAC 提权助手。
+        _COST.summary_ledger.reset(ledger_token)
+        recorder.close()
         try:
             from . import desktop_tools as _DT_CLEAN
             _DT_CLEAN.clear_focus(getattr(session, "dir", None))
