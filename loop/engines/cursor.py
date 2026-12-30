@@ -10,7 +10,7 @@ from typing import Any, Callable
 
 from .agy import prepare_workspace_json_overlay
 from .common import (
-    CRASH_EXIT_CODES, CliEngineAdapter, FailureCategory, FailureRule,
+    CRASH_EXIT_CODES, CliEngineAdapter, EngineCapabilities, FailureCategory, FailureRule,
     _DEFAULT_MODELS, _ce_attr, _classify_tool_kind,
     _human_tool_title, _run_quick_cmd, _unwrap_nested_tool_call,
     _wrap_windows_argv, failure_rule, ir_attention, ir_message, ir_session,
@@ -22,6 +22,16 @@ class CursorAdapter(CliEngineAdapter):
     """Cursor 官方 Agent CLI（`agent` / `cursor-agent`；支持无头 stream-json、.cursor/mcp.json 清理与 --list-models）。"""
 
     engine_id = "cursor"
+    ALIASES: tuple[str, ...] = ("cursor-agent", "cursor-cli")
+    capabilities: EngineCapabilities = EngineCapabilities(
+        protocol="stream_json",
+        supports_acp=False,
+        warm_pool_kind="none",
+        supports_quota_probe=False,
+        supports_account_switch=True,
+        prompt_delivery_style="stream_json",
+        terminal_event_style="stream_json_result",
+    )
     VERSION_ARGS: tuple[str, ...] = ("--version",)
     MIN_CLI_VERSION: tuple[int, ...] = (0, 1, 0)
     FAILURE_RULES: tuple[FailureRule, ...] = (

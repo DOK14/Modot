@@ -15,7 +15,7 @@ from typing import Any, Callable
 
 from .agy import _agy_workspace_lock, _ensure_git_info_exclude, prepare_workspace_json_overlay
 from .common import (
-    CRASH_EXIT_CODES, CliEngineAdapter, FailureCategory, FailureRule,
+    CRASH_EXIT_CODES, CliEngineAdapter, EngineCapabilities, FailureCategory, FailureRule,
     _DEFAULT_MODELS, _ce_attr, _classify_tool_kind,
     _format_reset_countdown, _human_tool_title, _norm_dir, _run_quick_cmd,
     _unwrap_nested_tool_call, _wrap_windows_argv, failure_rule, ir_attention,
@@ -50,6 +50,16 @@ class GrokAdapter(CliEngineAdapter):
     """xAI 官方 Grok Build CLI（`grok -p --output-format stream-json --include-partial-messages` + `grok usage --json` + `grok whoami --format json`）。"""
 
     engine_id = "grok"
+    capabilities: EngineCapabilities = EngineCapabilities(
+        protocol="stream_json",
+        supports_acp=False,
+        warm_pool_kind="none",
+        supports_quota_probe=True,
+        supports_account_switch=True,
+        prompt_delivery_style="grok",
+        terminal_event_style="end_or_result",
+        fast_session_count_mode="skip",
+    )
     VERSION_ARGS: tuple[str, ...] = ("--version",)
     MIN_CLI_VERSION: tuple[int, ...] = (0, 2, 0)
     FAILURE_RULES: tuple[FailureRule, ...] = (

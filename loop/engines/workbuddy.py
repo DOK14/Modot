@@ -15,8 +15,9 @@ import time
 import uuid
 from typing import Any, Callable
 
+from .acp_base import AcpEngineAdapter, AcpEngineSpec, EngineCapabilities
 from .common import (
-    CRASH_EXIT_CODES, CliEngineAdapter, FailureCategory, FailureRule,
+    CRASH_EXIT_CODES, FailureCategory, FailureRule,
     _DEFAULT_MODELS, _PROBE_CACHE, _PROBE_CACHE_LOCK,
     _ce_attr, _classify_tool_kind, _human_tool_title, _norm_dir,
     _wrap_windows_argv, failure_rule, ir_attention, ir_message, ir_session,
@@ -211,10 +212,46 @@ def format_workbuddy_error(raw_text: str, errors_info: Any = None) -> tuple[str,
     cleaned = str(raw_text or "").strip()
     return (cleaned or "WorkBuddy 执行失败"), False
 
-class WorkBuddyAdapter(CliEngineAdapter):
-    """Tencent WorkBuddy 官方底层 CLI（`@tencent-ai/codebuddy-code` / `codebuddy`）。"""
+class WorkBuddyAdapter(AcpEngineAdapter):
+    """Tencent WorkBuddy 官方底层 CLI（基于统一 ACP-First 适配器 + stream-json 兼容回退）。"""
 
     engine_id = "workbuddy"
+    ALIASES: tuple[str, ...] = ("codebuddy", "cbc")
+    ACP_SPEC: AcpEngineSpec = AcpEngineSpec(
+        acp_args=("--acp", "--permission-mode", "default"),
+        list_sessions_source_tag="workbuddy_acp",
+        step_title_prefix="WorkBuddy · ",
+        model_selection_mode="session_set_model",
+        auth_probe_mode="local_state",
+        mcp_injection_mode="temp_mcp_config",
+        mcp_temp_file_prefix="modot-wb-acp-mcp-",
+        mcp_allowed_tools_arg="mcp__modot__*",
+        add_dir_flag="--add-dir",
+        add_worktree_common_git_dir=False,
+        supports_warm_pool=True,
+        supports_approval_turn=True,
+        supports_session_list=False,
+        legacy_fallback_supported=True,
+    )
+    capabilities: EngineCapabilities = EngineCapabilities(
+        protocol="acp",
+        supports_acp=True,
+        acp_fallback_to_legacy=True,
+        supports_acp_approval_turn=True,
+        acp_turn_permission_modes=("ask",),
+        warm_pool_kind="stream_json",
+        warm_pool_env_prefix="MODOT_WORKBUDDY_WARM",
+        warm_pool_mcp_fingerprint=True,
+        warm_pool_refresh_mcp_token=False,
+        supports_quota_probe=False,
+        supports_account_switch=True,
+        prompt_delivery_style="acp",
+        terminal_event_style="stream_json_result",
+        check_auth_error_on_stream_line=True,
+        has_session_mcp_overlay=False,
+        supports_permission_mode_sync=True,
+        refresh_auth_on_cache_hit=True,
+    )
     VERSION_ARGS: tuple[str, ...] = ("--version",)
     MIN_CLI_VERSION: tuple[int, ...] = (0, 2, 0)
     FAILURE_RULES: tuple[FailureRule, ...] = (
@@ -375,7 +412,41 @@ class WorkBuddyAdapter(CliEngineAdapter):
         # 通过 stdin 传入 prompt，彻底避免 Windows cmd.exe 包装 codebuddy.cmd 时在首个换行处截断多行提示词
         return _wrap_windows_argv(argv), prompt
 
-    def _parse_json(self, obj: dict[str, Any]) -> list[dict[str, Any]]:
+    def is_auth_error_text(self, text: str, errors_info: Any = None) -> bool:
+        return is_workbuddy_auth_error_text(text, errors_info)
+
+    def format_auth_failure_message(self, err_msg: str, errors_info: Any = None) -> str | None:
+        return WORKBUDDY_AUTH_EXPIRED_MESSAGE if is_workbuddy_auth_error_text(err_msg, errors_info) else None
+
+    def record_auth_failure(self, err_msg: str) -> None:
+        record_workbuddy_auth_failure(err_msg)
+
+    def clear_auth_failure(self) -> None:
+        clear_workbuddy_auth_failure()
+
+    def auth_launch_banner(self, action: str) -> list[str]:
+        if action == "logout":
+            return [
+                "=== Modot · WorkBuddy / CodeBuddy CLI 官方退出指引 ===",
+                "进入交互界面后，请直接输入 /logout 并回车完成退出。",
+                "完成后关闭此窗口回到 Modot 即可。",
+            ]
+        return [
+            "=== Modot · WorkBuddy / CodeBuddy CLI 官方登录指引 ===",
+            "CodeBuddy CLI 使用交互式斜杠命令登录：",
+            "  1) 若此前提示 401 登录过期：请先输入 /logout 并回车，再输入 /login 并回车；",
+            "  2) 若首次登录：进入界面后直接输入 /login 并回车并在浏览器完成授权。",
+            "完成后关闭此窗口回到 Modot，状态将自动同步为「已登录」。",
+        ]
+
+    def auth_launch_notice(self, action: str) -> str:
+        return (
+            "已在独立终端打开 WorkBuddy / CodeBuddy CLI；请在终端输入 /logout 并回车退出。"
+            if action == "logout"
+            else "已在独立终端打开 WorkBuddy / CodeBuddy CLI；若此前遇 401 失效，请先输入 /logout 再输入 /login 完成重新授权。"
+        )
+
+    def _parse_legacy_json(self, obj: dict[str, Any]) -> list[dict[str, Any]]:
         # CodeBuddy stream-json 与 Claude Code 流式格式兼容；普通文本行在基类已作为 message 处理
         etype = str(obj.get("type") or obj.get("event") or "").lower()
         events: list[dict[str, Any]] = []

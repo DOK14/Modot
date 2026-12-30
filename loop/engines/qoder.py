@@ -9,7 +9,7 @@ from typing import Any, Callable
 
 from .agy import prepare_workspace_json_overlay
 from .common import (
-    CRASH_EXIT_CODES, CliEngineAdapter, FailureCategory, FailureRule,
+    CRASH_EXIT_CODES, CliEngineAdapter, EngineCapabilities, FailureCategory, FailureRule,
     _DEFAULT_MODELS, _classify_tool_kind, _human_tool_title,
     _wrap_windows_argv, failure_rule, ir_attention, ir_message, ir_session,
     ir_step, ir_thought, ir_usage,
@@ -20,6 +20,16 @@ class QoderAdapter(CliEngineAdapter):
     """阿里官方 Qoder CLI（`qodercli`；支持无头 stream-json、efficient/performance/ultimate 档位、--resume 与 `.mcp.json` 临时 MCP 注入）。"""
 
     engine_id = "qoder"
+    ALIASES: tuple[str, ...] = ("qodercli", "iflow")
+    capabilities: EngineCapabilities = EngineCapabilities(
+        protocol="stream_json",
+        supports_acp=False,
+        warm_pool_kind="none",
+        supports_quota_probe=False,
+        supports_account_switch=True,
+        prompt_delivery_style="stream_json",
+        terminal_event_style="stream_json_result",
+    )
     VERSION_ARGS: tuple[str, ...] = ("--version",)
     MIN_CLI_VERSION: tuple[int, ...] = (0, 1, 0)
     FAILURE_RULES: tuple[FailureRule, ...] = (

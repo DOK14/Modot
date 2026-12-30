@@ -10,7 +10,7 @@ import uuid
 from typing import Any, Callable
 
 from .common import (
-    CRASH_EXIT_CODES, CliEngineAdapter, FailureCategory, FailureRule,
+    CRASH_EXIT_CODES, CliEngineAdapter, EngineCapabilities, FailureCategory, FailureRule,
     _DEFAULT_MODELS, _ce_attr, _classify_tool_kind,
     _human_tool_title, _run_quick_cmd, _wrap_windows_argv, failure_rule,
     ir_attention, ir_message, ir_session, ir_step, ir_thought, ir_usage,
@@ -23,6 +23,19 @@ class ClaudeAdapter(CliEngineAdapter):
     """Anthropic 官方 Claude Code CLI（支持流式思考、--effort、--strict-mcp-config、--resume 与常驻暖池）。"""
 
     engine_id = "claude"
+    ALIASES: tuple[str, ...] = ("claude-code", "claudecode")
+    capabilities: EngineCapabilities = EngineCapabilities(
+        protocol="stream_json",
+        supports_acp=False,
+        warm_pool_kind="stream_json",
+        warm_pool_env_prefix="MODOT_CLAUDE_WARM",
+        warm_pool_mcp_fingerprint=True,
+        supports_quota_probe=False,
+        supports_account_switch=True,
+        prompt_delivery_style="stream_json",
+        terminal_event_style="stream_json_result",
+        supports_permission_mode_sync=True,
+    )
     VERSION_ARGS: tuple[str, ...] = ("--version",)
     MIN_CLI_VERSION: tuple[int, ...] = (0, 2, 0)
     FAILURE_RULES: tuple[FailureRule, ...] = (

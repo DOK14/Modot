@@ -17,33 +17,26 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 import queue
 import subprocess
-import tempfile
+import sys
 import threading
 import time
-import uuid
 from typing import Any, Callable
 
-from .agy import _prepare_agy_workspace_mcp, overlay_wait_controls, OverlayWaitStopped
+from .acp_base import AcpEngineAdapter, translate_acp_update_to_ir
+from .agy import overlay_wait_controls, OverlayWaitStopped
 from .approval_bridge import is_modot_mcp_tool_name, request_cli_tool_approval
 from .common import (
     IS_WINDOWS,
     _CREATE_NO_WINDOW,
-    _classify_tool_kind,
-    _human_tool_title,
     _is_async_background_tool,
     _is_wait_capable_tool,
     _normalize_tool_name,
-    _wrap_windows_argv,
     ensure_subprocess_env,
     ir_attention,
-    ir_message,
     ir_session,
-    ir_step,
-    ir_thought,
     ir_usage,
 )
 from .workspace_diff import _kill_process_tree
@@ -51,6 +44,21 @@ from .workspace_diff import _kill_process_tree
 _ACP_INIT_TIMEOUT_SEC = 18.0
 _ACP_SESSION_TIMEOUT_SEC = 20.0
 _ACP_SET_MODEL_TIMEOUT_SEC = 6.0
+
+
+def _resolve_acp_adapter(engine_id: str, adapter: Any = None) -> AcpEngineAdapter | None:
+    if isinstance(adapter, AcpEngineAdapter):
+        return adapter
+    eid = str(engine_id or "").strip().lower()
+    mod = sys.modules.get("loop.cli_engines")
+    if mod is None:
+        from .. import cli_engines as mod  # type: ignore[assignment]
+    cls_map = getattr(mod, "_ADAPTER_CLASSES", None)
+    if isinstance(cls_map, dict) and eid in cls_map:
+        inst = cls_map[eid]()
+        if isinstance(inst, AcpEngineAdapter):
+            return inst
+    return None
 
 
 def _build_acp_argv(
@@ -63,72 +71,21 @@ def _build_acp_argv(
     temp_files: list[Path],
     cleanup_hooks: list[Callable[[], None]],
     extra_read_dirs: list[str] | None,
+    adapter: Any = None,
 ) -> tuple[list[str], list[dict[str, Any]]]:
-    """构造 AGY / WorkBuddy 的 ACP stdio 启动参数与可选 `session/new` mcpServers 列表。"""
-    eid = str(engine_id or "").strip().lower()
-    mcp_servers_param: list[dict[str, Any]] = []
-
-    if eid == "agy":
-        argv = [
-            exe_path, "acp",
-            "--app-data-dir", "antigravity",
-            "--sandbox",
-            "--disable-telemetry",
-            "--log-file", os.devnull,
-        ]
-        if mcp_bridge_cmd and cwd:
-            hook = _prepare_agy_workspace_mcp(cwd, mcp_bridge_cmd, mcp_bridge_env)
-            if hook is not None:
-                cleanup_hooks.append(hook)
-        if cwd:
-            try:
-                git_ptr = Path(cwd) / ".git"
-                if git_ptr.is_file():
-                    raw_ptr = git_ptr.read_text(encoding="utf-8", errors="replace").strip()
-                    if raw_ptr.lower().startswith("gitdir:"):
-                        gd_raw = raw_ptr.split(":", 1)[1].strip()
-                        gd_path = Path(gd_raw) if Path(gd_raw).is_absolute() else (Path(cwd) / gd_raw)
-                        gd_resolved = gd_path.resolve()
-                        common_git = gd_resolved.parent.parent if gd_resolved.parent.name == "worktrees" else gd_resolved
-                        if common_git.is_dir():
-                            argv.extend(["--add-dir", str(common_git)])
-            except OSError:
-                pass
-        for extra_d in (extra_read_dirs or ()):
-            try:
-                ed_path = Path(extra_d).resolve()
-                if ed_path.is_dir():
-                    argv.extend(["--add-dir", str(ed_path)])
-            except OSError:
-                pass
-        return _wrap_windows_argv(argv), mcp_servers_param
-
-    if eid == "workbuddy":
-        argv = [exe_path, "--acp", "--permission-mode", "default"]
-        if mcp_bridge_cmd:
-            mcp_cfg = {
-                "mcpServers": {
-                    "modot": {
-                        "command": mcp_bridge_cmd[0],
-                        "args": list(mcp_bridge_cmd[1:]),
-                        "env": dict(mcp_bridge_env or {}),
-                    }
-                }
-            }
-            tf = Path(tempfile.gettempdir()) / f"modot-wb-acp-mcp-{uuid.uuid4().hex[:12]}.json"
-            tf.write_text(json.dumps(mcp_cfg, ensure_ascii=False), encoding="utf-8")
-            temp_files.append(tf)
-            argv.extend(["--mcp-config", str(tf), "--strict-mcp-config", "--allowedTools", "mcp__modot__*"])
-        for extra_d in (extra_read_dirs or ()):
-            try:
-                ed_path = Path(extra_d).resolve()
-                if ed_path.is_dir():
-                    argv.extend(["--add-dir", str(ed_path)])
-            except OSError:
-                pass
-        return _wrap_windows_argv(argv), mcp_servers_param
-
-    raise ValueError(f"Unsupported ACP engine: {engine_id}")
+    """Build declarative ACP stdio launch argv & mcpServers via the engine's `AcpEngineAdapter`."""
+    acp_adp = _resolve_acp_adapter(engine_id, adapter)
+    if acp_adp is None:
+        raise ValueError(f"Unsupported ACP engine: {engine_id}")
+    return acp_adp.build_acp_command(
+        exe_path,
+        cwd=cwd,
+        mcp_bridge_cmd=mcp_bridge_cmd,
+        mcp_bridge_env=mcp_bridge_env,
+        temp_files=temp_files,
+        cleanup_hooks=cleanup_hooks,
+        extra_read_dirs=extra_read_dirs,
+    )
 
 
 def _resolve_acp_model_selection(requested_model: str, session_result: dict[str, Any]) -> dict[str, Any]:
@@ -348,109 +305,19 @@ def _emit_ir_to_state(state: Any, ev: dict[str, Any]) -> None:
             pass
 
 
-def _translate_acp_update_to_ir(engine_id: str, msg: dict[str, Any], seen_tool_args: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+def _translate_acp_update_to_ir(
+    engine_id: str,
+    msg: dict[str, Any],
+    seen_tool_args: dict[str, dict[str, Any]],
+    *,
+    prefix: str = "",
+) -> list[dict[str, Any]]:
     """将 ACP `session/update` 通知映射为标准 Modot `ir_*` 事件。"""
-    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
-    upd = params.get("update") if isinstance(params.get("update"), dict) else params
-    utype = str(upd.get("sessionUpdate") or upd.get("type") or "").strip().lower()
-    prefix = "AGY · " if engine_id == "agy" else ("WorkBuddy · " if engine_id == "workbuddy" else f"{engine_id} · ")
-
-    if utype in {"agent_thought_chunk", "thought", "reasoning"}:
-        content = upd.get("content")
-        txt = content.get("text") if isinstance(content, dict) else (upd.get("text") or "")
-        if txt:
-            return [ir_thought(str(txt), delta=(utype == "agent_thought_chunk"))]
-        return []
-
-    if utype in {"agent_message_chunk", "message", "text"}:
-        content = upd.get("content")
-        txt = content.get("text") if isinstance(content, dict) else (upd.get("text") or "")
-        mid = str(upd.get("messageId") or upd.get("message_id") or upd.get("itemId") or "").strip()
-        if txt:
-            return [ir_message(
-                str(txt),
-                delta=True,
-                message_id=mid,
-                mode="delta",
-                completed=False if mid else None,
-                stage=utype,
-            )]
-        return []
-
-    if utype in {"tool_call", "tool_call_update"}:
-        tid = str(upd.get("toolCallId") or upd.get("id") or "").strip()
-        meta = upd.get("_meta") if isinstance(upd.get("_meta"), dict) else {}
-        raw_in = upd.get("rawInput") if isinstance(upd.get("rawInput"), dict) else (
-            upd.get("args") if isinstance(upd.get("args"), dict) else None
-        )
-        tname = str(upd.get("name") or meta.get("codebuddy.ai/toolName") or "").strip()
-        if tid:
-            prev = seen_tool_args.setdefault(tid, {})
-            if tname:
-                prev["tool"] = tname
-            if raw_in:
-                prev["args"] = raw_in
-            if upd.get("title"):
-                prev["title"] = str(upd["title"])
-            tname = tname or prev.get("tool") or "tool"
-            raw_in = raw_in or prev.get("args")
-
-        raw_status = str(upd.get("status") or "").strip().lower()
-        if not raw_status:
-            # WorkBuddy 流式拼参期间会发无 status 的增量 tool_call_update，避免刷屏重复 step
-            return []
-        if raw_status in {"completed", "done", "success"}:
-            st_state, ok_flag = "completed", True
-        elif raw_status in {"failed", "error", "cancelled", "denied"}:
-            st_state, ok_flag = "failed", False
-        else:
-            st_state, ok_flag = "running", True
-
-        detail = ""
-        raw_out = upd.get("rawOutput")
-        if isinstance(raw_out, dict) and isinstance(raw_out.get("text"), str):
-            detail = raw_out["text"][:4000]
-        elif isinstance(raw_out, (dict, list)):
-            detail = json.dumps(raw_out, ensure_ascii=False)[:4000]
-        elif isinstance(raw_out, str):
-            detail = raw_out[:4000]
-        elif isinstance(upd.get("content"), list):
-            parts: list[str] = []
-            for blk in upd["content"]:
-                if isinstance(blk, dict):
-                    inner = blk.get("content") if isinstance(blk.get("content"), dict) else blk
-                    if isinstance(inner.get("text"), str):
-                        parts.append(inner["text"])
-            if parts:
-                detail = "\n".join(parts)[:4000]
-        if not detail and raw_in:
-            detail = json.dumps(raw_in, ensure_ascii=False)[:1500]
-
-        eff_title = _human_tool_title(tname or "tool", raw_in if isinstance(raw_in, dict) else None, prefix=prefix)
-        return [ir_step(
-            eff_title,
-            kind=_classify_tool_kind(tname or str(upd.get("kind") or "tool")),
-            state=st_state,
-            detail=detail,
-            step_id=tid,
-            ok=ok_flag,
-            tool=tname or "tool",
-            args=raw_in if isinstance(raw_in, dict) else None,
-        )]
-
-    if utype in {"usage", "usage_update"}:
-        used = int(upd.get("used") or upd.get("inputTokens") or 0)
-        size = int(upd.get("size") or 0)
-        if used > 0 or upd.get("outputTokens"):
-            return [ir_usage(
-                input_tokens=used,
-                output_tokens=int(upd.get("outputTokens") or 0),
-                cached_tokens=int(upd.get("cachedInputTokens") or upd.get("cachedReadTokens") or 0),
-                reasoning_tokens=int(upd.get("reasoningTokens") or upd.get("thoughtTokens") or 0),
-                context_window=size,
-                is_step_snapshot=True,
-            )]
-    return []
+    eff_prefix = prefix
+    if not eff_prefix:
+        acp_adp = _resolve_acp_adapter(engine_id)
+        eff_prefix = acp_adp.acp_step_prefix() if acp_adp is not None else f"{engine_id} · "
+    return translate_acp_update_to_ir(msg, prefix=eff_prefix, seen_tool_args=seen_tool_args)
 
 
 def run_acp_approval_turn(
@@ -472,6 +339,7 @@ def run_acp_approval_turn(
     idle_limit: float,
     wait_limit: float,
     wall_limit: float,
+    adapter: Any = None,
 ) -> dict[str, Any] | None:
     """在「请求批准（`ask`）」档位下通过官方 ACP 协议执行单轮任务并桥接 Modot 审批卡。
 
@@ -484,6 +352,8 @@ def run_acp_approval_turn(
     stderr_lines: list[str] = []
     t_out: threading.Thread | None = None
     t_err: threading.Thread | None = None
+    acp_adp = _resolve_acp_adapter(engine_id, adapter)
+    step_prefix = acp_adp.acp_step_prefix() if acp_adp is not None else f"{engine_id} · "
 
     def _close_pipe(pipe) -> None:
         try:
@@ -502,22 +372,26 @@ def run_acp_approval_turn(
                 temp_files=temp_files,
                 cleanup_hooks=cleanup_hooks,
                 extra_read_dirs=extra_read_dirs,
+                adapter=acp_adp,
             )
         env = ensure_subprocess_env(exe, extra_env={"MODOT_CONVERSATION_ID": conversation_id})
-        proc = subprocess.Popen(
-            argv,
-            cwd=cwd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            env=env,
-            start_new_session=(not IS_WINDOWS),
-            creationflags=_CREATE_NO_WINDOW,
-        )
+        try:
+            proc = subprocess.Popen(
+                argv,
+                cwd=cwd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                env=env,
+                start_new_session=(not IS_WINDOWS),
+                creationflags=_CREATE_NO_WINDOW,
+            )
+        except OSError:
+            return None
 
         msg_q: queue.Queue[dict[str, Any] | None] = queue.Queue()
         write_lock = threading.Lock()
@@ -937,7 +811,7 @@ def run_acp_approval_turn(
 
             # Notifications (session/update)
             if msg.get("method") == "session/update":
-                for ev in _translate_acp_update_to_ir(engine_id, msg, seen_tool_args):
+                for ev in _translate_acp_update_to_ir(engine_id, msg, seen_tool_args, prefix=step_prefix):
                     _emit_ir_to_state(state, ev)
 
         cancel_ev.set()

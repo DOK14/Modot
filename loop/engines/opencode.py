@@ -9,7 +9,7 @@ import re
 from typing import Any, Callable
 
 from .common import (
-    CRASH_EXIT_CODES, CliEngineAdapter, FailureCategory, FailureRule,
+    CRASH_EXIT_CODES, CliEngineAdapter, EngineCapabilities, FailureCategory, FailureRule,
     _DEFAULT_MODELS, _ce_attr, _classify_tool_kind,
     _human_tool_title, _run_quick_cmd, _wrap_windows_argv, failure_rule,
     ir_attention, ir_message, ir_session, ir_step, ir_thought, ir_usage,
@@ -22,6 +22,15 @@ class OpenCodeAdapter(CliEngineAdapter):
     """开源模型无关 OpenCode CLI（`opencode`；通过 `OPENCODE_CONFIG_CONTENT` 无文件污染注入 Modot MCP 与权限策略）。"""
 
     engine_id = "opencode"
+    capabilities: EngineCapabilities = EngineCapabilities(
+        protocol="cli_oneshot",
+        supports_acp=False,
+        warm_pool_kind="none",
+        supports_quota_probe=False,
+        supports_account_switch=True,
+        prompt_delivery_style="generic",
+        terminal_event_style="generic_result",
+    )
     VERSION_ARGS: tuple[str, ...] = ("--version",)
     MIN_CLI_VERSION: tuple[int, ...] = (0, 1, 0)
     FAILURE_RULES: tuple[FailureRule, ...] = (
