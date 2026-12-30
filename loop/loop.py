@@ -58,6 +58,8 @@ def tool_prelude(text, calls):
         operations.append("读取相关资料")
     if "ask_human" in names:
         operations.append("请你确认下一步")
+    if names & {"update_plan", "get_plan"}:
+        operations.append("更新执行计划")
     return "接下来会" + ("、".join(operations) or f"执行这批工具操作（{len(calls)} 项）") + "。"
 
 
@@ -572,34 +574,21 @@ def _record_tool_result(job, result, *, session, turn, elapsed_ms, snapshot_id,
 
         tool_output = fallback_value(tool_output, error, facts_only=True)
         payload = json.dumps(tool_output, ensure_ascii=False)
-    summary = str(tool_output.get("summary") or "") if is_object else ""
+    summary = tool_output.get("summary") if is_object and isinstance(tool_output.get("summary"), str) else ""
+    if not summary and name in {"update_plan", "get_plan"} and is_object:
+        from . import plan_todo as _PLAN
+        summary = _PLAN.describe_plan_result(name, tool_output)
     if not summary:
         try:
             summary = describe(name, args)
         except Exception:
             summary = ""
-    background_desktop = (
-        name in {"desktop_wait", "desktop_request_input"}
-        and is_object and result.get("background") is True
-    )
-    background = (
-        (
-            name in {"run_project_check", "run_project_shell"}
-            and check_pending(result) and not check_reused(result)
-        )
-        or background_desktop
-    )
-    state = None
-    if background_desktop:
-        state = "running"
-    elif background:
-        state = "unknown" if result["execution"]["state"] == "unknown" else "running"
+    background_desktop = name in {"desktop_wait", "desktop_request_input"} and is_object and result.get("background") is True
+    background = background_desktop or (name in {"run_project_check", "run_project_shell"} and check_pending(result) and not check_reused(result))
+    state = "running" if background_desktop else (("unknown" if result["execution"]["state"] == "unknown" else "running") if background else None)
     ok = bool(result.get("ok")) if is_object else None
     path = (tool_output.get("path") or tool_output.get("written") or tool_output.get("edited")) if is_object else None
-    diff = (
-        {"add": result.get("diff_add"), "del": result.get("diff_del"), "file": diff_file}
-        if diff_file else None
-    )
+    diff = {"add": result.get("diff_add"), "del": result.get("diff_del"), "file": diff_file} if diff_file else None
     desktop_meta = None
     if isinstance(name, str) and name.startswith("desktop_") and is_object:
         from . import desktop_tools as _DESKTOP_TOOLS
@@ -916,7 +905,9 @@ def run(task: str, provider, registry, verify, *,
         return row
 
     from .completion_review import CompletionReview, ReviewLimit, actionable, closing_text
-    from . import cost as _COST, project_delivery, project_task_view
+    from . import cost as _COST, plan_todo as _PLAN, project_delivery, project_task_view
+    _plan_turn = [0]
+    registry = _PLAN.bind_plan_tools(registry, session, emit=rec, run_id=_run_id, turn_getter=lambda: _plan_turn[0])
     project_owner = Path(session.dir).name if executor_only and execution_core and session else None
     usage_start_offset = 0 if resume_msgs else int(getattr(session, "_size", 0) or 0)
     _session_id = Path(session.dir).name if getattr(session, "dir", None) else ""
@@ -2534,6 +2525,7 @@ def run(task: str, provider, registry, verify, *,
             rec("completion_review", status="resumed", reviewId=review.review_id, modelRequests=review.state["modelRequests"],
                 checkRequests=review.state["checkRequests"], expiresAt=review.state["expiresAt"])
         for turn in range(1, _limit + 1):
+            _plan_turn[0] = turn
             recorder.next_turn(turn)
             outcome = _check_turn_start(turn)
             if outcome is not None:

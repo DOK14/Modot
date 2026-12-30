@@ -57,17 +57,8 @@ import {executorBody,executorConfig,needsExecutor} from "./executorEntry";
 import "./conversation-composer.css";
 import "./conversation-record.css";
 import { appendDraftText, type DraftTarget, type PendingHandoff, type WriteActiveDraft } from "./ToolHandoff";
-import type {
-  Attachment,
-  Conversation,
-  ConversationScope,
-  EngineBinding,
-  RestorationPlan,
-  EvidenceAction,
-  ExecutionView,
-  ExecutionConfig,
-  Delegation,
-} from "./generated";
+import type { Attachment, Conversation, ConversationScope, EngineBinding, RestorationPlan, EvidenceAction, ExecutionView, ExecutionConfig, Delegation } from "./generated";
+import { ConversationExportMenu } from "./ConversationExportMenu";
 import { engineBadgeMeta, launchCliOfficialAuth, scheduleCliAuthRefreshOnFocus, setConversationEngine, toggleConversationTakeover } from "./cliEnginesApi";
 import { VoiceDictationButton, mergeDictationTranscript } from "./VoiceDictationButton";
 import { FirstRunOnboardingModal } from "./FirstRunOnboardingModal";
@@ -2284,6 +2275,7 @@ export function AgentHome({ onWorkbench, onOpenWorkroomFile, handoff, onHandoffH
   }, [conversationVisible, selected, visibleTab]);
   const bar=<>
     {models.data?.error&&<button className="pill warn" onClick={openSettings}>{t("模型连接异常")}</button>}<span className="spacer"/>
+    <ConversationExportMenu sessionId={selected} lang={locale} disabled={!selected || !!thread?.subtaskOf} />
     <SideToolbar key={selected} state={side} disabled={!selected || !!thread?.subtaskOf} trigger={newTabButton}
       projectName={codeResources.length === 1 ? codeResources[0].name : codeResources.length ? thread?.projectName || "多个工作区" : "未关联工作区"}
       summary={changeSummary.data} summaryUnavailable={!!changeSummary.error || !availableScope || !codeResources.length}

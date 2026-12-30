@@ -111,6 +111,7 @@ from loop import runtime as RT
 from loop import isolate as ISO
 from loop import operations as OPS
 from loop import outbound_events as OE
+from loop import scoped_auth as SA
 from loop import win_efficiency
 from loop.core_runtime import command as core_command
 from loop.filelock import atomic_json, FileLock, read_text
@@ -1203,7 +1204,7 @@ TOKEN = ""            # 进程内一份；main() 里定，别在每次请求时�
 
 def load_token(mint: bool = True) -> tuple[str, str]:
     """定这把钥匙：(token, 来源)。来源写进启动日志，别让人猜"到底认哪一把"。"""
-    env = (os.environ.get("HARNESS_TOKEN") or "").strip()
+    env = (os.environ.get("HARNESS_TOKEN") or os.environ.get("HARNESS_AUTH_TOKEN") or "").strip()
     if env:
         return env, "环境变量 HARNESS_TOKEN"
     try:
@@ -2583,12 +2584,7 @@ class H(BaseHTTPRequestHandler):
     server_version = "harness/0.1"
 
     def _cors(self):
-        # ★ CORS 这里**不是**安全边界，别再指望它（2026-10-26 加鉴权时想清楚的）：
-        #   界面是 `file://` 打开的，它的 Origin 是 `null`；而任意一个沙箱 iframe 也是 `null` ——
-        #   按来源白名单放行等于把 `null` 放行，谁都进得来。
-        #   真正的边界是下面那把钥匙：**没有 token 的请求一律 401**，
-        #   而 token 在数据目录里，网页读不到。
-        #   这里保留 `*` 只是为了让 file:// 的界面读得到响应体。
+        # CORS 仅用于 file:// 界面读取响应体；真正边界是下面的鉴权令牌。
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Headers",
                          "Content-Type, X-Harness-Token, Authorization, X-Request-ID, X-Harness-Client-Version, Range, Last-Event-ID")
@@ -2604,35 +2600,29 @@ class H(BaseHTTPRequestHandler):
             return a[7:].strip()
         return ""
 
-    # 受控工具桥和桌面用户入口分别验证各自的原身份。
+    # 受控工具桥、桌面根钥匙与分层作用域令牌统一在此验证身份。
     def _authed(self) -> bool:
+        self._principal = None
         req_path = urllib.parse.urlparse(self.path).path.rstrip("/")
-        if req_path == "/api/agent-tools":
-            from loop import agent_gateway
-            return self.command == "POST" and bool(agent_gateway.authorize(self.headers.get("X-Harness-Agent-Token"), sys.modules[__name__]))
-        if req_path in (
-            "/api/v2/cli-engines/mcp-call",
-            "/api/v2/cli-engines/warm-turn",
-            "/api/v2/cli-engines/warm-attach",
-            "/api/v2/cli-engines/warm-status",
-            "/api/v2/cli-engines/warm-stop",
-        ):
-            if self.command != "POST":
-                return False
-            from loop import cli_engines as _ce
-            auth_ctx = _ce.authorize_mcp_token(self.headers.get("X-Modot-Mcp-Token") or "")
-            if auth_ctx is None:
-                return False
-            self._mcp_auth = auth_ctx
-            return True
+        internal = SA.authorize_internal_route(self, req_path, sys.modules[__name__])
+        if internal is not None:
+            return internal
         import hmac
-        got = self._key()
-        want = TOKEN
+        got, want = self._key(), TOKEN
         if not want or not got:
             return False
-        # ★ 常数时间比较：`==` 会按第一个不同的字节提前返回，
-        #   本机场景下这不重要，但这条规矩写下来就不用每次重新想一遍。
-        return hmac.compare_digest(got, want)
+        if hmac.compare_digest(got, want):
+            self._principal = SA.root_principal()
+            return True
+        self._principal = SA.authenticate_token(got, want, data_root=P.data_root())
+        return self._principal is not None
+
+    def _check_scope(self, path: str, q=None, body=None) -> bool:
+        denied = SA.authorize_request(getattr(self, "_principal", None), self.command, path, query=q, body=body, data_root=P.data_root())
+        if denied is not None:
+            self._json(denied[1], denied[0])
+            return False
+        return True
 
     def _deny(self):
         """401。故意不回"钥匙错了"还是"没带钥匙"—— 那是给猜的人送信息。"""
@@ -2692,9 +2682,13 @@ class H(BaseHTTPRequestHandler):
         if not self._authed():
             self.close_connection = True
             return self._deny()
+        if not self._check_scope(path, q):
+            return
         if _is_shutting_down(getattr(self, "server", None)):
             self.close_connection = True
             return self._json({"ok": False, "code": "server_shutting_down", "error": "服务正在关闭，未接受新请求"}, 503)
+        if SA.dispatch_delete(self, path, q, P.data_root()):
+            return
         if path == "/api/v2/events/callbacks" or path.startswith("/api/v2/events/callbacks/"):
             return self._delete_event_callback(path, q)
         hc_match = re.fullmatch(r"/api/v2/conversations/threads/([^/]+)/host-context", path)
@@ -2716,6 +2710,8 @@ class H(BaseHTTPRequestHandler):
         if not self._authed():
             self.close_connection = True
             return self._deny()
+        if not self._check_scope(path, urllib.parse.parse_qs(u.query)):
+            return
         if _is_shutting_down(getattr(self, "server", None)):
             self.close_connection = True
             return self._json({"ok": False, "code": "server_shutting_down", "error": "服务正在关闭，未接受新请求"}, 503)
@@ -2802,12 +2798,11 @@ class H(BaseHTTPRequestHandler):
         if ticket is not None:
             return media_stream.serve_stream(self, ticket, head_only=True)
         if not self._authed():
-            self.send_response(401)
-            self.send_header("Content-Length", "0")
-            self._cors()
-            self.end_headers()
-            return
-        self.send_response(404)
+            code = 401
+        else:
+            denied = SA.authorize_request(getattr(self, "_principal", None), "HEAD", u.path.rstrip("/"), query=urllib.parse.parse_qs(u.query), data_root=P.data_root())
+            code = denied[0] if denied is not None else 404
+        self.send_response(code)
         self.send_header("Content-Length", "0")
         self._cors()
         self.end_headers()
@@ -2829,7 +2824,11 @@ class H(BaseHTTPRequestHandler):
         if not (path == "/api/health" and "full" not in q):
             if not self._authed():
                 return self._deny()
+            if not self._check_scope(path, q):
+                return
 
+        if SA.dispatch_get(self, path, q, P.data_root(), sys.modules[__name__]):
+            return
         if path == "/api/v2/events/stream":
             return self._get_outbound_event_stream(q)
         if path == "/api/v2/events/callbacks":
@@ -3216,26 +3215,29 @@ class H(BaseHTTPRequestHandler):
         self._operation_id = None
         self._human_action_id = None
         u = urllib.parse.urlparse(self.path)
+        q = urllib.parse.parse_qs(u.query)
         path = u.path.rstrip("/")
-        # Authenticate before reading any body; bound both size and read time.
+        # Authenticate and check route scope before reading any body.
         if not self._authed():
             self.close_connection = True
             return self._deny()
+        if not self._check_scope(path, q):
+            self.close_connection = True
+            return
         if path == VOICE_TRANSCRIBE_ROUTE:
             if _is_shutting_down(getattr(self, "server", None)):
                 self.close_connection = True
-                return self._json(
-                    {"ok": False, "code": "server_shutting_down", "error": "服务正在关闭，未接受新任务"},
-                    503,
-                )
-            return self._post_voice_transcribe(urllib.parse.parse_qs(u.query))
+                return self._json({"ok": False, "code": "server_shutting_down", "error": "服务正在关闭，未接受新任务"}, 503)
+            return self._post_voice_transcribe(q)
         body, error_response = self._read_post_body(path)
         if body is None:
             return error_response
 
-        # 读请求体期间，Agent 工具能力可能已失效。分派前再次核对。
+        # 读请求体期间，Agent 工具能力或会话作用域需再次核对。
         if not self._authed():
             return self._deny()
+        if not self._check_scope(path, q, body):
+            return
 
         if _is_shutting_down(getattr(self, "server", None)) and path not in (
             "/api/v2/lifecycle",
@@ -3246,20 +3248,11 @@ class H(BaseHTTPRequestHandler):
         ):
             self.close_connection = True
             if path == "/api/v2/cli-engines/warm-turn":
-                return self._json(
-                    {
-                        "ok": False,
-                        "code": "server_shutting_down",
-                        "error": "服务正在关闭，未接受新派发",
-                        "submitted": False,
-                        "safeFallback": False,
-                    },
-                    503,
-                )
-            return self._json(
-                {"ok": False, "code": "server_shutting_down", "error": "服务正在关闭，未接受新任务"},
-                503,
-            )
+                return self._json({"ok": False, "code": "server_shutting_down", "error": "服务正在关闭，未接受新派发", "submitted": False, "safeFallback": False}, 503)
+            return self._json({"ok": False, "code": "server_shutting_down", "error": "服务正在关闭，未接受新任务"}, 503)
+
+        if SA.dispatch_post(self, path, q, body, P.data_root(), sys.modules[__name__]):
+            return
 
         if path == "/api/v2/desktop/efficiency":
             background, revision = body.get("background"), body.get("revision")

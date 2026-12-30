@@ -892,13 +892,8 @@ def _run(ident, jid, sv, answer=None):
                 prompt = (
                     CONTROLLER_PROMPT
                     + json.dumps(
-                        dict(
-                            jobId=jid,
-                            contract=contract,
-                            priorProgress=[row for row in value["progress"]
-                                           if row["version"] == contract["version"]][-20:],
-                            checks=checked,
-                            userAnswer=answer,
+                        build_delegation_handoff_payload(
+                            ident, jid, contract, value, checked, answer=answer
                         ),
                         ensure_ascii=False,
                     )
@@ -1252,6 +1247,135 @@ def effective_subagent_budget(session_id: str | None, delegation_id: str | None 
     except (OSError, ValueError):
         pass
     return None
+
+
+def inherited_plan_for_delegation(session_id_or_dir, *, delegation_id: str | None = None) -> dict | None:
+    """Resolve a read-only active parent plan snapshot (`inheritedPlan`) for delegation/subagent context."""
+    from . import plan_todo as _PLAN
+
+    if isinstance(delegation_id, str) and delegation_id.strip():
+        rec = _load_delegation_safe(delegation_id.strip())
+        conv_id = rec.get("conversationId") if isinstance(rec, dict) else None
+        if isinstance(conv_id, str) and conv_id.strip():
+            snap = _PLAN.build_inherited_plan_snapshot(conv_id.strip())
+            if snap is not None:
+                return snap
+
+    if session_id_or_dir is None:
+        return None
+    ident = str(session_id_or_dir.name if isinstance(session_id_or_dir, Path) else session_id_or_dir).strip()
+    if ident:
+        try:
+            threads = W.registry().get("threads") or {}
+        except Exception:
+            threads = {}
+        thread = threads.get(ident) if isinstance(threads, dict) else None
+        if isinstance(thread, dict) and thread.get("subtaskOf"):
+            sub_info = thread.get("subtaskOf")
+            parent_id = sub_info.get("parentId") if isinstance(sub_info, dict) else (sub_info if isinstance(sub_info, str) else None)
+            if isinstance(parent_id, str) and parent_id and parent_id != ident:
+                parent_snap = inherited_plan_for_delegation(parent_id)
+                if parent_snap is not None:
+                    return parent_snap
+
+    try:
+        sdir, _ = _PLAN.resolve_session_dir(session_id_or_dir)
+    except ValueError:
+        sdir = None
+    if sdir is not None:
+        inherited_path = sdir / _PLAN.INHERITED_PLAN_FILENAME
+        if inherited_path.is_file():
+            try:
+                saved = json.loads(read_text(inherited_path))
+                if isinstance(saved, dict) and isinstance(saved.get("items"), list) and saved["items"]:
+                    return dict(saved, readonly=True)
+            except (OSError, ValueError):
+                pass
+    try:
+        return _PLAN.build_inherited_plan_snapshot(session_id_or_dir)
+    except (OSError, ValueError):
+        return None
+
+
+def build_delegation_handoff_payload(ident, jid, contract, value, checked, answer=None) -> dict:
+    """Build the delegation controller handoff payload, forwarding active parent `inheritedPlan`."""
+    payload = dict(
+        jobId=jid,
+        contract=contract,
+        priorProgress=[
+            row for row in value["progress"] if row["version"] == contract["version"]
+        ][-20:],
+        checks=checked,
+        userAnswer=answer,
+    )
+    inherited = inherited_plan_for_delegation(ident, delegation_id=jid)
+    if inherited is not None:
+        payload["inheritedPlan"] = inherited
+    return payload
+
+
+def prepare_subagent_plan_context(
+    parent_session_or_id,
+    child_session_dir,
+    *,
+    delegation_id: str | None = None,
+    base_context: dict | None = None,
+) -> dict:
+    """Snapshot parent plan into child subagent context (`inheritedPlan`) without mutating parent."""
+    from . import plan_todo as _PLAN
+
+    ctx = dict(base_context or {})
+    snapshot = inherited_plan_for_delegation(parent_session_or_id, delegation_id=delegation_id)
+    if snapshot is None:
+        ctx["inheritedPlan"] = None
+        ctx["inheritedPlanAnchor"] = ""
+        return ctx
+    child_dir, _ = _PLAN.resolve_session_dir(child_session_dir)
+    if child_dir is not None:
+        child_dir.mkdir(parents=True, exist_ok=True)
+        atomic_json(child_dir / _PLAN.INHERITED_PLAN_FILENAME, snapshot)
+    ctx["inheritedPlan"] = snapshot
+    ctx["inheritedPlanAnchor"] = str(snapshot.get("anchor") or _PLAN.format_plan_anchor(snapshot))
+    return ctx
+
+
+def finalize_subagent_plan_preservation(
+    parent_session_or_id,
+    parent_snapshot_before: dict | None = None,
+) -> dict:
+    """Verify parent plan stays intact after a child subagent finishes (restoring if missing)."""
+    from . import plan_todo as _PLAN
+
+    parent_dir, parent_sid = _PLAN.resolve_session_dir(parent_session_or_id)
+    current = _PLAN.get_plan(parent_session_or_id)
+    restored = False
+    if (
+        isinstance(parent_snapshot_before, dict)
+        and parent_snapshot_before.get("items")
+        and (not current.get("items") or int(current.get("revision", 0)) < int(parent_snapshot_before.get("revision", 0)))
+        and parent_dir is not None
+    ):
+        parent_dir.mkdir(parents=True, exist_ok=True)
+        with FileLock(parent_dir / _PLAN.PLAN_LOCK_FILENAME):
+            restored_doc = {
+                "ok": True,
+                "sessionId": str(parent_snapshot_before.get("sessionId") or parent_sid),
+                "items": _PLAN.normalize_items(parent_snapshot_before["items"], strict=False),
+                "revision": int(parent_snapshot_before.get("revision", 1) or 1),
+                "summary": _PLAN.summarize_plan(parent_snapshot_before["items"]),
+                "updatedAt": float(parent_snapshot_before.get("updatedAt", time.time()) or time.time()),
+            }
+            atomic_json(parent_dir / _PLAN.PLAN_FILENAME, restored_doc)
+            current = restored_doc
+            restored = True
+    return {
+        "ok": True,
+        "preserved": True,
+        "restored": restored,
+        "parentRevision": int(current.get("revision", 0)),
+        "itemCount": len(current.get("items") or ()),
+        "plan": current,
+    }
 
 
 # 宿主退出时按控制器记录逐个暂停持续委托。
