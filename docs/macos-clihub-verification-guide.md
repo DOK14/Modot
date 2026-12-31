@@ -175,6 +175,67 @@ cat "$HOME/Desktop/Modot-CLI-Hub-v1.1.16-macos-arm64.dmg.sha256"
 
 ---
 
+## Stage 6：CI 正式签名 / 公证 / 双平台清单自动对齐流水线（`M7-4`）
+
+### 6.1 GitHub Actions 工作流（`.github/workflows/release-macos.yml`）
+
+- **触发方式**：仅支持手动 `workflow_dispatch`（无 `push` / `pull_request` / `schedule` 自动触发，保护 Actions 配额）。
+- **默认执行池**：`runner_mode: self-hosted`（`["self-hosted", "macos", "ARM64"]`）；如需云端 runner 须手动选择 `github-hosted`。单次任务超时 `45` 分钟。
+- **默认干跑安全门**：`publish_release` 默认 `false`（仅构建、签名、公证、校验并上传清单 artifact，确认无误后再开启 `true` 通过 `gh release upload --clobber` 上传资产）。
+- **临时钥匙串隔离**：CI 阶段将 `MACOS_CERT_P12_BASE64` 解码至临时目录并导入临时 keychain，执行 `security set-key-partition-list`，且无论成功或失败均在 `if: always()` 步骤销毁临时 keychain 与 `.p12` / `.p8` 临时凭据。
+
+### 6.2 所需 Secrets 与公证鉴权模式
+
+| Secret / 环境变量 | 说明 |
+| --- | --- |
+| `MACOS_CERT_P12_BASE64` / `MACOS_CERT_PASSWORD` | `Developer ID Application` 导出证书（Base64）与导入密码 |
+| `APPLE_API_KEY_P8_BASE64` + `APPLE_API_KEY_ID` + `APPLE_API_ISSUER` | **推荐（CI 首选）**：App Store Connect API Key 模式（自动写入 `APPLE_API_KEY_PATH`） |
+| `APPLE_NOTARY_PROFILE`（可选 `APPLE_NOTARY_KEYCHAIN`） | 本机已通过 `xcrun notarytool store-credentials` 存好的钥匙串配置 |
+| `APPLE_ID` + `APPLE_APP_SPECIFIC_PASSWORD` + `APPLE_TEAM_ID` | Apple ID + App 专用密码 + Team ID 模式 |
+
+### 6.3 无头 CI 构建与硬运行时权限
+
+`desktop/scripts/macos-entitlements.plist` 声明 Electron、内置 Python 与语音转写所需的 5 项 Hardened Runtime 权限（`allow-jit`、`allow-unsigned-executable-memory`、`disable-library-validation`、`device.audio-input`、`automation.apple-events`）；`build-macos.cjs` 同步在 `Info.plist` 写入 `NSMicrophoneUsageDescription` 与 `NSSpeechRecognitionUsageDescription`。
+
+```bash
+# 无头构建 + Developer ID 硬运行时签名 + 公证装订 + 构建回执（不触碰 ~/Applications）
+node desktop/scripts/build-macos.cjs \
+  --ci \
+  --product-config desktop/clihub/product.json \
+  --dmg --dmg-out release-out \
+  --notarize \
+  --entitlements desktop/scripts/macos-entitlements.plist \
+  --receipt-out release-out/macos-build-receipt.json
+```
+
+### 6.4 双平台发布清单自动对齐（`desktop/scripts/release-manifest-sync.cjs`）
+
+单平台发版时**严格原样保留另一平台已有条目**（Mac CI 发布不会覆盖 Windows，Windows 发布不会覆盖 Mac），并在 `--check` 只读校验中核对 `clihub-update.json`、`updates/clihub.json`、`SHA256SUMS.txt` 与可选 `.dmg.sha256` 的文件名、HTTPS 地址、64 位十六进制 SHA-256、正整数体积及零隐私泄漏：
+
+```bash
+# 仅更新 macOS 产物并原样保留已有 win32-x64 条目
+node desktop/scripts/release-manifest-sync.cjs \
+  --version 1.1.16 \
+  --tag clihub-v1.1.16 \
+  --repo DOK14/Modot \
+  --release-date 2026-12-31 \
+  --mac-artifact release-out/Modot-CLI-Hub-v1.1.16-macos-arm64.dmg \
+  --update-json release-out/clihub-update.json \
+  --pages-json release-out/updates/clihub.json \
+  --sums-file release-out/SHA256SUMS.txt \
+  --mac-sha-file release-out/Modot-CLI-Hub-v1.1.16-macos-arm64.dmg.sha256
+
+# 只读一致性核验（win32-x64 + darwin-arm64 双平台全量对齐）
+node desktop/scripts/release-manifest-sync.cjs \
+  --check \
+  --update-json release-out/clihub-update.json \
+  --pages-json release-out/updates/clihub.json \
+  --sums-file release-out/SHA256SUMS.txt \
+  --mac-sha-file release-out/Modot-CLI-Hub-v1.1.16-macos-arm64.dmg.sha256
+```
+
+---
+
 ## 验收回执模板
 
 请将以下信息贴回开发端：
