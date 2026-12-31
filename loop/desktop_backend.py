@@ -1049,10 +1049,11 @@ class MacHostDesktopBackend(_MacHostDesktopBackendImpl, DesktopBackend):
 
 # ─────────────────────────── 3. 全局可插拔后端注册表 ───────────────────────────
 
-_BACKENDS_LOCK = threading.Lock()
+_BACKENDS_LOCK = threading.RLock()
 _BUILTIN_BROWSER = BuiltinBrowserCdpBackend()
 _HOST_DESKTOP = HostDesktopBackend()
 _MAC_HOST_DESKTOP = MacHostDesktopBackend()
+_ISOLATED_DESKTOP: DesktopBackend | None = None
 _EXTRA_BACKENDS: dict[str, DesktopBackend] = {}
 atexit.register(_HOST_DESKTOP.close)
 atexit.register(_MAC_HOST_DESKTOP.close)
@@ -1067,6 +1068,26 @@ def register_backend(name: str, backend: DesktopBackend) -> None:
 def unregister_backend(name: str) -> DesktopBackend | None:
     with _BACKENDS_LOCK:
         return _EXTRA_BACKENDS.pop(str(name), None)
+
+
+def isolated_backend():
+    """返回全局注册的隔离桌面执行后端单例（惰性无子进程开销，atexit 自动清理）。"""
+    global _ISOLATED_DESKTOP
+    inst = _ISOLATED_DESKTOP
+    if inst is not None:
+        return inst
+    from .desktop_cu.isolated_backend import IsolatedSessionBackend
+    with _BACKENDS_LOCK:
+        if _ISOLATED_DESKTOP is None:
+            _ISOLATED_DESKTOP = IsolatedSessionBackend()
+            _EXTRA_BACKENDS.setdefault("isolated_desktop", _ISOLATED_DESKTOP)
+            atexit.register(_ISOLATED_DESKTOP.close)
+        return _ISOLATED_DESKTOP
+
+
+def isolated_desktop_backend():
+    """`isolated_backend()` 的显式语义别名。"""
+    return isolated_backend()
 
 
 def host_backend() -> DesktopBackend:
@@ -1085,8 +1106,14 @@ def browser_backend() -> BuiltinBrowserCdpBackend:
 
 def all_backends() -> list[DesktopBackend]:
     with _BACKENDS_LOCK:
-        extras = list(_EXTRA_BACKENDS.values())
-    return [_BUILTIN_BROWSER, *extras, _HOST_DESKTOP, _MAC_HOST_DESKTOP]
+        iso = _EXTRA_BACKENDS.get("isolated_desktop")
+        custom_extras = [b for k, b in _EXTRA_BACKENDS.items() if k != "isolated_desktop"]
+    tail = ([iso] if iso is not None else []) + [_HOST_DESKTOP, _MAC_HOST_DESKTOP]
+    return [_BUILTIN_BROWSER, *custom_extras, *tail]
+
+
+if "loop.desktop_cu.isolated_backend" not in sys.modules:
+    register_backend("isolated_desktop", isolated_backend())
 
 
 def resolve_backend(target_id: str) -> DesktopBackend | None:

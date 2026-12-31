@@ -28,6 +28,186 @@ from .wait_monitor import (
 )
 
 _SAFE_TRACE_SID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_SAFE_ISO_SID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+
+def _is_valid_isolated_session_id(session_id: str) -> bool:
+    clean = str(session_id or "").strip()
+    return bool(clean and ".." not in clean and "/" not in clean and "\\" not in clean and _SAFE_ISO_SID_RE.fullmatch(clean))
+
+
+def _get_isolated_backend():
+    fn = getattr(DB, "isolated_backend", None) or getattr(DB, "isolated_desktop_backend", None)
+    if callable(fn):
+        return fn()
+    from . import isolated_backend as _ib
+    return _ib.isolated_backend()
+
+
+def _json_no_store_http(code: int, payload: dict) -> tuple[int, dict[str, str], bytes]:
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    return int(code), {
+        "Cache-Control": "no-store",
+        "Content-Type": "application/json; charset=utf-8",
+        "Content-Length": str(len(raw)),
+    }, raw
+
+
+def read_isolated_frame_http(session_id: str, *, as_json: bool = False) -> tuple[int, dict[str, str], bytes]:
+    """Return raw HTTP (status, headers, body) with Cache-Control: no-store for an isolated desktop PiP frame."""
+    sid = str(session_id or "").strip()
+    if not _is_valid_isolated_session_id(sid):
+        return _json_no_store_http(400, {
+            "ok": False,
+            "code": "invalid_session_id",
+            "errorCode": "invalid_session_id",
+            "error": "无效的隔离桌面会话编号",
+        })
+    backend = _get_isolated_backend()
+    if hasattr(backend, "capture_frame_http"):
+        code, hdrs, raw = backend.capture_frame_http(sid, as_json=bool(as_json))
+        out_hdrs = {k: v for k, v in (hdrs or {}).items() if k.lower() != "cache-control"}
+        out_hdrs["Cache-Control"] = "no-store"
+        out_hdrs.setdefault("Content-Length", str(len(raw)))
+        return int(code), out_hdrs, raw
+
+    code, meta, raw_bytes = backend.capture_frame(sid)
+    meta_d = dict(meta) if isinstance(meta, dict) else {}
+    if meta_d.get("sensitive") or meta_d.get("code") == "sensitive_frame_shielded":
+        shield = {
+            "ok": False,
+            "code": "sensitive_frame_shielded",
+            "errorCode": "sensitive_frame_shielded",
+            "sensitive": True,
+            "sessionId": meta_d.get("sessionId") or sid,
+            "targetId": meta_d.get("targetId") or "",
+            "paused": bool(meta_d.get("paused", False)),
+            "updatedAt": meta_d.get("updatedAt"),
+            "error": str(meta_d.get("error") or "隔离桌面当前位于敏感窗口，画中画预览已自动遮蔽"),
+        }
+        return _json_no_store_http(403, shield)
+    if int(code) != 200 or raw_bytes is None:
+        err_code = str(meta_d.get("code") or meta_d.get("errorCode") or "frame_unavailable")
+        meta_d.setdefault("ok", False)
+        meta_d.setdefault("code", err_code)
+        meta_d.setdefault("errorCode", err_code)
+        meta_d.pop("imageBase64", None)
+        meta_d.pop("dataUrl", None)
+        return _json_no_store_http(int(code) if int(code) >= 400 else 404, meta_d)
+
+    mime = str(meta_d.get("mime") or "image/png")
+    if as_json:
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
+        payload = {
+            **meta_d,
+            "ok": True,
+            "sessionId": meta_d.get("sessionId") or sid,
+            "mime": mime,
+            "imageBase64": b64,
+            "dataUrl": f"data:{mime};base64,{b64}",
+            "sensitive": False,
+            "inputOccupied": False,
+            "focusStolen": False,
+        }
+        return _json_no_store_http(200, payload)
+    return 200, {
+        "Cache-Control": "no-store",
+        "Content-Type": mime,
+        "Content-Length": str(len(raw_bytes)),
+    }, raw_bytes
+
+
+def _handle_isolated_route(method: str, parts: list[str], q: dict, b: dict, *, server=None):
+    """Handle `/api/v2/desktop/isolated/*` endpoints (auth & RBAC enforced by bin/server.py)."""
+    _ = server
+    backend = _get_isolated_backend()
+    # 1. GET /api/v2/desktop/isolated/status
+    if method == "GET" and parts == ["isolated", "status"]:
+        return 200, backend.status()
+
+    # 2. POST /api/v2/desktop/isolated/sessions
+    if method == "POST" and parts == ["isolated", "sessions"]:
+        provider = str(b.get("provider") or "auto").strip() or "auto"
+        resolution = str(b.get("resolution") or "1280x800").strip() or "1280x800"
+        launch_command = str(
+            b.get("launchCommand") if b.get("launchCommand") is not None else (b.get("launch_command") or "")
+        )
+        bridge_url = str(
+            b.get("bridgeUrl") if b.get("bridgeUrl") is not None else (b.get("bridge_url") or "")
+        ).strip()
+        bridge_token = str(
+            b.get("bridgeToken") if b.get("bridgeToken") is not None else (b.get("bridge_token") or "")
+        ).strip()
+        conversation_id = str(
+            b.get("conversationId") if b.get("conversationId") is not None else (b.get("conversation_id") or "")
+        ).strip()
+        res = backend.start_session(
+            provider=provider,
+            resolution=resolution,
+            launch_command=launch_command,
+            bridge_url=bridge_url,
+            bridge_token=bridge_token,
+            conversation_id=conversation_id,
+        )
+        code = int(res.get("statusCode") or (200 if res.get("ok") else 400))
+        return code, res
+
+    # 3. POST /api/v2/desktop/isolated/sessions/<id>/stop OR DELETE /api/v2/desktop/isolated/sessions/<id>
+    if (
+        (method == "POST" and len(parts) == 4 and parts[1] == "sessions" and parts[3] == "stop")
+        or (method == "DELETE" and len(parts) == 3 and parts[1] == "sessions")
+    ):
+        sid = urllib.parse.unquote(parts[2]).strip()
+        if not _is_valid_isolated_session_id(sid):
+            return 400, {
+                "ok": False,
+                "code": "invalid_session_id",
+                "errorCode": "invalid_session_id",
+                "error": "无效的隔离桌面会话编号",
+            }
+        res = backend.stop_session(sid)
+        code = int(res.get("statusCode") or (200 if res.get("ok") else 400))
+        return code, res
+
+    # 4. POST /api/v2/desktop/isolated/sessions/<id>/control
+    if method == "POST" and len(parts) == 4 and parts[1] == "sessions" and parts[3] == "control":
+        sid = urllib.parse.unquote(parts[2]).strip()
+        if not _is_valid_isolated_session_id(sid):
+            return 400, {
+                "ok": False,
+                "code": "invalid_session_id",
+                "errorCode": "invalid_session_id",
+                "error": "无效的隔离桌面会话编号",
+            }
+        action = str(b.get("action") or "").strip().lower()
+        if action not in {"pause", "resume", "stop"}:
+            return 400, {
+                "ok": False,
+                "code": "invalid_action",
+                "errorCode": "invalid_action",
+                "error": "action 仅支持 pause、resume 或 stop",
+            }
+        res = backend.control_session(sid, action)
+        default_err = 404 if res.get("code") == "session_not_found" else 400
+        code = int(res.get("statusCode") or (200 if res.get("ok") else default_err))
+        return code, res
+
+    # 5. GET /api/v2/desktop/isolated/sessions/<id>/frame (direct Python route() fallback; HTTP handled via read_isolated_frame_http)
+    if method == "GET" and len(parts) == 4 and parts[1] == "sessions" and parts[3] == "frame":
+        sid = urllib.parse.unquote(parts[2]).strip()
+        if not _is_valid_isolated_session_id(sid):
+            return 400, {
+                "ok": False,
+                "code": "invalid_session_id",
+                "errorCode": "invalid_session_id",
+                "error": "无效的隔离桌面会话编号",
+            }
+        if hasattr(backend, "capture_frame_json"):
+            return backend.capture_frame_json(sid)
+        code, _hdrs, raw = read_isolated_frame_http(sid, as_json=True)
+        return code, json.loads(raw.decode("utf-8"))
+
+    return None
 
 
 def _query_param(q: dict, key: str, default: str = "") -> str:
@@ -173,7 +353,7 @@ def event_meta(tool_name: str, args: dict | None, result: dict | None) -> dict |
         meta["targetId"] = target_id
     for key in (
         "title", "app", "url", "windowState", "executionBackend", "isolatedInput",
-        "inputOccupied", "focusStolenByApp", "reclaimedByUser", "status",
+        "inputOccupied", "focusStolen", "focusStolenByApp", "reclaimedByUser", "status",
         "errorCode", "operationId", "until", "mode", "reason", "resumeHint",
         "highlightLabel", "diskBoundaryNotice", "sensitiveWindowWarning",
         "visionTranscribedBy", "snapshotVersion", "elevatedReady", "background",
@@ -349,7 +529,7 @@ def route(method: str, parts: list[str], query: dict | None = None, body: dict |
         focus_state = _merge_coop_focus(sdir, _load_focus(sdir)) or {}
         target_id = str(focus_state.get("targetId") or "")
         live = str(q_live or "1") not in {"0", "false", "False"}
-        if live and target_id.startswith(("win:", "mac:")) and focus_state.get("active") and focus_state.get("stage") != "cleared":
+        if live and target_id.startswith(("win:", "mac:", "iso:")) and focus_state.get("active") and focus_state.get("stage") != "cleared":
             now = time.monotonic()
             cached = None
             stale_cached = None
@@ -363,6 +543,20 @@ def route(method: str, parts: list[str], query: dict | None = None, body: dict |
             if cached is None:
                 monitor_backend = DB.resolve_backend(target_id) or DB.host_backend()
                 frame = monitor_backend.capture_monitor_frame(target_id, max_width=784) if hasattr(monitor_backend, "capture_monitor_frame") else dict(ok=False)
+                if (
+                    frame.get("sensitive")
+                    or frame.get("sensitiveWindow")
+                    or frame.get("code") == "sensitive_frame_shielded"
+                    or frame.get("errorCode") == "sensitive_frame_shielded"
+                ):
+                    return 403, dict(
+                        ok=False,
+                        code="sensitive_frame_shielded",
+                        errorCode="sensitive_frame_shielded",
+                        sensitive=True,
+                        error=str(frame.get("error") or "隔离桌面当前位于敏感窗口，画中画预览已自动遮蔽"),
+                        focus=focus_state,
+                    )
                 if frame.get("ok"):
                     with _MONITOR_FRAME_LOCK:
                         _MONITOR_FRAME_CACHE[target_id] = (now, frame)
@@ -435,6 +629,10 @@ def route(method: str, parts: list[str], query: dict | None = None, body: dict |
                 sdir = cand
         clear_focus(sdir)
         return 200, dict(ok=True, cleared=True)
+    if parts and parts[0] == "isolated":
+        handled = _handle_isolated_route(method, parts, q, b, server=server)
+        if handled is not None:
+            return handled
     if parts and parts[0] == "trace":
         handled = _handle_trace_route(method, parts, q, b, server=server)
         if handled is not None:

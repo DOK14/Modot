@@ -77,13 +77,14 @@ _RUN_POST_PATTERNS = (
     re.compile(r"^/api/v2/events/trigger$"),
     re.compile(r"^/api/v2/scheduled-tasks/[^/]+/(?:trigger|dismiss-waiting)$"),
     re.compile(r"^/api/v2/voice/transcribe$"),
-    re.compile(r"^/api/v2/desktop/(?:resume|stop|clear-focus|efficiency|trace(?:/[^/]+)?/export-bench)$"),
+    re.compile(r"^/api/v2/desktop/(?:resume|stop|clear-focus|efficiency|trace(?:/[^/]+)?/export-bench|isolated/sessions(?:/[^/]+/(?:stop|control))?)$"),
     re.compile(r"^/api/v2/commands/expand$"),
     re.compile(r"^/api/v2/workroom/(?:open|locations/resolve|linked-file(?:/.*)?)$"),
     re.compile(r"^/api/operations/reconcile$"),
     re.compile(r"^/api/sessions/[^/]+/(?:stop|sub/\d{1,4}/(?:stop|steer|apply))$"),
 )
 _RUN_PUT_DELETE_PATTERNS = (re.compile(r"^/api/v2/conversations/threads/[^/]+/host-context$"),)
+_RUN_DELETE_PATTERNS = (re.compile(r"^/api/v2/desktop/isolated/sessions/[^/]+$"),)
 
 
 class ScopedAuthError(ValueError):
@@ -345,6 +346,8 @@ def required_scope_for_request(method: str, path: str) -> str:
         return "admin"
     if m == "DELETE" and any(rx.fullmatch(clean_path) for rx in _ADMIN_VOICE_DELETE_PATTERNS):
         return "admin"
+    if m == "DELETE" and any(rx.fullmatch(clean_path) for rx in _RUN_DELETE_PATTERNS):
+        return "run"
     if m in ("PUT", "DELETE") and any(rx.fullmatch(clean_path) for rx in _RUN_PUT_DELETE_PATTERNS):
         return "run"
     return "admin"

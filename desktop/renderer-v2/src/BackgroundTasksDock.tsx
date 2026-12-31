@@ -71,7 +71,7 @@ type BackgroundItem = {
   detail?: string;
   statusLabel: UiMessage;
   tone: SemanticTone;
-  inputBadge?: { label: UiMessage; tone: SemanticTone };
+  inputBadge?: { label: UiMessage | "隔离桌面"; tone: SemanticTone; isIsolatedDesktop?: boolean };
   startedAt?: number;
   subtask?: SubtaskOverviewItem;
   actionId?: string;
@@ -120,9 +120,22 @@ function extractNetworkInfo(event: EventRow) {
   return undefined;
 }
 
-function desktopInputBadge(meta: DesktopMetaLike | undefined, targetId?: string): { label: UiMessage; tone: SemanticTone } {
+export function isIsolatedDesktopTarget(targetId?: string, meta?: DesktopMetaLike): boolean {
+  return Boolean(
+    (typeof targetId === "string" && targetId.startsWith("iso:")) ||
+    meta?.executionBackend === "isolated_desktop",
+  );
+}
+
+function desktopInputBadge(
+  meta: DesktopMetaLike | undefined,
+  targetId?: string,
+): { label: UiMessage | "隔离桌面"; tone: SemanticTone; isIsolatedDesktop?: boolean } {
   if (meta?.inputOccupied) {
     return { label: "真实键鼠 · 动鼠/Esc收回", tone: "warning" };
+  }
+  if (isIsolatedDesktopTarget(targetId, meta)) {
+    return { label: "隔离桌面", tone: "success", isIsolatedDesktop: true };
   }
   if (meta?.isolatedInput || (targetId && targetId.startsWith("tab:"))) {
     return { label: "独立键鼠 · 0干扰", tone: "success" };
@@ -304,16 +317,21 @@ function collectBackgroundTasks(
     if (wait.state !== "running" || !wait.id) continue;
     seenDesktopOps.add(wait.id);
     const isHuman = wait.until === "user_resumed";
+    const isIsoWait = isIsolatedDesktopTarget(wait.targetId);
     const label = (wait.targetId && desktopTitlesByTarget.get(wait.targetId)) || wait.targetId || "桌面目标";
     items.push({
       id: "desktop-wait:" + wait.id,
       kind: "desktop",
-      icon: isHuman ? "hand" : wait.targetId?.startsWith("tab:") ? "browser" : "activity",
+      icon: isHuman ? "hand" : isIsoWait ? "pip" : wait.targetId?.startsWith("tab:") ? "browser" : "activity",
       title: isHuman ? `等待你接手 · ${label}` : `桌面等待 · ${label}`,
       detail: summarizeDesktopWaitDetail(wait),
       statusLabel: isHuman ? "等待你操作" : "等待桌面条件",
       tone: isHuman ? "warning" : "accent",
-      inputBadge: isHuman ? { label: "未占用键鼠", tone: "neutral" } : desktopInputBadge(undefined, wait.targetId),
+      inputBadge: isIsoWait
+        ? { label: "隔离桌面", tone: "success", isIsolatedDesktop: true }
+        : isHuman
+          ? { label: "未占用键鼠", tone: "neutral" }
+          : desktopInputBadge(undefined, wait.targetId),
       startedAt: typeof wait.createdAt === "number" ? wait.createdAt : undefined,
       actionId: wait.source?.actionId,
       runId: wait.source?.runId || runId,
@@ -375,7 +393,13 @@ function collectBackgroundTasks(
     items.push({
       id: "desktop:" + actionId,
       kind: "desktop",
-      icon: isHumanWait ? "hand" : targetId?.startsWith("tab:") ? "browser" : "activity",
+      icon: isHumanWait
+        ? "hand"
+        : isIsolatedDesktopTarget(targetId, meta)
+          ? "pip"
+          : targetId?.startsWith("tab:")
+            ? "browser"
+            : "activity",
       title: `${toolTitle(String(event.tool || ""))} · ${targetLabel}`,
       detail: stepHint,
       statusLabel: event.state === "waiting_approval" ? "等待批准" : isHumanWait ? "等待你操作" : "进行中",
@@ -460,7 +484,8 @@ export function BackgroundTasksDock({
   onOpenSubtask?: (task: SubtaskOverviewItem) => void;
   onInspectEvidence?: (actionId: string | null, runId?: string) => void;
 }) {
-  const { t } = useUiLanguage();
+  const { t, locale } = useUiLanguage();
+  const isolatedDesktopBadgeLabel = locale === "en" ? "Isolated desktop" : "隔离桌面";
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const syncedWaitIds = useRef(new Set<string>());
@@ -514,8 +539,12 @@ export function BackgroundTasksDock({
     rawFocus && rawFocus.active && rawFocus.stage !== "cleared" && (active || hasRunningDesktopWait)
       ? rawFocus
       : null;
+  const isIsolatedFocus = Boolean(liveFocus?.targetId && liveFocus.targetId.startsWith("iso:"));
   const isExternalWindowFocus = Boolean(
-    liveFocus?.targetId && (liveFocus.targetId.startsWith("win:") || liveFocus.targetId.startsWith("mac:")),
+    liveFocus?.targetId &&
+      (liveFocus.targetId.startsWith("win:") ||
+        liveFocus.targetId.startsWith("mac:") ||
+        liveFocus.targetId.startsWith("iso:")),
   );
 
   // 将外部 Windows 桌面操控态同步到独立置顶悬浮监看小窗（「小窗视奸」），不再把残缺快照硬顶在输入框上方
@@ -766,6 +795,9 @@ export function BackgroundTasksDock({
         >
           <span className="bg-tasks-dock-pulse" data-idle={runningCount === 0 && !liveFocus ? "true" : undefined} aria-hidden="true" />
           <strong className="bg-tasks-dock-title">{t("后台任务")}</strong>
+          {isIsolatedFocus && (
+            <Badge tone="success" className="bg-tasks-isolated-badge">{isolatedDesktopBadgeLabel}</Badge>
+          )}
           <Badge tone={ownershipPill ? ownershipPill.tone : headerBadgeTone}>
             {ownershipPill ? t(ownershipPill.label) : headerBadgeLabel}
           </Badge>
@@ -799,11 +831,14 @@ export function BackgroundTasksDock({
         >
           <div className="bg-tasks-focus-head">
             <span className="bg-tasks-dock-icon" aria-hidden="true">
-              <UiIcon name={liveFocus.targetId?.startsWith("tab:") ? "browser" : "activity"} size="sm" />
+              <UiIcon name={isIsolatedFocus ? "pip" : liveFocus.targetId?.startsWith("tab:") ? "browser" : "activity"} size="sm" />
             </span>
             <span className="bg-tasks-focus-target" title={liveFocus.title || liveFocus.targetId}>
               {liveFocus.title || liveFocus.targetId || t("桌面目标")}
             </span>
+            {isIsolatedFocus && (
+              <Badge tone="success" className="bg-tasks-isolated-badge">{isolatedDesktopBadgeLabel}</Badge>
+            )}
             {focusStage && <Badge tone={focusStage.tone}>{t(focusStage.label)}</Badge>}
             {focusVis && <Badge tone={focusVis.tone}>{t(focusVis.label)}</Badge>}
           </div>
@@ -867,7 +902,14 @@ export function BackgroundTasksDock({
                 <span className="bg-tasks-dock-elapsed">{formatElapsed(nowSec - item.startedAt)}</span>
               )}
               {item.inputBadge && (
-                <Badge tone={item.inputBadge.tone}>{t(item.inputBadge.label)}</Badge>
+                <Badge
+                  tone={item.inputBadge.tone}
+                  className={item.inputBadge.isIsolatedDesktop ? "bg-tasks-isolated-badge" : undefined}
+                >
+                  {item.inputBadge.isIsolatedDesktop
+                    ? isolatedDesktopBadgeLabel
+                    : t(item.inputBadge.label as UiMessage)}
+                </Badge>
               )}
               <Badge tone={item.tone}>{t(item.statusLabel)}</Badge>
               <div className="bg-tasks-dock-actions">

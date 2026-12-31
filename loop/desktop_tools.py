@@ -884,7 +884,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
         pre_title = str(win_meta.get("title") or "")
         pre_exe = str(win_meta.get("exe") or win_meta.get("processExe") or win_meta.get("appName") or "")
         pre_app = str(win_meta.get("appName") or "")
-        pre_sensitive = is_sensitive_app_or_title(pre_title, pre_exe) or (
+        pre_sensitive = bool(win_meta.get("sensitiveWindow")) or is_sensitive_app_or_title(pre_title, pre_exe) or (
             bool(pre_app) and is_sensitive_app_or_title(pre_title, pre_app)
         )
         scope_target = _build_session_scope_target(target_id, backend, win_meta)
@@ -985,7 +985,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 or ""
             )
             raw_app = str(res.get("appName") or updated_meta.get("appName") or pre_app or "")
-            post_sensitive = is_sensitive_app_or_title(raw_title, raw_exe) or (
+            post_sensitive = bool(res.get("sensitiveWindow")) or bool(updated_meta.get("sensitiveWindow")) or is_sensitive_app_or_title(raw_title, raw_exe) or (
                 bool(raw_app) and is_sensitive_app_or_title(raw_title, raw_app)
             )
             if post_sensitive and not pre_sensitive:
@@ -1033,6 +1033,11 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                     raw_controls_for_scan.extend(x for x in _seq if isinstance(x, dict))
 
             res["desktopObserve"] = True
+            res.setdefault("executionBackend", backend.name)
+            res.setdefault("isolatedInput", bool(backend.isolated_input))
+            if backend.isolated_input:
+                res.setdefault("inputOccupied", False)
+                res.setdefault("focusStolen", False)
             if pre_sensitive or post_sensitive:
                 res["sensitiveWindow"] = True
                 res["sensitiveWindowWarning"] = "检测到疑似银行、支付、密码管理、证券或系统安全敏感窗口，请注意隐私边界。"
@@ -1094,7 +1099,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 target_bounds=res.get("bounds"),
                 viewport=res.get("viewport"),
                 window_state=str(res.get("windowState") or ""),
-                image_data_url=(None if keep_existing_full else (img.get("data_url") if img else None)),
+                image_data_url=(None if (keep_existing_full or pre_sensitive or post_sensitive) else (img.get("data_url") if img else None)),
                 skip_backend_call=(backend.name in {"host_desktop", "mac_host_desktop"}),
             )
             # 面向模型的紧凑输出（默认开启）：压缩控件树为单行格式并消除 ocrLines/ocrText 重复；
@@ -1216,6 +1221,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
 
         action_l = str(action or "").strip().lower()
         is_mac_target = str(target_id or "").lower().startswith("mac:") or backend.name == "mac_host_desktop"
+        is_isolated_desktop = backend.name == "isolated_desktop"
         win_meta = _resolve_window_meta(sid, backend, target_id)
         target_title = str(win_meta.get("title") or "")
         target_exe = str(win_meta.get("exe") or win_meta.get("processExe") or win_meta.get("appName") or "")
@@ -1336,6 +1342,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
             win_mgmt_action = "move"
         if win_mgmt_action:
             is_close_action = win_mgmt_action == "close"
+            iso_mgmt_inj = bool(is_isolated_desktop and PERM.is_turn_injection_suspect())
             mgmt_auth_payload = dict(
                 kind="desktop-act",
                 tool="desktop_act",
@@ -1352,12 +1359,13 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 **({"controlName": "关闭窗口"} if is_close_action else {}),
                 **({"targetTitle": target_title[:160]} if target_title else {}),
                 **({"targetApp": target_app[:120]} if target_app else {}),
+                **({"injectionSuspect": True} if iso_mgmt_inj else {}),
             )
             if PLAN.active():
                 refusal = PLAN.guard_action(sid, scope_target, sensitive=is_sensitive_win, high_risk=is_close_action)
                 if refusal:
                     return refusal
-            if is_close_action:
+            if is_close_action or iso_mgmt_inj:
                 PERM.authorize(mgmt_auth_payload, human_only=True)
             else:
                 PERM.authorize(
@@ -1403,6 +1411,12 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                     isolatedInput=bool(backend.isolated_input),
                     error=f"后端 {backend.name} 不支持窗口管理操作：{win_mgmt_action}",
                 )
+            if isinstance(mgmt_res, dict):
+                mgmt_res.setdefault("executionBackend", backend.name)
+                mgmt_res.setdefault("isolatedInput", bool(backend.isolated_input))
+                if backend.isolated_input:
+                    mgmt_res.setdefault("inputOccupied", False)
+                    mgmt_res.setdefault("focusStolen", False)
             if isinstance(mgmt_res, dict) and mgmt_res.get("ok"):
                 if is_close_action:
                     clear_focus(session.dir, close_elevated=False)
@@ -1820,10 +1834,12 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 ),
             )
         else:
+            iso_inj_turn = bool(is_isolated_desktop and PERM.is_turn_injection_suspect())
+            need_iso_desktop_approval = bool(is_isolated_desktop and (is_high_risk_ctrl or iso_inj_turn))
             act_scope_kind = (
                 "desktop-act-sensitive"
                 if is_sensitive_win
-                else ("desktop-act-high-risk" if (not backend.isolated_input and is_high_risk_ctrl) else "desktop-act")
+                else ("desktop-act-high-risk" if ((not backend.isolated_input or is_isolated_desktop) and is_high_risk_ctrl) else "desktop-act")
             )
             PERM.authorize(
                 dict(
@@ -1841,7 +1857,9 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                     **({"targetApp": target_app[:120]} if target_app else {}),
                     **({"targetTitle": target_title[:160]} if target_title else {}),
                     **({"isImApp": True} if is_im_app else {}),
+                    **({"injectionSuspect": True} if iso_inj_turn else {}),
                 ),
+                human_only=need_iso_desktop_approval,
                 session_scope=dict(
                     kind=act_scope_kind,
                     target=scope_target,
@@ -1850,7 +1868,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                         if is_sensitive_win
                         else (
                             f"本会话允许对 {target_title or target_id} 执行高风险控件操作"
-                            if (not backend.isolated_input and is_high_risk_ctrl)
+                            if ((not backend.isolated_input or is_isolated_desktop) and is_high_risk_ctrl)
                             else f"本会话允许对 {target_title or target_id} 执行非侵入控件/内置浏览器操作"
                         )
                     ),
@@ -1956,6 +1974,10 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
             res["diskBoundaryNotice"] = disk_notice
         res.setdefault("executionBackend", backend.name)
         res.setdefault("isolatedInput", bool(backend.isolated_input))
+        if backend.isolated_input:
+            res.setdefault("inputOccupied", False)
+            res.setdefault("focusStolen", False)
+            res.setdefault("focusStolenByApp", False)
         if highlight_label:
             res["highlightLabel"] = highlight_label
         if res.get("reclaimedByUser") or res.get("errorCode") in {"target_focus_lost", "target_not_focused", "window_closed", "window_minimized"}:
@@ -2152,7 +2174,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 relative_to_window=(False if has_abs_bounds else bool(relative_to_window)),
                 overlay_visibility=done_overlay_vis,
                 pulse=True,
-                image_data_url=eff_preview_url,
+                image_data_url=(None if is_sensitive_win else eff_preview_url),
                 skip_backend_call=(is_builtin_cdp or backend.name in {"host_desktop", "mac_host_desktop"}),
             )
         if PLAN.active() and is_sensitive_win:
@@ -2256,6 +2278,16 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
         - `elevated_uac`: 目标是管理员权限窗口时，征得用户同意后通过 Windows 原生 UAC 临时拉起高权限执行助手。
         """
         if mode == "elevated_uac":
+            if str(target_id or "").lower().startswith("iso:"):
+                return dict(
+                    ok=False,
+                    mode="elevated_uac",
+                    errorCode="unsupported_for_isolated_desktop",
+                    targetId=target_id,
+                    isolatedInput=True,
+                    inputOccupied=False,
+                    error="隔离桌面通道不适用宿主机 Windows UAC 提权。",
+                )
             if sys.platform == "darwin":
                 perms = DB.mac_host_backend().permissions()
                 return dict(
@@ -2369,7 +2401,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
             dict(
                 type="object",
                 properties=dict(
-                    target_id=dict(type="string", minLength=1, description="来自 desktop_list_targets 的 targetId（win:... / mac:... 或 tab:...）"),
+                    target_id=dict(type="string", minLength=1, description="来自 desktop_list_targets 的 targetId（win:... / mac:... / iso:... 或 tab:...）"),
                     capture=dict(type="string", enum=["none", "region", "window"], description="截图范围：none 仅控件树，region 局部裁剪（小区域自动放大），window 单窗画面"),
                     crop_bounds=dict(type="array", items=dict(type="integer"), minItems=4, maxItems=4, description="可选：capture=region 时窗口内相对裁剪区域 [x, y, w, h]"),
                     element_id=dict(type="string", description="可选：capture=region 时自动围绕该控件裁剪"),
