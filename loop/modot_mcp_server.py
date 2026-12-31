@@ -495,9 +495,7 @@ TOOL_CATALOG: list[dict[str, Any]] = [
         "modot_atlas_show_graph",
         "atlas",
         "查询当前项目的 Modot Atlas 4D 架构图谱摘要、模块关系与待标注状态。",
-        {
-            "focus": {"type": "string", "description": "可选：聚焦的模块或路径"},
-        },
+        {"focus": {"type": "string", "description": "可选：聚焦的模块或路径"}},
     ),
     _tool_spec(
         "modot_atlas_record_turn",
@@ -515,12 +513,7 @@ TOOL_CATALOG: list[dict[str, Any]] = [
     ),
 
     # ── 7. 定时任务（保留强制人工审卡） ──
-    _tool_spec(
-        "modot_list_scheduled_tasks",
-        "schedules",
-        "查看 Modot 中已配置的定时任务计划与最近执行记录。",
-        {},
-    ),
+    _tool_spec("modot_list_scheduled_tasks", "schedules", "查看 Modot 中已配置的定时任务计划与最近执行记录。", {}),
     _tool_spec(
         "modot_create_scheduled_task",
         "schedules",
@@ -538,7 +531,13 @@ TOOL_CATALOG: list[dict[str, Any]] = [
             "schedule": {"type": "object", "description": "兼容别名对象，可含 frequency/kind、time、date、weekday、timezone"},
             "model_profile_id": {"type": "string", "description": "可选：API 档案 ID 或 cli:<engine>:<model>"},
             "engine": {"type": "string", "description": "可选：指定外部 CLI 引擎（agy / codex / workbuddy）"},
+            "target_scope": {"type": "string", "enum": ["current", "project", "ordinary"], "description": "可选：目标范围（current / project / ordinary）"},
             "project_id": {"type": "string"},
+            "use_current_worktree": {"type": "boolean", "description": "可选：是否绑定当前会话正在使用的 Git 工作树"},
+            "working_directory": {"type": "string", "description": "可选：普通定时任务绑定的本地真实工作目录绝对路径"},
+            "mode": {"type": "string", "enum": ["ask", "auto", "full"], "description": "可选：计划最高权限档位（ask / auto / full）"},
+            "write": {"type": "boolean", "description": "可选：是否允许写文件（mode 为 full/auto 且省略时默认 true）"},
+            "execute": {"type": "boolean", "description": "可选：是否允许运行命令（mode 为 full/auto 且省略时默认 true）"},
             "enabled": {"type": "boolean"},
         },
         required=["title"],
@@ -556,12 +555,7 @@ TOOL_CATALOG: list[dict[str, Any]] = [
     ),
 
     # ── 8. 副核心与 Worker 插件 ──
-    _tool_spec(
-        "modot_inspect_worker_plugins",
-        "workers",
-        "列出 Modot 中可用的副核心/专项 Worker 插件及其委派契约。",
-        {},
-    ),
+    _tool_spec("modot_inspect_worker_plugins", "workers", "列出 Modot 中可用的副核心/专项 Worker 插件及其委派契约。", {}),
     _tool_spec(
         "modot_delegate_plugin_worker",
         "workers",

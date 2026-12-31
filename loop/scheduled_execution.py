@@ -38,13 +38,66 @@ def _owned_checkout(data, target, checkout_id):
     return binding
 
 
+def validate_working_directory(raw, *, strict_missing=False):
+    """Validate an optional local working directory for a non-project scheduled plan."""
+    from . import baseline, local_file_access
+
+    if not isinstance(raw, str) or not raw.strip():
+        raise W.Problem("invalid_schedule_target", "工作目录必须是有效的本机绝对目录路径")
+    try:
+        resolved = local_file_access._local_path(raw.strip())
+    except W.Problem as error:
+        if error.code == "network_path":
+            raise W.Problem("resource_denied", error.message, 403) from error
+        raise W.Problem("invalid_schedule_target", "工作目录必须是有效的本机绝对目录路径") from error
+    try:
+        canonical = resolved.resolve(strict=True)
+        if canonical != resolved or not canonical.is_dir():
+            raise OSError("not a directory")
+    except (OSError, RuntimeError, ValueError) as error:
+        if strict_missing:
+            raise W.Problem("schedule_checkout_moved", "计划绑定的目录已移动或不可用", 409) from error
+        raise W.Problem("invalid_schedule_target", "指定的工作目录不存在或不是有效文件夹") from error
+    if hit := (baseline.hit("read", canonical) or baseline.hit("write", canonical)):
+        raise W.Problem("resource_denied", f"工作目录触及安全底线（{hit.get('why', '受保护路径')}），禁止绑定", 403)
+    return str(canonical)
+
+
+def _is_primary_code_resource(project, resource):
+    if not isinstance(project, dict) or not isinstance(resource, dict):
+        return False
+    rid = resource.get("worktreeOf") or resource.get("id")
+    return bool(
+        rid and rid == project.get("folderResourceId")
+        and resource.get("kind") == "code"
+        and resource.get("permission") == "read"
+    )
+
+
+def _origin_allows(project, origin, key, mode=None):
+    if origin is None:
+        return True
+    if _is_primary_code_resource(project, origin):
+        return True
+    if mode == "full" and origin.get("kind") == "code" and origin.get("permission") == "read":
+        return True
+    return bool(origin.get(key))
+
+
 # 将来自计划表单或已确认计划的登记 ID 解析成检出目录。普通会话的目录在会话物化时单独建立。
 def _target(selection):
     project_id = selection.get("projectId")
+    raw_wd = selection.get("workingDirectory")
     if project_id is None:
         if selection.get("resourceId") is not None or selection.get("checkoutConversationId") is not None:
             raise W.Problem("invalid_schedule_target", "普通会话使用独立工作目录")
-        return dict(projectId=None), None
+        if raw_wd is None or (isinstance(raw_wd, str) and not raw_wd.strip()):
+            return dict(projectId=None), None, None
+        wd_path = validate_working_directory(raw_wd, strict_missing="identity" in selection)
+        wd_identity = _directory_identity(wd_path)
+        return dict(projectId=None, workingDirectory=wd_path, path=wd_path, identity=wd_identity), None, None
+    if raw_wd is not None and not (isinstance(raw_wd, str) and not raw_wd.strip()):
+        raise W.Problem("invalid_schedule_target", "项目定时计划请通过项目目录选择，不能同时指定独立工作目录")
     if not isinstance(project_id, str):
         raise W.Problem("invalid_schedule_target", "请选择已登记项目")
     registry = W.registry()
@@ -76,15 +129,15 @@ def _target(selection):
             raise W.Problem("schedule_checkout_changed", "原工作树登记、仓库或分支已失效", 409) from error
         selected.update(path=path, identity=_directory_identity(path), workspaceId=workspace["id"],
                         branch=branch, checkoutResourceId=binding["id"])
-    return selected, origin
+    return selected, origin, project
 
 
 # 输入来自 `scheduled_tasks.py` 的保存入口，使用 `permissions.py` 的当前版本验证模式及写入、执行上限。
 def confirm_plan(target, authority, confirmed, *, max_mode=None, allow_independent=False):
     if confirmed is not True:
         raise W.Problem("confirmation", "请核对计划说明、检出目录和权限上限后确认", 403)
-    if not isinstance(target, dict) or set(target) - {"projectId", "resourceId", "checkoutConversationId"}:
-        raise W.Problem("invalid_schedule_target", "使用项目和工作树登记身份选择执行目录")
+    if not isinstance(target, dict) or set(target) - {"projectId", "resourceId", "checkoutConversationId", "workingDirectory"}:
+        raise W.Problem("invalid_schedule_target", "使用项目、工作树或本机工作目录选择执行目录")
     if not isinstance(authority, dict) or set(authority) - {"mode", "expectedRevision", "write", "execute", "independent"}:
         raise W.Problem("invalid_schedule_authority", "计划需要明确的权限上限")
     independent_flag = authority.get("independent", False)
@@ -100,17 +153,21 @@ def confirm_plan(target, authority, confirmed, *, max_mode=None, allow_independe
     effective_independent = bool(allow_independent or independent_flag)
     if not effective_independent and permissions.RANK[mode] > permissions.RANK[ceiling_mode]:
         raise W.Problem("schedule_authority_exceeded", "计划上限不能超过当前权限模式", 403)
-    selected, origin = _target(target)
-    ceiling = dict(mode=mode, revision=profile["revision"], sandboxMode=(
-        "read-only" if profile["sandboxMode"] == "read-only" or not authority.get("write") else "workspace-write"))
+    selected, origin, project = _target(target)
+    ceiling = dict(mode=mode, revision=profile["revision"])
     for key in ("write", "execute"):
         wanted = authority.get(key, False)
         if type(wanted) is not bool:
             raise W.Problem("invalid_schedule_authority", "写入和执行上限必须是布尔值")
-        if wanted and origin is not None and not origin.get(key):
+        if wanted and origin is not None and not _origin_allows(project, origin, key, mode):
             raise W.Problem("schedule_authority_exceeded", "目标目录尚无相应的写入或执行授权", 403)
         ceiling[key] = wanted
-    if permissions.RANK[mode] > permissions.RANK[profile["mode"]]:
+    is_independent = bool(independent_flag or permissions.RANK[mode] > permissions.RANK[profile["mode"]])
+    ceiling["sandboxMode"] = permissions._scheduled_sandbox(
+        mode, ceiling["write"], ceiling["execute"],
+        independent=is_independent, global_sandbox=profile["sandboxMode"],
+    )
+    if is_independent:
         ceiling["independent"] = True
     return selected, ceiling
 
@@ -170,8 +227,15 @@ def scoped_resource(run, project_id, resource):
     except W.Problem:
         return None
     flags = run["authority"]
-    return dict(resource, write=bool(resource.get("write") and flags["write"]),
-                execute=bool(resource.get("execute") and flags["execute"]))
+    if project_id is None:
+        can_write = bool(resource.get("write") and flags.get("write"))
+        can_execute = bool(resource.get("execute") and flags.get("execute"))
+    else:
+        proj = W.registry().get("projects", {}).get(project_id)
+        eff_mode = flags.get("mode")
+        can_write = bool(_origin_allows(proj, resource, "write", eff_mode) and flags.get("write"))
+        can_execute = bool(_origin_allows(proj, resource, "execute", eff_mode) and flags.get("execute"))
+    return dict(resource, write=can_write, execute=can_execute)
 
 
 # 根据计划 ID 预留一条稳定的会话身份。普通会话同时用 `work_folders.py` 确定将来建立的工作目录。
@@ -180,11 +244,31 @@ def reserve(plan, request_id=None):
     assert "conversationId" not in plan or plan["conversationId"] is None
     folder = None
     if plan["target"]["projectId"] is None:
-        from .work_folders import settings
+        if plan["target"].get("workingDirectory"):
+            folder = plan["target"]["workingDirectory"]
+        else:
+            from .work_folders import settings
 
-        folder = str(Path(settings()["conversations"]) / ("定时任务-" + plan["id"]))
+            folder = str(Path(settings()["conversations"]) / ("定时任务-" + plan["id"]))
     return dict(plan, conversationId="app-schedule-" + plan["id"],
                 _binding=dict(folder=folder, requestId=request_id))
+
+
+def _own_work_resource(plan, folder):
+    target = plan["target"]
+    if target.get("workingDirectory"):
+        wd_path = validate_working_directory(folder, strict_missing=True)
+        if _directory_identity(wd_path) != target.get("identity"):
+            raise W.Problem("schedule_checkout_moved", "定时会话的工作目录已移动", 409)
+        path = Path(wd_path)
+    else:
+        path = Path(folder)
+        if path.resolve() != path:
+            raise W.Problem("schedule_checkout_moved", "定时会话的工作目录已移动", 409)
+        path.mkdir(parents=True, exist_ok=True)
+    return dict(id=plan["id"], name=path.name or str(path), path=str(path), kind="code",
+                permission="read", permissionAt=time.time(), permissionSource="user",
+                write=True, execute=True)
 
 
 # 返回会话登记所需字段。项目资源 ID 用于声明范围，`scheduledRun.resource` 另外固定实际检出的 ID、路径和目录身份。
@@ -232,19 +316,13 @@ def materialize(plan, sv):
     own = None
     try:
         if folder:
-            path = Path(folder)
-            if path.resolve() != path:
-                raise W.Problem("schedule_checkout_moved", "定时会话的工作目录已移动", 409)
-            path.mkdir(parents=True, exist_ok=True)
-            own = dict(id=plan["id"], name=path.name, path=str(path), kind="code",
-                       permission="read", permissionAt=time.time(), permissionSource="user",
-                       write=True, execute=True)
+            own = _own_work_resource(plan, folder)
         if directory.resolve() != directory:
             raise W.Problem("schedule_conversation_unavailable", "原定时会话目录已移动", 409)
         directory.mkdir(parents=True, exist_ok=True)
         w = W.register(str(directory), kind="conversation")
         fields = dict(id=ident, projectless=True, projectId=target["projectId"], scheduledPlanId=plan["id"],
-                      **_scope_fields(plan, target, plan["authority"], own))
+                      **_scope_fields(plan, target, plan["authority"], own, model_profile_id=plan.get("modelProfileId")))
         if own:
             fields["workResource"] = own
         code, result = W._create_thread(w, plan["title"], "discussion", sv,
@@ -256,24 +334,73 @@ def materialize(plan, sv):
         raise W.Problem("schedule_conversation_failed", "无法建立定时会话，请核对工作目录", 409) from error
 
 
+def rebind_thread(plan, sv):
+    """Refresh an idle scheduled thread's target, workResource, authority, and model binding."""
+    ident = plan.get("conversationId")
+    if not ident or not sv._resolve_sid(ident):
+        return False
+    data = W.registry()
+    thread = data["threads"].get(ident)
+    if not thread or thread.get("scheduledPlanId") != plan["id"] or thread.get("archived"):
+        return False
+    target = plan["target"]
+    own = None
+    if target["projectId"] is None:
+        if target.get("workingDirectory"):
+            folder = target["workingDirectory"]
+        else:
+            from .work_folders import settings
+
+            folder = str(Path(settings()["conversations"]) / ("定时任务-" + plan["id"]))
+        own = _own_work_resource(plan, folder)
+    prev_run = thread.get("scheduledRun") or {}
+    prev_res = prev_run.get("resource") or {}
+    target_path = own["path"] if own else target.get("path")
+    same_target = (prev_res.get("projectId") == target["projectId"] and prev_res.get("path") == target_path)
+    fields = _scope_fields(
+        plan, target, plan["authority"], own,
+        prev_run.get("id") if same_target else None,
+        model_profile_id=plan.get("modelProfileId"),
+    )
+
+    def sync(reg):
+        live_thread = reg["threads"].get(ident)
+        if not live_thread or live_thread.get("scheduledPlanId") != plan["id"]:
+            return False
+        live_thread["projectId"] = target["projectId"]
+        if own is not None:
+            live_thread["workResource"] = own
+        else:
+            live_thread.pop("workResource", None)
+        live_thread.update(_with_checkout(reg, fields, target))
+        return True
+
+    return bool(W.change_registry(sync))
+
+
 # `record` 是本次运行的冻结计划。重新核对目录及会话，按实时权限收紧已批准上限，最后返回发送参数与实际执行范围。
 def prepare(record, ident, sv):
     """Recheck the plan before attaching the scope of this particular run."""
     plan = record["plan"]
     signed = plan["target"]
-    current, origin = _target(signed)
+    current, origin, project = _target(signed)
     if signed != current:
         raise W.Problem("schedule_checkout_changed", "当前检出目录身份与计划确认时不同", 409)
     saved = plan["authority"]
     profile = permissions.default_profile()
-    if saved.get("independent") is True and saved.get("mode") in permissions.MODES:
+    is_independent = saved.get("independent") is True
+    if is_independent and saved.get("mode") in permissions.MODES:
         eff_mode = saved["mode"]
     else:
         eff_mode = permissions._min_mode(saved["mode"], profile["mode"])
     authority = dict(saved, mode=eff_mode)
     if origin is not None:
         for key in ("write", "execute"):
-            authority[key] = bool(saved[key] and origin.get(key))
+            authority[key] = bool(saved[key] and _origin_allows(project, origin, key, eff_mode))
+    authority["sandboxMode"] = permissions._scheduled_sandbox(
+        eff_mode, bool(authority.get("write")), bool(authority.get("execute")),
+        independent=is_independent, global_sandbox=profile["sandboxMode"],
+    )
     model_pid, model_summary = confirm_model(plan.get("modelProfileId"))
     project_id = current["projectId"]
     thread = W.registry()["threads"].get(ident, {})
@@ -286,6 +413,7 @@ def prepare(record, ident, sv):
         raise W.Problem("active_run", "定时会话仍有运行正在执行", 409)
     own = thread.get("workResource")
     if project_id is None and (not own or own.get("permission") != "read"
+                               or (current.get("workingDirectory") and own.get("path") != current["path"])
                                or not scoped_resource(thread["scheduledRun"], None, own)):
         raise W.Problem("schedule_access_revoked", "定时会话工作目录已变化或撤权", 403)
     fields = _scope_fields(plan, current, authority, own, record["id"], model_profile_id=model_pid)

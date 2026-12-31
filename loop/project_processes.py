@@ -196,6 +196,8 @@ class Command:
         thread = W.registry()['threads'].get(self.session)
         if not thread or thread.get('archived'):
             raise W.Problem('conversation_closed', '会话已归档或删除，命令已停止', 409)
+        if (scheduled := thread.get('scheduledRun')) and not bool((scheduled.get('authority') or {}).get('execute')):
+            raise W.Problem('resource_denied', '当前定时计划未授权执行命令', 403)
         if self.resource_id is not None:
             _, resource, _, _ = C.context_resource(self.root, self.resource_id, 'execute', register_workspace=False,
                                                     bound_checkout=self.launched_snapshot)
@@ -300,8 +302,11 @@ def start(root, source, args, directory, validate_live):
     project_shell._validate_command(args['argv'], args['timeout'])
     thread, resource, workspace, _, working_directory = project_shell._resolve_shell_target(root, resource_id, cwd)
     if (not thread.get('projectless') or source.get('role') != 'executor'
-            or any(thread.get(k) for k in ('subtaskOf', 'readonlyEvidence', 'scheduledRun', 'archived'))):
+            or any(thread.get(k) for k in ('subtaskOf', 'readonlyEvidence', 'archived'))):
         raise W.Problem('shell_scope', '项目终端限当前用户会话的原生执行者', 403)
+    if scheduled := thread.get('scheduledRun'):
+        if not bool((scheduled.get('authority') or {}).get('execute')):
+            raise W.Problem('resource_denied', '当前定时计划未授权执行命令', 403)
     if resource_id != (resource['id'] if resource else None):
         raise W.Problem('resource_denied', '所选检出目录已变化，命令未启动', 403)
     if not draft and permissions.sandbox_draft(thread['id']):

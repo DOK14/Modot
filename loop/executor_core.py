@@ -467,14 +467,17 @@ class ExecutorCore:
         from . import agent_gateway, permissions, project_download, project_processes, project_shell
         thread = W.registry()["threads"].get(self.session.dir.name, {})
         ordinary_conversation = project_download.accepts_thread(thread)
+        execution_conversation = project_download.accepts_execution_thread(thread)
         preview_start = registry.get('start_application')
-        if ordinary_conversation or preview_start:
+        if execution_conversation or preview_start:
             sandbox = permissions.run_sandbox(self.session.run_id, self.session.dir.name)
             if preview_start and W.host_transport_block('preview', sandbox):
                 registry.omit({'start_application'})
-        if ordinary_conversation:
-            from . import account_balance, imagine_tools, local_file_access
+        if execution_conversation:
+            from . import local_file_access
             local_file_access.install(registry, self.session)
+        if ordinary_conversation:
+            from . import account_balance, imagine_tools
             account_balance.install(registry, self.session, provider)
             imagine_tools.install(registry, self.session, provider)
             if thread.get('projectless') and self.session.run_id:
@@ -553,6 +556,7 @@ class ExecutorCore:
                             enabled=dict(type='boolean', description='可选：创建后是否立即启用，默认 true'),
                             target_scope=dict(type='string', enum=['current', 'project', 'ordinary'], description='可选：执行范围，current=沿用当前会话所属项目或普通目录（默认），project=指定项目，ordinary=普通独立定时目录'),
                             project_id=dict(type='string', description='可选：目标项目 ID 或精确项目名'),
+                            working_directory=dict(type='string', description='可选：普通独立定时任务绑定的本机绝对工作目录路径；省略则使用独立默认目录'),
                             use_current_worktree=dict(type='boolean', description='可选：是否绑定当前会话正在使用的 Git 工作树，默认 false（绑定项目主目录）'),
                             mode=dict(type='string', enum=['ask', 'auto', 'full'], description='可选：该计划允许的最高权限档位，不能超过当前全局权限；默认沿用当前档位'),
                             write=dict(type='boolean', description='可选：是否允许该计划写入文件，默认 false（目标目录须有写授权）'),
@@ -585,13 +589,13 @@ class ExecutorCore:
                             expected_revision=dict(type='integer', description='可选：核对计划版本号')),
                              required=['plan_id'], additionalProperties=False),
                         agent_gateway.adapter('schedule-delete'), zone='offflow', kind='lifecycle'))
-        has_checkout = ordinary_conversation and any(
+        has_checkout = execution_conversation and any(
             r.get('kind') == 'code' and r.get('permission') == 'read'
             for r in (projects.resource_snapshot(thread) or {}).get('resources', ()))
         string = dict(type='string')
         if has_checkout:
             from . import managed_checkouts
-            if thread.get("projectId"):
+            if ordinary_conversation and thread.get("projectId"):
                 registry.add(Tool("manage_worktrees",
                     "同一树可做多件事。list 返回本轮仓库 repositories 和所选仓的工作树 items。"
                     "resource_id 省略时默认主仓，操作附加仓请传该仓 resourceId 或当前检出编号。"
@@ -604,9 +608,8 @@ class ExecutorCore:
                          source=dict(type="string", enum=["committed","current"])), required=["action"], additionalProperties=False),
                     lambda **kw: managed_checkouts.manage(self.root, **kw), zone="offflow", kind="lifecycle"))
             from . import atlas_annotations, project_work
-
-            atlas_annotations.install(self.session, self.root, registry)
-
+            if ordinary_conversation:
+                atlas_annotations.install(self.session, self.root, registry)
             registry.add(Tool('inspect_project_work', '查看本任务已保留的草稿、可回滚的写回记录、临时产物，以及本会话的已发布成果与视频任务（与前端「草稿与产物」同源）。'
                 '在已挂载工作区产出目录的隔离检查中可通过 MODOT_TASK_OUTPUT 访问临时产物（普通命令未挂载时该变量为空）；用户也可在「草稿与产物」中打开和管理。',
                 dict(type='object', properties={}, additionalProperties=False),
@@ -711,7 +714,7 @@ class ExecutorCore:
                 dict(type="object", properties=dict(url=string, name=string),
                      required=["url"], additionalProperties=False),
                 repository_import.private_tool, zone="offflow", kind="lifecycle"))
-        if thread and not any(thread.get(key) for key in ("readonlyEvidence", "subtaskOf", "archived", "scheduledRun", "scheduledPlanId")):
+        if thread and not any(thread.get(key) for key in ("readonlyEvidence", "subtaskOf", "archived")):
             from . import project_workroom
             def open_workroom_file(path, resource_id=None, from_current_pr=False, line=None):
                 if from_current_pr:
@@ -769,10 +772,7 @@ class ExecutorCore:
             groups['media'] = media_tools
         if getattr(self.session, 'continuous_delegation', False):
             groups.pop('subtasks')
-        groups['workspace'].update(advertised & {
-            'atlas_annotate', 'atlas_annotation_plan', 'atlas_pin_baseline',
-            'atlas_record_turn',
-        })
+        groups['workspace'].update(advertised & {'atlas_annotate', 'atlas_annotation_plan', 'atlas_pin_baseline', 'atlas_record_turn'})
         applications = advertised & {'start_application', 'inspect_application', 'stop_application'}
         application_hint = ''
         if applications:

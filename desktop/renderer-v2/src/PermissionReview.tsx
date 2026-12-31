@@ -5,12 +5,14 @@ import { useUiLanguage } from "./UiLanguage";
 import {useEffect, useState} from 'react';
 import {createPortal} from 'react-dom';
 import {useConversationDock} from './ConversationDock';
+import {useCliEngines} from './cliEnginesApi';
 import {permissionOptions} from './ComposerPermissions';
 import {UiIcon} from './UiIcon';
 import {useQuery, useQueryClient} from '@tanstack/react-query';
 import {api, APIError} from './client';
 import './repository-import.css';
 import './desktop-activity.css';
+import './scheduled-tasks-preview.css';
 
 // 后端权限队列返回原申请。
 // `sessionId` 和 `runId` 定位申请的运行，`fingerprint` 将用户的决定绑定到看到的具体动作；
@@ -232,17 +234,24 @@ function usePermissionDecision(refetch:()=>Promise<unknown>){
  return {busy,error,decide};
 }
 function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;enabled:boolean;busy:boolean;onDecide:(row:Request,decision:string,note?:string,extra?:Record<string,unknown>)=>void;composer?:boolean}){
-  const { t } = useUiLanguage();
+  const { t, locale } = useUiLanguage();
+  const copy = (zh: string, en: string) => (locale === "en" ? en : zh);
  const [denyNote, setDenyNote] = useState("");
  const [chosenModelId, setChosenModelId] = useState<string | undefined>(undefined);
  const [chosenDeleteConv, setChosenDeleteConv] = useState<boolean | undefined>(undefined);
+ const [chosenEnabled, setChosenEnabled] = useState<boolean | undefined>(undefined);
+ const [chosenWorkingDir, setChosenWorkingDir] = useState<string | undefined>(undefined);
+ const [pickingDir, setPickingDir] = useState(false);
  const [chosenAuthority, setChosenAuthority] = useState<
-   Partial<{ mode: "ask" | "auto" | "full"; write: boolean; execute: boolean }> | undefined
+   Partial<{ mode: "ask" | "auto" | "full"; write: boolean; execute: boolean; independent: boolean }> | undefined
  >(undefined);
  useEffect(() => {
    setDenyNote("");
    setChosenModelId(undefined);
    setChosenDeleteConv(undefined);
+   setChosenEnabled(undefined);
+   setChosenWorkingDir(undefined);
+   setPickingDir(false);
    setChosenAuthority(undefined);
  }, [row.id, row.fingerprint]);
  const detail=useQuery<Request>({queryKey:['permission-request',row.id,row.state,row.fingerprint],queryFn:()=>api(`/api/v2/permissions/${row.id}`),enabled});
@@ -341,10 +350,11 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
        timingSummary?: string;
        targetLabel?: string;
        targetPath?: string | null;
+       workingDirectory?: string | null;
        hasProject?: boolean;
        modelProfileId?: string | null;
        modelLabel?: string;
-       authority?: { mode?: string; write?: boolean; execute?: boolean };
+       authority?: { mode?: string; write?: boolean; execute?: boolean; independent?: boolean };
        instructionsPreview?: string;
      }
    : undefined;
@@ -360,17 +370,49 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
      ? scheduledAction.authority.mode
      : "ask";
  const selectedScheduleAuthMode: "ask" | "auto" | "full" = chosenAuthority?.mode ?? defaultScheduleAuthMode;
- const selectedScheduleAuthWrite = scheduledHasProject
-   ? (chosenAuthority?.write ?? Boolean(scheduledAction?.authority?.write))
-   : false;
- const selectedScheduleAuthExecute = scheduledHasProject
-   ? (chosenAuthority?.execute ?? Boolean(scheduledAction?.authority?.execute))
-   : false;
- const effectiveScheduleAuthority = {
+ const selectedScheduleAuthWrite = chosenAuthority?.write ?? Boolean(scheduledAction?.authority?.write);
+ const selectedScheduleAuthExecute = chosenAuthority?.execute ?? Boolean(scheduledAction?.authority?.execute);
+ const defaultScheduleAuthIndependent =
+   typeof scheduledAction?.authority?.independent === "boolean"
+     ? scheduledAction.authority.independent
+     : defaultScheduleAuthMode !== "ask";
+ const selectedScheduleAuthIndependent =
+   selectedScheduleAuthMode === "ask"
+     ? false
+     : (chosenAuthority?.independent ??
+         (chosenAuthority?.mode !== undefined ? true : defaultScheduleAuthIndependent));
+ const effectiveScheduleAuthority: {
+   mode: "ask" | "auto" | "full";
+   write: boolean;
+   execute: boolean;
+   independent?: boolean;
+ } = {
    mode: selectedScheduleAuthMode,
-   write: scheduledHasProject ? selectedScheduleAuthWrite : false,
-   execute: scheduledHasProject ? selectedScheduleAuthExecute : false,
+   write: selectedScheduleAuthWrite,
+   execute: selectedScheduleAuthExecute,
+   ...(selectedScheduleAuthIndependent ? { independent: true } : {}),
  };
+ const defaultScheduleEnabled = scheduledAction?.enabled !== false;
+ const selectedScheduleEnabled = chosenEnabled !== undefined ? chosenEnabled : defaultScheduleEnabled;
+ const defaultScheduleWorkingDir = !scheduledHasProject
+   ? (scheduledAction?.workingDirectory ?? scheduledAction?.targetPath ?? "")
+   : "";
+ const selectedScheduleWorkingDir = chosenWorkingDir !== undefined ? chosenWorkingDir : defaultScheduleWorkingDir;
+ const trimmedScheduleWorkingDir = selectedScheduleWorkingDir.trim();
+ const canChooseScheduleDir =
+   typeof window !== "undefined" && typeof window.workbench?.chooseProject === "function";
+ async function pickScheduleWorkingDir() {
+   if (busy || pickingDir || !canChooseScheduleDir) return;
+   setPickingDir(true);
+   try {
+     const picked = await window.workbench.chooseProject();
+     if (picked) setChosenWorkingDir(picked);
+   } catch {
+     // Ignore cancelled or unavailable native folder dialog.
+   } finally {
+     setPickingDir(false);
+   }
+ }
  const scheduleTimingDisplay = scheduledAction?.timing?.frequency === "event"
    ? (scheduledAction.timing.eventTopic?.trim()
        ? t("事件触发 · {topic}", { topic: scheduledAction.timing.eventTopic.trim() })
@@ -387,9 +429,15 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
    enabled: enabled && canPickScheduleModel,
    retry: false,
  });
+ const cliEnginesQuery = useCliEngines(enabled && canPickScheduleModel);
+ const installedScheduleClis = (cliEnginesQuery.data?.engines ?? []).filter(item => item.installed && item.enabled);
  const readyScheduleModels = (modelsQuery.data?.profiles ?? []).filter(p => p.id && p.model && p.has_key);
  const effectiveMainModel = modelsQuery.data?.effective?.main?.model || "";
  const selectedScheduleModelId = chosenModelId !== undefined ? chosenModelId : (scheduledAction?.modelProfileId ?? "");
+ const scheduleModelKnown =
+   !selectedScheduleModelId ||
+   readyScheduleModels.some(p => p.id === selectedScheduleModelId) ||
+   installedScheduleClis.some(cli => `cli:${cli.id}` === selectedScheduleModelId);
  const sessionScope = checked ? detail.data?.sessionScope : undefined;
  const hasBespokeCard = !!(
    media ||
@@ -462,10 +510,26 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
   </> : composer && scheduledAction ? <>
     <div className="schedule-approval-head">
       <strong>{t(heading)}</strong>
-      {kind === "scheduled-task-create" && typeof scheduledAction.enabled === "boolean" && (
-        <span className={"schedule-approval-badge" + (scheduledAction.enabled ? " is-active" : "")}>
-          {t(scheduledAction.enabled ? "立即启用" : "暂不启用")}
-        </span>
+      {kind === "scheduled-task-create" && (
+        canPickScheduleModel ? (
+          <label
+            className={"schedule-approval-badge schedule-approval-checkbox" + (selectedScheduleEnabled ? " is-active" : "")}
+            data-schedule-enabled-toggle="true"
+          >
+            <input
+              type="checkbox"
+              aria-label={t("立即启用")}
+              checked={selectedScheduleEnabled}
+              disabled={busy}
+              onChange={e => setChosenEnabled(e.target.checked)}
+            />
+            <span>{t(selectedScheduleEnabled ? "立即启用" : "暂不启用")}</span>
+          </label>
+        ) : typeof scheduledAction.enabled === "boolean" ? (
+          <span className={"schedule-approval-badge" + (scheduledAction.enabled ? " is-active" : "")}>
+            {t(scheduledAction.enabled ? "立即启用" : "暂不启用")}
+          </span>
+        ) : null
       )}
       {kind === "scheduled-task-delete" && (
         <span className="schedule-approval-badge is-danger">{t("永久删除")}</span>
@@ -667,6 +731,23 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
         <dd>{scheduleTimingDisplay}</dd>
       </div>
     )}
+    {!composer && canPickScheduleModel && (
+      <div className="schedule-approval-item">
+        <dt>{copy("创建后状态", "Initial status")}</dt>
+        <dd>
+          <label className="schedule-approval-checkbox" data-schedule-enabled-toggle="true">
+            <input
+              type="checkbox"
+              aria-label={t("立即启用")}
+              checked={selectedScheduleEnabled}
+              disabled={busy}
+              onChange={e => setChosenEnabled(e.target.checked)}
+            />
+            <span>{t(selectedScheduleEnabled ? "立即启用" : "暂不启用")}</span>
+          </label>
+        </dd>
+      </div>
+    )}
     <div className="schedule-approval-item">
       <dt>{t("任务模型")}</dt>
       <dd>
@@ -683,7 +764,7 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
                 ? t("跟随当前主模型（{model}）", { model: effectiveMainModel })
                 : t("跟随当前主模型（默认）")}
             </option>
-            {selectedScheduleModelId && !readyScheduleModels.some(p => p.id === selectedScheduleModelId) && (
+            {selectedScheduleModelId && !scheduleModelKnown && (
               <option value={selectedScheduleModelId}>{scheduledAction.modelLabel || selectedScheduleModelId}</option>
             )}
             {readyScheduleModels.map(p => {
@@ -692,6 +773,15 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
               const text = nm && md && nm.toLowerCase() !== md.toLowerCase() ? `${nm} · ${md}` : (md || nm || p.id);
               return <option key={p.id} value={p.id}>{text}</option>;
             })}
+            {installedScheduleClis.length > 0 && (
+              <optgroup label={copy("外部官方 CLI 引擎", "External CLI Engines")}>
+                {installedScheduleClis.map(cli => (
+                  <option key={`cli:${cli.id}`} value={`cli:${cli.id}`}>
+                    {`${cli.name}${cli.defaultModel ? ` · ${cli.defaultModel}` : ""}`}
+                  </option>
+                ))}
+              </optgroup>
+            )}
           </select>
         ) : (
           scheduledAction.modelLabel || t("跟随当前主模型")
@@ -720,41 +810,44 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
                   <option key={id} value={id}>{t(label)}</option>
                 ))}
               </select>
-              {scheduledHasProject ? (
-                <div className="schedule-approval-auth-checks">
-                  <label className="schedule-approval-checkbox">
-                    <input
-                      type="checkbox"
-                      checked={selectedScheduleAuthWrite}
-                      disabled={busy}
-                      onChange={e =>
-                        setChosenAuthority(old => ({ ...old, write: e.target.checked }))
-                      }
-                    />
-                    <span>{t("允许写文件")}</span>
-                  </label>
-                  <label className="schedule-approval-checkbox">
-                    <input
-                      type="checkbox"
-                      checked={selectedScheduleAuthExecute}
-                      disabled={busy}
-                      onChange={e =>
-                        setChosenAuthority(old => ({ ...old, execute: e.target.checked }))
-                      }
-                    />
-                    <span>{t("允许运行命令")}</span>
-                  </label>
-                </div>
-              ) : (
+              <div className="schedule-approval-auth-checks">
+                <label className="schedule-approval-checkbox">
+                  <input
+                    type="checkbox"
+                    checked={selectedScheduleAuthWrite}
+                    disabled={busy}
+                    onChange={e =>
+                      setChosenAuthority(old => ({ ...old, write: e.target.checked }))
+                    }
+                  />
+                  <span>{t("允许写文件")}</span>
+                </label>
+                <label className="schedule-approval-checkbox">
+                  <input
+                    type="checkbox"
+                    checked={selectedScheduleAuthExecute}
+                    disabled={busy}
+                    onChange={e =>
+                      setChosenAuthority(old => ({ ...old, execute: e.target.checked }))
+                    }
+                  />
+                  <span>{t("允许运行命令")}</span>
+                </label>
+              </div>
+              {!scheduledHasProject && (
                 <small className="schedule-approval-auth-note">
-                  {t(
-                    selectedScheduleAuthMode === "full"
-                      ? "独立权限上限：该计划无人值守执行时将以「完全访问权限」运行（高危/破坏性操作仍需人工确认）"
-                      : "独立会话无项目写盘范围；档位控制 MCP/插件与工具审批",
-                  )}
+                  {trimmedScheduleWorkingDir
+                    ? copy(
+                        "普通会话将在下方指定工作目录执行；以上开关控制该目录内的文件写入与命令运行权限。",
+                        "Ordinary session runs in the selected folder below; toggles above govern file writes and command execution.",
+                      )
+                    : copy(
+                        "普通会话将在独立定时工作目录执行；以上开关控制该目录内的文件写入与命令运行权限。",
+                        "Ordinary session runs in its dedicated scheduled folder; toggles above govern file writes and command execution.",
+                      )}
                 </small>
               )}
-              {scheduledHasProject && selectedScheduleAuthMode === "full" && (
+              {selectedScheduleAuthMode === "full" && (
                 <small className="schedule-approval-auth-note">
                   {t("独立权限上限：该计划无人值守执行时将以「完全访问权限」运行（高危/破坏性操作仍需人工确认）")}
                 </small>
@@ -768,18 +861,67 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
                 modeText,
                 t(scheduledAction.authority?.write ? "允许写入" : "只读"),
                 t(scheduledAction.authority?.execute ? "允许命令" : "禁止命令"),
+                scheduledAction.authority?.independent ? t("独立上限") : "",
               ].filter(Boolean).join(" · ");
             })()
           )}
         </dd>
       </div>
     )}
-    {scheduledAction.targetLabel && (
+    {(scheduledAction.targetLabel || (canPickScheduleModel && !scheduledHasProject)) && (
       <div className="schedule-approval-item is-full">
         <dt>{t("执行目录")}</dt>
         <dd>
-          {scheduledAction.targetLabel}
-          {scheduledAction.targetPath && <> · <code>{scheduledAction.targetPath}</code></>}
+          {canPickScheduleModel && !scheduledHasProject ? (
+            <div className="schedule-dir-picker">
+              <div className="schedule-dir-picker-row">
+                <input
+                  type="text"
+                  className="schedule-approval-model-select"
+                  aria-label={copy("执行工作目录", "Working directory")}
+                  disabled={busy}
+                  placeholder={copy("独立定时工作目录（可选填或选择本地文件夹）", "Dedicated scheduled folder (choose or enter a local folder)")}
+                  value={selectedScheduleWorkingDir}
+                  onChange={e => setChosenWorkingDir(e.target.value)}
+                />
+                {canChooseScheduleDir && (
+                  <button
+                    type="button"
+                    className="schedule-dir-picker-btn"
+                    disabled={busy || pickingDir}
+                    onClick={() => void pickScheduleWorkingDir()}
+                  >
+                    {copy("选择文件夹", "Choose folder")}
+                  </button>
+                )}
+                {trimmedScheduleWorkingDir && (
+                  <button
+                    type="button"
+                    className="schedule-dir-picker-btn"
+                    disabled={busy}
+                    onClick={() => setChosenWorkingDir("")}
+                  >
+                    {copy("清除", "Clear")}
+                  </button>
+                )}
+              </div>
+              <small className="schedule-approval-auth-note">
+                {trimmedScheduleWorkingDir
+                  ? <>
+                      {copy("将绑定本地目录：", "Bound local directory: ")}
+                      <code>{trimmedScheduleWorkingDir}</code>
+                    </>
+                  : copy("未指定本地文件夹，将使用「独立定时工作目录」。", "No local folder selected; uses the dedicated scheduled folder.")}
+              </small>
+            </div>
+          ) : (
+            <>
+              {scheduledAction.targetLabel || copy("独立定时工作目录", "Dedicated scheduled folder")}
+              {(scheduledAction.workingDirectory || scheduledAction.targetPath) && (
+                <> · <code>{scheduledAction.workingDirectory || scheduledAction.targetPath}</code></>
+              )}
+            </>
+          )}
         </dd>
       </div>
     )}
@@ -840,6 +982,12 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
                   overrides: {
                     modelProfileId: selectedScheduleModelId || null,
                     authority: effectiveScheduleAuthority,
+                    enabled: selectedScheduleEnabled,
+                    ...(!scheduledHasProject && trimmedScheduleWorkingDir
+                      ? { workingDirectory: trimmedScheduleWorkingDir }
+                      : !scheduledHasProject && chosenWorkingDir !== undefined && defaultScheduleWorkingDir
+                        ? { workingDirectory: null }
+                        : {}),
                   },
                 }
               : canToggleDeleteConv

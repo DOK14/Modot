@@ -18,6 +18,11 @@ def accepts_thread(thread):
         'subtaskOf', 'readonlyEvidence', 'scheduledRun', 'scheduledPlanId', 'activeDelegation', 'archived'))
 
 
+def accepts_execution_thread(thread):
+    return bool(thread) and not any(thread.get(key) for key in (
+        'subtaskOf', 'readonlyEvidence', 'activeDelegation', 'archived'))
+
+
 def public_url(url):
     if not isinstance(url, str) or not 1 <= len(url) <= 8192 or any(ord(c) <= 32 or ord(c) == 127 for c in url):
         raise W.Problem('invalid_download_url', '请提供完整的公开 HTTP 或 HTTPS 文件地址')
@@ -138,7 +143,7 @@ def run(root, resource_id, url, relative_path, replace_existing=False, expected_
     with project_task_view.action_gate(resource_id):
         thread, resource, ws, owner = code_service.context_resource(root, resource_id, 'write')
         if (not owner.get('nativeExecutor') or owner.get('role') != 'executor' or
-                not accepts_thread(thread)):
+                not accepts_execution_thread(thread)):
             raise W.Problem('download_scope', '文件下载需要当前项目会话的执行权限', 403)
         # 公网文件下载始终通过暂存区流式落盘并核对 SHA-256，不受日常代码编辑的沙箱草稿开关影响。
         view = project_task_view.for_action(root, thread, resource, ws, owner, 'write', force_stage=True)
