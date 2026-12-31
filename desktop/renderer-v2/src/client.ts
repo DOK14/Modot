@@ -171,6 +171,7 @@ export class APIError extends Error {
     public status: number,
     public code: string,
     message: string,
+    public body?: Record<string, unknown>,
   ) {
     super(message);
   }
@@ -395,8 +396,9 @@ export async function api<T = any>(
   if (result.status >= 400 || (result.status === 202 && !accepted) || result.body.ok === false)
     throw new APIError(
       result.status,
-      result.body.code || "unknown",
-      result.body.error || result.body.why || result.body.note || "操作未完成",
+      result.body.code || result.body.errorCode || "unknown",
+      result.body.error || result.body.message || result.body.why || result.body.note || "操作未完成",
+      result.body,
     );
   const queuedSend = result.body.queued && path.match(/^\/api\/v2\/conversations\/threads\/([^/]+)\/send$/);
   if (queuedSend && requestId) trackFollowup(decodeURIComponent(queuedSend[1]), requestId, true);
@@ -591,25 +593,225 @@ export function loadJSON<T>(key: string, fallback: T): T {
   }
 }
 
+export type VoiceSttMode = "auto" | "local_neural" | "provider" | "custom" | "os_native";
+export type VoiceActiveTier = "local_neural" | "custom" | "provider" | "os_native" | "none";
+export type VoiceAccuracyTier = "high" | "basic" | "none";
+export type VoiceLocalModelStatus = "not_installed" | "downloading" | "installed" | "error";
+export type VoiceLocalModelStage =
+  | ""
+  | "runtime"
+  | "model"
+  | "extracting"
+  | "verifying"
+  | "ready"
+  | "cancelled"
+  | "error";
+
+export type VoiceAudioMetrics = {
+  durationMs: number;
+  rms: number;
+  peak: number;
+  sampleRate?: number;
+  channels?: number;
+};
+
+export type VoiceFallbackNotice = {
+  code: string;
+  message: string;
+  canDownloadLocalModel?: boolean;
+};
+
+export type VoiceLocalModelInfo = {
+  id: string;
+  name: string;
+  estimatedMb: number;
+  installed: boolean;
+  runtimeInstalled: boolean;
+  modelInstalled: boolean;
+  status: VoiceLocalModelStatus;
+  progress: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  stage: VoiceLocalModelStage;
+  activeMirror: string;
+  error: string;
+  installDir: string;
+  diskBytes: number;
+};
+
+export type VoiceProviderCandidate = {
+  profileId: string;
+  profileName: string;
+  providerId: string;
+  protocol: string;
+  sttModel: string;
+  baseUrl: string;
+  supported: boolean;
+  cachedUnsupported: boolean;
+};
+
+export type VoiceOsNativeInfo = {
+  available: boolean;
+  engine: string;
+  label: string;
+  accuracyTier: VoiceAccuracyTier;
+  platform: string;
+};
+
+export type VoiceCustomConfigInfo = {
+  configured: boolean;
+  source: "none" | "env" | "file";
+  baseUrl: string;
+  model: string;
+  hasApiKey: boolean;
+  apiKeyMasked: string;
+  hasLocalCmd: boolean;
+  mirrorUrl: string;
+};
+
+export type VoiceSttSettingsData = {
+  mode: VoiceSttMode;
+  baseUrl: string;
+  model: string;
+  hasApiKey: boolean;
+  apiKeyMasked: string;
+  mirrorUrl: string;
+  language: string;
+};
+
+export type VoiceStatusResponse = {
+  ok: boolean;
+  mode: VoiceSttMode;
+  activeTier: VoiceActiveTier;
+  activeEngine: string;
+  activeEngineLabel: string;
+  accuracyTier: VoiceAccuracyTier;
+  ready: boolean;
+  localModel: VoiceLocalModelInfo;
+  providers: VoiceProviderCandidate[];
+  osNative: VoiceOsNativeInfo;
+  custom: VoiceCustomConfigInfo;
+  settings: VoiceSttSettingsData;
+};
+
+export type VoiceSettingsUpdateRequest = {
+  mode?: VoiceSttMode;
+  baseUrl?: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  model?: string;
+  mirrorUrl?: string;
+  language?: string;
+};
+
+export type VoiceSettingsUpdateResponse = {
+  ok: boolean;
+  status: VoiceStatusResponse;
+};
+
+export type VoiceLocalModelDownloadResponse = {
+  ok: boolean;
+  started: boolean;
+  alreadyInstalled: boolean;
+  alreadyDownloading: boolean;
+  localModel: VoiceLocalModelInfo;
+  status: VoiceStatusResponse;
+};
+
+export type VoiceLocalModelCancelResponse = {
+  ok: boolean;
+  cancelled: boolean;
+  localModel: VoiceLocalModelInfo;
+  status: VoiceStatusResponse;
+};
+
+export type VoiceLocalModelDeleteResponse = {
+  ok: boolean;
+  deleted: boolean;
+  localModel: VoiceLocalModelInfo;
+  status: VoiceStatusResponse;
+};
+
 export type VoiceTranscribeRequest = {
   audioBase64: string;
   mimeType: string;
   language?: string;
+  prompt?: string;
+  mode?: VoiceSttMode;
 };
 
 export type VoiceTranscribeResponse = {
   ok: boolean;
   text: string;
+  engine?: string;
+  engineLabel?: string;
+  accuracyTier?: VoiceAccuracyTier;
   provider?: string;
   model?: string;
   language?: string;
   durationMs?: number;
+  rms?: number;
+  peak?: number;
+  audioMetrics?: VoiceAudioMetrics;
+  fallbackNotice?: VoiceFallbackNotice;
 };
 
 export async function transcribeVoice(
   payload: VoiceTranscribeRequest,
 ): Promise<VoiceTranscribeResponse> {
   return api<VoiceTranscribeResponse>("/api/v2/voice/transcribe", payload, true);
+}
+
+export async function getVoiceStatus(): Promise<VoiceStatusResponse> {
+  return api<VoiceStatusResponse>("/api/v2/voice/status");
+}
+
+export async function saveVoiceSettings(
+  payload: VoiceSettingsUpdateRequest,
+): Promise<VoiceSettingsUpdateResponse> {
+  return api<VoiceSettingsUpdateResponse>("/api/v2/voice/settings", payload, true);
+}
+
+export async function startVoiceLocalModelDownload(
+  mirrorUrl?: string,
+): Promise<VoiceLocalModelDownloadResponse> {
+  const payload = mirrorUrl && mirrorUrl.trim() ? { mirrorUrl: mirrorUrl.trim() } : {};
+  return api<VoiceLocalModelDownloadResponse>("/api/v2/voice/local-model/download", payload, true);
+}
+
+export async function cancelVoiceLocalModelDownload(): Promise<VoiceLocalModelCancelResponse> {
+  return api<VoiceLocalModelCancelResponse>("/api/v2/voice/local-model/cancel", {}, true);
+}
+
+export async function deleteVoiceLocalModel(): Promise<VoiceLocalModelDeleteResponse> {
+  // Electron bridge-v2.cjs only permits GET/POST over workbench:request IPC;
+  // use the POST delete alias on IPC and standard DELETE on HTTP transports.
+  if (transport instanceof IpcTransport) {
+    return api<VoiceLocalModelDeleteResponse>("/api/v2/voice/local-model/delete", {}, true);
+  }
+  const requestId = crypto.randomUUID();
+  let result: Reply;
+  try {
+    result = await transport.request({
+      path: "/api/v2/voice/local-model",
+      method: "DELETE",
+      requestId,
+    });
+  } catch {
+    throw new APIError(0, "unknown", "本地服务连接中断，请稍后重试。");
+  }
+  if (!result.body || typeof result.body !== "object") {
+    throw new APIError(502, "protocol", "接口格式不兼容");
+  }
+  if (result.status >= 400 || result.body.ok === false) {
+    throw new APIError(
+      result.status,
+      result.body.code || result.body.errorCode || "unknown",
+      result.body.error || result.body.message || result.body.why || result.body.note || "操作未完成",
+      result.body,
+    );
+  }
+  return result.body as VoiceLocalModelDeleteResponse;
 }
 
 export type OnboardingEngineStatus = {

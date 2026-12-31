@@ -18,6 +18,7 @@ import { UiIcon } from "./UiIcon";
 import { ModelBrandIcon } from "./ModelBrandIcon";
 import { WorkFolderSettings } from "./NewFolderProject";
 import { AppUpdateSettings } from "./AppUpdateSettings";
+import { VoiceSttSettings } from "./VoiceSttSettings";
 import { CliEnginesSettings } from "./CliEnginesSettings";
 import { InterfaceZoomControl, type InterfaceZoom } from "./InterfaceZoom";
 import { Badge, Button, InlineAlert, UiDialog, type UiIconName } from "./ui";
@@ -83,6 +84,7 @@ const options = [
   ["general", "close-window", "关闭窗口时", "退出 后台 托盘 保留"],
   ["general", "app-update", "版本与更新", "版本 更新 升级 检查更新 新版本 version update release"],
   ["general", "work-folders", "工作总目录", "文件夹 项目 会话 路径 保存 工作文件"],
+  ["general", "voice-stt", "语音输入（STT）", "voice stt speech dictation mic 语音 听写 麦克风 离线模型 SenseVoice"],
   ["general", "mac-app-update", "应用更新与旧版清理", "更新 升级 安装包 替换 旧版 Modot-local update"],
   ["appearance", "interface-mode", "界面模式", "正常模式 极简模式 低配电脑 性能 动画 绘制 interface mode normal minimal low-end performance animations"],
   ["appearance", "theme", "主题", "深色 浅色 颜色 跟随系统 高对比度 dark light"],
@@ -623,7 +625,7 @@ export function Settings({
     if (words.every(word => (name + " " + aliases).toLocaleLowerCase().includes(word))) return 1;
     return 2;
   };
-  const labelOf = (s: string) => (isUiMessage(s) ? t(s) : locale === "en" && s === "缓存命中率" ? "Prompt Cache Metrics" : s);
+  const labelOf = (s: string) => (isUiMessage(s) ? t(s) : locale === "en" && s === "缓存命中率" ? "Prompt Cache Metrics" : locale === "en" && s === "语音输入（STT）" ? "Voice Dictation (STT)" : s);
   const matches = options
     .filter(([page, , name, aliases]) =>
       words.every(word => (labelOf(name) + " " + name + " " + aliases + " " + page + " " + pageName(page)).toLocaleLowerCase().includes(word)),
@@ -1143,12 +1145,9 @@ export function Settings({
             </div>
             {tab === "general" && <WindowCloseSetting />}
           </div>
-          <div className="settings-card" data-setting-item="work-folders" data-highlight={highlight("work-folders")}>
-            {tab === "general" && <WorkFolderSettings />}
-          </div>
-          <div className="settings-card" data-setting-item="app-update" data-highlight={highlight("app-update")}>
-            {tab === "general" && <AppUpdateSettings />}
-          </div>
+          <div className="settings-card" data-setting-item="work-folders" data-highlight={highlight("work-folders")}>{tab === "general" && <WorkFolderSettings />}</div>
+          <div className="settings-card" data-setting-item="voice-stt" data-highlight={highlight("voice-stt")}>{tab === "general" && <VoiceSttSettings />}</div>
+          <div className="settings-card" data-setting-item="app-update" data-highlight={highlight("app-update")}>{tab === "general" && <AppUpdateSettings />}</div>
           <MacAppUpdateCard visible={tab === "general"} highlighted={highlight("mac-app-update")} />
         </section>
 

@@ -48,6 +48,12 @@ _LEGACY_SESSION_RX = re.compile(r"^/api/sessions/([^/]+)(?:/.*)?$")
 
 _ADMIN_ANY_METHOD_PATTERNS = (re.compile(r"^/api/v2/auth/tokens(?:/[^/]+)?$"),)
 _ADMIN_THREAD_POST_PATTERNS = (re.compile(r"^/api/v2/(?:conversations|workspaces/[^/]+)/threads/[^/]+/(?:permissions|scope|delete)$"),)
+_ADMIN_VOICE_POST_PATTERNS = (
+    re.compile(r"^/api/v2/voice/(?:settings|local-model/(?:download|cancel|delete))$"),
+)
+_ADMIN_VOICE_DELETE_PATTERNS = (
+    re.compile(r"^/api/v2/voice/local-model$"),
+)
 _APPROVE_POST_PATTERNS = (
     _APPROVAL_DECIDE_RX,
     re.compile(r"^/api/v2/conversations/threads/[^/]+/restorations/[^/]+/(?:approve|revoke)$"),
@@ -328,12 +334,16 @@ def required_scope_for_request(method: str, path: str) -> str:
     if m in ("GET", "HEAD", "OPTIONS"):
         return "read"
     if m == "POST":
-        if any(rx.fullmatch(clean_path) for rx in _ADMIN_THREAD_POST_PATTERNS):
+        if any(rx.fullmatch(clean_path) for rx in _ADMIN_THREAD_POST_PATTERNS) or any(
+            rx.fullmatch(clean_path) for rx in _ADMIN_VOICE_POST_PATTERNS
+        ):
             return "admin"
         if any(rx.fullmatch(clean_path) for rx in _APPROVE_POST_PATTERNS):
             return "approve"
         if any(rx.fullmatch(clean_path) for rx in _RUN_POST_PATTERNS):
             return "run"
+        return "admin"
+    if m == "DELETE" and any(rx.fullmatch(clean_path) for rx in _ADMIN_VOICE_DELETE_PATTERNS):
         return "admin"
     if m in ("PUT", "DELETE") and any(rx.fullmatch(clean_path) for rx in _RUN_PUT_DELETE_PATTERNS):
         return "run"

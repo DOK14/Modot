@@ -1,33 +1,66 @@
-// M7-1 语音听写按钮：按住说话 / 单击切换录音、取消录音、后端 STT 转写、
-// 浏览器 SpeechRecognition 回退与权限拒绝优雅降级（永不清空或锁死用户草稿）。
+// Local-first voice dictation button:
+// click-to-toggle (<300ms) + press-and-hold (>=300ms) with starting lock & pointer capture,
+// AnalyserNode live mic level & silence detection, zero broken Electron Web Speech,
+// granular error notices, and inline 1-click CN-mirror local model download progress.
 
-import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
-import { transcribeVoice, type VoiceTranscribeRequest, type VoiceTranscribeResponse } from "./client";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
+import {
+  APIError,
+  cancelVoiceLocalModelDownload,
+  getVoiceStatus,
+  startVoiceLocalModelDownload,
+  transcribeVoice,
+  type VoiceLocalModelCancelResponse,
+  type VoiceLocalModelDownloadResponse,
+  type VoiceLocalModelInfo,
+  type VoiceStatusResponse,
+  type VoiceTranscribeRequest,
+  type VoiceTranscribeResponse,
+} from "./client";
 import { useUiLanguage } from "./UiLanguage";
 import { UiIcon } from "./UiIcon";
 import {
+  FRONTEND_SILENCE_RMS_FLOOR,
   HOLD_TO_TALK_THRESHOLD_MS,
   MAX_RECORDING_SECONDS,
+  MIN_RECORDING_MS,
   blobToBase64,
+  buildVoiceNotice,
   classifyVoiceError,
+  createMicLevelMonitor,
   formatDictationDuration,
+  formatLocalModelStage,
+  formatVoiceBytes,
   getBrowserSpeechRecognitionCtor,
+  isElectronEnvironment,
   mergeDictationTranscript,
   pickSupportedAudioMimeType,
+  voiceCopy,
   type BrowserSpeechInstance,
+  type MicLevelMonitor,
   type VoiceDictationState,
   type VoiceNotice,
   type VoiceNoticeKind,
 } from "./voiceDictation";
 import "./voice-and-onboarding.css";
+import "./voice-dictation.css";
 
 export {
   HOLD_TO_TALK_THRESHOLD_MS,
   MAX_RECORDING_SECONDS,
   blobToBase64,
+  buildVoiceNotice,
   classifyVoiceError,
   formatDictationDuration,
   getBrowserSpeechRecognitionCtor,
+  isElectronEnvironment,
   mergeDictationTranscript,
   type VoiceDictationState,
   type VoiceNotice,
@@ -44,12 +77,32 @@ function MicGlyph() {
   );
 }
 
+function MicLevelBars({ level }: { level: number }) {
+  const safe = Math.max(0, Math.min(1, Number.isFinite(level) ? level : 0));
+  const bars = [
+    Math.max(0.22, Math.min(1, 0.22 + safe * 0.65)),
+    Math.max(0.28, Math.min(1, 0.28 + safe * 0.95)),
+    Math.max(0.22, Math.min(1, 0.22 + safe * 0.72)),
+  ];
+  return (
+    <span className="voice-level-meter" data-voice-level-meter="true" data-level={Math.round(safe * 100)} aria-hidden="true">
+      {bars.map((scale, idx) => (
+        <span key={idx} className="voice-level-bar" style={{ transform: `scaleY(${scale.toFixed(2)})` }} />
+      ))}
+    </span>
+  );
+}
+
 export type VoiceDictationButtonProps = {
   disabled?: boolean;
   language?: string;
   onTranscript: (text: string) => void;
   transcribe?: (req: VoiceTranscribeRequest) => Promise<VoiceTranscribeResponse>;
   requestMicPermission?: () => Promise<{ granted: boolean; status: string }>;
+  getStatus?: () => Promise<VoiceStatusResponse>;
+  startLocalModelDownload?: () => Promise<VoiceLocalModelDownloadResponse>;
+  cancelLocalModelDownload?: () => Promise<VoiceLocalModelCancelResponse>;
+  downloadPollIntervalMs?: number;
 };
 
 export function VoiceDictationButton({
@@ -58,26 +111,48 @@ export function VoiceDictationButton({
   onTranscript,
   transcribe = transcribeVoice,
   requestMicPermission,
+  getStatus = getVoiceStatus,
+  startLocalModelDownload = () => startVoiceLocalModelDownload(),
+  cancelLocalModelDownload = cancelVoiceLocalModelDownload,
+  downloadPollIntervalMs = 800,
 }: VoiceDictationButtonProps) {
   const { t, locale } = useUiLanguage();
   const [state, setState] = useState<VoiceDictationState>("idle");
   const [elapsedSec, setElapsedSec] = useState(0);
+  const [micLevel, setMicLevel] = useState(0);
   const [notice, setNotice] = useState<VoiceNotice | null>(null);
   const [preferBrowserSpeech, setPreferBrowserSpeech] = useState(false);
+  const [downloadModel, setDownloadModel] = useState<VoiceLocalModelInfo | null>(null);
+  const [downloadActionBusy, setDownloadActionBusy] = useState(false);
 
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
   const stateRef = useRef<VoiceDictationState>("idle");
-  stateRef.current = state;
   const pointerDownAtRef = useRef<number | null>(null);
+  const activePointerIdRef = useRef<number | null>(null);
+  const windowPointerUpRef = useRef<((ev: PointerEvent) => void) | null>(null);
+  const windowPointerCancelRef = useRef<((ev: PointerEvent) => void) | null>(null);
+  const releasedWhileStartingRef = useRef(false);
   const skipNextClickRef = useRef(false);
   const cancelledRef = useRef(false);
+  const hadSpeechErrorRef = useRef(false);
+  const localModelInstalledRef = useRef(false);
+  const recordingStartedAtRef = useRef(0);
   const mediaStreamRef = useRef<MediaStream | null>(null);
+  const meterRef = useRef<MicLevelMonitor | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const speechRef = useRef<BrowserSpeechInstance | null>(null);
   const speechTextRef = useRef("");
   const timerRef = useRef<number | null>(null);
+  const downloadPollRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
 
   const effectiveLang = language || (locale === "en" ? "en" : "zh");
+
+  const setStateSafe = useCallback((next: VoiceDictationState) => {
+    stateRef.current = next;
+    setState(next);
+  }, []);
 
   const clearTimer = useCallback(() => {
     if (timerRef.current !== null) {
@@ -86,41 +161,152 @@ export function VoiceDictationButton({
     }
   }, []);
 
+  const clearDownloadPoll = useCallback(() => {
+    if (downloadPollRef.current !== null) {
+      window.clearInterval(downloadPollRef.current);
+      downloadPollRef.current = null;
+    }
+  }, []);
+
+  const stopMeter = useCallback(() => {
+    const meter = meterRef.current;
+    meterRef.current = null;
+    if (meter) {
+      try { meter.stop(); } catch {}
+    }
+    setMicLevel(0);
+  }, []);
+
   const releaseTracks = useCallback(() => {
+    stopMeter();
     const stream = mediaStreamRef.current;
     mediaStreamRef.current = null;
     if (!stream) return;
     for (const track of stream.getTracks()) {
       try { track.stop(); } catch {}
     }
+  }, [stopMeter]);
+
+  const clearWindowPointerListeners = useCallback(() => {
+    if (windowPointerUpRef.current) {
+      window.removeEventListener("pointerup", windowPointerUpRef.current);
+      windowPointerUpRef.current = null;
+    }
+    if (windowPointerCancelRef.current) {
+      window.removeEventListener("pointercancel", windowPointerCancelRef.current);
+      windowPointerCancelRef.current = null;
+    }
   }, []);
 
-  const buildNotice = useCallback((kind: VoiceNoticeKind, rawReason = ""): VoiceNotice => {
-    const hasBrowser = getBrowserSpeechRecognitionCtor() !== null;
-    if (kind === "permission_denied") {
-      return { kind, message: t("麦克风权限被拒绝，请在系统隐私设置中允许 Modot 访问麦克风后重试（草稿已保留）。") };
+  const makeNotice = useCallback((kind: VoiceNoticeKind, extra?: {
+    rawReason?: string;
+    code?: string;
+    detail?: string;
+    suggestion?: string;
+    canDownloadLocalModel?: boolean;
+  }): VoiceNotice => {
+    return buildVoiceNotice(kind, {
+      locale,
+      rawReason: extra?.rawReason,
+      code: extra?.code,
+      detail: extra?.detail,
+      suggestion: extra?.suggestion,
+      canDownloadLocalModel: extra?.canDownloadLocalModel,
+      localModelInstalled: localModelInstalledRef.current,
+    });
+  }, [locale]);
+
+  const pollLocalModelStatus = useCallback(() => {
+    clearDownloadPoll();
+    const tick = async () => {
+      try {
+        const res = await getStatus();
+        if (!mountedRef.current || !res?.localModel) return;
+        const lm = res.localModel;
+        setDownloadModel(lm);
+        if (lm.installed || lm.status === "installed") {
+          localModelInstalledRef.current = true;
+          clearDownloadPoll();
+          setNotice(makeNotice("local_model_ready"));
+        } else if (lm.status !== "downloading") {
+          clearDownloadPoll();
+          if (lm.status === "error") {
+            setNotice({
+              kind: "error",
+              tone: "danger",
+              message: voiceCopy(locale, "downloadFailed", { reason: lm.error || "unknown" }),
+              canDownloadLocalModel: true,
+            });
+          }
+        }
+      } catch {}
+    };
+    void tick();
+    downloadPollRef.current = window.setInterval(() => { void tick(); }, Math.max(100, downloadPollIntervalMs));
+  }, [clearDownloadPoll, downloadPollIntervalMs, getStatus, locale, makeNotice]);
+
+  const handleStartLocalDownload = useCallback(async () => {
+    if (downloadActionBusy) return;
+    setDownloadActionBusy(true);
+    try {
+      const res = await startLocalModelDownload();
+      if (!mountedRef.current) return;
+      const lm = res?.localModel ?? res?.status?.localModel ?? null;
+      if (lm) setDownloadModel(lm);
+      if (res?.alreadyInstalled || lm?.installed || lm?.status === "installed") {
+        localModelInstalledRef.current = true;
+        clearDownloadPoll();
+        setNotice(makeNotice("local_model_ready"));
+      } else {
+        setNotice(makeNotice("local_model_downloading"));
+        pollLocalModelStatus();
+      }
+    } catch (err) {
+      if (!mountedRef.current) return;
+      const reason = err instanceof Error ? err.message : String(err);
+      setNotice({
+        kind: "error",
+        tone: "danger",
+        message: voiceCopy(locale, "downloadFailed", { reason }),
+        canDownloadLocalModel: true,
+      });
+    } finally {
+      if (mountedRef.current) setDownloadActionBusy(false);
     }
-    if (kind === "no_device") {
-      return { kind, message: t("未检测到可用的麦克风设备，请检查录音设备连接（草稿已保留）。") };
+  }, [clearDownloadPoll, downloadActionBusy, locale, makeNotice, pollLocalModelStatus, startLocalModelDownload]);
+
+  const handleCancelLocalDownload = useCallback(async () => {
+    if (downloadActionBusy) return;
+    setDownloadActionBusy(true);
+    clearDownloadPoll();
+    try {
+      const res = await cancelLocalModelDownload();
+      if (!mountedRef.current) return;
+      setDownloadModel(res?.localModel ?? null);
+      setNotice({
+        kind: "stt_not_configured",
+        tone: "info",
+        message: voiceCopy(locale, "downloadCancelled"),
+        canDownloadLocalModel: true,
+      });
+    } catch {} finally {
+      if (mountedRef.current) setDownloadActionBusy(false);
     }
-    if (kind === "stt_not_configured") {
-      return {
-        kind,
-        message: hasBrowser
-          ? t("当前未配置后端 STT 服务，可直接改用浏览器语音识别或配置 STT 服务（草稿已保留）。")
-          : t("当前未配置语音识别（STT）服务，请配置兼容的 STT 模型接口或本地 STT 命令；原有草稿已保留。"),
-        canUseBrowserFallback: hasBrowser,
-      };
-    }
-    if (kind === "unsupported") return { kind, message: t("当前环境不支持浏览器录音或语音识别（草稿已保留）。") };
-    if (kind === "audio_too_large") return { kind, message: t("录音体积超过 16 MiB 上限，请缩短单次录音时长后重试（草稿已保留）。") };
-    if (kind === "empty") return { kind, message: t("未识别到有效语音内容。") };
-    return { kind: "error", message: t("语音转写失败，原有草稿已保留：{reason}", { reason: rawReason || "unknown" }) };
-  }, [t]);
+  }, [cancelLocalModelDownload, clearDownloadPoll, downloadActionBusy, locale]);
 
   const stopRecording = useCallback((cancel: boolean) => {
     cancelledRef.current = cancel;
     clearTimer();
+    if (stateRef.current === "starting") {
+      if (cancel) releasedWhileStartingRef.current = false;
+      else releasedWhileStartingRef.current = true;
+      if (cancel) {
+        releaseTracks();
+        setStateSafe("idle");
+        setElapsedSec(0);
+      }
+      return;
+    }
     const rec = recorderRef.current;
     if (rec && rec.state !== "inactive") {
       try { rec.stop(); } catch {}
@@ -128,7 +314,7 @@ export function VoiceDictationButton({
         recorderRef.current = null;
         chunksRef.current = [];
         releaseTracks();
-        setState("idle");
+        setStateSafe("idle");
         setElapsedSec(0);
       }
       return;
@@ -139,15 +325,15 @@ export function VoiceDictationButton({
       try { cancel ? speech.abort() : speech.stop(); } catch {}
       if (cancel) {
         speechTextRef.current = "";
-        setState("idle");
+        setStateSafe("idle");
         setElapsedSec(0);
       }
       return;
     }
     releaseTracks();
-    setState("idle");
+    setStateSafe("idle");
     setElapsedSec(0);
-  }, [clearTimer, releaseTracks]);
+  }, [clearTimer, releaseTracks, setStateSafe]);
 
   const startTimer = useCallback(() => {
     clearTimer();
@@ -162,9 +348,15 @@ export function VoiceDictationButton({
   }, [clearTimer, stopRecording]);
 
   const startBrowserSpeech = useCallback(() => {
+    // Strictly forbidden in Electron; getBrowserSpeechRecognitionCtor() returns null in Electron.
     const Ctor = getBrowserSpeechRecognitionCtor();
-    if (!Ctor) { setNotice(buildNotice("unsupported")); return; }
+    if (!Ctor) {
+      setStateSafe("idle");
+      setNotice(makeNotice("unsupported"));
+      return;
+    }
     cancelledRef.current = false;
+    hadSpeechErrorRef.current = false;
     speechTextRef.current = "";
     const instance = new Ctor();
     instance.lang = effectiveLang === "en" ? "en-US" : "zh-CN";
@@ -176,42 +368,56 @@ export function VoiceDictationButton({
         const piece = event.results[i]?.[0]?.transcript?.trim();
         if (piece) pieces.push(piece);
       }
-      if (pieces.length) speechTextRef.current = [speechTextRef.current, pieces.join(" ")].filter(Boolean).join(" ");
+      if (pieces.length) {
+        speechTextRef.current = [speechTextRef.current, pieces.join(" ")].filter(Boolean).join(" ");
+      }
     };
     instance.onerror = (event) => {
+      hadSpeechErrorRef.current = true;
       clearTimer();
       speechRef.current = null;
-      setState("idle");
+      setStateSafe("idle");
       setElapsedSec(0);
-      if (!cancelledRef.current) setNotice(buildNotice(classifyVoiceError({ name: event.error || "error" }), event.error || ""));
+      if (!cancelledRef.current) {
+        const rawErr = event.error || "error";
+        const kind = classifyVoiceError({ code: rawErr, name: rawErr });
+        setNotice(makeNotice(kind, { rawReason: rawErr, code: rawErr }));
+      }
     };
     instance.onend = () => {
       clearTimer();
       speechRef.current = null;
       const captured = speechTextRef.current.trim();
       speechTextRef.current = "";
-      setState("idle");
+      setStateSafe("idle");
       setElapsedSec(0);
-      if (cancelledRef.current) return;
-      if (captured) { setNotice(null); onTranscript(captured); }
-      else setNotice(buildNotice("empty"));
+      // Guard: Chromium always fires onend right after onerror; never overwrite onerror!
+      if (cancelledRef.current || hadSpeechErrorRef.current) return;
+      if (captured) {
+        setNotice(null);
+        onTranscript(captured);
+      } else {
+        setNotice(makeNotice("empty"));
+      }
     };
     speechRef.current = instance;
     setNotice(null);
-    setState("recording");
+    setStateSafe("recording");
     startTimer();
     try {
       instance.start();
     } catch (err) {
+      hadSpeechErrorRef.current = true;
       clearTimer();
       speechRef.current = null;
-      setState("idle");
-      setNotice(buildNotice(classifyVoiceError(err), err instanceof Error ? err.message : String(err)));
+      setStateSafe("idle");
+      setNotice(makeNotice(classifyVoiceError(err), { rawReason: err instanceof Error ? err.message : String(err) }));
     }
-  }, [buildNotice, clearTimer, effectiveLang, onTranscript, startTimer]);
+  }, [clearTimer, effectiveLang, makeNotice, onTranscript, setStateSafe, startTimer]);
 
   const startRecording = useCallback(async (forceBrowserSpeech = false) => {
     if (disabled || stateRef.current !== "idle") return;
+    setStateSafe("starting");
     setNotice(null);
     cancelledRef.current = false;
 
@@ -219,122 +425,283 @@ export function VoiceDictationButton({
     if (typeof micCheck === "function") {
       try {
         const perm = await micCheck();
-        if (perm && perm.granted === false) { setNotice(buildNotice("permission_denied")); return; }
+        if (cancelledRef.current) { setStateSafe("idle"); return; }
+        if (releasedWhileStartingRef.current) {
+          releasedWhileStartingRef.current = false;
+          setStateSafe("idle");
+          setNotice(makeNotice("recording_too_short"));
+          return;
+        }
+        if (perm && perm.granted === false) {
+          setStateSafe("idle");
+          setNotice(makeNotice("permission_denied"));
+          return;
+        }
       } catch {}
     }
 
-    if (forceBrowserSpeech || preferBrowserSpeech) { startBrowserSpeech(); return; }
+    const browserAllowed = !isElectronEnvironment() && getBrowserSpeechRecognitionCtor() !== null;
+    if (browserAllowed && (forceBrowserSpeech || preferBrowserSpeech)) {
+      startBrowserSpeech();
+      return;
+    }
 
     const mediaDevices = typeof navigator !== "undefined" ? navigator.mediaDevices : undefined;
     if (!mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
-      if (getBrowserSpeechRecognitionCtor()) { setPreferBrowserSpeech(true); startBrowserSpeech(); }
-      else setNotice(buildNotice("unsupported"));
+      if (browserAllowed) {
+        setPreferBrowserSpeech(true);
+        startBrowserSpeech();
+      } else {
+        setStateSafe("idle");
+        setNotice(makeNotice("unsupported"));
+      }
       return;
     }
 
     try {
       const stream = await mediaDevices.getUserMedia({ audio: true });
-      if (cancelledRef.current) {
+      if (cancelledRef.current || releasedWhileStartingRef.current) {
+        const wasReleased = releasedWhileStartingRef.current && !cancelledRef.current;
+        releasedWhileStartingRef.current = false;
         for (const track of stream.getTracks()) { try { track.stop(); } catch {} }
+        setStateSafe("idle");
+        if (wasReleased) setNotice(makeNotice("recording_too_short"));
         return;
       }
+
       mediaStreamRef.current = stream;
       chunksRef.current = [];
+      recordingStartedAtRef.current = Date.now();
+      meterRef.current = createMicLevelMonitor(stream, level => {
+        if (mountedRef.current) setMicLevel(level);
+      });
+
       const chosenMime = pickSupportedAudioMimeType();
       const recorder = chosenMime ? new MediaRecorder(stream, { mimeType: chosenMime }) : new MediaRecorder(stream);
       recorderRef.current = recorder;
 
-      recorder.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) chunksRef.current.push(ev.data); };
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) chunksRef.current.push(ev.data);
+      };
       recorder.onerror = () => {
         clearTimer();
         recorderRef.current = null;
         chunksRef.current = [];
         releaseTracks();
-        setState("idle");
+        setStateSafe("idle");
         setElapsedSec(0);
-        if (!cancelledRef.current) setNotice(buildNotice("error", "MediaRecorder error"));
+        if (!cancelledRef.current) setNotice(makeNotice("error", { rawReason: "MediaRecorder error" }));
       };
       recorder.onstop = () => {
         clearTimer();
+        const meterStats = meterRef.current?.getStats() ?? null;
+        const recordedMs = recordingStartedAtRef.current ? Date.now() - recordingStartedAtRef.current : 0;
         const recorded = chunksRef.current;
         chunksRef.current = [];
         recorderRef.current = null;
         const mimeType = recorder.mimeType || chosenMime || "audio/webm";
         releaseTracks();
         setElapsedSec(0);
-        if (cancelledRef.current) { setState("idle"); return; }
+        if (cancelledRef.current) {
+          setStateSafe("idle");
+          return;
+        }
         const blob = new Blob(recorded, { type: mimeType });
-        if (!blob.size) { setState("idle"); setNotice(buildNotice("empty")); return; }
-        setState("transcribing");
+        if (!blob.size) {
+          setStateSafe("idle");
+          setNotice(makeNotice(recordedMs > 0 && recordedMs < MIN_RECORDING_MS ? "recording_too_short" : "empty"));
+          return;
+        }
+        // Frontend AnalyserNode silence gate (only when AnalyserNode actually ran and sampled >= 3 frames).
+        if (meterStats && meterStats.active && meterStats.sampleCount >= 3 && meterStats.peakRms < FRONTEND_SILENCE_RMS_FLOOR) {
+          setStateSafe("idle");
+          setNotice(makeNotice("mic_silent", { code: "mic_silent" }));
+          return;
+        }
+        setStateSafe("transcribing");
         void (async () => {
           try {
             const audioBase64 = await blobToBase64(blob);
             const res = await transcribe({ audioBase64, mimeType, language: effectiveLang });
+            if (!mountedRef.current) return;
             const text = (res?.text || "").trim();
-            if (text) { setNotice(null); onTranscript(text); }
-            else setNotice(buildNotice("empty"));
+            if (text) {
+              onTranscript(text);
+              const isBasicFallback =
+                res.accuracyTier === "basic" ||
+                res.fallbackNotice?.code === "os_native_basic_fallback";
+              if (isBasicFallback && !localModelInstalledRef.current && downloadModel?.status !== "downloading") {
+                setNotice(
+                  makeNotice("fallback_basic", {
+                    code: res.fallbackNotice?.code || "os_native_basic_fallback",
+                    canDownloadLocalModel: res.fallbackNotice?.canDownloadLocalModel !== false,
+                  }),
+                );
+              } else {
+                setNotice(null);
+              }
+            } else {
+              setNotice(makeNotice("empty", { code: "empty_transcript" }));
+            }
           } catch (err) {
+            if (!mountedRef.current) return;
             const kind = classifyVoiceError(err);
-            if (kind === "stt_not_configured" && getBrowserSpeechRecognitionCtor()) setPreferBrowserSpeech(true);
-            setNotice(buildNotice(kind, err instanceof Error ? err.message : String(err)));
+            const body = err instanceof APIError ? err.body : undefined;
+            const detail = typeof body?.detail === "string" ? body.detail : undefined;
+            const suggestion = typeof body?.suggestion === "string" ? body.suggestion : undefined;
+            const canDownload = typeof body?.canDownloadLocalModel === "boolean" ? body.canDownloadLocalModel : undefined;
+            const code = err instanceof APIError ? err.code : undefined;
+            if (kind === "stt_not_configured" && !isElectronEnvironment() && getBrowserSpeechRecognitionCtor()) {
+              setPreferBrowserSpeech(true);
+            }
+            setNotice(
+              makeNotice(kind, {
+                rawReason: err instanceof Error ? err.message : String(err),
+                code,
+                detail,
+                suggestion,
+                canDownloadLocalModel: canDownload,
+              }),
+            );
+            if (kind === "local_model_downloading") {
+              pollLocalModelStatus();
+            }
           } finally {
-            setState("idle");
+            if (mountedRef.current) setStateSafe("idle");
           }
         })();
       };
 
-      setState("recording");
+      setStateSafe("recording");
       startTimer();
       recorder.start();
     } catch (err) {
+      releasedWhileStartingRef.current = false;
       releaseTracks();
-      setState("idle");
-      setNotice(buildNotice(classifyVoiceError(err), err instanceof Error ? err.message : String(err)));
+      setStateSafe("idle");
+      setNotice(makeNotice(classifyVoiceError(err), { rawReason: err instanceof Error ? err.message : String(err) }));
     }
-  }, [buildNotice, clearTimer, disabled, effectiveLang, onTranscript, preferBrowserSpeech, releaseTracks, requestMicPermission, startBrowserSpeech, startTimer, transcribe]);
+  }, [
+    clearTimer,
+    disabled,
+    downloadModel?.status,
+    effectiveLang,
+    makeNotice,
+    onTranscript,
+    pollLocalModelStatus,
+    preferBrowserSpeech,
+    releaseTracks,
+    requestMicPermission,
+    setStateSafe,
+    startBrowserSpeech,
+    startTimer,
+    transcribe,
+  ]);
 
-  useEffect(() => () => {
-    cancelledRef.current = true;
-    clearTimer();
-    try { recorderRef.current?.stop(); } catch {}
-    try { speechRef.current?.abort(); } catch {}
-    releaseTracks();
-  }, [clearTimer, releaseTracks]);
+  const finishPointerGesture = useCallback((pointerId: number | undefined, isCancel: boolean) => {
+    const downAt = pointerDownAtRef.current;
+    if (downAt === null) return;
+    if (pointerId !== undefined && activePointerIdRef.current !== null && pointerId !== activePointerIdRef.current) {
+      return;
+    }
+    const pid = activePointerIdRef.current;
+    pointerDownAtRef.current = null;
+    activePointerIdRef.current = null;
+    clearWindowPointerListeners();
+    if (pid !== null) {
+      try {
+        const el = triggerRef.current;
+        if (el && typeof el.hasPointerCapture === "function" && el.hasPointerCapture(pid)) {
+          el.releasePointerCapture?.(pid);
+        }
+      } catch {}
+    }
+    if (skipNextClickRef.current) {
+      window.setTimeout(() => { skipNextClickRef.current = false; }, 0);
+    }
+    const heldMs = Date.now() - downAt;
+    if (isCancel) {
+      if (stateRef.current === "starting") releasedWhileStartingRef.current = true;
+      else if (stateRef.current === "recording" && heldMs >= HOLD_TO_TALK_THRESHOLD_MS) stopRecording(false);
+      return;
+    }
+    if (heldMs >= HOLD_TO_TALK_THRESHOLD_MS) {
+      if (stateRef.current === "starting") releasedWhileStartingRef.current = true;
+      else if (stateRef.current === "recording") stopRecording(false);
+    }
+  }, [clearWindowPointerListeners, stopRecording]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      cancelledRef.current = true;
+      clearTimer();
+      clearDownloadPoll();
+      clearWindowPointerListeners();
+      try { recorderRef.current?.stop(); } catch {}
+      try { speechRef.current?.abort(); } catch {}
+      releaseTracks();
+    };
+  }, [clearDownloadPoll, clearTimer, clearWindowPointerListeners, releaseTracks]);
+
+  function handleMouseDown(event: ReactMouseEvent<HTMLButtonElement>) {
+    // Preserve composer focus and cursor selection when clicking or holding the mic button.
+    event.preventDefault();
+  }
 
   function handlePointerDown(event: ReactPointerEvent<HTMLButtonElement>) {
-    if (disabled || event.button !== 0 || stateRef.current === "transcribing") return;
+    if (disabled || event.button !== 0 || stateRef.current === "transcribing" || stateRef.current === "starting") return;
     if (stateRef.current === "idle") {
       pointerDownAtRef.current = Date.now();
+      activePointerIdRef.current = event.pointerId ?? null;
+      releasedWhileStartingRef.current = false;
       skipNextClickRef.current = true;
+      try { event.currentTarget.setPointerCapture?.(event.pointerId); } catch {}
+      clearWindowPointerListeners();
+      const onWinUp = (ev: PointerEvent) => finishPointerGesture(ev.pointerId, false);
+      const onWinCancel = (ev: PointerEvent) => finishPointerGesture(ev.pointerId, true);
+      windowPointerUpRef.current = onWinUp;
+      windowPointerCancelRef.current = onWinCancel;
+      window.addEventListener("pointerup", onWinUp);
+      window.addEventListener("pointercancel", onWinCancel);
       void startRecording(false);
     }
   }
 
-  function handlePointerUp() {
-    const downAt = pointerDownAtRef.current;
-    pointerDownAtRef.current = null;
-    if (skipNextClickRef.current) {
-      window.setTimeout(() => { skipNextClickRef.current = false; }, 0);
-    }
-    if (downAt !== null && Date.now() - downAt >= HOLD_TO_TALK_THRESHOLD_MS && stateRef.current === "recording") {
-      stopRecording(false);
-    }
+  function handlePointerUp(event: ReactPointerEvent<HTMLButtonElement>) {
+    finishPointerGesture(event.pointerId, false);
+  }
+
+  function handlePointerCancel(event: ReactPointerEvent<HTMLButtonElement>) {
+    finishPointerGesture(event.pointerId, true);
   }
 
   function handleClick() {
     if (skipNextClickRef.current) { skipNextClickRef.current = false; return; }
-    if (disabled || stateRef.current === "transcribing") return;
+    if (disabled || stateRef.current === "transcribing" || stateRef.current === "starting") return;
     if (stateRef.current === "recording") stopRecording(false);
     else void startRecording(false);
   }
 
   const label = state === "recording"
     ? t("正在录音 {time}", { time: formatDictationDuration(elapsedSec) })
-    : state === "transcribing" ? t("正在转写…") : t("语音听写");
+    : state === "transcribing"
+      ? t("正在转写…")
+      : state === "starting"
+        ? voiceCopy(locale, "starting")
+        : t("语音听写");
+
+  const isDownloading = downloadModel?.status === "downloading";
+  const downloadPct = Math.max(0, Math.min(100, Math.round(Number(downloadModel?.progress) || 0)));
+  const downloadStageLabel = downloadModel ? formatLocalModelStage(locale, downloadModel.stage) : "";
+  const noticeTone = notice?.tone ?? (notice?.kind === "permission_denied" || notice?.kind === "error" ? "danger" : "warning");
+  const showDownloadBtn = Boolean(notice?.canDownloadLocalModel && !isDownloading && !localModelInstalledRef.current);
 
   return (
     <div className="voice-dictation-wrap" data-voice-state={state}>
       <button
+        ref={triggerRef}
         type="button"
         className="voice-dictation-trigger"
         data-voice-trigger="true"
@@ -343,47 +710,118 @@ export function VoiceDictationButton({
         aria-label={label}
         aria-pressed={state === "recording"}
         title={state === "recording" ? t("点击停止并转写") : t("按住说话，或单击开始/结束录音")}
+        onMouseDown={handleMouseDown}
         onPointerDown={handlePointerDown}
         onPointerUp={handlePointerUp}
-        onPointerCancel={() => {
-          pointerDownAtRef.current = null;
-          skipNextClickRef.current = false;
-        }}
+        onPointerCancel={handlePointerCancel}
         onClick={handleClick}
       >
         {state === "recording" ? (
-          <><span className="voice-dictation-dot" aria-hidden="true" /><span>{formatDictationDuration(elapsedSec)}</span></>
+          <>
+            <span className="voice-dictation-dot" aria-hidden="true" />
+            <MicLevelBars level={micLevel} />
+            <span>{formatDictationDuration(elapsedSec)}</span>
+          </>
         ) : state === "transcribing" ? (
-          <><span className="voice-dictation-spinner" aria-hidden="true" /><span>{t("正在转写…")}</span></>
+          <>
+            <span className="voice-dictation-spinner" aria-hidden="true" />
+            <span>{t("正在转写…")}</span>
+          </>
+        ) : state === "starting" ? (
+          <span className="voice-dictation-spinner" aria-hidden="true" />
         ) : <MicGlyph />}
       </button>
       {state === "recording" && (
-        <button type="button" className="voice-dictation-cancel" data-voice-cancel="true" aria-label={t("取消录音")} title={t("取消录音")} onClick={() => stopRecording(true)}>
+        <button
+          type="button"
+          className="voice-dictation-cancel"
+          data-voice-cancel="true"
+          aria-label={t("取消录音")}
+          title={t("取消录音")}
+          onMouseDown={handleMouseDown}
+          onClick={() => stopRecording(true)}
+        >
           {t("取消")}
         </button>
       )}
-      {notice && (
+      {(notice || isDownloading) && (
         <div
           className="voice-dictation-notice"
-          data-voice-notice={notice.kind}
-          data-tone={notice.kind === "permission_denied" || notice.kind === "error" ? "danger" : "warning"}
+          data-voice-notice={notice?.kind ?? "local_model_downloading"}
+          data-tone={isDownloading ? "info" : noticeTone}
           role="status"
           aria-live="polite"
         >
           <div className="voice-dictation-notice-copy">
-            <span>{notice.message}</span>
-            {notice.canUseBrowserFallback && (
-              <button
-                type="button"
-                className="voice-dictation-notice-action"
-                data-voice-browser-fallback="true"
-                onClick={() => { setPreferBrowserSpeech(true); void startRecording(true); }}
-              >
-                {t("使用浏览器语音识别")}
-              </button>
+            {notice && <span>{notice.message}</span>}
+            {notice?.detail && <span className="voice-dictation-notice-detail">{notice.detail}</span>}
+
+            {isDownloading && downloadModel && (
+              <div className="voice-download-box" data-voice-download-progress="true" data-progress={downloadPct}>
+                <div className="voice-download-row">
+                  <span>{downloadStageLabel || voiceCopy(locale, "downloadingProgress", { percent: downloadPct })}</span>
+                  <span className="voice-download-meta">
+                    {downloadPct}%
+                    {downloadModel.totalBytes > 0
+                      ? ` · ${formatVoiceBytes(downloadModel.downloadedBytes)} / ${formatVoiceBytes(downloadModel.totalBytes)}`
+                      : ""}
+                  </span>
+                </div>
+                <div className="voice-progress-track" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={downloadPct}>
+                  <div className="voice-progress-fill" style={{ width: `${downloadPct}%` }} />
+                </div>
+                <div className="voice-dictation-notice-actions">
+                  <button
+                    type="button"
+                    className="voice-dictation-notice-action"
+                    data-variant="secondary"
+                    data-voice-download-cancel="true"
+                    disabled={downloadActionBusy}
+                    onClick={() => void handleCancelLocalDownload()}
+                  >
+                    {voiceCopy(locale, "cancelDownload")}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {(showDownloadBtn || notice?.canUseBrowserFallback) && (
+              <div className="voice-dictation-notice-actions">
+                {showDownloadBtn && (
+                  <button
+                    type="button"
+                    className="voice-dictation-notice-action"
+                    data-voice-download-model="true"
+                    disabled={downloadActionBusy}
+                    onClick={() => void handleStartLocalDownload()}
+                  >
+                    {notice?.kind === "fallback_basic"
+                      ? voiceCopy(locale, "downloadUpgradeBtn")
+                      : voiceCopy(locale, "downloadLocalBtn")}
+                  </button>
+                )}
+                {notice?.canUseBrowserFallback && (
+                  <button
+                    type="button"
+                    className="voice-dictation-notice-action"
+                    data-variant="secondary"
+                    data-voice-browser-fallback="true"
+                    onClick={() => { setPreferBrowserSpeech(true); void startRecording(true); }}
+                  >
+                    {t("使用浏览器语音识别")}
+                  </button>
+                )}
+              </div>
             )}
           </div>
-          <button type="button" className="voice-dictation-notice-close" data-voice-notice-dismiss="true" aria-label={t("关闭提示")} title={t("关闭提示")} onClick={() => setNotice(null)}>
+          <button
+            type="button"
+            className="voice-dictation-notice-close"
+            data-voice-notice-dismiss="true"
+            aria-label={t("关闭提示")}
+            title={t("关闭提示")}
+            onClick={() => { setNotice(null); if (!isDownloading) setDownloadModel(null); }}
+          >
             <UiIcon name="close" size="sm" />
           </button>
         </div>

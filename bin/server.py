@@ -114,6 +114,12 @@ VOICE_AUDIO_MAX_BYTES = 16 * 1024 * 1024
 VOICE_TRANSCRIBE_JSON_LIMIT = 4 * ((VOICE_AUDIO_MAX_BYTES + 2) // 3) + 65536
 VOICE_TRANSCRIBE_MULTIPART_LIMIT = VOICE_AUDIO_MAX_BYTES + 262144
 VOICE_TRANSCRIBE_ROUTE = "/api/v2/voice/transcribe"
+VOICE_STATUS_ROUTE = "/api/v2/voice/status"
+VOICE_SETTINGS_ROUTE = "/api/v2/voice/settings"
+VOICE_MODEL_ROUTE = "/api/v2/voice/local-model"
+VOICE_MODEL_DOWNLOAD_ROUTE = "/api/v2/voice/local-model/download"
+VOICE_MODEL_CANCEL_ROUTE = "/api/v2/voice/local-model/cancel"
+VOICE_MODEL_DELETE_ROUTE = "/api/v2/voice/local-model/delete"
 ONBOARDING_STATUS_ROUTE = "/api/v2/onboarding/status"
 ONBOARDING_COMPLETE_ROUTE = "/api/v2/onboarding/complete"
 
@@ -204,8 +210,17 @@ def _transcribe_via_openai_compat(audio_bytes: bytes, *, mime_type: str, ext: st
     return _api_cli.transcribe_via_openai_compat(_self_mod(), audio_bytes, mime_type=mime_type, ext=ext, language=language, cfg=cfg)
 def _transcribe_via_local_cmd(audio_bytes: bytes, *, ext: str, language: str, cmd_argv: list[str]) -> tuple[int, dict]:
     return _api_cli.transcribe_via_local_cmd(_self_mod(), audio_bytes, ext=ext, language=language, cmd_argv=cmd_argv)
-def _voice_transcribe_bytes(audio_bytes: bytes, *, mime_type: str, language: str) -> tuple[int, dict]:
-    return _api_cli.voice_transcribe_bytes(_self_mod(), audio_bytes, mime_type=mime_type, language=language)
+def _voice_transcribe_bytes(
+    audio_bytes: bytes, *, mime_type: str, language: str, prompt: str = "", mode_override: str = ""
+) -> tuple[int, dict]:
+    return _api_cli.voice_transcribe_bytes(
+        _self_mod(),
+        audio_bytes,
+        mime_type=mime_type,
+        language=language,
+        prompt=prompt,
+        mode_override=mode_override,
+    )
 
 def _onboarding_file() -> Path:
     return _api_life.onboarding_file(_self_mod())
@@ -507,6 +522,8 @@ class H(BaseHTTPRequestHandler):
             return self._json({"ok": False, "code": "server_shutting_down", "error": "服务正在关闭，未接受新请求"}, 503)
         if SA.dispatch_delete(self, path, q, P.data_root()):
             return
+        if path == VOICE_MODEL_ROUTE:
+            return self._delete_voice_local_model()
         if path == "/api/v2/events/callbacks" or path.startswith("/api/v2/events/callbacks/"):
             return self._delete_event_callback(path, q)
         hc_match = re.fullmatch(r"/api/v2/conversations/threads/([^/]+)/host-context", path)
@@ -590,6 +607,8 @@ class H(BaseHTTPRequestHandler):
             return self._get_event_callback_one(path)
         if path == ONBOARDING_STATUS_ROUTE:
             return self._get_onboarding_status(q)
+        if path == VOICE_STATUS_ROUTE:
+            return self._get_voice_status(q)
         hc_match = re.fullmatch(r"/api/v2/conversations/threads/([^/]+)/host-context", path)
         if hc_match:
             return self._get_host_context(hc_match.group(1))
@@ -694,6 +713,14 @@ class H(BaseHTTPRequestHandler):
             return self._post_event_callback(body)
         if path in (ONBOARDING_COMPLETE_ROUTE, ONBOARDING_STATUS_ROUTE):
             return self._post_onboarding_complete(body)
+        if path == VOICE_SETTINGS_ROUTE:
+            return self._post_voice_settings(body)
+        if path == VOICE_MODEL_DOWNLOAD_ROUTE:
+            return self._post_voice_local_model_download(body)
+        if path == VOICE_MODEL_CANCEL_ROUTE:
+            return self._post_voice_local_model_cancel(body)
+        if path == VOICE_MODEL_DELETE_ROUTE:
+            return self._delete_voice_local_model()
 
         legacy_stop = path.startswith("/api/sessions/") and path.endswith("/stop")
         if legacy_stop:
@@ -837,6 +864,16 @@ class H(BaseHTTPRequestHandler):
         return _api_sched.delete_host_context(self, _self_mod(), raw_sid)
     def _post_voice_transcribe(self, q):
         return _api_cli.post_voice_transcribe(self, _self_mod(), q)
+    def _get_voice_status(self, q):
+        return _api_cli.get_voice_status(self, _self_mod(), q)
+    def _post_voice_settings(self, body):
+        return _api_cli.post_voice_settings(self, _self_mod(), body)
+    def _post_voice_local_model_download(self, body):
+        return _api_cli.post_voice_local_model_download(self, _self_mod(), body)
+    def _post_voice_local_model_cancel(self, body):
+        return _api_cli.post_voice_local_model_cancel(self, _self_mod(), body)
+    def _delete_voice_local_model(self):
+        return _api_cli.delete_voice_local_model(self, _self_mod())
     def _get_onboarding_status(self, q):
         return _api_life.get_onboarding_status(self, _self_mod(), q)
     def _post_onboarding_complete(self, body):
