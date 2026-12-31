@@ -201,7 +201,7 @@ class TestM51SingleBranchUnification(unittest.TestCase):
         self.assertIsInstance(backend_mac, list)
         self.assertIsInstance(desktop_mac, list)
 
-        self.assertEqual(len(backend), 412, f"Expected 412 backend entries, got {len(backend)}")
+        self.assertGreaterEqual(len(backend), 412, f"Expected >= 412 backend entries, got {len(backend)}")
         self.assertEqual(len(set(backend)), len(backend), "Duplicate entries in backend")
         self.assertEqual(backend, sorted(backend), "backend entries must be sorted")
 

@@ -1142,3 +1142,198 @@ export type AuthWhoamiResponse = {
 export async function getAuthWhoami(): Promise<AuthWhoamiResponse> {
   return api<AuthWhoamiResponse>("/api/v2/auth/whoami");
 }
+
+export type IsolatedDesktopProviderInfo = {
+  id: string;
+  label: string;
+  platform: string;
+  available: boolean;
+  reason?: string;
+  setupHint?: string;
+};
+
+export type IsolatedDesktopSession = {
+  sessionId: string;
+  id?: string;
+  provider: string;
+  providerLabel?: string;
+  status: "running" | "paused" | "stopped" | "error" | string;
+  paused: boolean;
+  resolution: string;
+  width?: number;
+  height?: number;
+  conversationId?: string;
+  pid?: number | null;
+  bridgeUrl?: string;
+  startedAt?: number;
+  updatedAt?: number;
+  activeTargetId?: string;
+  activeTitle?: string;
+  lastActionLabel?: string;
+  sensitive?: boolean;
+  executionBackend?: string;
+  isolatedInput: boolean;
+  inputOccupied: boolean;
+  focusStolen?: boolean;
+  targetCount?: number;
+};
+
+export type IsolatedDesktopStatusResponse = {
+  ok: boolean;
+  backend?: string;
+  isolatedInput?: boolean;
+  inputOccupied?: boolean;
+  focusStolen?: boolean;
+  platform?: string;
+  defaultProvider?: string;
+  providers: IsolatedDesktopProviderInfo[];
+  sessions: IsolatedDesktopSession[];
+  activeSessionId?: string | null;
+  activeCount?: number;
+};
+
+export type StartIsolatedDesktopSessionRequest = {
+  provider?: string;
+  resolution?: string;
+  launchCommand?: string;
+  bridgeUrl?: string;
+  bridgeToken?: string;
+  conversationId?: string;
+};
+
+export type StartIsolatedDesktopSessionResponse = {
+  ok: boolean;
+  statusCode?: number;
+  sessionId: string;
+  session: IsolatedDesktopSession;
+  targets?: Array<Record<string, unknown>>;
+  executionBackend?: string;
+  isolatedInput?: boolean;
+  inputOccupied?: boolean;
+  focusStolen?: boolean;
+};
+
+export type StopIsolatedDesktopSessionResponse = {
+  ok: boolean;
+  statusCode?: number;
+  sessionId: string;
+  stopped: boolean;
+  alreadyStopped?: boolean;
+};
+
+export type IsolatedDesktopControlAction = "pause" | "resume" | "stop";
+
+export type ControlIsolatedDesktopSessionResponse = {
+  ok: boolean;
+  statusCode?: number;
+  sessionId: string;
+  action: IsolatedDesktopControlAction | string;
+  status: "paused" | "running" | "stopped" | string;
+  paused: boolean;
+  session?: IsolatedDesktopSession | null;
+};
+
+export type IsolatedDesktopFrameResponse = {
+  ok: boolean;
+  sessionId: string;
+  mime?: string;
+  imageBase64?: string;
+  dataUrl?: string;
+  width?: number;
+  height?: number;
+  resolution?: string;
+  title?: string;
+  targetId?: string;
+  lastActionLabel?: string;
+  sensitive: boolean;
+  paused?: boolean;
+  inputOccupied?: boolean;
+  focusStolen?: boolean;
+  updatedAt?: number;
+  code?: string;
+  error?: string;
+};
+
+export async function getIsolatedDesktopStatus(): Promise<IsolatedDesktopStatusResponse> {
+  return api<IsolatedDesktopStatusResponse>("/api/v2/desktop/isolated/status");
+}
+
+export async function startIsolatedDesktopSession(
+  payload?: StartIsolatedDesktopSessionRequest,
+): Promise<StartIsolatedDesktopSessionResponse> {
+  const body: Record<string, unknown> = {};
+  if (payload?.provider && payload.provider.trim()) body.provider = payload.provider.trim();
+  if (payload?.resolution && payload.resolution.trim()) body.resolution = payload.resolution.trim();
+  if (payload?.launchCommand && payload.launchCommand.trim()) {
+    body.launchCommand = payload.launchCommand.trim();
+  }
+  if (payload?.bridgeUrl && payload.bridgeUrl.trim()) body.bridgeUrl = payload.bridgeUrl.trim();
+  if (payload?.bridgeToken && payload.bridgeToken.trim()) {
+    body.bridgeToken = payload.bridgeToken.trim();
+  }
+  if (payload?.conversationId && payload.conversationId.trim()) {
+    body.conversationId = payload.conversationId.trim();
+  }
+  return api<StartIsolatedDesktopSessionResponse>(
+    "/api/v2/desktop/isolated/sessions",
+    body,
+    true,
+  );
+}
+
+export async function stopIsolatedDesktopSession(
+  sessionId: string,
+): Promise<StopIsolatedDesktopSessionResponse> {
+  const encoded = encodeURIComponent(sessionId);
+  // Electron bridge-v2.cjs only permits GET/POST over workbench:request IPC;
+  // use the POST /stop alias on IpcTransport and standard DELETE on HTTP transports.
+  if (transport instanceof IpcTransport) {
+    return api<StopIsolatedDesktopSessionResponse>(
+      `/api/v2/desktop/isolated/sessions/${encoded}/stop`,
+      {},
+      true,
+    );
+  }
+  const requestId = crypto.randomUUID();
+  let result: Reply;
+  try {
+    result = await transport.request({
+      path: `/api/v2/desktop/isolated/sessions/${encoded}`,
+      method: "DELETE",
+      requestId,
+    });
+  } catch {
+    throw new APIError(0, "unknown", "本地服务连接中断，请稍后重试。");
+  }
+  if (!result.body || typeof result.body !== "object") {
+    throw new APIError(502, "protocol", "接口格式不兼容");
+  }
+  if (result.status >= 400 || result.body.ok === false) {
+    throw new APIError(
+      result.status,
+      result.body.code || result.body.errorCode || "unknown",
+      result.body.error || result.body.message || result.body.why || result.body.note || "操作未完成",
+      result.body,
+    );
+  }
+  return result.body as StopIsolatedDesktopSessionResponse;
+}
+
+export async function controlIsolatedDesktopSession(
+  sessionId: string,
+  action: IsolatedDesktopControlAction,
+): Promise<ControlIsolatedDesktopSessionResponse> {
+  return api<ControlIsolatedDesktopSessionResponse>(
+    `/api/v2/desktop/isolated/sessions/${encodeURIComponent(sessionId)}/control`,
+    { action },
+    true,
+  );
+}
+
+export async function getIsolatedDesktopFrame(
+  sessionId: string,
+): Promise<IsolatedDesktopFrameResponse> {
+  return api<IsolatedDesktopFrameResponse>(
+    `/api/v2/desktop/isolated/sessions/${encodeURIComponent(sessionId)}/frame?format=json`,
+  );
+}

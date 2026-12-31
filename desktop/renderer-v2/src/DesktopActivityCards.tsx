@@ -182,9 +182,10 @@ export function DesktopTargetPickerCard({
   disabled?: boolean;
   onChoose?: (message: string) => void;
 }) {
-  const { t } = useUiLanguage();
+  const { t, locale } = useUiLanguage();
   const { toast } = useToast();
   const [chosenId, setChosenId] = useState<string>("");
+  const isolatedDesktopLabel = locale === "en" ? "Isolated Desktop · Input Free" : "隔离桌面 · 不占主键鼠";
 
   function pick(target: AmbiguousDesktopTarget) {
     if (!onChoose || !target.targetId) return;
@@ -217,6 +218,11 @@ export function DesktopTargetPickerCard({
             .join(" · ");
           const key = target.targetId || String(index);
           const selected = !!chosenId && chosenId === target.targetId;
+          const isIsoTarget = Boolean(
+            target.targetId?.startsWith("iso:") ||
+            target.backend === "isolated_desktop" ||
+            (target.isolatedInput && !target.targetId?.startsWith("tab:")),
+          );
           return (
             <li key={key} className="desktop-picker-item">
               <div className="desktop-picker-info">
@@ -224,8 +230,11 @@ export function DesktopTargetPickerCard({
                   <span>{target.title || target.targetId || `#${index + 1}`}</span>
                   {target.unsaved && <Badge tone="warning">{t("未保存")}</Badge>}
                   {target.elevated && <Badge tone="danger">{t("管理员窗口")}</Badge>}
-                  <Badge tone={target.isolatedInput ? "success" : "neutral"}>
-                    {t(target.isolatedInput ? "独立键鼠" : "原窗口")}
+                  <Badge
+                    tone={isIsoTarget || target.isolatedInput ? "success" : "neutral"}
+                    className={isIsoTarget ? "desktop-isolated-pill" : undefined}
+                  >
+                    {isIsoTarget ? isolatedDesktopLabel : t(target.isolatedInput ? "独立键鼠" : "原窗口")}
                   </Badge>
                   {stateText && <Badge tone="neutral">{t(stateText)}</Badge>}
                 </div>
@@ -282,6 +291,7 @@ export function DesktopReceiptCard({
 
   let targetLabel = "";
   let isolated = false;
+  let isolatedDesktop = false;
   let hostInputUsed = false;
   let screenshotsSent = 0;
   let diskNotice = "";
@@ -300,13 +310,21 @@ export function DesktopReceiptCard({
     const e = item.event;
     const meta = (e.desktopMeta || {}) as DesktopEventMeta;
     const args = (e.args || {}) as Record<string, unknown>;
+    const tid = meta.targetId || (typeof args.target_id === "string" ? args.target_id : "");
     if (meta.title) targetLabel = meta.title;
     else if (!targetLabel) {
-      const tid = meta.targetId || (typeof args.target_id === "string" ? args.target_id : "");
       if (tid) targetLabel = targetTitles?.get(tid) || tid;
       else if (typeof args.url === "string" && args.url) targetLabel = args.url;
     }
-    if (meta.isolatedInput || (meta.targetId && meta.targetId.startsWith("tab:")) || e.tool === "desktop_open_page") {
+    const isIsoTarget = Boolean(
+      (tid && tid.startsWith("iso:")) ||
+      meta.executionBackend === "isolated_desktop",
+    );
+    const isTabTarget = Boolean((tid && tid.startsWith("tab:")) || e.tool === "desktop_open_page");
+    if (isIsoTarget || (meta.isolatedInput && !isTabTarget)) {
+      isolatedDesktop = true;
+      isolated = true;
+    } else if (meta.isolatedInput || isTabTarget) {
       isolated = true;
     }
     if (meta.inputOccupied) hostInputUsed = true;
@@ -375,11 +393,17 @@ export function DesktopReceiptCard({
           ? "未成功"
           : "已完成";
 
-  const channelBadge: { label: UiMessage; tone: SemanticTone } = hostInputUsed
-    ? { label: "真实键鼠 · 动鼠/Esc收回", tone: "warning" }
-    : isolated
-      ? { label: "独立键鼠 · 0干扰", tone: "success" }
-      : { label: "未占用键鼠", tone: "neutral" };
+  const channelBadge: { label: string; tone: SemanticTone; isIsolatedDesktop?: boolean } = hostInputUsed
+    ? { label: t("真实键鼠 · 动鼠/Esc收回"), tone: "warning" }
+    : isolatedDesktop
+      ? {
+          label: locale === "en" ? "Isolated Desktop · Input Free" : "隔离桌面 · 不占主键鼠",
+          tone: "success",
+          isIsolatedDesktop: true,
+        }
+      : isolated
+        ? { label: t("独立键鼠 · 0干扰"), tone: "success" }
+        : { label: t("未占用键鼠"), tone: "neutral" };
 
   const {action_id: evidenceId, run_id: evidenceRun} = (failedItem ?? calls.at(-1)!).event;
   const failTitle = inputIssue(failedMeta) || errorCodeLabel(failedMeta?.errorCode) ||
@@ -414,14 +438,19 @@ export function DesktopReceiptCard({
     >
       <header className="desktop-receipt-header">
         <span className="desktop-receipt-icon" aria-hidden="true">
-          <UiIcon name={activeHumanWait ? "hand" : isolated ? "browser" : "activity"} size="sm" />
+          <UiIcon name={activeHumanWait ? "hand" : isolatedDesktop ? "pip" : isolated ? "browser" : "activity"} size="sm" />
         </span>
         <span className="desktop-receipt-title" title={targetLabel || t("桌面与浏览器")}>
           {targetLabel || t("桌面与浏览器")}
         </span>
         <div className="desktop-receipt-badges">
           {anyRunning && latestStage && <Badge tone="neutral">{t(latestStage)}</Badge>}
-          <Badge tone={channelBadge.tone}>{t(channelBadge.label)}</Badge>
+          <Badge
+            tone={channelBadge.tone}
+            className={channelBadge.isIsolatedDesktop ? "desktop-isolated-pill" : undefined}
+          >
+            {channelBadge.label}
+          </Badge>
           <Badge tone={statusTone}>{t(statusText)}</Badge>
         </div>
       </header>

@@ -143,6 +143,8 @@
     "loop/desktop_cu/action_expect.py",
     "loop/desktop_cu/coarse_to_fine.py",
     "loop/desktop_cu/input_actions.py",
+    "loop/desktop_cu/isolated_agent.py",
+    "loop/desktop_cu/isolated_backend.py",
     "loop/desktop_cu/ocr_actions.py",
     "loop/desktop_cu/overlays.py",
     "loop/desktop_cu/routes.py",

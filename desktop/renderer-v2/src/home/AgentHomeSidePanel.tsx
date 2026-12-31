@@ -15,6 +15,7 @@ import {
 } from "../ConversationSideTabs";
 import { ConversationWorkspace, type WorktreeChoice } from "../ConversationWorkspace";
 import ImageArtifactTab from "../ImageArtifactTab";
+import { IsolatedDesktopPipCard } from "../IsolatedDesktopPipCard";
 import { ResourceLinkOwner, type ResourceSidePage } from "../ResourceLinks";
 import { useUiLanguage } from "../UiLanguage";
 import type { useConversationReview } from "../useConversationReview";
@@ -83,6 +84,10 @@ export function AgentHomeSidePanel({
 
   return (
     <SideTabs state={side} labels={sideLabel} onOpen={openSideTab} onClose={closeSideTab}>
+      <IsolatedDesktopPipCard
+        conversationId={selected}
+        visible={visible && !side.collapsed && Boolean(visibleTab)}
+      />
       {visibleTab === "start" && (
         <div className="side-tab-body">
           <SideStartPage

@@ -492,6 +492,19 @@ class H(BaseHTTPRequestHandler):
         except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
             pass
 
+    def _send_raw(self, code: int, headers: dict[str, str], raw: bytes):
+        self.send_response(code)
+        for k, v in headers.items():
+            self.send_header(k, v)
+        if not any(k.lower() == "content-length" for k in headers):
+            self.send_header("Content-Length", str(len(raw)))
+        self._cors()
+        self.end_headers()
+        try:
+            self.wfile.write(raw)
+        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+            pass
+
     def _read_post_body(self, path):
         return self._read_json_body(path, allow_list=False)
 
@@ -532,6 +545,17 @@ class H(BaseHTTPRequestHandler):
         if path == "/api/v2/host/mcp-servers" or path.startswith("/api/v2/host/mcp-servers/"):
             from loop import workbench
             code, result = workbench.handle("DELETE", path, q, {}, _self_mod())
+            return self._json(result, code)
+        iso_del = re.fullmatch(r"/api/v2/desktop/isolated/sessions/([^/]+)", path)
+        if iso_del:
+            from loop.desktop_cu import routes as desktop_routes
+            code, result = desktop_routes.route(
+                "DELETE",
+                ["isolated", "sessions", urllib.parse.unquote(iso_del.group(1))],
+                q,
+                {},
+                server=_self_mod(),
+            )
             return self._json(result, code)
         if path.startswith("/api/"):
             return self._json({"error": "不支持该路径的 DELETE 请求"}, 405)
@@ -599,6 +623,13 @@ class H(BaseHTTPRequestHandler):
 
         if SA.dispatch_get(self, path, q, P.data_root(), _self_mod()):
             return
+        iso_frame_match = re.fullmatch(r"/api/v2/desktop/isolated/sessions/([^/]+)/frame", path)
+        if iso_frame_match:
+            from loop.desktop_cu import routes as desktop_routes
+            sid_raw = urllib.parse.unquote(iso_frame_match.group(1))
+            fmt = str((q.get("format") or [""])[0] or "").strip().lower()
+            code, hdrs, raw = desktop_routes.read_isolated_frame_http(sid_raw, as_json=(fmt == "json"))
+            return self._send_raw(code, hdrs, raw)
         if path == "/api/v2/events/stream":
             return self._get_outbound_event_stream(q)
         if path == "/api/v2/events/callbacks":
