@@ -8,7 +8,7 @@ const {execFileSync} = require("node:child_process");
 const {loadProductConfig, stageAtlasCompiler, stageWorkroomTypes} = require("./prepare-python.cjs");
 const {defaultUpdateConfig} = require("../app-updater.cjs");
 const {verifyReleaseBackend} = require("./verify-release-backend.cjs");
-const {sign, verify} = require("./macos-sign.cjs");
+const {sign, verify, signDmg, notarizeAndStaple} = require("./macos-sign.cjs");
 
 const desktop = path.resolve(__dirname, "..");
 const repo = path.dirname(desktop);
@@ -27,6 +27,11 @@ function parseBuildArgs(argv = process.argv.slice(2)) {
     noRelaunch: false,
     dmg: false,
     dmgOutDir: "",
+    ci: false,
+    noInstall: false,
+    notarize: false,
+    entitlementsPath: "",
+    receiptOutPath: "",
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -41,7 +46,15 @@ function parseBuildArgs(argv = process.argv.slice(2)) {
     else if (arg === "--dmg-out") {
       opts.dmg = true;
       opts.dmgOutDir = next();
-    } else throw Error(`未知构建参数: ${arg}`);
+    } else if (arg === "--ci") {
+      opts.ci = true;
+      opts.noInstall = true;
+      opts.noRelaunch = true;
+    } else if (arg === "--no-install") opts.noInstall = true;
+    else if (arg === "--notarize") opts.notarize = true;
+    else if (arg === "--entitlements") opts.entitlementsPath = next();
+    else if (arg === "--receipt-out") opts.receiptOutPath = next();
+    else throw Error(`未知构建参数: ${arg}`);
   }
   return opts;
 }
@@ -68,7 +81,13 @@ function resolveMacProductMeta(productConfigPath = "") {
       dmgPrefix: "Modot-v",
     };
   }
-  const cfg = loadProductConfig(productConfigPath);
+  const desktopCandidate = path.resolve(desktop, productConfigPath);
+  const repoCandidate = path.resolve(repo, productConfigPath);
+  const resolvedConfigPath =
+    !fs.existsSync(desktopCandidate) && fs.existsSync(repoCandidate)
+      ? repoCandidate
+      : productConfigPath;
+  const cfg = loadProductConfig(resolvedConfigPath);
   const overrides = cfg.packageOverrides || {};
   const productName = String(overrides.productName || "Modot CLI Hub").trim();
   const slug = productName.replace(/\s+/g, "-");
@@ -188,6 +207,15 @@ function installPython(work, unpacked) {
     "--only-binary=:all:", "--no-compile", "-r", path.join(desktop, "requirements-macos.txt")]);
 }
 
+function buildMacExtendInfo(meta = resolveMacProductMeta()) {
+  return {
+    NSScreenCaptureUsageDescription: `${meta.productName} 需要屏幕录制权限以抓取目标应用单窗画面、进行 Apple Vision 本地文字识别与小窗实时监看。`,
+    NSAccessibilityUsageDescription: `${meta.productName} 需要辅助功能权限以读取目标应用控件树并在后台执行点击与输入（不抢占您的鼠标与键盘焦点）。`,
+    NSMicrophoneUsageDescription: `${meta.productName} 需要麦克风权限以支持语音输入与本地语音转文字。`,
+    NSSpeechRecognitionUsageDescription: `${meta.productName} 需要语音识别权限以将您的语音转写为对话文本。`,
+  };
+}
+
 // Electron Builder supplies the renamed helpers, bundle IDs and Info.plist.
 // The Python distribution is placed beside ASAR afterwards to keep native
 // extension modules and relative interpreter symlinks intact.
@@ -205,10 +233,7 @@ function makeBundle(work, dev, dist, staged, meta = resolveMacProductMeta()) {
       hardenedRuntime: false,
       minimumSystemVersion: "14.0",
       icon: path.join(repo, "docs/images/modot-mark.svg"),
-      extendInfo: {
-        NSScreenCaptureUsageDescription: `${meta.productName} 需要屏幕录制权限以抓取目标应用单窗画面、进行 Apple Vision 本地文字识别与小窗实时监看。`,
-        NSAccessibilityUsageDescription: `${meta.productName} 需要辅助功能权限以读取目标应用控件树并在后台执行点击与输入（不抢占您的鼠标与键盘焦点）。`,
-      },
+      extendInfo: buildMacExtendInfo(meta),
     },
   };
   const filename = path.join(work, "electron-builder.json");
@@ -311,7 +336,37 @@ function checkRuntime(root, meta = resolveMacProductMeta()) {
   ].join("\n"), path.join(root, "python")]);
 }
 
-function createDmg(productApp, meta, outDir) {
+function resolveCommitSha() {
+  try {
+    return execFileSync("/usr/bin/git", ["-C", repo, "rev-parse", "HEAD"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch {
+    return String(process.env.GITHUB_SHA || "").trim();
+  }
+}
+
+function writeBuildReceipt(receiptOutPath, receiptData) {
+  const target = path.resolve(receiptOutPath);
+  const payload = {
+    version: String(receiptData.version || ""),
+    dmgPath: String(receiptData.dmgPath || ""),
+    dmgName: String(receiptData.dmgName || ""),
+    sha256: String(receiptData.sha256 || ""),
+    sizeBytes: Number.isFinite(Number(receiptData.sizeBytes)) ? Number(receiptData.sizeBytes) : 0,
+    signedBy: String(receiptData.signedBy || ""),
+    hardenedRuntime: Boolean(receiptData.hardenedRuntime),
+    notarized: Boolean(receiptData.notarized),
+    commitSha: String(receiptData.commitSha || ""),
+    builtAt: String(receiptData.builtAt || new Date().toISOString()),
+  };
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, JSON.stringify(payload, null, 2) + "\n", "utf8");
+  return payload;
+}
+
+function createDmg(productApp, meta, outDir, opts = {}) {
   const targetDir = path.resolve(outDir || path.join(os.homedir(), "Desktop"));
   fs.mkdirSync(targetDir, { recursive: true });
   const dmgName = `${meta.dmgPrefix}${meta.version}-macos-arm64.dmg`;
@@ -331,11 +386,24 @@ function createDmg(productApp, meta, outDir) {
       dmgPath,
     ]);
     run("/usr/bin/hdiutil", ["verify", dmgPath]);
+    if (opts.signDmg || opts.notarize) {
+      signDmg(dmgPath, {
+        identity: opts.identity,
+        label: opts.label,
+        hardenedRuntime: opts.hardenedRuntime,
+      });
+    }
+    let notarized = false;
+    if (opts.notarize) {
+      notarizeAndStaple(dmgPath, { skipSpctl: opts.skipSpctl });
+      notarized = true;
+    }
+    const sizeBytes = fs.statSync(dmgPath).size;
     const digest = crypto.createHash("sha256").update(fs.readFileSync(dmgPath)).digest("hex");
     fs.writeFileSync(shaPath, `${digest}  ${dmgName}\n`, "utf8");
     console.log(`DMG 完成  ${dmgPath}`);
     console.log(`SHA-256   ${digest}`);
-    return { dmgPath, shaPath, sha256: digest };
+    return { dmgPath, dmgName, shaPath, sha256: digest, sizeBytes, notarized };
   } finally {
     try {
       fs.rmSync(stageDir, { recursive: true, force: true });
@@ -366,91 +434,131 @@ function main() {
     checkRuntime(staged.unpacked, meta);
     console.log(`3/4  组装 ${meta.appBundleName} 并在本机签名`);
     const app = makeBundle(work, dev, path.join(dev, "node_modules/electron/dist"), staged, meta);
-    const sig = sign(app);
+    const sig = sign(app, {
+      hardenedRuntime: opts.notarize ? true : undefined,
+      entitlementsPath: opts.entitlementsPath || undefined,
+    });
+    if (opts.notarize && sig.adhoc) {
+      throw Error("--notarize requires a Developer ID Application signing identity (cannot notarize ad-hoc build)");
+    }
     if (sig.adhoc) {
       console.log("签名方式  ad-hoc（每次重打包需在系统设置重新勾选辅助功能/屏幕录制；运行一次 bash desktop/scripts/setup-macos-local-cert.sh 可创建固定本机证书以永久保留授权）");
+    } else if (sig.hardenedRuntime) {
+      console.log(`签名方式  Developer ID / Hardened Runtime ${sig.label}（${sig.identity}）`);
     } else {
       console.log(`签名方式  固定证书 ${sig.label}（${sig.identity}，重打包保留辅助功能/屏幕录制授权）`);
     }
     console.log("4/4  复核运行时及最终签名");
     checkRuntime(path.join(app, "Contents/Resources/app.asar.unpacked"), meta);
     verify(app);
-    const dest = path.join(os.homedir(), "Applications");
-    fs.mkdirSync(dest, {recursive: true});
-    const useStablePath =
-      (!sig.adhoc && process.env.MODOT_ISOLATED_APP_DIR !== "1") ||
-      process.env.MODOT_STABLE_APP_PATH === "1" ||
-      opts.stable;
-    let product;
-    let wasRunningAtStable = false;
-    if (useStablePath) {
-      product = path.join(dest, meta.appBundleName);
-      const {spawnSync} = require("node:child_process");
-      const exePath = path.join(product, "Contents/MacOS", meta.productName);
-      const isRunning = () => {
-        const probe = spawnSync("/usr/bin/pgrep", ["-f", exePath], {encoding: "utf8"});
-        return probe.status === 0 && Boolean(probe.stdout.trim());
-      };
-      if (isRunning()) {
-        wasRunningAtStable = true;
-        console.log(`检测到 ~/Applications/${meta.appBundleName} 正在运行，正在礼貌请求退出以便原地更新…`);
-        spawnSync("/usr/bin/osascript", ["-e", `tell application id "${meta.appId}" to quit`], {stdio: "ignore"});
-        const deadline = Date.now() + 6000;
-        while (Date.now() < deadline && isRunning()) {
-          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
-        }
-        if (isRunning()) {
-          throw Error(`检测到 ~/Applications/${meta.appBundleName} 仍在运行未能自动退出，请先按 ⌘Q 退出后再重新构建覆盖。`);
-        }
-      }
-      const stagedProduct = path.join(dest, `.${meta.slug}-installing-${process.pid}.app`);
-      const backupProduct = path.join(dest, `.${meta.slug}-previous-${process.pid}.app`);
-      fs.rmSync(stagedProduct, {recursive: true, force: true});
-      fs.rmSync(backupProduct, {recursive: true, force: true});
-      run("/usr/bin/ditto", [app, stagedProduct]);
-      verify(stagedProduct);
-      if (fs.existsSync(product)) fs.renameSync(product, backupProduct);
-      try {
-        fs.renameSync(stagedProduct, product);
-        try {
-          fs.rmSync(backupProduct, {recursive: true, force: true});
-        } catch (cleanErr) {
-          console.warn(`提示：已成功替换到最新版 ${meta.appBundleName}，旧备份目录清理受限（可稍后手动删除）：` + backupProduct + " (" + cleanErr.message + ")");
-        }
-      } catch (err) {
-        if (fs.existsSync(backupProduct) && !fs.existsSync(product)) fs.renameSync(backupProduct, product);
-        throw err;
-      }
-      // 自动清理旧的 *-local-* 目录（跳过仍在运行中的旧实例），避免系统隐私列表堆积重复条目
-      const macUpdater = require(path.join(desktop, "mac-updater.cjs"));
-      const cleaned = macUpdater.cleanupLegacyApps({
-        homeDir: os.homedir(),
-        currentApp: product,
-        legacyPrefix: meta.legacyPrefix,
-        appBundleName: meta.appBundleName,
-        productName: meta.productName,
-      });
-      if (cleaned.removed.length > 0) {
-        console.log(`已自动清理 ${cleaned.removed.length} 个旧版 ${meta.legacyPrefix}* 目录`);
+
+    const dmgOpts = {
+      signDmg: Boolean(sig.hardenedRuntime || opts.notarize),
+      notarize: Boolean(opts.notarize),
+      identity: sig.identity,
+      label: sig.label,
+      hardenedRuntime: Boolean(sig.hardenedRuntime),
+    };
+    let dmgInfo = null;
+    if (opts.noInstall) {
+      console.log("CI/无安装模式：跳过 ~/Applications 安装与重启流程");
+      if (opts.dmg) {
+        dmgInfo = createDmg(app, meta, opts.dmgOutDir, dmgOpts);
       }
     } else {
-      product = path.join(fs.mkdtempSync(path.join(dest, meta.legacyPrefix)), meta.appBundleName);
-      run("/usr/bin/ditto", [app, product]);
+      const dest = path.join(os.homedir(), "Applications");
+      fs.mkdirSync(dest, {recursive: true});
+      const useStablePath =
+        (!sig.adhoc && process.env.MODOT_ISOLATED_APP_DIR !== "1") ||
+        process.env.MODOT_STABLE_APP_PATH === "1" ||
+        opts.stable;
+      let product;
+      let wasRunningAtStable = false;
+      if (useStablePath) {
+        product = path.join(dest, meta.appBundleName);
+        const {spawnSync} = require("node:child_process");
+        const exePath = path.join(product, "Contents/MacOS", meta.productName);
+        const isRunning = () => {
+          const probe = spawnSync("/usr/bin/pgrep", ["-f", exePath], {encoding: "utf8"});
+          return probe.status === 0 && Boolean(probe.stdout.trim());
+        };
+        if (isRunning()) {
+          wasRunningAtStable = true;
+          console.log(`检测到 ~/Applications/${meta.appBundleName} 正在运行，正在礼貌请求退出以便原地更新…`);
+          spawnSync("/usr/bin/osascript", ["-e", `tell application id "${meta.appId}" to quit`], {stdio: "ignore"});
+          const deadline = Date.now() + 6000;
+          while (Date.now() < deadline && isRunning()) {
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
+          }
+          if (isRunning()) {
+            throw Error(`检测到 ~/Applications/${meta.appBundleName} 仍在运行未能自动退出，请先按 ⌘Q 退出后再重新构建覆盖。`);
+          }
+        }
+        const stagedProduct = path.join(dest, `.${meta.slug}-installing-${process.pid}.app`);
+        const backupProduct = path.join(dest, `.${meta.slug}-previous-${process.pid}.app`);
+        fs.rmSync(stagedProduct, {recursive: true, force: true});
+        fs.rmSync(backupProduct, {recursive: true, force: true});
+        run("/usr/bin/ditto", [app, stagedProduct]);
+        verify(stagedProduct);
+        if (fs.existsSync(product)) fs.renameSync(product, backupProduct);
+        try {
+          fs.renameSync(stagedProduct, product);
+          try {
+            fs.rmSync(backupProduct, {recursive: true, force: true});
+          } catch (cleanErr) {
+            console.warn(`提示：已成功替换到最新版 ${meta.appBundleName}，旧备份目录清理受限（可稍后手动删除）：` + backupProduct + " (" + cleanErr.message + ")");
+          }
+        } catch (err) {
+          if (fs.existsSync(backupProduct) && !fs.existsSync(product)) fs.renameSync(backupProduct, product);
+          throw err;
+        }
+        // 自动清理旧的 *-local-* 目录（跳过仍在运行中的旧实例），避免系统隐私列表堆积重复条目
+        const macUpdater = require(path.join(desktop, "mac-updater.cjs"));
+        const cleaned = macUpdater.cleanupLegacyApps({
+          homeDir: os.homedir(),
+          currentApp: product,
+          legacyPrefix: meta.legacyPrefix,
+          appBundleName: meta.appBundleName,
+          productName: meta.productName,
+        });
+        if (cleaned.removed.length > 0) {
+          console.log(`已自动清理 ${cleaned.removed.length} 个旧版 ${meta.legacyPrefix}* 目录`);
+        }
+      } else {
+        product = path.join(fs.mkdtempSync(path.join(dest, meta.legacyPrefix)), meta.appBundleName);
+        run("/usr/bin/ditto", [app, product]);
+      }
+      verify(product);
+      console.log("构建完成  " + product);
+      if (opts.dmg) {
+        dmgInfo = createDmg(product, meta, opts.dmgOutDir, dmgOpts);
+      }
+      const noRelaunch = opts.noRelaunch || process.env.MODOT_NO_RELAUNCH === "1";
+      const openEnv = {...process.env};
+      delete openEnv.ELECTRON_RUN_AS_NODE;
+      delete openEnv.NODE_OPTIONS;
+      if (wasRunningAtStable && !noRelaunch) {
+        console.log("正在自动重新启动已更新的 " + product);
+        run("/usr/bin/open", ["-a", product], {env: openEnv});
+      } else if (!noRelaunch) {
+        run("/usr/bin/open", ["-R", product], {env: openEnv});
+      }
     }
-    verify(product);
-    console.log("构建完成  " + product);
-    if (opts.dmg) {
-      createDmg(product, meta, opts.dmgOutDir);
-    }
-    const noRelaunch = opts.noRelaunch || process.env.MODOT_NO_RELAUNCH === "1";
-    const openEnv = {...process.env};
-    delete openEnv.ELECTRON_RUN_AS_NODE;
-    delete openEnv.NODE_OPTIONS;
-    if (wasRunningAtStable && !noRelaunch) {
-      console.log("正在自动重新启动已更新的 " + product);
-      run("/usr/bin/open", ["-a", product], {env: openEnv});
-    } else if (!noRelaunch) {
-      run("/usr/bin/open", ["-R", product], {env: openEnv});
+
+    if (opts.receiptOutPath) {
+      const receipt = writeBuildReceipt(opts.receiptOutPath, {
+        version: meta.version,
+        dmgPath: dmgInfo ? dmgInfo.dmgPath : "",
+        dmgName: dmgInfo ? dmgInfo.dmgName : "",
+        sha256: dmgInfo ? dmgInfo.sha256 : "",
+        sizeBytes: dmgInfo ? dmgInfo.sizeBytes : 0,
+        signedBy: sig.label,
+        hardenedRuntime: Boolean(sig.hardenedRuntime),
+        notarized: Boolean(dmgInfo && dmgInfo.notarized),
+        commitSha: resolveCommitSha(),
+        builtAt: new Date().toISOString(),
+      });
+      console.log(`构建回执  ${path.resolve(opts.receiptOutPath)} (version=${receipt.version}, notarized=${receipt.notarized})`);
     }
   } finally {
     try {
@@ -464,6 +572,8 @@ function main() {
 module.exports = {
   parseBuildArgs,
   resolveMacProductMeta,
+  buildMacExtendInfo,
+  writeBuildReceipt,
   stage,
   makeBundle,
   checkRuntime,
