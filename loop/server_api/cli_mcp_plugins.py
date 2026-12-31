@@ -425,6 +425,8 @@ def voice_transcribe_bytes(
     *,
     mime_type: str,
     language: str,
+    prompt: str = "",
+    mode_override: str = "",
 ) -> tuple[int, dict]:
     if not audio_bytes:
         return 400, {
@@ -432,80 +434,38 @@ def voice_transcribe_bytes(
             "code": "empty_audio",
             "errorCode": "empty_audio",
             "error": "未收到有效音频数据。",
+            "message": "未收到有效音频数据。",
             "errorEn": "No audio data received.",
         }
-    if len(audio_bytes) > sv.VOICE_AUDIO_MAX_BYTES:
+    max_bytes = int(getattr(sv, "VOICE_AUDIO_MAX_BYTES", 16 * 1024 * 1024))
+    if len(audio_bytes) > max_bytes:
         return 413, {
             "ok": False,
             "code": "audio_too_large",
             "errorCode": "audio_too_large",
             "error": "音频体积超过 16 MiB 上限。",
+            "message": "音频体积超过 16 MiB 上限。",
             "errorEn": "Audio payload exceeds the 16 MiB limit.",
         }
 
-    clean_mime, ext = sv._voice_mime_to_ext(mime_type)
-    clean_lang = sv._sanitize_voice_language(language)
-    provider_cfg = sv._resolve_voice_stt_provider()
-    local_cmd = sv._resolve_local_stt_cmd()
-
-    if isinstance(provider_cfg, dict) and provider_cfg.get("invalid"):
-        return 400, {
-            "ok": False,
-            "code": "invalid_stt_config",
-            "errorCode": "invalid_stt_config",
-            "error": str(provider_cfg.get("error") or "STT 服务地址配置无效"),
-            "errorEn": "Invalid STT provider base URL configuration.",
-        }
-
-    if provider_cfg and provider_cfg.get("explicit"):
-        code, payload, _ = sv._transcribe_via_openai_compat(
-            audio_bytes,
-            mime_type=clean_mime,
-            ext=ext,
-            language=clean_lang,
-            cfg=provider_cfg,
-        )
-        return code, payload
-
-    if local_cmd:
-        return sv._transcribe_via_local_cmd(
-            audio_bytes,
-            ext=ext,
-            language=clean_lang,
-            cmd_argv=local_cmd,
-        )
-
-    if provider_cfg:
-        code, payload, unsupported = sv._transcribe_via_openai_compat(
-            audio_bytes,
-            mime_type=clean_mime,
-            ext=ext,
-            language=clean_lang,
-            cfg=provider_cfg,
-        )
-        if unsupported:
-            return 503, {
-                "ok": False,
-                "code": "stt_provider_not_configured",
-                "errorCode": "stt_provider_not_configured",
-                "error": "当前默认模型端点不支持 /audio/transcriptions，请配置 HARNESS_STT_BASE_URL / HARNESS_STT_API_KEY 或 HARNESS_LOCAL_STT_CMD。",
-                "errorEn": "The active model endpoint does not support /audio/transcriptions. Configure HARNESS_STT_BASE_URL / HARNESS_STT_API_KEY or HARNESS_LOCAL_STT_CMD.",
-            }
-        return code, payload
-
-    return 503, {
-        "ok": False,
-        "code": "stt_provider_not_configured",
-        "errorCode": "stt_provider_not_configured",
-        "error": "未配置语音识别（STT）服务。请配置兼容 OpenAI /audio/transcriptions 的模型接口（HARNESS_STT_BASE_URL / HARNESS_STT_API_KEY）或本地转写命令（HARNESS_LOCAL_STT_CMD）。",
-        "errorEn": "Voice transcription (STT) is not configured. Configure an OpenAI-compatible /audio/transcriptions endpoint (HARNESS_STT_BASE_URL / HARNESS_STT_API_KEY) or a local STT command (HARNESS_LOCAL_STT_CMD).",
-    }
+    from loop import voice_stt as _vstt
+    return _vstt.transcribe_audio(
+        audio_bytes,
+        mime_type,
+        sv.P.data_root(),
+        language=language,
+        prompt=prompt,
+        mode_override=mode_override,
+        max_bytes=max_bytes,
+    )
 
 
 def post_voice_transcribe(handler, sv, q):
     content_type = (handler.headers.get("Content-Type") or "application/json").strip()
     ct_lower = content_type.split(";", 1)[0].strip().lower()
     language = (q.get("language") or [handler.headers.get("X-Audio-Language") or ""])[0]
+    prompt = (q.get("prompt") or [handler.headers.get("X-Audio-Prompt") or ""])[0]
+    mode_override = (q.get("mode") or [handler.headers.get("X-Audio-Mode") or ""])[0]
     mime_type = handler.headers.get("X-Audio-Mime-Type") or "audio/webm"
     audio_bytes = b""
 
@@ -522,13 +482,25 @@ def post_voice_transcribe(handler, sv, q):
                 raise ValueError("JSON object required")
         except (ValueError, UnicodeError):
             return handler._json(
-                {"ok": False, "code": "invalid_request", "errorCode": "invalid_request", "error": "请求体必须是合法 JSON 对象。"},
+                {
+                    "ok": False,
+                    "code": "invalid_request",
+                    "errorCode": "invalid_request",
+                    "error": "请求体必须是合法 JSON 对象。",
+                    "message": "请求体必须是合法 JSON 对象。",
+                },
                 400,
             )
         b64_raw = body.get("audioBase64")
         if not isinstance(b64_raw, str) or not b64_raw.strip():
             return handler._json(
-                {"ok": False, "code": "missing_audio", "errorCode": "missing_audio", "error": "缺少 audioBase64 音频字段。"},
+                {
+                    "ok": False,
+                    "code": "missing_audio",
+                    "errorCode": "missing_audio",
+                    "error": "缺少 audioBase64 音频字段。",
+                    "message": "缺少 audioBase64 音频字段。",
+                },
                 400,
             )
         b64_clean = b64_raw.strip()
@@ -536,7 +508,13 @@ def post_voice_transcribe(handler, sv, q):
             header, sep, payload_part = b64_clean.partition(",")
             if not sep or ";base64" not in header.lower():
                 return handler._json(
-                    {"ok": False, "code": "invalid_audio_base64", "errorCode": "invalid_audio_base64", "error": "无效的音频 data URL。"},
+                    {
+                        "ok": False,
+                        "code": "invalid_audio_base64",
+                        "errorCode": "invalid_audio_base64",
+                        "error": "无效的音频 data URL。",
+                        "message": "无效的音频 data URL。",
+                    },
                     400,
                 )
             if not body.get("mimeType"):
@@ -547,25 +525,48 @@ def post_voice_transcribe(handler, sv, q):
         b64_compact = re.sub(r"\s+", "", b64_clean)
         if not b64_compact:
             return handler._json(
-                {"ok": False, "code": "empty_audio", "errorCode": "empty_audio", "error": "未收到有效音频数据。"},
+                {
+                    "ok": False,
+                    "code": "empty_audio",
+                    "errorCode": "empty_audio",
+                    "error": "未收到有效音频数据。",
+                    "message": "未收到有效音频数据。",
+                },
                 400,
             )
         if len(b64_compact) > 4 * ((sv.VOICE_AUDIO_MAX_BYTES + 2) // 3) + 16:
             return handler._json(
-                {"ok": False, "code": "audio_too_large", "errorCode": "audio_too_large", "error": "音频体积超过 16 MiB 上限。"},
+                {
+                    "ok": False,
+                    "code": "audio_too_large",
+                    "errorCode": "audio_too_large",
+                    "error": "音频体积超过 16 MiB 上限。",
+                    "message": "音频体积超过 16 MiB 上限。",
+                },
                 413,
             )
         try:
             audio_bytes = base64.b64decode(b64_compact, validate=True)
         except Exception:
             return handler._json(
-                {"ok": False, "code": "invalid_audio_base64", "errorCode": "invalid_audio_base64", "error": "音频 Base64 编码无效。"},
+                {
+                    "ok": False,
+                    "code": "invalid_audio_base64",
+                    "errorCode": "invalid_audio_base64",
+                    "error": "音频 Base64 编码无效。",
+                    "message": "音频 Base64 编码无效。",
+                },
                 400,
             )
         if isinstance(body.get("mimeType"), str) and body["mimeType"].strip():
             mime_type = body["mimeType"].strip()
         if isinstance(body.get("language"), str) and body["language"].strip():
             language = body["language"].strip()
+        if isinstance(body.get("prompt"), str) and body["prompt"].strip():
+            prompt = body["prompt"].strip()
+        raw_mode = body.get("mode") if isinstance(body.get("mode"), str) else body.get("modeOverride")
+        if isinstance(raw_mode, str) and raw_mode.strip():
+            mode_override = raw_mode.strip()
     elif ct_lower == "multipart/form-data":
         raw, err_resp = handler._read_bounded_raw_body(
             sv.VOICE_TRANSCRIBE_MULTIPART_LIMIT,
@@ -591,11 +592,21 @@ def post_voice_transcribe(handler, sv, q):
                         mime_type = part_ct
                 elif field_name == "language":
                     language = payload.decode("utf-8", "replace").strip()
+                elif field_name == "prompt":
+                    prompt = payload.decode("utf-8", "replace").strip()
+                elif field_name in ("mode", "mode_override", "modeoverride"):
+                    mode_override = payload.decode("utf-8", "replace").strip()
                 elif field_name in ("mimetype", "mime_type"):
                     mime_type = payload.decode("utf-8", "replace").strip() or mime_type
         except Exception:
             return handler._json(
-                {"ok": False, "code": "invalid_multipart", "errorCode": "invalid_multipart", "error": "无法解析 multipart 音频请求。"},
+                {
+                    "ok": False,
+                    "code": "invalid_multipart",
+                    "errorCode": "invalid_multipart",
+                    "error": "无法解析 multipart 音频请求。",
+                    "message": "无法解析 multipart 音频请求。",
+                },
                 400,
             )
     elif ct_lower.startswith("audio/") or ct_lower in ("video/webm", "application/octet-stream"):
@@ -610,7 +621,13 @@ def post_voice_transcribe(handler, sv, q):
             mime_type = content_type
     else:
         return handler._json(
-            {"ok": False, "code": "unsupported_media_type", "errorCode": "unsupported_media_type", "error": "不支持的音频请求 Content-Type。"},
+            {
+                "ok": False,
+                "code": "unsupported_media_type",
+                "errorCode": "unsupported_media_type",
+                "error": "不支持的音频请求 Content-Type。",
+                "message": "不支持的音频请求 Content-Type。",
+            },
             415,
         )
 
@@ -618,7 +635,64 @@ def post_voice_transcribe(handler, sv, q):
         audio_bytes,
         mime_type=mime_type,
         language=language,
+        prompt=prompt,
+        mode_override=mode_override,
     )
+    return handler._json(result, code)
+
+
+def get_voice_status(handler, sv, q):
+    _ = q
+    from loop import voice_stt as _vstt
+    result = _vstt.get_voice_status(sv.P.data_root())
+    code = 200 if result.get("ok", True) else int(result.get("httpStatus") or 500)
+    return handler._json(result, code)
+
+
+def post_voice_settings(handler, sv, body):
+    if not isinstance(body, dict):
+        return handler._json(
+            {
+                "ok": False,
+                "code": "invalid_request",
+                "errorCode": "invalid_request",
+                "error": "请求体必须是合法 JSON 对象。",
+                "message": "请求体必须是合法 JSON 对象。",
+            },
+            400,
+        )
+    from loop import voice_stt as _vstt
+    result = _vstt.save_voice_settings(sv.P.data_root(), body)
+    code = 200 if result.get("ok") else int(result.get("httpStatus") or 400)
+    return handler._json(result, code)
+
+
+def post_voice_local_model_download(handler, sv, body):
+    from loop import voice_stt as _vstt
+    mirror_url = None
+    if isinstance(body, dict):
+        raw_mirror = body.get("mirrorUrl")
+        if raw_mirror is None:
+            raw_mirror = body.get("mirror_url")
+        if isinstance(raw_mirror, str) and raw_mirror.strip():
+            mirror_url = raw_mirror.strip()
+    result = _vstt.start_local_model_download(sv.P.data_root(), mirror_url=mirror_url)
+    code = 200 if result.get("ok") else int(result.get("httpStatus") or 400)
+    return handler._json(result, code)
+
+
+def post_voice_local_model_cancel(handler, sv, body):
+    _ = body
+    from loop import voice_stt as _vstt
+    result = _vstt.cancel_local_model_download(sv.P.data_root())
+    code = 200 if result.get("ok") else int(result.get("httpStatus") or 400)
+    return handler._json(result, code)
+
+
+def delete_voice_local_model(handler, sv):
+    from loop import voice_stt as _vstt
+    result = _vstt.delete_local_model(sv.P.data_root())
+    code = 200 if result.get("ok") else int(result.get("httpStatus") or 400)
     return handler._json(result, code)
 
 

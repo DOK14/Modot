@@ -383,6 +383,7 @@
     "loop/usage.py",
     "loop/verification_workspace.py",
     "loop/verify.py",
+    "loop/voice_stt.py",
     "loop/vsix_upload.py",
     "loop/win_efficiency.py",
     "loop/windows_paths.py",
