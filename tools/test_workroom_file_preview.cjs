@@ -12,7 +12,7 @@ const out = fs.mkdtempSync(path.join(process.env.MODOT_PREVIEW_CASES || os.tmpdi
 const fixture = path.join(out, "project");
 const packaged = process.env.HARNESS_PACKAGED_EXE;
 const driver = new Driver({
-  exe: packaged || require(path.join(desktop, "node_modules/electron")),
+  exe: packaged || process.env.HARNESS_ELECTRON || require(path.join(desktop, "node_modules/electron")),
   entry: packaged ? undefined : desktop,
   out: path.join(out, "electron"),
   env: {
@@ -66,23 +66,31 @@ function fixtures() {
     "for ext in ('png','jpg','bmp','webp','tiff'): im.save(d/('swatch.'+ext))",
     "im.save(d/'anim.gif',save_all=True,append_images=[Image.new('RGB',im.size,(3,5,8))],duration=80,loop=0)",
   ].join("\n");
-  execFileSync(process.env.MODOT_FIXTURE_PYTHON || process.env.HARNESS_PYTHON || "python",["-c",make,fixture],{windowsHide:true});
+  execFileSync(process.env.MODOT_FIXTURE_PYTHON || process.env.HARNESS_PYTHON || "python",["-B","-c",make,fixture],{windowsHide:true});
 }
 async function run() {
   fixtures();
   await driver.start();
   await js("window.workbench.displayLanguage('zh-CN')");
   const health = await api("/api/health?full=1");
-  assert.equal(path.resolve(health.paths.data),packaged ? path.join(driver.profile,"data") : path.join(out,"data"));
-  if (packaged) assert.ok(path.resolve(health.paths.app).startsWith(path.dirname(path.resolve(packaged)) + path.sep));
+  assert.equal(fs.realpathSync(health.paths.data),fs.realpathSync(packaged ? path.join(driver.profile,"data") : path.join(out,"data")));
+  if (packaged) {
+    const resources = path.resolve(path.dirname(packaged),process.platform === "darwin" ? "../Resources" : "resources");
+    assert.equal(fs.realpathSync(health.paths.app),fs.realpathSync(path.join(resources,"app.asar.unpacked","backend")));
+  }
   const project = await api("/api/v2/projects",{name:"二进制预览"});
   const resources = "/api/v2/projects/"+project.id+"/resources";
   const res = await api(resources,{kind:"code",path:fixture});
   await api(resources+"/"+res.id+"/permission",{permission:"read",execute:false,write:false,confirm:true});
   const th = await api("/api/v2/conversations/threads",{title:"预览",projectId:project.id});
   await api("/api/v2/conversations/threads/"+th.id+"/scope",{projectId:project.id,resourceIds:[res.id]});
-  await js('localStorage.setItem("workbench-v2-conversation-selected",'+q(q(th.id))+')');
   await driver.page.call("Page.reload");
+  const row = '[data-conversation-id="' + th.id + '"] > button';
+  const toggle = '.sidebar-project-toggle[aria-label="二进制预览"][aria-expanded=false]';
+  await wait(async () => await get(row, "getClientRects().length") || await get(toggle, "getClientRects().length"));
+  if (!(await get(row, "getClientRects().length"))) await click(toggle);
+  await click(row);
+  await wait(async () => (await text(".conversation-header"))?.includes("预览"));
   await click(".surface-navigation [aria-label='工作间']");
   await wait(() => get(fileRow("raw.dat"),"getClientRects().length"));
   const scope = await api("/api/v2/workroom?conversationId="+th.id);
@@ -189,4 +197,3 @@ run().catch(e=>{process.exitCode=1; console.error(e.stack);}).finally(async()=>{
   fs.writeFileSync(path.join(out,"result.json"),JSON.stringify({packaged:!!packaged,passed:checks.filter(x=>x.passed).length,checks,ok:!process.exitCode},null,2));
   console.log(out);
 });
-

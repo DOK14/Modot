@@ -703,10 +703,15 @@ class WorkBuddyAdapter(AcpEngineAdapter):
             events.append(ir_step(f"WorkBuddy · {etype or 'event'}", kind="raw", detail=json.dumps(obj, ensure_ascii=False)[:500]))
         return events
 
+    def _models_files(self) -> list[Path]:
+        home = Path.home()
+        return [home / ".codebuddy" / "models.json", home / ".workbuddy" / "models.json"]
+
     def resolve_context_window(self, model: str = "") -> tuple[int, str]:
-        mfile = Path.home() / ".codebuddy" / "models.json"
         target = str(model or "").strip().lower()
-        if mfile.is_file():
+        for mfile in self._models_files():
+            if not mfile.is_file():
+                continue
             try:
                 raw = json.loads(mfile.read_text(encoding="utf-8", errors="replace"))
                 for row in (raw.get("models") or []) if isinstance(raw, dict) else []:
@@ -723,8 +728,9 @@ class WorkBuddyAdapter(AcpEngineAdapter):
     def list_models(self, exe_path: str) -> list[dict[str, Any]]:
         out = [dict(m) for m in _DEFAULT_MODELS["workbuddy"]]
         seen = {m["id"] for m in out}
-        mfile = Path.home() / ".codebuddy" / "models.json"
-        if mfile.is_file():
+        for mfile in self._models_files():
+            if not mfile.is_file():
+                continue
             try:
                 raw = json.loads(mfile.read_text(encoding="utf-8", errors="replace"))
                 for row in (raw.get("models") or []) if isinstance(raw, dict) else []:
@@ -745,6 +751,139 @@ class WorkBuddyAdapter(AcpEngineAdapter):
         # Refresh Token）后在数百毫秒内 `process.exit(0)`，极易在未落盘或并发时引发
         # `12153: refresh token revoked` 会话吊销。内置模型清单 + 本地 `models.json` 已完整覆盖。
         return out
+
+    def _local_session_files(self) -> list[Path]:
+        """只读扫描 ~/.codebuddy/projects 与 ~/.workbuddy/projects 下的 JSONL 会话文件（绝不触碰凭据）。"""
+        home = Path.home()
+        found: list[Path] = []
+        for base in (home / ".codebuddy" / "projects", home / ".workbuddy" / "projects"):
+            if not base.is_dir():
+                continue
+            try:
+                for jf in base.rglob("*.jsonl"):
+                    if jf.is_file():
+                        found.append(jf)
+            except OSError:
+                continue
+        found.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0.0, reverse=True)
+        return found
+
+    def list_local_sessions(self, *, cwd: str = "", limit: int = 40, exe_path: str = "") -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        want_cwd = _norm_dir(cwd) if cwd and cwd.strip() else ""
+        for jf in self._local_session_files()[: max(limit * 3, 60)]:
+            sid = jf.stem.strip()
+            if not sid or sid in seen:
+                continue
+            title = ""
+            sess_cwd = ""
+            try:
+                with jf.open("rb") as fp:
+                    head = fp.read(64 * 1024).decode("utf-8", errors="replace")
+                for idx, raw in enumerate(head.splitlines()):
+                    if idx > 40:
+                        break
+                    if not raw.strip() or not raw.lstrip().startswith("{"):
+                        continue
+                    try:
+                        obj = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    if not sess_cwd and isinstance(obj.get("cwd"), str) and obj["cwd"].strip():
+                        sess_cwd = obj["cwd"].strip()
+                    if not title:
+                        msg_obj = obj.get("message") if isinstance(obj.get("message"), dict) else obj
+                        role = str(msg_obj.get("role") or obj.get("type") or "").lower()
+                        if role == "user":
+                            c = msg_obj.get("content")
+                            txt = ""
+                            if isinstance(c, str):
+                                txt = c
+                            elif isinstance(c, list):
+                                txt = "\n".join(str(b.get("text") or "") for b in c if isinstance(b, dict) and b.get("text"))
+                            txt = txt.strip()
+                            if txt.startswith("[Modot 宿主协作环境说明]"):
+                                parts = re.split(r"\r?\n\s*\r?\n", txt, maxsplit=1)
+                                txt = parts[1].strip() if len(parts) > 1 else ""
+                            first_ln = next((ln.strip() for ln in txt.splitlines() if ln.strip()), "")
+                            if first_ln:
+                                title = first_ln[:100]
+            except OSError:
+                continue
+            if want_cwd and sess_cwd and _norm_dir(sess_cwd) != want_cwd:
+                continue
+            seen.add(sid)
+            try:
+                mtime = jf.stat().st_mtime
+            except OSError:
+                mtime = 0.0
+            out.append({
+                "id": sid,
+                "engine": "workbuddy",
+                "title": title or sid[:80],
+                "cwd": sess_cwd,
+                "updatedAt": mtime,
+                "sessionFile": str(jf),
+                "source": "codebuddy_jsonl",
+            })
+            if len(out) >= limit:
+                break
+        return out
+
+    def read_local_session_preview(self, session_id: str, *, limit: int = 24) -> dict[str, Any]:
+        target_id = str(session_id or "").strip()
+        if not target_id:
+            return {"ok": False, "error": "缺少 session_id"}
+        hit = next((p for p in self._local_session_files() if p.stem == target_id), None)
+        if hit is None or not hit.is_file():
+            return {"ok": False, "error": "未在本机 .codebuddy/projects 目录找到该会话记录文件"}
+        messages: list[dict[str, str]] = []
+        sess_cwd = ""
+        try:
+            raw_bytes = hit.read_bytes()[-1024 * 1024 :]
+            for line in raw_bytes.decode("utf-8", errors="replace").splitlines():
+                s = line.strip()
+                if not s or not s.startswith("{") or len(s) > 256_000:
+                    continue
+                try:
+                    obj = json.loads(s)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                if not sess_cwd and isinstance(obj.get("cwd"), str) and obj["cwd"].strip():
+                    sess_cwd = obj["cwd"].strip()
+                msg_obj = obj.get("message") if isinstance(obj.get("message"), dict) else obj
+                role = str(msg_obj.get("role") or obj.get("type") or "").lower()
+                if role not in {"user", "assistant"}:
+                    continue
+                c = msg_obj.get("content")
+                txt = ""
+                if isinstance(c, str):
+                    txt = c
+                elif isinstance(c, list):
+                    txt = "\n".join(str(b.get("text") or "") for b in c if isinstance(b, dict) and b.get("text"))
+                txt = txt.strip()
+                if role == "user" and txt.startswith("[Modot 宿主协作环境说明]"):
+                    parts = re.split(r"\r?\n\s*\r?\n", txt, maxsplit=1)
+                    txt = parts[1].strip() if len(parts) > 1 else ""
+                if txt:
+                    messages.append({"role": role, "text": txt[:1200]})
+        except OSError as exc:
+            return {"ok": False, "error": f"读取会话记录失败：{exc}"}
+        first_user = next((m["text"].splitlines()[0].strip()[:90] for m in messages if m["role"] == "user" and m["text"].strip()), "")
+        return {
+            "ok": True,
+            "engine": "workbuddy",
+            "sessionId": target_id,
+            "title": first_user or target_id,
+            "cwd": sess_cwd,
+            "messageCount": len(messages),
+            "messages": messages[-limit:],
+        }
 
     def check_auth_status(self, exe_path: str) -> dict[str, Any] | None:
         # CodeBuddy CLI (@tencent-ai/codebuddy-code) 没有独立的 `auth status` 子命令；

@@ -22,6 +22,12 @@ from .common import (
     ir_step, ir_thought, ir_usage,
 )
 
+
+def _codex_home() -> Path:
+    explicit = os.environ.get("CODEX_HOME", "").strip()
+    return Path(explicit).expanduser() if explicit else (Path.home() / ".codex")
+
+
 def _clean_win_path(path_str: Any) -> str:
     s = str(path_str or "").strip()
     if s.startswith("\\\\?\\UNC\\"):
@@ -478,7 +484,7 @@ class CodexAdapter(CliEngineAdapter):
 
     def resolve_context_window(self, model: str = "") -> tuple[int, str]:
         """从 ~/.codex/models_cache.json 读取对应模型的真实 context_window（绝不触碰凭据）。"""
-        codex_home = Path.home() / ".codex"
+        codex_home = _codex_home()
         target = str(model or "").strip().lower()
         if not target:
             cfg_file = codex_home / "config.toml"
@@ -519,7 +525,7 @@ class CodexAdapter(CliEngineAdapter):
 
     def list_models(self, exe_path: str) -> list[dict[str, Any]]:
         """仅只读 ~/.codex/config.toml 的默认模型/强度与 ~/.codex/models_cache.json 模型与推理档位列表（绝不触碰任何凭据文件）。"""
-        codex_home = Path.home() / ".codex"
+        codex_home = _codex_home()
         cfg_model = ""
         cfg_effort = ""
         cfg_file = codex_home / "config.toml"
@@ -617,7 +623,7 @@ class CodexAdapter(CliEngineAdapter):
 
     def query_quota(self, exe_path: str) -> dict[str, Any]:
         """只读读取本机最新 Codex rollout 中的 rate_limits 快照（如为空则诚实标注以官方 /usage 为准）。"""
-        sessions_root = Path.home() / ".codex" / "sessions"
+        sessions_root = _codex_home() / "sessions"
         if sessions_root.is_dir():
             rollouts = sorted(sessions_root.rglob("rollout-*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
             for rf in rollouts[:5]:
@@ -675,7 +681,7 @@ class CodexAdapter(CliEngineAdapter):
         }
 
     def list_local_sessions(self, *, cwd: str = "", limit: int = 40, exe_path: str = "") -> list[dict[str, Any]]:
-        codex_home = Path.home() / ".codex"
+        codex_home = _codex_home()
         if not codex_home.is_dir():
             return []
         by_id: dict[str, dict[str, Any]] = {}
@@ -706,7 +712,7 @@ class CodexAdapter(CliEngineAdapter):
         db_path = codex_home / "state_5.sqlite"
         if db_path.is_file():
             try:
-                conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=1.0)
+                conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)
                 try:
                     cur = conn.cursor()
                     tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
@@ -794,7 +800,7 @@ class CodexAdapter(CliEngineAdapter):
         hit = next((s for s in sessions if s["id"] == session_id), None)
         rf_path = Path(hit["rolloutPath"]) if (hit and hit.get("rolloutPath")) else None
         if not rf_path or not rf_path.is_file():
-            sessions_dir = Path.home() / ".codex" / "sessions"
+            sessions_dir = _codex_home() / "sessions"
             if sessions_dir.is_dir():
                 matches = list(sessions_dir.rglob(f"*{session_id}*.jsonl"))
                 if matches:

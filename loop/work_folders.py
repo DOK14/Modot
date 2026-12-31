@@ -16,7 +16,7 @@ def settings():
     if default.is_relative_to(app):
         # Source launches may store Modot metadata beside its code. A new project
         # there would inherit the host checkout and its runtime write protection.
-        local = Path(os.environ.get('LOCALAPPDATA') or os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share')
+        local = W.P.user_data_base()
         profile = Path(os.environ.get('HARNESS_USER_DATA') or local / 'Modot').resolve()
         default = ((local / 'Modot' if profile.is_relative_to(app) else profile) / 'workspaces').resolve()
     file = W.home() / 'work-folders.json'

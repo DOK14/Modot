@@ -7,6 +7,7 @@
     "atlas-ui/viewer.js": 6663,
     "bin/accept.py": 10508,
     "bin/job.py": 1938,
+    "bin/modot-mac-desktop.swift": 6600,
     "bin/run-task.py": 3217,
     "bin/server.py": 5646,
     "desktop/renderer-v2/src/AgentHome.tsx": 3623,

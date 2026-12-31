@@ -117,7 +117,7 @@ class _AdaptiveStreamDecoder:
                 if line.isascii():
                     parts.append(line.decode("ascii"))
                     continue
-                if len(line) < self._LINE_BUFFER_LIMIT:
+                if self._fallbacks and len(line) < self._LINE_BUFFER_LIMIT:
                     # 尚未收到行尾的非 ASCII 片段先暂存，避免单个 GBK 双字节字（如“默”\xc4\xac）被误判为 2 字节 UTF-8。
                     self._pending.extend(line)
                     continue

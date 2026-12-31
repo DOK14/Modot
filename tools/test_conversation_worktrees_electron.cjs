@@ -143,7 +143,8 @@ async function run() {
       assert.ok(!view.items.some(item => item.id === a.id || item.id === b.id));
     }
     // 配了初始化脚本时，首页的起点选择在查看、确认和脚本结束后都应保留。
-    const setup = "echo setup";
+    const setup = process.platform === "win32" ? "echo setup" :
+      "test -f untracked.txt && echo setup > setup-proof && cat setup-proof";
     await api(route + "/local-environment", {operation: "save", resourceId: origin,
       setup, actions: [], confirm: true, revision: "empty"});
     const extra = dir => path.join(dir, "untracked.txt");
@@ -162,14 +163,21 @@ async function run() {
     const preview = await js(el(".conversation-handoff") + ".innerText");
     for (const text of ["从当前内容", "example.txt", "untracked.txt", setup]) assert.ok(preview.includes(text), preview);
     assert.equal(trees(), before);
-    await click(confirm);
     const owner = await js("JSON.parse(localStorage.getItem('workbench-v2-conversation-selected'))");
+    await click(confirm);
     const session = "/api/v2/conversations/threads/" + owner + "/worktree-session?resource=" + origin;
     // 先等界面取回运行结束的预览。并发请求两份预览会互相占用工作区写锁。
     await until(el(".conversation-handoff") + "?.innerText.includes('运行完成')");
     await until(el(confirm) + "?.textContent.includes('确认移动到工作树') || !!" + el(confirm + ":nth-child(2)"));
     const finished = await api(session);
     assert.equal(finished.process.exitCode, 0);
+    if (process.platform !== "win32") {
+      assert.equal(finished.process.isolation, process.platform === "darwin" ? "seatbelt-task-copy" : "bubblewrap-task-copy");
+      assert.equal(finished.setupReady, false);
+      assert.ok(!fs.existsSync(path.join(finished.target, "setup-proof")));
+      assert.ok(!fs.existsSync(path.join(root, "setup-proof")));
+      await until(el(".conversation-handoff") + "?.innerText.includes('实际工作树尚未初始化')");
+    }
     assert.equal(finished.setupSource, "current");
     assert.equal((await api(session + "&view=choices")).current, origin);
     const switchButton = finished.setupReady ? confirm : confirm + ":nth-child(2)";

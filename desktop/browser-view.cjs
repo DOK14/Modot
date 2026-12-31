@@ -25,11 +25,11 @@ function githubPage(value) {
   return {repository,number:Number(number),section:section||'conversation',checkId,url:safeUrl};
 }
 const signInPage=value=>/^\/(login|logout|session|sessions|settings|account|accounts|signup|two-factor|orgs\/[^/]+\/sso)(?:\/|$)/i.test(githubUrl(value)?.pathname||'');
-module.exports=function browserController({getWindow,record,displayLanguage,publishGitHub=()=>{},onAgentTabOpened=()=>{}}){
+module.exports=function browserController({getWindow,record,displayLanguage,macDesktopHost=null,publishGitHub=()=>{},onAgentTabOpened=()=>{}}){
   const tabs=new Map();
   let clearingGitHub=false;
   let host=null,visible=null;
-  const monitor=require('./browser-monitor.cjs')({displayLanguage,isOnScreen:tab=>visible===tab});
+  const monitor=require('./browser-monitor.cjs')({displayLanguage,macDesktopHost,isOnScreen:tab=>visible===tab});
   const log=(tab,value)=>{
     if(tab.github)value={operation:value.operation,id:tab.id,url:githubPage(value.url)?.url||'https://github.com/'};
     try{record(value);}catch{tab.notice='浏览操作记录未保存，请核对磁盘空间；未报告引用已留痕';}
@@ -1353,28 +1353,62 @@ module.exports=function browserController({getWindow,record,displayLanguage,publ
       const hit=elId?__find(elId):null;
       if(!hit)return {ok:false,errorCode:'element_not_found',error:'未在当前页面找到目标元素，请先重新观测'};
       const {el,ox,oy}=hit;
+      const isVisible=(node)=>{
+        if(!node)return false;
+        const rect=node.getBoundingClientRect();
+        const cs=(node.ownerDocument?.defaultView||window).getComputedStyle(node);
+        return rect.width>0&&rect.height>0&&cs.display!=='none'&&cs.visibility!=='hidden';
+      };
+      const isDisabled=(node)=>!!(node&&(node.disabled||node.getAttribute?.('aria-disabled')==='true'));
       const r=el.getBoundingClientRect();
       const elementBounds=[Math.round(r.left+ox),Math.round(r.top+oy),Math.round(r.width),Math.round(r.height)];
       const pointerXY=[Math.round(r.left+ox+r.width/2),Math.round(r.top+oy+r.height/2)];
       const viewport={width:window.innerWidth,height:window.innerHeight,w:window.innerWidth,h:window.innerHeight};
       if(action==='invoke'||action==='toggle'){
+        if(!isVisible(el))return {ok:false,errorCode:'element_not_visible',error:'目标控件当前不可见或尺寸为 0×0，未执行点击，请重新观测页面选择可见控件',elementBounds,pointerXY,viewport};
+        if(isDisabled(el))return {ok:false,errorCode:'element_disabled',error:'目标控件处于禁用状态，未执行点击',elementBounds,pointerXY,viewport};
         el.click();
         const isChk=el.tagName==='INPUT'&&(el.type==='checkbox'||el.type==='radio');
         return {ok:true,status:'control_acted',action,elementBounds,pointerXY,viewport,...(isChk?{checked:Boolean(el.checked)}:{})};
       }
       if(action==='set_value'){
-        el.focus();
         const win=el.ownerDocument?.defaultView||window;
-        const proto=el.tagName==='TEXTAREA'?win.HTMLTextAreaElement.prototype:win.HTMLInputElement.prototype;
-        const setter=Object.getOwnPropertyDescriptor(proto,'value')?.set;
-        if(setter)setter.call(el,String(value));else el.value=String(value);
-        el.dispatchEvent(new Event('input',{bubbles:true}));
-        el.dispatchEvent(new Event('change',{bubbles:true}));
-        const isPassword=el.tagName==='INPUT'&&String(el.type||'').toLowerCase()==='password';
-        return {ok:true,status:'control_acted',action,elementBounds,pointerXY,viewport,
-          ...(isPassword?{valueMatched:String(el.value||'')===String(value)}:{verifiedValue:String(el.value||''),valueMatched:String(el.value||'')===String(value)})};
+        let target=null;
+        if(el.tagName==='INPUT'||el.tagName==='TEXTAREA'||el.isContentEditable){
+          target=el;
+        }else{
+          const inner=el.querySelector?.('input:not([type="hidden"]),textarea,[contenteditable="true"],[contenteditable=""]');
+          if(inner)target=inner;
+        }
+        if(!target)return {ok:false,errorCode:'not_editable',error:'该控件不是可直接设值的输入框（如复合容器），请定位内部输入框或先点击再输入文字',elementBounds,pointerXY,viewport};
+        if(!isVisible(target))return {ok:false,errorCode:'element_not_visible',error:'目标输入框当前不可见或尺寸为 0×0，未写入内容，请先展开或重新观测页面',elementBounds,pointerXY,viewport};
+        if(isDisabled(target)||target.readOnly)return {ok:false,errorCode:'element_disabled',error:'目标输入框处于禁用或只读状态，未写入内容',elementBounds,pointerXY,viewport};
+        const tr=target.getBoundingClientRect();
+        const tBounds=[Math.round(tr.left+ox),Math.round(tr.top+oy),Math.round(tr.width),Math.round(tr.height)];
+        const tPointer=[Math.round(tr.left+ox+tr.width/2),Math.round(tr.top+oy+tr.height/2)];
+        try{
+          target.focus();
+          const tWin=target.ownerDocument?.defaultView||win;
+          if(target.isContentEditable){
+            target.textContent=String(value);
+          }else{
+            const proto=target.tagName==='TEXTAREA'?tWin.HTMLTextAreaElement.prototype:tWin.HTMLInputElement.prototype;
+            const setter=Object.getOwnPropertyDescriptor(proto,'value')?.set;
+            if(setter)setter.call(target,String(value));else target.value=String(value);
+          }
+          target.dispatchEvent(new Event('input',{bubbles:true}));
+          target.dispatchEvent(new Event('change',{bubbles:true}));
+          const isPassword=target.tagName==='INPUT'&&String(target.type||'').toLowerCase()==='password';
+          const actual=target.isContentEditable?String(target.textContent||''):String(target.value||'');
+          return {ok:true,status:'control_acted',action,elementBounds:tBounds,pointerXY:tPointer,viewport,
+            ...(isPassword?{valueMatched:actual===String(value)}:{verifiedValue:actual,valueMatched:actual===String(value)})};
+        }catch(err){
+          return {ok:false,errorCode:'set_value_failed',error:'无法直接设置控件值，请改用点击后输入（'+(err?.message||String(err))+'）',elementBounds:tBounds,pointerXY:tPointer,viewport};
+        }
       }
       if(action==='select'){
+        if(!isVisible(el))return {ok:false,errorCode:'element_not_visible',error:'目标选项控件当前不可见或尺寸为 0×0，未执行选择',elementBounds,pointerXY,viewport};
+        if(isDisabled(el))return {ok:false,errorCode:'element_disabled',error:'目标选项控件处于禁用状态',elementBounds,pointerXY,viewport};
         if(el.tagName==='SELECT'){el.value=String(value);el.dispatchEvent(new Event('change',{bubbles:true}));}
         else el.click();
         return {ok:true,status:'control_acted',action,elementBounds,pointerXY,viewport};
@@ -1385,7 +1419,9 @@ module.exports=function browserController({getWindow,record,displayLanguage,publ
         return {ok:true,status:'control_acted',action,elementBounds,pointerXY,viewport};
       }
       return {ok:false,errorCode:'unsupported_action',error:'不支持的页面动作：'+action+'（支持的动作：'+supported+'）'};
-    })(${JSON.stringify(elId)},${JSON.stringify(action)},${JSON.stringify(value)},${JSON.stringify(SUPPORTED_BROWSER_ACTIONS)})`);
+    })(${JSON.stringify(elId)},${JSON.stringify(action)},${JSON.stringify(value)},${JSON.stringify(SUPPORTED_BROWSER_ACTIONS)})`).catch(err=>({
+      ok:false,errorCode:'page_action_error',error:'页面控件操作失败：'+(err?.message||String(err)),
+    }));
     if(outcome&&outcome.ok){
       const doneStage=outcome.valueMatched===true?'verified':'acted';
       const ov=await setTabFocusOverlay(tab,{

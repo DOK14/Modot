@@ -514,7 +514,9 @@ export function BackgroundTasksDock({
     rawFocus && rawFocus.active && rawFocus.stage !== "cleared" && (active || hasRunningDesktopWait)
       ? rawFocus
       : null;
-  const isExternalWindowFocus = Boolean(liveFocus?.targetId?.startsWith("win:"));
+  const isExternalWindowFocus = Boolean(
+    liveFocus?.targetId && (liveFocus.targetId.startsWith("win:") || liveFocus.targetId.startsWith("mac:")),
+  );
 
   // 将外部 Windows 桌面操控态同步到独立置顶悬浮监看小窗（「小窗视奸」），不再把残缺快照硬顶在输入框上方
   useEffect(() => {

@@ -6,8 +6,118 @@ import ctypes
 import os
 import socket
 import struct
+import subprocess
+import sys
 from pathlib import Path
 from . import runtime as RT
+
+
+_DARWIN_LOOPBACK_HOSTS = frozenset({
+    "*",
+    "0.0.0.0",
+    "127.0.0.1",
+    "::",
+    "::1",
+    "::ffff:0.0.0.0",
+    "::ffff:127.0.0.1",
+})
+
+
+def _split_host_port(endpoint):
+    text = endpoint.split(" ", 1)[0].strip()
+    if text.startswith("["):
+        end = text.find("]:")
+        if end < 0:
+            return None, None
+        host, port_text = text[1:end], text[end + 2:]
+    else:
+        host, sep, port_text = text.rpartition(":")
+        if not sep:
+            return None, None
+    try:
+        return host.lower(), int(port_text)
+    except ValueError:
+        return None, None
+
+
+def _parse_darwin_lsof(text, port, client_port=None):
+    """Extract owning PIDs from `lsof -nP -a -iTCP:<port> -F pn` output."""
+    owners = set()
+    current_pid = None
+    for raw in text.splitlines():
+        if not raw:
+            continue
+        tag, value = raw[0], raw[1:]
+        if tag == "p":
+            try:
+                current_pid = int(value)
+            except ValueError:
+                current_pid = None
+        elif tag == "n" and current_pid is not None:
+            if client_port is not None:
+                if "->" not in value:
+                    continue
+                local_raw, remote_raw = value.split("->", 1)
+                local_host, local_port = _split_host_port(local_raw)
+                _, remote_port = _split_host_port(remote_raw)
+                if (
+                    local_host in _DARWIN_LOOPBACK_HOSTS
+                    and local_port == port
+                    and remote_port == client_port
+                ):
+                    owners.add(current_pid)
+            else:
+                if "->" in value:
+                    continue
+                local_host, local_port = _split_host_port(value)
+                if local_host in _DARWIN_LOOPBACK_HOSTS and local_port == port:
+                    owners.add(current_pid)
+    return owners
+
+
+def _parse_ps_parents(text):
+    parents = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        try:
+            parents[int(parts[0])] = int(parts[1])
+        except ValueError:
+            continue
+    return parents
+
+
+def _darwin_listeners(port, client_port=None):
+    state = "ESTABLISHED" if client_port is not None else "LISTEN"
+    env = {"LC_ALL": "C", "PATH": "/usr/sbin:/usr/bin:/bin"}
+    try:
+        lsof = subprocess.run(
+            ["/usr/sbin/lsof", "-nP", "-a", f"-iTCP:{int(port)}", f"-sTCP:{state}", "-F", "pn"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+            check=False,
+            env=env,
+        )
+        owners = _parse_darwin_lsof(lsof.stdout.decode("utf-8", "replace"), port, client_port)
+        if not owners:
+            return set(), {}
+        ps = subprocess.run(
+            ["/bin/ps", "-axo", "pid=,ppid="],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+            check=False,
+            env=env,
+        )
+        if ps.returncode != 0:
+            return set(), {}
+        return owners, _parse_ps_parents(ps.stdout.decode("utf-8", "replace"))
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return set(), {}
 
 
 _IPV6_LOOPBACK_ADDRS = frozenset({
@@ -129,6 +239,10 @@ def owned_listener(port, pid, identity, client_port=None):
                 more = kernel.Process32NextW(handle, ctypes.byref(entry))
         finally:
             kernel.CloseHandle(handle)
+    elif sys.platform == "darwin":
+        owners, parents = _darwin_listeners(port, client_port)
+        if not owners:
+            return False
     else:
         owners, parents = set(), {}
         inodes = set()

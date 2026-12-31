@@ -300,7 +300,7 @@ def _resolve_window_meta(session_id: str, backend, target_id: str, *, allow_list
     elif (
         allow_list_probe
         and backend is not None
-        and not isinstance(backend, (DB.HostDesktopBackend, DB.BuiltinBrowserCdpBackend))
+        and not isinstance(backend, (DB.HostDesktopBackend, DB.MacHostDesktopBackend, DB.BuiltinBrowserCdpBackend))
         and hasattr(backend, "list_targets")
         and getattr(type(backend), "list_targets", None) is not DB.DesktopBackend.list_targets
     ):
@@ -329,7 +329,7 @@ def _build_session_scope_target(target_id: str, backend, win_meta: dict) -> str:
     pid = win_meta.get("pid")
     hwnd = win_meta.get("hwnd")
     ct = win_meta.get("windowCreatedAt")
-    is_host_like = (not bool(getattr(backend, "isolated_input", False))) or str(target_id or "").lower().startswith("win:")
+    is_host_like = (not bool(getattr(backend, "isolated_input", False))) or str(target_id or "").lower().startswith(("win:", "mac:"))
     if is_host_like or exe or (pid is not None) or (ct is not None):
         return PERM.desktop_window_grant_target(
             target_id,
@@ -424,10 +424,11 @@ from .desktop_cu.action_expect import (
 )
 from .desktop_cu.wait_monitor import (
     _FOCUS_TARGET_LOCK, _LAST_FOCUS_BY_SESSION, _MONITOR_FRAME_CACHE,
-    _MONITOR_FRAME_LOCK, _check_wait_condition, _coop_status_path, _focus_dir,
-    _load_focus, _load_wait, _merge_coop_focus, _save_focus, _save_wait,
-    _spawn_wait_monitor, _update_focus, _wait_dir, _wait_record_path,
-    awaited_desktop_operations, clear_focus as _clear_focus_overlay, handoff_state,
+    _MONITOR_FRAME_LOCK, _MONITOR_PREVIEW_SAVE_TS, _check_wait_condition,
+    _coop_status_path, _focus_dir, _format_desktop_action_label, _load_focus,
+    _load_wait, _merge_coop_focus, _save_focus, _save_wait, _spawn_wait_monitor,
+    _update_focus, _wait_dir, _wait_record_path, awaited_desktop_operations,
+    clear_focus as _clear_focus_overlay, handoff_state,
     reconcile_completed_waits, resume_wait, stop_wait,
 )
 from .desktop_cu.routes import event_meta, route
@@ -758,6 +759,10 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                     cap_row["errorCode"] = st["errorCode"]
                 if st.get("error"):
                     cap_row["error"] = st["error"]
+                if st.get("permissions"):
+                    cap_row["permissions"] = st["permissions"]
+                if st.get("capabilities"):
+                    cap_row["capabilities"] = st["capabilities"]
                 if st.get("supportedActions"):
                     cap_row["supportedActions"] = st["supportedActions"]
                 if st.get("totalTabCount") is not None:
@@ -799,7 +804,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
             targetCount=len(targets),
             targets=targets,
         )
-        host_errs = [b.get("error") for b in backend_caps if b.get("name") == "host_desktop" and b.get("status") == "error" and b.get("error")]
+        host_errs = [b.get("error") for b in backend_caps if b.get("name") in {"host_desktop", "mac_host_desktop"} and b.get("status") == "error" and b.get("error")]
         if host_errs:
             res["hostDesktopError"] = host_errs[0]
         if privacy_trimmed:
@@ -1090,7 +1095,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 viewport=res.get("viewport"),
                 window_state=str(res.get("windowState") or ""),
                 image_data_url=(None if keep_existing_full else (img.get("data_url") if img else None)),
-                skip_backend_call=(backend.name == "host_desktop"),
+                skip_backend_call=(backend.name in {"host_desktop", "mac_host_desktop"}),
             )
             # 面向模型的紧凑输出（默认开启）：压缩控件树为单行格式并消除 ocrLines/ocrText 重复；
             # 显式 compact=False 保留原始完整字段；极小旧桩单测保留字段兼容性。
@@ -1477,7 +1482,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                 action_l = "right_click_text"
             else:
                 action_l = "right_click"
-        elif action_l == "scroll_until" and backend.name == "host_desktop":
+        elif action_l == "scroll_until" and backend.name in {"host_desktop", "mac_host_desktop"}:
             action_l = "scroll_read"
         elif action_l in {"batch", "sequence"} and isinstance(input_steps, list) and input_steps and backend.name in {"host_desktop", "mac_host_desktop"}:
             action_l = ""
@@ -1708,7 +1713,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
             elif norm_step_action in {"click", "click_at", "double_click"} and (type_text or select_all or effective_press_enter or draft_only):
                 steps.append({"action": "wait_ms", "ms": 120})
                 if select_all:
-                    steps.append({"action": "keypress", "key": "ctrl+a"})
+                    steps.append({"action": "keypress", "key": "cmd+a" if backend.name == "mac_host_desktop" else "ctrl+a"})
                 if type_text:
                     if is_mac_target and in_method_l == "paste":
                         t_step = {"action": "paste_text", "text": str(type_text)}
@@ -1767,7 +1772,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
             and any(
                 isinstance(st, dict)
                 and str(st.get("action") or st.get("type") or "").strip().lower() in {"keypress", "press_key", "hotkey"}
-                and str(st.get("key") or st.get("keys") or "").strip().lower() in {"enter", "return", "ctrl+enter"}
+                and str(st.get("key") or st.get("keys") or "").strip().lower() in {"enter", "return", "ctrl+enter", "cmd+enter"}
                 for st in steps
             )
         )
@@ -1862,17 +1867,27 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
             elif first_step.get("x") is not None and first_step.get("y") is not None:
                 prep_ptr = [int(first_step["x"]), int(first_step["y"])]
         if (element_id or prep_ptr or is_visual_host_action) and not is_builtin_cdp:
+            prev_focus = _load_focus(session.dir) or {}
+            same_prev = prev_focus.get("targetId") == target_id
+            prep_label = _format_desktop_action_label(
+                action_l,
+                highlight_label=highlight_label,
+                target_label=(name or text or anchor_text or ""),
+                preparing=True,
+            )
             _update_focus(
                 session.dir,
                 backend,
                 target_id,
                 stage="preparing",
-                label=highlight_label or action_l or "执行操作",
-                title=target_id,
+                label=prep_label,
+                title=(prev_focus.get("title") if same_prev else None) or target_id,
                 element_id=element_id,
                 pointer_xy=prep_ptr,
+                window_state=(str(prev_focus.get("windowState") or "") if same_prev else ""),
+                overlay_visibility=(str(prev_focus.get("overlayVisibility") or "") if same_prev else ""),
                 relative_to_window=bool(relative_to_window) if prep_ptr is not None else False,
-                skip_backend_call=(backend.name == "host_desktop"),
+                skip_backend_call=(backend.name in {"host_desktop", "mac_host_desktop"}),
             )
 
         is_readonly_or_wait = (
@@ -2101,23 +2116,44 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
                         )
             done_stage = str(res.get("focusStage") or ("verified" if (res.get("valueMatched") is True or res.get("effectVerified") is True) else "acted"))
             has_abs_bounds = bool(res.get("elementBounds")) or bool(res.get("pointerXY"))
+            done_win_state = str(res.get("windowState") or "")
+            done_overlay_vis = str(res.get("overlayVisibility") or "")
+            done_delivery = str(res.get("deliveryMode") or "")
+            done_subject = str(res.get("controlName") or name or res.get("matchedText") or text or anchor_text or "")
+            bg_label = _format_desktop_action_label(
+                action_l,
+                highlight_label=highlight_label,
+                target_label=done_subject,
+                delivery_mode=done_delivery,
+                focus_stolen=bool(res.get("focusStolenByApp")),
+            )
+            eff_preview_url = post_img_data_url
+            if not eff_preview_url:
+                cur_focus = _load_focus(session.dir) or {}
+                if not (cur_focus.get("targetId") == target_id and cur_focus.get("hasPreview")):
+                    with _MONITOR_FRAME_LOCK:
+                        c_entry = _MONITOR_FRAME_CACHE.get(target_id)
+                    if c_entry and (time.monotonic() - c_entry[0]) < 8.0 and c_entry[1].get("ok") and c_entry[1].get("dataUrl"):
+                        eff_preview_url = str(c_entry[1]["dataUrl"])
             res["focusVisual"] = _update_focus(
                 session.dir,
                 backend,
                 target_id,
                 stage=done_stage,
-                label=highlight_label or action_l or "操作完成",
+                label=bg_label,
                 title=res.get("title") or target_id,
                 element_id=element_id,
                 element_bounds=res.get("elementBounds"),
                 pointer_xy=res.get("pointerXY") or prep_ptr,
                 target_bounds=res.get("windowBounds"),
                 viewport=res.get("viewport"),
+                window_state=done_win_state,
+                delivery_mode=done_delivery,
                 relative_to_window=(False if has_abs_bounds else bool(relative_to_window)),
-                overlay_visibility=str(res.get("overlayVisibility") or ""),
+                overlay_visibility=done_overlay_vis,
                 pulse=True,
-                image_data_url=post_img_data_url,
-                skip_backend_call=(is_builtin_cdp or backend.name == "host_desktop"),
+                image_data_url=eff_preview_url,
+                skip_backend_call=(is_builtin_cdp or backend.name in {"host_desktop", "mac_host_desktop"}),
             )
         if PLAN.active() and is_sensitive_win:
             res["sensitiveWindow"] = True
@@ -2220,6 +2256,16 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
         - `elevated_uac`: 目标是管理员权限窗口时，征得用户同意后通过 Windows 原生 UAC 临时拉起高权限执行助手。
         """
         if mode == "elevated_uac":
+            if sys.platform == "darwin":
+                perms = DB.mac_host_backend().permissions()
+                return dict(
+                    ok=False,
+                    mode="elevated_uac",
+                    errorCode="macos_privacy_permissions_required",
+                    targetId=target_id,
+                    permissions=perms.get("permissions") or {},
+                    error="macOS 不使用 Windows UAC 提权；请在「系统设置 → 隐私与安全性」中为 Modot 勾选「辅助功能」与「屏幕录制」权限（若刚重新构建 Modot.app，需取消勾选后重新勾选）。",
+                )
             uac_backend = DB.resolve_backend(target_id)
             uac_meta = _resolve_window_meta(sid, uac_backend, target_id, allow_list_probe=False)
             uac_title = str(uac_meta.get("title") or "")
@@ -2323,7 +2369,7 @@ def install(session, root: Path, registry, stop_fn=lambda: False) -> list[str]:
             dict(
                 type="object",
                 properties=dict(
-                    target_id=dict(type="string", minLength=1, description="来自 desktop_list_targets 的 targetId（win:... 或 tab:...）"),
+                    target_id=dict(type="string", minLength=1, description="来自 desktop_list_targets 的 targetId（win:... / mac:... 或 tab:...）"),
                     capture=dict(type="string", enum=["none", "region", "window"], description="截图范围：none 仅控件树，region 局部裁剪（小区域自动放大），window 单窗画面"),
                     crop_bounds=dict(type="array", items=dict(type="integer"), minItems=4, maxItems=4, description="可选：capture=region 时窗口内相对裁剪区域 [x, y, w, h]"),
                     element_id=dict(type="string", description="可选：capture=region 时自动围绕该控件裁剪"),

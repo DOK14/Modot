@@ -105,6 +105,13 @@ module.exports = function lifecycle({
       if (!ico.isEmpty()) return ico;
     }
     const png = nativeImage.createFromPath(path.join(__dirname, "icons", "modot.png"));
+    if (process.platform === "darwin") {
+      const icon = png.isEmpty()
+        ? nativeImage.createFromBuffer(Buffer.from(ICON, "base64"))
+        : png.resize({ width: 18, height: 18 });
+      if (typeof icon.setTemplateImage === "function") icon.setTemplateImage(true);
+      return icon;
+    }
     return png.isEmpty() ? nativeImage.createFromBuffer(Buffer.from(ICON, "base64")) : png.resize({ width: 24 });
   }
   // 菜单由当前语言和窗口是否在后台决定。新建托盘或即将隐藏时可用 force 立即刷新。
@@ -136,8 +143,12 @@ module.exports = function lifecycle({
   function ensureTray({ sync = true } = {}) {
     if (!tray || tray.isDestroyed()) {
       tray = new Tray(createTrayIcon());
-      tray.on("click", show);
-      tray.on("double-click", show);
+      // On macOS a Tray with a contextMenu already opens the menu on left-click;
+      // binding click/double-click to show() fights the menu-bar dropdown.
+      if (process.platform !== "darwin") {
+        tray.on("click", show);
+        tray.on("double-click", show);
+      }
       trayState = "";
     }
     if (sync) syncTray();
@@ -150,10 +161,24 @@ module.exports = function lifecycle({
     if (win?.webContents?.isOffscreen?.()) return false;
     return true;
   }
+  function ensureMacDockVisible() {
+    if (process.platform !== "darwin") return;
+    if (process.env.HARNESS_START_HIDDEN === "1" || process.env.HARNESS_TEST_ROOT) return;
+    try {
+      if (typeof app.setActivationPolicy === "function") app.setActivationPolicy("regular");
+    } catch {}
+    try {
+      if (app.dock && typeof app.dock.show === "function") void Promise.resolve(app.dock.show()).catch(() => {});
+    } catch {}
+  }
   // 托盘点击时恢复原窗口，保留已有的会话与工作间状态。
   function show() {
     inBackground = false;
     onBackgroundChange?.(false);
+    ensureMacDockVisible();
+    if (process.platform === "darwin" && typeof app.focus === "function" && !process.env.HARNESS_TEST_ROOT) {
+      try { app.focus({ steal: true }); } catch {}
+    }
     const w = getWindow();
     if (w && !w.isDestroyed()) {
       if (w.isMinimized()) w.restore();
@@ -182,6 +207,7 @@ module.exports = function lifecycle({
     attach(win) {
       win.on("show", () => {
         inBackground = false;
+        ensureMacDockVisible();
         syncTray();
       });
       win.on("close", (e) => {
@@ -193,6 +219,7 @@ module.exports = function lifecycle({
         } else quit();
       });
       if (shouldCreateStartupTray(win)) {
+        ensureMacDockVisible();
         try { ensureTray(); }
         catch (error) { console.error("初始化系统托盘失败：", error.message); }
       }

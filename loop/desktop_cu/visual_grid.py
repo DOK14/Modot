@@ -814,7 +814,7 @@ def _trim_empty_query_targets(targets: list[dict], query: str = "") -> tuple[lis
         is_sensitive = _is_sensitive_window(title, process_exe or app_name, app_name=app_name)
         if is_sensitive:
             item["sensitiveWindow"] = True
-        if has_query or item.get("backend") != "host_desktop":
+        if has_query or item.get("backend") not in {"host_desktop", "mac_host_desktop"}:
             out.append(item)
             continue
         if is_sensitive:

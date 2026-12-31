@@ -13988,7 +13988,9 @@
           },
           "requiredComponent": {
             "enum": [
-              "dokan2"
+              "dokan2",
+              "macfuse",
+              "fuse3"
             ]
           },
           "text": {

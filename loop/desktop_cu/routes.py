@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 import time
 import urllib.parse
 
@@ -17,10 +18,11 @@ from .. import desktop_coop as COOP
 from .. import desktop_cursor as CURSOR
 from .. import permissions as PERM
 from .. import workbench as W
-from ..filelock import read_text
+from ..filelock import atomic_json, read_text
 from .wait_monitor import (
     _FOCUS_TARGET_LOCK, _LAST_FOCUS_BY_SESSION, _MONITOR_FRAME_CACHE,
-    _MONITOR_FRAME_LOCK, _focus_dir, _load_focus, _merge_coop_focus, _wait_dir,
+    _MONITOR_FRAME_LOCK, _MONITOR_PREVIEW_SAVE_TS, _focus_dir, _load_focus,
+    _merge_coop_focus, _read_focus_preview, _wait_dir, _write_focus_preview_bytes,
     clear_focus, export_trace_to_cu_bench_case, is_valid_trace_step_id,
     load_trace, read_trace_frame, resume_wait, stop_wait,
 )
@@ -300,19 +302,42 @@ def route(method: str, parts: list[str], query: dict | None = None, body: dict |
             return 404, dict(ok=False, error="缺少 conversationId")
         from .. import paths
         sdir = paths.data_root() / "runs" / sid.strip()
-        prev_path = _focus_dir(sdir) / "latest.png"
-        if not prev_path.is_file():
+        loaded = _read_focus_preview(sdir)
+        if loaded is None:
             return 404, dict(ok=False, error="当前没有可用的桌面局部预览画面")
-        try:
-            raw = prev_path.read_bytes()
-            return 200, dict(
-                ok=True,
-                mime="image/png",
-                version=hashlib.sha1(raw).hexdigest()[:12],
-                dataUrl="data:image/png;base64," + base64.b64encode(raw).decode("ascii"),
+        raw, mime = loaded
+        return 200, dict(
+            ok=True,
+            mime=mime,
+            version=hashlib.sha1(raw).hexdigest()[:12],
+            dataUrl=f"data:{mime};base64," + base64.b64encode(raw).decode("ascii"),
+        )
+    if parts == ["permissions"] and method == "GET":
+        if sys.platform == "darwin":
+            return 200, DB.mac_host_backend().permissions()
+        return 200, dict(
+            ok=True,
+            platform=sys.platform,
+            permissions=dict(accessibility=True, screenRecording=True),
+            capabilities=dict(
+                canListWindows=True,
+                canObserveControls=True,
+                canBackgroundControl=True,
+                canCaptureAndOcr=True,
+                canLiveMonitor=True,
+            ),
+        )
+    if parts == ["request-permission"] and method == "POST":
+        if sys.platform == "darwin":
+            return 200, DB.mac_host_backend().request_permission(
+                str(b.get("kind") or "accessibility"),
+                open_settings=bool(b.get("openSettings", False)),
             )
-        except OSError as exc:
-            return 500, dict(ok=False, error=str(exc))
+        return 200, dict(ok=False, errorCode="unsupported_platform", error="仅 macOS 支持弹窗请求系统隐私权限")
+    if parts == ["open-permission-settings"] and method == "POST":
+        if sys.platform == "darwin":
+            return 200, DB.mac_host_backend().open_permission_settings(str(b.get("kind") or "accessibility"))
+        return 200, dict(ok=False, errorCode="unsupported_platform", error="仅 macOS 支持跳转系统隐私设置")
     if parts == ["monitor-frame"] and method == "GET":
         q_sid = (q.get("conversationId") or [""])[0] if isinstance(q.get("conversationId"), list) else q.get("conversationId")
         q_live = (q.get("live") or ["1"])[0] if isinstance(q.get("live"), list) else q.get("live")
@@ -324,25 +349,27 @@ def route(method: str, parts: list[str], query: dict | None = None, body: dict |
         focus_state = _merge_coop_focus(sdir, _load_focus(sdir)) or {}
         target_id = str(focus_state.get("targetId") or "")
         live = str(q_live or "1") not in {"0", "false", "False"}
-        if live and target_id.startswith("win:") and focus_state.get("active") and focus_state.get("stage") != "cleared":
+        if live and target_id.startswith(("win:", "mac:")) and focus_state.get("active") and focus_state.get("stage") != "cleared":
             now = time.monotonic()
             cached = None
             stale_cached = None
+            cache_ttl = 0.45 if target_id.startswith("mac:") else 0.14
             with _MONITOR_FRAME_LOCK:
                 entry = _MONITOR_FRAME_CACHE.get(target_id)
                 if entry:
                     stale_cached = entry[1]
-                    if (now - entry[0]) < 0.14:
+                    if (now - entry[0]) < cache_ttl:
                         cached = entry[1]
             if cached is None:
-                frame = DB.host_backend().capture_monitor_frame(target_id, max_width=784)
+                monitor_backend = DB.resolve_backend(target_id) or DB.host_backend()
+                frame = monitor_backend.capture_monitor_frame(target_id, max_width=784) if hasattr(monitor_backend, "capture_monitor_frame") else dict(ok=False)
                 if frame.get("ok"):
                     with _MONITOR_FRAME_LOCK:
                         _MONITOR_FRAME_CACHE[target_id] = (now, frame)
                         if len(_MONITOR_FRAME_CACHE) > 8:
                             _MONITOR_FRAME_CACHE.pop(next(iter(_MONITOR_FRAME_CACHE)), None)
                     cached = frame
-                elif frame.get("busy") and stale_cached and stale_cached.get("ok"):
+                elif (frame.get("busy") or frame.get("errorCode") == "capture_blank_frame") and stale_cached and stale_cached.get("ok"):
                     cached = stale_cached
             if cached and cached.get("ok"):
                 live_focus = dict(focus_state)
@@ -358,25 +385,45 @@ def route(method: str, parts: list[str], query: dict | None = None, body: dict |
                         live_focus["overlayVisibility"] = "minimized"
                 if cached.get("title"):
                     live_focus["title"] = str(cached["title"])[:140]
+                if cached.get("dataUrl"):
+                    should_persist = not bool(focus_state.get("hasPreview"))
+                    with _MONITOR_FRAME_LOCK:
+                        last_saved = _MONITOR_PREVIEW_SAVE_TS.get(sid.strip(), 0.0)
+                        if should_persist or (now - last_saved) >= 2.0:
+                            _MONITOR_PREVIEW_SAVE_TS[sid.strip()] = now
+                            should_persist = True
+                    if should_persist:
+                        written = _write_focus_preview_bytes(sdir, str(cached["dataUrl"]))
+                        if written is not None:
+                            ver, mime = written
+                            live_focus["hasPreview"] = True
+                            live_focus["previewVersion"] = ver
+                            live_focus["previewMime"] = mime
+                            try:
+                                stored = _load_focus(sdir)
+                                if stored and stored.get("targetId") == target_id:
+                                    stored["hasPreview"] = True
+                                    stored["previewVersion"] = ver
+                                    stored["previewMime"] = mime
+                                    atomic_json(_focus_dir(sdir) / "latest.json", stored)
+                            except Exception:
+                                pass
                 return 200, dict(
                     cached,
                     live=True,
                     focus=live_focus,
                 )
-        prev_path = _focus_dir(sdir) / "latest.png"
-        if prev_path.is_file():
-            try:
-                raw = prev_path.read_bytes()
-                return 200, dict(
-                    ok=True,
-                    live=False,
-                    mime="image/png",
-                    version=hashlib.sha1(raw).hexdigest()[:12],
-                    dataUrl="data:image/png;base64," + base64.b64encode(raw).decode("ascii"),
-                    focus=focus_state,
-                )
-            except OSError as exc:
-                return 500, dict(ok=False, error=str(exc))
+        loaded = _read_focus_preview(sdir)
+        if loaded is not None:
+            raw, mime = loaded
+            return 200, dict(
+                ok=True,
+                live=False,
+                mime=mime,
+                version=hashlib.sha1(raw).hexdigest()[:12],
+                dataUrl=f"data:{mime};base64," + base64.b64encode(raw).decode("ascii"),
+                focus=focus_state,
+            )
         return 200, dict(ok=False, error="当前没有可用的实时画面", focus=focus_state)
     if parts == ["clear-focus"] and method == "POST":
         sid = str(b.get("conversationId") or "").strip()

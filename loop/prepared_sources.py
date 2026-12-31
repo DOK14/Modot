@@ -9,8 +9,7 @@ DISK_RESERVE_BYTES = 64 * 1024 * 1024
 
 
 def cache_path(session_dir):
-    root = Path(os.environ.get("HARNESS_PREPARED_ROOT") or
-                (Path(os.environ.get("LOCALAPPDATA", tempfile.gettempdir())) / "Modot" / "p"))
+    root = Path(os.environ.get("HARNESS_PREPARED_ROOT") or (W.P.user_cache_base() / "Modot" / "p"))
     session = str(Path(session_dir).resolve())
     identity = W.digest(os.path.normcase(session).encode())
     return root / identity[:24], identity

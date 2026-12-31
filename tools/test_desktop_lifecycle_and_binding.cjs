@@ -59,10 +59,20 @@ function createLifecycleHarness({ platform = "win32", env = {}, systemLanguages 
     hide() { this.visible = false; this.emit("hide"); }
   }
 
+  const activationPolicies = [];
+  let dockShowCalls = 0;
+  let dockHideCalls = 0;
+  let appFocusCalls = 0;
   const electron = {
     app: {
       getPath: () => userData,
       getPreferredSystemLanguages: () => systemLanguages,
+      setActivationPolicy: (policy) => { activationPolicies.push(policy); },
+      focus: () => { appFocusCalls++; },
+      dock: {
+        show: () => { dockShowCalls++; return Promise.resolve(); },
+        hide: () => { dockHideCalls++; },
+      },
     },
     Tray: FakeTray,
     Menu: { buildFromTemplate: (template) => template },
@@ -70,9 +80,17 @@ function createLifecycleHarness({ platform = "win32", env = {}, systemLanguages 
       createFromPath: (filePath) => ({
         filePath,
         isEmpty: () => !fs.existsSync(filePath),
-        resize: (size) => ({ filePath, resized: size, isEmpty: () => false }),
+        resize: (size) => {
+          const img = { filePath, resized: size, template: false, isEmpty: () => false };
+          img.setTemplateImage = (flag) => { img.template = !!flag; };
+          return img;
+        },
       }),
-      createFromBuffer: (buf) => ({ buffer: buf, isEmpty: () => false }),
+      createFromBuffer: (buf) => {
+        const img = { buffer: buf, template: false, isEmpty: () => false };
+        img.setTemplateImage = (flag) => { img.template = !!flag; };
+        return img;
+      },
     },
     nativeTheme: { shouldUseDarkColors: false },
   };
@@ -105,6 +123,7 @@ function createLifecycleHarness({ platform = "win32", env = {}, systemLanguages 
     instance,
     setWindow: (w) => { win = w; },
     getQuitCalls: () => quitCalls,
+    getDockStats: () => ({ activationPolicies, dockShowCalls, dockHideCalls, appFocusCalls }),
     cleanup: () => {
       instance.dispose();
       fs.rmSync(userData, { recursive: true, force: true });
@@ -222,6 +241,7 @@ test("main.js sets AppUserModelID, passes owner-pid without duplicate -I, and fo
     },
     "./stdio-guard.cjs": () => {},
     "./lifecycle-v2.cjs": () => ({}),
+    "./app-updater.cjs": { createUpdater: () => ({ scheduleStartupCheck() {}, handleCommand() {}, dispose() {} }) },
     "./bridge-v2.cjs": (opts) => { bridgeOpts = opts; return {}; },
     [path.join(desktop, "find-python.cjs")]: {},
   };
@@ -246,6 +266,7 @@ test("main.js sets AppUserModelID, passes owner-pid without duplicate -I, and fo
   assert.equal(appUserModelId, "org.modot.preview.desktop");
   assert.ok(spawnCall);
   assert.equal(spawnCall.args.filter((arg) => arg === "-I").length, 1);
+  assert.equal(spawnCall.args.filter((arg) => arg === "-B").length, 1);
   const ownerIdx = spawnCall.args.indexOf("--owner-pid");
   assert.ok(ownerIdx > 0);
   assert.equal(spawnCall.args[ownerIdx + 1], "42424");
@@ -254,6 +275,41 @@ test("main.js sets AppUserModelID, passes owner-pid without duplicate -I, and fo
   assert.equal(bridgeOpts.attachOwnedChild(98765), true);
   assert.equal(bridgeOpts.attachOwnedChild(-1), false);
   assert.deepEqual(stdinWrites, ["attach 98765\n"]);
+});
+
+test("Mac source desktop keeps credentials, API token and chats under one profile", () => {
+  const user = "/Users/Test/Library/Application Support/Modot";
+  const checkout = "/Users/Test/Modot 开发/desktop";
+  const app = {
+    isPackaged: false, getPath: () => user, on() {},
+    commandLine: { appendSwitch() {} }, whenReady: () => new Promise(() => {}),
+  };
+  const modules = {
+    electron: {app},
+    path: path.posix,
+    "./stdio-guard.cjs": () => {},
+    "./lifecycle-v2.cjs": () => ({show() {}}),
+    "./app-updater.cjs": { createUpdater: () => ({ scheduleStartupCheck() {}, handleCommand() {}, dispose() {} }) },
+    "./bridge-v2.cjs": () => ({}),
+    [checkout + "/find-python.cjs"]: {},
+  };
+  for (const explicit of [undefined, "/tmp/Modot Test"]) {
+    const profile = explicit || user + "/data";
+    const env = explicit ? {HARNESS_DATA: explicit} : {};
+    const mod = {};
+    vm.runInNewContext(
+      wrap(fs.readFileSync(mainFile, "utf8") +
+        "\nmodule.result = {env: childEnv(), token: tokenFile(), same: sameLocalPath('/Users/A', '/Users/a')};"),
+      {process: {platform: "darwin", env, execPath: "/Applications/Electron.app/Contents/MacOS/Electron"}},
+    )({}, name => Object.hasOwn(modules, name) ? modules[name] : require(name), mod, checkout + "/main.js", checkout);
+    const result = mod.result;
+    assert.equal(result.env.HARNESS_APP, "/Users/Test/Modot 开发");
+    assert.equal(result.env.HARNESS_DATA, profile);
+    assert.equal(result.env.HARNESS_CREDS, profile + "/credentials.env");
+    assert.equal(result.env.HARNESS_MODELS, profile + "/models.json");
+    assert.equal(result.token, profile + "/api-token");
+    assert.equal(result.same, false);
+  }
 });
 
 test("desktop sends ordered visibility without acting on a stale idle response", () => {
@@ -314,4 +370,60 @@ test("desktop sends ordered visibility without acting on a stale idle response",
     { background: false, revision: 2 },
     { background: false, revision: 3 },
   ]);
+});
+
+test("macOS tray uses 18x18 template image and does not bind click handler over context menu", () => {
+  const h = createLifecycleHarness({ platform: "darwin" });
+  try {
+    const win = new h.FakeWindow();
+    h.setWindow(win);
+    h.instance.attach(win);
+
+    assert.equal(h.trays.length, 1);
+    const tray = h.trays[0];
+    assert.equal(tray.icon.resized.width, 18);
+    assert.equal(tray.icon.resized.height, 18);
+    assert.equal(tray.icon.template, true);
+    assert.equal(tray.listenerCount("click"), 0);
+    assert.equal(tray.listenerCount("double-click"), 0);
+    assert.deepEqual(
+      Array.from(tray.menu, (item) => item.label).filter(Boolean),
+      ["显示主窗口", "隐藏到后台", "结束并退出"],
+    );
+    const dock = h.getDockStats();
+    assert.ok(dock.activationPolicies.includes("regular"));
+    assert.ok(dock.dockShowCalls >= 1);
+    assert.equal(dock.dockHideCalls, 0);
+
+    // Hiding to background must NOT hide the Dock icon; showing restores Dock + foreground focus.
+    h.instance.background();
+    assert.equal(h.getDockStats().dockHideCalls, 0);
+    h.instance.show();
+    assert.ok(h.getDockStats().appFocusCalls >= 1);
+    assert.ok(h.getDockStats().dockShowCalls >= 2);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("macOS main.js, updater, and build script preserve regular Dock activation and LaunchServices relaunch", () => {
+  const mainSrc = fs.readFileSync(mainFile, "utf8");
+  assert.match(mainSrc, /setActivationPolicy\(['"]regular['"]\)/);
+  assert.match(mainSrc, /app\.dock\.show/);
+  const updater = require(path.join(desktop, "mac-updater.cjs"));
+  assert.match(updater.buildUpdateHelperScript(), /\/usr\/bin\/open -a "\$TARGET_APP"/);
+  const buildSrc = fs.readFileSync(path.join(desktop, "scripts", "build-macos.cjs"), "utf8");
+  assert.match(buildSrc, /run\("\/usr\/bin\/open",\s*\["-a",\s*product\](?:,\s*[^)]+)?\)/);
+
+  // Hidden/test runs must NOT force Dock activation.
+  const hHidden = createLifecycleHarness({ platform: "darwin", env: { HARNESS_START_HIDDEN: "1" } });
+  try {
+    const win = new hHidden.FakeWindow();
+    hHidden.setWindow(win);
+    hHidden.instance.attach(win);
+    assert.deepEqual(hHidden.getDockStats().activationPolicies, []);
+    assert.equal(hHidden.getDockStats().dockShowCalls, 0);
+  } finally {
+    hHidden.cleanup();
+  }
 });

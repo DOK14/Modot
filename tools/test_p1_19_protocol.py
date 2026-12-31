@@ -136,9 +136,9 @@ class ProtocolSourceAndGeneratorTests(unittest.TestCase):
         self.assertNotIn("importedCount", defs["WorktreeDiffSummary"]["required"])
         self.assertEqual(defs["WorktreeDiffSummary"]["properties"]["importedCount"], {"type": "number"})
 
-        # Platform-specific requiredComponent stays Windows-scoped (dokan2)
+        # Platform-specific requiredComponent stays macOS/cross-platform scoped (dokan2, macfuse, fuse3)
         eo = defs["EvidenceOutput"]
-        self.assertEqual(eo["properties"]["requiredComponent"], {"enum": ["dokan2"]})
+        self.assertEqual(eo["properties"]["requiredComponent"], {"enum": ["dokan2", "macfuse", "fuse3"]})
 
         # Explicit contracts for events, rewind, rewind/undo exist
         for name in (

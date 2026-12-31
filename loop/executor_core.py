@@ -12,6 +12,7 @@ import re
 from urllib.parse import urlsplit
 
 from . import code_service as C, evidence, workbench as W
+from .platform.runtime_hints import check_shell_hint, desktop_group_prompt_hint, media_group_metadata as _media_group_metadata, prune_non_project_history_tools
 from .tools import Tool
 from .working_context import append_state_update, install as install_summary
 
@@ -162,7 +163,7 @@ _ARTIFACTS_PLAYBOOK = (
     '省略 artifact_id 调 read_artifact() 可列出本会话全部已发布成果摘要；需要发布交付报告或产物版本时调用 publish_artifact。'
     '对已完成的 MP4 成果，调 read_artifact(artifact_id=..., video={start_seconds, end_seconds, frame_count}) 可抽帧自检画面。'
     '需要将满意成果落盘到项目时，调 export_artifact_to_project(artifact_id, relative_path) 走标准可回滚暂存写入（对 MP4 传 frame_seconds 可直接导出无水印单帧封面图，覆盖已有文件须显式 replace_existing=true）。'
-    '生图、生视频、查询或取消视频任务请按需打开 media 工具组。'
+    '如需图片变换（以及已配置对应模型时的生图/生视频），请按需打开 media 工具组。'
 )
 
 _MEDIA_PLAYBOOK = (
@@ -420,7 +421,7 @@ class ExecutorCore:
                      required=['name']),load_skill,zone='offflow',kind='read',readonly=True))
         check = registry.get('run_project_check')
         if check:
-            check.description = ('在已授权的本地文件夹运行隔离命令，可无Git。argv用于普通程序或powershell.exe -Command，'
+            check.description = (f'在已授权的本地文件夹运行隔离命令，可无Git。argv用于普通程序或{check_shell_hint()}，'
                 '临时Python传script，复跑旧脚本传script_operation_id=旧operationId。同条件在途检查可共用一个操作。'
                 '默认源码只读。挂载了项目工作区产出目录时，留给用户或下轮的临时产物写入 MODOT_TASK_OUTPUT（未挂载则环境变量为空，可写回项目或使用 TEMP 放一次性中间文件）。'
                 'writable_copy 只改检查用副本。检查结果只记录，不决定草稿能否写回。'
@@ -770,6 +771,7 @@ class ExecutorCore:
         media_tools = advertised & {'generate_image','generate_video','read_video_generation','cancel_video_generation','transform_image'}
         if media_tools:
             groups['media'] = media_tools
+        prune_non_project_history_tools(groups, self.session.dir.name)
         if getattr(self.session, 'continuous_delegation', False):
             groups.pop('subtasks')
         groups['workspace'].update(advertised & {'atlas_annotate', 'atlas_annotation_plan', 'atlas_pin_baseline', 'atlas_record_turn'})
@@ -950,7 +952,7 @@ class ExecutorCore:
                 'debug': _DEBUG_PLAYBOOK,
                 'workroom': _WORKROOM_PLAYBOOK,
                 'artifacts': _ARTIFACTS_PLAYBOOK,
-                'media': _MEDIA_PLAYBOOK,
+                'media': _media_group_metadata(groups.get('media'))[1] or _MEDIA_PLAYBOOK,
                 'history': _HISTORY_PLAYBOOK,
                 'schedules': _SCHEDULES_PLAYBOOK,
             }
@@ -972,7 +974,7 @@ class ExecutorCore:
 
         worker_hint = '/委派' if 'inspect_worker_plugins' in advertised else ''
         skill_hint = 'skills=技能；' if local_skills else ''
-        media_hint = 'media=生图/视频与改图；' if 'media' in groups else ''
+        media_hint = _media_group_metadata(groups.get('media'))[0] if 'media' in groups else ''
         atlas_hint = '/图谱' if 'atlas_annotate' in advertised else ''
         subtasks_hint = 'subtasks=子 Agent 拆派；' if 'subtasks' in groups else ''
         fork_hint = '/跨会话' if 'fork_conversation' in advertised else ''
@@ -1075,14 +1077,11 @@ class ExecutorCore:
             if 'desktop' in active_groups:
                 text += '\n【桌面与内置浏览器已就绪（无需再开 desktop 工具组）】' + _DESKTOP_PLAYBOOK
             else:
-                text += (
-                    '\n需要查看、点击、测试 Windows 桌面应用、外部浏览器或 Modot 内置浏览器网页时，'
-                    '调 use_tool_group(group="desktop") 加载桌面操控工具与操作细则（勿声称无法操作桌面，也勿用终端搜安装目录代替观测）。'
-                )
+                text += desktop_group_prompt_hint()
         if 'list_scheduled_tasks' in advertised_tools and 'schedules' in active_groups:
             text += '\n【定时任务工具已就绪（无需再开 schedules 工具组）】' + _SCHEDULES_PLAYBOOK
         if 'media' in active_groups and (set(budget_groups.get('media', ())) & advertised_tools):
-            text += '\n【媒体生成与改图工具已就绪（无需再开 media 工具组）】' + _MEDIA_PLAYBOOK
+            text += '\n【媒体工具已就绪（无需再开 media 工具组）】' + (_media_group_metadata(set(budget_groups.get('media', ())) & advertised_tools)[1] or _MEDIA_PLAYBOOK)
         if self.worker_options:
             text += ('\n任务核心用用户选定的另一模型补足父核心不擅长的专项能力。'
                      '子 Agent 沿用父核心的主模型配置，代劳父核心能做的耗时工作。'

@@ -79,8 +79,13 @@ def _build_minimal_release_repo(root: Path, *, include_ts_compiler: bool = False
         "loop/__init__.py",
     ]
     for mod in (*ci_check.CORE_VERIFY_LOOP_MODULES, "cli_engines"):
-        (root / "loop" / f"{mod}.py").write_text(f"MODULE_NAME = {mod!r}\n", encoding="utf-8")
-        backend_files.append(f"loop/{mod}.py")
+        if mod == "platform":
+            (root / "loop" / "platform").mkdir(parents=True, exist_ok=True)
+            (root / "loop" / "platform" / "__init__.py").write_text("MODULE_NAME = 'platform'\n", encoding="utf-8")
+            backend_files.append("loop/platform/__init__.py")
+        else:
+            (root / "loop" / f"{mod}.py").write_text(f"MODULE_NAME = {mod!r}\n", encoding="utf-8")
+            backend_files.append(f"loop/{mod}.py")
 
     atlas_pkg = root / "atlas-core" / "atlas_core"
     atlas_pkg.mkdir(parents=True, exist_ok=True)
@@ -753,6 +758,84 @@ class TestCiCheckNegativeAndPositive(unittest.TestCase):
             self.assertIn("Line limit baseline not found", missing_bl.stdout)
             bad_max = _run_ci_cli("--repo-root", str(root), "--line-limits", "--max-lines", "0")
             self.assertEqual(bad_max.returncode, 2)
+
+    # ------------------------------------------------------------------
+    # Test 9: M5-1 backendMac/desktopMac manifest validation & Win staging exclusion
+    # ------------------------------------------------------------------
+    def test_release_verify_validates_mac_manifest_keys_and_excludes_from_win_stage(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory(prefix="ci-mac-man-") as td:
+            root = Path(td) / "repo"
+            _build_minimal_release_repo(root, include_ts_compiler=False)
+
+            # Add Mac-only backend & desktop files and register them in backendMac/desktopMac.
+            (root / "bin" / "modot-mac-desktop.swift").write_text("// mac swift fixture\n", encoding="utf-8")
+            (root / "loop" / "posix_only_fixture.py").write_text("import fcntl\n", encoding="utf-8")
+            (root / "desktop" / "mac-desktop-host.cjs").write_text("module.exports = () => ({});\n", encoding="utf-8")
+            (root / "desktop" / "mac-updater.cjs").write_text("module.exports = {};\n", encoding="utf-8")
+
+            manifest_path = root / "desktop" / "release-files.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["backendMac"] = ["bin/modot-mac-desktop.swift", "loop/posix_only_fixture.py"]
+            manifest["desktopMac"] = ["mac-desktop-host.cjs", "mac-updater.cjs"]
+            manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+            # Verify Windows staging excludes backendMac while darwin staging includes it.
+            staged_files_seen: list[set[str]] = []
+            orig_probe = ci_check._run_python_backend_import_probe
+
+            def spy_probe(backend_dir: Path, extra_mods: list[str]) -> tuple[bool, str]:
+                staged_files_seen.append(
+                    {p.relative_to(backend_dir).as_posix() for p in backend_dir.rglob("*") if p.is_file()}
+                )
+                return orig_probe(backend_dir, extra_mods)
+
+            with mock.patch.object(ci_check, "_run_python_backend_import_probe", side_effect=spy_probe):
+                with mock.patch.object(ci_check.sys, "platform", "win32"):
+                    win_res = ci_check.check_release_verify(root)
+                self.assertTrue(win_res["ok"], win_res)
+                self.assertEqual(win_res["backendMacFileCount"], 2)
+                self.assertEqual(win_res["desktopMacFileCount"], 2)
+                self.assertEqual(win_res["stagedBackendFileCount"], win_res["backendFileCount"])
+                self.assertNotIn("bin/modot-mac-desktop.swift", staged_files_seen[-1])
+                self.assertNotIn("loop/posix_only_fixture.py", staged_files_seen[-1])
+
+                with mock.patch.object(ci_check.sys, "platform", "darwin"):
+                    mac_res = ci_check.check_release_verify(root)
+                self.assertTrue(mac_res["ok"], mac_res)
+                self.assertEqual(mac_res["stagedBackendFileCount"], mac_res["backendFileCount"] + 2)
+                self.assertIn("bin/modot-mac-desktop.swift", staged_files_seen[-1])
+                self.assertIn("loop/posix_only_fixture.py", staged_files_seen[-1])
+
+            # Unlisted loop module must fail release-verify.
+            unlisted = root / "loop" / "forgotten_module.py"
+            unlisted.write_text("X = 1\n", encoding="utf-8")
+            unlisted_res = ci_check.check_release_verify(root)
+            self.assertFalse(unlisted_res["ok"])
+            self.assertTrue(any("forgotten_module.py" in e for e in unlisted_res["errors"]), unlisted_res["errors"])
+            unlisted.unlink()
+
+            # Missing backendMac entry must fail release-verify.
+            (root / "bin" / "modot-mac-desktop.swift").unlink()
+            miss_mac = ci_check.check_release_verify(root)
+            self.assertFalse(miss_mac["ok"])
+            self.assertTrue(any("backendMac" in e and "modot-mac-desktop.swift" in e for e in miss_mac["errors"]), miss_mac["errors"])
+            (root / "bin" / "modot-mac-desktop.swift").write_text("// restored\n", encoding="utf-8")
+
+            # Missing desktopMac entry must fail release-verify.
+            (root / "desktop" / "mac-updater.cjs").unlink()
+            miss_desk_mac = ci_check.check_release_verify(root)
+            self.assertFalse(miss_desk_mac["ok"])
+            self.assertTrue(any("desktopMac" in e and "mac-updater.cjs" in e for e in miss_desk_mac["errors"]), miss_desk_mac["errors"])
+            (root / "desktop" / "mac-updater.cjs").write_text("module.exports = {};\n", encoding="utf-8")
+
+            # Overlapping entry between backend and backendMac must fail release-verify.
+            manifest["backendMac"].append(manifest["backend"][0])
+            manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+            dup_res = ci_check.check_release_verify(root)
+            self.assertFalse(dup_res["ok"])
+            self.assertTrue(any("Duplicate entry in both backend and backendMac" in e for e in dup_res["errors"]), dup_res["errors"])
 
 
 if __name__ == "__main__":

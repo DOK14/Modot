@@ -8,7 +8,8 @@ from loop.tools import set_call, reset_call
 
 
 @unittest.skipUnless(
-    W.os.name == "nt", "Agent debug process-family ownership initially supports Windows"
+    W.os.name in ("nt", "posix") and W.importlib.util.find_spec("debugpy") is not None,
+    "Agent debug requires OS process-family ownership and debugpy",
 )
 class AgentDebuggingTests(ConversationFixture, unittest.TestCase):
     setup_code = code_fixtures.AgentCodeTests.setup_code

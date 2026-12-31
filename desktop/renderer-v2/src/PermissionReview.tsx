@@ -578,7 +578,9 @@ function RequestAction({row,enabled,busy,onDecide,composer=false}:{row:Request;e
   {hostShell && !humanView && <p>{t(
     currentOsLabel() === "macOS"
       ? "这条命令将以当前 macOS 用户身份运行，可访问项目外文件和网络。"
-      : "这条命令将以当前 Windows 用户身份运行，可访问项目外文件和网络。",
+      : currentOsLabel() === "Windows"
+        ? "这条命令将以当前 Windows 用户身份运行，可访问项目外文件和网络。"
+        : "这条命令将以当前本机用户身份运行，可访问项目外文件和网络。",
   )}</p>}
   {kind === "desktop-host-input" && <p>{t("执行期间请保持双手离开键鼠；移动鼠标或按 Esc 可随时立即刹车并收回控制权。")}</p>}
   {kind === "desktop-inplace-save" && <p>{t("外部应用直写将绕过沙箱草稿，无法由 Modot 回滚。如只需测试，可点拒绝并让它另存到测试目录。")}</p>}

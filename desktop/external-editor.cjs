@@ -4,9 +4,32 @@ const fs=require('node:fs'),path=require('node:path'),{spawn}=require('node:chil
 module.exports=function({app,dialog,getWindow}){
   const preference=()=>path.join(app.getPath('userData'),'external-editor.json');
   let choosing;
+  function isMacAppBundle(file){
+    if(process.platform!=='darwin'||typeof file!=='string'||!path.isAbsolute(file))return false;
+    if(path.extname(file).toLowerCase()!=='.app'||!fs.existsSync(file))return false;
+    try{
+      return fs.statSync(file).isDirectory()&&fs.existsSync(path.join(file,'Contents','Info.plist'));
+    }catch{return false;}
+  }
+  function macBundleCli(bundle){
+    for(const rel of [
+      path.join('Contents','Resources','app','bin','code'),
+      path.join('Contents','Resources','app','bin','code-insiders'),
+      path.join('Contents','Resources','app','bin','cursor'),
+      path.join('Contents','Resources','app','bin','codium'),
+    ]){
+      const candidate=path.join(bundle,rel);
+      try{if(fs.existsSync(candidate)&&fs.statSync(candidate).isFile())return candidate;}catch{}
+    }
+    return null;
+  }
   function valid(file){
-    return typeof file==='string'&&path.isAbsolute(file)&&fs.existsSync(file)&&fs.statSync(file).isFile()&&
-      (process.platform!=='win32'||path.extname(file).toLowerCase()==='.exe');
+    if(typeof file!=='string'||!path.isAbsolute(file)||!fs.existsSync(file))return false;
+    if(isMacAppBundle(file))return true;
+    try{
+      return fs.statSync(file).isFile()&&
+        (process.platform!=='win32'||path.extname(file).toLowerCase()==='.exe');
+    }catch{return false;}
   }
   async function pick(title,buttonLabel){
     const result=await dialog.showOpenDialog(getWindow(),{title,buttonLabel,
@@ -41,11 +64,25 @@ module.exports=function({app,dialog,getWindow}){
   }
   async function open(executable,target,line,cwd){
     if(!valid(executable))throw Error('编辑器程序已不可用，请重新选择');
-    const name=path.basename(executable).toLowerCase();
-    const args=name==='devenv.exe'?['/Edit',target]:/^(code|code-insiders|codium)(\.exe)?$/.test(name)
-      ?['--goto',target+':'+Math.max(1,Math.floor(Number(line)||1))]:[target];
+    const lineNo=Math.max(1,Math.floor(Number(line)||1));
+    let launchExe=executable;
+    let args;
+    if(isMacAppBundle(executable)){
+      const cli=macBundleCli(executable);
+      if(cli){
+        launchExe=cli;
+        args=['--goto',target+':'+lineNo];
+      }else{
+        launchExe='/usr/bin/open';
+        args=['-a',executable,target];
+      }
+    }else{
+      const name=path.basename(executable).toLowerCase();
+      args=name==='devenv.exe'?['/Edit',target]:/^(code|code-insiders|codium|cursor)(\.exe)?$/.test(name)
+        ?['--goto',target+':'+lineNo]:[target];
+    }
     await new Promise((resolve,reject)=>{
-      const child=spawn(executable,args,{cwd,shell:false,windowsHide:true,detached:true,stdio:'ignore'});
+      const child=spawn(launchExe,args,{cwd,shell:false,windowsHide:true,detached:true,stdio:'ignore'});
       child.once('error',()=>reject(Error('无法启动所选编辑器，请在工作间更多操作中重新选择')));
       child.once('spawn',()=>{child.unref();resolve();});
     });

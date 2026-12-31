@@ -5,11 +5,13 @@ import base64
 import ctypes
 from ctypes import wintypes as wt
 import hashlib
+import hmac
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 import re
 import secrets
+import sys
 import threading
 import time
 from urllib.error import HTTPError
@@ -39,9 +41,171 @@ class Blob(ctypes.Structure):
     _fields_=[('length',wt.DWORD),('data',ctypes.POINTER(ctypes.c_ubyte))]
 
 
-# 在当前 Windows 账户下保护或解开凭据字节，并释放 Windows 分配的返回缓冲区。
+_DARWIN_VAULT_MAGIC = b"MDV1"
+_DARWIN_KEYCHAIN_SERVICE = b"Modot.PluginVault"
+_ERR_SEC_ITEM_NOT_FOUND = -25300
+_ERR_SEC_DUPLICATE_ITEM = -25299
+
+
+def _darwin_account():
+    scope = hashlib.sha256(str(W.home().resolve()).encode("utf-8")).hexdigest()[:16]
+    return ("vault-" + scope).encode("ascii")
+
+
+def _darwin_security_lib():
+    lib = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
+    lib.SecKeychainFindGenericPassword.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_char_p,
+        ctypes.c_uint32,
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_void_p,
+    ]
+    lib.SecKeychainFindGenericPassword.restype = ctypes.c_int32
+    lib.SecKeychainAddGenericPassword.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_char_p,
+        ctypes.c_uint32,
+        ctypes.c_char_p,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    lib.SecKeychainAddGenericPassword.restype = ctypes.c_int32
+    lib.SecKeychainItemFreeContent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.SecKeychainItemFreeContent.restype = ctypes.c_int32
+    return lib
+
+
+def _darwin_master_key(create=False):
+    service = _DARWIN_KEYCHAIN_SERVICE
+    account = _darwin_account()
+    try:
+        lib = _darwin_security_lib()
+    except OSError as error:
+        raise W.Problem("plugin_vault", "无法加载 macOS 钥匙串框架以保护连接凭据", 503) from error
+
+    def find():
+        length = ctypes.c_uint32(0)
+        ptr = ctypes.c_void_p()
+        status = lib.SecKeychainFindGenericPassword(
+            None, len(service), service, len(account), account, ctypes.byref(length), ctypes.byref(ptr), None
+        )
+        if status != 0:
+            return status, None
+        try:
+            raw_hex = ctypes.string_at(ptr.value, length.value).decode("ascii")
+            key = bytes.fromhex(raw_hex)
+            if len(key) != 32:
+                raise ValueError("unexpected key length")
+            return 0, key
+        finally:
+            if ptr.value:
+                lib.SecKeychainItemFreeContent(None, ptr)
+
+    status, key = find()
+    if status == 0 and key is not None:
+        return key
+    if status == _ERR_SEC_ITEM_NOT_FOUND and create:
+        fresh = secrets.token_bytes(32)
+        encoded = fresh.hex().encode("ascii")
+        add_status = lib.SecKeychainAddGenericPassword(
+            None, len(service), service, len(account), account, len(encoded), encoded, None
+        )
+        if add_status == 0:
+            return fresh
+        if add_status == _ERR_SEC_DUPLICATE_ITEM:
+            status2, key2 = find()
+            if status2 == 0 and key2 is not None:
+                return key2
+        raise W.Problem("plugin_vault", f"无法向 macOS 钥匙串写入连接保护密钥（OSStatus {add_status}）", 503)
+    raise W.Problem("plugin_vault", f"无法从 macOS 钥匙串读取连接保护密钥（OSStatus {status}）", 503)
+
+
+def _darwin_aes_cbc(enc_key, iv, data, encrypt):
+    try:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    except OSError as error:
+        raise W.Problem("plugin_vault", "无法加载 macOS 系统加密库以保护连接凭据", 503) from error
+    fn = lib.CCCrypt
+    fn.argtypes = [
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    fn.restype = ctypes.c_int32
+    out_cap = len(data) + 32
+    out_buf = (ctypes.c_ubyte * out_cap)()
+    out_len = ctypes.c_size_t(0)
+    # kCCEncrypt=0, kCCDecrypt=1, kCCAlgorithmAES=0, kCCOptionPKCS7Padding=1
+    status = fn(
+        0 if encrypt else 1,
+        0,
+        1,
+        enc_key,
+        len(enc_key),
+        iv,
+        data,
+        len(data),
+        out_buf,
+        out_cap,
+        ctypes.byref(out_len),
+    )
+    if status != 0:
+        raise ValueError(f"CCCrypt failed ({status})")
+    return bytes(out_buf[:out_len.value])
+
+
+def _vault_keys(master_key):
+    if not isinstance(master_key, (bytes, bytearray)) or len(master_key) != 32:
+        raise ValueError("invalid vault master key")
+    enc_key = hmac.new(master_key, b"modot-plugin-vault-v1-enc", hashlib.sha256).digest()
+    mac_key = hmac.new(master_key, b"modot-plugin-vault-v1-mac", hashlib.sha256).digest()
+    return enc_key, mac_key
+
+
+def _vault_seal(master_key, value, cipher_fn=None):
+    cipher = cipher_fn or _darwin_aes_cbc
+    enc_key, mac_key = _vault_keys(master_key)
+    iv = secrets.token_bytes(16)
+    ct = cipher(enc_key, iv, value, True)
+    body = _DARWIN_VAULT_MAGIC + iv + ct
+    tag = hmac.new(mac_key, body, hashlib.sha256).digest()
+    return body + tag
+
+
+def _vault_open(master_key, blob, cipher_fn=None):
+    cipher = cipher_fn or _darwin_aes_cbc
+    if not isinstance(blob, (bytes, bytearray)) or len(blob) < 4 + 16 + 1 + 32 or blob[:4] != _DARWIN_VAULT_MAGIC:
+        raise ValueError("invalid vault envelope")
+    body, tag = bytes(blob[:-32]), bytes(blob[-32:])
+    enc_key, mac_key = _vault_keys(master_key)
+    expected = hmac.new(mac_key, body, hashlib.sha256).digest()
+    if not hmac.compare_digest(tag, expected):
+        raise ValueError("vault authentication failed")
+    iv, ct = body[4:20], body[20:]
+    return cipher(enc_key, iv, ct, False)
+
+
+# 在当前系统账户下保护或解开凭据字节（Windows DPAPI / macOS 钥匙串 + CommonCrypto Encrypt-then-MAC）。
 def crypt(value,encrypt):
-    if os.name!='nt':raise W.Problem('plugin_vault','此平台尚无凭据保护实现',503)
+    if sys.platform!='win32':
+        if sys.platform=='darwin':
+            master=_darwin_master_key(create=bool(encrypt))
+            return _vault_seal(master,value) if encrypt else _vault_open(master,value)
+        raise W.Problem('plugin_vault','此平台尚无凭据保护实现',503)
     raw=(ctypes.c_ubyte*len(value)).from_buffer_copy(value)
     inp,out=Blob(len(value),raw),Blob()
     api=ctypes.WinDLL('crypt32',use_last_error=True)

@@ -138,6 +138,7 @@ class AcpStdioClient:
             errors="replace",
             bufsize=1,
             env=self._env,
+            start_new_session=(not IS_WINDOWS),
             creationflags=_CREATE_NO_WINDOW,
         )
 

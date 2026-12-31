@@ -117,6 +117,9 @@ def detach(record):
     from . import repository_staging as staging
     from .project_transaction import _key
     p = Path(record['path'])
+    if os.name == 'posix':
+        from .posix_mount import detach as detach_posix
+        return detach_posix(record)
     if not os.path.lexists(p) or not p.is_junction():
         return
     with staging._pin(staging._kernel(), p.parent):

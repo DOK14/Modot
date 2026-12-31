@@ -4,6 +4,8 @@
 
 import ctypes
 import os
+import signal
+import subprocess
 import time
 
 
@@ -97,10 +99,45 @@ def job_quiet(name):
     return job_process_count(name) == 0
 
 
+def _posix_session_members(sid):
+    try:
+        rows = subprocess.check_output(
+            ["/bin/ps", "-axo", "pid=,stat="],
+            stdin=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
+            timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    members = []
+    for row in rows.splitlines():
+        parts = row.split()
+        if len(parts) < 2:
+            continue
+        if parts[1].startswith(b"Z"):
+            continue
+        try:
+            pid = int(parts[0])
+            if os.getsid(pid) == sid:
+                members.append(pid)
+        except (ValueError, ProcessLookupError, PermissionError, OSError):
+            continue
+    return members
+
+
 class Family:
     def __init__(self, process=None, memory=None, processes=None, *, name=None):
         self.handle = None
+        self._posix_pid = None
         if os.name != "nt":
+            if os.name == "posix" and process is not None:
+                pid = int(process.pid)
+                try:
+                    if os.getsid(pid) == pid or os.getpgid(pid) == pid:
+                        self._posix_pid = pid
+                except (ProcessLookupError, PermissionError, OSError):
+                    self._posix_pid = pid
             return
         from . import isolate
         from ctypes import wintypes
@@ -187,6 +224,32 @@ class Family:
             self.kernel.CloseHandle(handle)
 
     def close(self):
+        if os.name != "nt":
+            pid = self._posix_pid
+            if not pid:
+                return
+            self._posix_pid = None
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+            for member in _posix_session_members(pid):
+                try:
+                    os.kill(member, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                descendants = [m for m in _posix_session_members(pid) if m != pid]
+                if not descendants:
+                    return
+                for member in descendants:
+                    try:
+                        os.kill(member, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        pass
+                time.sleep(0.02)
+            return
         if not self.handle:
             return
 

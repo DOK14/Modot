@@ -320,6 +320,37 @@ class TicketStoreTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertLessEqual(store.count(), 32)
 
+    def test_posix_and_darwin_compatibility_guards(self):
+        import errno as _errno
+
+        video = self.base / "posix-check.mp4"
+        video.write_bytes(b"\x00\x00\x00\x18ftypmp42posix")
+
+        # When os.path.isjunction is absent (e.g. non-Windows or older Python), regular file still passes.
+        with patch.object(media_stream.os.path, "isjunction", None, create=True):
+            self.assertFalse(media_stream._is_link_or_junction(video))
+
+        # On macOS (darwin), SIP root compat symlinks (/var, /tmp, /etc -> /private/*) are tolerated
+        # strictly as ancestors, while any user symlink or targeting /var itself is still rejected.
+        def fake_is_link(p):
+            s = Path(p).as_posix()
+            return s in {"/var", "/var/folders/xx/user-link"}
+
+        def fake_realpath(s):
+            p = Path(s).as_posix()
+            return "/private/var" if p.casefold() == "/var" else p
+
+        with (
+            patch.object(media_stream.sys, "platform", "darwin"),
+            patch.object(media_stream, "_is_link_or_junction", side_effect=fake_is_link),
+            patch.object(media_stream.os.path, "realpath", side_effect=fake_realpath),
+        ):
+            self.assertFalse(media_stream.has_link_or_junction(Path("/var/folders/xx/demo.mp4")))
+            self.assertTrue(media_stream.has_link_or_junction(Path("/var/folders/xx/user-link/demo.mp4")))
+            self.assertTrue(media_stream.has_link_or_junction(Path("/var")))
+
+        self.assertTrue(media_stream._is_client_disconnect(OSError(_errno.EPIPE, "broken pipe")))
+
 
 class LoopbackMediaStreamTests(ConversationFixture, unittest.TestCase):
     def setUp(self):

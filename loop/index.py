@@ -72,8 +72,7 @@ def db_path(root) -> Path:
     if env:
         base = Path(env)
     elif P.data_root().resolve() == P.app_root().resolve():
-        cache = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME")
-        base = (Path(cache) if cache else Path.home() / ".cache") / "Modot" / "code-index"
+        base = P.user_cache_base() / "Modot" / "code-index"
     else:
         base = P.data_root() / ".harness" / "code-index"
     return base / ("v2-%s.db" % _root_key(Path(root).resolve()))

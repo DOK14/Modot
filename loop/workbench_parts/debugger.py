@@ -42,12 +42,13 @@ class Debugger:
         self.secret_evaluations = set()
         env, _ = NG.for_child()
         self.p = subprocess.Popen(
-            [core_runtime.tool_python(), "-m", "debugpy.adapter"],
+            [core_runtime.tool_python(), "-B", "-m", "debugpy.adapter"],
             cwd=w["path"],
             env=env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            start_new_session=os.name != "nt",
             creationflags=(0x08000000 | 0x00000004) if os.name == "nt" else 0,
         )
         from ..process_family import Family

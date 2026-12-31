@@ -40,7 +40,7 @@ function computeOverlay(focus, bounds) {
       const topPct = clampPct((relY / refH) * 100);
       const wPct = Math.max(1.5, Math.min(100 - leftPct, (rawW / refW) * 100));
       const hPct = Math.max(2, Math.min(100 - topPct, (rawH / refH) * 100));
-      box = { left: `${leftPct}%`, top: `${topPct}%`, width: `${wPct}%`, height: `${hPct}%` };
+      box = { left: `${leftPct}%`, top: `${topPct}%`, width: `${wPct}%`, height: `${hPct}%`, leftPct, topPct, widthPct: wPct, heightPct: hPct };
     }
   }
 
@@ -49,7 +49,9 @@ function computeOverlay(focus, bounds) {
     const [rawX, rawY] = focus.pointerXY.map(Number);
     const relX = rawX >= originX && rawX <= originX + refW ? rawX - originX : rawX;
     const relY = rawY >= originY && rawY <= originY + refH ? rawY - originY : rawY;
-    pointer = { left: `${clampPct((relX / refW) * 100)}%`, top: `${clampPct((relY / refH) * 100)}%` };
+    const pLeft = clampPct((relX / refW) * 100);
+    const pTop = clampPct((relY / refH) * 100);
+    pointer = { left: `${pLeft}%`, top: `${pTop}%`, leftPct: pLeft, topPct: pTop };
   }
   return box || pointer ? { box, pointer } : null;
 }
@@ -64,7 +66,7 @@ function parseDataUrl(dataUrl) {
   };
 }
 
-module.exports = function desktopMonitor({ getWindow, displayLanguage, request }) {
+module.exports = function desktopMonitor({ getWindow, displayLanguage, request, macDesktopHost = null }) {
   let popup = null;
   let lastPosition = null;
   let ready = false;
@@ -77,6 +79,8 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
   let sampling = false;
   let hasPicture = false;
   let lastLive = false;
+  let panelMeta = null;
+  let nativeBounds = null;
   let revision = 0;
   let attachedHost = null;
 
@@ -113,6 +117,39 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
     host.webContents?.on('did-start-navigation', onHostNavigation);
     host.webContents?.on('render-process-gone', onHostGone);
     host.on('closed', onHostGone);
+  }
+
+  function useNativeMacPanel() {
+    return Boolean(
+      (process.platform === 'darwin' || macDesktopHost?.forceNativePanel) &&
+      macDesktopHost?.available?.() &&
+      typeof macDesktopHost.monitorPanelSync === 'function'
+    );
+  }
+
+  function applyNativePanelResult(res) {
+    if (!res || typeof res !== 'object') return;
+    if (res.panelMeta && typeof res.panelMeta === 'object') {
+      panelMeta = res.panelMeta;
+    }
+    if (Array.isArray(res.bounds) && res.bounds.length === 4) {
+      nativeBounds = res.bounds;
+      lastPosition = { x: res.bounds[0], y: res.bounds[1], width: res.bounds[2], height: res.bounds[3] };
+    }
+    if (typeof res.folded === 'boolean') folded = res.folded;
+    if (typeof res.hasPicture === 'boolean') hasPicture = res.hasPicture;
+    if (typeof res.live === 'boolean') lastLive = res.live;
+    if (res.dismissed) {
+      if (res.dismissedRunKey) dismissedKey = String(res.dismissedRunKey);
+      else if (runKey()) dismissedKey = runKey();
+      pinned = false;
+      showing = false;
+      pause();
+      return;
+    }
+    if (typeof res.visible === 'boolean') {
+      showing = res.visible;
+    }
   }
 
   let current = {
@@ -194,7 +231,7 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
     return null;
   }
 
-  function place(win, { dodgePoint = false } = {}) {
+  function computeTargetRect({ dodgePoint = false } = {}) {
     const host = getWindow?.();
     const refBounds = lastPosition || (host && !host.isDestroyed() ? host.getBounds() : { x: 0, y: 0, width: 800, height: 600 });
     const area = screen.getDisplayMatching(refBounds).workArea;
@@ -207,8 +244,7 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
       const y = Math.max(area.y, Math.min(bottom, lastPosition.y));
       const curRect = { x, y, w: width, h };
       if (!avoidPt || !rectContainsPoint(curRect, avoidPt.x, avoidPt.y)) {
-        win.setBounds({ x, y, width, height: h });
-        return;
+        return { x, y, width, height: h };
       }
     }
     // 优先顺序：右下 -> 左下 -> 右上 -> 左上（把左上角留到最后，避免盖住微信/QQ/聊天的左上会话列表）
@@ -232,7 +268,11 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
         if (score === 0) break;
       }
     }
-    win.setBounds({ x: chosen.x, y: chosen.y, width, height: h });
+    return { x: chosen.x, y: chosen.y, width, height: h };
+  }
+
+  function place(win, { dodgePoint = false } = {}) {
+    win.setBounds(computeTargetRect({ dodgePoint }));
   }
 
   function dodgeIfCoveringTarget(win) {
@@ -250,6 +290,19 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
     return `${current.conversationId}:${current.runId || current.targetId}`;
   }
 
+  function applyMacNonActivatingPanel(win) {
+    if (process.platform !== 'darwin' || !win || win.isDestroyed()) return;
+    if (typeof macDesktopHost?.configureNonActivatingPanel === 'function') {
+      void Promise.resolve(macDesktopHost.configureNonActivatingPanel(win))
+        .then((res) => {
+          if (res?.ok && popup === win && !win.isDestroyed()) {
+            panelMeta = res;
+          }
+        })
+        .catch(() => {});
+    }
+  }
+
   function create() {
     attachHost();
     const win = new BrowserWindow({
@@ -263,6 +316,7 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
       skipTaskbar: true,
       fullscreenable: false,
       backgroundColor: '#191817',
+      ...(process.platform === 'darwin' ? { type: 'panel', acceptFirstMouse: true } : {}),
       webPreferences: {
         sandbox: true,
         contextIsolation: true,
@@ -270,7 +324,15 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
         preload: path.join(__dirname, 'browser-monitor-preload.cjs'),
       },
     });
+    if (process.platform === 'darwin') {
+      try {
+        win.setAlwaysOnTop(true, 'floating');
+        win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+      } catch {}
+    }
     popup = win;
+    panelMeta = null;
+    applyMacNonActivatingPanel(win);
     place(win);
     win.on('moved', () => {
       if (!win.isDestroyed()) lastPosition = win.getBounds();
@@ -294,6 +356,7 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
       if (popup === win) {
         pause();
         popup = null;
+        panelMeta = null;
         ready = false;
         showing = false;
       }
@@ -306,24 +369,99 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
   }
 
   async function sample(version) {
-    if (version !== revision || !popup || popup.isDestroyed() || !showing || folded || !current.conversationId) {
+    const nativeMode = useNativeMacPanel();
+    if (version !== revision || !showing || !current.conversationId) {
+      sampling = false;
+      return;
+    }
+    if (!nativeMode && (!popup || popup.isDestroyed() || folded)) {
       sampling = false;
       return;
     }
     sampling = true;
+    const isDirectMac = Boolean(current.targetId.startsWith('mac:') && macDesktopHost?.available?.());
     try {
-      const resp = await request({
-        path: `/api/v2/desktop/monitor-frame?conversationId=${encodeURIComponent(current.conversationId)}&live=1`,
-        method: 'GET',
-      });
+      if (nativeMode && isDirectMac) {
+        const parsedTarget = macDesktopHost.parseMacTarget?.(current.targetId);
+        if (parsedTarget) {
+          const header = buildHeaderPayload(false);
+          const overlay = computeOverlay(current.focus, null);
+          const liveCaption = header.english ? 'Live view' : '桌面实时画面';
+          const res = await macDesktopHost.monitorPanelSample({
+            panelId: 'desktop',
+            pid: parsedTarget.pid,
+            windowNumber: parsedTarget.windowNumber,
+            max_width: 784,
+            overlay,
+            caption: liveCaption,
+          });
+          if (version !== revision) return;
+          applyNativePanelResult(res);
+          if (res?.ok && !res.skipped) {
+            const liveFocus = current.focus ? { ...current.focus } : {};
+            if (res.windowBounds) liveFocus.targetBounds = res.windowBounds;
+            if (res.windowState) {
+              liveFocus.windowState = res.windowState;
+              liveFocus.overlayVisibility =
+                res.windowState === 'visible_background'
+                  ? 'occluded'
+                  : res.windowState === 'minimized'
+                    ? 'minimized'
+                    : 'visible';
+            }
+            if (res.title) {
+              liveFocus.title = String(res.title).slice(0, 140);
+              current.title = liveFocus.title;
+            }
+            current.focus = liveFocus;
+          }
+          return;
+        }
+      }
+      let body = null;
+      let directWindowClosed = false;
+      if (isDirectMac) {
+        const direct = await macDesktopHost.captureFrame(current.targetId, { maxWidth: 784 });
+        if (direct?.ok && direct.dataUrl) {
+          const liveFocus = current.focus ? { ...current.focus } : {};
+          if (direct.windowBounds) liveFocus.targetBounds = direct.windowBounds;
+          if (direct.windowState) {
+            liveFocus.windowState = direct.windowState;
+            liveFocus.overlayVisibility =
+              direct.windowState === 'visible_background'
+                ? 'occluded'
+                : direct.windowState === 'minimized'
+                  ? 'minimized'
+                  : 'visible';
+          }
+          if (direct.title) liveFocus.title = String(direct.title).slice(0, 140);
+          body = { ...direct, live: true, focus: liveFocus };
+        } else if (direct?.errorCode === 'window_closed') {
+          directWindowClosed = true;
+          if (hasPicture || lastLive) {
+            hasPicture = false;
+            lastLive = false;
+            pushHeaderState(true);
+          }
+        }
+      }
+      if (!body && !directWindowClosed) {
+        const resp = await request({
+          path: `/api/v2/desktop/monitor-frame?conversationId=${encodeURIComponent(current.conversationId)}&live=1`,
+          method: 'GET',
+        });
+        if (resp?.status === 200 && resp.body?.ok && resp.body.dataUrl) {
+          body = resp.body;
+        }
+      }
       if (version !== revision || !popup || popup.isDestroyed()) return;
-      if (resp?.status === 200 && resp.body?.ok && resp.body.dataUrl) {
-        const parsed = parseDataUrl(resp.body.dataUrl);
+      if (body?.ok && body.dataUrl) {
+        const parsed = parseDataUrl(body.dataUrl);
         if (parsed) {
-          const nextLive = Boolean(resp.body.live);
+          const nextLive = Boolean(body.live);
           const liveChanged = nextLive !== lastLive;
           lastLive = nextLive;
-          const focus = resp.body.focus || current.focus;
+          const focus = body.focus || current.focus;
           if (focus && typeof focus === 'object') {
             const prevStage = String(current.focus?.stage || '');
             const prevLabel = String(current.focus?.label || '');
@@ -340,9 +478,10 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
           } else if (liveChanged) {
             pushHeaderState(false);
           }
-          const overlay = computeOverlay(focus, resp.body.windowBounds);
+          const overlay = computeOverlay(focus, body.windowBounds);
           hasPicture = true;
           popup.webContents.send('monitor:picture', {
+            dataUrl: body.dataUrl,
             bytes: parsed.bytes,
             mime: parsed.mime,
             overlay,
@@ -352,8 +491,9 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
     } catch {
       // 网络或窗口短暂不可采时保留上一帧，不打断采样循环
     } finally {
-      if (version === revision && showing && !folded) {
-        timer = setTimeout(() => void sample(version), sampleIntervalMs);
+      if (version === revision && showing && (nativeMode || !folded)) {
+        const nextDelay = isDirectMac ? 250 : current.targetId.startsWith('mac:') ? 450 : sampleIntervalMs;
+        timer = setTimeout(() => void sample(version), nextDelay);
       } else {
         sampling = false;
       }
@@ -361,7 +501,14 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
   }
 
   function hide() {
+    const prevTarget = current.targetId;
     pause();
+    if (prevTarget.startsWith('mac:') && macDesktopHost?.stopStream) {
+      void macDesktopHost.stopStream(prevTarget).catch(() => {});
+    }
+    if (useNativeMacPanel()) {
+      void macDesktopHost.monitorPanelHide({ panelId: 'desktop', destroy: false, resetDismissed: false }).catch(() => {});
+    }
     if (popup && !popup.isDestroyed()) {
       popup.hide();
     }
@@ -370,8 +517,17 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
 
   function stop() {
     detachHost();
+    const prevTarget = current.targetId;
     pause();
+    if (prevTarget.startsWith('mac:') && macDesktopHost?.stopStream) {
+      void macDesktopHost.stopStream(prevTarget).catch(() => {});
+    }
+    if (useNativeMacPanel()) {
+      void macDesktopHost.monitorPanelHide({ panelId: 'desktop', destroy: false, resetDismissed: true }).catch(() => {});
+    }
     pinned = false;
+    panelMeta = null;
+    nativeBounds = null;
     current = {
       conversationId: '',
       runId: '',
@@ -391,7 +547,7 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
 
   function shouldShow() {
     if (isTestHidden()) return false;
-    if (!current.active || !current.focus?.active || !current.targetId.startsWith('win:')) return false;
+    if (!current.active || !current.focus?.active || !(current.targetId.startsWith('win:') || current.targetId.startsWith('mac:'))) return false;
     if (dismissedKey && dismissedKey === runKey()) return false;
     if (pinned) return true;
     const vis = String(current.focus.overlayVisibility || '');
@@ -406,8 +562,7 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
     return vis === 'occluded' || vis === 'minimized' || !!hostBlurred;
   }
 
-  function pushHeaderState(resetFrame = false) {
-    if (!popup || popup.isDestroyed() || !ready) return;
+  function buildHeaderPayload(resetFrame = false) {
     const english = displayLanguage?.().locale === 'en';
     const stageLabels = english
       ? {
@@ -437,6 +592,7 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
       (stage === 'notice' || stage === 'yielding' || stage === 'borrowing' || stage === 'released')
         ? (String(current.focus?.label || '').trim() || stageLabels[stage])
         : (current.activity || stageLabels[stage] || (english ? 'Desktop monitor' : '正在操控桌面'));
+    const vis = String(current.focus?.overlayVisibility || '');
     const caption =
       stage === 'notice'
         ? (english ? 'Move / Esc to cancel' : '动鼠暂缓 / Esc 取消')
@@ -448,11 +604,13 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
               ? (english ? 'Input returned' : '已归还键鼠')
               : lastLive
                 ? (english ? 'Live view' : '桌面实时画面')
-                : (english ? 'Desktop monitor' : '桌面窗口监看');
+                : vis === 'occluded'
+                  ? (english ? 'Background · No focus steal' : '后台执行 · 不抢焦点')
+                  : (english ? 'Desktop monitor' : '桌面窗口监看');
     const waiting = current.focus?.windowState === 'minimized'
       ? (english ? 'Window minimized — waiting for frame…' : '窗口已最小化 · 等待实时画面…')
       : (english ? 'Waiting for live window…' : '等待窗口实时画面…');
-    popup.webContents.send('monitor:state', {
+    return {
       activity,
       site: current.title || current.targetId,
       folded,
@@ -461,7 +619,31 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
       title: english ? 'Modot · Desktop monitor' : 'Modot · 桌面监看',
       caption,
       waiting,
-    });
+    };
+  }
+
+  function pushHeaderState(resetFrame = false) {
+    const payload = buildHeaderPayload(resetFrame);
+    if (useNativeMacPanel()) {
+      const parsedTarget = macDesktopHost.parseMacTarget?.(current.targetId);
+      const overlay = computeOverlay(current.focus, null);
+      void macDesktopHost.monitorPanelSync({
+        panelId: 'desktop',
+        runKey: runKey(),
+        clearDismissed: pinned,
+        show: showing,
+        resetFrame: Boolean(resetFrame && !hasPicture),
+        targetWindowNumber: parsedTarget?.windowNumber || 0,
+        activity: payload.activity,
+        site: payload.site,
+        caption: payload.caption,
+        waiting: payload.waiting,
+        overlay,
+      }).then((res) => applyNativePanelResult(res)).catch(() => {});
+      return;
+    }
+    if (!popup || popup.isDestroyed() || !ready) return;
+    popup.webContents.send('monitor:state', payload);
   }
 
   function render(immediate = false) {
@@ -471,14 +653,44 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
     }
     if (!pinned && !showing && !immediate) {
       if (!autoShowTimer) {
+        const delayMs = String(current.focus?.overlayVisibility || '') === 'occluded' ? 120 : autoShowDelayMs;
         autoShowTimer = setTimeout(() => {
           autoShowTimer = null;
           render(true);
-        }, autoShowDelayMs);
+        }, delayMs);
       }
       return;
     }
     clearAutoShow();
+    if (useNativeMacPanel()) {
+      attachHost();
+      const wasShowing = showing;
+      const rect = computeTargetRect({ dodgePoint: false });
+      const payload = buildHeaderPayload(!hasPicture && !sampling);
+      const overlay = computeOverlay(current.focus, null);
+      const parsedTarget = macDesktopHost.parseMacTarget?.(current.targetId);
+      showing = true;
+      void macDesktopHost.monitorPanelSync({
+        panelId: 'desktop',
+        runKey: runKey(),
+        clearDismissed: pinned,
+        show: true,
+        resetFrame: !hasPicture && !sampling,
+        forcePlace: !wasShowing,
+        bounds: [rect.x, rect.y, rect.width, rect.height],
+        targetWindowNumber: parsedTarget?.windowNumber || 0,
+        activity: payload.activity,
+        site: payload.site,
+        caption: payload.caption,
+        waiting: payload.waiting,
+        overlay,
+      }).then((res) => applyNativePanelResult(res)).catch(() => {});
+      if (!sampling && !timer) {
+        sampling = true;
+        timer = setTimeout(() => void sample(revision), 0);
+      }
+      return;
+    }
     if (!popup || popup.isDestroyed()) {
       create();
       return;
@@ -490,6 +702,10 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
     if (!showing) {
       place(popup);
       popup.showInactive();
+      if (process.platform === 'darwin') {
+        try { popup.moveTop(); } catch {}
+        applyMacNonActivatingPanel(popup);
+      }
       showing = true;
     } else {
       dodgeIfCoveringTarget(popup);
@@ -501,13 +717,30 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
   }
 
   function status() {
+    const visible = useNativeMacPanel()
+      ? Boolean(showing)
+      : Boolean(showing && popup && !popup.isDestroyed());
     return {
-      visible: Boolean(showing && popup && !popup.isDestroyed()),
+      visible,
       folded,
       pinned,
+      hasPicture,
+      live: lastLive,
       dismissed: Boolean(dismissedKey && dismissedKey === runKey()),
       targetId: current.targetId || null,
+      bounds: nativeBounds,
+      panelMeta,
     };
+  }
+
+  async function statusAsync() {
+    if (useNativeMacPanel() && typeof macDesktopHost.monitorPanelStatus === 'function') {
+      try {
+        const res = await macDesktopHost.monitorPanelStatus('desktop');
+        applyNativePanelResult(res);
+      } catch {}
+    }
+    return status();
   }
 
   function command(body) {
@@ -521,12 +754,12 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
     const runId = typeof body?.runId === 'string' ? body.runId : '';
     const focus = body?.focus && typeof body.focus === 'object' ? body.focus : null;
     const targetId = typeof focus?.targetId === 'string' ? focus.targetId : '';
-    const isExternalWin = targetId.startsWith('win:');
+    const isExternalWin = targetId.startsWith('win:') || targetId.startsWith('mac:');
     const active = Boolean(body?.active && focus?.active && focus?.stage !== 'cleared' && isExternalWin);
 
     if (op === 'toggle') {
       attachHost();
-      if (showing && popup && !popup.isDestroyed()) {
+      if (showing && (useNativeMacPanel() || (popup && !popup.isDestroyed()))) {
         pinned = false;
         dismissedKey = `${conversationId}:${runId || targetId}`;
         hide();
@@ -554,7 +787,8 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
         return status();
       }
       attachHost();
-      const switchedTarget = current.targetId && current.targetId !== targetId;
+      const prevTarget = current.targetId;
+      const switchedTarget = Boolean(prevTarget && prevTarget !== targetId);
       current = {
         conversationId,
         runId,
@@ -564,7 +798,14 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
         focus,
         active: true,
       };
-      if (switchedTarget) pause();
+      if (switchedTarget) {
+        if (prevTarget.startsWith('mac:') && macDesktopHost?.stopStream) {
+          void macDesktopHost.stopStream(prevTarget).catch(() => {});
+        }
+        pause();
+        // 目标切换（如计算器关闭重开）立即清空上一窗口旧图，防止旧画面定格在小窗内
+        pushHeaderState(true);
+      }
       render(showing);
       return status();
     }
@@ -572,5 +813,5 @@ module.exports = function desktopMonitor({ getWindow, displayLanguage, request }
     return status();
   }
 
-  return { command, status, close: stop };
+  return { command, status, statusAsync, close: stop };
 };

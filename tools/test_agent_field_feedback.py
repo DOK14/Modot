@@ -123,7 +123,8 @@ class FieldFeedbackTests(ConversationFixture, unittest.TestCase):
             result = self.invoke('check', argv=['python', '-c', read], purpose='exploration')
             self.assertTrue(result.get('ok'), result)
             self.assertIn('12', C.output_page(self.t['id'], result['process']['id'])['text'])
-            self.assertEqual(result['process']['isolation'], 'appcontainer-project-overlay')
+            backend = 'appcontainer' if os.name == 'nt' else 'seatbelt' if sys.platform == 'darwin' else 'bubblewrap'
+            self.assertEqual(result['process']['isolation'], backend + '-project-overlay')
             before = result['verification']['revision']
             modified_copy = self.invoke('check', script="from pathlib import Path; Path('numbers.txt').write_text('9'); assert False, 'case-failed'",
                                         writable_copy=True, expected_revision=before)
@@ -166,10 +167,15 @@ class FieldFeedbackTests(ConversationFixture, unittest.TestCase):
             self.assertEqual(hashed.call_count, 0)
             version = self.invoke('inspect', include_check_revision=True)['checkRevision']
             self.assertEqual(W.check_source_state(ws)['revision'], version)
-            self.assertEqual(hashed.call_count, 1)
+            if os.name == "nt":
+                self.assertEqual(hashed.call_count, 1)
+            calls = hashed.call_count
             W._folder_fingerprint.cache_clear()
             self.assertEqual(W.check_source_state(ws)['revision'], version)
-            self.assertEqual(hashed.call_count, 2)
+            if os.name == "nt":
+                self.assertEqual(hashed.call_count, 2)
+            else:
+                self.assertGreater(hashed.call_count, calls)
             saved = folder / 'scratch'
             saved.mkdir()
             note = saved/'input.txt'
@@ -182,8 +188,24 @@ class FieldFeedbackTests(ConversationFixture, unittest.TestCase):
             self.assertEqual(self.invoke('check', script="print(1)", expected_revision=version)['code'], 'revision_conflict')
         with patch('loop.directory_generation.generation', return_value=None):
             old = self.invoke('check', script="print(1)", expected_revision=version)
-            self.assertEqual(old['code'], 'folder_version_unavailable', old)
+            self.assertEqual(old['code'], 'folder_version_unavailable' if os.name == 'nt' else 'revision_conflict', old)
             self.assertNotIn('process', old)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX directory checks without a continuous watch")
+    def test_plain_folder_without_draft_runs_the_current_input(self):
+        from loop import permissions
+        session = self.t['id']
+        permissions.change_preset(dict(sandboxDraft=False, expectedRevision=permissions.profile(session)['revision']), session)
+        folder = self.plain_folder()
+        version = self.invoke("inspect", include_check_revision=True)["checkRevision"]
+        run = self.invoke("check", script="print(open('numbers.txt').read())", expected_revision=version)
+        self.assertTrue(run.get("ok"), run)
+        self.assertEqual(run["verification"]["revision"], version)
+        self.assertIn("3\n4\n5", C.output_page(session, run["process"]["id"])["text"])
+        (folder / "numbers.txt").write_bytes(b"5\n6\n7\n")
+        stale = self.invoke("check", script="print(1)", expected_revision=version)
+        self.assertEqual(stale["code"], "revision_conflict")
+        self.assertNotIn("process", stale)
 
     def test_plain_folder_write_only_finish_does_not_fingerprint_the_tree(self):
         folder = self.plain_folder()
@@ -201,8 +223,11 @@ class FieldFeedbackTests(ConversationFixture, unittest.TestCase):
 
     def test_plain_folder_preparing_join_observes_changes_without_git(self):
         import threading
+        from loop import directory_changes
         from loop.tools import current_call
         folder = self.plain_folder()
+        if directory_changes.source_generation(folder) is None:
+            self.skipTest("continuous filesystem observation unavailable")
         ready, proceed = threading.Event(), threading.Event()
         invoke = C.invoke
         def hold(*pos, **kw):

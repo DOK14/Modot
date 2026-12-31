@@ -80,7 +80,7 @@ declare global {
       appUpdate?: (command: AppUpdateCommand) => Promise<AppUpdateState | { ok: boolean; path?: string; url?: string }>;
       onAppUpdateState?: (callback: (state: AppUpdateState) => void) => () => void;
       edit:(command:"undo"|"redo"|"cut"|"copy"|"paste"|"selectAll")=>Promise<void>;
-      onSelectAll?: (callback: () => void) => () => void;
+      onSelectAll?: (callback: (source?: string) => void) => () => void;
       reconnect: () => Promise<{ connected: boolean; restarted: boolean }>;
       request: (r: unknown, attachmentFile?: File) => Promise<{ status: number; body: any }>;
       displayLanguage: (value?: import("./UiLanguage").LanguageChoice) => Promise<import("./UiLanguage").LanguageSetting>;
@@ -97,6 +97,23 @@ declare global {
         pinned?: boolean;
         dismissed?: boolean;
         targetId?: string | null;
+      }>;
+      macAppUpdate?: (command: Record<string, unknown>) => Promise<{
+        ok?: boolean;
+        cancelled?: boolean;
+        restarting?: boolean;
+        packaged?: boolean;
+        currentApp?: string | null;
+        stableApp?: string;
+        atStablePath?: boolean;
+        isAdhoc?: boolean;
+        signingMode?: string;
+        legacyApps?: string[];
+        legacyCount?: number;
+        removed?: string[];
+        sourceApp?: string;
+        errorCode?: string;
+        error?: string;
       }>;
       onBrowserAgentOpened?: (callback: (info: { conversationId?: string | null; tabId: string; url?: string; title?: string; loadFailed?: boolean; updateOnly?: boolean; closed?: boolean }) => void) => () => void;
       openProjectOutput: (selection: {conversationId: string; id: string}) => Promise<void>;

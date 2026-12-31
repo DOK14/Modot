@@ -11,11 +11,28 @@ from pathlib import Path
 import site
 import sys
 from . import paths as P
+from .platform.paths import darwin_is_relative_to, norm_path_key
 from .windows_paths import resolve_path
 
 
 def canonical(path):
     return resolve_path(path)
+
+
+def _norm_key(path):
+    return norm_path_key(canonical(path))
+
+
+def _is_relative_to(child, parent):
+    if sys.platform != "darwin":
+        return child.is_relative_to(parent)
+    return darwin_is_relative_to(canonical(child), canonical(parent))
+
+
+def _same_path(left, right):
+    if sys.platform != "darwin":
+        return left == right
+    return _norm_key(left) == _norm_key(right)
 
 
 def normalized(path):
@@ -34,9 +51,9 @@ def protected(path, action, scoped_app_resource=False, workspace_root=None):
     target = canonical(path)
     state = canonical(P.data_root() / "runs")
     if not scoped_app_resource and (
-        target.is_relative_to(state)
+        _is_relative_to(target, state)
         or action == "delete"
-        and state.is_relative_to(target)
+        and _is_relative_to(state, target)
     ):
         return "protected_app_state"
     if action not in {"write", "delete"}:
@@ -62,9 +79,9 @@ def protected(path, action, scoped_app_resource=False, workspace_root=None):
     for root in roots:
         root = canonical(root)
         if (
-            target.is_relative_to(root)
+            _is_relative_to(target, root)
             or action == "delete"
-            and root.is_relative_to(target)
+            and _is_relative_to(root, target)
         ):
             return "protected_runtime"
     files = [P.token_file()] + [
@@ -78,9 +95,9 @@ def protected(path, action, scoped_app_resource=False, workspace_root=None):
         if os.environ.get(key)
     ]
     if any(
-        target == canonical(path)
+        _same_path(target, canonical(path))
         or action == "delete"
-        and canonical(path).is_relative_to(target)
+        and _is_relative_to(canonical(path), target)
         for path in files
     ):
         return "protected_app_state"

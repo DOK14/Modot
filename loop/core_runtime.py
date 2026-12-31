@@ -14,6 +14,10 @@ def command(script, *args, isolated=False, unbuffered=False, python=None):
     if core:
         return [core, Path(script).stem, *args]
     flags = (["-I"] if isolated else []) + (["-u"] if unbuffered else [])
+    # -I ignores PYTHONDONTWRITEBYTECODE. Propagate the desktop controller's
+    # -B so imports cannot write __pycache__ into signed macOS app bundles.
+    if os.name == "posix" and sys.dont_write_bytecode:
+        flags.append("-B")
     return [python or sys.executable, *flags, str(paths.app_root() / "bin" / script), *args]
 
 

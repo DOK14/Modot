@@ -6,7 +6,9 @@ no DSH runtime/code is bundled. No commands, scans, jobs or acceptance policy.
 """
 # 主要引用方包括 `loop.py` 和 `context_surface.py`。
 import json
+import os
 import re
+import sys
 from copy import deepcopy
 
 from .context_manager import fingerprint, runtime_update_name
@@ -243,14 +245,24 @@ def refresh(core,messages):
         live=permissions.profile(session.dir.name)
         frozen=permissions.freeze(session.run_id,session.dir.name)
         sandbox = permissions._sandbox_ceiling(frozen, live)
+        overlay = (
+            'appcontainer-project-overlay' if os.name == 'nt'
+            else 'seatbelt-project-overlay' if sys.platform == 'darwin'
+            else 'bubblewrap-project-overlay'
+        )
         return dict(mode=permissions._ceiling(frozen,live),revision=live['revision'],
             stopped=bool(frozen.get('stopped')), sandboxMode=sandbox,
-            projectShell='host-full-access' if sandbox == 'danger-full-access' else 'appcontainer-project-overlay',
+            projectShell='host-full-access' if sandbox == 'danger-full-access' else overlay,
             projectChecks=dict(defaultSourceMode='readonly',automaticWriteback=False))
     registry.register('host.workspace',lambda:resources,source='projects.scope')
     registry.register('host.permissions',permission,source='permissions')
-    registry.register('host.runtimes',lambda:dict(adapters=['argv','python-script','windows-powershell'],
-        unsupportedAdapters=['bash','pwsh7','wsl'],installedDependencies='not_probed'),source='safe_executor')
+    registry.register('host.runtimes',lambda:(
+        dict(adapters=['argv','python-script','windows-powershell'],
+             unsupportedAdapters=['bash','pwsh7','wsl'],installedDependencies='not_probed')
+        if os.name == 'nt'
+        else dict(adapters=['argv','python-script','posix-shell'],
+                  unsupportedAdapters=['windows-powershell','cmd','wsl'],installedDependencies='not_probed')
+    ),source='safe_executor')
     allowed={r['resourceId']:r['path'] for r in resources if r['execute']}
     workspaces=W.registry()['workspaces']
     registry.register('host.workroom',lambda:[dict(resourceId=rid,**row)

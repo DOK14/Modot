@@ -288,6 +288,8 @@ def _copy(source, destination, *, runtime=False, trusted=False, public_data=Fals
                     shutil.rmtree(output)
                 if previous is not None or not incremental or not output.is_file() or W.digest(output.read_bytes()) != W.digest(path.read_bytes()):
                     shutil.copyfile(path, output)
+                    if os.name == "posix" and info.st_mode & stat.S_IXUSR:
+                        output.chmod(output.stat().st_mode | stat.S_IXUSR)
                 retained.add(output.relative_to(destination).as_posix())
                 sizes[relative] = info.st_size
     if previous is not None:
@@ -640,6 +642,14 @@ class Process:
             timings["cleanup"] = round((self.cleaned - self.exited) * 1000)
         return timings
 
+    def _close_native(self):
+        self.native._k_close()
+
+    def _retire(self):
+        outcome, _ = lifecycle.retire_owned(self.base)
+        if outcome not in {"removed", "missing"}:
+            self.cleanup_error = outcome
+
     def _finish(self):
         with self._lock:
             if self._closed:
@@ -648,7 +658,7 @@ class Process:
             if self._deadline:
                 self._deadline.cancel()
             self._closed = True
-            self.native._k_close()
+            self._close_native()
             self.exited = time.monotonic()
             if self.retain_output is not None and (self.returncode == 0 or getattr(self.retain_output, 'collect_on_failure', False)):
                 try:
@@ -672,9 +682,7 @@ class Process:
                     from .verification_workspace import release
                     release(self.workspace_lease)
                 else:
-                    outcome, _ = lifecycle.retire_owned(self.base)
-                    if outcome not in {"removed", "missing"}:
-                        self.cleanup_error = outcome
+                    self._retire()
             except (OSError, ValueError, W.Problem) as error:
                 self.cleanup_error = str(error)
             finally:
@@ -908,13 +916,33 @@ def _prepare_source(root, target, lease, *, source_revision, readonly_source, tr
 
 
 def start(argv, *, cwd, env=None, merge=False, validate=lambda:None, memory=1024*1024*1024, processes=32, time_limit=None, minimal_runtime=False, duplex=False, verify_copy=lambda _path:None, dsh_probe=False, defer_cleanup=False, trusted_source=False, retain_output=None, populate_workspace=None, workspace_scope=None, source_guard=None, environment_id=None, readonly_source=False, source_revision=None, python_utf8=False, record_view=None, include_record=False, working_directory='.', project_view=None, stage_git=False, readonly_input=None, extra_pythonpath=()):
-    """Start an actual Windows AppContainer or fail before any user code runs."""
-    if os.name != "nt":
-        raise W.Problem("sandbox_unavailable", "此平台尚无已验证隔离执行器，未降级执行", 503)
+    """Start an isolated process. POSIX currently supports only workbench checks."""
     if not isinstance(argv, list) or not argv or any(not isinstance(x,str) or '\0' in x for x in argv):
         raise W.Problem("invalid_command", "命令必须为argv字符串数组")
     if type(python_utf8) is not bool:
         raise W.Problem('sandbox_configuration', 'Python UTF-8 运行配置须为布尔值', 503)
+    if os.name != "nt":
+        if os.name != "posix":
+            raise W.Problem("sandbox_unavailable", "当前平台尚不支持该隔离执行方式，未降级执行", 503)
+        if (duplex and minimal_runtime and not stage_git and not defer_cleanup
+                and not dsh_probe and readonly_input is None and not extra_pythonpath
+                and environment_id is None and populate_workspace is None and project_view is None
+                and env is None and not merge and retain_output is None and source_guard is None
+                and record_view is None and not include_record and working_directory == '.'):
+            from .posix_sandbox import start_plugin
+            return start_plugin(argv, cwd=cwd, validate=validate, memory=memory, processes=processes,
+                                time_limit=time_limit, verify_copy=verify_copy)
+        if (not stage_git or not defer_cleanup or duplex or minimal_runtime
+                or dsh_probe or readonly_input is not None or extra_pythonpath):
+            raise W.Problem("sandbox_unavailable", "当前平台尚不支持该隔离执行方式，未降级执行", 503)
+        from .posix_sandbox import start_check
+        return start_check(argv, cwd=cwd, merge=merge, validate=validate, memory=memory, processes=processes,
+                           time_limit=time_limit, verify_copy=verify_copy, trusted_source=trusted_source,
+                           retain_output=retain_output, source_guard=source_guard, readonly_source=readonly_source,
+                           python_utf8=python_utf8, record_view=record_view, include_record=include_record,
+                           working_directory=working_directory, project_view=project_view,
+                           populate_workspace=populate_workspace, workspace_scope=workspace_scope,
+                           environment_id=environment_id)
     python_command = Path(argv[0]).name.lower() in {
         'python', 'python.exe', 'python3', 'python3.exe', Path(tool_python()).name.lower()}
     from . import contain as CN
@@ -1228,24 +1256,29 @@ def run(argv, *, cwd=None, timeout=120, text=False, encoding="utf8", errors="rep
 
 def _host(argv, **kw):
     """Full Access remains revocable and owns the complete process family."""
-    if os.name != "nt" or kw.get("shell"):
+    if os.name not in ("nt", "posix") or kw.get("shell"):
         raise W.Problem("unsupported_host", "此宿主执行方式尚未验证，未启动", 503)
     from .process_family import Family
-    from . import isolate
     from .tools import current_stop
     session_id = permissions.call_session()
     revision = permissions.profile(session_id)["revision"]
     stop = current_stop()
-    kw["creationflags"] = kw.get("creationflags",0)|0x00000004|0x08000000
-    command = command_line(argv) if isinstance(argv,list) and Path(argv[0]).name.lower() in {"cmd","cmd.exe"} else argv
+    if os.name == "nt":
+        from . import isolate
+        kw["creationflags"] = kw.get("creationflags",0)|0x00000004|0x08000000
+        command = command_line(argv) if isinstance(argv,list) and Path(argv[0]).name.lower() in {"cmd","cmd.exe"} else argv
+    else:
+        kw["start_new_session"] = True
+        command = argv
     p = subprocess.Popen(command,**kw)
     try:
         family = Family(p)
-        if permissions.profile()["revision"] != revision or permissions.effective_sandbox() != "danger-full-access":
+        if permissions.profile(session_id)["revision"] != revision or permissions.effective_sandbox() != "danger-full-access":
             family.close()
             raise W.Problem("permission_changed", "启动期间权限变化，未执行", 409)
-        if not isolate.resume(p.pid):
-            raise OSError("宿主命令未能恢复")
+        if os.name == "nt":
+            if not isolate.resume(p.pid):
+                raise OSError("宿主命令未能恢复")
     except Exception:
         p.kill();p.wait(timeout=5)
         raise

@@ -128,9 +128,10 @@ if __name__ == "__main__":
         if sys.platform != "win32":
             import resource
 
-            resource.setrlimit(
-                resource.RLIMIT_AS, (256 * 1024 * 1024, 256 * 1024 * 1024)
-            )
+            if sys.platform != "darwin":
+                resource.setrlimit(
+                    resource.RLIMIT_AS, (256 * 1024 * 1024, 256 * 1024 * 1024)
+                )
             resource.setrlimit(resource.RLIMIT_CPU, (7, 7))
         print(
             json.dumps(

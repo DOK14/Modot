@@ -27,10 +27,9 @@ from contextlib import ExitStack, contextmanager
 from functools import lru_cache
 from pathlib import Path
 from . import paths as P, runtime as RT, netguard as NG, event_index as EI
-from . import core_runtime
-from . import git_observation
-from . import workroom_preview
+from . import core_runtime, git_observation, workroom_preview
 from .filelock import FileLock, atomic_json, read_text
+from .platform import fs as _platform_fs, process as _platform_process
 from .windows_paths import io_path, resolve_path
 
 LIMIT = 2 * 1024 * 1024
@@ -544,9 +543,9 @@ def save_bytes(w, relative, raw, expected_revision):
         raise Problem("large_file", "恢复字节内容无效或超过2MiB", 413)
     with FileLock(file_write_lock_path(w, relative)):
         file_path(w, relative)
-        if os.name == "nt":
-            # Keep the lexical path so the exclusive writer can reject every
-            # junction component before opening the final file.
+        if os.name in ("nt", "posix"):
+            # Keep the lexical path so the exclusive/atomic writer can reject every
+            # junction or symlink component before opening or swapping the final file.
             return _write_exclusive(w, relative, Path(w["path"]) / relative, raw, expected_revision)
         return _replace_file_bytes(w, relative, raw, expected_revision)
 
@@ -1041,18 +1040,15 @@ def check_source_state(w, *, reuse=False, fingerprint_folder=True):
     revision = "non-git"
     extra = {}
     if fingerprint_folder:
-        from .directory_generation import generation
         if w.get('recordBinding'):
             from .conversation_record import check_view
             with check_view(w) as (record, digest, stage):
-                observed = generation(root)
                 excluded = frozenset(name for name in (record, stage) if name)
-                revision = None if observed is None else _folder_fingerprint(root, observed, excluded)
+                revision = _platform_fs.folder_revision(root, excluded, folder_fingerprint_fn=_folder_fingerprint)
                 extra['recordPath'] = record
                 extra['recordRevision'] = f"{revision}:record:{digest or 'absent'}" if revision else None
         else:
-            observed = generation(root)
-            revision = None if observed is None else _folder_fingerprint(root, observed)
+            revision = _platform_fs.folder_revision(root, folder_fingerprint_fn=_folder_fingerprint)
     return dict(available=False, files=[], head=None, branch=None, protected=False,
                 folderObservation=True, revision=revision, **extra)
 
@@ -1108,7 +1104,7 @@ def capability(w, *, include_git=True):
             "checks": True,
             "pty": importlib.util.find_spec("winpty") is not None
             if os.name == "nt"
-            else False,
+            else os.name == "posix" and hasattr(os, "openpty"),
             "debug": importlib.util.find_spec("debugpy") is not None,
             "git": bool(git_exe()),
         },
@@ -1166,6 +1162,8 @@ def _terminal_prompt(ident, idle):
 def _terminal_idle(process):
     if not process.get("atPrompt") or process.get("state") != "running":
         return False
+    if os.name == "posix":
+        return _platform_process.posix_terminal_idle(_processes, process["id"])
     from .process_family import job_process_count
 
     # cmd 可在后台任务退出前返回提示符。作业内应只剩托管成员和 cmd 本身。
@@ -1279,7 +1277,9 @@ def launch(w, argv, kind="check", rows=24, cols=100, on_finished=None, *,
         if not managed or project_view.project != resolve_path(w['path']):
             raise Problem('invalid_scope', '项目暂存必须用对应的隔离执行环境', 403)
         revision = expected_revision or project_view.revision()
-    if not revision and (managed or capture_host_revision):
+    if not revision and managed and kind == "check" and os.name == "posix":
+        revision = check_source_state(w)["revision"]
+    elif not revision and (managed or capture_host_revision):
         revision = current_revision(w)
     if not managed and source and source.get("tool") == "run_project_shell" and git_exe():
         env["PATH"] = str(Path(git_exe()).resolve().parent) + os.pathsep + env.get("PATH", "")
@@ -1288,10 +1288,9 @@ def launch(w, argv, kind="check", rows=24, cols=100, on_finished=None, *,
     if environment_id is not None and (not managed or kind != "check"):
         raise Problem("invalid_scope", "准备环境只用于隔离检查")
     owned = os.name == "nt" and not managed
-    interactive = owned and kind == "terminal" and argv == [os.environ.get("COMSPEC", "cmd.exe")]
-    if interactive:
-        # 默认 cmd 每次等待输入时发出 OSC 133 提示符标记。保留原提示符，不猜命令文本或耗时。
-        env["PROMPT"] = "$E]133;A$E\\" + (env.get("PROMPT") or "$P$G")
+    posix_pty = os.name == "posix" and kind == "terminal"
+    interactive = (owned or posix_pty) and kind == "terminal" and argv == _default_terminal()
+    _platform_process.configure_terminal_env(env, posix_pty=posix_pty, interactive=interactive)
     control = directory / (ident + ".owner.json")
     effective_cwd = w["path"]
     if working_directory not in (None, "", ".") and not managed:
@@ -1299,20 +1298,7 @@ def launch(w, argv, kind="check", rows=24, cols=100, on_finished=None, *,
         if not cwd_path.is_dir():
             raise Problem("invalid_directory", "所选子目录不存在或不是目录", 400)
         effective_cwd = str(cwd_path)
-    safe_extra_env = {}
-    if extra_env is not None:
-        if not isinstance(extra_env, dict):
-            raise Problem("invalid_env", "环境变量须为键值对象", 400)
-        for ek, ev in extra_env.items():
-            if (
-                not isinstance(ek, str)
-                or not isinstance(ev, str)
-                or ek.upper().startswith("HARNESS_")
-                or "\0" in ek
-                or "\0" in ev
-            ):
-                raise Problem("invalid_env", "环境变量包含无效或受保护键名", 400)
-            safe_extra_env[ek] = ev
+    safe_extra_env = _platform_process.validate_extra_env(extra_env, Problem)
     if owned:
         atomic_json(
             control,
@@ -1340,7 +1326,9 @@ def launch(w, argv, kind="check", rows=24, cols=100, on_finished=None, *,
         command = argv
     if check is not None:
         check()
-    if kind == "terminal":
+    if posix_pty:
+        p = _platform_process.spawn_posix_terminal(command, effective_cwd, env, safe_extra_env, rows, cols)
+    elif kind == "terminal":
         try:
             from winpty import PtyProcess
         except ImportError:
@@ -1350,7 +1338,7 @@ def launch(w, argv, kind="check", rows=24, cols=100, on_finished=None, *,
         # 在启动前的实际边界调用上层活性检查，取消请求不应留下迟到进程。
         def validate():
             if pinned_revision is None and project_view is None:
-                if force_isolated and str(revision).startswith("folder:"):
+                if (force_isolated or os.name == "posix") and str(revision).startswith("folder:"):
                     if selected_check_revision(check_source_state(w), record_revision(revision)) != revision:
                         raise Problem("revision_conflict", "检查准备期间目录已变化，请重新核对", 409)
                 else:
@@ -1359,7 +1347,7 @@ def launch(w, argv, kind="check", rows=24, cols=100, on_finished=None, *,
                 check()
 
         material_hooks = {"verify_copy": stage_material} if stage_material else {}
-        if force_isolated and (project_view is not None or str(revision).startswith('folder:')) and w.get('recordBinding'):
+        if (force_isolated or os.name == "posix") and (project_view is not None or str(revision).startswith('folder:')) and w.get('recordBinding'):
             from .conversation_record import check_view
             material_hooks.update(record_view=lambda: check_view(w), include_record=include_project_record if project_view is not None else record_revision(revision))
         if workspace_scope is None and kind == "check" and source and source.get("sessionId") and source.get("runId"):
@@ -1401,7 +1389,7 @@ def launch(w, argv, kind="check", rows=24, cols=100, on_finished=None, *,
         "kind": kind,
         "ownedFamily": owned,
         "isolation": getattr(p, "isolation", "host-full-access"),
-        "pidRole": "controller" if owned else "command",
+        "pidRole": "controller" if owned or posix_pty or (managed and os.name == "posix") else "command",
         "pid": p.pid,
         "identity": RT.identity(p.pid),
         "ownerPid": os.getpid(),
@@ -1423,6 +1411,10 @@ def launch(w, argv, kind="check", rows=24, cols=100, on_finished=None, *,
         r.update(source=source, conversationId=source["sessionId"], operationId=operation_id)
     try:
         atomic_json(record_path(ident), r)
+        if posix_pty:
+            # The controller has not started the user's shell yet.
+            require_host_transport(kind, permissions.effective_sandbox())
+            p.start()
     except Exception:
         # Startup may already have passed its gate. Close the original controller
         # handle, whose job kills all descendants; never recover/signal a PID.
@@ -1449,8 +1441,8 @@ def launch(w, argv, kind="check", rows=24, cols=100, on_finished=None, *,
         try:
             if kind == "terminal":
                 guard = PrivateKeyFilter()
-                prompt, tail, first = "\x1b]133;A\x1b\\", "", True
-                while p.isalive():
+                prompt, tail, first = "\x1b]133;A" + ("\x07" if posix_pty else "\x1b\\"), "", True
+                while posix_pty or p.isalive():
                     try:
                         chunk = p.read(4096)
                     except EOFError:
@@ -1632,6 +1624,8 @@ def lifecycle(sv):
 
 from .workbench_parts.debugger import Debugger
 
+_default_terminal = _platform_process.default_terminal
+
 
 # 从会话持久元数据定位原检出目录，兼容旧格式来源。
 def recorded_directory(directory, sv):
@@ -1754,7 +1748,10 @@ def guard_workspace_writer(
     # be running. Recovered/unknown identities fail closed until reconciled.
     for file in (home() / "processes").glob("*.json"):
         process = read(file)
-        if process.get("kind") == "check" and process.get("isolation") in {"appcontainer-task-copy", "appcontainer-project-overlay"}:
+        if process.get("kind") == "check" and process.get("isolation") in {
+            "appcontainer-task-copy", "appcontainer-project-overlay", "seatbelt-task-copy",
+            "bubblewrap-task-copy", "seatbelt-project-overlay", "bubblewrap-project-overlay",
+        }:
             continue  # The supervised process cannot write back to the source checkout.
         if host_launch and process.get("kind") != "check":
             continue

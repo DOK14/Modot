@@ -1,4 +1,5 @@
 import base64
+import os
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -30,6 +31,7 @@ class RestorationTests(ConversationFixture, unittest.TestCase):
         self.assertEqual(result["code"], "linked_file")
         self.assertEqual((root / "calc.py").read_bytes(), self.fixed)
 
+    @unittest.skipUnless(os.name == "nt", "Windows NTFS junction test")
     def test_junction_components_and_final_handle_path_cannot_redirect_restoration(
         self,
     ):
@@ -144,6 +146,7 @@ class RestorationTests(ConversationFixture, unittest.TestCase):
         self.assertEqual(self.restore(plan)["state"], "completed")
         self.assertEqual((root / "calc.py").read_bytes(), self.original)
 
+    @unittest.skipUnless(os.name == "nt", "Windows share-zero CreateFileW handle lock test")
     def test_exclusive_restore_denies_a_real_competing_writer(self):
         import subprocess, sys
         from loop import exclusive_file

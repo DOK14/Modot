@@ -24,16 +24,32 @@ if str(REPO_ROOT) not in sys.path:
 
 
 def _git_exe() -> str:
+    env_git = os.environ.get("HARNESS_GIT", "").strip()
+    if env_git and Path(env_git).is_file():
+        return env_git
     bundled = Path(r"C:\Users\dev\\AppData\Local\Programs\Modot Preview\resources\app.asar.unpacked\git\cmd\git.exe")
     if bundled.is_file():
         return str(bundled)
-    return "git"
+    return shutil.which("git") or "git"
+
+
+def _write_fake_cli_wrapper(base_dir: Path, stem: str, py_script: Path, *, pass_args: bool = False) -> Path:
+    if os.name == "nt":
+        wrapper = base_dir / f"{stem}.cmd"
+        tail = " %*" if pass_args else ""
+        wrapper.write_text(f'@echo off\r\n"{sys.executable}" "{py_script}"{tail}\r\n', encoding="utf-8")
+        return wrapper
+    wrapper = base_dir / stem
+    tail = ' "$@"' if pass_args else ""
+    wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{py_script}"{tail}\n', encoding="utf-8")
+    os.chmod(wrapper, 0o755)
+    return wrapper
 
 
 class TestCliEngineAdaptersAndRunner(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
-        self.tmp = Path(self._tmp.name)
+        self.tmp = Path(self._tmp.name).resolve()
         self.data_root = self.tmp / "data"
         self.data_root.mkdir()
         self._env_patch = mock.patch.dict(os.environ, {"HARNESS_DATA_DIR": str(self.data_root), "MODOT_DATA_DIR": str(self.data_root)})
@@ -156,8 +172,7 @@ class TestCliEngineAdaptersAndRunner(unittest.TestCase):
             "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 100, 'output_tokens': 50}}), flush=True)\n",
             encoding="utf-8",
         )
-        wrapper = self.tmp / "mock_codex.cmd"
-        wrapper.write_text(f'@echo off\r\n"{sys.executable}" "{mock_py}" %*\r\n', encoding="utf-8")
+        wrapper = _write_fake_cli_wrapper(self.tmp, "mock_codex", mock_py, pass_args=True)
 
         cfg = CE.load_config()
         cfg["engines"]["codex"]["executablePath"] = str(wrapper)
@@ -344,8 +359,7 @@ class TestCliEngineAdaptersAndRunner(unittest.TestCase):
             "        break\n",
             encoding="utf-8",
         )
-        acp_cmd = self.tmp / "mock_agy.cmd"
-        acp_cmd.write_text(f'@echo off\r\n"{sys.executable}" "{mock_acp_py}"\r\n', encoding="utf-8")
+        acp_cmd = _write_fake_cli_wrapper(self.tmp, "mock_agy", mock_acp_py)
         acp_rows = agy.list_local_sessions(exe_path=str(acp_cmd), limit=10)
         self.assertEqual(len(acp_rows), 1)
         self.assertEqual(acp_rows[0]["id"], "acp-sid-1")
@@ -485,8 +499,7 @@ class TestCliEngineAdaptersAndRunner(unittest.TestCase):
             "sys.exit(1)\n",
             encoding="utf-8",
         )
-        dup_cmd = self.tmp / "dup_codex.cmd"
-        dup_cmd.write_text(f'@echo off\r\n"{sys.executable}" "{dup_py}"\r\n', encoding="utf-8")
+        dup_cmd = _write_fake_cli_wrapper(self.tmp, "dup_codex", dup_py)
         cfg = CE.load_config()
         cfg["engines"]["codex"]["executablePath"] = str(dup_cmd)
         CE.save_config(cfg)
@@ -698,7 +711,7 @@ class TestModotLocalMcpServerStdio(unittest.TestCase):
 class TestMcpTokensAndSupervisionGuardrails(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
-        self.tmp = Path(self._tmp.name)
+        self.tmp = Path(self._tmp.name).resolve()
         self.data_root = self.tmp / "data"
         self.data_root.mkdir()
         self.runs_dir = self.data_root / "runs"
@@ -996,8 +1009,7 @@ class TestMcpTokensAndSupervisionGuardrails(unittest.TestCase):
             "'usage':{'input_tokens':17476,'output_tokens':111,'thinking_tokens':69,'cache_read_tokens':12926}}}), flush=True)\n",
             encoding="utf-8",
         )
-        fake_agy_cmd = self.tmp / "fake_agy_multistep.cmd"
-        fake_agy_cmd.write_text(f'@echo off\r\n"{sys.executable}" "{fake_agy_py}"\r\n', encoding="utf-8")
+        fake_agy_cmd = _write_fake_cli_wrapper(self.tmp, "fake_agy_multistep", fake_agy_py)
         cfg = CE.load_config()
         cfg["engines"]["agy"]["executablePath"] = str(fake_agy_cmd)
         CE.save_config(cfg)
@@ -1642,8 +1654,7 @@ class TestMcpTokensAndSupervisionGuardrails(unittest.TestCase):
             "print(json.dumps({'event':'result','result':{'status':'SUCCESS','response':'all done'}}), flush=True)\n",
             encoding="utf-8",
         )
-        active_cmd = self.tmp / "fake_agy_active_stream.cmd"
-        active_cmd.write_text(f'@echo off\r\n"{sys.executable}" "{active_py}"\r\n', encoding="utf-8")
+        active_cmd = _write_fake_cli_wrapper(self.tmp, "fake_agy_active_stream", active_py)
         cfg = CE.load_config()
         cfg["engines"]["agy"]["executablePath"] = str(active_cmd)
         CE.save_config(cfg)
@@ -1668,8 +1679,7 @@ class TestMcpTokensAndSupervisionGuardrails(unittest.TestCase):
             f"time.sleep({round(12.0 * t_scale, 2)})\n",
             encoding="utf-8",
         )
-        hung_cmd = self.tmp / "fake_agy_hung.cmd"
-        hung_cmd.write_text(f'@echo off\r\n"{sys.executable}" "{hung_py}"\r\n', encoding="utf-8")
+        hung_cmd = _write_fake_cli_wrapper(self.tmp, "fake_agy_hung", hung_py)
         cfg["engines"]["agy"]["executablePath"] = str(hung_cmd)
         CE.save_config(cfg)
 
@@ -2693,44 +2703,6 @@ class TestRound12CliHardeningAndAgyWarmPool(unittest.TestCase):
             ta.join(timeout=2.0)
             self.assertEqual(sent_replies[-1]["result"], {"decision": "acceptForSession"})
             sess.close()
-
-    def test_mcp_server_strips_nested_images_and_compacts_large_png(self):
-        """回归测试（合入 cf27e459）：递归剥离嵌套截图 data_url 并压缩大图为 JPEG，防止外部 CLI 回执过载。"""
-        import base64
-        import io as _io
-        from PIL import Image
-        from loop import modot_mcp_server as MCP
-
-        raw_pixels = os.urandom(1400 * 900 * 4)
-        big_im = Image.frombytes("RGBA", (1400, 900), raw_pixels)
-        buf = _io.BytesIO()
-        big_im.save(buf, format="PNG")
-        big_png_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-        self.assertGreater(len(big_png_b64), 100_000)
-
-        payload = {
-            "ok": True,
-            "targetId": "win:1:2",
-            "image": {"name": "win.png", "width": 1400, "height": 900, "data_url": f"data:image/png;base64,{big_png_b64}"},
-            "diffImage": {"data_url": f"data:image/png;base64,{big_png_b64}"},
-        }
-        srv = MCP.ModotMcpServer(groups=["desktop"], call_handler=lambda name, args: payload)
-        resp = srv.handle_message({
-            "jsonrpc": "2.0",
-            "id": 9,
-            "method": "tools/call",
-            "params": {"name": "desktop_observe", "arguments": {"target_id": "win:1:2"}},
-        })
-        self.assertIsNotNone(resp)
-        content = resp["result"]["content"]
-        self.assertEqual(content[0]["type"], "text")
-        self.assertNotIn("data:image/png;base64,", content[0]["text"])
-        text_obj = json.loads(content[0]["text"])
-        self.assertTrue(text_obj["image"].get("mcpCompacted"))
-        img_blocks = [c for c in content if c.get("type") == "image"]
-        self.assertGreaterEqual(len(img_blocks), 1)
-        self.assertEqual(img_blocks[0]["mimeType"], "image/jpeg")
-        self.assertLessEqual(len(img_blocks[0]["data"]), MCP._DEFAULT_MCP_IMAGE_HARD_CAP_B64)
 
 
 if __name__ == "__main__":

@@ -1078,9 +1078,7 @@ def _workspace_runtime_route(w, op, method, b):
             return 200, _wb().launch(w, b["argv"])
         if b.get("confirm") is not True:
             raise _wb().Problem("confirmation", "交互终端按用户权限执行，请明确创建", 400)
-        argv = b.get("argv") or (
-            [os.environ.get("COMSPEC", "cmd.exe")] if os.name == "nt" else ["/bin/sh"]
-        )
+        argv = b.get("argv") or _wb()._default_terminal()
         if "conversationId" in b:
             return 200, _side_terminal(w, argv, b["conversationId"])
         return 200, _wb().launch(w, argv, "terminal")

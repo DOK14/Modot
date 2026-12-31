@@ -26,6 +26,7 @@ if os.name == "nt":
     import msvcrt
 
 from .. import workbench as W
+from ..platform.process import kill_process_tree
 from .common import IS_WINDOWS, _CREATE_NO_WINDOW
 
 _WS_SNAP_IGNORE_DIRS = {
@@ -1806,20 +1807,4 @@ def collect_worktree_diff(
     }
 
 
-def _kill_process_tree(proc: subprocess.Popen) -> None:
-    if proc.poll() is not None:
-        return
-    if IS_WINDOWS:
-        try:
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                capture_output=True, timeout=3.0, creationflags=_CREATE_NO_WINDOW,
-            )
-        except Exception:
-            pass
-    try:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=1.5)
-    except Exception:
-        pass
+_kill_process_tree = kill_process_tree

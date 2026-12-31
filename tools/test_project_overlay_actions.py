@@ -1,5 +1,6 @@
 """Exercise the project editor, scoped search, terminal, and test runner on the same task view."""
 import os
+import sys
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -11,8 +12,8 @@ from loop.windows_paths import io_path
 from tools import test_checkout_permissions as fixtures
 
 
-@unittest.skipUnless(os.name == 'nt' and (Path(os.environ.get('WINDIR',''))/'System32/dokan2.dll').is_file(),
-                     'uses a real Dokan 2 mount and Windows AppContainer')
+@unittest.skipUnless(os.name == 'posix' or (Path(os.environ.get('WINDIR',''))/'System32/dokan2.dll').is_file(),
+                     'requires a project mount driver')
 class OverlayActions(unittest.TestCase):
     def setUp(self):
         self.case = fixtures.CheckoutPermissions('test_open_existing_project_in_each_preset')
@@ -47,7 +48,8 @@ class OverlayActions(unittest.TestCase):
             self.assertFalse((self.folder/'.harness-check').exists())
 
     def test_terminal_child_reads_a_mapped_path_in_a_long_chinese_project(self):
-        folder = self.case.root / ("项目目录" * 36) / ("代码检出" * 32)
+        folder = (self.case.root / ("项目目录" * 36) / ("代码检出" * 32) if os.name == "nt" else
+                  self.case.root.joinpath(*["项目目录" * 16] * 4))
         self.assertGreater(len(str(folder)), 260)
         io_path(folder).mkdir(parents=True)
         source = folder / "待修改.txt"
@@ -76,7 +78,8 @@ class OverlayActions(unittest.TestCase):
             )
             result = project_shell.run(root, self.case.rid, ['python', '-c', command, str(source)], timeout=30)
             self.assertEqual(result.get("exitCode"), 0, result)
-            self.assertEqual(result.get("isolation"), "appcontainer-project-overlay", result)
+            backend = "appcontainer" if os.name == "nt" else "seatbelt" if sys.platform == "darwin" else "bubblewrap"
+            self.assertEqual(result.get("isolation"), backend + "-project-overlay", result)
             self.assertIn("LONG_TERMINAL_CHILD_OK", result["output"])
             self.assertEqual(io_path(source).read_text(encoding="utf8"), "original")
             outcome = views.settle(thread, run["runId"], "success")

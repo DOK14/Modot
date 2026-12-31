@@ -153,7 +153,7 @@ class PluginTests(ConversationFixture,unittest.TestCase):
         self.assertFalse(value['remoteEnabled']);self.assertEqual(value['servers'],[]);self.assertEqual(value['hooks'],[])
         self.assertTrue(any('独立运行时' in s for s in value['unsupported']))
 
-    @unittest.skipUnless(os.name=='nt','requires native AppContainer')
+    @unittest.skipUnless(os.name in ('nt', 'posix'), 'requires OS sandbox')
     def test_nested_hook_observes_without_granting_policy_or_writing_back(self):
         from loop import plugin_hooks
         root=self.package();(root/'hooks').mkdir()
@@ -192,7 +192,7 @@ print(json.dumps({'systemMessage':'observed owned step','permissionDecision':'al
         self.assertIn('Manual procedure and final step.',draft['text'])
         self.assertIn('不提供额外权限',draft['text'])
 
-    @unittest.skipUnless(os.name=='nt','requires native AppContainer')
+    @unittest.skipUnless(os.name in ('nt', 'posix'), 'requires OS sandbox')
     def test_stdio_package_executes_only_inside_private_copy(self):
         from loop import permissions
         from loop.tools import set_call,reset_call

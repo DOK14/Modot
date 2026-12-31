@@ -4,7 +4,7 @@
 
 require('./stdio-guard.cjs')()
 const { app, BrowserWindow, shell, Menu, session, systemPreferences } = require('electron')
-const { spawn } = require('child_process')
+const { spawn, execFileSync } = require('child_process')
 const os = require('os')
 const path = require('path')
 const fs = require('fs')
@@ -25,6 +25,12 @@ function resolveAppUserModelId() {
 }
 if (process.platform === 'win32' && typeof app.setAppUserModelId === 'function') app.setAppUserModelId(resolveAppUserModelId())
 if (process.env.HARNESS_USER_DATA) app.setPath('userData',path.resolve(process.env.HARNESS_USER_DATA))
+// Mac 源码启动时把会话、模型和密钥放进用户配置目录，更新源码时继续使用。
+if (process.platform === 'darwin' && !app.isPackaged) {
+  process.env.HARNESS_DATA ||= dataDir()
+  process.env.HARNESS_MODELS ||= path.join(process.env.HARNESS_DATA, 'models.json')
+  process.env.HARNESS_CREDS ||= path.join(process.env.HARNESS_DATA, 'credentials.env')
+}
 if (app.isPackaged && !app.requestSingleInstanceLock()) {
   app.quit()
   return
@@ -66,7 +72,14 @@ function childEnv() {
     env.PYTHONNOUSERSITE = "1"
     env.PYTHONUTF8 = "1"
     env.PYTHONIOENCODING = "utf-8"
-    env.HARNESS_GIT = path.join(process.resourcesPath, "app.asar.unpacked", "git", "cmd", "git.exe")
+    if (process.platform === 'darwin' || process.platform === 'linux') {
+      // Finder does not inherit the build shell's PATH. Use the system Git
+      // checked at build time and keep worker bytecode out of the signed app.
+      env.HARNESS_GIT = '/usr/bin/git'
+      env.PYTHONDONTWRITEBYTECODE = '1'
+    } else {
+      env.HARNESS_GIT = path.join(process.resourcesPath, "app.asar.unpacked", "git", "cmd", "git.exe")
+    }
   }
   env.HARNESS_ATLAS_NODE = process.execPath
   env.HARNESS_ATLAS_NODE_MODE = 'electron'
@@ -123,10 +136,60 @@ function pyStderrTail(maxLines = 4, maxChars = 360) {
   const joined = pyStderrLines.slice(-maxLines).join(' | ').trim()
   return joined.length > maxChars ? joined.slice(-maxChars) : joined
 }
-// pid 由 native-language-client.cjs 启动工作间语言服务后传入。控制器通过 stdin 收到登记
-// 请求，核对进程的父级并纳入退出时回收的进程树。true 表示请求已写入控制管道。
-function attachOwnedChild(pid) {
-  if (process.platform !== 'win32' || !Number.isInteger(pid) || pid <= 0) return false
+
+// pid 由 native-language-client.cjs 启动工作间语言服务后传入。Windows 经控制器纳入 Job 进程树，
+// POSIX 在主进程映射中登记并在子进程退出/关闭时及时移除；退出清理时仅对仍存活且属于本进程的子进程回收，
+// 避免误杀已被 OS 复用的 PID 或非进程组首进程。
+const posixOwnedChildren = new Map()
+function isPosixDirectChild(pid) {
+  if (process.platform === 'win32' || !Number.isInteger(pid) || pid <= 0) return false
+  try {
+    const out = execFileSync('/bin/ps', ['-o', 'ppid=', '-p', String(pid)], {
+      encoding: 'utf8',
+      timeout: 800,
+    })
+    return Number(String(out || '').trim()) === process.pid
+  } catch {
+    return false
+  }
+}
+function reapPosixOwnedChildren() {
+  if (process.platform === 'win32') return
+  for (const [pid, entry] of posixOwnedChildren) {
+    const child = entry && entry.child
+    if (child) {
+      if (child.exitCode !== null || child.signalCode !== null) continue
+      if (entry.isGroupLeader) {
+        try { process.kill(-pid, 'SIGKILL') } catch {}
+      }
+      try { child.kill('SIGKILL') } catch {}
+    } else if (isPosixDirectChild(pid)) {
+      if (entry && entry.isGroupLeader) {
+        try { process.kill(-pid, 'SIGKILL') } catch {}
+      }
+      try { process.kill(pid, 'SIGKILL') } catch {}
+    }
+  }
+  posixOwnedChildren.clear()
+}
+function attachOwnedChild(pid, child = null) {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  if (process.platform !== 'win32') {
+    if (child && (child.exitCode !== null || child.signalCode !== null)) return false
+    const entry = {
+      child: child || null,
+      isGroupLeader: Boolean(child && child._modotDetachedGroup),
+    }
+    posixOwnedChildren.set(pid, entry)
+    if (child && typeof child.once === 'function') {
+      const remove = () => {
+        if (posixOwnedChildren.get(pid) === entry) posixOwnedChildren.delete(pid)
+      }
+      child.once('exit', remove)
+      child.once('close', remove)
+    }
+    return true
+  }
   if (!pyProc || pyExit !== null || !pyProc.stdin || pyProc.stdin.destroyed || !pyProc.stdin.writable) return false
   try {
     pyProc.stdin.write(`attach ${pid}\n`)
@@ -205,6 +268,7 @@ const bridge = require('./bridge-v2.cjs')({getWindow:()=>win,port:PORT,readToken
   closeBehavior:lifecycle.closeBehavior,displayLanguage:lifecycle.displayLanguage,interfaceZoom:lifecycle.interfaceZoom,chromeTheme:lifecycle.chromeTheme,
   appUpdate: command => appUpdater.handleCommand(command)})
 if (app.isPackaged) app.on('second-instance', lifecycle.show)
+if (process.platform === 'darwin') app.on('activate', lifecycle.show)
 
 // ★ 这个应用只访问 127.0.0.1，不该走系统代理。
 //   实测环境里有 http_proxy，连本地端口都被转发（curl 直连 8788 返回 502 Bad Gateway），
@@ -224,7 +288,11 @@ function startPython() {
   //   现在：只在显式设了 HARNESS_POLICY 时才传（那是"这次就要这一档"的意思），
   //   否则让服务端读保存的档位。
   const entry = compiledCore ? ['owned-process'] : ['bin/owned-process.py']
-  const pythonArgs = compiledCore ? [] : (pyInfo.args.includes('-I') ? [...pyInfo.args] : [...pyInfo.args, '-I'])
+  const pythonArgs = compiledCore ? [] : [...pyInfo.args]
+  if (!compiledCore) {
+    if (!pythonArgs.includes('-I')) pythonArgs.push('-I')
+    if (!pythonArgs.includes('-B')) pythonArgs.push('-B')
+  }
   const args = [...entry, '--server', '--port', String(PORT)]
   if (Number.isInteger(process.pid) && process.pid > 0) args.push('--owner-pid', String(process.pid))
   pyExit = null
@@ -298,6 +366,12 @@ function waitReady(done, tries = 80) {
   })
 }
 
+function sameLocalPath(left, right) {
+  const a = path.resolve(left)
+  const b = path.resolve(right)
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
+}
+
 // 先用真实数据根的令牌探测端口。HTTP 200 之外还要求 API 协议、客户端契约和数据根相符；
 // 使用编译后端时再核对程序根。done 只回报一次，便于启动与重连共用。
 function probeExisting(done) {
@@ -312,13 +386,32 @@ function probeExisting(done) {
         const b = JSON.parse(raw)
         const expected = app.isPackaged ? dataDir() : (process.env.HARNESS_DATA || ROOT)
         finish(res.statusCode === 200 && b.protocol === 1 && b.agentFirstClient === 2 && !!b.instance &&
-          path.resolve(b.paths.data).toLowerCase() === path.resolve(expected).toLowerCase() &&
-          (!compiledCore || path.resolve(b.paths.app).toLowerCase() === appDir().toLowerCase()))
+          sameLocalPath(b.paths.data, expected) &&
+          (!compiledCore || sameLocalPath(b.paths.app, appDir())))
       } catch { finish(false) }
     })
   })
   req.on('error', () => finish(false))
   req.on('timeout', () => { req.destroy(); finish(false) })
+}
+
+function ensureMacRegularDock() {
+  if (process.platform !== 'darwin') return
+  if (process.env.HARNESS_START_HIDDEN === '1' || process.env.HARNESS_TEST_ROOT) return
+  try {
+    if (typeof app.setActivationPolicy === 'function') app.setActivationPolicy('regular')
+  } catch {}
+  try {
+    if (app.dock && typeof app.dock.show === 'function') void Promise.resolve(app.dock.show()).catch(() => {})
+  } catch {}
+}
+
+function resolveProductName() {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'))
+    if (typeof pkg.productName === 'string' && pkg.productName.trim()) return pkg.productName.trim()
+  } catch {}
+  return (typeof app.getName === 'function' && app.getName()) || 'Modot'
 }
 
 // 创建加载新版渲染器与隔离预加载脚本的主窗口，关闭设置交给 `lifecycle-v2.cjs`。
@@ -334,15 +427,16 @@ function createWindow() {
     width: 1260, height: 830,
     minWidth: 700, minHeight: 620,
     backgroundColor: themeChrome.bg,
-    title: 'Modot',
+    title: resolveProductName(),
     icon: path.join(__dirname, 'icons', 'modot.png'),
     // ★ 边框内化（2026-10-28 用户：「Windows 自带的边框太丑了，能像 Codex 那样内化吗」）。
     //   系统标题栏和菜单栏整个去掉，最小化/最大化/关闭变成**页面右上角的小图标**，
     //   颜色跟我们的界面走 —— 那条紫色系统栏和 File/Edit 菜单都没有了。
     // ★ 为什么不用 frame:false + 自绘按钮：那要开一条 IPC 让页面调窗口动作，
     //   而我们刻意保持 sandbox:true、页面里没有 Node —— 不为三个按钮开那个口。
-    titleBarStyle: 'hidden',
-    titleBarOverlay: { color: themeChrome.overlay, symbolColor: themeChrome.symbol, height: Math.floor(34 * zoomFactor) },
+    titleBarStyle: process.platform === 'darwin' ? 'default' : 'hidden',
+    titleBarOverlay: process.platform === 'darwin' ? false
+      : { color: themeChrome.overlay, symbolColor: themeChrome.symbol, height: Math.floor(34 * zoomFactor) },
     autoHideMenuBar: true,
     show: false,
     webPreferences: {
@@ -372,9 +466,59 @@ function createWindow() {
   win.on('restore', wakeFromEfficiency)
   win.on('show', wakeFromEfficiency)
   win.on('focus', wakeFromEfficiency)
-  // 菜单栏**彻底去掉**（不是 Alt 还能叫出来的那种隐藏）：
-  //   它是系统外观的一部分，留着就等于边框只内化了一半。
-  Menu.setApplicationMenu(null)
+  if (process.platform === 'darwin') {
+    // macOS 需要应用菜单承接 Cmd+C/V/X/Z/Q；将 Cmd+A 路由到 scopedSelectAll，避免整页误选。
+    const english = lifecycle.displayLanguage().locale === 'en'
+    Menu.setApplicationMenu(Menu.buildFromTemplate([
+      {
+        label: app.getName() || 'Modot',
+        submenu: [
+          { role: 'about' },
+          { type: 'separator' },
+          { role: 'services' },
+          { type: 'separator' },
+          { role: 'hide' },
+          { role: 'hideOthers' },
+          { role: 'unhide' },
+          { type: 'separator' },
+          { role: 'quit' },
+        ],
+      },
+      {
+        label: english ? 'Edit' : '编辑',
+        submenu: [
+          { role: 'undo' },
+          { role: 'redo' },
+          { type: 'separator' },
+          { role: 'cut' },
+          { role: 'copy' },
+          { role: 'paste' },
+          { role: 'pasteAndMatchStyle' },
+          { role: 'delete' },
+          {
+            label: english ? 'Select All' : '全选',
+            accelerator: 'CmdOrCtrl+A',
+            click: () => {
+              if (win && !win.isDestroyed()) win.webContents.send('workbench:select-all', 'application-menu')
+            },
+          },
+        ],
+      },
+      {
+        label: english ? 'Window' : '窗口',
+        submenu: [
+          { role: 'minimize' },
+          { role: 'zoom' },
+          { type: 'separator' },
+          { role: 'close' },
+        ],
+      },
+    ]))
+  } else {
+    // 菜单栏**彻底去掉**（不是 Alt 还能叫出来的那种隐藏）：
+    //   它是系统外观的一部分，留着就等于边框只内化了一半。
+    Menu.setApplicationMenu(null)
+  }
   // 由 Electron 执行系统编辑命令，输入栏、正文和工作间沿用原生选区。
   win.webContents.on('context-menu', (_event, { isEditable, mediaType, editFlags, frame, menuSourceType }) => {
     if (!isEditable && (mediaType !== 'none' || !(editFlags.canCopy || editFlags.canSelectAll))) return
@@ -387,7 +531,7 @@ function createWindow() {
           label: english ? 'Select All' : '全选',
           enabled: editFlags.canSelectAll,
           click: () => {
-            if (!win.isDestroyed()) win.webContents.send('workbench:select-all')
+            if (!win.isDestroyed()) win.webContents.send('workbench:select-all', 'context-menu')
           },
         }
     const actions = isEditable ? [
@@ -402,7 +546,12 @@ function createWindow() {
     ] : [copy, selectAll]
     Menu.buildFromTemplate(actions).popup({ window: win, frame: frame ?? undefined, sourceType: menuSourceType })
   })
-  win.once('ready-to-show', () => { if(process.env.HARNESS_START_HIDDEN!=='1')win.show() })
+  win.once('ready-to-show', () => {
+    if (process.env.HARNESS_START_HIDDEN !== '1') {
+      ensureMacRegularDock()
+      win.show()
+    }
+  })
   // ★ 启动期的问题要带进页面。只打在主进程日志里，用户看不到 ——
   //   而"输入发不出去"当时的真相就是：服务没起，页面上一个字都不说。
   const query = { port: String(PORT) }
@@ -448,7 +597,7 @@ function createWindow() {
       const u = new URL(url)
       const target = require("url").fileURLToPath(u)
       const allowed = [path.join(__dirname,"renderer-v2","dist","index.html")]
-      if(u.protocol!=="file:" || u.host || !allowed.some(p => path.resolve(p).toLowerCase() === path.resolve(target).toLowerCase())) event.preventDefault()
+      if(u.protocol!=="file:" || u.host || !allowed.some(p => sameLocalPath(p, target))) event.preventDefault()
     } catch {event.preventDefault()}
   })
 }
@@ -540,6 +689,7 @@ function installMediaPermissionHandlers() {
 }
 
 app.whenReady().then(() => {
+  ensureMacRegularDock()
   installMediaPermissionHandlers()
   appUpdater.scheduleStartupCheck()
   if (compiledCore && (!process.env.HARNESS_DATA || !process.env.HARNESS_USER_DATA)) {
@@ -566,7 +716,7 @@ app.whenReady().then(() => {
       //   （实测：系统 PATH 里 python 是应用商店的空壳、py -3 只有 3.7。）
       //   说清"缺什么、怎么办"，别让人对着空界面猜。
       bootError = app.isPackaged ? '内嵌 Python 缺失或不可运行，请核对发行包完整性。' : '找不到能用的 Python（需要 3.10 或更高）。'
-        + ' 这台机器上的 python 是应用商店的执行别名，py -3 只有 3.7。'
+        + (process.platform === 'win32' ? ' 这台机器上的 python 是应用商店的执行别名，py -3 只有 3.7。' : ' 请检查 python3 或 HARNESS_PYTHON。')
         + ' 办法：在 desktop/python-path.txt 里写一行真实解释器的绝对路径。'
       log('没有可用的 Python')
       createWindow()
@@ -632,6 +782,7 @@ app.on('before-quit', event => {
           owned.once('exit', () => { clearTimeout(timeout); resolve() })
         })
       }
+      reapPosixOwnedChildren()
       lifecycle?.dispose()
       appUpdater?.dispose()
       cleanupDone = true

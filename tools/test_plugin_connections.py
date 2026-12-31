@@ -5,6 +5,8 @@ import hashlib
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 import json
 import os
+import subprocess
+import sys
 import threading
 import time
 from urllib.error import HTTPError
@@ -17,13 +19,18 @@ from loop.tools import set_call,reset_call,set_stop
 from tools import test_plugin_packages as fixtures
 
 
-@unittest.skipUnless(os.name=='nt','uses native Windows DPAPI')
+@unittest.skipUnless(sys.platform in ('win32','darwin'),'uses native Windows DPAPI or macOS Keychain')
 class Connections(fixtures.ConversationFixture,unittest.TestCase):
     package=fixtures.PluginTests.package
     installed=fixtures.PluginTests.installed
 
     def setUp(self):
         super().setUp()
+        if sys.platform=='darwin':
+            account=C._darwin_account().decode('ascii')
+            self.addCleanup(lambda a=account: subprocess.run(
+                ['/usr/bin/security','delete-generic-password','-s','Modot.PluginVault','-a',a],
+                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=False))
         self.calls=[];self.exchanges=[]
         self.scopes=[];self.token_scope=None
         self.github_installations=[];self.github_repositories={};self.github_queries=[]

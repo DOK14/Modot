@@ -1034,13 +1034,28 @@ class HostDesktopBackend(DesktopBackend):
         self.close()
 
 
+# ─────────────────────────── 2b. macOS 原生 Swift 桌面后端（M4.1/M4.2） ───────────────────────────
+
+from .platform.mac_desktop_backend import (
+    _ElectronMacBridge,
+    _MacHelperSession,
+    MacHostDesktopBackend as _MacHostDesktopBackendImpl,
+)
+
+
+class MacHostDesktopBackend(_MacHostDesktopBackendImpl, DesktopBackend):
+    """macOS 外置应用窗口后端（继承 DesktopBackend 统一接口并委托 loop.platform.mac_desktop_backend）。"""
+
+
 # ─────────────────────────── 3. 全局可插拔后端注册表 ───────────────────────────
 
 _BACKENDS_LOCK = threading.Lock()
 _BUILTIN_BROWSER = BuiltinBrowserCdpBackend()
 _HOST_DESKTOP = HostDesktopBackend()
+_MAC_HOST_DESKTOP = MacHostDesktopBackend()
 _EXTRA_BACKENDS: dict[str, DesktopBackend] = {}
 atexit.register(_HOST_DESKTOP.close)
+atexit.register(_MAC_HOST_DESKTOP.close)
 
 
 def register_backend(name: str, backend: DesktopBackend) -> None:
@@ -1054,8 +1069,14 @@ def unregister_backend(name: str) -> DesktopBackend | None:
         return _EXTRA_BACKENDS.pop(str(name), None)
 
 
-def host_backend() -> HostDesktopBackend:
+def host_backend() -> DesktopBackend:
+    if sys.platform == "darwin":
+        return _MAC_HOST_DESKTOP
     return _HOST_DESKTOP
+
+
+def mac_host_backend() -> MacHostDesktopBackend:
+    return _MAC_HOST_DESKTOP
 
 
 def browser_backend() -> BuiltinBrowserCdpBackend:
@@ -1065,7 +1086,7 @@ def browser_backend() -> BuiltinBrowserCdpBackend:
 def all_backends() -> list[DesktopBackend]:
     with _BACKENDS_LOCK:
         extras = list(_EXTRA_BACKENDS.values())
-    return [_BUILTIN_BROWSER, *extras, _HOST_DESKTOP]
+    return [_BUILTIN_BROWSER, *extras, _HOST_DESKTOP, _MAC_HOST_DESKTOP]
 
 
 def resolve_backend(target_id: str) -> DesktopBackend | None:

@@ -1130,10 +1130,12 @@ async function runTests() {
     assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(cssText), false, "voice-dictation.css must contain ZERO hardcoded hex colors");
     assert.equal(/\b(?:rgba?|hsla?)\s*\(/i.test(cssText), false, "voice-dictation.css must contain ZERO hardcoded rgb/hsl colors");
 
-    // Settings.tsx mounts VoiceSttSettings and stays <= 1590 lines
+    // Settings.tsx mounts VoiceSttSettings and stays within its line-limit baseline
     const settingsSrc = fs.readFileSync(path.join(RENDERER_SRC, "Settings.tsx"), "utf8");
+    const lineBaseline = JSON.parse(fs.readFileSync(path.join(ROOT, "tools", "line_limit_baseline.json"), "utf8"));
+    const maxSettingsLines = Number(lineBaseline?.grandfathered?.["desktop/renderer-v2/src/Settings.tsx"]) || 1590;
     assert.ok(settingsSrc.includes("VoiceSttSettings"), "Settings.tsx must mount VoiceSttSettings");
-    assert.ok(settingsSrc.split(/\r?\n/).length <= 1590, "Settings.tsx must stay <= 1590 lines");
+    assert.ok(settingsSrc.split(/\r?\n/).length <= maxSettingsLines, `Settings.tsx must stay <= ${maxSettingsLines} lines`);
   }
 
   console.log("Local-first Voice Dictation UX & Settings suite: ALL PASSED");

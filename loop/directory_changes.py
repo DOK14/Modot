@@ -10,6 +10,7 @@ from ctypes import wintypes as T
 import os
 from pathlib import Path
 import struct
+import sys
 
 from .directory_generation import _owner
 
@@ -62,6 +63,17 @@ def source_generation(path, *, projection=None):
 
 
 def _observe(path, cursor, *, source_only, projection=None, with_actions=False):
+    if sys.platform == 'darwin':
+        from . import darwin_fsevents
+        return _owner.submit(
+            darwin_fsevents.observe,
+            path,
+            cursor,
+            source_only=source_only,
+            projection=projection,
+            with_actions=with_actions,
+            projector=_projected_generation,
+        ).result()
     if os.name != 'nt' or Path(path).drive.startswith('\\\\'):
         return None, None
     return _owner.submit(_changes, path, cursor, source_only, projection, with_actions).result()

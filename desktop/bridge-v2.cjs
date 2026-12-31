@@ -5,9 +5,9 @@
 const { ipcMain, dialog, shell, app, systemPreferences } = require("electron");
 const os = require("node:os");
 const path = require("node:path");
+const { fileURLToPath } = require("node:url");
 const fs = require("node:fs");
 const http = require("node:http");
-const { fileURLToPath } = require("node:url");
 
 function sameLocalPath(a, b) {
   const left = path.resolve(a);
@@ -278,7 +278,32 @@ module.exports = function install({
     return request(data);
   });
   const languages = require('./workroom-language.cjs')(request, dataRoot, { attachOwnedChild });
-  const desktopMonitor = require('./desktop-monitor.cjs')({ getWindow, displayLanguage, request });
+  const createUnavailableMacDesktopHost = () => ({
+    available: () => false,
+    status: () => ({
+      ok: false,
+      available: false,
+      platform: process.platform,
+      hostPid: process.pid,
+      hostMode: 'unavailable',
+      addonPath: null,
+      error: 'non_darwin',
+    }),
+    call: async () => ({ ok: false, errorCode: 'unsupported_platform', error: '仅 macOS 支持原生桌面桥接。' }),
+    captureFrame: async () => ({ ok: false, errorCode: 'unsupported_platform', error: '仅 macOS 支持原生桌面桥接。' }),
+    stopStream: async () => ({ ok: true, skipped: true }),
+    configureNonActivatingPanel: async () => ({ ok: false, skipped: true }),
+    monitorPanelSync: async () => ({ ok: false, skipped: true }),
+    monitorPanelSample: async () => ({ ok: false, skipped: true }),
+    monitorPanelHide: async () => ({ ok: true, skipped: true }),
+    monitorPanelStatus: async () => ({ ok: false, skipped: true }),
+    parseMacTarget: () => null,
+    shutdown() {},
+  });
+  const macDesktopHost = process.platform === 'darwin'
+    ? require('./mac-desktop-host.cjs')({ packageRoot })
+    : createUnavailableMacDesktopHost();
+  const desktopMonitor = require('./desktop-monitor.cjs')({ getWindow, displayLanguage, request, macDesktopHost });
   ipcMain.handle('workbench:desktop-monitor', (event, body) => {
     origin(event);
     return desktopMonitor.command(body);
@@ -293,7 +318,7 @@ module.exports = function install({
     return prepareGitHub();
   });
   const githubViews=path.join(dataRoot,'runs','workbench','github-views');
-  const browser=require('./browser-view.cjs')({getWindow,displayLanguage,publishGitHub:(id,value)=>{
+  const browser=require('./browser-view.cjs')({getWindow,displayLanguage,macDesktopHost,publishGitHub:(id,value)=>{
     const file=path.join(githubViews,id+'.json');
     if(value===null){try{fs.unlinkSync(file);}catch{}return;}
     const temporary=file+'.tmp';
@@ -376,6 +401,9 @@ module.exports = function install({
       else if(req.url==='/cdp/observe')out=await browser.cdpObserve(body.id,body);
       else if(req.url==='/cdp/act')out=await browser.cdpAct(body.id,body);
       else if(req.url==='/cdp/focus'&&typeof browser.cdpFocus==='function')out=await browser.cdpFocus(body.id,body);
+      else if(req.url==='/mac-desktop/status')out=macDesktopHost.status();
+      else if(req.url==='/mac-desktop/call')out=await macDesktopHost.call(body.method||'',body.params||{});
+      else if(req.url==='/desktop-monitor/status')out={ok:true,...(typeof desktopMonitor.statusAsync==='function'?await desktopMonitor.statusAsync():desktopMonitor.status())};
       else{
         if(!res.headersSent&&!res.writableEnded){
           res.writeHead(404,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:false,error:'not_found'}));
@@ -408,6 +436,7 @@ module.exports = function install({
     }catch{}
   });
   const closeCdpBridge=()=>{
+    try{macDesktopHost.shutdown();}catch{}
     try{cdpServer.close();}catch{}
     try{if(fs.existsSync(cdpBridgeFile))fs.unlinkSync(cdpBridgeFile);}catch{}
   };
@@ -785,6 +814,62 @@ module.exports = function install({
     if(!executable)return {cancelled:true};
     // A native picker can remain open while paths change; validate again before launch.
     return externalEditor.open(executable,target(),args.line,base);
+  });
+  // macOS 本地 .app 原子更新与旧版 Modot-local-* 目录清理
+  let macUpdater = null;
+  const getMacUpdater = () => {
+    if (process.platform !== "darwin") return null;
+    if (!macUpdater) macUpdater = require("./mac-updater.cjs");
+    return macUpdater;
+  };
+  ipcMain.handle("workbench:mac-app-update", async (event, body) => {
+    origin(event);
+    const updater = getMacUpdater();
+    if (!updater) {
+      return { ok: false, errorCode: "unsupported_platform", error: "仅 macOS 支持本地 .app 更新操作。" };
+    }
+    const op = String(body?.operation || "status");
+    const userDataDir = typeof app.getPath === "function" ? app.getPath("userData") : dataRoot;
+    if (op === "status") {
+      return updater.getStatus({ userDataDir });
+    }
+    if (op === "cleanup-legacy") {
+      const cur = updater.findCurrentAppBundle();
+      return updater.cleanupLegacyApps({ currentApp: cur });
+    }
+    if (op === "install-local") {
+      let sourceApp = typeof body?.sourceApp === "string" && body.sourceApp.trim() ? body.sourceApp.trim() : "";
+      if (!sourceApp) {
+        const host = getWindow?.();
+        const appLabel = (typeof app.getName === "function" && app.getName()) || "Modot";
+        const picked = await dialog.showOpenDialog(host || undefined, {
+          title: `选择新版 ${appLabel}.app 更新包`,
+          defaultPath: path.join(os.homedir(), "Applications"),
+          properties: ["openFile"],
+          filters: [{ name: "macOS Application", extensions: ["app"] }],
+        });
+        if (picked.canceled || !picked.filePaths?.length) {
+          return { ok: false, cancelled: true };
+        }
+        sourceApp = picked.filePaths[0];
+      }
+      const res = updater.scheduleLocalUpdate({
+        sourceApp,
+        userDataDir,
+        allowSignatureChange: Boolean(body?.allowSignatureChange),
+        cleanupLegacy: body?.cleanupLegacy !== false,
+      });
+      if (res && res.errorCode === "signature_mismatch" && !res.sourceApp) {
+        res.sourceApp = sourceApp;
+      }
+      if (res.ok && res.restarting) {
+        setTimeout(() => {
+          try { app.quit(); } catch {}
+        }, 150);
+      }
+      return res;
+    }
+    return { ok: false, errorCode: "unknown_operation", error: `未知更新操作：${op}` };
   });
   // 本地登录回调允许回环 HTTP；远端保持 HTTPS，且 URL 不接受内嵌凭据和片段。
   ipcMain.handle('workbench:open-oauth',(event,value)=>{

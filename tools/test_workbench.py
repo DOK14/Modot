@@ -396,7 +396,9 @@ class WorkbenchTests(unittest.TestCase):
                 else None
             )
         )
-        self.assertEqual(result["process"]["exitCode"], 0)
+        self.assertEqual(result["process"]["exitCode"], 0, result)
+        if os.name == "posix":
+            self.assertEqual(r["isolation"], "seatbelt-task-copy" if sys.platform == "darwin" else "bubblewrap-task-copy")
         self.assertIn("CHECK_NATIVE_OK", result["text"])
         (self.project / "a.py").write_text("changed after check")
         self.assertNotEqual(result["process"]["revision"], W.current_revision(self.w))
@@ -429,7 +431,7 @@ class WorkbenchTests(unittest.TestCase):
             self.assertEqual(W.process_record(ident)["state"], "running")
             self.assertFalse((self.project / "finished").exists())
             (self.project / "started").unlink()
-            send('start "" /b ' + cmd)
+            send('start "" /b ' + cmd if os.name == "nt" else cmd.rstrip() + " &\r")
             self.wait(lambda: (self.project / "started").exists() and W.process_record(ident).get("atPrompt"))
             self.assertEqual(save()[1].get("code"), "writer_busy")
             self.assertEqual(target.read_text(), "old")

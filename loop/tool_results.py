@@ -7,6 +7,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from hashlib import sha256
 import json
+import signal
 
 # Shared by initial projection and later history pruning. These are recorded
 # facts, not acceptance decisions; reducing other payload must not erase them.
@@ -113,15 +114,46 @@ def _diagnostic_facts(diagnostics):
     return view
 
 
+_POSIX_SIGNAL_NAMES = {
+    1: "SIGHUP", 2: "SIGINT", 3: "SIGQUIT", 4: "SIGILL", 5: "SIGTRAP",
+    6: "SIGABRT", 8: "SIGFPE", 9: "SIGKILL", 10: "SIGBUS", 11: "SIGSEGV",
+    13: "SIGPIPE", 14: "SIGALRM", 15: "SIGTERM",
+}
+
+
+def _signal_name(code):
+    if type(code) is not int:
+        return None
+    sig = -code if code < 0 else (code - 128 if 128 < code < 192 else None)
+    if not sig:
+        return None
+    if sig in _POSIX_SIGNAL_NAMES:
+        return _POSIX_SIGNAL_NAMES[sig]
+    try:
+        return signal.Signals(sig).name
+    except ValueError:
+        return f"SIG{sig}"
+
+
 # `result` 是 `code_service.py` 或 `check_sessions.py` 的宿主回执，`args` 是 `tools.py` 交入的原工具参数。
 # 这里只生成模型读取视图，原回执保留在宿主。
 def command_summary(result):
     execution = result.get('execution') or {}
-    state = ((result.get('diagnostics') or {}).get('testReport') or {}).get('state')
+    diagnostics = result.get('diagnostics') or {}
+    state = (diagnostics.get('testReport') or {}).get('state')
+    code = execution.get('exitCode')
     if (execution.get('executed') and execution.get('state') in {'completed','failed'} and state == 'not_reported'
-            and execution.get('exitCode') is not None and not execution.get('timedOut') and not execution.get('cancelled')
+            and code is not None and not execution.get('timedOut') and not execution.get('cancelled')
             and (result.get('verification') or {}).get('status') not in {'stale','unknown','blocked'}):
-        return '命令退出码 ' + str(execution['exitCode']) + '。未报告测试用例。'
+        sig_name = _signal_name(code)
+        output_text = str(result.get('output') or result.get('tail') or '').strip()
+        has_diag = bool(diagnostics.get('outputFailure') or diagnostics.get('keyErrors')
+                        or diagnostics.get('environmentBlockers') or diagnostics.get('messages'))
+        if sig_name and not output_text and not has_diag:
+            isolation = (result.get('process') or {}).get('isolation') or ''
+            hint = '隔离沙箱或运行时启动阶段被系统拦截/中止' if isolation else '进程被系统信号异常中止'
+            return f'命令异常中止（退出码 {code} / 信号 {sig_name}）且无标准输出或错误日志，可能是{hint}，并非脚本业务断言失败。'
+        return '命令退出码 ' + str(code) + '。未报告测试用例。'
     return None
 
 
@@ -139,6 +171,12 @@ def check_receipt(result, args):
     if summary := command_summary(result):
         view['summary'] = summary
     if execution:
+        sig_name = _signal_name(execution.get('exitCode'))
+        output_text = str(result.get('output') or result.get('tail') or '').strip()
+        if sig_name and not output_text and not execution.get('timedOut') and not execution.get('cancelled'):
+            execution['signal'] = sig_name
+            if process.get('isolation'):
+                execution['sandboxAbortLikely'] = True
         view['execution']=execution
     if view.get('ok') is True or execution.get('executed') is True:
         view.pop('ok',None)

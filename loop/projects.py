@@ -487,18 +487,8 @@ def _attachment_uploaded_at(meta):
 
 
 def _is_historical_attachment(conversation_id, snap, resource):
-    if resource.get("kind") != "attachment":
-        return False
-    current_ids = current_message_attachment_ids(conversation_id)
-    if current_ids is not None:
-        return resource["id"] not in current_ids
-    if isinstance(resource.get("lastReadAt"), (int, float)):
-        return True
-    uploaded_at = resource.get("uploadedAt")
-    snap_at = snap.get("at") if isinstance(snap, dict) else None
-    if isinstance(uploaded_at, (int, float)) and isinstance(snap_at, (int, float)):
-        return uploaded_at < snap_at - 30
-    return False
+    from .task_selection import is_historical_attachment
+    return is_historical_attachment(current_message_attachment_ids(conversation_id), snap, resource)
 
 
 def _stamp_historical_attachment(result, resource):
@@ -560,6 +550,7 @@ def snapshot(ident, *, current_attachment_ids=None):
                 "path": r["path"],
                 "write": r["id"] == checkout_id or r.get("write", False),
                 "execute": r["id"] == checkout_id or r.get("execute", False),
+                **({"originResourceId": r["originResourceId"]} if r.get("originResourceId") else {}),
                 **({"mime": r["mime"]} if "mime" in r else {}),
                 **({"copiedFrom": r["copiedFrom"]} if "copiedFrom" in r else {}),
                 **({"storage": reference["storage"], "bytes": r["bytes"],
@@ -851,8 +842,14 @@ def active_code_id(thread, resource_id):
     return allocations.get(resource_id, resource_id)
 
 
+def resolve_subtask_resource_id(thread, resource_id):
+    from .task_selection import resolve_subtask_resource_id as _resolve
+    return _resolve(thread, resource_id, _scope)
+
+
 def _read_scope(conversation_id, resource_id):
     t = conversation(conversation_id)
+    resource_id = resolve_subtask_resource_id(t, resource_id)
     from .subtasks import validate_child
     validate_child(conversation_id, resource_id)
     selected_scope = _scope(t)
@@ -896,6 +893,7 @@ def _read_document(ident, item, locator, offset):
 def read_resource(conversation_id, resource_id, path=None, offset=0, *, confirm=False, line=None, video=None,
                   image_only=False, view=None, text_page=None, stopped=None, defer_video=False, max_bytes=None):
     t, snap, r, root = _read_scope(conversation_id, resource_id)
+    resource_id = r["id"]
     historical_attachment = _is_historical_attachment(conversation_id, snap, r)
     result = _read_resource_inner(
         t, snap, r, root, conversation_id, resource_id, path, offset,

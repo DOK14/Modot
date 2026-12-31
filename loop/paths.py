@@ -22,7 +22,10 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 from pathlib import Path
+
+from .platform.paths import user_cache_base, user_data_base
 
 # ★ 这两个是**只读一次**的：打包时由 Electron 主进程在 spawn 前注入，
 #   进程起来之后不会再变。测试要换根，就换个进程跑（那也更接近真实）。
@@ -50,8 +53,7 @@ def sandbox_lifecycle_root() -> Path:
     override = os.environ.get("HARNESS_SANDBOX_LIFECYCLE_ROOT")
     if override:
         return Path(override)
-    local = os.environ.get("LOCALAPPDATA")
-    return (Path(local) if local else Path.home() / "AppData" / "Local") / "Modot" / "SandboxLifecycle"
+    return user_data_base() / "Modot" / "SandboxLifecycle"
 
 
 def token_file() -> Path:

@@ -20,6 +20,7 @@ import { WorkFolderSettings } from "./NewFolderProject";
 import { AppUpdateSettings } from "./AppUpdateSettings";
 import { VoiceSttSettings } from "./VoiceSttSettings";
 import { CliEnginesSettings } from "./CliEnginesSettings";
+import { MacAppUpdateCard, MacDesktopPermissionsCard, sandboxDraftDescription } from "./MacSettingsCards";
 import { InterfaceZoomControl, type InterfaceZoom } from "./InterfaceZoom";
 import { Badge, Button, InlineAlert, UiDialog, type UiIconName } from "./ui";
 
@@ -85,6 +86,7 @@ const options = [
   ["general", "app-update", "版本与更新", "版本 更新 升级 检查更新 新版本 version update release"],
   ["general", "work-folders", "工作总目录", "文件夹 项目 会话 路径 保存 工作文件"],
   ["general", "voice-stt", "语音输入（STT）", "voice stt speech dictation mic 语音 听写 麦克风 离线模型 SenseVoice"],
+  ["general", "mac-app-update", "应用更新与旧版清理", "更新 升级 安装包 替换 旧版 Modot-local update"],
   ["appearance", "interface-mode", "界面模式", "正常模式 极简模式 低配电脑 性能 动画 绘制 interface mode normal minimal low-end performance animations"],
   ["appearance", "theme", "主题", "深色 浅色 颜色 跟随系统 高对比度 dark light"],
   ["appearance", "density", "紧凑密度", "密度 紧凑 舒适 间距 导航 compact density"],
@@ -103,7 +105,8 @@ const options = [
   ["models", "cache-metrics", "缓存命中率", "cache hit rate prefix stability savings 缓存 命中率 前缀 稳定性 节省"],
   ["engines", "cli-engines", "外部 CLI 引擎与 Local MCP", "AGY Codex WorkBuddy CodeBuddy CLI PATH MCP 额度 登录 会话挂接 团队分工 成本档位 岗位 调度"],
   ["permissions", "permission", "默认权限", "批准 审批 完全访问"],
-  ["permissions", "sandbox-draft", "默认开启沙箱草稿", "沙箱 草稿 dokan 隔离 暂存 sandbox draft"],
+  ["permissions", "sandbox-draft", "默认开启沙箱草稿", "沙箱 草稿 dokan macfuse fuse 隔离 暂存 sandbox draft"],
+  ["permissions", "macos-desktop-permissions", "macOS 外置桌面权限", "辅助功能 屏幕录制 桌面控制 accessibility screen recording macOS 一次授权"],
   ["permissions", "inherit-parent-permission", "跨项目派生会话继承父会话权限", "继承 权限 跨项目 子会话 父会话 完全访问 inherit parent permission cross project"],
   ["permissions", "autonomous-cross-project", "允许父会话自主跨项目派单（免弹窗审批）", "跨项目 自主 派单 团队 调度 免审批 autonomous cross project orchestrator"],
   ["permissions", "agent-create-project", "允许父会话自主创建新项目（免弹窗审批）", "创建项目 新建项目 自主 团队 集群 create project autonomous"],
@@ -802,6 +805,7 @@ export function Settings({
           <div className="settings-card" data-setting-item="work-folders" data-highlight={highlight("work-folders")}>{tab === "general" && <WorkFolderSettings />}</div>
           <div className="settings-card" data-setting-item="voice-stt" data-highlight={highlight("voice-stt")}>{tab === "general" && <VoiceSttSettings />}</div>
           <div className="settings-card" data-setting-item="app-update" data-highlight={highlight("app-update")}>{tab === "general" && <AppUpdateSettings />}</div>
+          <MacAppUpdateCard visible={tab === "general"} highlighted={highlight("mac-app-update")} />
         </section>
 
         <section id="settings-conversation" role="tabpanel" aria-labelledby="tab-conversation" hidden={tab !== "conversation"}>
@@ -1131,7 +1135,7 @@ export function Settings({
             <label className="settings-line simple-switch" data-setting-item="sandbox-draft" data-highlight={highlight("sandbox-draft")}>
               <span className="settings-line-copy">
                 <strong>{t("默认开启沙箱草稿")}</strong>
-                <small>{t("开启后，新会话的文件改动与终端命令默认先落入 Dokan 隔离暂存，核对后再写回真实目录（默认关闭，直接作用于真实目录以获得原生速度与网络兼容性）。")}</small>
+                <small>{t(sandboxDraftDescription())}</small>
               </span>
               <input
                 type="checkbox"
@@ -1185,13 +1189,10 @@ export function Settings({
               />
             </label>
             {!permissionChoice && !policy.isFetching && (
-              <InlineAlert
-                tone="danger"
-                title={t("权限读取失败")}
-                action={<Button variant="secondary" size="sm" onClick={() => void policy.refetch()}>{t("重试读取权限")}</Button>}
-              />
+              <InlineAlert tone="danger" title={t("权限读取失败")} action={<Button variant="secondary" size="sm" onClick={() => void policy.refetch()}>{t("重试读取权限")}</Button>} />
             )}
           </div>
+          <MacDesktopPermissionsCard visible={tab === "permissions"} highlighted={highlight("macos-desktop-permissions")} />
           <PermissionReview visible={tab === "permissions"} />
         </section>
 

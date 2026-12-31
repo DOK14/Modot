@@ -30,7 +30,7 @@ from .engines.acp_base import (
 from .engines.common import (
     COMMON_FAILURE_RULES, CliEngineAdapter, ENGINE_IDS, FAILURE_CATEGORIES,
     FAILURE_CATEGORY_RETRYABLE, FailureCategory, FailureClassification,
-    FailureRule, IS_WINDOWS, _ASYNC_BACKGROUND_TOOLS,
+    FailureRule, IS_MACOS, IS_WINDOWS, _ASYNC_BACKGROUND_TOOLS,
     _CREATE_NEW_CONSOLE, _CREATE_NO_WINDOW, _DEFAULT_MODELS, _EFFORT_OPTIONS,
     _ENGINE_META, _MCP_SESSION_TOKENS, _MCP_TOKENS_LOCK, _PROBE_CACHE,
     _PROBE_CACHE_LOCK, _PROBE_STALE_MAX_SEC, _PROBE_TTL_SEC, _QUOTA_CACHE,
@@ -50,6 +50,15 @@ from .engines.common import (
     load_config, parse_cli_version, read_user_path, register_mcp_session_token,
     revoke_mcp_session_token, revoke_run_mcp_token, save_config,
     update_mcp_token_run_id,
+)
+from .platform.cli_posix import (
+    build_macos_auth_command_script as _build_macos_auth_command_script,
+    launch_posix_official_auth as _launch_posix_official_auth,
+)
+from .platform.process import (
+    parse_ps_cputime_sec as _parse_ps_cputime_sec,
+    sample_linux_proc_tree_cpu_sec as _sample_linux_proc_tree_cpu_sec,
+    sample_posix_process_tree_cpu_sec as _sample_posix_process_tree_cpu_sec,
 )
 from .engines.workspace_diff import (
     _WS_SNAP_IGNORE_DIRS, _WS_SNAP_MAX_FILES, _WS_SNAP_MAX_FILE_BYTES, _WS_SNAP_RECORD_RE,
@@ -781,7 +790,7 @@ def probe_engine(engine_id: str, *, force: bool = False, include_quota: bool = F
 
         exe, in_proc_path = detect_executable(eid, configured_path=str(ecfg.get("executablePath") or ""))
         installed = bool(exe)
-        exe_dir = str(Path(exe).resolve().parent) if installed else ""
+        exe_dir = (str(Path(exe).resolve().parent) if IS_WINDOWS else os.path.dirname(os.path.abspath(exe))) if installed else ""
         user_path_str = read_user_path() if installed else ""
         in_user_path = _dir_in_path(exe_dir, user_path_str) if installed else False
         adapter = get_adapter(eid, cfg)
@@ -962,6 +971,7 @@ def launch_official_auth(engine_id: str, action: str = "login") -> dict[str, Any
     except Exception:
         pass
     banner_lines = adapter.auth_launch_banner(action)
+    auth_env = ensure_subprocess_env(exe)
     if IS_WINDOWS:
         cmd_str = " ".join(f'"{a}"' if " " in a else a for a in argv)
         prefix_ps = "".join(f'Write-Host "{ln}" -ForegroundColor Cyan; ' for ln in banner_lines)
@@ -970,11 +980,19 @@ def launch_official_auth(engine_id: str, action: str = "login") -> dict[str, Any
         ps_cmd = f'{prefix_ps}& {cmd_str}; Write-Host ""; Write-Host "官方认证命令已结束，可关闭此窗口回到 Modot。"'
         subprocess.Popen(
             ["powershell.exe", "-NoExit", "-Command", ps_cmd],
-            env=ensure_subprocess_env(exe),
+            env=auth_env,
             creationflags=_CREATE_NEW_CONSOLE,
         )
     else:
-        subprocess.Popen(argv, env=ensure_subprocess_env(exe))
+        _launch_posix_official_auth(
+            eid,
+            action,
+            argv,
+            auth_env,
+            banner_lines,
+            is_macos=IS_MACOS,
+            script_builder=_build_macos_auth_command_script,
+        )
     notice = adapter.auth_launch_notice(action)
     return {
         "ok": True,
@@ -1086,11 +1104,12 @@ def build_runtime_context_preamble(
         elif git_m.is_dir():
             cwd_mode_note = "当前直接运行在项目原目录（independent=false，未切独立 Worktree），改码时请注意分支卫生，改动会自动进入 Modot Diff 审查"
     conv_note = f"当前会话 ID 为 `{conversation_id}`（随时可调用 `modot_read_conversation(conversation_id=\"self\")` 读取本会话完整历史）。" if conversation_id else ""
+    cu_label = "macOS 桌面操控（Computer Use）" if IS_MACOS else "Windows 桌面操控（Computer Use）"
     desktop_disabled = _env_flag("MODOT_DISABLE_DESKTOP_TOOLS")
     mcp_summary_line = (
         f"- 你已挂载 `modot` 本地 MCP，可直接调用 Modot 独门能力：Modot 跨引擎共享记忆、已装插件与技能代理（`modot_inspect_plugin_tools`/`modot_call_plugin_tool`、`modot_list_skills`/`modot_read_skill`）、Atlas 架构图谱、工作间产物卡与定时任务审卡（当前宿主环境已禁用桌面操控工具）。{conv_note}"
         if desktop_disabled
-        else f"- 你已挂载 `modot` 本地 MCP，可直接调用 Modot 独门能力：Windows 桌面操控（Computer Use）、Modot 内置浏览器、Modot 跨引擎共享记忆、已装插件与技能代理（`modot_inspect_plugin_tools`/`modot_call_plugin_tool`、`modot_list_skills`/`modot_read_skill`）、Atlas 架构图谱、工作间产物卡与定时任务审卡。{conv_note}"
+        else f"- 你已挂载 `modot` 本地 MCP，可直接调用 Modot 独门能力：{cu_label}、Modot 内置浏览器、Modot 跨引擎共享记忆、已装插件与技能代理（`modot_inspect_plugin_tools`/`modot_call_plugin_tool`、`modot_list_skills`/`modot_read_skill`）、Atlas 架构图谱、工作间产物卡与定时任务审卡。{conv_note}"
     )
     lines = [
         "[Modot 宿主协作环境说明]",
@@ -1337,18 +1356,11 @@ def _sample_process_tree_cpu_sec(root_pid: int | None) -> float | None:
             return total_cpu if sampled_any else None
         except Exception:
             return None
-    # POSIX 轻量读取 /proc/<pid>/stat（跳过不支持 /proc 的系统）
-    try:
-        stat_p = Path(f"/proc/{rpid}/stat")
-        if not stat_p.is_file():
-            return None
-        parts = stat_p.read_text(encoding="utf-8", errors="replace").rsplit(")", 1)[-1].split()
-        if len(parts) >= 15:
-            ticks = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
-            return (int(parts[11]) + int(parts[12]) + int(parts[13]) + int(parts[14])) / float(ticks or 100)
-    except Exception:
-        pass
-    return None
+    # Linux 优先读 /proc 进程树（10ms jiffy 精度），macOS 与通用 POSIX 走 BSD ps 进程树采样
+    linux_cpu = _sample_linux_proc_tree_cpu_sec(rpid)
+    if linux_cpu is not None:
+        return linux_cpu
+    return _sample_posix_process_tree_cpu_sec(rpid)
 
 
 def _workspace_has_recent_writes(

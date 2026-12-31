@@ -1,5 +1,7 @@
 // Source messages are the Simplified Chinese UI; only product-owned copy is looked up.
+import { englishMac } from "./uiMessagesMac";
 export const english = {
+  ...englishMac,
   "外部 CLI 与 MCP": "External CLI & MCP",
   "外部 CLI 引擎与 Local MCP": "External CLI Engines & Local MCP",
   "按项目": "By project",
@@ -1990,7 +1992,6 @@ export const english = {
   "接口协议": "API protocol",
   "自动识别（推荐）": "Auto-detect (Recommended)",
   "当前协议": "Protocol",
-  "这条命令将以当前 macOS 用户身份运行，可访问项目外文件和网络。": "This command runs as the current macOS user and can access files outside the project and the network.",
   "为什么需要确认": "Why confirmation is required",
   "本会话放行范围": "Session allow scope",
   "AI 说明（仅供参考）": "AI note (for reference only)",
@@ -2193,7 +2194,6 @@ export const english = {
   "刷新检测": "Refresh scan",
   "正在探测…": "Scanning…",
   "已就绪 {ready} · 需登录 {login} · 共探测 {total} 个引擎": "{ready} ready · {login} need sign-in · {total} detected",
-  "已就绪": "Ready",
   "需登录": "Sign in needed",
   "已安装": "Installed",
   "未安装": "Not installed",

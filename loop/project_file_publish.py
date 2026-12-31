@@ -133,6 +133,9 @@ def valid_journal(value):
 
 
 def apply(view, entry, target, data, live):
+    if os.name == 'posix':
+        from .posix_publish import install
+        return install(view, entry, target, data, live)
     temp, backup = _names(entry, target)
     if os.path.lexists(io_path(temp)) or os.path.lexists(io_path(backup)):
         raise _conflict(target)
@@ -209,6 +212,9 @@ def _remove_owned(path, key, digest=None):
 
 def settle(entry, target, *, rollback):
     """An interrupted copy, a completed swap and an external replacement have distinct identities."""
+    if os.name == 'posix':
+        from .posix_publish import finish
+        return finish(entry, target, rollback)
     swap = entry['fileSwap']
     temp, backup = _names(entry, target)
     if rollback:

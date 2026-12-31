@@ -196,7 +196,10 @@ def handle_local(operation, raw_path, args):
                 raise W.Problem('large_file', '写入正文超过 2 MiB 上限。', 413)
         backup = _backup_local_file(resolved, before_raw) if before_raw is not None else None
         io_path(resolved.parent).mkdir(parents=True, exist_ok=True)
-        exclusive_file.write(resolved, resolved.parent, after_raw, before_rev, W.LIMIT)
+        if os.name == 'nt':
+            exclusive_file.write(resolved, resolved.parent, after_raw, before_rev, W.LIMIT)
+        else:
+            _write_posix(resolved, after_raw, before_rev, W.LIMIT)
         after_rev = W.digest(after_raw)
         return dict(
             ok=True,
@@ -210,6 +213,20 @@ def handle_local(operation, raw_path, args):
         )
 
     raise W.Problem('unsupported_local_operation', f'本机跨目录路径暂不支持操作 {operation}', 400)
+
+
+def _write_posix(resolved, after_raw, before_rev, limit):
+    """Atomic POSIX CAS write delegated to exclusive_file.write; never blindly overwrites."""
+    if not isinstance(after_raw, bytes) or len(after_raw) > limit:
+        raise W.Problem('large_file', '写入正文超过 2 MiB 上限。', 413)
+    if before_rev is None and os.path.lexists(resolved):
+        raise W.Problem('file_exists', '目标文件已存在；覆盖请去掉 create 并提供当前 revision。', 409)
+    try:
+        exclusive_file.write(resolved, resolved.parent, after_raw, before_rev, limit)
+    except exclusive_file.Conflict as exc:
+        status = 403 if exc.code in {'linked_file', 'path_escape'} else 413 if exc.code == 'large_file' else 409
+        code = 'file_exists' if before_rev is None and exc.code == 'revision_conflict' and os.path.lexists(resolved) else exc.code
+        raise W.Problem(code, str(exc), status) from exc
 
 
 def _staged(path, thread):

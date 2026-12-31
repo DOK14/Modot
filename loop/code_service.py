@@ -22,6 +22,9 @@ from .filelock import FileLock, atomic_json
 from .windows_paths import io_path, resolve_path
 from .policy import Policy
 
+_SANDBOX_PREPARE_CODES = frozenset({"command_not_found", "unsupported_runtime", "verification_retire_failed",
+    "sandbox_unavailable", "project_driver_missing", "project_fuse_missing", "project_mount_unavailable", "project_mount_not_ready"})
+
 
 # 供共享宿主函数读取路径和会话的轻量适配。
 # `APP` 是应用根，`RUNS` 和 `JOBS` 按当前数据目录解析。
@@ -95,6 +98,7 @@ def context_resource(root, resource_id, capability=None, *, register_workspace=T
     if not source:
         raise W.Problem("identity_required", "代码工具需要实际动作身份", 403)
     thread = projects.conversation(source["sessionId"])
+    resource_id = projects.resolve_subtask_resource_id(thread, resource_id)
     from .subtasks import validate_child
 
     child_task = validate_child(thread["id"], resource_id)
@@ -1486,7 +1490,7 @@ def _search_code(ws, args, stopped):
     scope = W.agent_file_path(ws, path)
     staged = ws.get('projectView')
     scope_rel = scope.relative_to(root).as_posix()
-    scope_entry = staged.entries.get(scope_rel.casefold()) if staged else None
+    scope_entry = staged.entries.get(staged.entry_key(scope_rel)) if staged else None
     native_scope = io_path(scope)
     if (not native_scope.exists() and not scope_entry or scope_entry and scope_entry['kind']=='deleted'
             or baseline.hit("read", scope)):
@@ -1508,7 +1512,7 @@ def _search_code(ws, args, stopped):
                     yield (Path(folder) / name).relative_to(native_root).as_posix()
         paths = walk()
     if staged:
-        names = {p.casefold():p for p in paths}
+        names = {staged.entry_key(p):p for p in paths}
         for key, e in staged.entries.items():
             if not (root / e['name']).is_relative_to(scope):
                 continue
@@ -2299,10 +2303,8 @@ def _launch_check(root, thread, resource, ws, source, state, op, check, *,
             op['target']['environment_id'] = process['environmentId']
     except W.Problem as error:
         # These failures happen while preparing the sandbox, before spawning.
-        if error.code in {"sandbox_runtime", "cancelled", "command_not_found", "unsupported_runtime",
-                          "verification_retire_failed", "check_source_changed",
-                          "project_mount_unavailable", "project_mount_not_ready",
-                          "resource_denied", "approval_revoked"}:
+        if error.code in _SANDBOX_PREPARE_CODES | {"sandbox_runtime", "cancelled", "check_source_changed",
+                                                   "resource_denied", "approval_revoked"}:
             attempt.effect_started = False
         raise
     launched = time.monotonic()
@@ -2523,16 +2525,12 @@ def _record_operation_failure(thread, ws, op, args, error, result, *, history_id
                 state = 'cancelled'
             result['operationId'] = op['id']
             result['execution'] = dict(executed=False, state=state, exitCode=None)
-        elif result['code'] in {"command_not_found", "unsupported_runtime", "verification_retire_failed",
-                                "project_mount_unavailable", "project_mount_not_ready"}:
+        elif result['code'] in _SANDBOX_PREPARE_CODES:
             result['execution'] = dict(executed=False, state=state, exitCode=None)
     if operation == "check" and result["code"] == "check_source_changed":
         result["verification"] = dict(status="stale", revision=op["beforeRevision"], reason=result["code"])
-    if operation == "check" and result["code"] in {
-        "sandbox_runtime", "sandbox_unavailable", "sandbox_transport", "unsupported_runtime",
-        "command_not_found", "cache_changed", "cache_capacity", "cache_disk_full",
-        "verification_retire_failed", "project_mount_unavailable", "project_mount_not_ready",
-    }:
+    if operation == "check" and result["code"] in _SANDBOX_PREPARE_CODES | {
+            "sandbox_runtime", "sandbox_transport", "cache_changed", "cache_capacity", "cache_disk_full"}:
         result["verification"] = dict(status="blocked", revision=op["beforeRevision"])
     if history_id:
         from . import change_history as history

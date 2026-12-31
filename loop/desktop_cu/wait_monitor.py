@@ -28,6 +28,59 @@ _FOCUS_TARGET_LOCK = threading.Lock()
 _LAST_FOCUS_BY_SESSION: dict[str, str] = {}
 _MONITOR_FRAME_LOCK = threading.Lock()
 _MONITOR_FRAME_CACHE: dict[str, tuple[float, dict]] = {}
+_MONITOR_PREVIEW_SAVE_TS: dict[str, float] = {}
+
+_ACTION_LABELS: dict[str, str] = {
+    "invoke": "点击",
+    "set_value": "输入",
+    "toggle": "切换",
+    "select": "选择",
+    "expand": "展开",
+    "collapse": "收起",
+    "scroll": "滚动",
+    "scroll_at": "滚动",
+    "scroll_read": "滚动阅读",
+    "scroll_until": "滚动查找",
+    "navigate": "导航",
+    "click": "点击",
+    "click_at": "点击",
+    "double_click": "双击",
+    "right_click": "右键",
+    "click_text": "点击文字",
+    "double_click_text": "双击文字",
+    "right_click_text": "右键文字",
+    "type_text": "输入文字",
+    "keypress": "按键",
+    "drag": "拖拽",
+    "move": "移动",
+}
+
+
+def _format_desktop_action_label(
+    action_l: str,
+    *,
+    highlight_label: str = "",
+    target_label: str = "",
+    delivery_mode: str = "",
+    focus_stolen: bool = False,
+    preparing: bool = False,
+) -> str:
+    hl = str(highlight_label or "").strip()
+    if hl:
+        return hl[:100]
+    verb = _ACTION_LABELS.get(str(action_l or "").strip().lower(), str(action_l or "").strip() or "操作")
+    subj = str(target_label or "").strip()
+    if len(subj) > 24:
+        subj = subj[:23].rstrip() + "…"
+    core = f"{verb}「{subj}」" if subj else verb
+    if preparing:
+        return f"准备{core}"[:100]
+    mode = str(delivery_mode or "").strip().lower()
+    if mode in {"ax_background", "background_pid"} and not focus_stolen:
+        return f"后台{core}（不抢焦点）"[:100]
+    if mode == "cooperative_foreground" or focus_stolen:
+        return f"前台{core}（完成后归还焦点）"[:100]
+    return core[:100]
 
 
 def _focus_dir(session_dir: Path) -> Path:
@@ -66,25 +119,70 @@ def _load_focus(session_dir: Path) -> dict | None:
         return None
 
 
+def _read_focus_preview(session_dir: Path) -> tuple[bytes, str] | None:
+    fdir = _focus_dir(session_dir)
+    old = _load_focus(session_dir) or {}
+    pref_mime = str(old.get("previewMime") or "")
+    candidates = [
+        (fdir / "latest.jpg", "image/jpeg"),
+        (fdir / "latest.png", "image/png"),
+    ] if pref_mime == "image/jpeg" else [
+        (fdir / "latest.png", "image/png"),
+        (fdir / "latest.jpg", "image/jpeg"),
+    ]
+    for path, mime in candidates:
+        if path.is_file():
+            try:
+                return path.read_bytes(), mime
+            except OSError:
+                continue
+    return None
+
+
+def _write_focus_preview_bytes(session_dir: Path, image_data_url: str) -> tuple[str, str] | None:
+    if not isinstance(image_data_url, str):
+        return None
+    if image_data_url.startswith("data:image/png;base64,"):
+        mime, fname, stale = "image/png", "latest.png", "latest.jpg"
+    elif image_data_url.startswith("data:image/jpeg;base64,"):
+        mime, fname, stale = "image/jpeg", "latest.jpg", "latest.png"
+    else:
+        return None
+    try:
+        raw = base64.b64decode(image_data_url.split(",", 1)[1])
+        if not raw:
+            return None
+        fdir = _focus_dir(session_dir)
+        fdir.mkdir(parents=True, exist_ok=True)
+        prev_path = fdir / fname
+        tmp = prev_path.with_suffix(".tmp")
+        tmp.write_bytes(raw)
+        os.replace(tmp, prev_path)
+        try:
+            (fdir / stale).unlink(missing_ok=True)
+        except OSError:
+            pass
+        return hashlib.sha1(raw).hexdigest()[:12], mime
+    except Exception:
+        return None
+
+
 def _save_focus(session_dir: Path, state: dict, image_data_url: str | None = None) -> dict:
     fdir = _focus_dir(session_dir)
     fdir.mkdir(parents=True, exist_ok=True)
-    prev_path = fdir / "latest.png"
-    if image_data_url and isinstance(image_data_url, str) and image_data_url.startswith("data:image/png;base64,"):
-        try:
-            raw = base64.b64decode(image_data_url.split(",", 1)[1])
-            tmp = prev_path.with_suffix(".tmp")
-            tmp.write_bytes(raw)
-            os.replace(tmp, prev_path)
-            state["hasPreview"] = True
-            state["previewVersion"] = hashlib.sha1(raw).hexdigest()[:12]
-        except Exception:
-            pass
-    elif prev_path.is_file() and state.get("targetId"):
+    written = _write_focus_preview_bytes(session_dir, image_data_url) if image_data_url else None
+    if written is not None:
+        ver, mime = written
+        state["hasPreview"] = True
+        state["previewVersion"] = ver
+        state["previewMime"] = mime
+    elif ((fdir / "latest.png").is_file() or (fdir / "latest.jpg").is_file()) and state.get("targetId"):
         old = _load_focus(session_dir) or {}
         if old.get("targetId") == state.get("targetId") and old.get("hasPreview"):
             state["hasPreview"] = True
             state["previewVersion"] = old.get("previewVersion") or ""
+            if old.get("previewMime"):
+                state["previewMime"] = old["previewMime"]
         else:
             state["hasPreview"] = False
     else:
@@ -108,6 +206,7 @@ def _update_focus(
     target_bounds=None,
     viewport=None,
     window_state: str = "",
+    delivery_mode: str = "",
     pulse: bool = False,
     relative_to_window: bool = False,
     overlay_visibility: str = "",
@@ -169,6 +268,7 @@ def _update_focus(
             label=str(label or "")[:100],
             overlayVisibility=overlay_vis,
             windowState=window_state or ("visible" if overlay_vis == "visible" else overlay_vis),
+            **({"deliveryMode": delivery_mode} if delivery_mode else {}),
             targetBounds=eff_win,
             elementBounds=eff_bounds,
             pointerXY=eff_ptr,
@@ -176,7 +276,7 @@ def _update_focus(
         ),
         image_data_url=image_data_url,
     )
-    return dict(
+    out = dict(
         stage=saved["stage"],
         label=saved["label"],
         overlayVisibility=saved["overlayVisibility"],
@@ -187,6 +287,9 @@ def _update_focus(
         hasPreview=bool(saved.get("hasPreview")),
         previewVersion=saved.get("previewVersion") or "",
     )
+    if saved.get("deliveryMode"):
+        out["deliveryMode"] = saved["deliveryMode"]
+    return out
 
 
 def clear_focus(session_dir: Path | None = None) -> None:

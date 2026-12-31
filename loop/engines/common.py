@@ -30,8 +30,10 @@ from .. import modot_mcp_server as MODOT_MCP
 from .. import workbench as W
 from ..core_runtime import tool_python
 from ..filelock import atomic_json
+from ..platform import cli_posix as _CLI_POSIX
 
 IS_WINDOWS = sys.platform == "win32"
+IS_MACOS = sys.platform == "darwin"
 _CREATE_NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
 _CREATE_NEW_CONSOLE = 0x00000010 if IS_WINDOWS else 0
 
@@ -211,7 +213,10 @@ _ENGINE_META: dict[str, dict[str, Any]] = {
         "icon": "◉",
         "builtin": True,
         "tier": 1,
-        "installHint": "在 PowerShell 运行官方安装命令 `irm https://x.ai/cli/unified/install.ps1 | iex`，然后执行 `grok login` 登录（独立 CLI 为 `grok`，区别于桌面 IDE 启动器 `grok-build.cmd`）。",
+        "installHint": (
+            "在 PowerShell 运行官方安装命令 `irm https://x.ai/cli/unified/install.ps1 | iex`，然后执行 `grok login` 登录（独立 CLI 为 `grok`，区别于桌面 IDE 启动器 `grok-build.cmd`）。"
+            if IS_WINDOWS else "在终端运行官方安装命令 `curl -fsSL https://x.ai/cli/unified/install.sh | sh`，然后执行 `grok login` 登录。"
+        ),
         "docsUrl": "https://grok.com/product/build",
         "supportsQuotaJson": True,
         "supportsLocalSessions": True,
@@ -709,52 +714,58 @@ def enabled_mcp_groups(cfg: dict[str, Any] | None = None) -> list[str]:
 
 # ─────────────────────────── 可执行文件探测与用户级 PATH 管理 ───────────────────────────
 
-_CANDIDATE_SPECS: dict[str, tuple[tuple[str, ...], tuple[tuple[str, tuple[str, ...]], ...]]] = {
+_which_posix = _CLI_POSIX.which_posix
+
+
+def _posix_extra_bin_dirs() -> list[str]:
+    return _CLI_POSIX.posix_extra_bin_dirs(_norm_dir)
+
+
+def _posix_effective_path() -> str:
+    return _CLI_POSIX.posix_effective_path(_norm_dir, is_windows=IS_WINDOWS, is_macos=IS_MACOS, extra_bin_dirs_fn=_posix_extra_bin_dirs)
+
+
+def _merge_path_strings(*values: str) -> str:
+    return _CLI_POSIX.merge_path_strings(*values, norm_dir=_norm_dir)
+
+
+_WIN_CANDIDATE_SPECS: dict[str, tuple[tuple[str, ...], tuple[tuple[str, tuple[str, ...]], ...]]] = {
     "codex": (("codex", "codex.exe", "codex.cmd"), (("home", (".codex", "plugins", ".plugin-appserver", "codex.exe")), ("appdata", ("npm", "codex.cmd")), ("appdata", ("npm", "codex.exe")), ("home", (".local", "bin", "codex.exe")), ("local", ("Programs", "codex", "codex.exe")))),
     "agy": (("agy", "agy.exe", "agy.cmd"), (("local", ("agy", "bin", "agy.exe")), ("home", (".local", "bin", "agy.exe")), ("home", (".antigravity", "bin", "agy.exe")), ("local", ("Programs", "antigravity", "resources", "bin", "agy.exe")), ("local", ("antigravity", "agy.exe")), ("appdata", ("npm", "agy.cmd")))),
     "workbuddy": (("codebuddy", "codebuddy.cmd", "codebuddy.exe", "cbc", "cbc.cmd", "codebuddy-code"), (("appdata", ("npm", "codebuddy.cmd")), ("appdata", ("npm", "cbc.cmd")), ("appdata", ("npm", "codebuddy-code.cmd")), ("home", (".local", "bin", "codebuddy.exe")))),
-    "grok": (("grok", "grok.exe", "grok.cmd"), (("home", (".local", "bin", "grok.exe")), ("home", (".local", "bin", "grok")), ("home", (".grok", "bin", "grok.exe")), ("home", (".grok", "bin", "grok")), ("home", (".xai", "bin", "grok.exe")), ("local", ("grok", "bin", "grok.exe")), ("local", ("xai", "bin", "grok.exe")), ("appdata", ("npm", "grok.cmd")))),
-    "claude": (("claude", "claude.exe", "claude.cmd"), (("home", (".local", "bin", "claude.exe")), ("home", (".local", "bin", "claude")), ("home", (".claude", "local", "claude.exe")), ("home", (".claude", "local", "claude")), ("appdata", ("npm", "claude.cmd")), ("appdata", ("npm", "claude.exe")), ("local", ("Programs", "claude-code", "claude.exe")), ("abs", ("/opt/homebrew/bin/claude",)), ("abs", ("/usr/local/bin/claude",)))),
-    "cursor": (("cursor-agent", "cursor-agent.exe", "cursor-agent.cmd"), (("local", ("cursor-agent", "agent.cmd")), ("local", ("cursor-agent", "agent.exe")), ("local", ("cursor-agent", "cursor-agent.cmd")), ("local", ("cursor-agent", "cursor-agent.exe")), ("home", (".local", "bin", "cursor-agent")), ("home", (".local", "bin", "cursor-agent.exe")), ("home", (".local", "bin", "agent")), ("home", (".local", "bin", "agent.exe")), ("home", (".cursor", "bin", "agent")), ("home", (".cursor", "bin", "agent.exe")), ("appdata", ("npm", "cursor-agent.cmd")), ("abs", ("/opt/homebrew/bin/agent",)), ("abs", ("/usr/local/bin/agent",)))),
-    "gemini": (("gemini", "gemini.cmd", "gemini.exe"), (("appdata", ("npm", "gemini.cmd")), ("appdata", ("npm", "gemini.exe")), ("home", (".local", "bin", "gemini")), ("home", (".local", "bin", "gemini.exe")), ("abs", ("/opt/homebrew/bin/gemini",)), ("abs", ("/usr/local/bin/gemini",)))),
-    "copilot": (("copilot", "copilot.exe", "copilot.cmd"), (("appdata", ("npm", "copilot.cmd")), ("appdata", ("npm", "copilot.exe")), ("local", ("Microsoft", "WinGet", "Links", "copilot.exe")), ("home", (".local", "bin", "copilot")), ("home", (".local", "bin", "copilot.exe")), ("abs", ("/opt/homebrew/bin/copilot",)), ("abs", ("/usr/local/bin/copilot",)))),
-    "kimi": (("kimi", "kimi.exe", "kimi.cmd", "kimi-code", "kimi-code.cmd"), (("home", (".local", "bin", "kimi.exe")), ("home", (".local", "bin", "kimi")), ("home", (".kimi-code", "bin", "kimi.exe")), ("home", (".kimi-code", "bin", "kimi")), ("appdata", ("npm", "kimi.cmd")), ("appdata", ("npm", "kimi-code.cmd")), ("abs", ("/opt/homebrew/bin/kimi",)), ("abs", ("/usr/local/bin/kimi",)))),
-    "qwen": (("qwen", "qwen.cmd", "qwen.exe"), (("appdata", ("npm", "qwen.cmd")), ("appdata", ("npm", "qwen.exe")), ("home", (".local", "bin", "qwen")), ("home", (".local", "bin", "qwen.exe")), ("abs", ("/opt/homebrew/bin/qwen",)), ("abs", ("/usr/local/bin/qwen",)))),
-    "opencode": (("opencode", "opencode.exe", "opencode.cmd"), (("home", (".opencode", "bin", "opencode.exe")), ("home", (".opencode", "bin", "opencode")), ("home", (".local", "bin", "opencode.exe")), ("home", (".local", "bin", "opencode")), ("local", ("opencode", "opencode.exe")), ("appdata", ("npm", "opencode.cmd")), ("abs", ("/opt/homebrew/bin/opencode",)), ("abs", ("/usr/local/bin/opencode",)))),
-    "qoder": (("qodercli", "qodercli.exe", "qodercli.cmd", "qoder", "qoder.cmd"), (("home", (".qoder", "bin", "qodercli.exe")), ("home", (".qoder", "bin", "qodercli")), ("home", (".local", "bin", "qodercli.exe")), ("home", (".local", "bin", "qodercli")), ("appdata", ("npm", "qodercli.cmd")), ("appdata", ("npm", "qoder.cmd")), ("abs", ("/opt/homebrew/bin/qodercli",)), ("abs", ("/usr/local/bin/qodercli",)))),
+    "grok": (("grok", "grok.exe", "grok.cmd"), (("home", (".local", "bin", "grok.exe")), ("home", (".grok", "bin", "grok.exe")), ("home", (".xai", "bin", "grok.exe")), ("local", ("grok", "bin", "grok.exe")), ("local", ("xai", "bin", "grok.exe")), ("appdata", ("npm", "grok.cmd")))),
+    "claude": (("claude", "claude.exe", "claude.cmd"), (("home", (".local", "bin", "claude.exe")), ("home", (".claude", "local", "claude.exe")), ("appdata", ("npm", "claude.cmd")), ("appdata", ("npm", "claude.exe")), ("local", ("Programs", "claude-code", "claude.exe")))),
+    "cursor": (("cursor-agent", "cursor-agent.exe", "cursor-agent.cmd"), (("local", ("cursor-agent", "agent.cmd")), ("local", ("cursor-agent", "agent.exe")), ("local", ("cursor-agent", "cursor-agent.cmd")), ("local", ("cursor-agent", "cursor-agent.exe")), ("home", (".local", "bin", "cursor-agent.exe")), ("home", (".local", "bin", "agent.exe")), ("home", (".cursor", "bin", "agent.exe")), ("appdata", ("npm", "cursor-agent.cmd")))),
+    "gemini": (("gemini", "gemini.cmd", "gemini.exe"), (("appdata", ("npm", "gemini.cmd")), ("appdata", ("npm", "gemini.exe")), ("home", (".local", "bin", "gemini.exe")))),
+    "copilot": (("copilot", "copilot.exe", "copilot.cmd"), (("appdata", ("npm", "copilot.cmd")), ("appdata", ("npm", "copilot.exe")), ("local", ("Microsoft", "WinGet", "Links", "copilot.exe")), ("home", (".local", "bin", "copilot.exe")))),
+    "kimi": (("kimi", "kimi.exe", "kimi.cmd", "kimi-code", "kimi-code.cmd"), (("home", (".local", "bin", "kimi.exe")), ("home", (".kimi-code", "bin", "kimi.exe")), ("appdata", ("npm", "kimi.cmd")), ("appdata", ("npm", "kimi-code.cmd")))),
+    "qwen": (("qwen", "qwen.cmd", "qwen.exe"), (("appdata", ("npm", "qwen.cmd")), ("appdata", ("npm", "qwen.exe")), ("home", (".local", "bin", "qwen.exe")))),
+    "opencode": (("opencode", "opencode.exe", "opencode.cmd"), (("home", (".opencode", "bin", "opencode.exe")), ("home", (".local", "bin", "opencode.exe")), ("local", ("opencode", "opencode.exe")), ("appdata", ("npm", "opencode.cmd")))),
+    "qoder": (("qodercli", "qodercli.exe", "qodercli.cmd", "qoder", "qoder.cmd"), (("home", (".qoder", "bin", "qodercli.exe")), ("home", (".local", "bin", "qodercli.exe")), ("appdata", ("npm", "qodercli.cmd")), ("appdata", ("npm", "qoder.cmd")))),
 }
 
 
 def _candidate_executables(engine_id: str, configured_path: str = "") -> list[Path]:
     home = Path.home()
-    roots = {
-        "home": home,
-        "appdata": Path(os.environ.get("APPDATA") or (home / "AppData" / "Roaming")),
-        "local": Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local")),
-    }
-    cands: list[Path] = []
-    if configured_path and configured_path.strip():
-        cands.append(Path(configured_path.strip()).expanduser())
-    spec = _CANDIDATE_SPECS.get(engine_id)
-    if spec is not None:
-        which_names, rel_specs = spec
-        for name in which_names:
-            found = shutil.which(name)
-            if found:
-                cands.append(Path(found))
-        for root_key, parts in rel_specs:
-            cands.append(Path(parts[0]) if root_key == "abs" else roots[root_key].joinpath(*parts))
-        if engine_id == "workbuddy":
-            wb_node = home / ".workbuddy" / "binaries" / "node" / "versions"
-            if wb_node.is_dir():
+    cands: list[Path] = [Path(configured_path.strip()).expanduser()] if (configured_path and configured_path.strip()) else []
+    if IS_WINDOWS:
+        roots = {"home": home, "appdata": Path(os.environ.get("APPDATA") or (home / "AppData" / "Roaming")), "local": Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))}
+        spec = _WIN_CANDIDATE_SPECS.get(engine_id)
+        if spec is not None:
+            which_names, rel_specs = spec
+            cands.extend(Path(f) for name in which_names if (f := shutil.which(name)))
+            cands.extend(Path(parts[0]) if rk == "abs" else roots[rk].joinpath(*parts) for rk, parts in rel_specs)
+            if engine_id == "workbuddy" and (wb_node := home / ".workbuddy" / "binaries" / "node" / "versions").is_dir():
                 for child in sorted(wb_node.iterdir(), reverse=True):
                     cands.extend([child / "codebuddy.cmd", child / "codebuddy.exe"])
+    else:
+        cands.extend(_CLI_POSIX.posix_candidate_executables(engine_id, home, _norm_dir, is_windows=IS_WINDOWS, is_macos=IS_MACOS, effective_path_fn=_posix_effective_path, extra_bin_dirs_fn=_posix_extra_bin_dirs, which_fn=_which_posix))
 
     deduped: list[Path] = []
     seen: set[str] = set()
     for p in cands:
         try:
-            key = str(p).lower()
+            key = str(p).lower() if IS_WINDOWS else str(p)
         except Exception:
             continue
         if key not in seen:
@@ -765,11 +776,15 @@ def _candidate_executables(engine_id: str, configured_path: str = "") -> list[Pa
 
 def detect_executable(engine_id: str, configured_path: str = "") -> tuple[str, bool]:
     """返回 (解析到的可执行文件绝对路径或空串, 是否已在当前系统 PATH 中可直接调用)。"""
+    eff_path = os.environ.get("PATH", "") if IS_WINDOWS else _posix_effective_path()
     for cand in _candidate_executables(engine_id, configured_path=configured_path):
-        if cand.is_file():
+        if not cand.is_file() or (not IS_WINDOWS and not os.access(cand, os.X_OK)):
+            continue
+        if IS_WINDOWS:
             resolved = str(cand.resolve())
-            in_path = _dir_in_path(str(cand.resolve().parent), os.environ.get("PATH", ""))
-            return resolved, in_path
+            return resolved, _dir_in_path(str(cand.resolve().parent), eff_path)
+        lexical = os.path.abspath(str(cand))
+        return lexical, _dir_in_path(os.path.dirname(lexical), eff_path) or _dir_in_path(str(cand.resolve().parent), eff_path)
     return "", False
 
 
@@ -789,7 +804,8 @@ def _dir_in_path(directory: str, path_value: str) -> bool:
 
 def read_user_path() -> str:
     if not IS_WINDOWS:
-        return os.environ.get("PATH", "")
+        # 仅返回进程 + 登录 Shell + ~/.zshrc 受管区块里的真实用户 PATH（不含兜底扫描目录）
+        return _merge_path_strings(os.environ.get("PATH", ""), _CLI_POSIX.posix_login_shell_path(is_windows=IS_WINDOWS, is_macos=IS_MACOS), os.pathsep.join(_CLI_POSIX.read_managed_posix_rc_dirs(is_macos=IS_MACOS)))
     try:
         import winreg
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Environment", 0, winreg.KEY_READ) as key:
@@ -802,13 +818,15 @@ def read_user_path() -> str:
 
 
 def configure_user_path(directory: str, *, action: str = "add") -> dict[str, Any]:
-    """安全管理当前用户级 Windows PATH（HKCU\\Environment\\Path，无需管理员，自动去重、可撤销）。"""
+    """安全管理当前用户级 PATH（Windows 写 HKCU\\Environment\\Path；macOS/POSIX 维护 ~/.zshrc 受管区块，可撤销）。"""
     d = str(directory or "").strip()
     if not d or not Path(d).is_dir():
         return {"ok": False, "code": "invalid_directory", "error": "目标目录不存在，无法写入用户 PATH"}
-    d_resolved = str(Path(d).resolve())
+    d_resolved = str(Path(d).resolve()) if IS_WINDOWS else os.path.abspath(d)
+    if action not in {"add", "remove"}:
+        return {"ok": False, "code": "invalid_action", "error": "action 仅支持 add 或 remove"}
     if not IS_WINDOWS:
-        return {"ok": False, "code": "unsupported_os", "error": "自动配置用户 PATH 仅支持 Windows"}
+        return _CLI_POSIX.configure_posix_user_path(d_resolved, action=action, norm_dir=_norm_dir, dir_in_path=_dir_in_path, is_macos=IS_MACOS)
     import winreg
     import ctypes
 
@@ -830,8 +848,6 @@ def configure_user_path(directory: str, *, action: str = "add") -> dict[str, Any
             parts.append(d_resolved)
     elif action == "remove":
         parts = [p for p in parts if _norm_dir(p) != want_norm]
-    else:
-        return {"ok": False, "code": "invalid_action", "error": "action 仅支持 add 或 remove"}
 
     new_val = ";".join(parts)
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Environment", 0, winreg.KEY_SET_VALUE) as key:
@@ -866,19 +882,16 @@ def configure_user_path(directory: str, *, action: str = "add") -> dict[str, Any
 
 
 def ensure_subprocess_env(exe_path: str, extra_env: dict[str, str] | None = None) -> dict[str, str]:
-    """为外部 CLI 子进程构造干净环境：自动把 CLI 所在目录加入子进程 PATH，不污染系统全局环境。"""
+    """为外部 CLI 子进程构造干净环境：自动把 CLI 所在目录与 macOS 登录 shell PATH 补齐，不污染系统全局环境。"""
     env = dict(os.environ)
+    env.pop("ELECTRON_RUN_AS_NODE", None)
     env.setdefault("PYTHONIOENCODING", "utf-8")
     env.setdefault("CODEBUDDY_SKIP_GIT_BASH_CHECK", "1")
-    dirs_to_prepend: list[str] = []
-    if exe_path:
-        parent = str(Path(exe_path).resolve().parent)
-        if parent and not _dir_in_path(parent, env.get("PATH", "")):
-            dirs_to_prepend.append(parent)
+    dirs_to_prepend = _CLI_POSIX.collect_exe_bin_dirs(exe_path, env.get("PATH", ""), _dir_in_path) if exe_path else []
     py_exe = tool_python() or sys.executable
     if py_exe:
         py_dir = str(Path(py_exe).resolve().parent)
-        if py_dir and not _dir_in_path(py_dir, env.get("PATH", "")):
+        if py_dir and not _dir_in_path(py_dir, env.get("PATH", "")) and py_dir not in dirs_to_prepend:
             dirs_to_prepend.append(py_dir)
     git_exe = os.environ.get("HARNESS_GIT") or shutil.which("git")
     if git_exe:
@@ -887,8 +900,11 @@ def ensure_subprocess_env(exe_path: str, extra_env: dict[str, str] | None = None
             git_dir = str(git_path.resolve().parent)
             if git_dir and not _dir_in_path(git_dir, env.get("PATH", "")) and git_dir not in dirs_to_prepend:
                 dirs_to_prepend.append(git_dir)
-    if dirs_to_prepend:
-        env["PATH"] = os.pathsep.join(dirs_to_prepend) + (os.pathsep + env["PATH"] if env.get("PATH") else "")
+    if IS_WINDOWS:
+        if dirs_to_prepend:
+            env["PATH"] = os.pathsep.join(dirs_to_prepend) + (os.pathsep + env["PATH"] if env.get("PATH") else "")
+    else:
+        env["PATH"] = _merge_path_strings(os.pathsep.join(dirs_to_prepend), env.get("PATH", ""), _posix_effective_path())
     if extra_env:
         env.update(extra_env)
     return env
@@ -957,13 +973,14 @@ def ir_step(
 
 def _short_shell_label(cmd: str) -> str:
     s = str(cmd or "").strip()
-    # 剥离 Windows PowerShell / cmd 包装前缀，让步骤标题直达真实命令内容
+    # 剥离 Windows PowerShell / cmd 或 POSIX sh / bash / zsh 包装前缀，让步骤标题直达真实命令内容
     s = re.sub(
         r'^"?(?:[A-Za-z]:\\[^"]*\\)?(?:powershell(?:\.exe)?|pwsh(?:\.exe)?|cmd(?:\.exe)?)"?\s+(?:-[A-Za-z]+\s+)*(?:-Command|-c|/c|/d\s+/c)\s+',
         "",
         s,
         flags=re.I,
     ).strip()
+    s = re.sub(r'^"?(?:/(?:usr/)?(?:local/)?bin/)?(?:zsh|bash|sh)"?\s+(?:-[a-zA-Z]*c)\s+', "", s).strip()
     if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
         s = s[1:-1].strip()
     first = next((ln.strip() for ln in s.splitlines() if ln.strip()), s)

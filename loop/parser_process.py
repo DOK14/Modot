@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -19,10 +20,9 @@ _deps_cache = {}
 # 包装 `safe_executor.py` 创建的原进程。
 # 后台线程持续读完管道，`result` 或 `error` 随 `done` 发布给调用方。
 class ParserProcess:
-    isolation = 'appcontainer-parser'
-
     def __init__(self, process):
         self.process = process
+        self.isolation = 'appcontainer-parser' if os.name == 'nt' else process.isolation
         self.done = threading.Event()
         self.result = self.error = None
         def collect():
@@ -68,6 +68,18 @@ def open_attachment(item):
 def _shared_dependencies(dependencies):
     if not dependencies:
         return None
+    if os.name == 'posix':
+        # The signed Python installation is mounted read-only, including the
+        # native libraries next to PyAV and Pillow. No Windows ACL pool here.
+        roots = set()
+        for dependency in dependencies:
+            spec = importlib.util.find_spec(dependency)
+            if not spec or not spec.submodule_search_locations:
+                raise W.Problem('parser_dependency', '缺少随程序安装的解析依赖', 503)
+            roots.add(Path(next(iter(spec.submodule_search_locations))).resolve().parent)
+        if len(roots) != 1:
+            raise W.Problem('parser_dependency', '解析依赖不在同一 Python 安装目录', 503)
+        return roots.pop()
     resolved = []
     for dependency in dependencies:
         spec = importlib.util.find_spec(dependency)
@@ -134,6 +146,9 @@ def start(kind, request, *, readonly_input=None):
         (root/'request.json').write_text(json.dumps(worker_request), encoding='utf8')
         worker = kind+'_worker.py'
         shutil.copyfile(W.P.app_root()/'loop'/worker, root/worker)
+        if os.name == 'posix':
+            from .posix_sandbox import start_parser
+            return ParserProcess(start_parser(root, worker, deps_dir, readonly_input))
         options = {"readonly_input": readonly_input} if readonly_input is not None else {}
         process = X.start(['python',worker,'request.json'],cwd=root,
                           memory=256*1024*1024,processes=1,time_limit=8,minimal_runtime=True,

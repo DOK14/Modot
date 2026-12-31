@@ -162,11 +162,23 @@ PATTERNS = [
         ],
     },
     {
+        "id": "keychain",
+        "actions": ("read", "write", "delete"),
+        "why": "系统钥匙串/凭据库",
+        "patterns": [
+            r"^/users/[^/]+/library/keychains(/|$)",
+            r"^/users/[^/]+/library/cookies(/|$)",
+            r"^/library/keychains(/|$)",
+        ],
+    },
+    {
         "id": "browser",
         "actions": ("read",),
         "why": "浏览器保存的 Cookie/密码库",
         "patterns": [
-            r"/appdata/(local|roaming)/.*/(cookies|login data|web data|key4\.db|logins\.json)$"
+            r"/appdata/(local|roaming)/.*/(cookies|login data|web data|key4\.db|logins\.json)$",
+            r"^/users/[^/]+/library/application support/(google/chrome|microsoft edge|bravesoftware|arc|firefox|chromium|vivaldi|opera|safari)/.*/(cookies|cookies\.sqlite|login data|web data|key4\.db|logins\.json)$",
+            r"^/users/[^/]+/library/containers/com\.apple\.safari/data/library/cookies(/|$)",
         ],
     },
     # ★ 系统目录：**只挡写**。读要放行 —— 排查系统问题时读日志和配置是刚需，
@@ -180,6 +192,10 @@ PATTERNS = [
             r"^[a-z]:/program files( \(x86\))?(/|$)",
             r"/appdata/roaming/microsoft/windows/start menu/programs/startup(/|$)",
             r"(^|/)drivers/etc/hosts$",
+            r"^(/private)?/etc/(hosts|sudoers|passwd|shadow|master\.passwd)$",
+            r"^/system(/|$)",
+            r"^/library/launch(daemons|agents)(/|$)",
+            r"^/users/[^/]+/library/launchagents(/|$)",
         ],
     },
 ]
@@ -232,7 +248,10 @@ def hit(action: str, path, root=None, *, scoped_app_resource=False) -> dict | No
         return None
     from . import authority_paths
 
-    reason = authority_paths.protected(tgt, a, scoped_app_resource, root)
+    raw_path = Path(str(path or "")).expanduser()
+    if root and not raw_path.is_absolute():
+        raw_path = Path(root) / raw_path
+    reason = authority_paths.protected(raw_path, a, scoped_app_resource, root)
     if reason:
         return {
             "group": reason,
