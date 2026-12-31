@@ -111,15 +111,8 @@ def directory():
 def _read_profile(p):
     p = io_path(p)
     if not p.exists():
-        return dict(
-            mode="ask",
-            sandboxMode=DEFAULT_SANDBOX,
-            sandboxDraft=False,
-            inheritParentPermission=False,
-            allowAutonomousCrossProject=False,
-            allowAgentCreateProject=False,
-            revision=1,
-        )
+        return dict(mode="ask", sandboxMode=DEFAULT_SANDBOX, sandboxDraft=False, inheritParentPermission=False,
+                    allowAutonomousCrossProject=False, allowAgentCreateProject=False, revision=1)
     try:
         if p.stat().st_size > 4096:
             raise ValueError("permission profile exceeds bound")
@@ -170,6 +163,14 @@ def call_session():
     return (current_call() or {}).get("sessionId")
 
 
+def _scheduled_sandbox(eff_mode, write, execute, *, independent=False, global_sandbox=None):
+    if not write and not execute:
+        return "read-only"
+    if eff_mode == "full":
+        return "danger-full-access"
+    return "read-only" if (not independent and global_sandbox == "read-only") else DEFAULT_SANDBOX
+
+
 def profile(session=None):
     session = session or call_session()
     if not session:
@@ -185,14 +186,13 @@ def profile(session=None):
         return profile(parent_id)
     if scheduled := thread.get("scheduledRun"):
         sched_auth = scheduled.get("authority") or {}
-        if sched_auth.get("independent") is True and sched_auth.get("mode") in MODES:
+        if sched_auth.get("mode") in MODES:
             base = default_profile()
-            eff_mode = sched_auth["mode"]
-            return dict(
-                base,
-                mode=eff_mode,
-                sandboxMode="danger-full-access" if eff_mode == "full" else DEFAULT_SANDBOX,
-            )
+            indep = sched_auth.get("independent") is True
+            eff_mode = sched_auth["mode"] if indep else _min_mode(sched_auth["mode"], base["mode"])
+            eff_sb = _scheduled_sandbox(eff_mode, bool(sched_auth.get("write")), bool(sched_auth.get("execute")),
+                                        independent=indep, global_sandbox=base["sandboxMode"])
+            return dict(base, mode=eff_mode, sandboxMode=eff_sb)
     if thread.get("projectless") and not (thread.get("scheduledPlanId") or thread.get("scheduledRun")):
         # 已有未设档的旧普通会话沿用旧安装默认，不因更改新建默认而静默提权。
         return _read_profile(directory() / "profile.json")
@@ -226,11 +226,7 @@ def _preset(mode, confirm, sandbox_draft_flag=False):
         raise W.Problem("invalid_permission", "沙箱草稿开关必须为布尔值")
     if mode == "full" and confirm is not True:
         raise W.Problem("confirmation", "完全访问权限须由用户明确开启", 403)
-    return dict(
-        mode=mode,
-        sandboxMode="danger-full-access" if mode == "full" else DEFAULT_SANDBOX,
-        sandboxDraft=sandbox_draft_flag,
-    )
+    return dict(mode=mode, sandboxMode="danger-full-access" if mode == "full" else DEFAULT_SANDBOX, sandboxDraft=sandbox_draft_flag)
 
 
 def new_chat_profile(body):
@@ -461,13 +457,14 @@ def freeze(run, session):
         thread = W.registry()["threads"].get(session, {})
         if scheduled := thread.get("scheduledRun"):
             sched_auth = scheduled.get("authority") or {}
-            if sched_auth.get("independent") is True and sched_auth.get("mode") in MODES:
-                parent_ceiling = sched_auth["mode"]
-            else:
-                parent_ceiling = _min_mode(sched_auth["mode"], current_prof["mode"])
-            parent_sandbox_ceiling = _min_sandbox(
-                sched_auth.get("sandboxMode", DEFAULT_SANDBOX), current_prof["sandboxMode"]
-            )
+            indep = sched_auth.get("independent") is True
+            base_prof = default_profile()
+            parent_ceiling = (sched_auth["mode"] if indep and sched_auth.get("mode") in MODES
+                              else _min_mode(sched_auth["mode"], current_prof["mode"]))
+            sched_sb = _scheduled_sandbox(parent_ceiling, bool(sched_auth.get("write")),
+                                          bool(sched_auth.get("execute")),
+                                          independent=indep, global_sandbox=base_prof["sandboxMode"])
+            parent_sandbox_ceiling = sched_sb if indep else _min_sandbox(sched_sb, current_prof["sandboxMode"])
             current_prof["mode"] = parent_ceiling
             current_prof["sandboxMode"] = parent_sandbox_ceiling
         parent = thread.get("subtaskOf")
@@ -512,16 +509,7 @@ def mark_turn_injection_suspect(reasons=None) -> bool:
     run = current()
     if not isinstance(run, dict):
         return False
-    norm_reasons: list[str] = []
-    if isinstance(reasons, str):
-        s = reasons.strip()
-        if s:
-            norm_reasons.append(s[:200])
-    elif isinstance(reasons, (list, tuple, set)):
-        for item in reasons:
-            s = str(item or "").strip()
-            if s:
-                norm_reasons.append(s[:200])
+    norm_reasons = [s[:200] for item in ([reasons] if isinstance(reasons, str) else (reasons if isinstance(reasons, (list, tuple, set)) else ())) if (s := str(item or "").strip())]
     run_id = run.get("runId")
     if run_id:
         try:
@@ -529,24 +517,14 @@ def mark_turn_injection_suspect(reasons=None) -> bool:
                 found = db.execute("SELECT data FROM runs WHERE id=?", (run_id,)).fetchone()
                 if found:
                     state = json.loads(found[0])
-                    existing = list(state.get("injectionReasons") or [])
-                    for r in norm_reasons:
-                        if r not in existing:
-                            existing.append(r)
-                    state["injectionSuspect"] = True
-                    state["injectionReasons"] = existing[:20]
+                    existing = list(dict.fromkeys([*(state.get("injectionReasons") or ()), *norm_reasons]))[:20]
+                    state.update(injectionSuspect=True, injectionReasons=existing)
                     db.execute("UPDATE runs SET data=? WHERE id=?", (json.dumps(state), run_id))
-                    run["injectionSuspect"] = True
-                    run["injectionReasons"] = list(state["injectionReasons"])
+                    run.update(injectionSuspect=True, injectionReasons=list(existing))
                     return True
         except Exception:
             pass
-    existing = list(run.get("injectionReasons") or [])
-    for r in norm_reasons:
-        if r not in existing:
-            existing.append(r)
-    run["injectionSuspect"] = True
-    run["injectionReasons"] = existing[:20]
+    run.update(injectionSuspect=True, injectionReasons=list(dict.fromkeys([*(run.get("injectionReasons") or ()), *norm_reasons]))[:20])
     return True
 
 
@@ -1044,6 +1022,31 @@ def _is_safe_dev_command(argv):
     return False
 
 
+def _active_scheduled_run():
+    sid = call_session()
+    if not sid:
+        return None
+    try:
+        return (W.registry().get("threads", {}).get(sid) or {}).get("scheduledRun")
+    except Exception:
+        return None
+
+
+def _scheduled_scope_match(scheduled, target_path, need):
+    if not isinstance(scheduled, dict) or not isinstance(target_path, str) or not target_path.strip():
+        return False
+    auth = scheduled.get("authority") or {}
+    scope_path = (scheduled.get("resource") or {}).get("path")
+    if not auth.get(need) or not isinstance(scope_path, str) or not scope_path.strip():
+        return False
+    try:
+        t_norm = Path(os.path.normcase(str(Path(target_path).resolve())))
+        s_norm = Path(os.path.normcase(str(Path(scope_path).resolve())))
+        return t_norm.is_relative_to(s_norm)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def rule_review(action):
     """`auto`（帮我批准）档的毫秒级确定性规则引擎：无网络阻塞、零 token 消耗。
 
@@ -1127,6 +1130,8 @@ def rule_review(action):
             return dict(decision="human", reason=f"高危命令（{shell_info['headline']}）：{top_reason}，请人工确认")
         if _is_safe_dev_command(argv):
             return dict(decision="allow", reason="规则引擎：常规只读或开发测试命令直接放行")
+        if _scheduled_scope_match(_active_scheduled_run(), action.get("cwd"), "execute"):
+            return dict(decision="allow", reason="规则引擎：定时计划已确认目录内的非破坏性命令放行")
         return dict(decision="human", reason="通用终端命令涉及未知副作用，请人工确认或设为本会话允许")
     # 3b. 外部 CLI 桥接审批（主要在 ask 档等待期间用户主动升档到 auto 时生效）
     if kind == "cli-tool-approval":
@@ -1140,6 +1145,8 @@ def rule_review(action):
         return dict(decision="allow", reason="规则引擎：已切换为帮我批准，放行该外部 CLI 常规操作")
     # 4. 跨目录写盘、外部下载、仓库导入、远程插件与付费生成统一交用户确认
     if kind in {"local-write", "local-edit"}:
+        if _scheduled_scope_match(_active_scheduled_run(), action.get("path") or action.get("directory"), "write"):
+            return dict(decision="allow", reason="规则引擎：定时计划已确认目录内的文件写入放行")
         return dict(decision="human", reason="项目外文件写入需要用户确认（可选择本会话允许该目录）")
     if kind == "remote-plugin":
         if (
@@ -1270,35 +1277,30 @@ def authorize(action, *, human_only=False, validate_live=lambda: None, session_s
         raise W.Problem("security_payload", "动作参数含疑似高置信度凭据，未执行", 403)
     if mode == "full" and not human_only and not full_host_input_needs_ack:
         return None
-    # 检查当前会话是否已由用户授予对应的临时白名单
-    if not human_only and session_scope and has_session_grant(run["sessionId"], session_scope):
-        grant_id = uuid.uuid4().hex
-        granted_row = dict(
-            id=grant_id,
-            runId=run["runId"],
-            sessionId=run["sessionId"],
-            actionId=(current_call() or {}).get("actionId"),
-            action=redact(eff_action),
-            sessionScope=session_scope,
-            fingerprint=hashlib.sha256(encoded.encode()).hexdigest(),
-            revision=active["revision"],
-            mode=mode,
-            createdAt=time.time(),
-            expiresAt=time.time() + TTL,
-            consumedAt=time.time(),
-            state="consumed",
-            reason="命中本会话已允许白名单",
-            reviewer="session-grant",
+    def _fast_grant(reviewer, reason, *, reset_denials=False, scope_val=None):
+        gid = uuid.uuid4().hex
+        now_t = time.time()
+        granted = dict(
+            id=gid, runId=run["runId"], sessionId=run["sessionId"], actionId=(current_call() or {}).get("actionId"),
+            action=redact(eff_action), fingerprint=hashlib.sha256(encoded.encode()).hexdigest(),
+            revision=active["revision"], mode=mode, createdAt=now_t, expiresAt=now_t + TTL, consumedAt=now_t,
+            state="consumed", reason=reason, reviewer=reviewer,
         )
+        if scope_val is not None:
+            granted["sessionScope"] = scope_val
         with database() as db:
             state = json.loads(db.execute("SELECT data FROM runs WHERE id=?", (run["runId"],)).fetchone()[0])
             if state.get("stopped"):
                 raise W.Problem("security_stopped", "本轮操作已停止", 403)
-            if state.get("denials"):
+            if reset_denials and state.get("denials"):
                 state["denials"] = 0
                 db.execute("UPDATE runs SET data=? WHERE id=?", (json.dumps(state), run["runId"]))
-            db.execute("INSERT INTO requests VALUES(?,?,?)", (grant_id, run["runId"], json.dumps(granted_row)))
-        return grant_id
+            db.execute("INSERT INTO requests VALUES(?,?,?)", (gid, run["runId"], json.dumps(granted)))
+        return gid
+
+    # 检查当前会话是否已由用户授予对应的临时白名单
+    if not human_only and session_scope and has_session_grant(run["sessionId"], session_scope):
+        return _fast_grant("session-grant", "命中本会话已允许白名单", reset_denials=True, scope_val=session_scope)
 
     use_llm = os.environ.get("HARNESS_AUTO_LLM_REVIEW") == "1"
     pre_rule_decision = None
@@ -1306,33 +1308,12 @@ def authorize(action, *, human_only=False, validate_live=lambda: None, session_s
     if mode == "auto" and not human_only and not use_llm:
         pre_rule_decision = rule_review(eff_action)
         if pre_rule_decision["decision"] == "allow":
-            grant_id = uuid.uuid4().hex
-            granted_row = dict(
-                id=grant_id,
-                runId=run["runId"],
-                sessionId=run["sessionId"],
-                actionId=(current_call() or {}).get("actionId"),
-                action=redact(eff_action),
-                fingerprint=hashlib.sha256(encoded.encode()).hexdigest(),
-                revision=active["revision"],
-                mode=mode,
-                createdAt=time.time(),
-                expiresAt=time.time() + TTL,
-                consumedAt=time.time(),
-                state="consumed",
-                reason=pre_rule_decision["reason"][:1000],
-                reviewer="rule-engine",
+            trimmed_scope = (
+                {k: session_scope[k] for k in ("kind", "target", "label") if k in session_scope}
+                if isinstance(session_scope, dict) and session_scope.get("kind") and session_scope.get("target")
+                else None
             )
-            if isinstance(session_scope, dict) and session_scope.get("kind") and session_scope.get("target"):
-                granted_row["sessionScope"] = {
-                    k: session_scope[k] for k in ("kind", "target", "label") if k in session_scope
-                }
-            with database() as db:
-                state = json.loads(db.execute("SELECT data FROM runs WHERE id=?", (run["runId"],)).fetchone()[0])
-                if state.get("stopped"):
-                    raise W.Problem("security_stopped", "本轮操作已停止", 403)
-                db.execute("INSERT INTO requests VALUES(?,?,?)", (grant_id, run["runId"], json.dumps(granted_row)))
-            return grant_id
+            return _fast_grant("rule-engine", pre_rule_decision["reason"][:1000], scope_val=trimmed_scope)
 
     # B15：外部安全模型载荷校验必须先于扣减审查额度与写库登记，防止被拒动作白扣额度并永久残留在 reviewing。
     if mode == "auto" and not human_only and use_llm:
@@ -1462,12 +1443,7 @@ def authorize(action, *, human_only=False, validate_live=lambda: None, session_s
                 row.update(state="consumed", consumedAt=time.time())
                 _put(db, row)
                 if full_host_input_needs_ack and not injection_escalated:
-                    ack_norm = _normalize_grant_target(_FULL_HOST_INPUT_ACK_SCOPE["kind"], _FULL_HOST_INPUT_ACK_SCOPE["target"])
-                    ack_gid = hashlib.sha256(f"{run['sessionId']}\0{_FULL_HOST_INPUT_ACK_SCOPE['kind']}\0{ack_norm}".encode("utf-8")).hexdigest()[:32]
-                    db.execute(
-                        "INSERT OR REPLACE INTO session_grants(id, session, kind, target, created_at) VALUES(?,?,?,?,?)",
-                        (ack_gid, run["sessionId"], _FULL_HOST_INPUT_ACK_SCOPE["kind"], ack_norm, time.time()),
-                    )
+                    _insert_session_grant(db, run["sessionId"], _FULL_HOST_INPUT_ACK_SCOPE)
                 return row["id"]
             if row["state"] in {"denied", "revoked", "expired"}:
                 if row["state"] == "expired":
@@ -1584,17 +1560,33 @@ def read_view(query, session=None):
     return 200, result
 
 
+def _insert_session_grant(db, session_id, scope):
+    if not isinstance(scope, dict):
+        return
+    norm = _normalize_grant_target(scope.get("kind"), _resolve_scope_target(scope))
+    if not norm:
+        return
+    gid = hashlib.sha256(f"{session_id}\0{scope['kind']}\0{norm}".encode("utf-8")).hexdigest()[:32]
+    db.execute("INSERT OR REPLACE INTO session_grants(id, session, kind, target, created_at) VALUES(?,?,?,?,?)",
+               (gid, session_id, scope["kind"], norm, time.time()))
+
+
 def _validate_authority_override(raw):
     if not isinstance(raw, dict):
         raise W.Problem("invalid_approval", "authority 覆盖配置必须是对象", 400)
-    if set(raw) != {"mode", "write", "execute"}:
-        raise W.Problem("invalid_approval", "authority 覆盖仅允许包含 mode、write、execute 字段", 400)
+    if not ({"mode", "write", "execute"} <= set(raw)) or (set(raw) - {"mode", "write", "execute", "independent"}):
+        raise W.Problem("invalid_approval", "authority 覆盖仅允许包含 mode、write、execute 及可选 independent 字段", 400)
     mode = raw.get("mode")
     if not isinstance(mode, str) or mode not in MODES:
         raise W.Problem("invalid_approval", "authority.mode 必须是 ask、auto 或 full", 400)
     if type(raw.get("write")) is not bool or type(raw.get("execute")) is not bool:
         raise W.Problem("invalid_approval", "authority.write 与 authority.execute 必须是布尔值", 400)
-    return {"mode": mode, "write": raw["write"], "execute": raw["execute"]}
+    out = {"mode": mode, "write": raw["write"], "execute": raw["execute"]}
+    if "independent" in raw:
+        if type(raw["independent"]) is not bool:
+            raise W.Problem("invalid_approval", "authority.independent 必须是布尔值", 400)
+        out["independent"] = raw["independent"]
+    return out
 
 
 def decide(request_id, body):
@@ -1611,7 +1603,7 @@ def decide(request_id, body):
     if raw_overrides is not None:
         if not isinstance(raw_overrides, dict):
             raise W.Problem("invalid_approval", "overrides 必须是对象", 400)
-        if set(raw_overrides) - {"modelProfileId", "authority", "deleteConversation"}:
+        if set(raw_overrides) - {"modelProfileId", "authority", "enabled", "workingDirectory", "deleteConversation"}:
             raise W.Problem("invalid_approval", "overrides 包含不支持的字段", 400)
     overrides_src = raw_overrides if isinstance(raw_overrides, dict) else {}
 
@@ -1632,9 +1624,26 @@ def decide(request_id, body):
 
     has_authority_override = ("authority" in overrides_src) or ("authority" in body)
     raw_authority = overrides_src["authority"] if "authority" in overrides_src else body.get("authority")
-    validated_authority = None
-    if has_authority_override:
-        validated_authority = _validate_authority_override(raw_authority)
+    validated_authority = _validate_authority_override(raw_authority) if has_authority_override else None
+
+    has_enabled_override = ("enabled" in overrides_src) or ("enabled" in body)
+    raw_enabled = overrides_src["enabled"] if "enabled" in overrides_src else body.get("enabled")
+    if has_enabled_override and type(raw_enabled) is not bool:
+        raise W.Problem("invalid_approval", "enabled 必须是布尔值", 400)
+    validated_enabled = raw_enabled if has_enabled_override else None
+
+    has_wd_override = ("workingDirectory" in overrides_src) or ("workingDirectory" in body)
+    raw_wd = overrides_src["workingDirectory"] if "workingDirectory" in overrides_src else body.get("workingDirectory")
+    validated_wd = None
+    if has_wd_override:
+        if raw_wd is None or (isinstance(raw_wd, str) and not raw_wd.strip()):
+            validated_wd = None
+        elif isinstance(raw_wd, str):
+            if decision == "allow":
+                from . import scheduled_execution
+                validated_wd = scheduled_execution.validate_working_directory(raw_wd)
+        else:
+            raise W.Problem("invalid_approval", "workingDirectory 必须是目录路径字符串或 null", 400)
 
     with database() as db:
         found = db.execute("SELECT data FROM requests WHERE id=?", (request_id,)).fetchone()
@@ -1643,54 +1652,35 @@ def decide(request_id, body):
             _put(db, row)
         current_prof = profile(row["sessionId"]) if row.get("sessionId") else default_profile()
         downgraded = row.get("mode") in RANK and RANK[current_prof["mode"]] < RANK[row["mode"]]
-        valid = (
-            row.get("state") == "pending"
-            and not downgraded
-            and row["fingerprint"] == body.get("fingerprint")
-        )
+        valid = row.get("state") == "pending" and not downgraded and row["fingerprint"] == body.get("fingerprint")
         if valid:
             action_kind = (row.get("action") or {}).get("kind")
-            if decision == "allow" and has_authority_override and action_kind != "scheduled-task-create":
-                raise W.Problem("invalid_approval", "仅创建定时任务审批支持修改权限上限", 400)
+            if decision == "allow" and (has_authority_override or has_enabled_override or has_wd_override) and action_kind != "scheduled-task-create":
+                raise W.Problem("invalid_approval", "仅创建定时任务审批支持修改权限上限、启用状态或工作目录", 400)
             if decision == "deny":
-                reason = f"用户拒绝：{note.strip()}" if note and note.strip() else "用户拒绝"
-                row.update(state="denied", reviewer="human", reason=reason)
+                row.update(state="denied", reviewer="human", reason=f"用户拒绝：{note.strip()}" if note and note.strip() else "用户拒绝")
             elif decision == "allow_session":
                 row.update(state="approved", reviewer="human", reason="用户允许本会话此类操作")
-                scope = row.get("sessionScope")
-                if isinstance(scope, dict) and not row.get("injectionEscalated"):
-                    norm = _normalize_grant_target(scope.get("kind"), _resolve_scope_target(scope))
-                    if norm:
-                        gid = hashlib.sha256(f"{row['sessionId']}\0{scope['kind']}\0{norm}".encode("utf-8")).hexdigest()[:32]
-                        db.execute(
-                            "INSERT OR REPLACE INTO session_grants(id, session, kind, target, created_at) VALUES(?,?,?,?,?)",
-                            (gid, row["sessionId"], scope["kind"], norm, time.time()),
-                        )
-                if action_kind == "desktop-host-input" and row.get("mode") == "full" and not row.get("injectionEscalated"):
-                    ack_norm = _normalize_grant_target(_FULL_HOST_INPUT_ACK_SCOPE["kind"], _FULL_HOST_INPUT_ACK_SCOPE["target"])
-                    ack_gid = hashlib.sha256(f"{row['sessionId']}\0{_FULL_HOST_INPUT_ACK_SCOPE['kind']}\0{ack_norm}".encode("utf-8")).hexdigest()[:32]
-                    db.execute(
-                        "INSERT OR REPLACE INTO session_grants(id, session, kind, target, created_at) VALUES(?,?,?,?,?)",
-                        (ack_gid, row["sessionId"], _FULL_HOST_INPUT_ACK_SCOPE["kind"], ack_norm, time.time()),
-                    )
+                if not row.get("injectionEscalated"):
+                    _insert_session_grant(db, row["sessionId"], row.get("sessionScope"))
+                    if action_kind == "desktop-host-input" and row.get("mode") == "full":
+                        _insert_session_grant(db, row["sessionId"], _FULL_HOST_INPUT_ACK_SCOPE)
             else:
                 row.update(state="approved", reviewer="human", reason="用户批准一次")
                 if action_kind == "desktop-host-input" and row.get("mode") == "full" and not row.get("injectionEscalated"):
-                    ack_norm = _normalize_grant_target(_FULL_HOST_INPUT_ACK_SCOPE["kind"], _FULL_HOST_INPUT_ACK_SCOPE["target"])
-                    ack_gid = hashlib.sha256(f"{row['sessionId']}\0{_FULL_HOST_INPUT_ACK_SCOPE['kind']}\0{ack_norm}".encode("utf-8")).hexdigest()[:32]
-                    db.execute(
-                        "INSERT OR REPLACE INTO session_grants(id, session, kind, target, created_at) VALUES(?,?,?,?,?)",
-                        (ack_gid, row["sessionId"], _FULL_HOST_INPUT_ACK_SCOPE["kind"], ack_norm, time.time()),
-                    )
+                    _insert_session_grant(db, row["sessionId"], _FULL_HOST_INPUT_ACK_SCOPE)
                 human_overrides = {}
                 if action_kind == "scheduled-task-create":
                     if has_model_override:
                         human_overrides["modelProfileId"] = validated_model_pid
                     if has_authority_override:
                         human_overrides["authority"] = validated_authority
-                elif action_kind == "scheduled-task-delete":
-                    if has_delete_conv_override:
-                        human_overrides["deleteConversation"] = validated_delete_conv
+                    if has_enabled_override:
+                        human_overrides["enabled"] = validated_enabled
+                    if has_wd_override:
+                        human_overrides["workingDirectory"] = validated_wd
+                elif action_kind == "scheduled-task-delete" and has_delete_conv_override:
+                    human_overrides["deleteConversation"] = validated_delete_conv
                 if human_overrides:
                     row["humanOverrides"] = human_overrides
             _put(db, row)

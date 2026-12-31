@@ -44,7 +44,12 @@ type Timing = {
   weekday?: number;
   eventTopic?: string;
 };
-type Target = { projectId: string | null; resourceId?: string; checkoutConversationId?: string | null };
+type Target = {
+  projectId: string | null;
+  resourceId?: string;
+  checkoutConversationId?: string | null;
+  workingDirectory?: string | null;
+};
 type PlanFields = { title: string; instructions: string; timing: Timing };
 type Plan = PlanFields & {
   id: string; revision: number; enabled: boolean; nextRunAt: number | null;
@@ -54,6 +59,7 @@ type Plan = PlanFields & {
   authority: Limits & { revision: number };
 };
 type SavePlan = PlanFields & {
+  enabled: boolean;
   target: Target;
   authority: Limits & { expectedRevision: number };
   modelProfileId: string | null;
@@ -161,13 +167,16 @@ function LimitsSummary({ limits }: { limits: Limits }) {
 }
 
 function PlanForm({
-  heading, plan, projects, projectsUnavailable, conversations, conversationsUnavailable,
+  heading, plan, planRunning = false, projects, projectsUnavailable, conversations, conversationsUnavailable,
   active, stale, busy, onSave, onReload, onCancel,
 }: Destinations & {
-  heading: RefObject<HTMLHeadingElement | null>; plan?: Plan; active: boolean; stale: boolean; busy: boolean;
+  heading: RefObject<HTMLHeadingElement | null>; plan?: Plan; planRunning?: boolean; active: boolean; stale: boolean; busy: boolean;
   onSave: (body: SavePlan) => void; onReload: () => void; onCancel: () => void;
 }) {
-  const { t } = useUiLanguage();
+  const { t, locale } = useUiLanguage();
+  const copy = (zh: string, en: string) => (locale === "en" ? en : zh);
+  const queryClient = useQueryClient();
+  const cachedProfile = queryClient.getQueryData<PermissionProfile>([...schedulesKey, "permissions"]);
   const [fields, setFields] = useState<PlanFields>(() => {
     const baseTiming = initialTiming();
     return {
@@ -181,11 +190,38 @@ function PlanForm({
       },
     };
   });
+  const [enabled, setEnabled] = useState<boolean>(() => (plan ? plan.enabled : true));
   const [destination, setDestination] = useState(() => ({
-    projectId: plan?.target.projectId ?? "", resourceId: plan?.target.resourceId ?? "",
-    worktree: !!plan?.target.checkoutConversationId, owner: plan?.target.checkoutConversationId ?? "",
+    projectId: plan?.target.projectId ?? "",
+    resourceId: plan?.target.resourceId ?? "",
+    worktree: !!plan?.target.checkoutConversationId,
+    owner: plan?.target.checkoutConversationId ?? "",
+    workingDirectory: !plan?.target.projectId ? (plan?.target.workingDirectory ?? "") : "",
   }));
-  const [limits, setLimits] = useState<Limits>(plan?.authority ?? { mode: "ask", write: false, execute: false });
+  const [pickingDir, setPickingDir] = useState(false);
+  const [limitsTouched, setLimitsTouched] = useState(Boolean(plan));
+  const [seededFromProfile, setSeededFromProfile] = useState(() => Boolean(plan || cachedProfile));
+  const [limits, setLimits] = useState<Limits>(() => {
+    if (plan) {
+      return {
+        mode: plan.authority.mode,
+        write: plan.authority.write,
+        execute: plan.authority.execute,
+        independent: plan.authority.independent ?? (plan.authority.mode !== "ask"),
+      };
+    }
+    const initialMode: PermissionMode =
+      cachedProfile && permissionOptions.some(([id]) => id === cachedProfile.mode)
+        ? cachedProfile.mode
+        : "ask";
+    const autoCapable = initialMode === "full" || initialMode === "auto";
+    return {
+      mode: initialMode,
+      write: autoCapable,
+      execute: autoCapable,
+      independent: initialMode !== "ask",
+    };
+  });
   const [modelProfileId, setModelProfileId] = useState<string>(plan?.modelProfileId ?? "");
   const [confirmation, setConfirmation] = useState("");
   const permissions = useQuery({
@@ -240,10 +276,37 @@ function PlanForm({
   const profile = permissions.isError ? undefined : permissions.data;
   const maxMode = permissionOptions.findIndex(([id]) => id === profile?.mode);
   const selectedModeIndex = permissionOptions.findIndex(([id]) => id === limits.mode);
-  const isIndependentMode = Boolean(profile && maxMode >= 0 && selectedModeIndex > maxMode);
+  const isAboveGlobalMode = Boolean(profile && maxMode >= 0 && selectedModeIndex > maxMode);
+  const effectiveIndependent = limits.mode !== "ask" && (isAboveGlobalMode || limits.independent !== false);
   const canSetMode = selectedModeIndex >= 0;
-  const canWrite = !destination.projectId || root?.write === true;
-  const canExecute = !destination.projectId || root?.execute === true;
+  const isPrimaryProjectFolder = Boolean(
+    destination.projectId &&
+    root &&
+    project?.folderResourceId &&
+    root.id === project.folderResourceId,
+  );
+  const canWrite = !destination.projectId || isPrimaryProjectFolder || root?.write === true;
+  const canExecute = !destination.projectId || isPrimaryProjectFolder || root?.execute === true;
+  const planThread = plan?.conversationId
+    ? conversations.find(item => item.id === plan.conversationId)
+    : undefined;
+  const targetLocked = Boolean(plan && (planRunning || planThread?.runtime?.active));
+  const canChooseDirectory =
+    typeof window !== "undefined" && typeof window.workbench?.chooseProject === "function";
+
+  useEffect(() => {
+    if (plan || !profile || seededFromProfile || limitsTouched) return;
+    const nextMode: PermissionMode = permissionOptions.some(([id]) => id === profile.mode) ? profile.mode : "ask";
+    const autoCapable = nextMode === "full" || nextMode === "auto";
+    setLimits({
+      mode: nextMode,
+      write: autoCapable && canWrite,
+      execute: autoCapable && canExecute,
+      independent: nextMode !== "ask",
+    });
+    setSeededFromProfile(true);
+  }, [plan, profile, seededFromProfile, limitsTouched, canWrite, canExecute]);
+
   const isEventTiming = fields.timing.frequency === "event";
   const trimmedEventTopic = (fields.timing.eventTopic ?? "").trim();
   const eventTopicInvalid = isEventTiming && trimmedEventTopic.length > 0 &&
@@ -255,7 +318,17 @@ function PlanForm({
         (fields.timing.timezone ?? "").trim() &&
         (fields.timing.frequency !== "once" || fields.timing.date),
       );
-  const confirmKey = JSON.stringify([profile?.revision, root?.path, checkout?.id, checkout?.path, modelProfileId]);
+  const trimmedWorkingDir = destination.workingDirectory.trim();
+  const confirmKey = JSON.stringify([
+    profile?.revision,
+    root?.path,
+    checkout?.id,
+    checkout?.path,
+    trimmedWorkingDir,
+    modelProfileId,
+    enabled,
+    effectiveIndependent,
+  ]);
   const checked = confirmation === confirmKey;
   const ready = !!(profile && !stale && !locationIssue && !modelMissing && canSetMode &&
     (!limits.write || canWrite) && (!limits.execute || canExecute) && fields.title.trim() &&
@@ -264,9 +337,30 @@ function PlanForm({
   const setTiming = (patch: Partial<Timing>) => safeUpdate(() => setFields(old => ({ ...old, timing: { ...old.timing, ...patch } })));
   const setLocation = (next: typeof destination) => safeUpdate(() => {
     setDestination(next);
-    setLimits(old => ({ ...old, write: false, execute: false }));
   });
-  const setLimit = (patch: Partial<Limits>) => safeUpdate(() => setLimits(old => ({ ...old, ...patch })));
+  const setLimit = (patch: Partial<Limits>) => safeUpdate(() => {
+    setLimitsTouched(true);
+    setLimits(old => {
+      const next = { ...old, ...patch };
+      if (patch.mode !== undefined && patch.independent === undefined) {
+        next.independent = patch.mode === "ask" ? false : (old.mode === "ask" ? true : old.independent !== false);
+      }
+      return next;
+    });
+  });
+
+  async function pickWorkingDirectory() {
+    if (busy || targetLocked || pickingDir || !canChooseDirectory) return;
+    setPickingDir(true);
+    try {
+      const picked = await window.workbench.chooseProject();
+      if (picked) setLocation({ ...destination, workingDirectory: picked });
+    } catch {
+      // Ignore cancelled or unavailable native folder dialog.
+    } finally {
+      setPickingDir(false);
+    }
+  }
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -286,19 +380,26 @@ function PlanForm({
           timezone: cleanZone,
           ...(frequency === "once" ? { date } : frequency === "weekly" ? { weekday } : {}),
         };
+    const targetPayload: Target = destination.projectId
+      ? {
+          projectId: destination.projectId,
+          resourceId: destination.resourceId,
+          ...(destination.worktree ? { checkoutConversationId: destination.owner } : {}),
+        }
+      : trimmedWorkingDir
+        ? { projectId: null, workingDirectory: trimmedWorkingDir }
+        : { projectId: null };
     onSave({
       title: fields.title.trim(), instructions: fields.instructions.trim(),
       timing: timingPayload,
-      target: destination.projectId ? {
-        projectId: destination.projectId, resourceId: destination.resourceId,
-        ...(destination.worktree ? { checkoutConversationId: destination.owner } : {}),
-      } : { projectId: null },
+      enabled,
+      target: targetPayload,
       authority: {
         mode: limits.mode,
         write: limits.write,
         execute: limits.execute,
         expectedRevision: profile.revision,
-        ...(isIndependentMode ? { independent: true } : {}),
+        ...(effectiveIndependent ? { independent: true } : {}),
       },
       modelProfileId: modelProfileId || null,
       confirm: true,
@@ -307,14 +408,42 @@ function PlanForm({
 
   return <form className="schedule-preview-form" aria-labelledby="schedule-form-heading" onSubmit={submit}>
     <h2 id="schedule-form-heading" ref={heading} tabIndex={-1}>{t(plan ? "编辑计划" : "新建计划")}</h2>
+    {plan && !plan.enabled && (
+      !enabled ? (
+        <div className="schedule-paused-banner" data-paused-banner="form">
+          <InlineAlert
+            tone="warning"
+            title={copy("此计划当前处于「已暂停」状态，不会按计划自动触发", "This schedule is currently paused and will not run automatically")}
+            description={copy("仅修改权限或说明并保存不会自动恢复运行；请勾选下方「保存后保持启用」或点击右侧按钮。", "Saving edits while unchecked keeps it paused; check Keep enabled after saving or click Enable on save.")}
+            action={
+              <button
+                type="button"
+                className="schedule-preview-primary"
+                disabled={busy}
+                onClick={() => safeUpdate(() => setEnabled(true))}
+              >
+                {copy("立即勾选启用", "Enable on save")}
+              </button>
+            }
+          />
+        </div>
+      ) : (
+        <div className="schedule-paused-banner" data-paused-banner="form-resuming">
+          <InlineAlert
+            tone="info"
+            title={copy("已勾选启用：保存后将恢复按时自动触发并重新计算下次运行时间", "Enabled for save: saving will resume automatic triggering and compute the next run time")}
+          />
+        </div>
+      )
+    )}
     {stale && <div role="alert">{t("计划已更新。载入最新版本会替换当前表单。")}
       <div className="schedule-preview-actions"><button type="button" disabled={busy} onClick={onReload}>{t("载入最新版本")}</button></div>
     </div>}
     <fieldset className="schedule-form-fields" disabled={busy}>
       <label>{t("计划名称")}<input required maxLength={100} value={fields.title}
-        onChange={event => safeUpdate(() => setFields({ ...fields, title: event.target.value }))}/></label>
+        onChange={event => safeUpdate(() => setFields(old => ({ ...old, title: event.target.value })))}/></label>
       <label>{t("任务说明")}<textarea required maxLength={20000} rows={3} value={fields.instructions}
-        onChange={event => safeUpdate(() => setFields({ ...fields, instructions: event.target.value }))}/></label>
+        onChange={event => safeUpdate(() => setFields(old => ({ ...old, instructions: event.target.value })))}/></label>
       <div className="schedule-preview-fields">
         <label>{t("频率")}<select value={fields.timing.frequency}
           onChange={event => setTiming({ frequency: event.target.value as Timing["frequency"] })}>
@@ -348,34 +477,80 @@ function PlanForm({
           : <p className="schedule-preview-meta">{t("可通过本机 POST /api/v2/events/trigger 主动唤醒执行，留空则支持按计划 ID 触发。")}</p>
       )}
       <div className="schedule-preview-fields">
-        <label>{t("归属")}<select value={destination.projectId} disabled={!!plan} onChange={event => {
+        <label>{t("归属")}<select value={destination.projectId} disabled={targetLocked} onChange={event => {
           const selected = projects.find(item => item.id === event.target.value);
           const available = projectCodeRoots(selected);
           const preferred = available.find(item => item.id === selected?.folderResourceId) ?? available[0];
-          setLocation({ projectId: event.target.value, resourceId: preferred?.id ?? "", worktree: false, owner: "" });
+          setLocation({
+            projectId: event.target.value,
+            resourceId: preferred?.id ?? "",
+            worktree: false,
+            owner: "",
+            workingDirectory: event.target.value ? "" : destination.workingDirectory,
+          });
         }}>
           <option value="">{t("普通会话")}</option>
           {destination.projectId && !project && <option value={destination.projectId}>{t("原项目不可用")}</option>}
           {projects.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
         </select></label>
-        {project && <label>{t("代码目录")}<select value={destination.resourceId} onChange={event =>
+        {project && <label>{t("代码目录")}<select value={destination.resourceId} disabled={targetLocked} onChange={event =>
           setLocation({ ...destination, resourceId: event.target.value, owner: "" })}>
           {!root && <option value={destination.resourceId}>{t("请选择代码目录")}</option>}
           {roots.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
         </select></label>}
-        {project && <label>{t("工作位置")}<select value={destination.worktree ? "worktree" : "local"} onChange={event =>
+        {project && <label>{t("工作位置")}<select value={destination.worktree ? "worktree" : "local"} disabled={targetLocked} onChange={event =>
           setLocation({ ...destination, worktree: event.target.value === "worktree", owner: "" })}>
           <option value="local">{t("项目原目录")}</option><option value="worktree">{t("已有工作树")}</option>
         </select></label>}
       </div>
-      {project && destination.worktree && <label>{t("工作树所在会话")}<select value={destination.owner} onChange={event =>
+      {project && destination.worktree && <label>{t("工作树所在会话")}<select value={destination.owner} disabled={targetLocked} onChange={event =>
         setLocation({ ...destination, owner: event.target.value })}>
         {!owner && destination.owner && <option value={destination.owner}>{t("原会话不可用")}</option>}
         <option value="">{t("请选择项目会话")}</option>
         {owners.map(item => <option key={item.id} value={item.id}>{item.title}</option>)}
       </select></label>}
+      {!destination.projectId && (
+        <div className="schedule-dir-picker">
+          <label>
+            {copy("工作目录（可选）", "Working directory (optional)")}
+            <div className="schedule-dir-picker-row">
+              <input
+                type="text"
+                aria-label={copy("工作目录（可选）", "Working directory (optional)")}
+                disabled={targetLocked}
+                placeholder={copy("留空使用定时会话的专属工作目录", "Leave empty for dedicated scheduled folder")}
+                value={destination.workingDirectory}
+                onChange={event => setLocation({ ...destination, workingDirectory: event.target.value })}
+              />
+              {canChooseDirectory && (
+                <button
+                  type="button"
+                  disabled={busy || targetLocked || pickingDir}
+                  onClick={() => void pickWorkingDirectory()}
+                >
+                  {copy("选择文件夹", "Choose folder")}
+                </button>
+              )}
+              {trimmedWorkingDir && (
+                <button
+                  type="button"
+                  disabled={busy || targetLocked}
+                  onClick={() => setLocation({ ...destination, workingDirectory: "" })}
+                >
+                  {copy("清除", "Clear")}
+                </button>
+              )}
+            </div>
+          </label>
+        </div>
+      )}
+      {targetLocked && (
+        <p className="schedule-preview-meta" role="status">
+          {copy("该计划当前正在运行，暂不可切换归属或工作目录；运行结束后可修改。", "Target cannot be changed while this schedule is actively running.")}
+        </p>
+      )}
       {locationIssue ? <p className="schedule-preview-meta" role="status">{locationIssue}</p>
-        : <p className="schedule-preview-meta">{checkout?.path ?? root?.path ?? t("使用定时会话的专属工作目录")}</p>}
+        : <p className="schedule-preview-meta">{checkout?.path ?? root?.path ?? (trimmedWorkingDir || t("使用定时会话的专属工作目录"))}</p>}
       <div className="schedule-preview-fields">
         <label>{t("任务模型")}<select value={modelProfileId}
           onChange={event => safeUpdate(() => setModelProfileId(event.target.value))}>
@@ -412,12 +587,38 @@ function PlanForm({
       {permissions.isPending && <p className="schedule-preview-meta" role="status">{t("正在读取当前权限…")}</p>}
       {profile && ((limits.write && !canWrite) || (limits.execute && !canExecute)) &&
         <p role="alert">{t("权限上限超出当前授权，请调整后确认。")}</p>}
-      {isIndependentMode && (
+      {limits.mode !== "ask" && (
+        <label className="schedule-independent-toggle">
+          <input
+            type="checkbox"
+            checked={effectiveIndependent}
+            disabled={!profile || isAboveGlobalMode}
+            onChange={event => setLimit({ independent: event.target.checked })}
+          />
+          <span>{copy("独立权限上限（不受全局降档影响）", "Independent permission ceiling (unaffected by global downgrade)")}</span>
+        </label>
+      )}
+      {isAboveGlobalMode && (
         <p className="schedule-preview-meta" role="status">
           {t("该计划的权限上限高于全局默认档位，保存后将仅对此定时计划独立生效。")}
         </p>
       )}
       <p className="schedule-preview-meta">{t("每次分派都会重新核对当前权限。")} {limits.mode === "full" && t("完全访问会跳过常规审批。")}</p>
+      <label className="schedule-preview-enable-toggle" data-schedule-enabled={enabled ? "true" : "false"}>
+        <input
+          type="checkbox"
+          checked={enabled}
+          onChange={event => safeUpdate(() => setEnabled(event.target.checked))}
+        />
+        <span>
+          <strong>{copy("保存后保持启用（按时自动触发）", "Keep enabled after saving (trigger on schedule)")}</strong>
+          <small className="schedule-preview-meta">
+            {enabled
+              ? copy("保存后将按设定的触发条件自动执行。", "Runs automatically according to the configured trigger.")
+              : copy("未勾选将保持暂停，不会自动触发（仍可手动立即运行）。", "Unchecked keeps this schedule paused (manual Run Now still works).")}
+          </small>
+        </span>
+      </label>
       <label className="schedule-preview-confirm"><input type="checkbox" checked={checked} disabled={!ready}
         onChange={event => setConfirmation(event.target.checked ? confirmKey : "")}/>{t(isEventTiming ? "确认触发条件、工作目录和权限上限" : "确认执行时间、工作目录和权限上限")}</label>
     </fieldset>
@@ -543,7 +744,7 @@ export function ScheduledTasks({ active, planRequest, returnLabel, onReturn, onO
 
   function setEnabled(current: Plan) {
     void perform(async () => {
-      const saved = await api<Plan>(path + "/enabled", { enabled: !current.enabled, expectedRevision: current.revision });
+      const saved = await api<Plan>(planPath(current.id) + "/enabled", { enabled: !current.enabled, expectedRevision: current.revision });
       setPlan(saved);
       setNotice(saved.enabled ? "计划已恢复" : "计划已暂停");
     });
@@ -635,7 +836,7 @@ export function ScheduledTasks({ active, planRequest, returnLabel, onReturn, onO
       }
       try {
         // 调度器用原编号去重。传输回执丢失时，可用新传输编号再次核对同一运行。
-        const result = await api<Run>(path + (missedRunId ? "/catch-up" : "/run-now"),
+        const result = await api<Run>(planPath(current.id) + (missedRunId ? "/catch-up" : "/run-now"),
           manual ?? { missedRunId, expectedRevision: current.revision }, true, undefined,
           value => runReceipt(value, current.id, missedRunId));
         if (!runReceipt(result, current.id, missedRunId)) throw new ScheduleActionError("运行回执格式不兼容");
@@ -669,9 +870,23 @@ export function ScheduledTasks({ active, planRequest, returnLabel, onReturn, onO
   const showForceStopDelete = Boolean(
     deleteTarget && (deleteForceStopAvailable || deleteTargetRunning || isScheduleActiveRunError(deleteError)),
   );
+  const copy = (zh: string, en: string) => (locale === "en" ? en : zh);
   const selectedPlanThread = plan?.conversationId
     ? destinations.conversations.find(item => item.id === plan.conversationId)
     : undefined;
+  const formPlan = view.page === "form" ? view.plan : undefined;
+  const formPlanThread = formPlan?.conversationId
+    ? destinations.conversations.find(item => item.id === formPlan.conversationId)
+    : undefined;
+  const formPlanRunning = Boolean(
+    formPlan && (
+      formPlanThread?.runtime?.active ||
+      (formPlan.id === planId &&
+        (history.data?.runs ?? []).some(
+          item => item.state === "running" || item.state === "dispatching" || item.state === "queued",
+        ))
+    ),
+  );
   const planHasWaitingRun = Boolean(
     plan &&
     !selectedPlanThread?.runtime?.active &&
@@ -693,9 +908,13 @@ export function ScheduledTasks({ active, planRequest, returnLabel, onReturn, onO
         <ul>
           {plans.data?.plans.map(item => <li key={item.id}>
             <button type="button" className="schedule-preview-row" disabled={busy} title={item.title}
+              data-paused={!item.enabled ? "true" : undefined}
               aria-current={item.id === planId && view.page !== "form" ? "page" : undefined}
               onClick={() => goTo({ page: "plan", planId: item.id })}>
-              <strong>{item.title}</strong>
+              <span className="schedule-preview-row-head">
+                <strong>{item.title}</strong>
+                {!item.enabled && <span className="schedule-paused-pill">{t("已暂停")}</span>}
+              </span>
               <span className="schedule-preview-meta">{projectLabel(item, destinations.projects, t)} · {nextRunLabel(item, locale)}</span>
             </button>
           </li>)}
@@ -705,7 +924,7 @@ export function ScheduledTasks({ active, planRequest, returnLabel, onReturn, onO
         {error && <p className="schedule-preview-notice" role="alert">{error instanceof ScheduleActionError ? t(error.label) : error.message}</p>}
         {notice && <p className="schedule-preview-meta schedule-preview-notice" role="status">{t(notice)}</p>}
         {view.page === "form" ? <PlanForm key={focusKey} {...destinations} heading={heading} active={active}
-          plan={view.plan} busy={busy} stale={!!(view.plan && plan && view.plan.revision !== plan.revision)}
+          plan={view.plan} planRunning={formPlanRunning} busy={busy} stale={!!(view.plan && plan && view.plan.revision !== plan.revision)}
           onSave={save} onReload={() => goTo({ page: "form", plan })}
           onCancel={() => goTo({ page: "plan", planId })}/>
           : view.page === "run" ? <section className="schedule-preview-run" aria-labelledby="schedule-run-heading">
@@ -750,10 +969,34 @@ export function ScheduledTasks({ active, planRequest, returnLabel, onReturn, onO
               <h2 id="schedule-plan-heading" ref={heading} tabIndex={-1}>{plan.title}</h2>
               <span className="schedule-preview-state" data-paused={!plan.enabled}>{t(plan.enabled ? "已启用" : "已暂停")}</span>
             </header>
+            {!plan.enabled && (
+              <div className="schedule-paused-banner" data-paused-banner="detail">
+                <InlineAlert
+                  tone="warning"
+                  title={copy("该定时计划已暂停，不会按时自动触发", "This schedule is paused and will not run automatically")}
+                  description={copy("手动点击「立即运行」仍可试跑一次；如需恢复按计划自动触发，请点击右侧「立即启用」。", "Manual Run Now still works for one-off runs; click Enable now to resume automatic triggers.")}
+                  action={
+                    <button
+                      type="button"
+                      className="schedule-preview-primary"
+                      disabled={busy || plans.isError || plan.bindingPending}
+                      onClick={() => setEnabled(plan)}
+                    >
+                      {t("立即启用")}
+                    </button>
+                  }
+                />
+              </div>
+            )}
             <p className="schedule-preview-instructions">{plan.instructions}</p>
             <dl className="schedule-preview-facts">
-              <div><dt>{t("执行位置")}</dt><dd>{projectLabel(plan, destinations.projects, t)} · {t(plan.target.checkoutConversationId ? "工作树" : plan.target.projectId ? "项目原目录" : "独立会话目录")}</dd>
-                {plan.target.path && <small>{plan.target.path}</small>}</div>
+              <div><dt>{t("执行位置")}</dt><dd>{projectLabel(plan, destinations.projects, t)} · {
+                plan.target.checkoutConversationId ? t("工作树")
+                  : plan.target.projectId ? t("项目原目录")
+                  : plan.target.workingDirectory ? copy("指定本地目录", "Local folder")
+                  : t("独立会话目录")
+              }</dd>
+                {(plan.target.workingDirectory || plan.target.path) && <small>{plan.target.workingDirectory || plan.target.path}</small>}</div>
               <div>
                 <dt>{t(plan.timing.frequency === "event" ? "触发方式" : "频率")}</dt>
                 <dd>
@@ -786,9 +1029,14 @@ export function ScheduledTasks({ active, planRequest, returnLabel, onReturn, onO
               <div><dt>{t("权限上限")}</dt><dd><LimitsSummary limits={plan.authority}/></dd></div>
             </dl>
             <div className="schedule-preview-actions">
-              <button type="button" className="schedule-preview-primary" disabled={busy || plans.isError || plan.bindingPending}
+              {!plan.enabled && (
+                <button type="button" className="schedule-preview-primary" disabled={busy || plans.isError || plan.bindingPending} onClick={() => setEnabled(plan)}>{t("恢复计划")}</button>
+              )}
+              <button type="button" className={plan.enabled ? "schedule-preview-primary" : undefined} disabled={busy || plans.isError || plan.bindingPending}
                 onClick={() => trigger(plan)}>{t(manualAttempt ? "核对立即运行回执" : "立即运行")}</button>
-              <button type="button" disabled={busy || plans.isError || plan.bindingPending} onClick={() => setEnabled(plan)}>{t(plan.enabled ? "暂停计划" : "恢复计划")}</button>
+              {plan.enabled && (
+                <button type="button" disabled={busy || plans.isError || plan.bindingPending} onClick={() => setEnabled(plan)}>{t("暂停计划")}</button>
+              )}
               <button type="button" disabled={busy || plans.isError || plan.bindingPending} onClick={() => goTo({ page: "form", plan })}>{t("编辑计划")}</button>
               {plan.conversationId && <button type="button" disabled={busy}
                 onClick={() => { if (plan.conversationId) onOpenConversation(plan.conversationId); }}>{t("打开定时会话")}<UiIcon name="forward"/></button>}

@@ -370,7 +370,7 @@ class EventTriggerAndScheduleFixTests(ConversationFixture, TestCase):
                 permissions.decide("nonexistent", {"decision": "allow", "fingerprint": "x", "overrides": bad_overrides})
             self.assertEqual(err_ctx.exception.status, 400)
 
-        # 2. 无项目普通会话：审批卡 action 包含 hasProject=False；即使用户传入 write=True/execute=True，也安全收紧为 False 且保留 mode="auto"
+        # 2. 无项目普通会话：审批卡 action 包含 hasProject=False；用户显式批准的 write=True/execute=True 必须保留（不再静默降级为只读）
         res_ordinary, seen_ord = self._run_agent_create_with_decision(
             cid,
             dict(title="无项目权限改档", instructions="汇总记录", frequency="daily", time="10:00", timezone="Asia/Shanghai", mode="ask"),
@@ -379,8 +379,8 @@ class EventTriggerAndScheduleFixTests(ConversationFixture, TestCase):
         )
         self.assertTrue(res_ordinary["ok"])
         self.assertIs(seen_ord["request"]["action"]["hasProject"], False)
-        self.assertEqual(res_ordinary["authority"], {"mode": "auto", "write": False, "execute": False})
-        self.assertEqual(res_ordinary["plan"]["authority"], {"mode": "auto", "write": False, "execute": False})
+        self.assertEqual(res_ordinary["authority"], {"mode": "auto", "write": True, "execute": True})
+        self.assertEqual(res_ordinary["plan"]["authority"], {"mode": "auto", "write": True, "execute": True})
         self.assertTrue(res_ordinary["authorityOverridden"])
 
         # 3. 绑定项目目录且项目有写入/执行授权：hasProject=True，审批卡修改 write=True 生效
@@ -527,7 +527,7 @@ class EventTriggerAndScheduleFixTests(ConversationFixture, TestCase):
         self.assertEqual(seen_inherit["request"]["action"]["authority"]["mode"], "full")
         self.assertEqual(
             res_inherit["authority"],
-            {"mode": "full", "write": False, "execute": False, "independent": True},
+            {"mode": "full", "write": True, "execute": True, "independent": True},
         )
 
         # 3. 计划表单 API：不带 independent=True 时全局 ask 仍 403；显式带 independent=True 放行保存

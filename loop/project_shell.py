@@ -306,8 +306,11 @@ def _resolve_shell_target(root, resource_id, cwd):
         raise W.Problem("identity_required", "运行终端命令需要有效会话身份", 403)
     thread = projects.conversation(session_id)
     if (not source.get("nativeExecutor") or source.get("role") != "executor"
-            or any(thread.get(k) for k in ("subtaskOf", "readonlyEvidence", "scheduledRun", "archived"))):
+            or any(thread.get(k) for k in ("subtaskOf", "readonlyEvidence", "archived"))):
         raise W.Problem("shell_scope", "项目终端限当前用户会话的原生执行者", 403)
+    if scheduled := thread.get("scheduledRun"):
+        if not bool((scheduled.get("authority") or {}).get("execute")):
+            raise W.Problem("resource_denied", "当前定时计划未授权执行命令", 403)
 
     def checkout(selected):
         from .managed_checkouts import ensure_for_action
@@ -367,8 +370,11 @@ def _run(root, resource_id, argv, timeout, outside_reason, *, background=None, c
     thread, resource, ws, owner, working_directory = target
     actual_cwd = Path(ws["path"]) / working_directory
     mode = permissions.effective_sandbox()
-    if resource is not None and not resource.get("write"):
+    scheduled_auth = (thread.get("scheduledRun") or {}).get("authority") or {}
+    scheduled_exec = bool(thread.get("scheduledRun") and scheduled_auth.get("execute"))
+    if resource is not None and not resource.get("write") and not scheduled_exec:
         mode = "read-only"
+    require_write = bool(resource is not None and (resource.get("write") if scheduled_exec else mode != "read-only"))
     start_mode = permissions.profile(thread["id"])["mode"]
     stop = current_stop()
 
@@ -381,9 +387,13 @@ def _run(root, resource_id, argv, timeout, outside_reason, *, background=None, c
             now_mode = permissions.profile(thread["id"])["mode"]
             if permissions.RANK[now_mode] < permissions.RANK[start_mode]:
                 raise W.Problem("approval_revoked", "终端权限已收紧", 403)
+            if thread.get("scheduledRun"):
+                live_thread = W.registry()["threads"].get(thread["id"], {})
+                if not bool(((live_thread.get("scheduledRun") or {}).get("authority") or {}).get("execute")):
+                    raise W.Problem("resource_denied", "当前定时计划未授权执行命令", 403)
             if resource is not None:
                 C.context_resource(root, resource["id"], "execute", register_workspace=False)
-        if resource is not None and mode != "read-only":
+        if require_write:
             C.context_resource(root, resource["id"], "write", register_workspace=False,
                                bound_checkout=background.launched_snapshot if background else None)
 
@@ -406,7 +416,7 @@ def _run(root, resource_id, argv, timeout, outside_reason, *, background=None, c
     if project_view is None:
         if permissions.sandbox_draft(thread["id"]):
             raise W.Problem("sandbox_draft_scope", "本轮未取得沙箱草稿，命令未启动。", 409)
-        if mode == "read-only":
+        if mode == "read-only" and not scheduled_exec:
             raise W.Problem("shell_scope", "当前目录为只读，无法运行宿主终端命令", 403)
         if not io_path(actual_cwd).is_dir():
             raise W.Problem("local_path_missing", "指定的工作目录不存在或不是文件夹。", 404)
@@ -448,7 +458,7 @@ def _run(root, resource_id, argv, timeout, outside_reason, *, background=None, c
                                force_isolated=isolated, host_grant=grant if project_view is None else None,
                                expected_revision=source_revision, capture_host_revision=False, project_view=project_view,
                                working_directory=working_directory if isolated else ".",
-                               readonly_source=mode == "read-only", stage_material=sync.capture_base if sync else None,
+                               readonly_source=mode == "read-only" or (scheduled_exec and resource is not None and not resource.get("write")), stage_material=sync.capture_base if sync else None,
                                retain_output=sync.collect if sync else None)
         deadline = time.monotonic() + timeout if timeout is not None else None
         ident = process["id"]

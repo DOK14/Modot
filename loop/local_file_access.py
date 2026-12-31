@@ -82,6 +82,9 @@ def authorize_local_path(path, *, write=False, kind_override=None):
     thread = projects.conversation(session_id)
     if thread.get('readonlyEvidence') or (write and thread.get('archived')):
         raise W.Problem('resource_denied', '当前会话不支持此本机文件操作', 403)
+    if write and (scheduled := thread.get('scheduledRun')):
+        if not (scheduled.get('authority') or {}).get('write'):
+            raise W.Problem('resource_denied', '当前定时计划未授权写入文件', 403)
 
     def require_direct_write():
         if write and permissions.sandbox_draft(session_id):

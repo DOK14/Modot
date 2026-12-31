@@ -325,7 +325,7 @@ def _expected(value, body):
         raise W.Problem("schedule_changed", "计划版本已变化，请重新读取", 409)
 
 
-def _configure(db, body, previous=None):
+def _configure(db, body, previous=None, sv=None):
     if previous is not None:
         _expected(previous, body)
     title, instructions = (body.get(k) for k in ("title", "instructions"))
@@ -339,18 +339,22 @@ def _configure(db, body, previous=None):
         raise W.Problem("invalid_schedule", "启用状态必须是布尔值")
     target, authority = scheduled_execution.confirm_plan(body.get("target"), body.get("authority"), body.get("confirm"))
     model_pid, model_summary = scheduled_execution.confirm_model(body.get("modelProfileId"))
-    if "budget" in body:
-        budget = _normalize_plan_budget(body.get("budget"))
-    else:
-        budget = cost.normalize_budget(previous.get("budget")) if previous else None
-    if previous and previous["target"]["projectId"] != target["projectId"]:
-        raise W.Problem("schedule_project_changed", "计划的项目归属固定，请在原项目内选择目录", 409)
+    budget = _normalize_plan_budget(body.get("budget")) if "budget" in body else (
+        cost.normalize_budget(previous.get("budget")) if previous else None
+    )
+    if previous and previous["target"] != target:
+        if _conversation_active(previous.get("conversationId"), sv) or db.execute(
+            f"SELECT id FROM runs WHERE plan_id=? AND (state IN {HARD_ACTIVE_SQL} "
+            "OR (state='unknown' AND json_extract(data,'$.dispatchState') IN ('sending','unknown'))) LIMIT 1",
+            (previous["id"],),
+        ).fetchone():
+            raise W.Problem("schedule_active_run", "定时任务正在执行或待派发，请停止后再修改执行目录", 409)
     if previous and target.get("checkoutConversationId") and target["checkoutConversationId"] == previous.get("conversationId"):
         raise W.Problem("invalid_schedule_target", "请选择实际持有工作树的会话")
     now = time.time()
     next_run = _next_time(timing, now)
     same_timing = previous and timing == previous["timing"]
-    if timing["frequency"] != "event" and next_run is None and not same_timing:
+    if timing["frequency"] != "event" and next_run is None and (not same_timing or (enabled and not previous["enabled"])):
         raise W.Problem("invalid_schedule_time", "请选择未来且在指定时区存在的单次时间")
     if same_timing and previous["enabled"] and enabled:
         next_run = previous["nextRunAt"]
@@ -425,23 +429,10 @@ def _conversation_active(conv_id, sv=None):
     return False
 
 
-def _settle_runs(
-    db,
-    plan_id,
-    states,
-    *,
-    reason_code,
-    reason,
-    skip_active_run_id=None,
-    skip_unresolved_dispatch=False,
-):
+def _settle_runs(db, plan_id, states, *, reason_code, reason, skip_active_run_id=None, skip_unresolved_dispatch=False):
     placeholders = ",".join("?" for _ in states)
-    rows = db.execute(
-        f"SELECT data FROM runs WHERE plan_id=? AND state IN ({placeholders})",
-        (plan_id, *states),
-    ).fetchall()
-    now = time.time()
-    settled = 0
+    rows = db.execute(f"SELECT data FROM runs WHERE plan_id=? AND state IN ({placeholders})", (plan_id, *states)).fetchall()
+    now, settled = time.time(), 0
     for (raw,) in rows:
         record = json.loads(raw)
         if skip_active_run_id and record.get("activeRunId") == skip_active_run_id:
@@ -449,16 +440,21 @@ def _settle_runs(
         if skip_unresolved_dispatch and record.get("dispatchState") in UNRESOLVED_DISPATCH_STATES:
             continue
         _put_run(
-            db,
-            record,
-            state="stopped",
-            endedAt=record.get("endedAt") or now,
-            stopRequestedAt=record.get("stopRequestedAt") or now,
-            reasonCode=reason_code,
-            reason=reason,
+            db, record, state="stopped", endedAt=record.get("endedAt") or now,
+            stopRequestedAt=record.get("stopRequestedAt") or now, reasonCode=reason_code, reason=reason,
         )
         settled += 1
     return settled
+
+
+def _settle_inactive_waiting(db, plan, sv, *, reason_code, reason):
+    """Settle dead-process waiting/unknown runs while preserving unresolved dispatches."""
+    if _conversation_active(plan.get("conversationId"), sv):
+        return 0
+    return _settle_runs(
+        db, plan["id"], ("waiting", "unknown"),
+        reason_code=reason_code, reason=reason, skip_unresolved_dispatch=True,
+    )
 
 
 def _check_plan_not_active(db, plan, sv=None):
@@ -909,7 +905,7 @@ def _history(db, plan_id, query, *, sv=None):
                 nextCursor=f"{plan_id}:{rows[count - 1]['seq']}" if len(rows) > count else None)
 
 
-def _human_trigger(db, plan, action, body):
+def _human_trigger(db, plan, action, body, sv=None):
     if action == "run-now":
         request_id = body.get("requestId")
         if not isinstance(request_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", request_id):
@@ -925,6 +921,10 @@ def _human_trigger(db, plan, action, body):
         return 200, previous
     _expected(plan, body)
     if source == "manual":
+        _settle_inactive_waiting(
+            db, plan, sv, reason_code="superseded_by_manual",
+            reason="收到手动立即运行请求，已自动结束此前非活跃等待记录",
+        )
         return 202, _new_run(db, plan, key, source)
     latest = db.execute("""SELECT data FROM runs WHERE plan_id=? AND state='missed'
                         ORDER BY json_extract(data,'$.scheduledAt') DESC, seq DESC LIMIT 1""",
@@ -932,6 +932,10 @@ def _human_trigger(db, plan, action, body):
     original = json.loads(latest[0]) if latest else None
     if not original or original["id"] != request_id:
         raise W.Problem("missed_changed", "只可补跑此计划最近一次错过，请刷新历史", 409)
+    _settle_inactive_waiting(
+        db, plan, sv, reason_code="superseded_by_manual",
+        reason="收到补跑请求，已自动结束此前非活跃等待记录",
+    )
     return 202, _new_run(db, plan, key, source, scheduled_at=original["scheduledAt"], missed_id=request_id)
 
 
@@ -2010,6 +2014,11 @@ class Scheduler:
                         _put_run(db, record, **failure)
                     next_run = None
                 else:
+                    if due >= before and not _by_trigger(db, plan["id"], key):
+                        _settle_inactive_waiting(
+                            db, plan, self.sv, reason_code="superseded_by_schedule",
+                            reason="到达新的定时触发时刻，已自动结束此前非活跃等待记录",
+                        )
                     _new_run(db, plan, key, "scheduled", scheduled_at=due, missed=due < before)
                 _save_plan(db, dict(plan, nextRunAt=next_run))
 
@@ -2335,17 +2344,11 @@ def _dispatch_event_to_plan(plan_id, *, event_name, event_id, source, message, p
                     )
             elif "_binding" in plan:
                 raise W.Problem("schedule_binding_pending", "定时会话正在恢复，请稍后再试", 409)
-            # 若该计划之前有进程已退的僵尸 waiting/unknown 状态，先自动结算再派发，避免误报 overlap。
-            # 但对未确认派发结果的 unresolved dispatch（sending/unknown）不自动覆盖，保留待对账/人工核对。
-            if not _conversation_active(plan.get("conversationId"), sv):
-                _settle_runs(
-                    db,
-                    plan["id"],
-                    ("waiting", "unknown"),
-                    reason_code="superseded_by_event",
-                    reason="收到新的外部事件触发，已自动结束此前非活跃等待记录",
-                    skip_unresolved_dispatch=True,
-                )
+            # 若该计划之前有进程已退的僵尸 waiting/unknown 状态，先自动结算再派发，保留 unresolved dispatch 待对账。
+            _settle_inactive_waiting(
+                db, plan, sv, reason_code="superseded_by_event",
+                reason="收到新的外部事件触发，已自动结束此前非活跃等待记录",
+            )
             record = _new_run(
                 db,
                 plan,
@@ -2646,25 +2649,29 @@ def route(method, parts, query, body, sv):
             if not tail:
                 if method == "GET":
                     return 200, _plan_view(plan)
-                saved = _configure(db, body, plan)
+                saved = _configure(db, body, plan, sv=sv)
                 conv_id = saved.get("conversationId")
                 if conv_id and not _conversation_active(conv_id, sv):
-                    def _sync_authority(reg_data):
-                        th = reg_data.get("threads", {}).get(conv_id)
-                        if th and th.get("scheduledPlanId") == saved["id"] and isinstance(th.get("scheduledRun"), dict):
-                            th["scheduledRun"]["authority"] = dict(saved["authority"])
-                            if saved.get("budget") is not None:
-                                th["scheduledRun"]["budget"] = dict(saved["budget"])
-                            else:
-                                th["scheduledRun"].pop("budget", None)
-                    W.change_registry(_sync_authority)
+                    if saved["target"] != plan["target"]:
+                        scheduled_execution.rebind_thread(saved, sv)
+                        _sync_thread_scheduled_budget(conv_id, saved.get("budget"))
+                    else:
+                        def _sync_authority(reg_data):
+                            th = reg_data.get("threads", {}).get(conv_id)
+                            if th and th.get("scheduledPlanId") == saved["id"] and isinstance(th.get("scheduledRun"), dict):
+                                th["scheduledRun"]["authority"] = dict(saved["authority"])
+                                if saved.get("budget") is not None:
+                                    th["scheduledRun"]["budget"] = dict(saved["budget"])
+                                else:
+                                    th["scheduledRun"].pop("budget", None)
+                        W.change_registry(_sync_authority)
                 return 200, saved
             if method == "POST" and tail == ["enabled"]:
                 return 200, _set_enabled(db, plan, body)
             if method == "POST" and tail == ["dismiss-waiting"]:
                 return 200, _dismiss_waiting(db, plan, sv)
             if method == "POST" and tail in (["run-now"], ["catch-up"]):
-                return _human_trigger(db, plan, tail[0], body)
+                return _human_trigger(db, plan, tail[0], body, sv=sv)
             if method == "GET" and tail == ["runs"]:
                 return 200, _history(db, plan["id"], query, sv=sv)
             if method == "GET" and len(tail) == 2 and tail[0] == "runs":
@@ -2760,13 +2767,13 @@ def _active_project_by_ref(data, raw_ref):
 
 def _target_display(data, target):
     pid = target.get("projectId") if isinstance(target, dict) else None
+    tpath = (target.get("path") or target.get("workingDirectory")) if isinstance(target, dict) else None
     if not pid:
-        return "普通会话（独立定时工作目录）", target.get("path") if isinstance(target, dict) else None
+        return (f"本地目录（{Path(tpath).name or tpath}）", tpath) if tpath else ("普通会话（独立定时工作目录）", None)
     proj = (data.get("projects") or {}).get(pid)
     pname = str(proj.get("name") or pid) if isinstance(proj, dict) else str(pid)
     branch = target.get("branch") if isinstance(target, dict) else None
-    label = f"{pname}（工作树 {branch}）" if branch else pname
-    return label, target.get("path") if isinstance(target, dict) else None
+    return (f"{pname}（工作树 {branch}）" if branch else pname), tpath
 
 
 def _model_display(model_summary, *, include_effective_main=False):
@@ -2797,6 +2804,8 @@ def _resolve_agent_model_profile(raw_ref):
     cleaned = raw_ref.strip()
     if cleaned.lower() in {"default", "main", "none"}:
         return None, None
+    if cleaned.lower().startswith("cli:"):
+        return scheduled_execution.confirm_model("cli:" + cleaned[4:])
     from . import models as M
 
     data = M.load()
@@ -2841,10 +2850,10 @@ def _plan_summary(data, plan):
         model=view.get("model"),
         modelLabel=_model_display(view.get("model")),
         target=dict(
-            projectId=(view.get("target") or {}).get("projectId"),
-            label=target_label,
-            path=target_path,
+            projectId=(view.get("target") or {}).get("projectId"), label=target_label, path=target_path,
             branch=(view.get("target") or {}).get("branch"),
+            **({"workingDirectory": (view.get("target") or {}).get("workingDirectory")}
+               if (view.get("target") or {}).get("workingDirectory") else {}),
         ),
         authority=dict(
             mode=(view.get("authority") or {}).get("mode"),
@@ -2866,7 +2875,17 @@ def _resolve_agent_target(data, ident, thread, args):
     raw_pid = args.get("project_id")
     if raw_pid is not None and not isinstance(raw_pid, str):
         raise W.Problem("invalid_schedule_target", "project_id 必须是字符串")
+    if "working_directory" in args and "workingDirectory" in args and args["working_directory"] != args["workingDirectory"]:
+        raise W.Problem("invalid_schedule_target", "working_directory 与 workingDirectory 不能冲突")
+    raw_wd = args.get("working_directory") if "working_directory" in args else args.get("workingDirectory")
+    if raw_wd is not None and not isinstance(raw_wd, str):
+        raise W.Problem("invalid_schedule_target", "working_directory 必须是字符串")
+    cleaned_wd = raw_wd.strip() if isinstance(raw_wd, str) and raw_wd.strip() else None
 
+    if cleaned_wd is not None:
+        if target_scope == "project" or raw_pid or use_wt:
+            raise W.Problem("invalid_schedule_target", "指定 working_directory 时不能同时指定项目或工作树")
+        return dict(projectId=None, workingDirectory=cleaned_wd)
     if target_scope == "ordinary":
         if raw_pid or use_wt:
             raise W.Problem("invalid_schedule_target", "ordinary 目标不能同时指定 project_id 或 use_current_worktree")
@@ -2920,49 +2939,30 @@ def _agent_list(ident, args):
         pub = M.public()
         main_pid = pub.get("main") or ""
         available_models = [
-            dict(
-                id=p["id"],
-                name=p.get("name") or p.get("model") or p["id"],
-                model=p.get("model") or "",
-                providerName=p.get("provider_name") or "",
-                isDefaultMain=(p["id"] == main_pid),
-            )
-            for p in (pub.get("profiles") or [])
-            if p.get("id") and p.get("model") and p.get("has_key")
+            dict(id=p["id"], name=p.get("name") or p.get("model") or p["id"], model=p.get("model") or "",
+                 providerName=p.get("provider_name") or "", isDefaultMain=(p["id"] == main_pid))
+            for p in (pub.get("profiles") or []) if p.get("id") and p.get("model") and p.get("has_key")
         ]
     except Exception:
         available_models = []
     with _database() as db:
         plans = [_plan(row) for row in db.execute("SELECT * FROM plans ORDER BY rowid DESC")]
-        selected = None
-        runs = None
+        selected, runs = None, None
         if plan_id is not None:
             selected = _get_plan(db, plan_id.strip())
             runs = _history(db, selected["id"], {"limit": [str(runs_limit)]})["runs"]
     result = dict(
-        ok=True,
-        localTimezone=local_tz,
-        nowIso=now_iso,
-        defaultPermissionMode=default_prof["mode"],
-        availableModels=available_models,
-        plans=[_plan_summary(data, p) for p in plans],
+        ok=True, localTimezone=local_tz, nowIso=now_iso, defaultPermissionMode=default_prof["mode"],
+        availableModels=available_models, plans=[_plan_summary(data, p) for p in plans],
     )
     if selected is not None:
         result["selectedPlan"] = _plan_summary(data, selected)
         result["runs"] = [
             dict(
-                id=r.get("id"),
-                state=r.get("state"),
-                dispatchState=r.get("dispatchState"),
-                source=r.get("source"),
-                scheduledAt=r.get("scheduledAt"),
-                triggeredAt=r.get("triggeredAt"),
-                startedAt=r.get("startedAt"),
-                endedAt=r.get("endedAt"),
-                conversationId=r.get("conversationId"),
-                runId=r.get("runId"),
-                reasonCode=r.get("reasonCode"),
-                reason=r.get("reason"),
+                id=r.get("id"), state=r.get("state"), dispatchState=r.get("dispatchState"), source=r.get("source"),
+                scheduledAt=r.get("scheduledAt"), triggeredAt=r.get("triggeredAt"), startedAt=r.get("startedAt"),
+                endedAt=r.get("endedAt"), conversationId=r.get("conversationId"), runId=r.get("runId"),
+                reasonCode=r.get("reasonCode"), reason=r.get("reason"),
                 **({"queuedBehindRunId": r["queuedBehindRunId"]} if r.get("queuedBehindRunId") else {}),
                 **({"disposition": r["disposition"]} if r.get("disposition") else {}),
                 **({"dispatchedBatchIds": r["dispatchedBatchIds"]} if r.get("dispatchedBatchIds") is not None else {}),
@@ -2982,15 +2982,14 @@ def _agent_create(ident, args, sv, validate_live):
 
     allowed = {
         "title", "instructions", "frequency", "time", "date", "weekday", "timezone", "event_topic",
-        "enabled", "target_scope", "project_id", "use_current_worktree",
+        "enabled", "target_scope", "project_id", "use_current_worktree", "working_directory", "workingDirectory",
         "mode", "write", "execute", "model_profile_id", "budget",
     }
     if not isinstance(args, dict) or not {"title", "instructions", "frequency"} <= args.keys() or (args.keys() - allowed):
-        raise W.Problem("invalid_arguments", "create_scheduled_task 需要 title、instructions、frequency（定时类需提供 time），可选 event_topic/date/weekday/timezone/enabled/target_scope/project_id/use_current_worktree/mode/write/execute/model_profile_id")
+        raise W.Problem("invalid_arguments", "create_scheduled_task 需要 title、instructions、frequency（定时类需提供 time），可选 event_topic/date/weekday/timezone/enabled/target_scope/project_id/use_current_worktree/working_directory/mode/write/execute/model_profile_id")
     validate_live()
     data, thread = _validate_agent_caller(ident)
-    title = args.get("title")
-    instructions = args.get("instructions")
+    title, instructions = args.get("title"), args.get("instructions")
     if (not isinstance(title, str) or not 1 <= len(title.strip()) <= 100
             or not isinstance(instructions, str) or not 1 <= len(instructions.strip()) <= 20000
             or "\0" in title or "\0" in instructions):
@@ -2999,35 +2998,25 @@ def _agent_create(ident, args, sv, validate_live):
     if type(enabled) is not bool:
         raise W.Problem("invalid_schedule", "enabled 必须是布尔值")
 
-    raw_timing = dict(
-        frequency=args.get("frequency"),
-        timezone=args.get("timezone") or _default_local_timezone(),
-    )
-    if "time" in args and args["time"] is not None:
-        raw_timing["time"] = args["time"]
-    if "event_topic" in args and args["event_topic"] is not None:
-        raw_timing["eventTopic"] = args["event_topic"]
-    if "date" in args and args["date"] is not None:
-        raw_timing["date"] = args["date"]
-    if "weekday" in args and args["weekday"] is not None:
-        raw_timing["weekday"] = args["weekday"]
+    raw_timing = dict(frequency=args.get("frequency"), timezone=args.get("timezone") or _default_local_timezone())
+    for src_key, dst_key in (("time", "time"), ("event_topic", "eventTopic"), ("date", "date"), ("weekday", "weekday")):
+        if args.get(src_key) is not None:
+            raw_timing[dst_key] = args[src_key]
     timing = _timing(raw_timing)
     if timing["frequency"] != "event" and _next_time(timing, time.time()) is None:
         raise W.Problem("invalid_schedule_time", "请选择未来且在指定时区存在的单次时间")
 
     target_selection = _resolve_agent_target(data, ident, thread, args)
     has_project = bool(target_selection.get("projectId"))
-    default_prof = permissions.default_profile()
-    caller_prof = permissions.profile(ident)
+    default_prof, caller_prof = permissions.default_profile(), permissions.profile(ident)
     expected_perm_rev = default_prof["revision"]
     proposal_ceiling = max(default_prof["mode"], caller_prof["mode"], key=permissions.RANK.__getitem__)
     mode = args.get("mode") if args.get("mode") is not None else caller_prof["mode"]
-    write_flag = args.get("write", False)
-    exec_flag = args.get("execute", False)
+    default_cap = mode in ("full", "auto")
+    write_flag = args["write"] if ("write" in args and args["write"] is not None) else default_cap
+    exec_flag = args["execute"] if ("execute" in args and args["execute"] is not None) else default_cap
     authority_req = dict(mode=mode, expectedRevision=expected_perm_rev, write=write_flag, execute=exec_flag)
 
-    # 审批弹窗前先走一遍 confirm_plan 与模型档案校验：
-    # 模型提案上限可跟随当前发起会话权限（如当前会话已是 full），但不可越权突破发起会话与全局默认上限。
     preview_target, preview_ceiling = scheduled_execution.confirm_plan(
         target_selection, authority_req, confirmed=True, max_mode=proposal_ceiling,
     )
@@ -3038,24 +3027,16 @@ def _agent_create(ident, args, sv, validate_live):
     target_label, target_path = _target_display(data, preview_target)
 
     action_payload = dict(
-        kind="scheduled-task-create",
-        tool="create_scheduled_task",
-        title=redact(title.strip()),
-        enabled=enabled,
-        timing=timing,
-        timingSummary=_format_timing_summary(timing),
-        targetLabel=redact(target_label),
-        targetPath=target_path,
-        hasProject=has_project,
-        modelProfileId=model_pid,
+        kind="scheduled-task-create", tool="create_scheduled_task", title=redact(title.strip()), enabled=enabled,
+        timing=timing, timingSummary=_format_timing_summary(timing), targetLabel=redact(target_label),
+        targetPath=target_path, hasProject=has_project, modelProfileId=model_pid,
         modelLabel=redact(_model_display(model_summary, include_effective_main=True)),
         authority=dict(
-            mode=preview_ceiling["mode"],
-            write=preview_ceiling["write"],
-            execute=preview_ceiling["execute"],
+            mode=preview_ceiling["mode"], write=preview_ceiling["write"], execute=preview_ceiling["execute"],
             **({"independent": True} if preview_ceiling.get("independent") is True else {}),
         ),
         instructionsPreview=redact(instructions.strip()[:500]),
+        **({"workingDirectory": preview_target["workingDirectory"]} if preview_target.get("workingDirectory") else {}),
         **({"budget": plan_budget} if plan_budget is not None else {}),
     )
 
@@ -3069,23 +3050,37 @@ def _agent_create(ident, args, sv, validate_live):
 
     grant_id = permissions.authorize(action_payload, human_only=True, validate_live=live_check)
 
-    # 拿到用户亲自批准后再落库并物化专属定时会话；若用户在审核卡上改选了任务模型或权限上限，以用户选择为准。
-    # 因审批卡强制 human_only=True，用户在审批卡上亲自选择的独立权限档位允许高于全局默认档位。
     live_check()
     overrides = permissions.request_overrides(grant_id)
     effective_model_pid = overrides["modelProfileId"] if "modelProfileId" in overrides else model_pid
+    effective_enabled = enabled
+    if "enabled" in overrides:
+        if type(overrides["enabled"]) is not bool:
+            raise W.Problem("invalid_schedule", "enabled 必须是布尔值")
+        effective_enabled = overrides["enabled"]
+    effective_target = dict(target_selection)
+    if "workingDirectory" in overrides and not has_project:
+        ov_wd = overrides["workingDirectory"]
+        if ov_wd is None or (isinstance(ov_wd, str) and not ov_wd.strip()):
+            effective_target.pop("workingDirectory", None)
+        elif isinstance(ov_wd, str):
+            effective_target["workingDirectory"] = ov_wd.strip()
+        else:
+            raise W.Problem("invalid_schedule_target", "workingDirectory 必须是字符串或 null")
     effective_authority_req = dict(authority_req)
     authority_overridden = False
     if isinstance(overrides.get("authority"), dict):
         ov_auth = overrides["authority"]
         candidate_authority = dict(
-            mode=ov_auth["mode"],
-            expectedRevision=expected_perm_rev,
-            write=bool(ov_auth["write"]) if has_project else False,
-            execute=bool(ov_auth["execute"]) if has_project else False,
+            mode=ov_auth["mode"], expectedRevision=expected_perm_rev,
+            write=bool(ov_auth["write"]), execute=bool(ov_auth["execute"]),
         )
+        if type(ov_auth.get("independent")) is bool:
+            candidate_authority["independent"] = ov_auth["independent"]
+        elif preview_ceiling.get("independent") is True and ov_auth["mode"] == preview_ceiling["mode"]:
+            candidate_authority["independent"] = True
         _, confirmed_ceiling = scheduled_execution.confirm_plan(
-            target_selection, candidate_authority, confirmed=True, allow_independent=True,
+            effective_target, candidate_authority, confirmed=True, allow_independent=True,
         )
         if confirmed_ceiling.get("independent") is True:
             candidate_authority["independent"] = True
@@ -3098,14 +3093,8 @@ def _agent_create(ident, args, sv, validate_live):
     call = current_call() or {}
     req_id = agent_gateway.request_id(call) if {"sessionId", "runId", "actionId"} <= call.keys() else None
     body = dict(
-        title=title.strip(),
-        instructions=instructions.strip(),
-        timing=timing,
-        enabled=enabled,
-        target=target_selection,
-        authority=effective_authority_req,
-        modelProfileId=effective_model_pid,
-        confirm=True,
+        title=title.strip(), instructions=instructions.strip(), timing=timing, enabled=effective_enabled,
+        target=effective_target, authority=effective_authority_req, modelProfileId=effective_model_pid, confirm=True,
     )
     if plan_budget is not None:
         body["budget"] = plan_budget
@@ -3114,13 +3103,9 @@ def _agent_create(ident, args, sv, validate_live):
     with _database(write=True) as db:
         reservation = _configure(db, body)
     ready = _complete_binding(reservation, sv)
-    latest_data = W.registry()
-    summary = _plan_summary(latest_data, ready)
+    summary = _plan_summary(W.registry(), ready)
     result = dict(
-        ok=True,
-        plan=summary,
-        authority=summary["authority"],
-        approvalRef=grant_id,
+        ok=True, plan=summary, authority=summary["authority"], approvalRef=grant_id,
         notice=(
             "定时任务已创建并绑定专属会话（用户在审批时已调整权限上限，请以返回的 authority 为准）；可前往左侧「定时任务」查看，或经审批调用 run_scheduled_task_now 立即试跑。"
             if authority_overridden
@@ -3132,7 +3117,7 @@ def _agent_create(ident, args, sv, validate_live):
     return result
 
 
-def _agent_run_now(ident, args, validate_live):
+def _agent_run_now(ident, args, validate_live, sv=None):
     from . import agent_gateway
     from .evidence_redaction import redact
     from .tools import current_call
@@ -3199,7 +3184,7 @@ def _agent_run_now(ident, args, validate_live):
         current_plan = _get_plan(db, plan_id)
         if "_binding" in current_plan:
             raise W.Problem("schedule_binding_pending", "定时会话正在恢复，请稍后再试", 409)
-        _, run_record = _human_trigger(db, current_plan, "run-now", dict(requestId=req_id, expectedRevision=target_rev))
+        _, run_record = _human_trigger(db, current_plan, "run-now", dict(requestId=req_id, expectedRevision=target_rev), sv=sv)
     return dict(
         ok=True,
         plan=_plan_summary(W.registry(), current_plan),
@@ -3397,7 +3382,7 @@ def agent_invoke(ident, operation, args, sv, validate_live):
                 raise W.Problem("host_required", "创建定时任务需要运行中的宿主", 503)
             return _agent_create(ident, args, sv, validate_live)
         if operation == "schedule-run-now":
-            return _agent_run_now(ident, args, validate_live)
+            return _agent_run_now(ident, args, validate_live, sv=sv)
         if operation == "schedule-toggle":
             return _agent_toggle(ident, args, validate_live)
         if operation == "schedule-delete":
