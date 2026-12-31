@@ -136,9 +136,11 @@ function buildFrontend(work) {
 function stage(work, dev, meta = resolveMacProductMeta()) {
   const app = path.join(work, "app");
   const unpacked = path.join(work, "app.asar.unpacked");
-  for (const file of manifest.backend)
+  const backendFiles = Array.from(new Set([...manifest.backend, ...(manifest.backendMac || [])]));
+  const desktopFiles = Array.from(new Set([...manifest.desktop, ...(manifest.desktopMac || [])]));
+  for (const file of backendFiles)
     copy(path.join(repo, file), path.join(unpacked, "backend", file));
-  for (const file of manifest.desktop) {
+  for (const file of desktopFiles) {
     const target = file === "typescript-language-worker.cjs" ? unpacked : app;
     copy(path.join(desktop, file), path.join(target, file));
   }

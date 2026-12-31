@@ -315,30 +315,33 @@ class TestCliHubMacosEngines(unittest.TestCase):
         big_png_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
         self.assertGreater(len(big_png_b64), 100_000)
 
-        payload = {
-            "ok": True,
-            "targetId": "mac:1:2",
-            "image": {"name": "win.png", "width": 1400, "height": 900, "data_url": f"data:image/png;base64,{big_png_b64}"},
-            "diffImage": {"data_url": f"data:image/png;base64,{big_png_b64}"},
-        }
-        srv = MCP.ModotMcpServer(groups=["desktop"], call_handler=lambda name, args: payload)
-        resp = srv.handle_message({
-            "jsonrpc": "2.0",
-            "id": 9,
-            "method": "tools/call",
-            "params": {"name": "desktop_observe", "arguments": {"target_id": "mac:1:2"}},
-        })
-        self.assertIsNotNone(resp)
-        content = resp["result"]["content"]
-        self.assertEqual(content[0]["type"], "text")
-        self.assertNotIn("data:image/png;base64,", content[0]["text"])
-        text_obj = json.loads(content[0]["text"])
-        self.assertTrue(text_obj["image"].get("mcpCompacted"))
-        # Image block must be JPEG and strictly compacted below the hard cap
-        img_blocks = [c for c in content if c.get("type") == "image"]
-        self.assertGreaterEqual(len(img_blocks), 1)
-        self.assertEqual(img_blocks[0]["mimeType"], "image/jpeg")
-        self.assertLessEqual(len(img_blocks[0]["data"]), MCP._DEFAULT_MCP_IMAGE_HARD_CAP_B64)
+        for target_id in ("win:1:2", "mac:1:2"):
+            with self.subTest(target_id=target_id):
+                payload = {
+                    "ok": True,
+                    "targetId": target_id,
+                    "image": {"name": "win.png", "width": 1400, "height": 900, "data_url": f"data:image/png;base64,{big_png_b64}"},
+                    "diffImage": {"data_url": f"data:image/png;base64,{big_png_b64}"},
+                }
+                srv = MCP.ModotMcpServer(groups=["desktop"], call_handler=lambda name, args, p=payload: p)
+                resp = srv.handle_message({
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": {"name": "desktop_observe", "arguments": {"target_id": target_id}},
+                })
+                self.assertIsNotNone(resp)
+                content = resp["result"]["content"]
+                self.assertEqual(content[0]["type"], "text")
+                self.assertNotIn("data:image/png;base64,", content[0]["text"])
+                text_obj = json.loads(content[0]["text"])
+                self.assertEqual(text_obj["targetId"], target_id)
+                self.assertTrue(text_obj["image"].get("mcpCompacted"))
+                # Image block must be JPEG and strictly compacted below the hard cap
+                img_blocks = [c for c in content if c.get("type") == "image"]
+                self.assertGreaterEqual(len(img_blocks), 1)
+                self.assertEqual(img_blocks[0]["mimeType"], "image/jpeg")
+                self.assertLessEqual(len(img_blocks[0]["data"]), MCP._DEFAULT_MCP_IMAGE_HARD_CAP_B64)
 
     def test_compiled_core_mcp_server_command_and_entry(self) -> None:
         import harness_core

@@ -19,7 +19,7 @@ from .acp_base import AcpEngineAdapter, AcpEngineSpec, EngineCapabilities
 from .common import (
     CRASH_EXIT_CODES, FailureCategory, FailureRule,
     _DEFAULT_MODELS, _PROBE_CACHE, _PROBE_CACHE_LOCK,
-    _ce_attr, _classify_tool_kind, _human_tool_title, _norm_dir,
+    _classify_tool_kind, _human_tool_title, _norm_dir,
     _wrap_windows_argv, failure_rule, ir_attention, ir_message, ir_session,
     ir_step, ir_thought, ir_usage,
 )

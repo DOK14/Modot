@@ -487,18 +487,8 @@ def _attachment_uploaded_at(meta):
 
 
 def _is_historical_attachment(conversation_id, snap, resource):
-    if resource.get("kind") != "attachment":
-        return False
-    current_ids = current_message_attachment_ids(conversation_id)
-    if current_ids is not None:
-        return resource["id"] not in current_ids
-    if isinstance(resource.get("lastReadAt"), (int, float)):
-        return True
-    uploaded_at = resource.get("uploadedAt")
-    snap_at = snap.get("at") if isinstance(snap, dict) else None
-    if isinstance(uploaded_at, (int, float)) and isinstance(snap_at, (int, float)):
-        return uploaded_at < snap_at - 30
-    return False
+    from .task_selection import is_historical_attachment
+    return is_historical_attachment(current_message_attachment_ids(conversation_id), snap, resource)
 
 
 def _stamp_historical_attachment(result, resource):
@@ -853,17 +843,8 @@ def active_code_id(thread, resource_id):
 
 
 def resolve_subtask_resource_id(thread, resource_id):
-    """在隔离子任务已冻结的派生范围内，允许用父任务原资源 ID 映射到子任务派生资源 ID。"""
-    if not thread or not thread.get("subtaskOf") or not resource_id:
-        return resource_id
-    if resource_id in thread.get("resourceIds", []):
-        return resource_id
-    selected_scope = _scope(thread)
-    matches = [
-        item["id"] for item in selected_scope["resources"]
-        if item.get("originResourceId") == resource_id
-    ]
-    return matches[0] if len(matches) == 1 else resource_id
+    from .task_selection import resolve_subtask_resource_id as _resolve
+    return _resolve(thread, resource_id, _scope)
 
 
 def _read_scope(conversation_id, resource_id):

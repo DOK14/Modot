@@ -22,6 +22,9 @@ from .filelock import FileLock, atomic_json
 from .windows_paths import io_path, resolve_path
 from .policy import Policy
 
+_SANDBOX_PREPARE_CODES = frozenset({"command_not_found", "unsupported_runtime", "verification_retire_failed",
+    "sandbox_unavailable", "project_driver_missing", "project_fuse_missing", "project_mount_unavailable", "project_mount_not_ready"})
+
 
 # 供共享宿主函数读取路径和会话的轻量适配。
 # `APP` 是应用根，`RUNS` 和 `JOBS` 按当前数据目录解析。
@@ -2300,11 +2303,8 @@ def _launch_check(root, thread, resource, ws, source, state, op, check, *,
             op['target']['environment_id'] = process['environmentId']
     except W.Problem as error:
         # These failures happen while preparing the sandbox, before spawning.
-        if error.code in {"sandbox_runtime", "sandbox_unavailable", "cancelled", "command_not_found",
-                          "unsupported_runtime", "verification_retire_failed", "check_source_changed",
-                          "project_driver_missing", "project_fuse_missing",
-                          "project_mount_unavailable", "project_mount_not_ready",
-                          "resource_denied", "approval_revoked"}:
+        if error.code in _SANDBOX_PREPARE_CODES | {"sandbox_runtime", "cancelled", "check_source_changed",
+                                                   "resource_denied", "approval_revoked"}:
             attempt.effect_started = False
         raise
     launched = time.monotonic()
@@ -2525,18 +2525,12 @@ def _record_operation_failure(thread, ws, op, args, error, result, *, history_id
                 state = 'cancelled'
             result['operationId'] = op['id']
             result['execution'] = dict(executed=False, state=state, exitCode=None)
-        elif result['code'] in {"command_not_found", "unsupported_runtime", "verification_retire_failed",
-                                "sandbox_unavailable", "project_driver_missing", "project_fuse_missing",
-                                "project_mount_unavailable", "project_mount_not_ready"}:
+        elif result['code'] in _SANDBOX_PREPARE_CODES:
             result['execution'] = dict(executed=False, state=state, exitCode=None)
     if operation == "check" and result["code"] == "check_source_changed":
         result["verification"] = dict(status="stale", revision=op["beforeRevision"], reason=result["code"])
-    if operation == "check" and result["code"] in {
-        "sandbox_runtime", "sandbox_unavailable", "sandbox_transport", "unsupported_runtime",
-        "command_not_found", "cache_changed", "cache_capacity", "cache_disk_full",
-        "verification_retire_failed", "project_driver_missing", "project_fuse_missing",
-        "project_mount_unavailable", "project_mount_not_ready",
-    }:
+    if operation == "check" and result["code"] in _SANDBOX_PREPARE_CODES | {
+            "sandbox_runtime", "sandbox_transport", "cache_changed", "cache_capacity", "cache_disk_full"}:
         result["verification"] = dict(status="blocked", revision=op["beforeRevision"])
     if history_id:
         from . import change_history as history

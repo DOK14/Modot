@@ -941,9 +941,12 @@ class MacHostDesktopBackendTests(unittest.TestCase):
         )
 
         manifest = json.loads((ROOT / "desktop" / "release-files.json").read_text(encoding="utf-8"))
-        self.assertIn("bin/modot-mac-desktop.swift", manifest["backend"])
-        self.assertIn("mac-desktop-host.cjs", manifest["desktop"])
-        self.assertIn("mac-updater.cjs", manifest["desktop"])
+        self.assertIn("bin/modot-mac-desktop.swift", manifest["backendMac"])
+        self.assertNotIn("bin/modot-mac-desktop.swift", manifest["backend"])
+        self.assertIn("mac-desktop-host.cjs", manifest["desktopMac"])
+        self.assertIn("mac-updater.cjs", manifest["desktopMac"])
+        self.assertNotIn("mac-desktop-host.cjs", manifest["desktop"])
+        self.assertNotIn("mac-updater.cjs", manifest["desktop"])
 
         self.assertTrue((ROOT / "desktop" / "mac-desktop-host.cjs").is_file())
         self.assertTrue((ROOT / "desktop" / "native" / "modot-mac-bridge.c").is_file())
@@ -962,7 +965,7 @@ class MacHostDesktopBackendTests(unittest.TestCase):
         self.assertIn("NSAccessibilityUsageDescription", build_js)
         self.assertIn("cleanupLegacyApps", build_js)
 
-        backend_py = (ROOT / "loop" / "desktop_backend.py").read_text(encoding="utf-8")
+        backend_py = (ROOT / "loop" / "platform" / "mac_desktop_backend.py").read_text(encoding="utf-8")
         self.assertIn("runMacDesktopCLI()", backend_py)
         self.assertIn("main.swift", backend_py)
 

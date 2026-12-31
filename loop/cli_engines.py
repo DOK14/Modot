@@ -9,8 +9,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
-import shutil
 import socket
 import _socket
 import subprocess
@@ -52,6 +50,15 @@ from .engines.common import (
     load_config, parse_cli_version, read_user_path, register_mcp_session_token,
     revoke_mcp_session_token, revoke_run_mcp_token, save_config,
     update_mcp_token_run_id,
+)
+from .platform.cli_posix import (
+    build_macos_auth_command_script as _build_macos_auth_command_script,
+    launch_posix_official_auth as _launch_posix_official_auth,
+)
+from .platform.process import (
+    parse_ps_cputime_sec as _parse_ps_cputime_sec,
+    sample_linux_proc_tree_cpu_sec as _sample_linux_proc_tree_cpu_sec,
+    sample_posix_process_tree_cpu_sec as _sample_posix_process_tree_cpu_sec,
 )
 from .engines.workspace_diff import (
     _WS_SNAP_IGNORE_DIRS, _WS_SNAP_MAX_FILES, _WS_SNAP_MAX_FILE_BYTES, _WS_SNAP_RECORD_RE,
@@ -944,36 +951,6 @@ def external_mcp_snippets(origin: str, cfg: dict[str, Any] | None = None) -> dic
     }
 
 
-def _build_macos_auth_command_script(
-    argv: list[str],
-    env_path: str = "",
-    banner_lines: list[str] | None = None,
-) -> str:
-    """生成 macOS Terminal.app 可直接双击/open 启动的一次性官方认证 `.command` 脚本。"""
-    quoted_cmd = " ".join(shlex.quote(str(a)) for a in argv)
-    lines = [
-        "#!/bin/bash",
-        'SELF="$0"',
-        'trap \'rm -f "$SELF" 2>/dev/null || true\' EXIT',
-        "unset ELECTRON_RUN_AS_NODE",
-    ]
-    if env_path:
-        lines.append(f"export PATH={shlex.quote(env_path)}")
-    lines.append('echo "Modot CLI Hub — 正在启动官方认证命令…"')
-    for bl in (banner_lines or ()):
-        lines.append(f"echo {shlex.quote(str(bl))}")
-    if banner_lines:
-        lines.append('echo ""')
-    lines.extend([
-        f"{quoted_cmd}",
-        "RC=$?",
-        'echo ""',
-        'echo "官方认证命令已结束（退出码 $RC），可关闭此窗口回到 Modot。"',
-        'if [ -t 0 ]; then read -r -p "按回车键关闭窗口… " _ || true; fi',
-    ])
-    return "\n".join(lines) + "\n"
-
-
 def launch_official_auth(engine_id: str, action: str = "login") -> dict[str, Any]:
     """在可见终端窗口中仅拉起官方 CLI 的 login/logout 命令，不经手任何凭据。"""
     if action not in {"login", "logout"}:
@@ -1006,37 +983,16 @@ def launch_official_auth(engine_id: str, action: str = "login") -> dict[str, Any
             env=auth_env,
             creationflags=_CREATE_NEW_CONSOLE,
         )
-    elif IS_MACOS:
-        script_path = Path(tempfile.gettempdir()) / f"modot-auth-{eid}-{action}-{uuid.uuid4().hex[:8]}.command"
-        script_path.write_text(
-            _build_macos_auth_command_script(
-                argv,
-                env_path=str(auth_env.get("PATH") or ""),
-                banner_lines=banner_lines,
-            ),
-            encoding="utf-8",
-        )
-        os.chmod(script_path, 0o700)
-        subprocess.Popen(["/usr/bin/open", "-a", "Terminal", str(script_path)], env=auth_env)
     else:
-        quoted_cmd = " ".join(shlex.quote(str(a)) for a in argv)
-        prefix_sh = "".join(f"echo {shlex.quote(ln)}; " for ln in banner_lines)
-        shell_cmd = f'{prefix_sh}{quoted_cmd}; echo ""; echo "官方认证命令已结束，按回车关闭此窗口。"; read _'
-        launched = False
-        for term, term_args in (
-            ("x-terminal-emulator", ["-e", "sh", "-lc", shell_cmd]),
-            ("gnome-terminal", ["--", "sh", "-lc", shell_cmd]),
-            ("konsole", ["-e", "sh", "-lc", shell_cmd]),
-            ("xfce4-terminal", ["-e", f"sh -lc {shlex.quote(shell_cmd)}"]),
-            ("xterm", ["-e", "sh", "-lc", shell_cmd]),
-        ):
-            term_exe = shutil.which(term)
-            if term_exe:
-                subprocess.Popen([term_exe, *term_args], env=auth_env, start_new_session=True)
-                launched = True
-                break
-        if not launched:
-            subprocess.Popen(argv, env=auth_env, start_new_session=True)
+        _launch_posix_official_auth(
+            eid,
+            action,
+            argv,
+            auth_env,
+            banner_lines,
+            is_macos=IS_MACOS,
+            script_builder=_build_macos_auth_command_script,
+        )
     notice = adapter.auth_launch_notice(action)
     return {
         "ok": True,
@@ -1308,95 +1264,6 @@ _POST_RESULT_EXIT_GRACE_SEC = 2.5
 _LIVENESS_CPU_DELTA_MIN_SEC = 0.25
 
 
-def _parse_ps_cputime_sec(raw: str) -> float | None:
-    """解析 POSIX/BSD `ps -o time=` 输出格式（`MM:SS.cc` / `MM:SS` / `HH:MM:SS` / `D-HH:MM:SS`）。"""
-    s = str(raw or "").strip()
-    if not s:
-        return None
-    days = 0
-    if "-" in s:
-        d_part, s = s.split("-", 1)
-        try:
-            days = int(d_part)
-        except ValueError:
-            return None
-        if days < 0:
-            return None
-    parts = s.split(":")
-    try:
-        if len(parts) == 2:
-            mins = int(parts[0])
-            secs = float(parts[1])
-            hrs = 0
-        elif len(parts) == 3:
-            hrs = int(parts[0])
-            mins = int(parts[1])
-            secs = float(parts[2])
-        else:
-            return None
-    except ValueError:
-        return None
-    if hrs < 0 or mins < 0 or secs < 0:
-        return None
-    return float(days * 86400 + hrs * 3600 + mins * 60) + secs
-
-
-def _sample_posix_process_tree_cpu_sec(rpid: int) -> float | None:
-    """跨 macOS / Linux 通过 `ps -eo pid=,ppid=,time=` 采样进程树累计 CPU 时间（秒）。"""
-    ps_bin = "/bin/ps" if os.path.exists("/bin/ps") else (shutil.which("ps") or "ps")
-    try:
-        proc = subprocess.run(
-            [ps_bin, "-eo", "pid=,ppid=,time="],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=2.0,
-        )
-        if proc.returncode != 0:
-            return None
-    except Exception:
-        return None
-
-    children_map: dict[int, list[int]] = {}
-    cpu_by_pid: dict[int, float] = {}
-    alive_pids: set[int] = set()
-    for line in (proc.stdout or "").splitlines():
-        cols = line.strip().split(None, 2)
-        if len(cols) < 3:
-            continue
-        try:
-            pid_i = int(cols[0])
-            ppid_i = int(cols[1])
-        except ValueError:
-            continue
-        alive_pids.add(pid_i)
-        children_map.setdefault(ppid_i, []).append(pid_i)
-        csec = _parse_ps_cputime_sec(cols[2])
-        if csec is not None:
-            cpu_by_pid[pid_i] = csec
-
-    if rpid not in alive_pids:
-        return None
-
-    total_cpu = 0.0
-    sampled_any = False
-    queue_p = [rpid]
-    seen_p: set[int] = set()
-    while queue_p and len(seen_p) < 128:
-        cur = queue_p.pop(0)
-        if cur in seen_p:
-            continue
-        seen_p.add(cur)
-        if cur in cpu_by_pid:
-            total_cpu += cpu_by_pid[cur]
-            sampled_any = True
-        for ch in children_map.get(cur, ()):
-            if ch not in seen_p:
-                queue_p.append(ch)
-    return total_cpu if sampled_any else None
-
-
 def _sample_process_tree_cpu_sec(root_pid: int | None) -> float | None:
     """无子进程零弹窗采样目标进程及其所有后代子进程的累计 CPU 时间（秒），用于防误杀真正活跃的后台计算/渲染/子代理。"""
     if not root_pid or int(root_pid) <= 0:
@@ -1489,54 +1356,10 @@ def _sample_process_tree_cpu_sec(root_pid: int | None) -> float | None:
             return total_cpu if sampled_any else None
         except Exception:
             return None
-    # Linux 优先读 /proc 进程树（10ms jiffy 精度，比 procps 的 1s 整秒粒度精准 100 倍）
-    proc_root = Path("/proc")
-    if (proc_root / str(rpid) / "stat").is_file():
-        try:
-            ticks = float(os.sysconf(os.sysconf_names["SC_CLK_TCK"]) or 100)
-            children_map: dict[int, list[int]] = {}
-            cpu_by_pid: dict[int, float] = {}
-            alive_pids: set[int] = set()
-            for entry in os.scandir(proc_root):
-                if not entry.name.isdigit():
-                    continue
-                pid_i = int(entry.name)
-                try:
-                    raw_stat = Path(entry.path, "stat").read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    continue
-                parts = raw_stat.rsplit(")", 1)[-1].split()
-                if len(parts) < 15:
-                    continue
-                try:
-                    ppid_i = int(parts[1])
-                    cpu_ticks = int(parts[11]) + int(parts[12]) + int(parts[13]) + int(parts[14])
-                except ValueError:
-                    continue
-                alive_pids.add(pid_i)
-                children_map.setdefault(ppid_i, []).append(pid_i)
-                cpu_by_pid[pid_i] = cpu_ticks / ticks
-            if rpid in alive_pids:
-                total_cpu = 0.0
-                sampled_any = False
-                queue_p = [rpid]
-                seen_p: set[int] = set()
-                while queue_p and len(seen_p) < 128:
-                    cur = queue_p.pop(0)
-                    if cur in seen_p:
-                        continue
-                    seen_p.add(cur)
-                    if cur in cpu_by_pid:
-                        total_cpu += cpu_by_pid[cur]
-                        sampled_any = True
-                    for ch in children_map.get(cur, ()):
-                        if ch not in seen_p:
-                            queue_p.append(ch)
-                if sampled_any:
-                    return total_cpu
-        except Exception:
-            pass
-    # macOS（无 /proc，BSD `ps -eo pid=,ppid=,time=` 具备 0.01s 厘秒精度）及通用 POSIX 兜底
+    # Linux 优先读 /proc 进程树（10ms jiffy 精度），macOS 与通用 POSIX 走 BSD ps 进程树采样
+    linux_cpu = _sample_linux_proc_tree_cpu_sec(rpid)
+    if linux_cpu is not None:
+        return linux_cpu
     return _sample_posix_process_tree_cpu_sec(rpid)
 
 

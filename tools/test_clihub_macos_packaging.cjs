@@ -100,12 +100,18 @@ try {
   fs.rmSync(tmp, { recursive: true, force: true });
 }
 
-// 4. Every file listed in desktop/release-files.json exists on disk
-for (const rel of manifest.backend) {
+// 4. Every file listed in desktop/release-files.json (Win + Mac build-switch keys) exists on disk
+const allBackend = [...manifest.backend, ...(manifest.backendMac || [])];
+const allDesktop = [...manifest.desktop, ...(manifest.desktopMac || [])];
+assert.ok(Array.isArray(manifest.backendMac) && manifest.backendMac.length > 0, "backendMac must be populated");
+assert.ok(Array.isArray(manifest.desktopMac) && manifest.desktopMac.length > 0, "desktopMac must be populated");
+assert.equal(new Set(allBackend).size, allBackend.length, "backend and backendMac must not overlap");
+assert.equal(new Set(allDesktop).size, allDesktop.length, "desktop and desktopMac must not overlap");
+for (const rel of allBackend) {
   const full = path.join(repo, rel);
   assert.ok(fs.existsSync(full), `Missing release backend file: ${rel}`);
 }
-for (const rel of manifest.desktop) {
+for (const rel of allDesktop) {
   const full = path.join(desktop, rel);
   assert.ok(fs.existsSync(full), `Missing release desktop file: ${rel}`);
 }

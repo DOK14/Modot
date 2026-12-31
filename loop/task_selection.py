@@ -360,3 +360,32 @@ class TaskSelection:
             session.task_handoff = TaskHandoff(core.root, binding['id'], self.selected.get('runId'), session.run_id)
         session.task_selection = None
         return task
+
+
+def resolve_subtask_resource_id(thread, resource_id, scope_fn):
+    """在隔离子任务已冻结的派生范围内，允许用父任务原资源 ID 映射到子任务派生资源 ID。"""
+    if not thread or not thread.get("subtaskOf") or not resource_id:
+        return resource_id
+    if resource_id in thread.get("resourceIds", []):
+        return resource_id
+    selected_scope = scope_fn(thread)
+    matches = [
+        item["id"] for item in selected_scope["resources"]
+        if item.get("originResourceId") == resource_id
+    ]
+    return matches[0] if len(matches) == 1 else resource_id
+
+
+def is_historical_attachment(current_ids, snap, resource):
+    """Return True when an attachment belongs to an earlier turn rather than the active user message."""
+    if resource.get("kind") != "attachment":
+        return False
+    if current_ids is not None:
+        return resource["id"] not in current_ids
+    if isinstance(resource.get("lastReadAt"), (int, float)):
+        return True
+    uploaded_at = resource.get("uploadedAt")
+    snap_at = snap.get("at") if isinstance(snap, dict) else None
+    if isinstance(uploaded_at, (int, float)) and isinstance(snap_at, (int, float)):
+        return uploaded_at < snap_at - 30
+    return False

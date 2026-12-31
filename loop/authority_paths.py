@@ -11,6 +11,7 @@ from pathlib import Path
 import site
 import sys
 from . import paths as P
+from .platform.paths import darwin_is_relative_to, norm_path_key
 from .windows_paths import resolve_path
 
 
@@ -19,20 +20,13 @@ def canonical(path):
 
 
 def _norm_key(path):
-    text = str(canonical(path)).replace("\\", "/").rstrip("/")
-    if sys.platform in ("win32", "darwin"):
-        return text.casefold()
-    return text
+    return norm_path_key(canonical(path))
 
 
 def _is_relative_to(child, parent):
     if sys.platform != "darwin":
         return child.is_relative_to(parent)
-    c = _norm_key(child)
-    p = _norm_key(parent)
-    if not p:
-        return True
-    return c == p or c.startswith(p + "/")
+    return darwin_is_relative_to(canonical(child), canonical(parent))
 
 
 def _same_path(left, right):

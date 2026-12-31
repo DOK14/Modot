@@ -13,7 +13,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import signal
 import stat
 import subprocess
 import sys
@@ -27,6 +26,7 @@ if os.name == "nt":
     import msvcrt
 
 from .. import workbench as W
+from ..platform.process import kill_process_tree
 from .common import IS_WINDOWS, _CREATE_NO_WINDOW
 
 _WS_SNAP_IGNORE_DIRS = {
@@ -1807,39 +1807,4 @@ def collect_worktree_diff(
     }
 
 
-def _kill_process_tree(proc: subprocess.Popen) -> None:
-    if proc.poll() is not None:
-        return
-    if IS_WINDOWS:
-        try:
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                capture_output=True, timeout=3.0, creationflags=_CREATE_NO_WINDOW,
-            )
-        except Exception:
-            pass
-    else:
-        # POSIX 子进程以 start_new_session=True 拉起时，pid 即进程组首领；向整个进程组发 SIGTERM -> SIGKILL 杜绝孤儿节点
-        try:
-            pgid = os.getpgid(proc.pid)
-        except OSError:
-            pgid = None
-        if pgid and pgid == proc.pid:
-            try:
-                os.killpg(pgid, signal.SIGTERM)
-            except OSError:
-                pass
-            deadline = time.monotonic() + 0.35
-            while proc.poll() is None and time.monotonic() < deadline:
-                time.sleep(0.03)
-            if proc.poll() is None:
-                try:
-                    os.killpg(pgid, signal.SIGKILL)
-                except OSError:
-                    pass
-    try:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=1.5)
-    except Exception:
-        pass
+_kill_process_tree = kill_process_tree

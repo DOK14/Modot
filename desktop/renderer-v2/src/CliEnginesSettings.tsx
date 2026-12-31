@@ -762,7 +762,11 @@ export function CliEnginesSettings({
               </label>
               <label className="cli-custom-wide">
                 <span>可执行文件路径</span>
-                <input placeholder="如 C:\Users\...\cli.exe" value={customDraft.executablePath} onChange={e => setCustomDraft(d => ({ ...d, executablePath: e.target.value }))} />
+                <input
+                  placeholder={typeof navigator !== "undefined" && navigator.platform.startsWith("Mac") ? "如 /opt/homebrew/bin/codex" : "如 C:\\Users\\...\\cli.exe"}
+                  value={customDraft.executablePath}
+                  onChange={e => setCustomDraft(d => ({ ...d, executablePath: e.target.value }))}
+                />
               </label>
               <label>
                 <span>Prompt 参数</span>

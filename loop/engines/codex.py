@@ -22,6 +22,7 @@ from .common import (
     ir_step, ir_thought, ir_usage,
 )
 
+
 def _codex_home() -> Path:
     explicit = os.environ.get("CODEX_HOME", "").strip()
     return Path(explicit).expanduser() if explicit else (Path.home() / ".codex")

@@ -15,7 +15,6 @@ import os
 from pathlib import Path
 import re
 import secrets
-import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -31,6 +30,7 @@ from .. import modot_mcp_server as MODOT_MCP
 from .. import workbench as W
 from ..core_runtime import tool_python
 from ..filelock import atomic_json
+from ..platform import cli_posix as _CLI_POSIX
 
 IS_WINDOWS = sys.platform == "win32"
 IS_MACOS = sys.platform == "darwin"
@@ -215,8 +215,7 @@ _ENGINE_META: dict[str, dict[str, Any]] = {
         "tier": 1,
         "installHint": (
             "在 PowerShell 运行官方安装命令 `irm https://x.ai/cli/unified/install.ps1 | iex`，然后执行 `grok login` 登录（独立 CLI 为 `grok`，区别于桌面 IDE 启动器 `grok-build.cmd`）。"
-            if IS_WINDOWS
-            else "在终端运行官方安装命令 `curl -fsSL https://x.ai/cli/unified/install.sh | sh`，然后执行 `grok login` 登录。"
+            if IS_WINDOWS else "在终端运行官方安装命令 `curl -fsSL https://x.ai/cli/unified/install.sh | sh`，然后执行 `grok login` 登录。"
         ),
         "docsUrl": "https://grok.com/product/build",
         "supportsQuotaJson": True,
@@ -715,189 +714,19 @@ def enabled_mcp_groups(cfg: dict[str, Any] | None = None) -> list[str]:
 
 # ─────────────────────────── 可执行文件探测与用户级 PATH 管理 ───────────────────────────
 
-_POSIX_LOGIN_PATH_LOCK = threading.Lock()
-_POSIX_LOGIN_PATH_CACHE: tuple[float, str] = (0.0, "")
-_POSIX_LOGIN_PATH_TTL_SEC = 60.0
-_MODOT_RC_BEGIN = "# >>> Modot CLI Hub PATH >>>"
-_MODOT_RC_END = "# <<< Modot CLI Hub PATH <<<"
-
-
-def _posix_shell_rc_path() -> Path:
-    explicit = os.environ.get("MODOT_POSIX_SHELL_RC", "").strip()
-    if explicit:
-        return Path(explicit).expanduser()
-    shell_name = Path(os.environ.get("SHELL") or ("/bin/zsh" if IS_MACOS else "/bin/bash")).name.lower()
-    home = Path.home()
-    if IS_MACOS or "zsh" in shell_name:
-        return home / ".zshrc"
-    if "bash" in shell_name:
-        return home / ".bashrc"
-    return home / ".profile"
-
-
-def _read_managed_posix_rc_dirs(rc_path: Path | None = None) -> list[str]:
-    p = rc_path or _posix_shell_rc_path()
-    if not p.is_file():
-        return []
-    try:
-        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return []
-    inside = False
-    dirs: list[str] = []
-    for raw in lines:
-        s = raw.strip()
-        if s == _MODOT_RC_BEGIN:
-            inside = True
-            continue
-        if s == _MODOT_RC_END:
-            inside = False
-            continue
-        if not inside or not s or s.startswith("#"):
-            continue
-        m = re.match(r'^export\s+PATH=(.+):\$PATH$', s)
-        if not m:
-            continue
-        val_raw = m.group(1).strip()
-        try:
-            tokens = shlex.split(val_raw)
-            val = tokens[0] if tokens else val_raw.strip("'\"")
-        except ValueError:
-            val = val_raw.strip("'\"")
-        if val:
-            dirs.append(val)
-    return dirs
+_which_posix = _CLI_POSIX.which_posix
 
 
 def _posix_extra_bin_dirs() -> list[str]:
-    """macOS / POSIX 常见工具链与 CLI 安装目录（解决 Finder 启动 .app 时 PATH 极简找不到 node / codex / codebuddy）。"""
-    home = Path.home()
-    candidates: list[Path] = [
-        Path("/opt/homebrew/bin"),
-        Path("/opt/homebrew/sbin"),
-        Path("/usr/local/bin"),
-        home / ".local" / "bin",
-        home / ".npm-global" / "bin",
-        home / ".volta" / "bin",
-        home / ".bun" / "bin",
-        home / ".cargo" / "bin",
-        home / ".asdf" / "shims",
-        home / ".mise" / "shims",
-        home / ".codebuddy" / "bin",
-        home / ".antigravity" / "bin",
-        home / ".grok" / "bin",
-        home / ".xai" / "bin",
-    ]
-    for root_glob_base, sub in (
-        (home / ".nvm" / "versions" / "node", "bin"),
-        (home / ".fnm" / "node-versions", "installation/bin"),
-    ):
-        if root_glob_base.is_dir():
-            try:
-                for child in sorted(root_glob_base.iterdir(), reverse=True)[:8]:
-                    candidates.append(child / sub)
-            except OSError:
-                pass
-    wb_node = home / ".workbuddy" / "binaries" / "node" / "versions"
-    if wb_node.is_dir():
-        try:
-            for child in sorted(wb_node.iterdir(), reverse=True)[:6]:
-                candidates.append(child / "bin")
-                candidates.append(child)
-        except OSError:
-            pass
-    out: list[str] = []
-    seen: set[str] = set()
-    for p in candidates:
-        try:
-            if p.is_dir():
-                s = str(p)
-                k = _norm_dir(s)
-                if k not in seen:
-                    seen.add(k)
-                    out.append(s)
-        except OSError:
-            continue
-    return out
-
-
-def _posix_login_shell_path(*, force: bool = False) -> str:
-    """按需读取用户登录 shell 的 PATH（缓存 60s），补齐 GUI 启动 .app 缺失的 Homebrew / nvm / npm 全局路径。"""
-    if IS_WINDOWS or os.environ.get("MODOT_SKIP_SHELL_PATH_PROBE") == "1":
-        return ""
-    now = time.monotonic()
-    with _POSIX_LOGIN_PATH_LOCK:
-        ts, cached = _POSIX_LOGIN_PATH_CACHE
-        if not force and ts > 0 and (now - ts) < _POSIX_LOGIN_PATH_TTL_SEC:
-            return cached
-    shell_bin = os.environ.get("SHELL") or ("/bin/zsh" if IS_MACOS else "/bin/sh")
-    if not Path(shell_bin).is_file():
-        shell_bin = "/bin/zsh" if Path("/bin/zsh").is_file() else "/bin/sh"
-    probed = ""
-    try:
-        res = subprocess.run(
-            [shell_bin, "-lc", 'printf "%s" "$PATH"'],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=2.5,
-            env={k: v for k, v in os.environ.items() if k != "ELECTRON_RUN_AS_NODE"},
-        )
-        if res.returncode == 0 and res.stdout:
-            # 过滤登录脚本可能混入的多行 banner，只取最后一段有效 PATH 行
-            lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
-            if lines:
-                cand = lines[-1]
-                if os.pathsep in cand or cand.startswith("/"):
-                    probed = cand
-    except Exception:
-        probed = ""
-    with _POSIX_LOGIN_PATH_LOCK:
-        globals()["_POSIX_LOGIN_PATH_CACHE"] = (now, probed)
-    return probed
-
-
-def _merge_path_strings(*values: str) -> str:
-    merged: list[str] = []
-    seen: set[str] = set()
-    for val in values:
-        if not val:
-            continue
-        for part in val.split(os.pathsep):
-            s = part.strip()
-            if not s:
-                continue
-            k = _norm_dir(s)
-            if k not in seen:
-                seen.add(k)
-                merged.append(s)
-    return os.pathsep.join(merged)
+    return _CLI_POSIX.posix_extra_bin_dirs(_norm_dir)
 
 
 def _posix_effective_path() -> str:
-    if IS_WINDOWS:
-        return os.environ.get("PATH", "")
-    rc_dirs = os.pathsep.join(_read_managed_posix_rc_dirs())
-    extra_dirs = os.pathsep.join(_posix_extra_bin_dirs())
-    return _merge_path_strings(
-        os.environ.get("PATH", ""),
-        rc_dirs,
-        _posix_login_shell_path(),
-        extra_dirs,
-    )
+    return _CLI_POSIX.posix_effective_path(_norm_dir, is_windows=IS_WINDOWS, is_macos=IS_MACOS, extra_bin_dirs_fn=_posix_extra_bin_dirs)
 
 
-def _which_posix(name: str, search_path: str) -> str | None:
-    found = shutil.which(name)
-    if found:
-        return found
-    if search_path:
-        try:
-            return shutil.which(name, path=search_path)
-        except TypeError:
-            return None
-    return None
+def _merge_path_strings(*values: str) -> str:
+    return _CLI_POSIX.merge_path_strings(*values, norm_dir=_norm_dir)
 
 
 _WIN_CANDIDATE_SPECS: dict[str, tuple[tuple[str, ...], tuple[tuple[str, tuple[str, ...]], ...]]] = {
@@ -915,71 +744,22 @@ _WIN_CANDIDATE_SPECS: dict[str, tuple[tuple[str, ...], tuple[tuple[str, tuple[st
     "qoder": (("qodercli", "qodercli.exe", "qodercli.cmd", "qoder", "qoder.cmd"), (("home", (".qoder", "bin", "qodercli.exe")), ("home", (".local", "bin", "qodercli.exe")), ("appdata", ("npm", "qodercli.cmd")), ("appdata", ("npm", "qoder.cmd")))),
 }
 
-_POSIX_CANDIDATE_SPECS: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[tuple[str, tuple[str, ...]], ...]]] = {
-    "codex": (("codex",), ("codex",), (("home", (".codex", "plugins", ".plugin-appserver", "codex")), ("abs", ("/Applications/Codex.app/Contents/Resources/codex",)), ("abs", ("/Applications/Codex.app/Contents/Resources/bin/codex",)), ("home", ("Applications", "Codex.app", "Contents", "Resources", "codex")), ("home", ("Applications", "Codex.app", "Contents", "Resources", "bin", "codex")))),
-    "workbuddy": (("codebuddy", "cbc", "codebuddy-code", "workbuddy"), ("codebuddy", "cbc", "codebuddy-code"), (("home", (".codebuddy", "bin", "codebuddy")), ("abs", ("/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/bin/codebuddy",)), ("abs", ("/Applications/WorkBuddy.app/Contents/Resources/bin/codebuddy",)), ("home", ("Applications", "WorkBuddy.app", "Contents", "Resources", "bin", "codebuddy")), ("abs", ("/Applications/CodeBuddy.app/Contents/Resources/bin/codebuddy",)), ("abs", ("/Applications/CodeBuddy IDE.app/Contents/Resources/bin/codebuddy",)))),
-    "agy": (("agy",), ("agy",), (("home", (".gemini", "antigravity", "bin", "agy")), ("abs", ("/Applications/Antigravity.app/Contents/Resources/app/bin/agy",)), ("home", ("Applications", "Antigravity.app", "Contents", "Resources", "app", "bin", "agy")))),
-    "grok": (("grok",), ("grok",), (("home", (".grok", "bin", "grok")), ("home", (".local", "bin", "grok")))),
-    "claude": (("claude",), ("claude",), (("home", (".claude", "local", "claude")), ("home", (".local", "bin", "claude")))),
-    "cursor": (("cursor-agent",), ("cursor-agent",), (("home", (".cursor", "bin", "agent")), ("home", (".local", "bin", "cursor-agent")), ("home", (".local", "bin", "agent")), ("abs", ("/Applications/Cursor.app/Contents/Resources/app/bin/agent",)))),
-    "gemini": (("gemini",), ("gemini",), ()),
-    "copilot": (("copilot",), ("copilot",), ()),
-    "kimi": (("kimi", "kimi-code"), ("kimi",), (("home", (".kimi-code", "bin", "kimi")), ("home", (".local", "bin", "kimi")))),
-    "qwen": (("qwen",), ("qwen",), ()),
-    "opencode": (("opencode",), ("opencode",), (("home", (".opencode", "bin", "opencode")), ("home", (".local", "bin", "opencode")))),
-    "qoder": (("qodercli", "qoder"), ("qodercli",), (("home", (".qoder", "bin", "qodercli")), ("home", (".local", "bin", "qodercli")))),
-}
-
 
 def _candidate_executables(engine_id: str, configured_path: str = "") -> list[Path]:
     home = Path.home()
-    cands: list[Path] = []
-    if configured_path and configured_path.strip():
-        cands.append(Path(configured_path.strip()).expanduser())
-
+    cands: list[Path] = [Path(configured_path.strip()).expanduser()] if (configured_path and configured_path.strip()) else []
     if IS_WINDOWS:
-        roots = {
-            "home": home,
-            "appdata": Path(os.environ.get("APPDATA") or (home / "AppData" / "Roaming")),
-            "local": Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local")),
-        }
+        roots = {"home": home, "appdata": Path(os.environ.get("APPDATA") or (home / "AppData" / "Roaming")), "local": Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))}
         spec = _WIN_CANDIDATE_SPECS.get(engine_id)
         if spec is not None:
             which_names, rel_specs = spec
-            for name in which_names:
-                found = shutil.which(name)
-                if found:
-                    cands.append(Path(found))
-            for root_key, parts in rel_specs:
-                cands.append(Path(parts[0]) if root_key == "abs" else roots[root_key].joinpath(*parts))
-            if engine_id == "workbuddy":
-                wb_node = home / ".workbuddy" / "binaries" / "node" / "versions"
-                if wb_node.is_dir():
-                    for child in sorted(wb_node.iterdir(), reverse=True):
-                        cands.extend([child / "codebuddy.cmd", child / "codebuddy.exe"])
+            cands.extend(Path(f) for name in which_names if (f := shutil.which(name)))
+            cands.extend(Path(parts[0]) if rk == "abs" else roots[rk].joinpath(*parts) for rk, parts in rel_specs)
+            if engine_id == "workbuddy" and (wb_node := home / ".workbuddy" / "binaries" / "node" / "versions").is_dir():
+                for child in sorted(wb_node.iterdir(), reverse=True):
+                    cands.extend([child / "codebuddy.cmd", child / "codebuddy.exe"])
     else:
-        search_path = _posix_effective_path()
-        extra_dirs = [Path(d) for d in _posix_extra_bin_dirs()]
-        pspec = _POSIX_CANDIDATE_SPECS.get(engine_id)
-        if pspec is not None:
-            which_names, extra_names, rel_specs = pspec
-            for name in which_names:
-                found = _which_posix(name, search_path)
-                if found:
-                    cands.append(Path(found))
-            for d in extra_dirs:
-                for ename in extra_names:
-                    cands.append(d / ename)
-            if engine_id == "workbuddy":
-                wb_node = home / ".workbuddy" / "binaries" / "node" / "versions"
-                if wb_node.is_dir():
-                    try:
-                        for child in sorted(wb_node.iterdir(), reverse=True):
-                            cands.extend([child / "bin" / "codebuddy", child / "codebuddy", child / "bin" / "cbc", child / "cbc"])
-                    except OSError:
-                        pass
-            for root_key, parts in rel_specs:
-                cands.append(Path(parts[0]) if root_key == "abs" else home.joinpath(*parts))
+        cands.extend(_CLI_POSIX.posix_candidate_executables(engine_id, home, _norm_dir, is_windows=IS_WINDOWS, is_macos=IS_MACOS, effective_path_fn=_posix_effective_path, extra_bin_dirs_fn=_posix_extra_bin_dirs, which_fn=_which_posix))
 
     deduped: list[Path] = []
     seen: set[str] = set()
@@ -998,20 +778,13 @@ def detect_executable(engine_id: str, configured_path: str = "") -> tuple[str, b
     """返回 (解析到的可执行文件绝对路径或空串, 是否已在当前系统 PATH 中可直接调用)。"""
     eff_path = os.environ.get("PATH", "") if IS_WINDOWS else _posix_effective_path()
     for cand in _candidate_executables(engine_id, configured_path=configured_path):
-        if not cand.is_file():
-            continue
-        if not IS_WINDOWS and not os.access(cand, os.X_OK):
+        if not cand.is_file() or (not IS_WINDOWS and not os.access(cand, os.X_OK)):
             continue
         if IS_WINDOWS:
             resolved = str(cand.resolve())
-            in_path = _dir_in_path(str(cand.resolve().parent), eff_path)
-            return resolved, in_path
-        # POSIX 保留词法绝对路径（如 /opt/homebrew/bin/codebuddy），避免软链解引用落入 node_modules 深层目录
+            return resolved, _dir_in_path(str(cand.resolve().parent), eff_path)
         lexical = os.path.abspath(str(cand))
-        lexical_dir = os.path.dirname(lexical)
-        resolved_dir = str(cand.resolve().parent)
-        in_path = _dir_in_path(lexical_dir, eff_path) or _dir_in_path(resolved_dir, eff_path)
-        return lexical, in_path
+        return lexical, _dir_in_path(os.path.dirname(lexical), eff_path) or _dir_in_path(str(cand.resolve().parent), eff_path)
     return "", False
 
 
@@ -1031,12 +804,8 @@ def _dir_in_path(directory: str, path_value: str) -> bool:
 
 def read_user_path() -> str:
     if not IS_WINDOWS:
-        # 仅返回进程 + 登录 Shell + ~/.zshrc 受管区块里的真实用户 PATH（不含兜底扫描目录），确保 inUserPath 真实反映终端可用性
-        return _merge_path_strings(
-            os.environ.get("PATH", ""),
-            _posix_login_shell_path(),
-            os.pathsep.join(_read_managed_posix_rc_dirs()),
-        )
+        # 仅返回进程 + 登录 Shell + ~/.zshrc 受管区块里的真实用户 PATH（不含兜底扫描目录）
+        return _merge_path_strings(os.environ.get("PATH", ""), _CLI_POSIX.posix_login_shell_path(is_windows=IS_WINDOWS, is_macos=IS_MACOS), os.pathsep.join(_CLI_POSIX.read_managed_posix_rc_dirs(is_macos=IS_MACOS)))
     try:
         import winreg
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Environment", 0, winreg.KEY_READ) as key:
@@ -1057,60 +826,7 @@ def configure_user_path(directory: str, *, action: str = "add") -> dict[str, Any
     if action not in {"add", "remove"}:
         return {"ok": False, "code": "invalid_action", "error": "action 仅支持 add 或 remove"}
     if not IS_WINDOWS:
-        rc_path = _posix_shell_rc_path()
-        existing_text = ""
-        if rc_path.is_file():
-            try:
-                existing_text = rc_path.read_text(encoding="utf-8", errors="replace")
-            except OSError as exc:
-                return {"ok": False, "code": "rc_read_failed", "error": f"读取 {rc_path} 失败：{exc}"}
-        managed_dirs = _read_managed_posix_rc_dirs(rc_path)
-        want_norm = _norm_dir(d_resolved)
-        already = any(_norm_dir(p) == want_norm for p in managed_dirs)
-        if action == "add":
-            if not already:
-                managed_dirs.append(d_resolved)
-        else:
-            managed_dirs = [p for p in managed_dirs if _norm_dir(p) != want_norm]
-
-        # 移除旧的受管区块，再按需回写新区块（绝不改动用户其他 shell 配置行）
-        pattern = re.compile(
-            r"\n?" + re.escape(_MODOT_RC_BEGIN) + r"[\s\S]*?" + re.escape(_MODOT_RC_END) + r"\n?",
-            re.M,
-        )
-        stripped = pattern.sub("\n", existing_text).rstrip("\n")
-        if managed_dirs:
-            block_lines = [_MODOT_RC_BEGIN]
-            for entry_dir in managed_dirs:
-                block_lines.append(f"export PATH={shlex.quote(entry_dir)}:$PATH")
-            block_lines.append(_MODOT_RC_END)
-            new_text = (stripped + "\n\n" if stripped else "") + "\n".join(block_lines) + "\n"
-        else:
-            new_text = (stripped + "\n") if stripped else ""
-        try:
-            rc_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_rc = rc_path.with_name(f".{rc_path.name}.modot.{os.getpid()}.tmp")
-            tmp_rc.write_text(new_text, encoding="utf-8")
-            os.replace(tmp_rc, rc_path)
-        except OSError as exc:
-            return {"ok": False, "code": "rc_write_failed", "error": f"写入 {rc_path} 失败：{exc}"}
-
-        cur_proc_path = os.environ.get("PATH", "")
-        if action == "add" and not _dir_in_path(d_resolved, cur_proc_path):
-            os.environ["PATH"] = d_resolved + (os.pathsep + cur_proc_path if cur_proc_path else "")
-        return {
-            "ok": True,
-            "action": action,
-            "directory": d_resolved,
-            "rcFile": str(rc_path),
-            "inUserPath": action == "add",
-            "alreadyPresent": already,
-            "notice": (
-                f"已将「{d_resolved}」写入 {rc_path.name} 受管 PATH 区块；Modot 立即可用，新开的终端窗口也可直接调用。"
-                if action == "add"
-                else f"已从 {rc_path.name} 受管 PATH 区块移除「{d_resolved}」。"
-            ),
-        }
+        return _CLI_POSIX.configure_posix_user_path(d_resolved, action=action, norm_dir=_norm_dir, dir_in_path=_dir_in_path, is_macos=IS_MACOS)
     import winreg
     import ctypes
 
@@ -1171,25 +887,7 @@ def ensure_subprocess_env(exe_path: str, extra_env: dict[str, str] | None = None
     env.pop("ELECTRON_RUN_AS_NODE", None)
     env.setdefault("PYTHONIOENCODING", "utf-8")
     env.setdefault("CODEBUDDY_SKIP_GIT_BASH_CHECK", "1")
-    dirs_to_prepend: list[str] = []
-    if exe_path:
-        exe_p = Path(exe_path)
-        lexical_parent = os.path.dirname(os.path.abspath(exe_path))
-        if lexical_parent and not _dir_in_path(lexical_parent, env.get("PATH", "")):
-            dirs_to_prepend.append(lexical_parent)
-        try:
-            resolved_parent = str(exe_p.resolve().parent)
-            if resolved_parent and resolved_parent != lexical_parent and not _dir_in_path(resolved_parent, env.get("PATH", "")):
-                dirs_to_prepend.append(resolved_parent)
-        except OSError:
-            pass
-        # WorkBuddy 私有 Node 目录（~/.workbuddy/binaries/node/versions/<ver>/{bin,}）顺带把同级 node 加入 PATH
-        try:
-            sib_bin = Path(lexical_parent) / "bin"
-            if sib_bin.is_dir() and str(sib_bin) not in dirs_to_prepend:
-                dirs_to_prepend.append(str(sib_bin))
-        except OSError:
-            pass
+    dirs_to_prepend = _CLI_POSIX.collect_exe_bin_dirs(exe_path, env.get("PATH", ""), _dir_in_path) if exe_path else []
     py_exe = tool_python() or sys.executable
     if py_exe:
         py_dir = str(Path(py_exe).resolve().parent)
@@ -1206,11 +904,7 @@ def ensure_subprocess_env(exe_path: str, extra_env: dict[str, str] | None = None
         if dirs_to_prepend:
             env["PATH"] = os.pathsep.join(dirs_to_prepend) + (os.pathsep + env["PATH"] if env.get("PATH") else "")
     else:
-        env["PATH"] = _merge_path_strings(
-            os.pathsep.join(dirs_to_prepend),
-            env.get("PATH", ""),
-            _posix_effective_path(),
-        )
+        env["PATH"] = _merge_path_strings(os.pathsep.join(dirs_to_prepend), env.get("PATH", ""), _posix_effective_path())
     if extra_env:
         env.update(extra_env)
     return env
@@ -1286,11 +980,7 @@ def _short_shell_label(cmd: str) -> str:
         s,
         flags=re.I,
     ).strip()
-    s = re.sub(
-        r'^"?(?:/(?:usr/)?(?:local/)?bin/)?(?:zsh|bash|sh)"?\s+(?:-[a-zA-Z]*c)\s+',
-        "",
-        s,
-    ).strip()
+    s = re.sub(r'^"?(?:/(?:usr/)?(?:local/)?bin/)?(?:zsh|bash|sh)"?\s+(?:-[a-zA-Z]*c)\s+', "", s).strip()
     if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
         s = s[1:-1].strip()
     first = next((ln.strip() for ln in s.splitlines() if ln.strip()), s)

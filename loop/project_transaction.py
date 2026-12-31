@@ -15,6 +15,7 @@ import uuid
 
 from . import directory_generation, exclusive_file, project_file_publish as file_publish, repository_staging as staging, safe_executor, workbench as W
 from .filelock import FileLock
+from .platform.fs import entry_key as _entry_key
 from .windows_paths import io_path, resolve_path
 
 
@@ -44,10 +45,6 @@ def _check_path(name):
 
 def _key(path):
     return list(staging._identity(io_path(path).lstat()))
-
-
-def _entry_key(name):
-    return name.casefold() if os.name == "nt" else name
 
 
 def _ordinary(info):

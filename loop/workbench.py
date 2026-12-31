@@ -27,10 +27,9 @@ from contextlib import ExitStack, contextmanager
 from functools import lru_cache
 from pathlib import Path
 from . import paths as P, runtime as RT, netguard as NG, event_index as EI
-from . import core_runtime
-from . import git_observation
-from . import workroom_preview
+from . import core_runtime, git_observation, workroom_preview
 from .filelock import FileLock, atomic_json, read_text
+from .platform import fs as _platform_fs, process as _platform_process
 from .windows_paths import io_path, resolve_path
 
 LIMIT = 2 * 1024 * 1024
@@ -1023,16 +1022,6 @@ def _folder_fingerprint(root, observed_generation, projection=None):
     return "folder:" + fingerprint(root, source=True, projection=projection)
 
 
-def _folder_revision(root, projection=None):
-    if os.name == "posix":
-        # A point-in-time scan cannot certify a later cache hit.
-        from .verification_workspace import fingerprint
-        return "folder:" + fingerprint(root, source=True, projection=projection)
-    from .directory_generation import generation
-    observed = generation(root)
-    return None if observed is None else _folder_fingerprint(root, observed, projection)
-
-
 def record_revision(value):
     return isinstance(value, str) and value.startswith('folder:') and ':record:' in value
 
@@ -1055,11 +1044,11 @@ def check_source_state(w, *, reuse=False, fingerprint_folder=True):
             from .conversation_record import check_view
             with check_view(w) as (record, digest, stage):
                 excluded = frozenset(name for name in (record, stage) if name)
-                revision = _folder_revision(root, excluded)
+                revision = _platform_fs.folder_revision(root, excluded, folder_fingerprint_fn=_folder_fingerprint)
                 extra['recordPath'] = record
                 extra['recordRevision'] = f"{revision}:record:{digest or 'absent'}" if revision else None
         else:
-            revision = _folder_revision(root)
+            revision = _platform_fs.folder_revision(root, folder_fingerprint_fn=_folder_fingerprint)
     return dict(available=False, files=[], head=None, branch=None, protected=False,
                 folderObservation=True, revision=revision, **extra)
 
@@ -1174,8 +1163,7 @@ def _terminal_idle(process):
     if not process.get("atPrompt") or process.get("state") != "running":
         return False
     if os.name == "posix":
-        terminal = _processes.get(process["id"])
-        return terminal is not None and terminal.idle()
+        return _platform_process.posix_terminal_idle(_processes, process["id"])
     from .process_family import job_process_count
 
     # cmd 可在后台任务退出前返回提示符。作业内应只剩托管成员和 cmd 本身。
@@ -1301,14 +1289,8 @@ def launch(w, argv, kind="check", rows=24, cols=100, on_finished=None, *,
         raise Problem("invalid_scope", "准备环境只用于隔离检查")
     owned = os.name == "nt" and not managed
     posix_pty = os.name == "posix" and kind == "terminal"
-    interactive = kind == "terminal" and argv == _default_terminal()
-    if posix_pty and interactive:
-        # /bin/sh reads PS1 in interactive mode. Use BEL so the shell never
-        # treats an OSC terminator's backslash as part of the prompt text.
-        env["PS1"] = "\x1b]133;A\x07$ "
-    elif interactive:
-        # 默认 cmd 每次等待输入时发出 OSC 133 提示符标记。保留原提示符，不猜命令文本或耗时。
-        env["PROMPT"] = "$E]133;A$E\\" + (env.get("PROMPT") or "$P$G")
+    interactive = (owned or posix_pty) and kind == "terminal" and argv == _default_terminal()
+    _platform_process.configure_terminal_env(env, posix_pty=posix_pty, interactive=interactive)
     control = directory / (ident + ".owner.json")
     effective_cwd = w["path"]
     if working_directory not in (None, "", ".") and not managed:
@@ -1316,20 +1298,7 @@ def launch(w, argv, kind="check", rows=24, cols=100, on_finished=None, *,
         if not cwd_path.is_dir():
             raise Problem("invalid_directory", "所选子目录不存在或不是目录", 400)
         effective_cwd = str(cwd_path)
-    safe_extra_env = {}
-    if extra_env is not None:
-        if not isinstance(extra_env, dict):
-            raise Problem("invalid_env", "环境变量须为键值对象", 400)
-        for ek, ev in extra_env.items():
-            if (
-                not isinstance(ek, str)
-                or not isinstance(ev, str)
-                or ek.upper().startswith("HARNESS_")
-                or "\0" in ek
-                or "\0" in ev
-            ):
-                raise Problem("invalid_env", "环境变量包含无效或受保护键名", 400)
-            safe_extra_env[ek] = ev
+    safe_extra_env = _platform_process.validate_extra_env(extra_env, Problem)
     if owned:
         atomic_json(
             control,
@@ -1358,12 +1327,7 @@ def launch(w, argv, kind="check", rows=24, cols=100, on_finished=None, *,
     if check is not None:
         check()
     if posix_pty:
-        from .posix_terminal import PosixTerminal
-
-        pty_env = {k: v for k, v in env.items() if not k.upper().startswith("HARNESS_")}
-        if safe_extra_env:
-            pty_env.update(safe_extra_env)
-        p = PosixTerminal(command, effective_cwd, pty_env, rows, cols)
+        p = _platform_process.spawn_posix_terminal(command, effective_cwd, env, safe_extra_env, rows, cols)
     elif kind == "terminal":
         try:
             from winpty import PtyProcess
@@ -1477,8 +1441,7 @@ def launch(w, argv, kind="check", rows=24, cols=100, on_finished=None, *,
         try:
             if kind == "terminal":
                 guard = PrivateKeyFilter()
-                prompt = "\x1b]133;A" + ("\x07" if posix_pty else "\x1b\\")
-                tail, first = "", True
+                prompt, tail, first = "\x1b]133;A" + ("\x07" if posix_pty else "\x1b\\"), "", True
                 while posix_pty or p.isalive():
                     try:
                         chunk = p.read(4096)
@@ -1661,9 +1624,7 @@ def lifecycle(sv):
 
 from .workbench_parts.debugger import Debugger
 
-
-def _default_terminal():
-    return [os.environ.get("COMSPEC", "cmd.exe")] if os.name == "nt" else ["/bin/sh"]
+_default_terminal = _platform_process.default_terminal
 
 
 # 从会话持久元数据定位原检出目录，兼容旧格式来源。
@@ -1788,8 +1749,8 @@ def guard_workspace_writer(
     for file in (home() / "processes").glob("*.json"):
         process = read(file)
         if process.get("kind") == "check" and process.get("isolation") in {
-            "appcontainer-task-copy", "appcontainer-project-overlay", "seatbelt-task-copy", "bubblewrap-task-copy",
-            "seatbelt-project-overlay", "bubblewrap-project-overlay",
+            "appcontainer-task-copy", "appcontainer-project-overlay", "seatbelt-task-copy",
+            "bubblewrap-task-copy", "seatbelt-project-overlay", "bubblewrap-project-overlay",
         }:
             continue  # The supervised process cannot write back to the source checkout.
         if host_launch and process.get("kind") != "check":

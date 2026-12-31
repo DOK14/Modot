@@ -278,7 +278,31 @@ module.exports = function install({
     return request(data);
   });
   const languages = require('./workroom-language.cjs')(request, dataRoot, { attachOwnedChild });
-  const macDesktopHost = require('./mac-desktop-host.cjs')({ packageRoot });
+  const createUnavailableMacDesktopHost = () => ({
+    available: () => false,
+    status: () => ({
+      ok: false,
+      available: false,
+      platform: process.platform,
+      hostPid: process.pid,
+      hostMode: 'unavailable',
+      addonPath: null,
+      error: 'non_darwin',
+    }),
+    call: async () => ({ ok: false, errorCode: 'unsupported_platform', error: '仅 macOS 支持原生桌面桥接。' }),
+    captureFrame: async () => ({ ok: false, errorCode: 'unsupported_platform', error: '仅 macOS 支持原生桌面桥接。' }),
+    stopStream: async () => ({ ok: true, skipped: true }),
+    configureNonActivatingPanel: async () => ({ ok: false, skipped: true }),
+    monitorPanelSync: async () => ({ ok: false, skipped: true }),
+    monitorPanelSample: async () => ({ ok: false, skipped: true }),
+    monitorPanelHide: async () => ({ ok: true, skipped: true }),
+    monitorPanelStatus: async () => ({ ok: false, skipped: true }),
+    parseMacTarget: () => null,
+    shutdown() {},
+  });
+  const macDesktopHost = process.platform === 'darwin'
+    ? require('./mac-desktop-host.cjs')({ packageRoot })
+    : createUnavailableMacDesktopHost();
   const desktopMonitor = require('./desktop-monitor.cjs')({ getWindow, displayLanguage, request, macDesktopHost });
   ipcMain.handle('workbench:desktop-monitor', (event, body) => {
     origin(event);
@@ -792,22 +816,28 @@ module.exports = function install({
     return externalEditor.open(executable,target(),args.line,base);
   });
   // macOS 本地 .app 原子更新与旧版 Modot-local-* 目录清理
-  const macUpdater = require("./mac-updater.cjs");
+  let macUpdater = null;
+  const getMacUpdater = () => {
+    if (process.platform !== "darwin") return null;
+    if (!macUpdater) macUpdater = require("./mac-updater.cjs");
+    return macUpdater;
+  };
   ipcMain.handle("workbench:mac-app-update", async (event, body) => {
     origin(event);
+    const updater = getMacUpdater();
+    if (!updater) {
+      return { ok: false, errorCode: "unsupported_platform", error: "仅 macOS 支持本地 .app 更新操作。" };
+    }
     const op = String(body?.operation || "status");
     const userDataDir = typeof app.getPath === "function" ? app.getPath("userData") : dataRoot;
     if (op === "status") {
-      return macUpdater.getStatus({ userDataDir });
+      return updater.getStatus({ userDataDir });
     }
     if (op === "cleanup-legacy") {
-      const cur = macUpdater.findCurrentAppBundle();
-      return macUpdater.cleanupLegacyApps({ currentApp: cur });
+      const cur = updater.findCurrentAppBundle();
+      return updater.cleanupLegacyApps({ currentApp: cur });
     }
     if (op === "install-local") {
-      if (process.platform !== "darwin") {
-        return { ok: false, errorCode: "unsupported_platform", error: "仅 macOS 支持安装本地 .app 更新包。" };
-      }
       let sourceApp = typeof body?.sourceApp === "string" && body.sourceApp.trim() ? body.sourceApp.trim() : "";
       if (!sourceApp) {
         const host = getWindow?.();
@@ -823,7 +853,7 @@ module.exports = function install({
         }
         sourceApp = picked.filePaths[0];
       }
-      const res = macUpdater.scheduleLocalUpdate({
+      const res = updater.scheduleLocalUpdate({
         sourceApp,
         userDataDir,
         allowSignatureChange: Boolean(body?.allowSignatureChange),

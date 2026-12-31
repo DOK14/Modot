@@ -40,9 +40,10 @@ CORE_VERIFY_LOOP_MODULES: tuple[str, ...] = (
     "approval_presenter", "archived_conversations", "commands", "context_manager",
     "context_view", "conversation_recovery", "history_groups", "host_mcp",
     "input_budget", "session_folders", "desktop_backend", "desktop_coop",
-    "desktop_cursor", "desktop_ocr", "desktop_tools", "atlas_annotations",
-    "atlas_observations", "atlas_shared", "atlas_sidecar", "native_atlas",
-    "native_atlas_preview", "media_stream", "turn_rewind", "wire_protocols",
+    "desktop_cursor", "desktop_ocr", "desktop_tools", "platform",
+    "atlas_annotations", "atlas_observations", "atlas_shared", "atlas_sidecar",
+    "native_atlas", "native_atlas_preview", "media_stream", "turn_rewind",
+    "wire_protocols",
 )
 
 ATLAS_CORE_VERIFY_MODULES: tuple[str, ...] = (
@@ -1100,30 +1101,47 @@ def check_release_verify(
             manifest = {}
 
     backend_files = manifest.get("backend") if isinstance(manifest.get("backend"), list) else []
+    backend_mac_files = manifest.get("backendMac") if isinstance(manifest.get("backendMac"), list) else []
     desktop_files = manifest.get("desktop") if isinstance(manifest.get("desktop"), list) else []
+    desktop_mac_files = manifest.get("desktopMac") if isinstance(manifest.get("desktopMac"), list) else []
 
-    if manifest_path.is_file() and not backend_files:
-        errors.append("desktop/release-files.json has empty backend list")
+    if manifest_path.is_file():
+        if not backend_files:
+            errors.append("desktop/release-files.json has empty backend list")
+        for opt_key in ("backendMac", "desktopMac"):
+            if opt_key in manifest and not isinstance(manifest.get(opt_key), list):
+                errors.append(f"desktop/release-files.json has non-list {opt_key}")
 
-    for rel in backend_files:
-        if not isinstance(rel, str) or ".." in Path(rel).parts:
-            errors.append(f"Invalid backend manifest path: {rel!r}")
-            continue
-        src = repo_root / rel
-        if src.is_symlink():
-            errors.append(f"Release backend entry cannot be a symlink: {rel}")
-        elif not src.is_file():
-            errors.append(f"Missing release backend file: {rel}")
+    def _validate_manifest_entries(entries: list[Any], base: Path, label: str, prefix: str = "") -> None:
+        for rel in entries:
+            if not isinstance(rel, str) or ".." in Path(rel).parts:
+                errors.append(f"Invalid {label} manifest path: {rel!r}")
+                continue
+            src = base / rel
+            if src.is_symlink():
+                errors.append(f"Release {label} entry cannot be a symlink: {prefix}{rel}")
+            elif not src.is_file():
+                errors.append(f"Missing release {label} file: {prefix}{rel}")
 
-    for rel in desktop_files:
-        if not isinstance(rel, str) or ".." in Path(rel).parts:
-            errors.append(f"Invalid desktop manifest path: {rel!r}")
-            continue
-        src = repo_root / "desktop" / rel
-        if src.is_symlink():
-            errors.append(f"Release desktop entry cannot be a symlink: desktop/{rel}")
-        elif not src.is_file():
-            errors.append(f"Missing release desktop file: desktop/{rel}")
+    _validate_manifest_entries(backend_files, repo_root, "backend")
+    _validate_manifest_entries(backend_mac_files, repo_root, "backendMac")
+    _validate_manifest_entries(desktop_files, repo_root / "desktop", "desktop", "desktop/")
+    _validate_manifest_entries(desktop_mac_files, repo_root / "desktop", "desktopMac", "desktop/")
+
+    for dup in sorted(set(backend_files) & set(backend_mac_files)):
+        errors.append(f"Duplicate entry in both backend and backendMac: {dup}")
+    for dup in sorted(set(desktop_files) & set(desktop_mac_files)):
+        errors.append(f"Duplicate entry in both desktop and desktopMac: {dup}")
+
+    loop_dir = repo_root / "loop"
+    if manifest_path.is_file() and backend_files and loop_dir.is_dir():
+        declared_backend = set(backend_files) | set(backend_mac_files)
+        for py_file in sorted(loop_dir.rglob("*.py")):
+            if "__pycache__" in py_file.parts:
+                continue
+            rel_py = py_file.relative_to(repo_root).as_posix()
+            if rel_py not in declared_backend:
+                errors.append(f"Unlisted loop module missing from release-files.json: {rel_py}")
 
     # Check clihub product extraVerifyModules if present.
     extra_verify_modules: list[str] = []
@@ -1150,16 +1168,20 @@ def check_release_verify(
         checks_run.append("harness_core.py")
         errors.extend(_check_harness_core_entries(repo_root))
 
+    staged_backend_files = list(backend_files)
+    if sys.platform == "darwin":
+        staged_backend_files.extend(backend_mac_files)
+
     # Stage release backend in a clean temporary directory and run real verify-release-backend.cjs
     # (or isolated Python import probe when node_modules/typescript is not yet installed).
     verifier_cjs = repo_root / "desktop" / "scripts" / "verify-release-backend.cjs"
     if not verifier_cjs.is_file():
         errors.append("Missing desktop/scripts/verify-release-backend.cjs")
-    elif not errors and backend_files:
+    elif not errors and staged_backend_files:
         with tempfile.TemporaryDirectory(prefix="modot-ci-release-stage-") as td:
             stage = Path(td)
             backend_stage = stage / "backend"
-            for rel in backend_files:
+            for rel in staged_backend_files:
                 src = repo_root / rel
                 dst = backend_stage / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
@@ -1213,7 +1235,10 @@ def check_release_verify(
         "ok": len(errors) == 0,
         "checksRun": checks_run,
         "backendFileCount": len(backend_files),
+        "backendMacFileCount": len(backend_mac_files),
         "desktopFileCount": len(desktop_files),
+        "desktopMacFileCount": len(desktop_mac_files),
+        "stagedBackendFileCount": len(staged_backend_files),
         "compiledCheck": compiled_report,
         "errors": errors,
         "durationSec": round(time.perf_counter() - started, 4),

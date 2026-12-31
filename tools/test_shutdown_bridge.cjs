@@ -23,11 +23,21 @@ const server=http.createServer((req,res)=>{calls.push(req.url);if(mode==='close'
  const received = calls.length;
  assert.throws(() => fromPage({...event, senderFrame: {...frame}}), /Invalid sender/);
  assert.throws(() => fromPage({...event, sender: {...sender}}), /Invalid sender/);
- for (const other of ["https://example.invalid/", "file://remote.invalid/index.html", url + ".other", url.replace("index.html","INDEX.html")]) {
+ const invalidOrigins = [
+   "https://example.invalid/",
+   "file://remote.invalid/index.html",
+   url + ".other",
+   ...(process.platform === "win32" ? [] : [url.replace("index.html","INDEX.html")]),
+ ];
+ for (const other of invalidOrigins) {
    frame.url = other;
    assert.throws(() => fromPage(event), /Invalid renderer origin/);
  }
  assert.equal(calls.length, received);
+ if (process.platform === "win32") {
+   frame.url = url.replace("index.html","INDEX.html");
+   assert.equal((await fromPage(event)).status, 200);
+ }
  assert.equal((await bridge.request({path:'/api/v2/bootstrap'})).status,200);
  quitting=true;const before=calls.length;assert.equal((await bridge.request({path:'/api/v2/bootstrap'})).status,503);assert.equal(calls.length,before);
  assert.equal((await bridge.request({path:'/api/v2/lifecycle',method:'POST',body:{confirm:true}})).status,200);assert.equal(calls.at(-1),'/api/v2/lifecycle');

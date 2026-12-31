@@ -1,7 +1,7 @@
 # Modot CLI Hub (`v1.1.16`) macOS Apple Silicon 真机构建与验收指南
 
-> 适用分支：`gemini/clihub-mac`（**仅限私有仓库** `DOK14/modot-cli-hub` / `DOK14/my-agent`，**严禁推送到公开仓库 `DOK14/Modot`**）  
-> 目标机型：Apple Silicon Mac（arm64，macOS 14.0+ / macOS 27），Node.js ≥ 22.12，Xcode CLT（`swiftc` / `clang` / `git`）  
+> 适用分支：`gemini/clihub-mac`（**仅限私有仓库** `DOK14/modot-cli-hub` / `DOK14/my-agent`，**严禁推送到公开仓库 `DOK14/Modot`**）
+> 目标机型：Apple Silicon Mac（arm64，macOS 14.0+ / macOS 27），Node.js ≥ 22.12，Xcode CLT（`swiftc` / `clang` / `git`）
 > 目标产物：`~/Applications/Modot CLI Hub.app`（`appId: org.modot.clihub.desktop`，默认端口 `8795`，独立配置目录 `~/Library/Application Support/Modot CLI Hub`），与现有 `~/Applications/Modot.app`（端口 `8788`）完全并存不冲突。
 
 ---

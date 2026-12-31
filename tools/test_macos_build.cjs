@@ -48,7 +48,8 @@ for (const file of ["main.js", "find-python.cjs", "preload-v2.cjs", "renderer-v2
   assert.ok(entry(file), file);
 for (const file of ["python-path.txt", "models.json", "credentials.env", "runs", "node_modules", "renderer-v2/src"])
   assert.ok(!entry(file), file);
-for (const relative of require("../desktop/release-files.json").backend)
+const releaseManifest = require("../desktop/release-files.json");
+for (const relative of [...releaseManifest.backend, ...(releaseManifest.backendMac || [])])
   assert.ok(fs.statSync(path.join(root, "backend", relative)).isFile());
 for (const relative of ["typescript-language-worker.cjs", "backend/atlas-core/compiler/lib/typescript.js",
   "workroom-typescript-libs/node/index.d.ts", "python/bin/python3"])
